@@ -2118,13 +2118,10 @@ pub fn set_front_process_persistently(target_pid: pid_t, target_wid: u32) -> boo
 /// the window is not `pid`'s (any more).
 pub(crate) fn front_with_key(pid: pid_t, wid: u32) -> Option<(bool, bool)> {
     desktop().note_activation();
-    let psn = match lookup_window_psn(wid) {
-        WindowPsnLookup::Unavailable => process_psn_for_pid(pid),
-        lookup => Some(owned_psn(pid, lookup, pid_of)?),
-    };
-    Some(psn.map_or((false, false), |psn| {
-        (set_front(psn, wid), make_window_key(psn, wid))
-    }))
+    match psn_to_front(pid, wid) {
+        Some(psn) => Some((set_front(psn, wid), make_window_key(psn, wid))),
+        None => check_window_owner(pid, wid).ok().map(|()| (false, false)),
+    }
 }
 
 fn set_front(psn: Psn, target_wid: u32) -> bool {
@@ -2368,31 +2365,30 @@ pub(crate) fn check_assist_owner(pid: pid_t, wid: u32) -> Result<bool, Refusal> 
     Ok(front_process_matches(pid, wid) == Some(true))
 }
 
-/// The process to bring forward for `wid`. `confirm_owner` has it proven to be
-/// `pid`; without it the caller just read the owner.
+/// The process to bring forward for `target`, once it is proven to own the
+/// window. `None` leaves input that is addressed to the pid unassisted; global
+/// HID input is refused instead.
 fn resolve_activation_psn_with(
-    pid: pid_t,
-    wid: u32,
-    confirm_owner: bool,
+    target: ForegroundTarget,
     lookup: WindowPsnLookup,
     psn_pid: impl FnOnce(Psn) -> Option<pid_t>,
     owner_of: impl FnOnce() -> crate::windows::WindowOwner,
     fallback_by_pid: impl FnOnce() -> Option<Psn>,
 ) -> Result<Option<Psn>, Refusal> {
+    let (pid, wid) = (target.pid, target.window);
     match lookup {
-        WindowPsnLookup::Found(psn) => {
-            if confirm_owner && psn_pid(psn) != Some(pid) {
-                check_window_owner_from(pid, wid, owner_of())?;
-                return Err(crate::windows::gone(wid));
-            }
+        WindowPsnLookup::Found(psn) if !target.confirms_owner() || psn_pid(psn) == Some(pid) => {
             Ok(Some(psn))
         }
-        WindowPsnLookup::Missing => {
+        WindowPsnLookup::Found(_) | WindowPsnLookup::Missing => {
             check_window_owner_from(pid, wid, owner_of())?;
-            Err(crate::windows::gone(wid))
+            if target.hid {
+                return Err(crate::windows::gone(wid));
+            }
+            Ok(None)
         }
         WindowPsnLookup::Unavailable => {
-            if confirm_owner {
+            if target.confirms_owner() {
                 check_window_owner_from(pid, wid, owner_of())?;
             }
             Ok(fallback_by_pid())
@@ -2423,6 +2419,12 @@ impl ForegroundTarget {
             hid: false,
             owner_verified: false,
         }
+    }
+
+    /// Whether the activation has to prove the owner: always, except where
+    /// [`ForegroundHold::acquire`] describes the window first.
+    fn confirms_owner(&self) -> bool {
+        !self.hid || self.owner_verified
     }
 
     /// The window comes forward to take global HID input.
@@ -2480,19 +2482,18 @@ impl ForegroundHold {
             pid,
             window: wid,
             hid,
-            owner_verified,
+            ..
         } = target;
         let hold = |held| Self { target, held };
         let context = Dispatch::current();
         context.check()?;
-        let confirm_owner = !hid || owner_verified;
-        if !confirm_owner {
+        if !target.confirms_owner() {
             check_window_owner_from(pid, wid, owner_of())?;
         }
         let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
         let turn = (!direct).then(Turn::take);
         let (Some(set), Some(previous)) = (set_front_process_fn(), front_psn()) else {
-            if confirm_owner {
+            if target.confirms_owner() {
                 check_window_owner_from(pid, wid, owner_of())?;
             }
             anyhow::ensure!(!hid, "foreground HID delivery is unavailable");
@@ -2501,9 +2502,7 @@ impl ForegroundHold {
         let current_key = LazyCell::new(|| focused_window(pid, wid));
         let exact = |psn: Psn| keeps_exact_focus(previous, psn, *current_key, wid);
         let psn = resolve_activation_psn_with(
-            pid,
-            wid,
-            confirm_owner,
+            target,
             lookup_window_psn(wid),
             // An app that reports the window as its focused one owns it.
             |psn| match !hid && exact(psn) {
@@ -2877,83 +2876,66 @@ mod tests {
     fn a_preverified_activation_still_fails_closed_when_the_window_changed_hands() {
         use crate::windows::WindowOwner;
         let psn = [0, 0, 0, 0, 0, 0, 0, 1];
-        let resolve = |owner_preverified, lookup, live, owner: Option<WindowOwner>, fallback| {
+        let assist = ForegroundTarget::assist(42, 100);
+        let hid = ForegroundTarget {
+            owner_verified: true,
+            ..ForegroundTarget::hid(42, 100)
+        };
+        let resolve = |target, lookup, live, owner: Option<WindowOwner>| {
             resolve_activation_psn_with(
-                42,
-                100,
-                owner_preverified,
+                target,
                 lookup,
                 |_| live,
                 || owner.expect("the owner is not read"),
-                || fallback,
+                || Some(psn),
             )
         };
-        let found = || WindowPsnLookup::Found(psn);
-        assert_eq!(
-            resolve(true, found(), Some(42), None, Some(psn)).unwrap(),
-            Some(psn)
-        );
+        let (found, missing) = (WindowPsnLookup::Found(psn), WindowPsnLookup::Missing);
         let foreign = WindowOwner::ForeignPid {
             owner_pid: 99,
             owner_app_name: "OtherApp".into(),
         };
-        let same = Some(WindowOwner::SamePid);
-        for (owner_preverified, lookup, live, owner, code) in [
-            (
-                true,
-                found(),
-                Some(99),
-                Some(foreign),
-                RefusalCode::WindowPidMismatch,
-            ),
-            (
-                true,
-                found(),
-                None,
-                same.clone(),
-                RefusalCode::WindowNotFound,
-            ),
-            (
-                true,
-                WindowPsnLookup::Missing,
-                None,
-                Some(WindowOwner::Unknown),
-                RefusalCode::WindowNotFound,
-            ),
-            (
-                false,
-                WindowPsnLookup::Missing,
-                None,
-                Some(WindowOwner::Unknown),
-                RefusalCode::WindowNotFound,
-            ),
-            (
-                false,
-                WindowPsnLookup::Missing,
-                None,
-                same.clone(),
-                RefusalCode::WindowNotFound,
-            ),
-        ] {
-            let refused = resolve(owner_preverified, lookup, live, owner, Some(psn)).unwrap_err();
-            assert!(refused.is(code), "{refused}");
-        }
-        assert_eq!(
-            resolve(
-                true,
+        for target in [assist, hid] {
+            let proven = resolve(target, found, Some(42), None);
+            assert_eq!(proven.unwrap(), Some(psn));
+            for (lookup, live, owner, code) in [
+                (
+                    found,
+                    Some(99),
+                    foreign.clone(),
+                    RefusalCode::WindowPidMismatch,
+                ),
+                (
+                    missing,
+                    None,
+                    WindowOwner::Unknown,
+                    RefusalCode::WindowNotFound,
+                ),
+                (
+                    WindowPsnLookup::Unavailable,
+                    None,
+                    WindowOwner::Unknown,
+                    RefusalCode::WindowNotFound,
+                ),
+            ] {
+                let refused = resolve(target, lookup, live, Some(owner)).unwrap_err();
+                assert!(refused.is(code), "{refused}");
+            }
+            let unavailable = resolve(
+                target,
                 WindowPsnLookup::Unavailable,
                 None,
-                same.clone(),
-                Some(psn)
-            )
-            .unwrap(),
-            Some(psn)
-        );
-        // Only a missing private SPI degrades to `None` (unassisted); never a missing window.
-        assert_eq!(
-            resolve(false, WindowPsnLookup::Unavailable, None, None, None).unwrap(),
-            None
-        );
+                Some(WindowOwner::SamePid),
+            );
+            assert_eq!(unavailable.unwrap(), Some(psn));
+        }
+        // The window is the pid's, only its process did not resolve.
+        for lookup in [found, missing] {
+            let same = || Some(WindowOwner::SamePid);
+            assert_eq!(resolve(assist, lookup, None, same()).unwrap(), None);
+            let refused = resolve(hid, lookup, None, same()).unwrap_err();
+            assert!(refused.is(RefusalCode::WindowNotFound), "{refused}");
+        }
     }
 
     #[test]

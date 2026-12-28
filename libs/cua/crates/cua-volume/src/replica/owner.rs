@@ -818,14 +818,19 @@ impl Inner {
             remap.insert(meta.version.clone(), h.version.clone());
             return Outcome::Merged;
         }
-        // A divergent-tail replay after a lost log can return a version the
-        // owner already holds and deleted; match `offer_unseen` and keep the
-        // delete (a key left headless with no delete marker is still restored).
-        if head.is_none()
+        // A remote divergent-tail replay after a lost log can return a version
+        // the owner already holds and deleted; match `offer_unseen` and keep
+        // the delete (a key left headless with no delete marker is still
+        // restored). Skip this when draining our own outbox (`link.is_none()`),
+        // where `self.store` already contains locally spooled versions and
+        // local or incoming delete markers.
+        if link.is_some()
+            && head.is_none()
             && matches!(cond, Condition::None)
             && self.store.versions(&op.key).await.is_ok_and(|vs| {
-                vs.first().is_some_and(|v| v.deleted)
-                    && vs.iter().any(|v| v.version == meta.version)
+                vs.first()
+                    .is_some_and(|v| v.deleted && v.version > meta.version)
+                    && vs.iter().any(|v| !v.deleted && v.version == meta.version)
             })
         {
             return Outcome::Kept;
@@ -2598,5 +2603,190 @@ mod tests {
         let (link, _laptop) = laptop_link(Chan::Control, vec![]);
         let m = node.inner.handle_append(&link, 3, vec![], vec![]).await;
         assert_eq!(m, Msg::Behind { applied: Pos::ZERO });
+    }
+
+    /// Sets up `studio` (owner in era 1) and `laptop` (follower in era 1) with
+    /// `a` replicated at `(1, 1)`. Returns both nodes, `a`'s initial metadata,
+    /// a control link whose peer is `laptop`, and one whose peer is `studio`.
+    async fn pair_with_initial_file(
+        studio_dir: &std::path::Path,
+        laptop_dir: &std::path::Path,
+    ) -> (ReplicaNode, ReplicaNode, ObjectMeta, Arc<Link>, Arc<Link>) {
+        let studio = open(studio_dir).await;
+        let initial = put(&studio, "a", b"initial").await;
+        let (transport, _) = SimNet::new().join("laptop");
+        let laptop = ReplicaNode::open(
+            Config::fast(),
+            "laptop",
+            "laptop",
+            laptop_dir,
+            FsBackend::new(laptop_dir.join("data")),
+            Arc::new(transport),
+            vec![],
+        )
+        .await
+        .unwrap();
+        {
+            let mut st = laptop.inner.st.lock().await;
+            st.eras.recs[0].owner = "studio".into();
+            super::super::node::save_eras(&laptop.inner.dir, &st.eras).unwrap();
+        }
+        let (from_laptop, from_studio) = laptop_link(Chan::Control, vec![]);
+        let rec = RecordW {
+            pos: Pos { epoch: 1, seq: 1 },
+            op: Op::Put {
+                meta: initial.clone(),
+                prev: None,
+            },
+            at_ms: crate::now_ms(),
+            body: Some((0, 7)),
+        };
+        let ack = laptop
+            .inner
+            .handle_append(&from_studio, 1, vec![rec], b"initial".to_vec())
+            .await;
+        assert_eq!(
+            ack,
+            Msg::Ack {
+                applied: Pos { epoch: 1, seq: 1 }
+            }
+        );
+        (studio, laptop, initial, from_laptop, from_studio)
+    }
+
+    /// Draining a new owner's own outbox after an offline put and delete logs
+    /// the delete in era 2 so the returning former owner converges to deleted
+    /// instead of keeping its old version forever.
+    #[tokio::test]
+    async fn draining_own_outbox_logs_delete_after_offline_put() {
+        let studio_dir = tempfile::tempdir().unwrap();
+        let laptop_dir = tempfile::tempdir().unwrap();
+        let (studio, laptop, _initial, from_laptop, _from_studio) =
+            pair_with_initial_file(studio_dir.path(), laptop_dir.path()).await;
+        laptop
+            .inner
+            .save_pending_put("a", Body::Bytes(b"offline".to_vec()))
+            .await
+            .unwrap();
+        laptop.inner.save_pending_delete("a").await.unwrap();
+        assert_eq!(laptop.inner.store.head("a").await.unwrap(), None);
+        assert_eq!(laptop.inner.st.lock().await.outbox.len(), 2);
+
+        takes_over(&laptop, "laptop").await;
+        assert!(laptop.inner.drain_own_outbox().await);
+        assert!(laptop.inner.st.lock().await.outbox.is_empty());
+        assert_eq!(laptop.inner.store.head("a").await.unwrap(), None);
+
+        let era2: Vec<Record> = {
+            let st = laptop.inner.st.lock().await;
+            assert_eq!(st.log.tail(), Pos { epoch: 2, seq: 2 });
+            st.log.range(Pos { epoch: 2, seq: 0 }, st.log.tail())
+        };
+        assert!(
+            matches!(
+                era2.last().map(|r| &r.op),
+                Some(Op::Delete { key, .. }) if key == "a"
+            ),
+            "expected era 2 delete, got {era2:?}"
+        );
+
+        let mut data = Vec::new();
+        let mut recs = Vec::with_capacity(era2.len());
+        for r in era2 {
+            let body = match &r.op {
+                Op::Put { meta, .. } => {
+                    let bytes = laptop
+                        .inner
+                        .store
+                        .get(&meta.key, Some(&meta.version))
+                        .await
+                        .unwrap()
+                        .0;
+                    let off = data.len() as u64;
+                    data.extend_from_slice(&bytes);
+                    Some((off, bytes.len() as u64))
+                }
+                Op::Delete { .. } => None,
+            };
+            recs.push(RecordW {
+                pos: r.pos,
+                op: r.op,
+                at_ms: r.at_ms,
+                body,
+            });
+        }
+        takes_over_at(&studio, "laptop", Pos { epoch: 1, seq: 1 }).await;
+        let ack = studio
+            .inner
+            .handle_append(&from_laptop, 2, recs, data)
+            .await;
+        assert_eq!(
+            ack,
+            Msg::Ack {
+                applied: Pos { epoch: 2, seq: 2 }
+            }
+        );
+        assert_eq!(studio.inner.store.head("a").await.unwrap(), None);
+    }
+
+    /// Draining a new owner's own outbox after an offline put is overlaid by an
+    /// incoming delete from the former owner still applies the offline put
+    /// instead of silently dropping it.
+    #[tokio::test]
+    async fn draining_own_outbox_applies_offline_put_after_incoming_delete() {
+        let studio_dir = tempfile::tempdir().unwrap();
+        let laptop_dir = tempfile::tempdir().unwrap();
+        let (_studio, laptop, initial, _from_laptop, from_studio) =
+            pair_with_initial_file(studio_dir.path(), laptop_dir.path()).await;
+        laptop
+            .inner
+            .save_pending_put("a", Body::Bytes(b"offline".to_vec()))
+            .await
+            .unwrap();
+        let del = RecordW {
+            pos: Pos { epoch: 1, seq: 2 },
+            op: Op::Delete {
+                key: "a".into(),
+                version: FsBackend::new_version(),
+                prev: Some(initial),
+            },
+            at_ms: crate::now_ms(),
+            body: None,
+        };
+        let ack = laptop
+            .inner
+            .handle_append(&from_studio, 1, vec![del], vec![])
+            .await;
+        assert_eq!(
+            ack,
+            Msg::Ack {
+                applied: Pos { epoch: 1, seq: 2 }
+            }
+        );
+        assert_eq!(laptop.inner.store.head("a").await.unwrap(), None);
+        assert!(laptop.inner.store.versions("a").await.unwrap()[0].deleted);
+        assert_eq!(laptop.inner.st.lock().await.outbox.len(), 1);
+
+        takes_over(&laptop, "laptop").await;
+        assert!(laptop.inner.drain_own_outbox().await);
+        assert!(laptop.inner.st.lock().await.outbox.is_empty());
+        assert_eq!(
+            laptop.inner.store.get("a", None).await.unwrap().0,
+            b"offline"
+        );
+        let st = laptop.inner.st.lock().await;
+        let want = Pos { epoch: 2, seq: 1 };
+        assert_eq!(st.log.tail(), want);
+        let era2 = st.log.range(Pos { epoch: 2, seq: 0 }, want);
+        assert!(
+            matches!(
+                era2.as_slice(),
+                [Record {
+                    op: Op::Put { meta, .. },
+                    ..
+                }] if meta.key == "a"
+            ),
+            "expected era 2 put, got {era2:?}"
+        );
     }
 }

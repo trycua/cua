@@ -1841,3 +1841,55 @@ async fn an_owner_with_a_lost_log_starts_a_new_era_before_writing_and_keeps_dele
         sim.shutdown().await;
     }
 }
+
+/// An offline put followed by a delete on a laptop that then takes over logs
+/// the delete in the new era so the returning studio converges to deleted.
+#[tokio::test]
+async fn offline_put_then_delete_before_takeover_converges_to_deleted() {
+    let sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], no_handback()).await;
+    group_ready(&sim, "studio").await;
+    let (studio, laptop) = (sim.get("studio"), sim.get("laptop"));
+    let (_, d) = studio
+        .backend
+        .put_durable("f.md", b"initial".to_vec(), Condition::None)
+        .await
+        .unwrap();
+    assert_eq!(d, Durability::Replicated(2));
+    sim.cut("studio", "laptop");
+    eventually("the laptop sees the studio go", 10, || async {
+        laptop.node.status().await.peers[0].health != "up"
+    })
+    .await;
+    let (_, d) = laptop
+        .backend
+        .put_durable("f.md", b"offline edit".to_vec(), Condition::None)
+        .await
+        .unwrap();
+    assert_eq!(d, Durability::Pending);
+    laptop
+        .backend
+        .delete("f.md", Condition::None)
+        .await
+        .unwrap();
+    assert_eq!(laptop.node.status().await.pending.len(), 2);
+    assert_eq!(laptop.store.head("f.md").await.unwrap(), None);
+    needs_authority(laptop, "agents/ada/.cua-lease").await;
+    let after_takeover = laptop.node.status().await;
+    assert!(after_takeover.i_own);
+    assert_eq!(after_takeover.epoch, 2);
+    eventually("the laptop drains its outbox", 10, || async {
+        laptop.node.status().await.pending.is_empty()
+    })
+    .await;
+    sim.heal("studio", "laptop");
+    eventually("the studio catches up to era 2", 30, || async {
+        let s = studio.node.status().await;
+        let l = laptop.node.status().await;
+        l.i_own && l.copies_now == 2 && l.unreplicated == 0 && s.epoch == l.epoch
+    })
+    .await;
+    assert_eq!(studio.store.head("f.md").await.unwrap(), None);
+    assert_eq!(laptop.store.head("f.md").await.unwrap(), None);
+    assert!(converged(&sim, &["studio", "laptop"]).await);
+    sim.shutdown().await;
+}

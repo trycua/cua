@@ -485,6 +485,10 @@ def build(tmp_path, monkeypatch):
                 (modules / "@bubblewrap" / package / "package.json").write_text(
                     json.dumps({"version": BUBBLEWRAP_VERSION})
                 )
+            for file, old, _ in android._BUBBLEWRAP_EDITS:
+                (modules / file).parent.mkdir(parents=True, exist_ok=True)
+                with (modules / file).open("a") as source:
+                    source.write(f"{old}\n")
             (modules / ".bin").mkdir()
             (modules / ".bin" / "bubblewrap").write_text("")
         elif str(BW_INIT) in argv:

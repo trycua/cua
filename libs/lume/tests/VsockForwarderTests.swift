@@ -4,6 +4,21 @@ import Testing
 
 @testable import lume
 
+/// `read`, but only once there is something to read (or 30 s have passed, which
+/// reads as the end). A `read` that blocks on a Unix socket pair can miss the
+/// other end's shutdown on macOS and never return.
+private func readReady(_ fd: Int32, _ buffer: inout [UInt8]) -> Int {
+    var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+    guard poll(&p, 1, 30_000) > 0 else { return 0 }
+    return read(fd, &buffer, buffer.count)
+}
+
+/// The peer may be gone when a test writes: an error, not a signal.
+private func ignoreBrokenPipe(_ fd: Int32) {
+    var one: Int32 = 1
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 4)
+}
+
 /// A stand-in for the guest agent: each "vsock" connect is one end of a
 /// Unix socket pair whose other end runs `agent` on a thread.
 private func fakeConnect(
@@ -13,6 +28,7 @@ private func fakeConnect(
         var fds: [Int32] = [0, 0]
         guard socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0 else { return nil }
         let (host, guest) = (fds[0], fds[1])
+        ignoreBrokenPipe(guest)
         let t = Thread {
             agent(guest)
             Darwin.close(guest)
@@ -36,7 +52,7 @@ private let echoAgent: @Sendable (Int32) -> Void = { fd in
     VsockForwarder.writeAll(fd, Data("{\"ok\":true}\n".utf8))
     var buf = [UInt8](repeating: 0, count: 1024)
     while true {
-        let n = read(fd, &buf, buf.count)
+        let n = readReady(fd, &buf)
         if n <= 0 { break }
         VsockForwarder.writeAll(fd, Data(buf[0..<n]))
     }
@@ -45,6 +61,7 @@ private let echoAgent: @Sendable (Int32) -> Void = { fd in
 
 private func dialLoopback(_ port: UInt16) -> Int32 {
     let fd = socket(AF_INET, SOCK_STREAM, 0)
+    ignoreBrokenPipe(fd)
     var a = sockaddr_in()
     a.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
     a.sin_family = sa_family_t(AF_INET)
@@ -63,7 +80,7 @@ private func readAll(_ fd: Int32) -> String {
     var out: [UInt8] = []
     var buf = [UInt8](repeating: 0, count: 1024)
     while true {
-        let n = read(fd, &buf, buf.count)
+        let n = readReady(fd, &buf)
         if n <= 0 { break }
         out.append(contentsOf: buf[0..<n])
     }
@@ -108,6 +125,105 @@ struct VsockForwarderTests {
         #expect(session.agent)
         #expect(Swift.Set(session.forwards.keys) == ["3211", "22"])
         #expect(session.pid == getpid())
+    }
+
+    /// Whether `condition` holds within `seconds`.
+    private func eventually(_ seconds: TimeInterval = 5, _ condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition() {
+            if Date() > deadline { return false }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return true
+    }
+
+    /// An agent that reads the request and then neither answers nor closes.
+    private static let silentAgent: @Sendable (Int32) -> Void = { fd in
+        var buf = [UInt8](repeating: 0, count: 1024)
+        while readReady(fd, &buf) > 0 {}
+    }
+
+    @Test("A guest that never answers a request is given up on")
+    func silentGuestTimesOut() throws {
+        let forwarder = try VsockForwarder(
+            guestPorts: [3211], handshakeTimeout: 0.2, connect: fakeConnect(agent: Self.silentAgent))
+        defer { forwarder.stop() }
+        let startedAt = Date()
+        #expect(!forwarder.ping())
+        forwarder.start(onAgent: { Issue.record("no agent answered") })
+        let c = dialLoopback(try #require(forwarder.forwards[3211]))
+        defer { Darwin.close(c) }
+        #expect(readAll(c) == "")
+        #expect(Date().timeIntervalSince(startedAt) < 5)
+        #expect(eventually { forwarder.activeConnections == 0 })
+    }
+
+    @Test("A guest that drips an answer does not extend the deadline")
+    func drippingGuestTimesOut() throws {
+        let forwarder = try VsockForwarder(
+            guestPorts: [3211], handshakeTimeout: 0.3,
+            connect: fakeConnect(agent: { fd in
+                while VsockForwarder.writeAll(fd, Data(" ".utf8)) {
+                    Thread.sleep(forTimeInterval: 0.05)
+                }
+            }))
+        defer { forwarder.stop() }
+        let startedAt = Date()
+        #expect(!forwarder.ping())
+        #expect(Date().timeIntervalSince(startedAt) < 3)
+    }
+
+    @Test("Connections beyond the limit are closed, and a freed place is used again")
+    func connectionLimit() throws {
+        let forwarder = try VsockForwarder(
+            guestPorts: [3211], maxConnections: 2, connect: fakeConnect(agent: echoAgent))
+        defer { forwarder.stop() }
+        let port = try #require(forwarder.forwards[3211])
+        forwarder.start(onAgent: {})
+        let first = dialLoopback(port)
+        let second = dialLoopback(port)
+        defer { Darwin.close(second) }
+        #expect(eventually { forwarder.activeConnections == 2 })
+
+        let refused = dialLoopback(port)
+        #expect(readAll(refused) == "")
+        Darwin.close(refused)
+        #expect(forwarder.activeConnections == 2)
+
+        Darwin.close(first)
+        #expect(eventually { forwarder.activeConnections == 1 })
+        let third = dialLoopback(port)
+        defer { Darwin.close(third) }
+        #expect(VsockForwarder.writeAll(third, Data("again".utf8)))
+        shutdown(third, SHUT_WR)
+        #expect(readAll(third) == "again")
+    }
+
+    @Test("A connection without traffic ends after the idle timeout")
+    func idleTimeout() throws {
+        let forwarder = try VsockForwarder(
+            guestPorts: [3211], idleTimeout: 0.3, connect: fakeConnect(agent: echoAgent))
+        defer { forwarder.stop() }
+        forwarder.start(onAgent: {})
+        let startedAt = Date()
+        let c = dialLoopback(try #require(forwarder.forwards[3211]))
+        defer { Darwin.close(c) }
+        #expect(readAll(c) == "")
+        #expect(Date().timeIntervalSince(startedAt) < 5)
+        #expect(eventually { forwarder.activeConnections == 0 })
+    }
+
+    @Test("Stop ends an open connection and one still waiting for the guest")
+    func stopEndsConnections() throws {
+        for agent in [echoAgent, Self.silentAgent] {
+            let forwarder = try VsockForwarder(guestPorts: [3211], connect: fakeConnect(agent: agent))
+            forwarder.start(onAgent: {})
+            let c = dialLoopback(try #require(forwarder.forwards[3211]))
+            defer { Darwin.close(c) }
+            #expect(eventually { forwarder.activeConnections == 1 })
+            forwarder.stop()
+            #expect(eventually(3) { forwarder.activeConnections == 0 })
+        }
     }
 
     @Test("Replies and requests use the microVM init's protocol")

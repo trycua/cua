@@ -19,6 +19,7 @@
 //!   Spaces with the app. Every Space's media tickets are safe in a URL, so
 //!   the webview attaches to them directly.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -33,6 +34,7 @@ use cua_spaces::files::SendFileOptions;
 use cua_spaces::hotspot::HotspotOptions;
 use cua_spaces::operator::OperatorDisplay;
 use cua_spaces::{Provider, Space, SpaceCreate, SpaceInfo, Spaces};
+use cua_spaces_app_core::installer::cli_file_name;
 use cua_spaces_ext::teleport::{
     AppSessions, ImportOptions, SpaceTeleport as _, TeleportManifest, TeleportScope,
 };
@@ -141,26 +143,35 @@ fn canonical_linux_image() -> String {
     canonical_image("linux", None).unwrap_or_else(|_| canonical_for(CanonicalOs::Linux, None))
 }
 
-/// The `cua` binary: `$CUA_BIN`, a `cua` next to the app executable
-/// (bundled sidecar), then `cua` on `PATH`.
+/// The `cua` binary: `$CUA_BIN`, the CLI next to the app executable
+/// (bundled sidecar), then the CLI on `PATH`. Its file name is the
+/// platform's ([`cli_file_name`]: `cua.exe` on Windows).
 pub fn find_cua_bin() -> Option<PathBuf> {
-    if let Some(p) = non_empty_env("CUA_BIN").map(PathBuf::from) {
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(Path::to_path_buf))
-    {
-        let sidecar = dir.join("cua");
-        if sidecar.is_file() {
-            return Some(sidecar);
-        }
-    }
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|d| d.join("cua"))
+    resolve_cua_bin(
+        cli_file_name(),
+        non_empty_env("CUA_BIN").map(PathBuf::from),
+        std::env::current_exe().ok().as_deref(),
+        std::env::var_os("PATH").as_deref(),
+    )
+}
+
+/// [`find_cua_bin`] for a CLI named `file_name`, over an explicit
+/// environment.
+fn resolve_cua_bin(
+    file_name: &str,
+    cua_bin: Option<PathBuf>,
+    exe: Option<&Path>,
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    let sidecar = exe.and_then(Path::parent).map(|dir| dir.join(file_name));
+    let on_path = path_env
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(file_name));
+    cua_bin
+        .into_iter()
+        .chain(sidecar)
+        .chain(on_path)
         .find(|p| p.is_file())
 }
 
@@ -2106,6 +2117,82 @@ mod tests {
         assert_eq!(codec_of("h264").unwrap(), pb::MediaCodec::H264);
         assert!(codec_of("vp9").is_err());
         assert_eq!(codec_name(pb::MediaCodec::Png as i32), "png");
+    }
+}
+
+#[cfg(test)]
+mod cua_bin_tests {
+    use super::{cli_file_name, resolve_cua_bin};
+    use std::path::{Path, PathBuf};
+
+    /// The CLI's file name on Unix and on Windows, whatever OS runs the test.
+    const NAMES: [&str; 2] = ["cua", "cua.exe"];
+
+    fn touch(path: PathBuf) -> PathBuf {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        path
+    }
+
+    fn app_exe(root: &Path) -> PathBuf {
+        root.join("app").join("cua-spaces")
+    }
+
+    #[test]
+    fn the_file_name_is_the_platforms() {
+        assert_eq!(
+            cli_file_name(),
+            format!("cua{}", std::env::consts::EXE_SUFFIX)
+        );
+    }
+
+    #[test]
+    fn the_sidecar_is_found_by_its_unix_and_windows_name() {
+        for name in NAMES {
+            let d = tempfile::tempdir().unwrap();
+            let exe = app_exe(d.path());
+            let sidecar = touch(d.path().join("app").join(name));
+            assert_eq!(
+                resolve_cua_bin(name, None, Some(&exe), None),
+                Some(sidecar),
+                "{name}"
+            );
+            // The other platform's file name is not this platform's CLI.
+            let other = NAMES.into_iter().find(|n| *n != name).unwrap();
+            assert_eq!(resolve_cua_bin(other, None, Some(&exe), None), None);
+        }
+    }
+
+    #[test]
+    fn the_cli_on_path_is_found_by_its_unix_and_windows_name() {
+        for name in NAMES {
+            let d = tempfile::tempdir().unwrap();
+            let on_path = touch(d.path().join("bin").join(name));
+            let path =
+                std::env::join_paths([d.path().join("empty"), d.path().join("bin")]).unwrap();
+            assert_eq!(
+                resolve_cua_bin(name, None, Some(&app_exe(d.path())), Some(&path)),
+                Some(on_path),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn cua_bin_wins_over_the_sidecar_and_the_sidecar_over_path() {
+        for name in NAMES {
+            let d = tempfile::tempdir().unwrap();
+            let exe = app_exe(d.path());
+            let explicit = touch(d.path().join("custom-cua"));
+            let sidecar = touch(d.path().join("app").join(name));
+            touch(d.path().join("bin").join(name));
+            let path = std::env::join_paths([d.path().join("bin")]).unwrap();
+            let find = |cua_bin| resolve_cua_bin(name, cua_bin, Some(&exe), Some(&path));
+            assert_eq!(find(Some(explicit.clone())), Some(explicit));
+            assert_eq!(find(None), Some(sidecar.clone()));
+            // A CUA_BIN that is not a file is passed over.
+            assert_eq!(find(Some(d.path().join("gone"))), Some(sidecar));
+        }
     }
 }
 

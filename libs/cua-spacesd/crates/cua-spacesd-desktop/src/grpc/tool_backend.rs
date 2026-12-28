@@ -1207,7 +1207,7 @@ mod registry_tools_tests {
         let mut registry = cua_driver_core::wire::Wire::new();
         let seen = received.clone();
         registry.register_call_handler(
-            cua_driver_core::os::Operation::Click
+            cua_driver_core::wire::Operation::Click
                 .definition(cua_driver_contract::Platform::Linux),
             move |call, _, _| {
                 seen.lock().unwrap().replace(call.pixels);

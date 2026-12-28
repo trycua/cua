@@ -12,7 +12,9 @@ use std::time::Duration;
 
 use cua_spacesd_socks::{peer_only, serve_forward, serve_socks, Frame, Hub, Policy, Route};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket, TcpStream};
+#[cfg(unix)]
+use tokio::net::TcpSocket;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;

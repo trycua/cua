@@ -20,7 +20,9 @@
 //!   another path (a named volume mounted into the Space), or the undoing
 //!   of one. The helper answers the same as `bind`/`unbind` requests.
 //!   Binds are recorded in [`BIND_REGISTRY`] so a restarted driver can
-//!   undo what the one before it left.
+//!   undo what the one before it left. The helper and `volume-bind` are
+//!   separate processes, so each bind or unbind holds the registry's lock
+//!   from its first look at the registry to its last write.
 //!
 //! The caller of the helper may own folders on the way to a mount point and
 //! change them at any time, so no path is checked and then used: it is
@@ -335,26 +337,260 @@ fn owned_mount_point(uid: u32, path: &Path) -> Result<MountPoint, String> {
     walk.create(None)
 }
 
-fn registry_read() -> Vec<PathBuf> {
-    std::fs::read_to_string(BIND_REGISTRY)
-        .map(|t| {
-            t.lines()
-                .filter(|l| !l.is_empty())
-                .map(PathBuf::from)
-                .collect()
+/// The list of binds in place, one path per line.
+mod bind_registry {
+    use std::ffi::OsStr;
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, ErrorKind, Write as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// Orders the threads of this process; the file lock orders processes.
+    static IN_PROCESS: Mutex<()> = Mutex::new(());
+
+    /// A registry that nobody else reads or changes until this is dropped.
+    pub struct Locked {
+        path: PathBuf,
+        // Released in this order.
+        _file: File,
+        _in_process: MutexGuard<'static, ()>,
+    }
+
+    /// Locks the registry at `path`, waiting for whoever holds it. Blocking:
+    /// the holder may be waiting for the runtime (see `off_runtime`).
+    pub fn lock(path: &Path) -> Result<Locked, String> {
+        let in_process = IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
+        let file = lock_file(&path.with_extension("lock"))
+            .map_err(|e| format!("lock {}: {e}", path.display()))?;
+        Ok(Locked {
+            path: path.to_path_buf(),
+            _file: file,
+            _in_process: in_process,
         })
-        .unwrap_or_default()
+    }
+
+    /// The registry itself is replaced on every write, so the lock is on a
+    /// file next to it that stays. The kernel drops the lock with its holder.
+    fn lock_file(path: &Path) -> io::Result<File> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            // Only its owner can open it, and so hold it.
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)?;
+        loop {
+            match file.lock() {
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                locked => return locked.map(|()| file),
+            }
+        }
+    }
+
+    impl Locked {
+        /// The recorded binds. A registry that cannot be read is an error,
+        /// not an empty one: writing it back would lose what it holds.
+        pub fn read(&self) -> Result<Vec<PathBuf>, String> {
+            match std::fs::read(&self.path) {
+                Ok(text) => Ok(text
+                    .split(|b| *b == b'\n')
+                    .filter(|line| !line.is_empty())
+                    .map(|line| PathBuf::from(OsStr::from_bytes(line)))
+                    .collect()),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+                Err(e) => Err(format!("read {}: {e}", self.path.display())),
+            }
+        }
+
+        pub fn contains(&self, target: &Path) -> Result<bool, String> {
+            Ok(self.read()?.iter().any(|p| p == target))
+        }
+
+        /// Adds `target`, once.
+        pub fn record(&mut self, target: &Path) -> Result<(), String> {
+            let mut all = self.read()?;
+            if all.iter().any(|p| p == target) {
+                return Ok(());
+            }
+            all.push(target.to_path_buf());
+            self.write(&all)
+        }
+
+        /// Removes `target`; fine when it is not there.
+        pub fn forget(&mut self, target: &Path) -> Result<(), String> {
+            let mut all = self.read()?;
+            let before = all.len();
+            all.retain(|p| p != target);
+            if all.len() == before {
+                return Ok(());
+            }
+            self.write(&all)
+        }
+
+        /// Replaces the registry in one step: a crash leaves the old list or
+        /// the new one.
+        fn write(&mut self, targets: &[PathBuf]) -> Result<(), String> {
+            let mut body = Vec::new();
+            for target in targets {
+                body.extend_from_slice(target.as_os_str().as_bytes());
+                body.push(b'\n');
+            }
+            // One name is enough: only the holder of the lock writes it.
+            let tmp = self.path.with_extension("tmp");
+            let written = replace(&self.path, &tmp, &body);
+            if written.is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+            written.map_err(|e| format!("write {}: {e}", self.path.display()))
+        }
+    }
+
+    fn replace(path: &Path, tmp: &Path, body: &[u8]) -> io::Result<()> {
+        // Left by a process that died while writing.
+        match std::fs::remove_file(tmp) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(tmp)?;
+        file.write_all(body)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(tmp, path)?;
+        match path.parent() {
+            Some(dir) => File::open(dir)?.sync_all(),
+            None => Ok(()),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        const WRITERS: usize = 8;
+        const EACH: usize = 8;
+
+        /// Records `EACH` binds of its own, and undoes one more for each.
+        fn churn(registry: &Path, writer: &str) {
+            for i in 0..EACH {
+                let kept = PathBuf::from(format!("/mnt/{writer}/{i}"));
+                let undone = PathBuf::from(format!("/mnt/{writer}/{i}-undone"));
+                lock(registry).unwrap().record(&undone).unwrap();
+                lock(registry).unwrap().record(&kept).unwrap();
+                lock(registry).unwrap().forget(&undone).unwrap();
+            }
+        }
+
+        fn assert_all_kept(registry: &Path) {
+            let mut found = lock(registry).unwrap().read().unwrap();
+            found.sort();
+            let mut expected: Vec<PathBuf> = (0..WRITERS)
+                .flat_map(|w| (0..EACH).map(move |i| format!("/mnt/{w}/{i}").into()))
+                .collect();
+            expected.sort();
+            assert_eq!(found, expected);
+        }
+
+        #[test]
+        fn concurrent_threads_lose_no_bind() {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = dir.path().join("run/volume-binds");
+            std::thread::scope(|scope| {
+                for writer in 0..WRITERS {
+                    let registry = &registry;
+                    scope.spawn(move || churn(registry, &writer.to_string()));
+                }
+            });
+            assert_all_kept(&registry);
+        }
+
+        const CHILD_REGISTRY: &str = "CUA_TEST_BIND_REGISTRY";
+        const CHILD_WRITER: &str = "CUA_TEST_BIND_WRITER";
+
+        /// Runs this test again in several processes, which share only the
+        /// file lock.
+        #[test]
+        fn concurrent_processes_lose_no_bind() {
+            if let Some(registry) = std::env::var_os(CHILD_REGISTRY) {
+                churn(Path::new(&registry), &std::env::var(CHILD_WRITER).unwrap());
+                return;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let registry = dir.path().join("volume-binds");
+            let name = std::thread::current().name().unwrap().to_string();
+            let children: Vec<_> = (0..WRITERS)
+                .map(|writer| {
+                    std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", &name])
+                        .env(CHILD_REGISTRY, &registry)
+                        .env(CHILD_WRITER, writer.to_string())
+                        .stdout(std::process::Stdio::null())
+                        .spawn()
+                        .unwrap()
+                })
+                .collect();
+            for mut child in children {
+                assert!(child.wait().unwrap().success());
+            }
+            assert_all_kept(&registry);
+        }
+
+        #[test]
+        fn the_lock_is_held_until_dropped() {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = dir.path().join("volume-binds");
+            let held = lock(&registry).unwrap();
+            let other = File::open(registry.with_extension("lock")).unwrap();
+            assert!(other.try_lock().is_err());
+            drop(held);
+            other.try_lock().unwrap();
+        }
+
+        #[test]
+        fn a_bind_is_recorded_once_and_forgotten() {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = dir.path().join("volume-binds");
+            // Left by a process that died while writing.
+            std::fs::write(registry.with_extension("tmp"), b"/torn").unwrap();
+            let mut locked = lock(&registry).unwrap();
+            let (a, b) = (Path::new("/mnt/a b"), Path::new("/mnt/b"));
+            assert!(!locked.contains(a).unwrap());
+            for target in [a, b, a] {
+                locked.record(target).unwrap();
+            }
+            assert_eq!(locked.read().unwrap(), [a, b]);
+            assert_eq!(std::fs::read(&registry).unwrap(), b"/mnt/a b\n/mnt/b\n");
+            assert!(!registry.with_extension("tmp").exists());
+            locked.forget(a).unwrap();
+            locked.forget(a).unwrap();
+            assert!(!locked.contains(a).unwrap());
+            assert_eq!(locked.read().unwrap(), [b]);
+        }
+
+        #[test]
+        fn an_unreadable_registry_is_not_taken_for_an_empty_one() {
+            let dir = tempfile::tempdir().unwrap();
+            let registry = dir.path().join("volume-binds");
+            std::fs::create_dir(&registry).unwrap();
+            let mut locked = lock(&registry).unwrap();
+            assert!(locked.read().is_err());
+            assert!(locked.record(Path::new("/mnt/a")).is_err());
+            assert!(registry.is_dir());
+        }
+    }
 }
 
-fn registry_write(targets: &[PathBuf]) {
-    if let Some(dir) = Path::new(BIND_REGISTRY).parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let body: String = targets
-        .iter()
-        .map(|t| format!("{}\n", t.display()))
-        .collect();
-    let _ = std::fs::write(BIND_REGISTRY, body);
+fn lock_registry() -> Result<bind_registry::Locked, String> {
+    bind_registry::lock(Path::new(BIND_REGISTRY))
 }
 
 /// Binds the open folder `source` at `target` (read-only when asked) and
@@ -369,38 +605,58 @@ fn bind(
     allow: impl FnOnce(&Walk) -> Result<(), String>,
 ) -> Result<(), String> {
     // A second bind at the same place replaces the first.
-    if registry_read().iter().any(|p| p == target) {
-        unbind(target)?;
+    let mut registry = lock_registry()?;
+    if registry.contains(target)? {
+        unbind_locked(&mut registry, target)?;
     }
     let walk = mountpoint::walk(target)?;
     allow(&walk)?;
     let at = walk.create(owner)?;
     mountpoint::bind(source, &at, read_only)
         .map_err(|e| format!("bind at {}: {e}", target.display()))?;
-    let mut all = registry_read();
-    all.push(target.to_path_buf());
-    registry_write(&all);
-    Ok(())
+    // A bind that is not recorded would never be undone.
+    registry.record(target).inspect_err(|_| {
+        let _ = mountpoint::unmount(target);
+    })
 }
 
 /// Undoes the bind at `target` (lazily, so a busy folder lets go at once);
 /// fine when there is none.
 fn unbind(target: &Path) -> Result<(), String> {
+    unbind_locked(&mut lock_registry()?, target)
+}
+
+/// [`unbind`], only when the bind is one that was recorded.
+fn unbind_recorded(target: &Path) -> Result<(), String> {
+    let mut registry = lock_registry()?;
+    if registry.contains(target)? {
+        unbind_locked(&mut registry, target)?;
+    }
+    Ok(())
+}
+
+fn unbind_locked(registry: &mut bind_registry::Locked, target: &Path) -> Result<(), String> {
     let undone = mountpoint::unmount(target).map_err(|e| format!("unbind {e}"));
-    let rest: Vec<PathBuf> = registry_read()
-        .into_iter()
-        .filter(|p| p != target)
-        .collect();
-    registry_write(&rest);
-    undone
+    let forgotten = registry.forget(target);
+    undone.and(forgotten)
 }
 
 /// Undoes every recorded bind.
-fn unbind_all() {
-    for t in registry_read() {
-        let _ = unbind(&t);
+fn unbind_all() -> Result<(), String> {
+    let mut registry = lock_registry()?;
+    for target in registry.read()? {
+        if let Err(e) = unbind_locked(&mut registry, &target) {
+            eprintln!("volume binds: {e}");
+        }
     }
-    registry_write(&[]);
+    Ok(())
+}
+
+/// [`unbind_all`] on the way to an unmount, which goes ahead regardless.
+async fn release_binds() {
+    if let Err(e) = off_runtime(unbind_all).await {
+        eprintln!("volume binds: {e}");
+    }
 }
 
 /// Opens the folder `volume-bind` was asked to bind.
@@ -422,8 +678,7 @@ pub fn run_bind(args: VolumeBindArgs) -> i32 {
         _ => None,
     };
     let result = if args.clear {
-        unbind_all();
-        Ok(())
+        unbind_all()
     } else {
         match (&args.target, &args.source) {
             (Some(t), _) if args.unbind => unbind(t),
@@ -675,7 +930,7 @@ async fn handle(
                                 .await
                                 .is_some_and(|slot| slot.is_ready())
                             {
-                                unbind_all();
+                                release_binds().await;
                             }
                         });
                         m.insert(
@@ -709,39 +964,24 @@ async fn handle(
             },
             "unbind" => {
                 // Only what a bind of this helper recorded.
-                if registry_read().contains(&req.path) {
-                    let path = req.path.clone();
-                    match tokio::task::spawn_blocking(move || unbind(&path)).await {
-                        Ok(Ok(())) => HelperReply {
-                            ok: true,
-                            ..Default::default()
-                        },
-                        Ok(Err(e)) => HelperReply {
-                            ok: false,
-                            error: e,
-                        },
-                        Err(e) => HelperReply {
-                            ok: false,
-                            error: e.to_string(),
-                        },
-                    }
-                } else {
-                    HelperReply {
+                match off_runtime(move || unbind_recorded(&req.path)).await {
+                    Ok(()) => HelperReply {
                         ok: true,
                         ..Default::default()
-                    }
+                    },
+                    Err(error) => HelperReply { ok: false, error },
                 }
             }
-            "unbind_all" => {
-                let _ = tokio::task::spawn_blocking(unbind_all).await;
-                HelperReply {
+            "unbind_all" => match off_runtime(unbind_all).await {
+                Ok(()) => HelperReply {
                     ok: true,
                     ..Default::default()
-                }
-            }
+                },
+                Err(error) => HelperReply { ok: false, error },
+            },
             "unmount" => {
                 // The binds of the volume go first: they would hold it busy.
-                let _ = tokio::task::spawn_blocking(unbind_all).await;
+                release_binds().await;
                 let entry = mounts.lock().await.remove(&req.path);
                 match entry {
                     Some(slot) => {
@@ -817,7 +1057,7 @@ pub async fn run_helper(args: VolumeHelperArgs) -> i32 {
         }
     }
     // Unmount everything on the way out, binds first.
-    unbind_all();
+    release_binds().await;
     let all: Vec<_> = mounts.lock().await.drain().collect();
     for (_, slot) in all {
         stop_slot(slot, Duration::from_secs(15)).await;

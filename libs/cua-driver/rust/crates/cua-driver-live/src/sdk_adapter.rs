@@ -246,13 +246,9 @@ impl SdkAdapter {
         {
             return false;
         }
-        let internal = format!("{}{session}", self.runtime_prefix);
-        let owner = format!(
-            "{}{}",
-            self.runtime_prefix,
-            transport_session.unwrap_or(session)
-        );
-        !cua_driver_core::session::recreates_on_next_call(&internal, &owner)
+        !self
+            .driver
+            .local_recreates_on_next_call(session, transport_session)
     }
 
     pub fn mark_all_sessions_ended(&self) {
@@ -261,6 +257,11 @@ impl SdkAdapter {
         for session in known {
             sessions.mark_ended(&session);
         }
+    }
+
+    pub async fn revoke_session(&self, label: &str) -> Result<usize, String> {
+        let _lifecycle = self.session_lifecycle.lock().await;
+        self.driver.local_revoke_session(label)
     }
 
     pub async fn revoke_all_sessions(&self) -> usize {

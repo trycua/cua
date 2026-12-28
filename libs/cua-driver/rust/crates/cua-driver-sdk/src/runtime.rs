@@ -23,6 +23,7 @@ impl RuntimeSession {
         if let Some(refusal) = self.runtime.permissions_pending_refusal() {
             return Some(refusal);
         }
+        self.runtime.surface.ensure_idle_sweep();
         self.session.invoke(name, args).await
     }
 }
@@ -217,6 +218,7 @@ impl DriverRuntime {
         if let Some(refusal) = self.permissions_pending_refusal() {
             return Some(refusal);
         }
+        self.surface.ensure_idle_sweep();
         let observed = self.observer.as_ref().map(|o| {
             let adapters = cua_driver_core::wire::enforcement_adapter_inventory_json();
             let ids = adapters

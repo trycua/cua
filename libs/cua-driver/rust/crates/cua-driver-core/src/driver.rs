@@ -374,6 +374,7 @@ impl<Os: Backend> Session<Os> {
             release(id)
         }
         failures.extend(session::cleanup(id));
+        session::untrack(self);
 
         let mut state = self.life.state.lock().unwrap();
         state.failures = failures;
@@ -487,12 +488,10 @@ impl<Os: Backend> Session<Os> {
             internal_view: cmd.internal_view,
             bundle: bundle.as_deref(),
         };
-        let decision = self.restrictions.check(name, a, &facts);
-        if decision == Decision::Deny {
-            return Err(Refusal::Denied(format!(
-                "tool '{name}' is outside the configured restrictions or capability manifest"
-            )));
-        }
+        let decision = self
+            .restrictions
+            .check_under(&self.driver.restrictions, name, a, &facts)
+            .map_err(Refusal::Denied)?;
         if name == "browser_cdp" && self.restrictions.bounded() {
             let scope =
                 crate::browser::tab_scope(self.id(), self.driver.browser.as_ref().unwrap(), a)

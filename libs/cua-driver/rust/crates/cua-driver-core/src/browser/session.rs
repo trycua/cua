@@ -749,7 +749,7 @@ impl BrowserEngine {
                 process: process.as_ref(),
                 ..Default::default()
             },
-        ) == Decision::Allow
+        ) == Ok(Decision::Allow)
     }
 
     /// Whether the runtime lets this session use a person's own profile.

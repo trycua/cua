@@ -193,19 +193,24 @@ type Index = HashMap<String, Weak<dyn Bound>>;
 static LIVE: LazyLock<Mutex<Index>> = LazyLock::new(Default::default);
 pub(crate) fn track(session: &Arc<dyn Bound>) {
     let id = &session.life().id;
-    let mut index = LIVE.lock().unwrap();
-    index.retain(|_, s| s.strong_count() > 0);
-    index.insert(id.clone(), Arc::downgrade(session));
+    LIVE.lock()
+        .unwrap()
+        .insert(id.clone(), Arc::downgrade(session));
 }
-pub fn recreates_on_next_call(id: &str, owner: &str) -> bool {
-    find(id).is_some_and(|s| {
-        s.life().finished()
-            && match s.life().reason() {
-                SessionEndReason::IdleTimeout => s.life().owner == owner,
-                SessionEndReason::ProcessExit => s.life().owner != owner,
-                _ => false,
-            }
-    })
+/// The last strong reference may be in Drop. Compare allocation identities
+/// without upgrading a weak pointer or removing a replacement session.
+pub(crate) fn untrack(session: &dyn Bound) {
+    let mut index = LIVE.lock().unwrap();
+    let id = &session.life().id;
+    if index
+        .get(id)
+        .is_some_and(|entry| std::ptr::addr_eq(entry.as_ptr(), session))
+    {
+        index.remove(id);
+        if index.is_empty() {
+            *index = Index::new();
+        }
+    }
 }
 fn find(id: &str) -> Option<Arc<dyn Bound>> {
     LIVE.lock().unwrap().get(id)?.upgrade()
@@ -305,7 +310,13 @@ pub fn revoke_sessions_with_prefix(prefix: &str) -> usize {
         .count()
 }
 pub fn release_process_state_for_shutdown() {
-    revoke_sessions_with_prefix("");
+    // Release the index lock before running any teardown hooks.
+    let index = std::mem::take(&mut *LIVE.lock().unwrap());
+    for entry in index.into_values() {
+        if let Some(session) = entry.upgrade() {
+            session.end(SessionEndReason::ProcessExit);
+        }
+    }
 }
 
 /// Retain an admitted native operation across cancellation of its async caller.
@@ -331,4 +342,62 @@ pub fn evict_idle_with_prefix(ttl: Duration, prefix: &str) -> Vec<String> {
             s.life().closed().then(|| s.life().id.clone())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::Wire;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn only_administrative_revocation_crosses_transport_ownership() {
+        let mut wire = Wire::new();
+        wire.register_session_tools();
+        let call = |tool, label: &str, owner| {
+            wire.invoke_transport(tool, json!({"session":label}), Some(owner))
+        };
+        for label in ["work", "work-2"] {
+            assert_ne!(
+                call("start_session", label, "cli-a").await.is_error,
+                Some(true)
+            );
+        }
+        let foreign = call("get_session", "work", "cli-b").await;
+        let missing = call("get_session", "absent", "cli-b").await;
+        assert_eq!(foreign.is_error, Some(true));
+        assert_eq!(foreign.structured_content, missing.structured_content);
+        assert_eq!(
+            call("end_session", "work", "cli-b").await.is_error,
+            Some(true)
+        );
+
+        let id = wire.runtime_session_key("work");
+        let retained = find(&id).unwrap();
+        assert_eq!(wire.revoke_session("work"), Ok(1));
+        assert_eq!(wire.revoke_session("work"), Ok(0));
+        assert!(retained.life().finished());
+        assert!(!LIVE.lock().unwrap().contains_key(&id));
+        let second = wire.runtime_session_key("work-2");
+        assert!(has_session_activity(&second));
+        wire.drain().await;
+        assert!(!LIVE.lock().unwrap().contains_key(&second));
+    }
+
+    #[tokio::test]
+    async fn idle_revival_is_local_and_dropping_the_wire_releases_the_index() {
+        let mut wire = Wire::new();
+        wire.register_session_tools();
+        let start = || wire.invoke_transport("start_session", json!({"session":"idle"}), Some("a"));
+        let id = wire.runtime_session_key("idle");
+        start().await;
+        assert_eq!(wire.sweep(Duration::ZERO), std::slice::from_ref(&id));
+        assert!(!LIVE.lock().unwrap().contains_key(&id));
+        assert!(wire.recreates_on_next_call("idle", Some("a")));
+        assert!(!wire.recreates_on_next_call("idle", Some("b")));
+        start().await;
+        assert!(has_session_activity(&id));
+        drop(wire);
+        assert!(!LIVE.lock().unwrap().contains_key(&id));
+    }
 }

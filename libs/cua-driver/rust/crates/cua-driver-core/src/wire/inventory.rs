@@ -10,8 +10,8 @@ static ADAPTERS: LazyLock<Value> = LazyLock::new(|| {
 pub fn enforcement_adapter_inventory_json() -> Value {
     ADAPTERS.clone()
 }
-pub fn risk_metadata_json(tool: &str) -> Value {
-    let class = match tool {
+pub(crate) fn reviewed_class(tool: &str) -> Option<&'static str> {
+    Some(match tool {
         "get_config"
         | "get_session"
         | "list_sessions"
@@ -53,8 +53,11 @@ pub fn risk_metadata_json(tool: &str) -> Value {
         "create_space" | "fork_space" | "delete_space" | "stop_space" | "start_space"
         | "space_bash" | "share_tcp_port" | "stop_tcp_share" | "get_desktop_state"
         | "get_window_state" | "kill_app" | "stop_recording" => "r3",
-        _ => "unclassified",
-    };
+        _ => return None,
+    })
+}
+pub fn risk_metadata_json(tool: &str) -> Value {
+    let class = reviewed_class(tool).unwrap_or("unclassified");
     let active = ADAPTERS.as_array().unwrap().iter().any(|a| {
         a["state"] == "active"
             && a["operations"]

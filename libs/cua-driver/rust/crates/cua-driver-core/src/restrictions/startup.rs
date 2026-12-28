@@ -108,8 +108,13 @@ fn load_policy(key: &str) -> Layer {
                     path.display()
                 ));
             }
-            let source = std::fs::read_to_string(path)
-                .map_err(|e| format!("read policy {}: {e}", path.display()))?;
+            let source = std::fs::read_to_string(path).map_err(|e| match e.kind() {
+                std::io::ErrorKind::NotFound => format!(
+                    "configured permission policy path does not exist: {}",
+                    path.display()
+                ),
+                _ => format!("read policy {}: {e}", path.display()),
+            })?;
             Restrictions::parse(&source)
                 .map(Arc::new)
                 .map_err(|e| format!("invalid policy {}: {e}", path.display()))
@@ -156,10 +161,20 @@ pub fn configured_capability_manifest() -> Layer {
     .clone()
 }
 pub fn validate_configured_policy() -> anyhow::Result<()> {
-    configured_policy()
-        .and_then(|_| configured_managed_policy())
-        .map_err(anyhow::Error::msg)?;
-    Ok(())
+    base_policy().map(|_| ()).map_err(anyhow::Error::msg)
+}
+fn base_policy() -> Result<&'static Restrictions, String> {
+    static BASE: OnceLock<Result<Restrictions, String>> = OnceLock::new();
+    BASE.get_or_init(|| {
+        Ok([configured_managed_policy()?, configured_policy()?]
+            .into_iter()
+            .flatten()
+            .fold(Restrictions::default(), |base, layer| {
+                base.intersect(&layer)
+            }))
+    })
+    .as_ref()
+    .map_err(Clone::clone)
 }
 pub fn configured_restrictions() -> Result<Restrictions, String> {
     let mode = configured_permission_mode()?;
@@ -167,30 +182,24 @@ pub fn configured_restrictions() -> Result<Restrictions, String> {
     if manifest.is_none() && mode == PermissionMode::Bounded {
         return Err(PermissionModeError::MissingCapabilityManifest.to_string());
     }
-    if let Some(m) = &manifest {
-        m.validate_for_mode(mode)?
+    let base = base_policy()?;
+    if let Some(m) = manifest {
+        m.validate_for_mode(mode)?;
+        Ok(base.intersect(&m))
+    } else {
+        Ok(base.clone())
     }
-    Ok(
-        [configured_managed_policy()?, configured_policy()?, manifest]
-            .into_iter()
-            .flatten()
-            .fold(Restrictions::default(), |base, r| base.intersect(&r)),
-    )
 }
 pub fn validate_startup_authorization() -> anyhow::Result<()> {
     configured_restrictions().map_err(anyhow::Error::msg)?;
     Ok(())
 }
 pub fn check_policy(tool: &str, args: &Value) -> Result<(), String> {
-    for layer in [configured_managed_policy()?, configured_policy()?]
-        .into_iter()
-        .flatten()
-    {
-        if layer.decision(tool, args) == Decision::Deny {
-            return Err(format!("tool '{tool}' denied by policy"));
-        }
-    }
-    Ok(())
+    // A custom MCP provider need not use the native session pipeline.
+    // Apply the built-in catalog even when no policy files are configured.
+    base_policy()?
+        .check(tool, args, &Evidence::default())
+        .map(|_| ())
 }
 pub fn authorize_tool_call(tool: &str, args: &Value) -> Result<(), String> {
     check_policy(tool, args)?;

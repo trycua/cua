@@ -177,10 +177,9 @@ pub(super) async fn revoke(sdk: &SdkAdapter, args: &Value) -> Result<Value, Stri
         (false, Some(_), None) if !browsers.is_null() => {
             Err("revoke_authorization does not accept browsers with session".to_owned())
         }
-        (false, Some(session), None) => {
-            sdk.end_session(session).await?;
-            Ok(json!({"revoked": 1, "scope": "session"}))
-        }
+        (false, Some(session), None) => Ok(json!({
+            "revoked": sdk.revoke_session(session).await?, "scope": "session"
+        })),
         (false, None, Some(grant)) => {
             let browsers = match browsers {
                 Value::Null => None,

@@ -64,6 +64,43 @@ fn failure(code: &str, reason: &str) -> ToolResult {
     ToolResult::error(reason).with_structured(json!({"code":code}))
 }
 impl Wire {
+    /// A closed session's revival rules belong to its runtime. The process
+    /// index can forget it as soon as cleanup finishes.
+    pub fn recreates_on_next_call(&self, label: &str, transport: Option<&str>) -> bool {
+        let owner = self.runtime_session_key(transport.unwrap_or(label));
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(&self.runtime_session_key(label))
+            .is_some_and(|s| {
+                s.life().finished()
+                    && match s.life().reason() {
+                        SessionEndReason::IdleTimeout => s.life().owner == owner,
+                        SessionEndReason::ProcessExit => s.life().owner != owner,
+                        _ => false,
+                    }
+            })
+    }
+
+    /// Deny-only daemon control. Pin the exact session before releasing the
+    /// map lock so a concurrent restart cannot redirect this revocation.
+    pub fn revoke_session(&self, label: &str) -> Result<usize, String> {
+        let target = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&self.runtime_session_key(label))
+            .cloned();
+        let Some(session) = target.filter(|s| !s.life().finished()) else {
+            return Ok(0);
+        };
+        session.end(SessionEndReason::Explicit);
+        if !session.life().finished() || !session.life().failures().is_empty() {
+            return Err(format!("Session '{label}' cleanup is incomplete"));
+        }
+        Ok(1)
+    }
+
     pub async fn invoke(&self, name: &str, args: Value) -> ToolResult {
         self.route(name, args, None, Pixels::Screenshot, false, None)
             .await
@@ -169,7 +206,12 @@ impl Wire {
             if !self.is_running() {
                 return transport_closed_refusal();
             }
-            let existing = map.get(&id);
+            // A lookup must not reveal whether another transport owns this label.
+            let existing = map.get(&id).filter(|s| {
+                name != "get_session"
+                    || delegated.is_some()
+                    || (!s.life().delegated() && s.life().owner == owner)
+            });
             if let Some(binding) = delegated {
                 if binding.life().closed()
                     || binding.life().expired()

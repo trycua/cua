@@ -143,14 +143,10 @@ impl<B: Backend> Session<B> {
             coerce_string_scalars(&def.input_schema, &mut args);
         }
         normalize_delivery_mode_args(def, &mut args);
-        if name == "browser_prepare"
-            && self.restrictions.bounded()
-            && self.restrictions.decision(name, &args) == crate::restrictions::Decision::Deny
-        {
-            return Err(protected_refusal(
-                "permission_denied",
-                "outside capability manifest",
-            ));
+        if name == "browser_prepare" && self.restrictions.bounded() {
+            self.restrictions
+                .check(name, &args, &Default::default())
+                .map_err(|message| protected_refusal("permission_denied", &message))?;
         }
 
         if let Some(arg) = unknown_argument(def, &args) {

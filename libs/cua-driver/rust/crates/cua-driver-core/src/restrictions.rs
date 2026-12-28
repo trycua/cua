@@ -149,12 +149,58 @@ impl Restrictions {
     }
     pub fn decision(&self, tool: &str, args: &Value) -> Decision {
         self.check(tool, args, &Evidence::default())
+            .unwrap_or(Decision::Deny)
     }
-    pub(crate) fn check(&self, tool: &str, args: &Value, facts: &Evidence) -> Decision {
-        use Decision::*;
-        if self.disabled_tools.contains(tool) {
-            return Deny;
+    pub(crate) fn check(
+        &self,
+        tool: &str,
+        args: &Value,
+        facts: &Evidence,
+    ) -> Result<Decision, String> {
+        self.check_under(self, tool, args, facts)
+    }
+    /// Registration alone is not authority. Only a named, matching allow
+    /// in the driver's policy can admit an extension to the reviewed catalog.
+    fn allows_extension(&self, tool: &str, args: &Value) -> bool {
+        self.rules.iter().any(|r| match r {
+            Rule::Tool {
+                tool: name,
+                decision: Decision::Allow,
+                constraints,
+            } => {
+                name == tool
+                    && name != "*"
+                    && constraints.iter().all(|(k, c)| c.matches(args.get(k)))
+            }
+            Rule::Layer(r) => r.allows_extension(tool, args),
+            _ => false,
+        })
+    }
+    pub(crate) fn check_under(
+        &self,
+        base: &Self,
+        tool: &str,
+        args: &Value,
+        facts: &Evidence,
+    ) -> Result<Decision, String> {
+        if crate::wire::reviewed_class(tool).is_none() && !base.allows_extension(tool, args) {
+            return Err(format!("Permission denied: unreviewed tool '{tool}'"));
         }
+        self.evaluate(tool, args, facts)
+    }
+    /// Preserve the reason from the denying document, including in a
+    /// driver/session intersection. Never re-run resource checks for diagnostics.
+    fn evaluate(&self, tool: &str, args: &Value, facts: &Evidence) -> Result<Decision, String> {
+        use Decision::*;
+        let denial = |explicit| {
+            if !self.rules.iter().any(|r| matches!(r, Rule::Manifest(_))) {
+                format!("Permission denied: tool '{tool}' denied by policy")
+            } else if explicit {
+                format!("capability manifest denies tool '{tool}'")
+            } else {
+                format!("tool '{tool}' is outside the capability manifest")
+            }
+        };
         let foreground = tool == "bring_to_front" || args["delivery_mode"] == "foreground";
         if (self.delivery == DeliveryPolicy::BackgroundOnly && foreground)
             || (self.delivery == DeliveryPolicy::ForegroundOnly
@@ -162,8 +208,9 @@ impl Restrictions {
                 && (args.get("delivery_mode").is_some()
                     || crate::lanes::is_physical_desktop_action(tool)))
         {
-            return Deny;
+            return Err(denial(false));
         }
+        let disabled = self.disabled_tools.contains(tool);
         let mut matched = None;
         let mut ceiling = Allow;
         let mut grouped = false;
@@ -176,21 +223,34 @@ impl Restrictions {
                 } if (name == tool || name == "*")
                     && constraints.iter().all(|(k, c)| c.matches(args.get(k))) =>
                 {
+                    if *decision == Deny {
+                        return Err(denial(true));
+                    }
                     matched = Some(matched.unwrap_or(Allow).max(*decision))
                 }
                 Rule::Layer(layer) => {
                     grouped = true;
-                    ceiling = ceiling.max(layer.check(tool, args, facts));
+                    ceiling = ceiling.max(layer.evaluate(tool, args, facts)?);
                 }
-                Rule::Manifest(m) if !m.permits(tool, args, facts) => return Deny,
+                Rule::Manifest(m) if !disabled && !m.permits(tool, args, facts) => {
+                    return Err(denial(false))
+                }
                 _ => {}
             }
         }
-        ceiling.max(matched.unwrap_or(if grouped {
+        if disabled {
+            return Err(denial(true));
+        }
+        let decision = ceiling.max(matched.unwrap_or(if grouped {
             Allow
         } else {
             self.default_decision
-        }))
+        }));
+        if decision == Deny {
+            Err(denial(false))
+        } else {
+            Ok(decision)
+        }
     }
     pub fn listable(&self, tool: &str) -> bool {
         !self.disabled_tools.contains(tool)
@@ -246,6 +306,15 @@ impl Restrictions {
             .any(|m| m.expires.is_some_and(|end| now_unix_ms() >= end))
     }
     pub fn validate_for_mode(&self, mode: PermissionMode) -> Result<(), String> {
+        if mode == PermissionMode::Bounded
+            && self
+                .manifests()
+                .any(|m| m.expires.is_none() || m.idle.is_none())
+        {
+            return Err(
+                "bounded mode requires capability manifest expires_after and idle_timeout".into(),
+            );
+        }
         if self.is_expired() {
             return Err("capability manifest expired".into());
         }
@@ -346,6 +415,52 @@ impl Restrictions {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[tokio::test]
+    async fn an_unreviewed_handler_requires_an_explicit_driver_allow() {
+        use crate::{
+            protocol::ToolResult,
+            wire::{ToolDef, Wire},
+        };
+        let args = json!({"text":"hi"});
+        let explicit = Restrictions::parse("allow: [echo]").unwrap();
+        let base = Restrictions::default();
+        assert_eq!(base.decision("echo", &args), Decision::Deny);
+        assert!(base
+            .intersect(&explicit)
+            .check_under(&base, "echo", &args, &Evidence::default())
+            .is_err());
+        for policy in [None, Some("allow: ['*']"), Some("allow: [echo]")] {
+            let mut wire = Wire::new();
+            if let Some(policy) = policy {
+                wire.narrow(&Restrictions::parse(policy).unwrap());
+            }
+            wire.register_handler(
+                ToolDef {
+                    name: "echo".into(),
+                    description: String::new(),
+                    input_schema: json!({"type":"object","properties":{"text":{"type":"string"}}}),
+                    read_only: true,
+                    destructive: false,
+                    idempotent: true,
+                    open_world: false,
+                },
+                move |_| async move {
+                    assert_eq!(policy, Some("allow: [echo]"), "unreviewed handler ran");
+                    ToolResult::text("ok")
+                },
+            );
+            let result = wire.invoke("echo", args.clone()).await;
+            if policy == Some("allow: [echo]") {
+                assert_ne!(result.is_error, Some(true), "{result:?}");
+            } else {
+                assert_eq!(result.is_error, Some(true));
+                assert_eq!(
+                    result.structured_content.unwrap()["refusal"]["code"],
+                    "permission_denied"
+                );
+            }
+        }
+    }
     #[test]
     fn every_intersection_respects_both_policies() {
         use Decision::*;

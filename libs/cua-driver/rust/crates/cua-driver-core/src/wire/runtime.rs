@@ -152,7 +152,6 @@ impl Services {
         self.defs.extend(crate::recording::tools::definitions())
     }
     pub fn register_session_tools(&mut self) {
-        self.describe(crate::batch_tools::def());
         for name in [
             "start_session",
             "get_session",
@@ -161,6 +160,7 @@ impl Services {
         ] {
             self.contract(name)
         }
+        self.describe(crate::batch_tools::def());
     }
     pub fn register_perception_tool(&mut self, client: impl Into<PerceptionClientHandle>) {
         self.contract("parse_visual_regions");
@@ -259,6 +259,7 @@ pub struct Wire {
     pub mode: PermissionMode,
     pub ceiling: Option<SessionModeCeiling>,
     running: AtomicBool,
+    sweeper: std::sync::OnceLock<tokio::task::AbortHandle>,
 }
 impl Deref for Wire {
     type Target = Services;
@@ -305,26 +306,39 @@ impl Wire {
     }
     pub fn shared(self) -> Arc<Self> {
         let wire = Arc::new(self);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let weak = Arc::downgrade(&wire);
+        wire.ensure_idle_sweep();
+        wire
+    }
+    /// The daemon constructs its SDK before starting Tokio. In that case
+    /// attach the sweep to the runtime serving the first request.
+    pub fn ensure_idle_sweep(self: &Arc<Self>) {
+        if self.sweeper.get().is_some() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.sweeper.get_or_init(|| {
+            let weak = Arc::downgrade(self);
             let ttl = std::env::var("CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .filter(|v| *v > 0)
                 .map(std::time::Duration::from_secs)
                 .unwrap_or(session::DEFAULT_SESSION_IDLE_TTL);
-            handle.spawn(async move {
-                loop {
-                    tokio::time::sleep(ttl.min(std::time::Duration::from_secs(30))).await;
-                    let Some(wire) = weak.upgrade() else { break };
-                    if !wire.is_running() {
-                        break;
+            handle
+                .spawn(async move {
+                    loop {
+                        tokio::time::sleep(ttl.min(std::time::Duration::from_secs(30))).await;
+                        let Some(wire) = weak.upgrade() else { break };
+                        if !wire.is_running() {
+                            break;
+                        }
+                        wire.sweep(ttl);
                     }
-                    wire.sweep(ttl);
-                }
-            });
-        }
-        wire
+                })
+                .abort_handle()
+        });
     }
     pub fn runtime_session_key(&self, label: &str) -> String {
         format!("{}{label}", self.prefix)
@@ -359,6 +373,7 @@ impl Wire {
             mode: restrictions::configured_permission_mode().unwrap_or(PermissionMode::Standard),
             ceiling: None,
             running: AtomicBool::new(true),
+            sweeper: Default::default(),
         }
     }
     pub fn install_desktop<B: Desktop>(&mut self, os: B, clipboard: Arc<dyn ClipboardBackend>) {
@@ -407,8 +422,14 @@ impl Wire {
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }
-    pub async fn drain(&self) {
+    fn stop_admission(&self) {
         self.running.store(false, Ordering::Release);
+        if let Some(task) = self.sweeper.get() {
+            task.abort();
+        }
+    }
+    pub async fn drain(&self) {
+        self.stop_admission();
         let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
         for s in &sessions {
             s.end(session::SessionEndReason::ProcessExit)
@@ -420,7 +441,7 @@ impl Wire {
         crate::observations::retire_runtime_scope(&self.instance);
     }
     pub fn shutdown(&self) {
-        self.running.store(false, Ordering::Release);
+        self.stop_admission();
         let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
         for s in sessions.into_values() {
             s.end(session::SessionEndReason::ProcessExit)

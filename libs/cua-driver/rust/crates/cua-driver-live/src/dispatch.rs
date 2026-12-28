@@ -80,7 +80,11 @@ pub async fn invoke_daemon_tool(sdk: &SdkAdapter, request: DaemonRequest) -> Dae
     };
 
     if let Some(sid) = &effective_session {
-        if !is_session_lifecycle_tool(&tool_name) && sdk.is_session_ended(sid, transport_session) {
+        // Only the core lookup knows whether this caller owns a visible session.
+        if tool_name != "get_session"
+            && !is_session_lifecycle_tool(&tool_name)
+            && sdk.is_session_ended(sid, transport_session)
+        {
             // An unnamed call's lifecycle id is the transport session, which
             // is not a label the caller can pass back to start_session.
             let public_label = (transport_session != Some(sid)).then_some(sid.as_str());

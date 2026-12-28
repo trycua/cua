@@ -299,16 +299,32 @@ enum DriverBackend {
 }
 
 impl CuaDriver {
+    fn local_runtime(&self) -> Option<&runtime::DriverRuntime> {
+        match &self.backend {
+            DriverBackend::Embedded(native) => native.local_runtime(),
+            _ => None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn local_recreates_on_next_call(&self, label: &str, owner: Option<&str>) -> bool {
+        self.local_runtime()
+            .is_some_and(|runtime| runtime.recreates_on_next_call(label, owner))
+    }
+
+    /// Local operator control only. Never dispatched as a tool or forwarded to another host.
+    #[doc(hidden)]
+    pub fn local_revoke_session(&self, label: &str) -> Result<usize, String> {
+        self.local_runtime()
+            .ok_or("local driver unavailable")?
+            .revoke_session(label)
+    }
+
     /// Trusted Rust-host lookup against the embedded registry. Unlike
     /// `list_tools_json`, policy filtering does not hide registered tools.
     #[doc(hidden)]
     pub fn local_is_known_tool(&self, name: &str) -> Option<bool> {
-        match &self.backend {
-            DriverBackend::Embedded(runtime) => Some(runtime.is_known_tool(name)),
-            DriverBackend::Daemon(_)
-            | DriverBackend::PrivateWorker(_)
-            | DriverBackend::Remote(_) => None,
-        }
+        Some(self.local_runtime()?.is_known_tool(name))
     }
 
     /// Daemon-host seam for its permission gate: while awaiting, every tool

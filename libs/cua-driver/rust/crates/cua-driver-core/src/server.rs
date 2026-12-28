@@ -852,6 +852,15 @@ async fn dispatch_request(
                 // Authorization and dispatch see the integer window id a
                 // decimal-string argument names (#5617).
                 cua_driver_contract::window_id::normalize_window_id_args(&mut call.args);
+                if !provider.is_known_tool(&call.name) {
+                    return Response::ok(
+                        id,
+                        tool_error_result(
+                            format!("Unknown tool: {}", call.name),
+                            serde_json::json!({"code": "unknown_tool"}),
+                        ),
+                    );
+                }
                 if let Err(error) = authorize_tool_call(&call.name, &call.args) {
                     return Response::ok(
                         id,
@@ -861,16 +870,6 @@ async fn dispatch_request(
                                 error.to_string(),
                                 serde_json::json!({"code": "permission_denied"}),
                             ),
-                        ),
-                    );
-                }
-
-                if !provider.is_known_tool(&call.name) {
-                    return Response::ok(
-                        id,
-                        tool_error_result(
-                            format!("Unknown tool: {}", call.name),
-                            serde_json::json!({"code": "unknown_tool"}),
                         ),
                     );
                 }
@@ -1027,6 +1026,22 @@ mod dispatch_contract_tests {
                 .is_valid(structured),
             "advertised schema rejected {structured}"
         );
+    }
+
+    #[tokio::test]
+    async fn custom_providers_cannot_run_unreviewed_tools() {
+        let provider = StubProvider(Ok(serde_json::json!({"content": [], "isError": false})));
+        let result = result_of(
+            handle_request_with_transport_session(
+                call_request("echo"),
+                serde_json::json!(1),
+                &provider,
+                "grpc-test",
+            )
+            .await,
+        );
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["structuredContent"]["code"], "permission_denied");
     }
 
     /// Reverting the boundary call fails this with the bug as the message:

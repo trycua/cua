@@ -174,7 +174,7 @@ pub fn write_target(path: &Path) -> PathBuf {
 /// Nothing already at a name is opened, and a symlink there is not followed.
 /// Owner-only on Unix from the start (configs can hold secrets); Windows
 /// keeps the default ACL.
-fn create_private(base: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+pub(crate) fn create_private(base: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -305,7 +305,9 @@ pub fn sha256(bytes: &[u8]) -> String {
 }
 
 /// SHA-256 over a directory tree (relative paths and contents, sorted).
-/// `None` when `dir` is missing.
+/// `None` when `dir` is missing. A symlink counts by where it points, and
+/// what cannot be read counts by its name: a folder holding either is not
+/// the one cua installed, so it is never deleted as if it were.
 pub fn hash_dir(dir: &Path) -> Option<String> {
     if !dir.is_dir() {
         return None;
@@ -324,28 +326,43 @@ pub fn hash_dir(dir: &Path) -> Option<String> {
 }
 
 fn collect(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>, depth: usize) {
-    if depth > 16 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
+    let rel = |p: &Path, kind: &str| {
+        let rel = p
+            .strip_prefix(root)
+            .unwrap_or(p)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join("/");
+        // Never the name of a regular file: `kind` follows a NUL.
+        match kind {
+            "" => rel,
+            _ => format!("{rel}\0{kind}"),
+        }
+    };
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) if depth <= 16 => rd,
+        _ => {
+            out.push((rel(dir, "unread"), vec![]));
+            return;
+        }
     };
     for e in rd.flatten() {
         let p = e.path();
-        let Ok(ft) = e.file_type() else { continue };
-        if ft.is_dir() {
-            collect(root, &p, out, depth + 1);
-        } else if ft.is_file()
-            && let Ok(bytes) = std::fs::read(&p)
-        {
-            let rel = p
-                .strip_prefix(root)
-                .unwrap_or(&p)
-                .components()
-                .map(|c| c.as_os_str().to_string_lossy().to_string())
-                .collect::<Vec<_>>()
-                .join("/");
-            out.push((rel, bytes));
+        match e.file_type() {
+            Ok(ft) if ft.is_dir() => collect(root, &p, out, depth + 1),
+            Ok(ft) if ft.is_symlink() => {
+                let to = std::fs::read_link(&p).unwrap_or_default();
+                out.push((
+                    rel(&p, "symlink"),
+                    to.to_string_lossy().into_owned().into_bytes(),
+                ));
+            }
+            Ok(ft) if ft.is_file() => match std::fs::read(&p) {
+                Ok(bytes) => out.push((rel(&p, ""), bytes)),
+                Err(_) => out.push((rel(&p, "unread"), vec![])),
+            },
+            _ => out.push((rel(&p, "other"), vec![])),
         }
     }
 }
@@ -520,5 +537,28 @@ mod tests {
         std::fs::write(d.path().join("s/r/x.md"), "b").unwrap();
         let h2 = hash_dir(&d.path().join("s")).unwrap();
         assert_ne!(h1, h2);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod hash_tests {
+    use super::*;
+
+    /// A link the user put in a skill folder is an edit: the folder is not
+    /// deleted as unedited.
+    #[test]
+    fn a_link_in_a_folder_changes_its_hash() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("SKILL.md"), "x").unwrap();
+        let before = hash_dir(d.path());
+        let link = d.path().join("notes");
+        std::os::unix::fs::symlink("/one", &link).unwrap();
+        let one = hash_dir(d.path());
+        assert_ne!(before, one);
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("/two", &link).unwrap();
+        assert_ne!(one, hash_dir(d.path()));
+        std::fs::remove_file(&link).unwrap();
+        assert_eq!(before, hash_dir(d.path()));
     }
 }

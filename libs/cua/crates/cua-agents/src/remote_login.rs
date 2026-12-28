@@ -59,6 +59,19 @@ fn dir_expr(h: &Harness) -> String {
     format!("\"$HOME\"/{}", quote(&format!("{DIR}/{}", h.id)))
 }
 
+/// Stops the login going in `$d` and waits for it to end. Its supervisor is
+/// asked through a file and stops its own child: a process number read from a
+/// file can by now be another program's.
+///
+/// The supervisor works inside its folder by relative paths, so one that
+/// outlives the folder cannot touch the next login's. `child` is the
+/// supervisor's process number, only ever looked at.
+const STOP: &str = "\
+    if [ -s \"$d/child\" ] && [ ! -e \"$d/exit\" ]; then\n\
+    : > \"$d/stop\"; i=0\n\
+    while [ ! -e \"$d/exit\" ] && [ \"$i\" -lt 14 ] && kill -0 \"$(cat \"$d/child\")\" 2>/dev/null; do sleep 0.5; i=$((i+1)); done\n\
+    fi\n";
+
 /// The guest script that starts `h`'s own sign-in, stopping one already
 /// going. The agent's CLI must be installed (`~/.cua/bin`).
 pub fn start_script(h: &Harness) -> Option<String> {
@@ -74,17 +87,17 @@ pub fn start_script(h: &Harness) -> Option<String> {
          unset CLAUDE_CONFIG_DIR CODEX_HOME CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_API_KEY OPENAI_API_KEY\n\
          export BROWSER=true\n\
          d={d}\n\
-         [ -s \"$d/child\" ] && kill \"$(cat \"$d/child\")\" 2>/dev/null\n\
-         rm -rf \"$d\" && mkdir -p \"$d\" && : > \"$d/in\" && mkfifo \"$d/fifo\" || exit 1\n\
+         {STOP}\
+         rm -rf \"$d\" && mkdir -p \"$d\" && : > \"$d/in\" && mkfifo \"$d/fifo\" && cd \"$d\" || exit 1\n\
          nohup sh -c '\n\
-         d=\"$1\"; shift\n\
-         tail -n +1 -f \"$d/in\" > \"$d/fifo\" 2>/dev/null & t=$!\n\
-         \"$@\" < \"$d/fifo\" > \"$d/out\" 2>&1 & c=$!\n\
-         echo \"$c\" > \"$d/child\"\n\
-         ( sleep {LOGIN_WAIT_SECS}; kill \"$c\" 2>/dev/null ) > /dev/null 2>&1 & w=$!\n\
-         wait \"$c\"; echo \"$?\" > \"$d/exit\"\n\
-         kill \"$t\" \"$w\" 2>/dev/null; rm -f \"$d/in\" \"$d/fifo\"\n\
-         ' sh \"$d\" {cmd} > /dev/null 2>&1 &\n\
+         tail -n +1 -f in > fifo 2>/dev/null & t=$!\n\
+         ( cd \"$HOME\"; exec \"$@\" ) < fifo > out 2>&1 & c=$!\n\
+         ( i=0; while [ \"$i\" -lt {LOGIN_WAIT_SECS} ] && [ -e fifo ] && [ ! -e stop ]; do sleep 1; i=$((i+1)); done; \
+         kill \"$c\"; sleep 3; kill -9 \"$c\" ) > /dev/null 2>&1 & w=$!\n\
+         wait \"$c\"; r=$?\n\
+         kill \"$t\" \"$w\" 2>/dev/null; rm -f in fifo; echo \"$r\" > exit\n\
+         ' sh {cmd} > /dev/null 2>&1 &\n\
+         echo \"$!\" > child\n\
          echo started\n"
     ))
 }
@@ -101,9 +114,7 @@ pub fn code_script(h: &Harness, code: &str) -> String {
 /// The guest script that stops a login.
 pub fn cancel_script(h: &Harness) -> String {
     let d = dir_expr(h);
-    format!(
-        "d={d}\n[ -s \"$d/child\" ] && kill \"$(cat \"$d/child\")\" 2>/dev/null\nrm -rf \"$d\"\necho stopped\n"
-    )
+    format!("d={d}\n{STOP}rm -rf \"$d\"\necho stopped\n")
 }
 
 /// The guest script that reports: whether the agent's own login files are
@@ -532,5 +543,110 @@ mod tests {
             sh(&cancel_script(h));
             assert_eq!(state(), LoginState::NotSignedIn, "{id} after cancel");
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stop_tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct Home(tempfile::TempDir);
+
+    impl Home {
+        fn new() -> Home {
+            use std::os::unix::fs::PermissionsExt;
+            let home = tempfile::tempdir().unwrap();
+            let bin = home.path().join(".cua/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let fake = bin.join("claude.new");
+            std::fs::write(
+                &fake,
+                "#!/bin/sh\necho 'visit: https://claude.com/cai/oauth/authorize?state=x'\nread code\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&fake, bin.join("claude")).unwrap();
+            Home(home)
+        }
+
+        fn dir(&self) -> std::path::PathBuf {
+            self.0.path().join(DIR).join("claude-code")
+        }
+
+        fn sh(&self, s: &str) -> String {
+            let o = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(s)
+                .env("HOME", self.0.path())
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).into_owned()
+        }
+
+        fn state(&self) -> LoginState {
+            let h = harness::harness("claude-code").unwrap();
+            decide(h.id, &parse_probe(&self.sh(&status_script(h))), false)
+        }
+
+        fn wait_for_link(&self) {
+            for _ in 0..100 {
+                if matches!(self.state(), LoginState::SigningIn { url: Some(_), .. }) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("no link: {:?}", self.state());
+        }
+    }
+
+    /// The number in `child` is by now another program's: the login ended,
+    /// or the computer restarted before it did.
+    #[test]
+    fn another_program_with_the_logins_old_number_is_left_alone() {
+        let h = harness::harness("claude-code").unwrap();
+        for (script, exit) in [
+            (cancel_script(h), Some("0\n")),
+            (cancel_script(h), None),
+            (start_script(h).unwrap(), Some("1\n")),
+        ] {
+            let home = Home::new();
+            std::fs::create_dir_all(home.dir()).unwrap();
+            let mut other = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            std::fs::write(home.dir().join("child"), format!("{}\n", other.id())).unwrap();
+            if let Some(code) = exit {
+                std::fs::write(home.dir().join("exit"), code).unwrap();
+            }
+            home.sh(&script);
+            std::thread::sleep(Duration::from_millis(100));
+            let alive = other.try_wait().unwrap().is_none();
+            let _ = other.kill();
+            let _ = other.wait();
+            home.sh(&cancel_script(h));
+            assert!(alive, "exit {exit:?}: {script}");
+        }
+    }
+
+    /// The first login's clean-up used to remove the second one's files.
+    #[test]
+    fn a_login_started_again_is_not_ended_by_the_one_before() {
+        let h = harness::harness("claude-code").unwrap();
+        let home = Home::new();
+        for _ in 0..3 {
+            home.sh(&start_script(h).unwrap());
+            home.wait_for_link();
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let (state, input) = (home.state(), home.dir().join("in").exists());
+        home.sh(&cancel_script(h));
+        assert!(
+            matches!(state, LoginState::SigningIn { url: Some(_), .. }),
+            "{state:?}"
+        );
+        assert!(input, "the pasted code has nowhere to go");
+        assert_eq!(home.state(), LoginState::NotSignedIn);
     }
 }

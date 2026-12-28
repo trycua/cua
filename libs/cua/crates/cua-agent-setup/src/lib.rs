@@ -1262,8 +1262,10 @@ impl AgentSetup {
             {
                 out.extend(self.drop_legacy_spaces_mcp(state, a, m, &file));
             }
+            // Each agent as it is done: a run stopped halfway still knows
+            // what it wrote, and what was there before.
+            state.save()?;
         }
-        state.save()?;
         connection::invalidate();
         Ok(out)
     }
@@ -1308,7 +1310,7 @@ impl AgentSetup {
                 .map(|(c, bin)| (c, cmd_shim_target(&bin).unwrap_or(bin)));
             if let Some((cli, bin)) = via_cli {
                 fsutil::ensure_unchanged(file, seen.as_deref().map(str::as_bytes))?;
-                run_cli(&bin, &cli.remove_args(LEGACY_SPACES_MCP_NAME))?;
+                run_cli(&self.env, &bin, &cli.remove_args(LEGACY_SPACES_MCP_NAME))?;
             } else if let Some(new) =
                 edit::remove(m.format, file, text, m.key_path, LEGACY_SPACES_MCP_NAME)?
             {
@@ -1411,20 +1413,40 @@ impl AgentSetup {
         o.backup = state.ensure_backup(file)?;
         if let Some((cli, bin)) = via_cli {
             fsutil::ensure_unchanged(file, seen.as_deref().map(str::as_bytes))?;
-            if existing.is_some() {
-                run_cli(&bin, &cli.remove_args(&server.name))?;
-            }
-            run_cli(
-                &bin,
-                &cli.add_args(&server.name, &edit::fields_json(&fields)),
-            )?;
-            let back = edit::get(m.format, file, &read_text(file)?, m.key_path, &server.name)?;
-            if back.as_ref() != Some(&want) {
-                return Err(Error::Internal(format!(
-                    "`{} mcp add-json` succeeded but {} does not hold the expected entry",
-                    cli.bin(),
-                    file.display()
-                )));
+            let write = || -> Result<()> {
+                if existing.is_some() {
+                    run_cli(&self.env, &bin, &cli.remove_args(&server.name))?;
+                }
+                run_cli(
+                    &self.env,
+                    &bin,
+                    &cli.add_args(&server.name, &edit::fields_json(&fields)),
+                )?;
+                let back = edit::get(m.format, file, &read_text(file)?, m.key_path, &server.name)?;
+                if back.as_ref() != Some(&want) {
+                    return Err(Error::Internal(format!(
+                        "`{} mcp add-json` succeeded but {} does not hold the expected entry",
+                        cli.bin(),
+                        file.display()
+                    )));
+                }
+                Ok(())
+            };
+            if let Err(e) = write() {
+                // Two commands, not one edit: a failure in between has
+                // already removed the entry that was there.
+                return Err(match put_back(m, file, &server.name, existing.as_ref()) {
+                    Ok(()) => e,
+                    Err(undo) => Error::Internal(format!(
+                        "{e}; the {:?} entry that was there could not be put back ({undo}){}",
+                        server.name,
+                        state
+                            .backups
+                            .get(file)
+                            .map(|b| format!(", it is in {}", b.display()))
+                            .unwrap_or_default()
+                    )),
+                });
             }
             o.detail = format!("via `{} mcp add-json`", cli.bin());
         } else if let Some(new) = edited {
@@ -1658,7 +1680,7 @@ impl AgentSetup {
                     o.backup = state.ensure_backup(file)?;
                 }
                 fsutil::ensure_unchanged(file, seen.as_deref().map(str::as_bytes))?;
-                run_cli(&bin, &cli.remove_args(&r.name))?;
+                run_cli(&self.env, &bin, &cli.remove_args(&r.name))?;
             }
         } else {
             // The edit is worked out on a dry run too: one the format cannot
@@ -1902,25 +1924,62 @@ fn cmd_shim_target(shim: &Path) -> Option<PathBuf> {
     })
 }
 
-fn run_cli(bin: &Path, args: &[String]) -> Result<()> {
+/// Makes `name` in config `file` hold `entry` again (`None`: no entry).
+fn put_back(m: &McpSpec, file: &Path, name: &str, entry: Option<&Value>) -> Result<()> {
+    fsutil::retry_changed(|| {
+        let seen = read_config(file)?;
+        let text = seen.as_deref().unwrap_or_default();
+        if edit::get(m.format, file, text, m.key_path, name)?.as_ref() == entry {
+            return Ok(());
+        }
+        let new = match entry {
+            Some(Value::Object(fields)) => {
+                let fields: edit::Fields =
+                    fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                Some(edit::upsert(
+                    m.format, file, text, m.key_path, name, &fields,
+                )?)
+            }
+            Some(_) => return Err(Error::Internal("it was not an object".into())),
+            None => edit::remove(m.format, file, text, m.key_path, name)?,
+        };
+        match new {
+            Some(new) => fsutil::replace(file, seen.as_deref().map(str::as_bytes), new.as_bytes()),
+            None => Ok(()),
+        }
+    })
+    // Not a change the caller may answer by starting over.
+    .map_err(|e| Error::Internal(e.to_string()))
+}
+
+/// How long an agent's own command may take to change its config. It runs
+/// while the setup's lock is held, so a stuck one must not hold up every
+/// later run.
+const OWNER_CLI_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Runs an agent's own command in `env`: a GUI app has no shell PATH, and
+/// an npm-installed command is a script that needs `node` from it.
+fn run_cli(env: &HostEnv, bin: &Path, args: &[String]) -> Result<()> {
+    run_cli_within(env, bin, args, OWNER_CLI_TIMEOUT)
+}
+
+fn run_cli_within(
+    env: &HostEnv,
+    bin: &Path,
+    args: &[String],
+    timeout: std::time::Duration,
+) -> Result<()> {
     let program = cmd_shim_target(bin).unwrap_or_else(|| bin.to_path_buf());
-    let mut cmd = std::process::Command::new(&program);
-    // The app runs this from a GUI process: no console window.
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let o = cmd
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| Error::io(bin, e))?;
-    if o.status.success() {
+    let mut cmd = connection::base_command(env, &program);
+    cmd.args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let (status, _, stderr) =
+        connection::run_bounded(&mut cmd, timeout).map_err(|e| Error::io(bin, e))?;
+    if status.success() {
         Ok(())
     } else {
-        let err: String = String::from_utf8_lossy(&o.stderr)
+        let err: String = String::from_utf8_lossy(&stderr)
             .trim()
             .chars()
             .take(300)
@@ -2115,5 +2174,136 @@ mod concurrent_edit_tests {
         // An edit is still an edit.
         std::fs::write(&md, "mine").unwrap();
         assert_eq!(install()[0].change, Change::Skipped);
+    }
+}
+
+/// An agent whose config is written by its own command (Claude Code).
+#[cfg(all(test, unix))]
+mod owner_cli_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    const THEIRS: &str = r#"{"mcpServers": {"cua": {"command": "/mine", "args": ["x"]}}}"#;
+
+    fn script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = path.with_extension("new");
+        std::fs::write(&tmp, body).unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    /// A home whose `claude` is `body`, and the config it writes.
+    fn setup(body: impl FnOnce(&Path) -> String) -> (tempfile::TempDir, AgentSetup, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let file = d.path().join(".claude.json");
+        script(&bin.join("claude"), &body(&file));
+        let mut env = HostEnv::isolated(d.path());
+        env.run_agent_clis = true;
+        env.path = vec![bin, "/usr/bin".into(), "/bin".into()];
+        (d, AgentSetup::new(env), file)
+    }
+
+    fn configure(setup: &AgentSetup) -> Outcome {
+        setup
+            .configure_mcp(&["claude-code".into()], &McpServer::new("/x/cua"))
+            .unwrap()
+            .remove(0)
+    }
+
+    /// `add-json` writes its last argument as the `cua` entry.
+    fn add(file: &Path) -> String {
+        format!(
+            "for json; do :; done\nprintf '{{\"mcpServers\": {{\"cua\": %s}}}}' \"$json\" > '{}'\n",
+            file.display()
+        )
+    }
+
+    #[test]
+    fn a_failed_add_puts_the_entry_it_removed_back() {
+        let (_d, setup, file) = setup(|file| {
+            format!(
+                "#!/bin/sh\ncase \"$*\" in *add-json*) echo no >&2; exit 1 ;; esac\n\
+                 printf '{{\"mcpServers\": {{}}, \"n\": 1}}' > '{}'\n",
+                file.display()
+            )
+        });
+        std::fs::write(&file, THEIRS).unwrap();
+        let o = configure(&setup);
+        assert_eq!(o.change, Change::Failed, "{o:?}");
+        let now: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let was: Value = serde_json::from_str(THEIRS).unwrap();
+        assert_eq!(now["mcpServers"], was["mcpServers"]);
+        assert_eq!(now["n"], 1, "what the command saved besides it stays");
+    }
+
+    #[test]
+    fn an_npm_installed_command_finds_its_interpreter() {
+        let (d, setup, _file) = setup(|_| "#!/usr/bin/env cua-test-node\n".into());
+        script(
+            &d.path().join("bin/cua-test-node"),
+            &format!("#!/bin/sh\n{}", add(&d.path().join(".claude.json"))),
+        );
+        let o = configure(&setup);
+        assert_eq!(o.change, Change::Created, "{o:?}");
+    }
+
+    #[test]
+    fn a_process_the_command_leaves_behind_does_not_hold_up_the_setup() {
+        let (_d, setup, _file) =
+            setup(|file| format!("#!/bin/sh\n{}sleep 12 &\nexit 0\n", add(file)));
+        let start = Instant::now();
+        let o = configure(&setup);
+        assert_eq!(o.change, Change::Created, "{o:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// A run that dies between two agents still knows what it wrote.
+    #[test]
+    fn each_agent_is_recorded_as_soon_as_it_is_written() {
+        let d = tempfile::tempdir().unwrap();
+        let setup = AgentSetup::new(HostEnv::isolated(d.path()));
+        let agents = ["cursor".to_string(), "windsurf".to_string()];
+        let mut writes = 0;
+        let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fsutil::steps::with(
+                move |step| {
+                    writes += usize::from(step == "check");
+                    assert!(writes < 2, "killed");
+                    Ok(())
+                },
+                || setup.configure_mcp(&agents, &McpServer::new("/x/cua")),
+            )
+        }));
+        assert!(died.is_err());
+        // The hook outlives the panic: replace it.
+        let out = fsutil::steps::with(|_| Ok(()), || setup.remove(&agents[..1], Parts::ALL));
+        assert_eq!(out.unwrap()[0].change, Change::Removed);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod owner_cli_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn a_stuck_command_is_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let start = std::time::Instant::now();
+        let e = run_cli_within(
+            &HostEnv::isolated(d.path()),
+            Path::new("/bin/sleep"),
+            &["30".to_string()],
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("didn't finish"), "{e}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
     }
 }

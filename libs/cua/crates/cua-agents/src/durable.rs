@@ -208,7 +208,7 @@ pub fn redrive_run_json(raw: &[u8], epoch: u64) -> Result<Vec<u8>> {
 
 /// What a session coordinator needs to launch a durable driver. The field
 /// names match `SessionSpec` (`argv`, `env`, `bundle`, `state_dir`, `label`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DriverSpec {
     /// The driver command, run in the unpacked bundle.
     pub argv: Vec<String>,
@@ -225,6 +225,19 @@ pub struct DriverSpec {
     pub label: String,
     /// Size of the gzip tar before base64.
     pub bundle_bytes: usize,
+}
+
+impl std::fmt::Debug for DriverSpec {
+    /// The names in `env`, never the values.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DriverSpec")
+            .field("argv", &self.argv)
+            .field("env", &crate::runs::Names(&self.env))
+            .field("bundle_bytes", &self.bundle_bytes)
+            .field("state_dir", &self.state_dir)
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Which tool calls each harness guards (see the durable-agents guide).

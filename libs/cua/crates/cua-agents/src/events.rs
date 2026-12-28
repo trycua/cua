@@ -127,6 +127,12 @@ fn s(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_string)
 }
 
+/// A turn as this crate counts them; one past the range stays the last, not
+/// an early one.
+fn turn_number(n: u64) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 fn content_text(v: &Value) -> Option<String> {
     match v.get("content") {
         Some(Value::Object(c)) => c.get("text").and_then(Value::as_str).map(str::to_string),
@@ -152,7 +158,7 @@ impl AgentEvent {
         let mut e = AgentEvent {
             seq: raw.get("seq").and_then(Value::as_u64).unwrap_or(0),
             ts_ms: raw.get("ts").and_then(Value::as_u64).unwrap_or(0),
-            turn: raw.get("turn").and_then(Value::as_u64).unwrap_or(0) as u32,
+            turn: turn_number(raw.get("turn").and_then(Value::as_u64).unwrap_or(0)),
             kind: "other",
             text: None,
             tool_id: None,
@@ -275,7 +281,7 @@ impl AgentEvent {
         let mut e = AgentEvent {
             seq: n("seq"),
             ts_ms: n("ts_ms"),
-            turn: n("turn") as u32,
+            turn: turn_number(n("turn")),
             kind: KINDS
                 .iter()
                 .copied()
@@ -677,5 +683,18 @@ mod tests {
         let p = read_page(read, p.cursor, 500, 200).await.unwrap();
         assert_eq!(p.events.len(), 1);
         assert!(p.caught_up);
+    }
+}
+
+#[cfg(test)]
+mod turn_tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_past_the_range_does_not_read_as_an_early_one() {
+        let line = r#"{"seq":1,"turn":4294967297,"type":"turn_ended"}"#;
+        assert_eq!(AgentEvent::parse(line).unwrap().turn, u32::MAX);
+        let v = serde_json::json!({"kind": "turn_ended", "turn": 4294967297u64});
+        assert_eq!(AgentEvent::from_value(&v).unwrap().turn, u32::MAX);
     }
 }

@@ -13,25 +13,33 @@ pub(crate) const EDGE_BYTES: u64 = 256 * 1024;
 /// A line longer than this (an image, a huge tool output) is skipped.
 pub(crate) const LINE_MAX: usize = 8 * 1024 * 1024;
 
-/// The whole JSON objects in the first [`EDGE_BYTES`] of `path`, and those in
-/// the last [`EDGE_BYTES`] (empty when the head already covered the file).
+/// The whole JSON objects in the first [`EDGE_BYTES`] of `path`, through the
+/// end of the line that limit falls in (up to [`LINE_MAX`] of it: the first
+/// prompt can hold a pasted image), and those in the last [`EDGE_BYTES`] that
+/// the head did not cover.
 pub(crate) fn edges(path: &Path) -> std::io::Result<(Vec<Value>, Vec<Value>)> {
-    let mut f = File::open(path)?;
-    let len = f.metadata()?.len();
+    let mut r = BufReader::with_capacity(64 * 1024, File::open(path)?);
+    let len = r.get_ref().metadata()?.len();
     let mut head = vec![];
-    (&mut f).take(EDGE_BYTES).read_to_end(&mut head)?;
-    let whole = len <= EDGE_BYTES;
-    let head_objs = parse(&head, false, !whole);
-    if whole {
+    (&mut r).take(EDGE_BYTES).read_to_end(&mut head)?;
+    if head.last().is_some_and(|b| *b != b'\n') {
+        (&mut r)
+            .take(LINE_MAX as u64)
+            .read_until(b'\n', &mut head)?;
+    }
+    let read = head.len() as u64;
+    // Cut inside a line only when that line is too long to keep.
+    let cut = read < len && head.last() != Some(&b'\n');
+    let head_objs = parse(&head, false, cut);
+    if read >= len {
         return Ok((head_objs, vec![]));
     }
-    let start = len.saturating_sub(EDGE_BYTES).max(EDGE_BYTES);
-    if start >= len {
-        return Ok((head_objs, vec![]));
-    }
-    f.seek(SeekFrom::Start(start))?;
+    // From the byte before the tail: when it ends a line, the tail's first
+    // line is whole, and what is dropped is empty.
+    let start = len.saturating_sub(EDGE_BYTES).max(read) - 1;
+    r.seek(SeekFrom::Start(start))?;
     let mut tail = vec![];
-    f.take(len - start).read_to_end(&mut tail)?;
+    r.take(len - start).read_to_end(&mut tail)?;
     Ok((head_objs, parse(&tail, true, false)))
 }
 

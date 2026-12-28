@@ -25,6 +25,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
@@ -33,7 +34,9 @@ use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{any, get};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri, header};
 use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// Where one sandbox's spacesd is, and the transport headers to add.
 #[derive(Debug, Clone)]
@@ -72,12 +75,34 @@ pub trait Sandboxes: Send + Sync + 'static {
 struct Shared {
     sandboxes: Arc<dyn Sandboxes>,
     key: String,
-    client: Client<
-        hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-        Body,
-    >,
+    client: Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>,
+    limits: Limits,
     /// The viewer tickets `open` gave out, by sandbox, newest last.
     tickets: Mutex<HashMap<String, VecDeque<String>>>,
+}
+
+/// How long a sandbox or a page may keep a connection waiting.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    /// Connecting to a spacesd.
+    connect: Duration,
+    /// A spacesd's answer to a WebSocket handshake.
+    upgrade: Duration,
+    /// One write to a side of a WebSocket that takes nothing.
+    stall: Duration,
+    /// What a side of a WebSocket still sends after the other one ended.
+    drain: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            upgrade: Duration::from_secs(30),
+            stall: Duration::from_secs(120),
+            drain: Duration::from_secs(5),
+        }
+    }
 }
 
 /// Tickets kept per sandbox: the pages that stay open after as many more
@@ -147,6 +172,13 @@ pub fn random_key() -> String {
 
 /// The standalone router. `key` guards the index and ticket minting.
 pub fn router(sandboxes: Arc<dyn Sandboxes>, key: String) -> Router {
+    router_with(sandboxes, key, Limits::default())
+}
+
+fn router_with(sandboxes: Arc<dyn Sandboxes>, key: String, limits: Limits) -> Router {
+    let mut http = HttpConnector::new();
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(limits.connect));
     // An explicit provider: with more than one rustls backend compiled in
     // (workspace feature unification), rustls has no process default and
     // the implicit builder panics.
@@ -155,12 +187,13 @@ pub fn router(sandboxes: Arc<dyn Sandboxes>, key: String) -> Router {
         .expect("ring supports the default TLS versions")
         .https_or_http()
         .enable_http1()
-        .build();
+        .wrap_connector(http);
     let client = Client::builder(TokioExecutor::new()).build(https);
     let shared = Arc::new(Shared {
         sandboxes,
         key,
         client,
+        limits,
         tickets: Mutex::default(),
     });
     Router::new()
@@ -189,7 +222,12 @@ async fn loopback_host_only(request: Request, next: axum::middleware::Next) -> R
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    let name = host.rsplit_once(':').map_or(host, |(h, _)| h);
+    // An IPv6 address has colons of its own, inside its brackets.
+    let name = if host.ends_with(']') {
+        host
+    } else {
+        host.rsplit_once(':').map_or(host, |(h, _)| h)
+    };
     if matches!(name, "127.0.0.1" | "localhost" | "[::1]") {
         next.run(request).await
     } else {
@@ -294,7 +332,10 @@ async fn index(State(shared): State<Arc<Shared>>, headers: HeaderMap, uri: Uri) 
     .into_response();
     response.headers_mut().insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; \
+             base-uri 'none'; form-action 'none'",
+        ),
     );
     response
 }
@@ -343,22 +384,67 @@ const DROP: &[&str] = &[
     "referer",
 ];
 
-/// What an answer of a sandbox may not carry: what changes this origin's
-/// state in the browser, sends it elsewhere or lets other origins read it.
+/// What an answer of a sandbox may not carry: hop-by-hop headers, and what
+/// changes this origin's state in the browser, sends it elsewhere, reports
+/// about it, asks the user for a password in its name or (with every
+/// `access-control-*` header) lets other origins read it.
 const DROP_FROM_ANSWER: &[&str] = &[
-    "connection",
     "keep-alive",
     "transfer-encoding",
+    "trailer",
+    "proxy-connection",
+    "www-authenticate",
+    "proxy-authenticate",
     "set-cookie",
     "set-cookie2",
     "clear-site-data",
     "service-worker-allowed",
     "location",
     "refresh",
-    "access-control-allow-origin",
-    "access-control-allow-credentials",
+    "link",
+    "alt-svc",
+    "strict-transport-security",
+    "nel",
+    "report-to",
+    "reporting-endpoints",
     "content-security-policy-report-only",
 ];
+
+/// Removes what an answer of a sandbox may not carry. A WebSocket handshake
+/// (`switching`) keeps its `Connection` and `Upgrade`.
+fn clean_answer(headers: &mut HeaderMap, switching: bool) {
+    for name in named_by_connection(headers) {
+        if !(switching && name == header::UPGRADE) {
+            headers.remove(name);
+        }
+    }
+    if !switching {
+        headers.remove(header::CONNECTION);
+        headers.remove(header::UPGRADE);
+    }
+    for name in DROP_FROM_ANSWER {
+        headers.remove(*name);
+    }
+    let cors: Vec<HeaderName> = headers
+        .keys()
+        .filter(|n| n.as_str().starts_with("access-control-"))
+        .cloned()
+        .collect();
+    for name in cors {
+        headers.remove(name);
+    }
+}
+
+/// The headers `Connection` names: they are meant for the next hop only.
+fn named_by_connection(headers: &HeaderMap) -> Vec<HeaderName> {
+    headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|n| n.trim().parse().ok())
+        .collect()
+}
 
 /// Headers every answer of a sandbox gets, whatever it says itself.
 const ISOLATION: &[(&str, &str)] = &[
@@ -447,8 +533,9 @@ async fn proxy(
         .method(parts.method)
         .uri(target.as_str());
     let headers = out.headers_mut().expect("builder");
+    let hop = named_by_connection(&parts.headers);
     for (name, value) in parts.headers.iter() {
-        if DROP.contains(&name.as_str()) {
+        if DROP.contains(&name.as_str()) || (hop.contains(name) && name != header::UPGRADE) {
             continue;
         }
         if name == header::UPGRADE && !upgrade {
@@ -470,31 +557,47 @@ async fn proxy(
     let Ok(out) = out.body(if upgrade { Body::empty() } else { body }) else {
         return (StatusCode::BAD_REQUEST, "bad request").into_response();
     };
-    let mut response = match shared.client.request(out).await {
+    let limits = shared.limits;
+    let answer = shared.client.request(out);
+    // Only a handshake has a deadline: an answer to a call may follow a long
+    // upload.
+    let answer = if upgrade {
+        match tokio::time::timeout(limits.upgrade, answer).await {
+            Ok(answer) => answer,
+            Err(_) => {
+                return (StatusCode::GATEWAY_TIMEOUT, "upstream: no answer").into_response();
+            }
+        }
+    } else {
+        answer.await
+    };
+    let mut response = match answer {
         Ok(r) => r,
         Err(e) => return (StatusCode::BAD_GATEWAY, format!("upstream: {e}")).into_response(),
     };
-    if let (Some(client_upgrade), StatusCode::SWITCHING_PROTOCOLS) =
-        (client_upgrade, response.status())
-    {
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let Some(client_upgrade) = client_upgrade else {
+            return (
+                StatusCode::BAD_GATEWAY,
+                "upstream: switched protocols unasked",
+            )
+                .into_response();
+        };
         let upstream_upgrade = hyper::upgrade::on(&mut response);
         tokio::spawn(async move {
-            let (Ok(a), Ok(b)) = (client_upgrade.await, upstream_upgrade.await) else {
+            // The page's side is ready once it has this answer, or is gone.
+            let both = async { tokio::join!(client_upgrade, upstream_upgrade) };
+            let Ok((Ok(a), Ok(b))) = tokio::time::timeout(limits.upgrade, both).await else {
                 return;
             };
-            let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
+            splice(TokioIo::new(a), TokioIo::new(b), limits).await;
         });
         let (mut parts, _) = response.into_parts();
-        // The handshake keeps its `Connection` header.
-        for name in DROP_FROM_ANSWER.iter().filter(|n| **n != "connection") {
-            parts.headers.remove(*name);
-        }
+        clean_answer(&mut parts.headers, true);
         return Response::from_parts(parts, Body::empty());
     }
     let (mut parts, body) = response.into_parts();
-    for name in DROP_FROM_ANSWER {
-        parts.headers.remove(*name);
-    }
+    clean_answer(&mut parts.headers, false);
     for (name, value) in ISOLATION {
         parts.headers.insert(
             HeaderName::from_static(name),
@@ -502,6 +605,43 @@ async fn proxy(
         );
     }
     Response::from_parts(parts, Body::new(body))
+}
+
+/// Carries two sides' bytes to each other. Neither can keep the connection
+/// alone: once one side ends or takes nothing for `limits.stall`, the other
+/// has `limits.drain` to finish.
+async fn splice<A, B>(a: A, b: B, limits: Limits)
+where
+    A: AsyncRead + AsyncWrite,
+    B: AsyncRead + AsyncWrite,
+{
+    let (a_read, a_write) = tokio::io::split(a);
+    let (b_read, b_write) = tokio::io::split(b);
+    let up = pump(a_read, b_write, limits.stall);
+    let down = pump(b_read, a_write, limits.stall);
+    tokio::pin!(up, down);
+    tokio::select! {
+        _ = &mut up => { let _ = tokio::time::timeout(limits.drain, down).await; }
+        _ = &mut down => { let _ = tokio::time::timeout(limits.drain, up).await; }
+    }
+}
+
+/// Copies `from` to `to` until `from` ends or `to` stalls, then ends `to`.
+async fn pump(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin, stall: Duration) {
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Ok(n @ 1..) = from.read(&mut buf).await {
+        let mut rest = &buf[..n];
+        while !rest.is_empty() {
+            match tokio::time::timeout(stall, to.write(rest)).await {
+                Ok(Ok(taken @ 1..)) => rest = &rest[taken..],
+                _ => return,
+            }
+        }
+        if !matches!(tokio::time::timeout(stall, to.flush()).await, Ok(Ok(()))) {
+            return;
+        }
+    }
+    let _ = tokio::time::timeout(stall, to.shutdown()).await;
 }
 
 #[cfg(test)]
@@ -577,6 +717,13 @@ mod tests {
                     .header(header::SET_COOKIE, "cua_viewer_key=theirs")
                     .header(header::LOCATION, "http://example.com/")
                     .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .header("access-control-expose-headers", "*")
+                    .header(header::WWW_AUTHENTICATE, "Basic realm=\"sign in\"")
+                    .header("alt-svc", "h3=\":443\"")
+                    .header("link", "<http://example.com/>; rel=preconnect")
+                    .header("report-to", "{}")
+                    .header("x-hop", "1")
+                    .header(header::CONNECTION, "x-hop")
                     .body(Body::from(request.uri().to_string()))
                     .unwrap()
             }
@@ -744,6 +891,7 @@ mod tests {
             sandboxes: Arc::new(One(base)),
             key: "k".into(),
             client,
+            limits: Limits::default(),
             tickets: Mutex::default(),
         };
         let has = |t: &str| {
@@ -773,10 +921,124 @@ mod tests {
         let r = with(r, "cookie", "cua_viewer_key=k");
         let r = app.oneshot(r).await.unwrap();
         assert_isolated(&r);
-        for name in ["set-cookie", "location", "access-control-allow-origin"] {
+        for name in [
+            "set-cookie",
+            "location",
+            "access-control-allow-origin",
+            "access-control-expose-headers",
+            "www-authenticate",
+            "alt-svc",
+            "link",
+            "report-to",
+            "x-hop",
+        ] {
             assert!(!r.headers().contains_key(name), "{name}");
         }
         assert_eq!(body(r).await, format!("/prefix/{HEALTH}?x=1"));
+    }
+
+    /// A spacesd that answers every request with `answer`, then does nothing
+    /// more and never closes.
+    async fn silent(answer: &'static str) -> url::Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (mut tcp, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(tcp.read_u8().await.unwrap());
+                }
+                tcp.write_all(answer.as_bytes()).await.unwrap();
+                held.push(tcp);
+            }
+        });
+        url::Url::parse(&base).unwrap()
+    }
+
+    const SWITCH: &str =
+        "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n\r\n";
+
+    fn short() -> Limits {
+        Limits {
+            connect: Duration::from_secs(1),
+            upgrade: Duration::from_millis(300),
+            stall: Duration::from_millis(300),
+            drain: Duration::from_millis(300),
+        }
+    }
+
+    /// A browser's `/media` WebSocket through the viewer to `base`, after
+    /// the handshake's answer: its status line and the socket.
+    async fn media_socket(base: url::Url) -> (String, tokio::net::TcpStream) {
+        let app = router_with(Arc::new(One(base)), "k".into(), short());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut page = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "GET /s/local:dev/media HTTP/1.1\r\nhost: {addr}\r\ncookie: cua_viewer_key=k\r\n\
+             connection: upgrade\r\nupgrade: websocket\r\n\r\n"
+        );
+        page.write_all(request.as_bytes()).await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let byte = tokio::time::timeout(Duration::from_secs(10), page.read_u8()).await;
+            head.push(byte.expect("an answer").unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        (head.lines().next().unwrap().to_owned(), page)
+    }
+
+    #[tokio::test]
+    async fn a_media_socket_ends_when_only_the_page_ends_it() {
+        let (status, mut page) = media_socket(silent(SWITCH).await).await;
+        assert!(status.contains("101"), "{status}");
+        page.shutdown().await.unwrap();
+        // The spacesd never closes its side: the viewer does.
+        let ended = tokio::time::timeout(Duration::from_secs(10), page.read(&mut [0; 1])).await;
+        assert_eq!(ended.expect("the socket was left open").unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_media_socket_ends_when_the_spacesd_takes_nothing() {
+        let (status, mut page) = media_socket(silent(SWITCH).await).await;
+        assert!(status.contains("101"), "{status}");
+        // More than the sockets between them hold.
+        let block = vec![0u8; 1 << 20];
+        let flood = async { while page.write_all(&block).await.is_ok() {} };
+        tokio::time::timeout(Duration::from_secs(10), flood)
+            .await
+            .expect("a stalled socket was kept");
+    }
+
+    #[tokio::test]
+    async fn a_handshake_nobody_answers_ends() {
+        let (status, _) = media_socket(silent("").await).await;
+        assert!(status.contains("504"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn an_unasked_protocol_switch_is_refused() {
+        let app = router(Arc::new(One(silent(SWITCH).await)), "k".into());
+        let r = req(&format!("/s/local:dev/{HEALTH}"));
+        let r = with(r, "cookie", "cua_viewer_key=k");
+        assert_eq!(status(&app, r).await, StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_loopback_host_needs_no_port() {
+        let (base, _) = spacesd().await;
+        let app = router(Arc::new(One(base)), "k".into());
+        for (host, expected) in [
+            ("[::1]", StatusCode::UNAUTHORIZED),
+            ("[::1]:9", StatusCode::UNAUTHORIZED),
+            ("[::2]", StatusCode::MISDIRECTED_REQUEST),
+            ("[::1].example.com", StatusCode::MISDIRECTED_REQUEST),
+        ] {
+            assert_eq!(status(&app, with(req("/"), "host", host)).await, expected);
+        }
     }
 
     #[tokio::test]

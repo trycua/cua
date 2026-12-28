@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.25.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.6...cua-spacesd-v0.25.7) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-relay:** assign a unique share label per machine ([#10878](https://github.com/trycua/cua/issues/10878)) ([a32bfc5](https://github.com/trycua/cua/commit/a32bfc59ad5c289903f75b4383a10843d11989d4))
+* **cua-spacesd:** require the root token for Init and bind signed file links to their account ([#10874](https://github.com/trycua/cua/issues/10874)) ([3cbac5f](https://github.com/trycua/cua/commit/3cbac5fcb6c986f68aa968b72f2f189423858898))
+
 ## [0.25.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.5...cua-spacesd-v0.25.6) (2026-12-28)
 
 

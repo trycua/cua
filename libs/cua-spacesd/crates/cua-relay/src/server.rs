@@ -47,6 +47,7 @@ use crate::auth_log::{self, Reason, Route};
 use crate::devices::{DevicePolicy, DeviceStore, DEVICE_SESSION_HEADER};
 use crate::directory::{Directory, DirectoryError, MachineRecord, MACHINE_TOKEN_PREFIX};
 use crate::erasure::SyncHold;
+use crate::join_limit::{Share, Throttled};
 use crate::meter::{Meter, MeterStream};
 use crate::mux::{self, Counted, Counters, MuxHandle};
 use crate::oidc::{Identity, OidcValidator};
@@ -161,7 +162,9 @@ pub struct RelayConfig {
     /// Maximum machines connected per registration token.
     pub max_machines_per_token: usize,
     /// Machine joins admitted per second once the burst is used; the rest are
-    /// refused with 503 and a `Retry-After`. 0: no limit. See [`crate::join_limit`].
+    /// refused with 503 and a `Retry-After`. Each account and static token is
+    /// also held to a share of it, sized to the machines it may have.
+    /// 0: no limit. See [`crate::join_limit`].
     pub join_rate_per_sec: f64,
     /// Machine joins admitted at once.
     pub join_burst: u32,
@@ -331,7 +334,7 @@ impl Default for RelayConfig {
 }
 
 /// Who registered a connected machine.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Registrant {
     /// A static relay token (its index).
     Static(usize),
@@ -601,7 +604,7 @@ pub struct Relay {
     /// Connection outcome counters (`cua_relay_connections_total`).
     pub(crate) conns: Arc<crate::conn_metrics::ConnMetrics>,
     /// Admission control for machine joins (a reconnect storm after a restart).
-    join_limiter: Arc<Mutex<crate::join_limit::JoinLimiter>>,
+    join_admission: Arc<Mutex<crate::join_limit::JoinAdmission<Registrant>>>,
     /// When this relay started (the reconnect grace counts from it).
     started: Instant,
     /// Set on SIGTERM: no new machine tunnels or mesh connections.
@@ -791,7 +794,7 @@ impl Relay {
             )?)),
             None => None,
         };
-        let join_limiter = Arc::new(Mutex::new(crate::join_limit::JoinLimiter::new(
+        let join_admission = Arc::new(Mutex::new(crate::join_limit::JoinAdmission::new(
             config.join_rate_per_sec,
             config.join_burst,
             Instant::now(),
@@ -819,7 +822,7 @@ impl Relay {
             storage,
             meter,
             conns: Arc::default(),
-            join_limiter,
+            join_admission,
             started: Instant::now(),
             draining: Arc::default(),
             share: Arc::default(),
@@ -2113,22 +2116,37 @@ async fn machine_connect_inner(
     // (removed, rotated) is refused with a 401 that holds no state and takes no
     // slot, so a crowd of stale tokens cannot starve real machines of joins.
     // A reconnect storm (every machine back at once after a restart) is let
-    // in at a steady rate; the rest are told when to come back.
-    let admitted = relay
-        .join_limiter
-        .lock()
-        .expect("join limiter")
-        .admit(Instant::now());
-    if let Err(wait) = admitted {
+    // in at a steady rate; the rest are told when to come back. The
+    // registrant's own share comes first, so one that reconnects in a loop is
+    // refused without spending what the others need.
+    let (rate, burst) = (relay.config.join_rate_per_sec, relay.config.join_burst);
+    let share = match &credential.registrant {
+        Registrant::Account(_) => {
+            Share::account(relay.config.max_machines_per_account, rate, burst)
+        }
+        Registrant::Static(_) => {
+            Share::static_token(relay.config.max_machines_per_token, rate, burst)
+        }
+    };
+    let admitted = relay.join_admission.lock().expect("join admission").admit(
+        &credential.registrant,
+        share,
+        Instant::now(),
+    );
+    if let Err(throttled) = admitted {
+        let (wait, message) = match throttled {
+            Throttled::Registrant(wait) => (
+                wait,
+                "too many joins for this account or token; try again shortly",
+            ),
+            Throttled::Relay(wait) => (wait, "the relay is busy; try again shortly"),
+        };
         let unit = {
             use rand::Rng as _;
             rand::thread_rng().gen::<f64>()
         };
         let secs = crate::join_limit::retry_after_secs(wait, Duration::from_secs(5), unit);
-        let mut response = text(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "the relay is busy; try again shortly",
-        );
+        let mut response = text(StatusCode::SERVICE_UNAVAILABLE, message);
         if let Ok(v) = HeaderValue::from_str(&secs.to_string()) {
             response.headers_mut().insert(header::RETRY_AFTER, v);
         }
@@ -4440,6 +4458,53 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
 /// navigate to.
 const KNOWN_VIEWER_PATH: &str = "/viewer";
 
+/// The policy of every machine response outside the viewer, whatever the
+/// machine sent: no script, no subresource, no frame, and an opaque origin.
+const MACHINE_CSP: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
+
+/// Whether a browser could run script from a response with these headers by
+/// opening it: HTML, any XML (XHTML and SVG included, and XML may name an
+/// XSLT stylesheet), or a multipart stream whose parts may be either.
+///
+/// Every `Content-Type` value counts, comma-joined ones too, since browsers
+/// differ in which one they take. One that is not readable text counts as
+/// active.
+fn is_active_document(headers: &HeaderMap) -> bool {
+    headers.get_all(header::CONTENT_TYPE).iter().any(|value| {
+        let Ok(value) = value.to_str() else {
+            return true;
+        };
+        value.split(',').any(|one| {
+            // Browsers end the type at a space or `(` as well as at `;`.
+            let essence = one
+                .trim()
+                .split([';', ' ', '\t', '('])
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            matches!(
+                essence.as_str(),
+                "text/html" | "text/xsl" | "multipart/x-mixed-replace"
+            ) || essence.ends_with("/xml")
+                || essence.ends_with("+xml")
+        })
+    })
+}
+
+/// Whether the machine already sent exactly one `Content-Disposition`, an
+/// `attachment` (which may name the file).
+fn is_attachment(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(header::CONTENT_DISPOSITION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    value
+        .to_str()
+        .ok()
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+}
+
 /// Hardens a machine's response before it reaches the client (S6). Every
 /// account machine shares the relay's own origin (path mode) and, in host
 /// mode, its parent registrable domain (until machines move to a separate
@@ -4535,44 +4600,50 @@ fn harden_machine_response(headers: &mut HeaderMap, forwarded_path: &str, phone:
             .to_owned();
         // Whatever the machine wrote about `sandbox` is dropped (a word in a
         // report-uri or a lax `sandbox allow-same-origin` must not count): the
-        // relay's own directive is the only one.
-        let mut directives: Vec<&str> = csp
-            .split(';')
-            .map(str::trim)
-            .filter(|d| !d.is_empty())
-            .filter(|d| {
-                !d.split_ascii_whitespace()
-                    .next()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
+        // relay's own directive is the only one. A comma starts another policy
+        // in the same header, so each is read on its own; otherwise a
+        // `sandbox` after a comma would be missed, and would win as the first
+        // of its policy.
+        let policies: Vec<String> = csp
+            .split(',')
+            .map(|policy| {
+                let mut directives: Vec<&str> = policy
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|d| !d.is_empty())
+                    .filter(|d| {
+                        !d.split_ascii_whitespace()
+                            .next()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("sandbox"))
+                    })
+                    .collect();
+                directives.push("sandbox allow-scripts");
+                directives.join("; ")
             })
             .collect();
-        directives.push("sandbox allow-scripts");
-        if let Ok(v) = HeaderValue::from_str(&directives.join("; ")) {
+        if let Ok(v) = HeaderValue::from_str(&policies.join(", ")) {
             headers.insert(header::CONTENT_SECURITY_POLICY, v);
         }
     } else {
-        let is_html = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/html"));
-        if is_html {
+        if is_active_document(headers) {
             // Never let a browser render an arbitrary machine response as a
             // page outside the one path meant to serve one.
             headers.insert(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/octet-stream"),
             );
-            headers.insert(
-                header::CONTENT_DISPOSITION,
-                HeaderValue::from_static("attachment"),
-            );
+            if !is_attachment(headers) {
+                headers.insert(
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("attachment"),
+                );
+            }
         }
-        if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
-            headers.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'"),
-            );
-        }
+        // Replaces every policy the machine sent: it has no say in this one.
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(MACHINE_CSP),
+        );
     }
     // Belt and suspenders against MIME-sniffing a crafted response into
     // something a browser executes or renders. The known viewer already
@@ -5808,6 +5879,77 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_cannot_replace_the_relays_policy() {
+        for path in ["/files/a.json", "/cua.env.v1.X/Y", "/viewership"] {
+            for phone in [false, true] {
+                let mut h = HeaderMap::new();
+                h.insert(header::CONTENT_TYPE, "application/json".parse().unwrap());
+                for lax in ["default-src * 'unsafe-inline'", "script-src *"] {
+                    h.append(header::CONTENT_SECURITY_POLICY, lax.parse().unwrap());
+                }
+                harden_machine_response(&mut h, path, phone);
+                let sent: Vec<_> = h.get_all(header::CONTENT_SECURITY_POLICY).iter().collect();
+                assert_eq!(sent, [MACHINE_CSP]);
+                // Data keeps its type and is not turned into a download.
+                assert_eq!(h[header::CONTENT_TYPE], "application/json");
+                assert!(!h.contains_key(header::CONTENT_DISPOSITION));
+            }
+        }
+    }
+
+    #[test]
+    fn documents_that_can_run_script_become_downloads() {
+        let harden = |types: &[&str], disposition: Option<&str>| {
+            let mut h = HeaderMap::new();
+            for t in types {
+                h.append(header::CONTENT_TYPE, t.parse().unwrap());
+            }
+            if let Some(d) = disposition {
+                h.insert(header::CONTENT_DISPOSITION, d.parse().unwrap());
+            }
+            harden_machine_response(&mut h, "/files/x", false);
+            h
+        };
+        for active in [
+            &["text/html"][..],
+            &["TEXT/HTML ; charset=utf-8"],
+            &["text/html (comment)"],
+            &["application/xhtml+xml"],
+            &["image/svg+xml; charset=utf-8"],
+            &["text/xml"],
+            &["Application/XML"],
+            &["application/xslt+xml"],
+            &["text/xsl"],
+            &["multipart/x-mixed-replace; boundary=b"],
+            &["application/json, text/html"],
+            &["application/json", "image/svg+xml"],
+        ] {
+            let h = harden(active, Some("inline"));
+            let types: Vec<_> = h.get_all(header::CONTENT_TYPE).iter().collect();
+            assert_eq!(types, ["application/octet-stream"], "{active:?}");
+            assert_eq!(h[header::CONTENT_DISPOSITION], "attachment", "{active:?}");
+            assert_eq!(h[header::CONTENT_SECURITY_POLICY], MACHINE_CSP);
+            assert_eq!(h[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        }
+        // A download keeps the file name the machine gave it.
+        let named = "attachment; filename*=UTF-8''logo.svg";
+        let h = harden(&["image/svg+xml"], Some(named));
+        assert_eq!(h[header::CONTENT_DISPOSITION], named);
+        for data in [
+            "application/json",
+            "application/grpc-web+proto",
+            "application/octet-stream",
+            "image/png",
+            "text/plain; charset=utf-8",
+            "video/mp4",
+        ] {
+            let h = harden(&[data], None);
+            assert_eq!(h[header::CONTENT_TYPE], data);
+            assert!(!h.contains_key(header::CONTENT_DISPOSITION), "{data}");
+        }
+    }
+
+    #[test]
     fn only_the_known_viewer_may_answer_with_html() {
         let mut h = HeaderMap::new();
         h.insert(
@@ -5853,6 +5995,8 @@ mod tests {
             "default-src 'self'; sandbox allow-same-origin allow-scripts allow-top-navigation",
             "Sandbox allow-same-origin; script-src 'self'",
             "sandbox",
+            "default-src 'self', sandbox allow-same-origin allow-scripts",
+            "img-src *,sandbox allow-same-origin; script-src *, Sandbox allow-popups",
         ] {
             let mut h = HeaderMap::new();
             h.insert(header::CONTENT_TYPE, "text/html".parse().unwrap());
@@ -5863,12 +6007,14 @@ mod tests {
                 .unwrap()
                 .to_str()
                 .unwrap();
-            let sandboxes: Vec<&str> = csp
-                .split(';')
-                .map(str::trim)
-                .filter(|d| d.to_ascii_lowercase().starts_with("sandbox"))
-                .collect();
-            assert_eq!(sandboxes, ["sandbox allow-scripts"], "{hostile} -> {csp}");
+            for policy in csp.split(',') {
+                let sandboxes: Vec<&str> = policy
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|d| d.to_ascii_lowercase().starts_with("sandbox"))
+                    .collect();
+                assert_eq!(sandboxes, ["sandbox allow-scripts"], "{hostile} -> {csp}");
+            }
         }
         assert_eq!(
             phone_viewer.get(header::CONTENT_SECURITY_POLICY).unwrap(),

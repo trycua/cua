@@ -87,8 +87,10 @@ cb interact click-button --dataset cua-bench-basic
 
 ## Your own registry
 
-`CUA_BENCH_REGISTRY` points `cb` at another index (a path or URL). Each entry
-pins a directory of tasks to a commit; `image` names the desktop image for
+`CUA_BENCH_REGISTRY` points `cb` at another index (a path or `https://`
+URL). Each entry pins a directory of tasks to a commit: `git_url` must be
+`https://`, `git_commit_id` the full 40-character commit (not a branch or tag)
+and `path` a directory inside that repository. `image` names the desktop image for
 tasks that set none:
 
 ```json test="config" id="bench-registry-index"

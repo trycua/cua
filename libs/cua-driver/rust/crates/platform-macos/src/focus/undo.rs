@@ -224,9 +224,11 @@ impl Rights {
         self.order(target).is_some_and(|o| o.is_kept(front, now))
     }
 
-    /// The windows to put back above `target` and the right to do so, if `stack` shows it over one it
-    /// was below. When no kept order is disturbed, `stack` is how the user has
-    /// their windows now, so later restores follow it.
+    /// The windows to put back above `target` and the right to do so, if
+    /// `stack` shows it over one it was below. Its order then stays live until
+    /// [`Self::restored`], so an action that begins meanwhile sees it. When no
+    /// kept order is disturbed, `stack` is how the user has their windows now,
+    /// so later restores follow it.
     pub(super) fn displaced(
         &mut self,
         target: i32,
@@ -237,19 +239,26 @@ impl Rights {
         let kept = |o: &Order| o.is_kept(front, now);
         let disturbed =
             |o: &Order| stack.raised(o.target, front) || stack.displaced(o.target, &o.covering);
-        let orders = || self.orders.iter().filter(|o| kept(o));
-        if let Some(order) = orders().find(|o| o.target == target) {
+        if let Some(order) = self.order(target).filter(|o| kept(o)) {
             if stack.displaced(target, &order.covering) {
+                order.actions += 1;
                 return Some((order.covering.clone(), order.undo.clone()));
             }
         }
         // An empty order is a failed read.
-        if !stack.0.is_empty() && !orders().any(disturbed) {
+        if !stack.0.is_empty() && !self.orders.iter().any(|o| kept(o) && disturbed(o)) {
             for order in self.orders.iter_mut().filter(|o| kept(o)) {
                 order.covering = stack.covering(order.target);
             }
         }
         None
+    }
+
+    /// The windows that [`Self::displaced`] gave for `target` are back.
+    pub(super) fn restored(&mut self, target: i32) {
+        if let Some(order) = self.order(target) {
+            order.actions -= 1;
+        }
     }
 
     /// An action on `target` begins. Whether the order is restored, and
@@ -1028,6 +1037,39 @@ mod tests {
         assert!(guard.restore_order(TARGET, USER, None));
         assert!(!guard.state().lock().rights.guards(Some(TARGET)), "over");
         assert_eq!(fake.desk().stack, resting);
+    }
+
+    #[test]
+    fn an_action_during_a_restore_that_outlasts_the_tail_keeps_the_restored_order() {
+        const OTHER: i32 = -73;
+        let (fake, guard) = desk();
+        let resting = stack(&[
+            win(USER, true, 5),
+            win(OTHER, true, 4),
+            win(TARGET, true, 3),
+        ]);
+        ordered(guard, &resting);
+        let partly = stack(&[
+            win(USER, true, 5),
+            win(TARGET, true, 3),
+            win(OTHER, true, 4),
+        ]);
+        fake.desk().stack = partly.clone();
+        {
+            let rights = &mut guard.state().lock().rights;
+            assert!(rights.displaced(TARGET, USER, &partly).is_some());
+            let order = rights.order(TARGET).unwrap();
+            order.actions -= 1;
+            order.until = Instant::now();
+        }
+        let _watch = guard.guard_order(OTHER, USER, armed(guard.desktop()), Some(&partly));
+        let rights = &mut guard.state().lock().rights;
+        assert_eq!(
+            rights.order(OTHER).unwrap().covering,
+            resting.covering(OTHER)
+        );
+        rights.restored(TARGET);
+        assert!(!rights.guards(Some(TARGET)), "over");
     }
 
     #[test]

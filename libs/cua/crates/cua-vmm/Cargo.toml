@@ -16,8 +16,17 @@ qemu = ["dep:cua-spacesd-client"]
 # `container` CLI, cua's own pinned copy.
 containerization = ["dep:reqwest"]
 # Memory checkpoints of gVisor containers give a restored Space its identity
-# through cua-spacesd's `Init`.
-container = ["dep:bollard", "dep:bytes", "dep:tar", "dep:cua-spacesd-client", "dep:pbjson-types"]
+# through cua-spacesd's `Init`. hyper: the Windows engine pipe, whose server is
+# verified on every connection.
+container = [
+    "dep:bollard",
+    "dep:bytes",
+    "dep:tar",
+    "dep:cua-spacesd-client",
+    "dep:pbjson-types",
+    "dep:hyper",
+    "dep:hyper-util",
+]
 # microVMs: Firecracker on Linux/KVM (pasta networking, snapshots over the
 # Firecracker API) and Virtualization.framework on macOS (the cua-vz monitor,
 # gvproxy networking, saved machine states); OCI rootfs as squashfs, the
@@ -78,7 +87,7 @@ png = { version = "0.18", optional = true }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
 # Opt-in QEMU test: the SDK client checks the guest accepts the delivered token.

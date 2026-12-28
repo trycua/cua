@@ -91,14 +91,6 @@
         "libs/python/cua-sandbox/tests/test_oci.py"
       ]
     },
-    "docker.io/trycua/cuabot:latest": {
-      "reason": "cuabot's own Docker Hub image (a separate product, not a sandbox image)",
-      "paths": [
-        "libs/cuabot/src/cuabot.tsx",
-        "libs/cuabot/src/cuabotd.ts",
-        "libs/cuabot/src/utils.ts"
-      ]
-    },
     "docker.io/trycua/macos-tahoe:latest-oci": {
       "reason": "Lume examples of Docker Hub macOS refs (registry parsing), not a published sandbox image",
       "paths": [

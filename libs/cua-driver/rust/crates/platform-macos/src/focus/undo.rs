@@ -220,11 +220,11 @@ impl Rights {
 
     /// Whether the order of `target` below `front` is being kept. A transient
     /// raise from an earlier step is not the user's resting window order.
-    pub(super) fn restores(&mut self, target: i32, front: i32, now: Instant) -> bool {
+    fn restores(&mut self, target: i32, front: i32, now: Instant) -> bool {
         self.order(target).is_some_and(|o| o.is_kept(front, now))
     }
 
-    /// The windows to put back above `target`, if `stack` shows it over one it
+    /// The windows to put back above `target` and the right to do so, if `stack` shows it over one it
     /// was below. When no kept order is disturbed, `stack` is how the user has
     /// their windows now, so later restores follow it.
     pub(super) fn displaced(
@@ -232,7 +232,7 @@ impl Rights {
         target: i32,
         front: i32,
         stack: &WindowStack,
-    ) -> Option<Vec<StackedWindow>> {
+    ) -> Option<(Vec<StackedWindow>, UndoWatch)> {
         let now = Instant::now();
         let kept = |o: &Order| o.is_kept(front, now);
         let disturbed =
@@ -240,7 +240,7 @@ impl Rights {
         let orders = || self.orders.iter().filter(|o| kept(o));
         if let Some(order) = orders().find(|o| o.target == target) {
             if stack.displaced(target, &order.covering) {
-                return Some(order.covering.clone());
+                return Some((order.covering.clone(), order.undo.clone()));
             }
         }
         // An empty order is a failed read.
@@ -1009,6 +1009,25 @@ mod tests {
         assert!(guard.restore_raise(TARGET, USER, None));
         assert_eq!(fake.called(&format!("raise {USER}")), 1);
         assert_eq!(fake.called(&format!("raise_window {USER} 6")), 0);
+    }
+
+    #[test]
+    fn a_restore_that_outlasts_the_tail_still_ends_with_the_users_window_on_top() {
+        let (fake, guard) = desk();
+        let resting = stack(&[win(USER, true, 5), win(USER, true, 6), win(TARGET, true, 3)]);
+        ordered(guard, &resting);
+        fake.desk().stack = resting.clone();
+        fake.desk().lift(TARGET);
+        fake.desk().raise_delay = Duration::from_millis(60);
+        {
+            let rights = &mut guard.state().lock().rights;
+            let order = rights.order(TARGET).unwrap();
+            order.actions = 0;
+            order.until = Instant::now() + Duration::from_millis(50);
+        }
+        assert!(guard.restore_order(TARGET, USER, None));
+        assert!(!guard.state().lock().rights.guards(Some(TARGET)), "over");
+        assert_eq!(fake.desk().stack, resting);
     }
 
     #[test]

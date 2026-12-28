@@ -93,6 +93,10 @@ impl WindowStack {
     /// The order once the windows of `covering` that are on screen are raised
     /// again, back to front.
     pub fn restored(self, covering: &[StackedWindow]) -> Self {
+        let ordinary = self.0.iter().filter(|w| w.ordinary);
+        if ordinary.take(covering.len()).eq(covering) {
+            return self;
+        }
         let raised = covering.iter().filter(|w| self.0.contains(w));
         let others = self.0.iter().filter(|w| !covering.contains(w));
         Self(raised.chain(others).copied().collect())
@@ -468,14 +472,13 @@ impl KeyFocus {
         if fronted {
             stack = self.native.stack();
         }
-        let Some(covering) = self.state().lock().rights.displaced(target, front, &stack) else {
+        let Some((covering, undo)) = self.state().lock().rights.displaced(target, front, &stack)
+        else {
             return fronted;
         };
-        let owned = || {
-            let now = Instant::now();
-            self.state().lock().rights.restores(target, front, now)
-                && self.native.frontmost() == Some(front)
-        };
+        // Once begun, finish also after the tail: halfway through, another
+        // window can be above the user's.
+        let owned = || undo.is_armed() && self.native.frontmost() == Some(front);
         // Each raise puts one window at the front, so go back to front.
         let mut restored = true;
         for window in covering.iter().rev().filter(|w| stack.0.contains(w)) {
@@ -745,6 +748,8 @@ pub(super) mod tests {
         pub(in crate::focus) obeys: bool,
         /// The window that `raise` puts in front, else the app's topmost.
         pub(in crate::focus) focused: Option<u32>,
+        /// How long an app takes to raise one window.
+        pub(in crate::focus) raise_delay: Duration,
         /// One window whose AXRaise fails, if any.
         pub(in crate::focus) deny_window: Option<(i32, u32)>,
         menu: bool,
@@ -811,6 +816,7 @@ pub(super) mod tests {
                 user_switched: false,
                 obeys: true,
                 focused: None,
+                raise_delay: Duration::ZERO,
                 deny_window: None,
                 menu: false,
                 thefts: Vec::new(),
@@ -895,6 +901,8 @@ pub(super) mod tests {
         }
         fn raise_window(&self, pid: i32, window: u32) -> bool {
             self.call(format!("raise_window {pid} {window}"));
+            let delay = self.desk().raise_delay;
+            std::thread::sleep(delay);
             let mut desk = self.desk();
             if !desk.obeys || desk.deny_window == Some((pid, window)) {
                 return false;

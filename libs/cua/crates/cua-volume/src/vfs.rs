@@ -36,7 +36,7 @@ use crate::backend::{Condition, ObjectMeta};
 use crate::cache::BlockCache;
 use crate::drive::{Change, ChangeSink, FOLDER_MARKER, is_internal, is_internal_name};
 use crate::feed::{Conflict, Feed, FeedEntry, RemoteListener, conflict_path};
-use crate::path::fold_component;
+use crate::path::{check_portable, fold_component};
 use crate::stream::Streamer;
 use crate::{Context, Drive, Error, Mode, Result, Session, now_ms};
 
@@ -380,6 +380,9 @@ fn name_of(key: &str) -> &str {
 fn check_name(name: &str) -> Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\']) {
         return Err(Error::Invalid(format!("name {name:?}")));
+    }
+    if cfg!(windows) {
+        check_portable(name)?;
     }
     if is_internal_name(name) {
         return Err(Error::Invalid(format!("{name}: reserved name")));
@@ -948,6 +951,8 @@ impl Vfs {
             File::create(&path)?;
             return self.attr_of(&key, false).await;
         }
+        // Refused here, not at the upload, when the caller has gone.
+        self.session().check_new_name(&key).await?;
         self.ensure_dirty(&key, true).await?;
         self.touch_dirty(&key);
         self.attr_of(&key, false).await
@@ -1145,6 +1150,7 @@ impl Vfs {
         // Before anything changes, here or in the store.
         let session = self.session();
         session.require_write_all([src.as_str(), dst.as_str()], "move")?;
+        session.check_new_name(&dst).await?;
         self.settle(&src).await;
         self.settle(&dst).await;
         let backend = session.drive().backend();

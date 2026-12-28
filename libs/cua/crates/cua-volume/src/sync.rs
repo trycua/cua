@@ -82,7 +82,8 @@ pub struct PushReport {
     pub uploaded: Vec<String>,
     pub deleted: Vec<String>,
     pub unchanged: usize,
-    /// Files the scanner kept out: `(path, kind)`.
+    /// Files kept out: `(path, why)`, the kind of secret the scanner found
+    /// or what is wrong with the name.
     pub blocked: Vec<(String, String)>,
     pub bytes: u64,
     /// Every file the source holds and the drive now records: the next
@@ -158,7 +159,14 @@ pub async fn push(
         if ignored(&rel) {
             continue;
         }
-        batch.push((format!("{prefix}{}", path::normalize(&rel)?), bytes));
+        match path::normalize(&rel) {
+            Ok(rel) => batch.push((format!("{prefix}{rel}"), bytes)),
+            // One name the drive cannot hold does not keep the rest out.
+            Err(e) => {
+                recorded.remove(&rel);
+                report.blocked.push((rel, e.to_string()));
+            }
+        }
     }
     let (written, blocked) = session.write_many_quiet(batch).await?;
     for m in written {
@@ -245,6 +253,10 @@ pub async fn pull(
     for o in objects {
         let rel = o.key[prefix.len()..].to_string();
         if ignored(&rel) {
+            continue;
+        }
+        if let Err(e) = path::normalize(&o.key) {
+            tracing::warn!(key = %o.key, error = %e, "sync: left out a file this system cannot hold");
             continue;
         }
         out.held.insert(rel.clone());

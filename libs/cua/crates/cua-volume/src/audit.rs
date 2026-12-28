@@ -7,9 +7,14 @@
 //! sync and lease change is a line; reads and writes by agents are lines
 //! too. Each line's hash covers the previous hash, so an edited or truncated
 //! log is reported by [`AuditLog::verify`] rather than shown as clean.
+//!
+//! The log is read as a stream, whatever its length, and a bad line never
+//! hides the ones after it. A crash can leave the start of a line at the end
+//! of the file: that event was never logged, so it is not a fault, and the
+//! next append removes it and says so in a `repair` event.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -18,8 +23,6 @@ use crate::{Error, Result, now_ms, sha256_hex};
 
 /// The chain's first `prev`.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-/// Lines read at most.
-const MAX_LINES: usize = 500_000;
 
 /// The hashed part of a line (field order is the canonical form).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +32,7 @@ pub struct Event {
     /// `user`, `agent:ada`, `space:local-work`.
     pub principal: String,
     /// `read`, `write`, `delete`, `grant`, `revoke`, `request`, `approve`,
-    /// `deny`, `denied`, `secret_blocked`, `sync_in`, `sync_out`, `lease`.
+    /// `deny`, `denied`, `secret_blocked`, `sync_in`, `sync_out`, `lease`, `repair`.
     pub action: String,
     /// The key or prefix.
     pub path: String,
@@ -50,6 +53,43 @@ fn hash(body: &Event) -> String {
     sha256_hex(format!("{}\n{json}", body.prev).as_bytes())
 }
 
+impl Line {
+    fn new(body: Event) -> Line {
+        Line {
+            hash: hash(&body),
+            body,
+        }
+    }
+
+    fn intact(&self) -> bool {
+        hash(&self.body) == self.hash
+    }
+
+    /// The event on `raw`. Older versions appended right after a line a
+    /// crash had cut short; the whole event is then the end of that line.
+    fn parse(raw: &[u8]) -> Option<Line> {
+        if let Ok(l) = serde_json::from_slice(raw) {
+            return Some(l);
+        }
+        // Unescaped quotes: this cannot be inside an event's own text.
+        const START: &[u8] = b"{\"seq\":";
+        let at = raw.windows(START.len()).rposition(|w| w == START)?;
+        serde_json::from_slice(&raw[at..]).ok().filter(Line::intact)
+    }
+}
+
+/// What a pass over the log found.
+struct Pass {
+    /// The newest event's `seq` and hash.
+    last: (u64, String),
+    /// `Err` names the first bad line.
+    verdict: std::result::Result<(), String>,
+    /// Bytes up to the end of the last whole line.
+    whole: u64,
+    /// The end of the log a crash cut short.
+    torn: Vec<u8>,
+}
+
 /// An append-only, hash-chained log file.
 #[derive(Clone, Debug)]
 pub struct AuditLog {
@@ -65,20 +105,78 @@ impl AuditLog {
         &self.path
     }
 
-    fn last(&self) -> Result<(u64, String)> {
-        let f = match File::open(&self.path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, GENESIS.into())),
+    /// Reads the log from the start, handing every intact event to `each`.
+    fn pass(&self, mut each: impl FnMut(Event)) -> Result<Pass> {
+        let mut out = Pass {
+            last: (0, GENESIS.into()),
+            verdict: Ok(()),
+            whole: 0,
+            torn: vec![],
+        };
+        let mut log = match File::open(&self.path) {
+            Ok(f) => BufReader::new(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
             Err(e) => return Err(e.into()),
         };
-        let mut last = (0, GENESIS.to_string());
-        for line in BufReader::new(f).lines().take(MAX_LINES) {
-            let line = line?;
-            if let Ok(l) = serde_json::from_str::<Line>(&line) {
-                last = (l.body.seq, l.hash);
+        let mut raw = vec![];
+        for n in 1u64.. {
+            raw.clear();
+            let len = log.read_until(b'\n', &mut raw)? as u64;
+            if len == 0 {
+                break;
+            }
+            let ended = raw.last() == Some(&b'\n');
+            let line = Line::parse(&raw);
+            if !ended && line.is_none() {
+                out.torn = raw;
+                break;
+            }
+            out.whole += len;
+            let bad = match line {
+                None if raw.trim_ascii().is_empty() => None,
+                None => Some("malformed"),
+                Some(l) => {
+                    let bad = if l.body.prev != out.last.1 {
+                        Some("chain broken")
+                    } else if !l.intact() {
+                        Some("altered")
+                    } else {
+                        None
+                    };
+                    let intact = l.intact();
+                    out.last = (l.body.seq, l.hash);
+                    if intact {
+                        each(l.body);
+                    }
+                    bad
+                }
+            };
+            if let Some(bad) = bad
+                && out.verdict.is_ok()
+            {
+                out.verdict = Err(format!("line {n}: {bad}"));
             }
         }
-        Ok(last)
+        Ok(out)
+    }
+
+    /// Makes the end of the log a place to append to: the end of a line.
+    /// Returns the newest event's `seq` and hash, and what was removed.
+    fn mend(&self) -> Result<((u64, String), Option<String>)> {
+        let found = self.pass(|_| ())?;
+        if !found.torn.is_empty() {
+            OpenOptions::new()
+                .write(true)
+                .open(&self.path)?
+                .set_len(found.whole)?;
+            let what = format!(
+                "removed {} bytes of a line cut short, sha256 {}",
+                found.torn.len(),
+                sha256_hex(&found.torn)
+            );
+            return Ok((found.last, Some(what)));
+        }
+        Ok((found.last, None))
     }
 
     /// Appends one event (under an exclusive lock across processes).
@@ -102,76 +200,72 @@ impl AuditLog {
             .ok()
             .and_then(|b| serde_json::from_slice::<(u64, String, u64)>(&b).ok())
             .filter(|(_, _, l)| *l == len);
-        let (seq, prev) = match cached {
-            Some((seq, hash, _)) => (seq, hash),
-            None => self.last()?,
+        let ((mut seq, mut prev), repaired) = match cached {
+            Some((seq, hash, _)) => ((seq, hash), None),
+            None => self.mend()?,
         };
-        let body = Event {
-            seq: seq + 1,
-            ts_ms: now_ms(),
-            principal: principal.into(),
-            action: action.into(),
-            path: path.into(),
-            detail: detail.chars().take(500).collect(),
-            prev,
-        };
-        let line = Line {
-            hash: hash(&body),
-            body,
-        };
+        let repair = repaired
+            .as_deref()
+            .map(|what| ("volume", "repair", "audit.jsonl", what));
+        let mut text = vec![];
+        // A crash after a line's last byte but before its newline.
+        if !self.ends_in_newline()? {
+            text.push(b'\n');
+        }
+        for (principal, action, path, detail) in repair
+            .into_iter()
+            .chain([(principal, action, path, detail)])
+        {
+            let line = Line::new(Event {
+                seq: seq + 1,
+                ts_ms: now_ms(),
+                principal: principal.into(),
+                action: action.into(),
+                path: path.into(),
+                detail: detail.chars().take(500).collect(),
+                prev,
+            });
+            serde_json::to_writer(&mut text, &line)?;
+            text.push(b'\n');
+            (seq, prev) = (line.body.seq, line.hash);
+        }
         let mut f = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
-        writeln!(f, "{}", serde_json::to_string(&line)?)?;
+        f.write_all(&text)?;
         f.sync_data()?;
         let len = f.metadata()?.len();
-        let _ = fs::write(
-            &head_path,
-            serde_json::to_vec(&(line.body.seq, &line.hash, len))?,
-        );
+        let _ = fs::write(&head_path, serde_json::to_vec(&(seq, &prev, len))?);
         Ok(())
     }
 
-    /// The newest `limit` events, newest first, and whether the whole chain
-    /// verified (`Err` names the first bad line).
-    pub fn tail(&self, limit: usize) -> Result<(Vec<Event>, std::result::Result<(), String>)> {
-        let f = match File::open(&self.path) {
+    /// Whether the log is empty or its last line is finished.
+    fn ends_in_newline(&self) -> Result<bool> {
+        let mut f = match File::open(&self.path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], Ok(()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             Err(e) => return Err(e.into()),
         };
-        let mut all = std::collections::VecDeque::new();
-        let mut prev = GENESIS.to_string();
-        let mut verdict = Ok(());
-        for (i, line) in BufReader::new(f).lines().enumerate() {
-            if i >= MAX_LINES {
-                verdict = Err("audit log too long to verify".into());
-                break;
-            }
-            let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(l) = serde_json::from_str::<Line>(&line) else {
-                verdict = Err(format!("line {}: malformed", i + 1));
-                break;
-            };
-            if l.body.prev != prev {
-                verdict = Err(format!("line {}: chain broken", i + 1));
-                break;
-            }
-            if hash(&l.body) != l.hash {
-                verdict = Err(format!("line {}: altered", i + 1));
-                break;
-            }
-            prev = l.hash;
-            all.push_back(l.body);
-            if all.len() > limit.max(1) {
-                all.pop_front();
-            }
+        if f.metadata()?.len() == 0 {
+            return Ok(true);
         }
-        Ok((all.into_iter().rev().collect(), verdict))
+        f.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8];
+        f.read_exact(&mut last)?;
+        Ok(last == *b"\n")
+    }
+
+    /// The newest `limit` events, newest first, and whether the whole chain
+    /// verified (`Err` names the first bad line). Events after a bad line
+    /// are there too; an altered one is not.
+    pub fn tail(&self, limit: usize) -> Result<(Vec<Event>, std::result::Result<(), String>)> {
+        let mut newest = std::collections::VecDeque::new();
+        let found = self.pass(|event| {
+            newest.push_front(event);
+            newest.truncate(limit.max(1));
+        })?;
+        Ok((newest.into(), found.verdict))
     }
 
     /// Verifies the chain.
@@ -210,5 +304,129 @@ mod tests {
                 .to_string()
                 .contains("chain broken")
         );
+    }
+
+    fn actions(events: &[Event]) -> Vec<&str> {
+        events.iter().map(|e| e.action.as_str()).collect()
+    }
+
+    fn cut_short(log: &AuditLog, tail: &[u8]) {
+        let mut f = OpenOptions::new().append(true).open(log.path()).unwrap();
+        f.write_all(tail).unwrap();
+    }
+
+    #[test]
+    fn a_long_log_still_shows_what_is_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        let mut out = std::io::BufWriter::new(File::create(log.path()).unwrap());
+        let mut prev = GENESIS.to_string();
+        const LINES: u64 = 500_050;
+        for seq in 1..=LINES {
+            let line = Line::new(Event {
+                seq,
+                ts_ms: 0,
+                principal: "user".into(),
+                action: "read".into(),
+                path: "p".into(),
+                detail: String::new(),
+                prev,
+            });
+            serde_json::to_writer(&mut out, &line).unwrap();
+            out.write_all(b"\n").unwrap();
+            prev = line.hash;
+        }
+        out.into_inner().unwrap();
+        // No head sidecar: the append finds the end by itself.
+        log.append("user", "grant", "p", "").unwrap();
+        let (tail, verdict) = log.tail(2).unwrap();
+        assert_eq!(verdict, Ok(()));
+        assert_eq!(actions(&tail), ["grant", "read"]);
+        assert_eq!(tail[0].seq, LINES + 1);
+    }
+
+    #[test]
+    fn a_line_cut_short_is_removed_by_the_next_append() {
+        let dir = tempfile::tempdir().unwrap();
+        for torn in [&b"{\"seq\":3,\"ts_ms\":1,\"prin"[..], b"\0\0\0\0", b"\xff"] {
+            let log = AuditLog::new(dir.path().join(sha256_hex(torn)).join("audit.jsonl"));
+            log.append("user", "one", "", "").unwrap();
+            log.append("user", "two", "", "").unwrap();
+            cut_short(&log, torn);
+            let (tail, verdict) = log.tail(9).unwrap();
+            assert_eq!((actions(&tail), verdict), (vec!["two", "one"], Ok(())));
+            log.append("user", "three", "", "").unwrap();
+            log.append("user", "four", "", "").unwrap();
+            let (tail, verdict) = log.tail(9).unwrap();
+            assert_eq!(verdict, Ok(()));
+            assert_eq!(actions(&tail), ["four", "three", "repair", "two", "one"]);
+            assert!(tail[2].detail.contains(&format!("{} bytes", torn.len())));
+        }
+    }
+
+    #[test]
+    fn a_line_without_its_newline_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        log.append("user", "one", "", "").unwrap();
+        let len = fs::metadata(log.path()).unwrap().len();
+        let f = OpenOptions::new().write(true).open(log.path()).unwrap();
+        f.set_len(len - 1).unwrap();
+        log.append("user", "two", "", "").unwrap();
+        let (tail, verdict) = log.tail(9).unwrap();
+        assert_eq!((actions(&tail), verdict), (vec!["two", "one"], Ok(())));
+    }
+
+    /// What an older version left: the next event on the cut line.
+    #[test]
+    fn an_event_appended_to_a_cut_line_is_not_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        for action in ["one", "two", "three"] {
+            log.append("user", action, "", "{\"seq\":").unwrap();
+        }
+        let text = fs::read_to_string(log.path()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let glued = format!(
+            "{}\n{}{}\n{}\n",
+            lines[0],
+            &lines[1][..40],
+            lines[1],
+            lines[2]
+        );
+        fs::write(log.path(), glued).unwrap();
+        let (tail, verdict) = log.tail(9).unwrap();
+        assert_eq!(verdict, Ok(()));
+        assert_eq!(actions(&tail), ["three", "two", "one"]);
+    }
+
+    #[test]
+    fn a_bad_line_is_reported_and_hides_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = AuditLog::new(dir.path().join("audit.jsonl"));
+        for action in ["one", "two", "three"] {
+            log.append("user", action, "", "").unwrap();
+        }
+        let text = fs::read_to_string(log.path()).unwrap();
+        for (from, to, bad, seen) in [
+            (
+                "two",
+                "2wo",
+                "line 2: altered",
+                vec!["four", "three", "one"],
+            ),
+            (
+                "{\"seq\":2",
+                "{\"seq\"",
+                "line 2: malformed",
+                vec!["four", "three", "one"],
+            ),
+        ] {
+            fs::write(log.path(), text.replace(from, to)).unwrap();
+            log.append("user", "four", "", "").unwrap();
+            let (tail, verdict) = log.tail(9).unwrap();
+            assert_eq!(verdict, Err(bad.to_string()));
+            assert_eq!(actions(&tail), seen);
+        }
     }
 }

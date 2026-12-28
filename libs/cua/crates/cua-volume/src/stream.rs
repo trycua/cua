@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::Result;
-use crate::backend::Backend;
+use crate::backend::{Backend, has_version_id};
 use crate::cache::{BLOCK, BlockCache};
 
 /// First read-ahead window after a sequential read is seen.
@@ -58,12 +58,6 @@ impl std::fmt::Debug for Streamer {
             .field("cache", &self.cache.is_some())
             .finish()
     }
-}
-
-/// Whether `version` names one content of a key. A store without
-/// versioning answers with no id (or S3's `null`) for every content.
-fn has_version_id(version: &str) -> bool {
-    !version.is_empty() && version != "null"
 }
 
 impl Streamer {

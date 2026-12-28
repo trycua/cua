@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.15](https://github.com/trycua/cua/compare/lume-v0.11.14...lume-v0.11.15) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** keep settings, storage lookups and offline setup consistent ([#10974](https://github.com/trycua/cua/issues/10974)) ([82708fc](https://github.com/trycua/cua/commit/82708fcdddee4465e4da4d5c91536077cf92a7a7))
+* **lume:** limit HTTP connections and read daemon logs in bounded parts ([#10975](https://github.com/trycua/cua/issues/10975)) ([8e4ea39](https://github.com/trycua/cua/commit/8e4ea394d754ab6203524f0bc4481f2ac3eccb35))
+
 ## [0.11.14](https://github.com/trycua/cua/compare/lume-v0.11.13...lume-v0.11.14) (2026-12-28)
 
 

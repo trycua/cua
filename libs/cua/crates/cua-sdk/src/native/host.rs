@@ -213,7 +213,7 @@ impl From<cua_host::DefaultSpace> for DefaultSpace {
 
 /// A one-time code that adds a machine to the account ("Add a machine"
 /// by link or QR code).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct PairingCode {
     /// `pc_…` (to revoke it).
     pub id: String,
@@ -238,6 +238,27 @@ pub struct PairingCode {
     pub used_at: Option<u64>,
     /// The machine it added (relay machine id).
     pub machine: Option<String>,
+}
+
+/// Hand-written so that the code, and the link and commands that carry it,
+/// never reach a log or an error text: whoever has it can add a machine.
+impl std::fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |v: &Option<String>| v.as_ref().map(|_| "<redacted>");
+        f.debug_struct("PairingCode")
+            .field("id", &self.id)
+            .field("code", &redacted(&self.code))
+            .field("url", &redacted(&self.url))
+            .field("install_sh", &redacted(&self.install_sh))
+            .field("install_powershell", &redacted(&self.install_powershell))
+            .field("state", &self.state)
+            .field("team", &self.team)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("used_at", &self.used_at)
+            .field("machine", &self.machine)
+            .finish()
+    }
 }
 
 impl PairingCode {

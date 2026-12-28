@@ -15,7 +15,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite;
 
 /// A connection the dialer made: TCP from this host, or a stream through
 /// an exit (a SOCKS5 proxy, another Space's exit).
@@ -187,21 +187,8 @@ impl Space {
         } else {
             resp.ws_path.clone()
         };
-        let mut request = self
-            .websocket_url(&ws_path)?
-            .into_client_request()
-            .map_err(|e| Error::Stream(e.to_string()))?;
-        for (k, v) in self.websocket_headers().await? {
-            if let (Ok(k), Ok(v)) = (
-                http::HeaderName::from_bytes(k.as_bytes()),
-                http::HeaderValue::from_str(&v),
-            ) {
-                request.headers_mut().insert(k, v);
-            }
-        }
-        cua_spacesd_client::transport::ensure_crypto_provider();
-        let ws = match tokio_tungstenite::connect_async(request).await {
-            Ok((ws, _)) => ws,
+        let ws = match self.open_websocket("hotspot", &ws_path, None).await {
+            Ok(ws) => ws,
             Err(e) => {
                 let _ = self
                     .spacesd()?
@@ -210,7 +197,7 @@ impl Space {
                         hotspot_id: resp.hotspot_id.clone(),
                     })
                     .await;
-                return Err(Error::Stream(format!("hotspot socket: {e}")));
+                return Err(e);
             }
         };
         let (sink, stream) = ws.split();

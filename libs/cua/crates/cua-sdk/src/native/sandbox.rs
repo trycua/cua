@@ -842,12 +842,23 @@ pub struct SandboxListing {
 }
 
 /// An HTTP header.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct HttpHeader {
     /// Name.
     pub name: String,
     /// Value.
     pub value: String,
+}
+
+/// Hand-written so that the credential a header carries (an endpoint's
+/// bearer, a gateway token) never reaches a log or an error text.
+impl std::fmt::Debug for HttpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpHeader")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Where a sandbox service is reachable from this process.
@@ -945,7 +956,7 @@ impl From<cua_daemon_core::shares::PublicUrl> for PublicUrl {
 }
 
 /// A media bridge for webviews (daemon mode).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct MediaBridge {
     /// Loopback `ws://` URL carrying a short-lived bridge ticket. Speaks
     /// rcdp wire v2 unchanged; no env token is exposed.
@@ -956,6 +967,17 @@ pub struct MediaBridge {
     /// `cua.env.v1.OpenMediaResponse` as proto3 JSON (upstream ticket
     /// removed).
     pub open_media_response_json: String,
+}
+
+/// Hand-written so that the ticket never reaches a log or an error text.
+impl std::fmt::Debug for MediaBridge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaBridge")
+            .field("ws_url", &"<redacted>")
+            .field("ticket", &"<redacted>")
+            .field("open_media_response_json", &self.open_media_response_json)
+            .finish()
+    }
 }
 
 /// Creates, finds and manages sandboxes.
@@ -1264,11 +1286,7 @@ impl From<cua_proto::daemon::v1::Checkpoint> for CheckpointSummary {
             runtime_type: c.runtime_type,
             created_at: c
                 .created_at
-                .map(|t| {
-                    let at = std::time::UNIX_EPOCH
-                        + std::time::Duration::new(t.seconds.max(0) as u64, t.nanos.max(0) as u32);
-                    humantime::format_rfc3339_seconds(at).to_string()
-                })
+                .and_then(|t| super::rfc3339(t.seconds))
                 .unwrap_or_default(),
             image: c.image,
             pinned: c.pinned,

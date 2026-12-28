@@ -5,8 +5,9 @@
 //!
 //! Callbacks run on one dedicated delivery thread per session, never on the
 //! network task. When a sink falls behind, *video* frames are dropped
-//! (latest-frame semantics, counted in `stats()`); audio packets and control
-//! events are never dropped before the 1024-item queue bound.
+//! (latest-frame semantics, counted in `stats()`) once 1024 items or
+//! 64 MiB of video wait; audio packets and control events are never dropped:
+//! the socket is read no further until the sink makes room.
 
 use crate::MediaOpenOptions;
 use crate::{CuaError, Result};
@@ -16,9 +17,9 @@ use serde_json::Value;
 use std::pin::Pin;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
-    mpsc,
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
+use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
 /// One encoded video access unit.
@@ -176,6 +177,18 @@ enum Item {
     Audio(AudioPacket),
     Event(MediaEvent),
 }
+
+/// Items waiting for the sink.
+const QUEUE_ITEMS: usize = 1024;
+
+/// Video payload waiting for the sink. A lone frame is always taken, so a
+/// frame larger than this still arrives. (Uncompressed `bgra` frames are
+/// tens of MiB each: a bound on their number alone is none on memory.)
+const QUEUE_VIDEO_BYTES: usize = 64 * 1024 * 1024;
+
+/// How long [`Dial::Direct`] waits for the socket to open, the same as an
+/// endpoint's default connect timeout.
+const DIRECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// A live media session.
 #[derive(uniffi::Object)]
@@ -376,7 +389,8 @@ impl Conn {
 
 /// How [`connect`] reaches a media socket.
 pub(crate) enum Dial {
-    /// A URL the caller chose, such as the daemon's loopback bridge.
+    /// A URL the caller chose, such as the daemon's loopback bridge, bounded
+    /// by [`DIRECT_TIMEOUT`].
     Direct,
     /// A spacesd endpoint's socket: routed like its RPC (`HTTP(S)_PROXY`,
     /// `NO_PROXY`), bounded by the client's connect timeout.
@@ -414,9 +428,12 @@ pub(crate) async fn connect(
         }
     }
     let opened = match dial {
-        Dial::Direct => tokio_tungstenite::connect_async(request)
-            .await
-            .map(|(ws, _)| halves(ws)),
+        Dial::Direct => {
+            tokio::time::timeout(DIRECT_TIMEOUT, tokio_tungstenite::connect_async(request))
+                .await
+                .map_err(|_| CuaError::Timeout("media socket: no answer to the upgrade".into()))?
+                .map(|(ws, _)| halves(ws))
+        }
         Dial::Endpoint(timeout) => cua_spacesd_client::connect_websocket(request, None, timeout)
             .await
             .map(|(ws, _)| halves(ws)),
@@ -436,16 +453,21 @@ pub(crate) async fn connect(
     let closed = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(Counters::default());
 
-    // Delivery thread: foreign callbacks never run on the network task.
-    let (dtx, drx) = mpsc::sync_channel::<Item>(1024);
+    // Delivery thread: foreign callbacks never run on the network task, and
+    // the network task awaits room in the queue, so a sink that is stuck
+    // holds up its own session and never one of the runtime's few workers.
+    let (dtx, mut drx) = mpsc::channel::<Item>(QUEUE_ITEMS);
+    let queued = Arc::new(AtomicUsize::new(0));
     {
         let counters = counters.clone();
+        let queued = queued.clone();
         std::thread::Builder::new()
             .name("cua-media-sink".into())
             .spawn(move || {
-                while let Ok(item) = drx.recv() {
+                while let Some(item) = drx.blocking_recv() {
                     match item {
                         Item::Frame(f) => {
+                            queued.fetch_sub(f.data.len(), Ordering::Relaxed);
                             counters.frames.fetch_add(1, Ordering::Relaxed);
                             frames.on_frame(f);
                         }
@@ -488,19 +510,25 @@ pub(crate) async fn connect(
                         Some(Ok(tungstenite::Message::Binary(b))) => match parse_binary(&b) {
                             Some(Binary::Video(f)) => {
                                 counters.saw_frame(&f);
-                                if dtx.try_send(Item::Frame(f)).is_err() {
+                                // Only this task adds, so the sum cannot grow in between.
+                                let len = f.data.len();
+                                let waiting = queued.load(Ordering::Relaxed);
+                                let room = waiting == 0 || waiting + len <= QUEUE_VIDEO_BYTES;
+                                queued.fetch_add(len, Ordering::Relaxed);
+                                if !room || dtx.try_send(Item::Frame(f)).is_err() {
+                                    queued.fetch_sub(len, Ordering::Relaxed);
                                     counters.frames_dropped.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                             Some(Binary::Audio(a)) => {
-                                let _ = dtx.send(Item::Audio(a));
+                                let _ = dtx.send(Item::Audio(a)).await;
                             }
                             None => {
                                 counters.malformed.fetch_add(1, Ordering::Relaxed);
                             }
                         },
                         Some(Ok(tungstenite::Message::Text(t))) => {
-                            let _ = dtx.send(Item::Event(event_of(t.as_str())));
+                            let _ = dtx.send(Item::Event(event_of(t.as_str()))).await;
                         }
                         Some(Ok(tungstenite::Message::Close(c))) => {
                             if let Some(c) = c {
@@ -527,7 +555,8 @@ pub(crate) async fn connect(
             let _ = dtx.send(Item::Event(MediaEvent {
                 kind: "closed".into(),
                 json: close_json.to_string(),
-            }));
+            }))
+            .await;
         })
     };
     Ok(Conn {
@@ -778,6 +807,25 @@ mod tests {
         let mut v = video_packet(&serde_json::json!({"sequence":1,"codec":"png"}), b"x");
         v.push(0);
         assert!(parse_binary(&v).is_none());
+    }
+
+    struct NoSink;
+
+    impl FrameSink for NoSink {
+        fn on_frame(&self, _: VideoFrame) {}
+        fn on_event(&self, _: MediaEvent) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_that_never_answers_the_upgrade_is_a_timeout() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/media", silent.local_addr().unwrap());
+        let opening = connect(&url, &[], Dial::Direct, Arc::new(NoSink), None);
+        match tokio::time::timeout(std::time::Duration::from_secs(60), opening).await {
+            Ok(Err(CuaError::Timeout(_))) => {}
+            Ok(other) => panic!("{:?}", other.map(|_| ())),
+            Err(_) => panic!("still waiting after a minute"),
+        }
     }
 }
 

@@ -34,7 +34,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite;
 
 use crate::error::{Error, Result};
 use crate::hotspot::ExitStream;
@@ -406,24 +406,9 @@ impl Space {
         resp: &pb::StartHostPortsResponse,
         proxy: Option<crate::Spaces>,
     ) -> Result<Session> {
-        let mut request = self
-            .websocket_url(&resp.ws_path)?
-            .into_client_request()
-            .map_err(|e| Error::Stream(e.to_string()))?;
-        for (k, v) in self.websocket_headers().await? {
-            if let (Ok(k), Ok(v)) = (
-                http::HeaderName::from_bytes(k.as_bytes()),
-                http::HeaderValue::from_str(&v),
-            ) {
-                request.headers_mut().insert(k, v);
-            }
-        }
-        cua_spacesd_client::transport::ensure_crypto_provider();
-        let connect = tokio_tungstenite::connect_async(request);
-        let (ws, _) = tokio::time::timeout(SOCKET_TIMEOUT, connect)
-            .await
-            .map_err(|_| Error::Stream("host ports socket: the Space did not answer".into()))?
-            .map_err(|e| Error::Stream(format!("host ports socket: {e}")))?;
+        let ws = self
+            .open_websocket("host ports", &resp.ws_path, None)
+            .await?;
         let (sink, stream) = ws.split();
         let sink = sink.with(|bytes: Vec<u8>| async move {
             Ok::<_, tungstenite::Error>(tungstenite::Message::Binary(bytes.into()))
@@ -659,8 +644,10 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use cua_hotspot::Frame;
+    use cua_proto::env::v1::stream_service_server::{StreamService, StreamServiceServer};
     use cua_proto::env::v1::system_service_server::{SystemService, SystemServiceServer};
     use cua_proto::env::v1::tunnel_service_server::{TunnelService, TunnelServiceServer};
+    use cua_proto::env::v1::volume_service_server::{VolumeService, VolumeServiceServer};
     use cua_sandbox_core::{
         InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec, LocalState,
         LocalSummary, PowerControl, RuntimeResult, SandboxState,
@@ -796,8 +783,14 @@ pub(crate) mod tests {
         extra: Mutex<Vec<u32>>,
         refuse_socket: AtomicBool,
         fail_stop: AtomicBool,
+        /// It takes sockets and never answers their upgrade.
+        silent_socket: AtomicBool,
+        /// Sockets it left without an answer.
+        unanswered: AtomicUsize,
         /// Whether it has a hotspot.
         hotspot: AtomicBool,
+        /// Spawn channels and volumes it was told to end.
+        undone: Mutex<Vec<String>>,
         /// Starts are recorded, then wait for [`GuestState::release`].
         stall_start: AtomicBool,
         release: tokio::sync::Notify,
@@ -947,6 +940,35 @@ pub(crate) mod tests {
                     }))
                 }
 
+                async fn forward(
+                    &self,
+                    _: Request<pb::ForwardRequest>,
+                ) -> std::result::Result<Response<pb::ForwardResponse>, Status> {
+                    Ok(Response::new(pb::ForwardResponse {
+                        ws_path: "/tunnel?ticket=t".into(),
+                        ..Default::default()
+                    }))
+                }
+
+                async fn start_spawn(
+                    &self,
+                    _: Request<pb::StartSpawnRequest>,
+                ) -> std::result::Result<Response<pb::StartSpawnResponse>, Status> {
+                    Ok(Response::new(pb::StartSpawnResponse {
+                        spawn_id: "s".into(),
+                        ws_path: "/spawn?ticket=t".into(),
+                        ..Default::default()
+                    }))
+                }
+
+                async fn stop_spawn(
+                    &self,
+                    r: Request<pb::StopSpawnRequest>,
+                ) -> std::result::Result<Response<pb::StopSpawnResponse>, Status> {
+                    self.0.undone.lock().unwrap().push(r.into_inner().spawn_id);
+                    Ok(Response::new(pb::StopSpawnResponse {}))
+                }
+
                 async fn start_host_ports(
                     &self,
                     request: Request<pb::StartHostPortsRequest>,
@@ -980,20 +1002,92 @@ pub(crate) mod tests {
     }
 
     guest_tunnel! {
-        forward(ForwardRequest) -> ForwardResponse;
         list_forwards(ListForwardsRequest) -> ListForwardsResponse;
         close_forward(CloseForwardRequest) -> CloseForwardResponse;
         start_exit(StartExitRequest) -> StartExitResponse;
         stop_exit(StopExitRequest) -> StopExitResponse;
-        start_spawn(StartSpawnRequest) -> StartSpawnResponse;
-        stop_spawn(StopSpawnRequest) -> StopSpawnResponse;
         get_spawn_status(GetSpawnStatusRequest) -> GetSpawnStatusResponse;
         publish_share_slot(PublishShareSlotRequest) -> PublishShareSlotResponse;
         unpublish_share_slot(UnpublishShareSlotRequest) -> UnpublishShareSlotResponse;
         list_share_slots(ListShareSlotsRequest) -> ListShareSlotsResponse;
     }
 
-    /// Says the guest can publish host ports and has a hotspot; the other
+    #[async_trait::async_trait]
+    impl StreamService for GuestTunnel {
+        async fn list_targets(
+            &self,
+            _: Request<pb::ListTargetsRequest>,
+        ) -> std::result::Result<Response<pb::ListTargetsResponse>, Status> {
+            Err(Status::unimplemented("list_targets"))
+        }
+
+        async fn open_media(
+            &self,
+            _: Request<pb::OpenMediaRequest>,
+        ) -> std::result::Result<Response<pb::OpenMediaResponse>, Status> {
+            Ok(Response::new(pb::OpenMediaResponse {
+                ws_path: "/media?ticket=t".into(),
+                ticket_expires_at: Some(pbjson_types::Timestamp {
+                    seconds: i64::MAX,
+                    nanos: 0,
+                }),
+                ..Default::default()
+            }))
+        }
+
+        async fn set_preferences(
+            &self,
+            _: Request<pb::SetPreferencesRequest>,
+        ) -> std::result::Result<Response<pb::SetPreferencesResponse>, Status> {
+            Err(Status::unimplemented("set_preferences"))
+        }
+
+        async fn request_keyframe(
+            &self,
+            _: Request<pb::RequestKeyframeRequest>,
+        ) -> std::result::Result<Response<pb::RequestKeyframeResponse>, Status> {
+            Err(Status::unimplemented("request_keyframe"))
+        }
+
+        async fn close_media(
+            &self,
+            _: Request<pb::CloseMediaRequest>,
+        ) -> std::result::Result<Response<pb::CloseMediaResponse>, Status> {
+            Err(Status::unimplemented("close_media"))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl VolumeService for GuestTunnel {
+        async fn attach_volume(
+            &self,
+            _: Request<pb::AttachVolumeRequest>,
+        ) -> std::result::Result<Response<pb::AttachVolumeResponse>, Status> {
+            Ok(Response::new(pb::AttachVolumeResponse {
+                volume_id: "v".into(),
+                ws_path: "/volume?ticket=t".into(),
+                ..Default::default()
+            }))
+        }
+
+        async fn detach_volume(
+            &self,
+            r: Request<pb::DetachVolumeRequest>,
+        ) -> std::result::Result<Response<pb::DetachVolumeResponse>, Status> {
+            self.0.undone.lock().unwrap().push(r.into_inner().volume_id);
+            Ok(Response::new(pb::DetachVolumeResponse {}))
+        }
+
+        async fn get_volume_status(
+            &self,
+            _: Request<pb::GetVolumeStatusRequest>,
+        ) -> std::result::Result<Response<pb::GetVolumeStatusResponse>, Status> {
+            Err(Status::unimplemented("get_volume_status"))
+        }
+    }
+
+    /// Says the guest can publish host ports, has a hotspot, spawns, mounts
+    /// volumes and streams its desktop; the other
     /// calls are refused.
     macro_rules! guest_system {
         ($($name:ident($req:ident) -> $resp:ident;)*) => {
@@ -1022,7 +1116,7 @@ pub(crate) mod tests {
                     _: Request<pb::GetCapabilitiesRequest>,
                 ) -> std::result::Result<Response<pb::GetCapabilitiesResponse>, Status> {
                     Ok(Response::new(pb::GetCapabilitiesResponse {
-                        features: [FEATURE, "hotspot"]
+                        features: [FEATURE, "hotspot", "spawn", "volume.mount", "desktop_stream"]
                             .map(|name| pb::Feature {
                                 name: name.into(),
                                 supported: true,
@@ -1061,6 +1155,7 @@ pub(crate) mod tests {
             let (socket_tx, sockets) = mpsc::unbounded_channel();
             let front = state.clone();
             tokio::spawn(async move {
+                let mut held = Vec::new();
                 while let Ok((stream, _)) = listener.accept().await {
                     let mut head = [0u8; 3];
                     while stream.peek(&mut head).await.unwrap_or(3) < 3 {
@@ -1068,6 +1163,9 @@ pub(crate) mod tests {
                     }
                     if &head != b"GET" {
                         let _ = rpc_tx.send(Ok(stream)).await;
+                    } else if front.silent_socket.load(Ordering::SeqCst) {
+                        front.unanswered.fetch_add(1, Ordering::SeqCst);
+                        held.push(stream);
                     } else if !front.refuse_socket.load(Ordering::SeqCst) {
                         let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
                         let _ = socket_tx.send(ws);
@@ -1078,6 +1176,8 @@ pub(crate) mod tests {
                 tonic::transport::Server::builder()
                     .add_service(SystemServiceServer::new(GuestTunnel(state.clone())))
                     .add_service(TunnelServiceServer::new(GuestTunnel(state.clone())))
+                    .add_service(VolumeServiceServer::new(GuestTunnel(state.clone())))
+                    .add_service(StreamServiceServer::new(GuestTunnel(state.clone())))
                     .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(rpc_rx)),
             );
             host.engine.0.lock().unwrap().insert(name.into(), port);
@@ -1495,5 +1595,103 @@ pub(crate) mod tests {
             }
         })
         .await;
+    }
+
+    /// Runs `open` against a guest that takes its socket and never answers
+    /// the upgrade, lets the time a socket gets pass, and returns the error.
+    async fn left_unanswered<F, T>(guest: &Guest, open: impl FnOnce(Space) -> F) -> String
+    where
+        F: std::future::Future<Output = Result<T>> + Send + 'static,
+        T: Send + 'static,
+    {
+        guest.state.silent_socket.store(true, Ordering::SeqCst);
+        let space = guest.spaces.space(&guest.key).await.unwrap();
+        let opening = tokio::spawn(open(space));
+        within(async {
+            while guest.state.unanswered.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        tokio::time::pause();
+        tokio::time::advance(SOCKET_TIMEOUT).await;
+        tokio::time::resume();
+        match within(opening).await.unwrap() {
+            Ok(_) => panic!("a socket nobody answered opened"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    async fn no_dial(_: String, _: u16) -> std::io::Result<TcpStream> {
+        Err(std::io::ErrorKind::ConnectionRefused.into())
+    }
+
+    #[tokio::test]
+    async fn a_hotspot_socket_that_is_never_answered_fails_and_stops_the_hotspot() {
+        let guest = Guest::start().await;
+        let e = left_unanswered(&guest, |s| async move {
+            s.start_hotspot(crate::hotspot::HotspotOptions::default())
+                .await
+        })
+        .await;
+        assert!(
+            e.contains("hotspot socket") && e.contains("timed out"),
+            "{e}"
+        );
+        assert!(!guest.state.hotspot.load(Ordering::SeqCst));
+    }
+
+    #[cfg(feature = "spaces-stream")]
+    #[tokio::test]
+    async fn a_ticket_expiry_no_calendar_holds_is_left_out() {
+        let guest = Guest::start().await;
+        let space = guest.spaces.space(&guest.key).await.unwrap();
+        let ticket = space
+            .open_stream(
+                crate::stream::StreamTarget::Display(None),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ticket.ticket_expires_at, None);
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_socket_that_is_never_answered_fails() {
+        let guest = Guest::start().await;
+        let e = left_unanswered(&guest, |s| async move { s.open_loopback(80).await }).await;
+        assert!(
+            e.contains("tunnel socket") && e.contains("timed out"),
+            "{e}"
+        );
+    }
+
+    #[cfg(feature = "spaces-spawn")]
+    #[tokio::test]
+    async fn a_spawn_socket_that_is_never_answered_fails_and_stops_the_channel() {
+        let guest = Guest::start().await;
+        let e = left_unanswered(
+            &guest,
+            |s| async move { s.start_spawn_with("c", no_dial).await },
+        )
+        .await;
+        assert!(e.contains("spawn socket") && e.contains("timed out"), "{e}");
+        assert_eq!(*guest.state.undone.lock().unwrap(), ["s"]);
+    }
+
+    #[cfg(feature = "spaces-volume")]
+    #[tokio::test]
+    async fn a_volume_socket_that_is_never_answered_fails_and_detaches_the_volume() {
+        let guest = Guest::start().await;
+        let e = left_unanswered(
+            &guest,
+            |s| async move { s.attach_volume(no_dial, None).await },
+        )
+        .await;
+        assert!(
+            e.contains("volume socket") && e.contains("timed out"),
+            "{e}"
+        );
+        assert_eq!(*guest.state.undone.lock().unwrap(), ["v"]);
     }
 }

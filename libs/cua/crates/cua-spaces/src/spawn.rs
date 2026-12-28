@@ -8,9 +8,9 @@
 
 use cua_spacesd_client::pb;
 use futures_util::{SinkExt, StreamExt};
-use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite;
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::space::Space;
 
 /// The guest feature.
@@ -93,36 +93,25 @@ impl Space {
             .await
             .map_err(cua_spacesd_client::Error::from)?
             .into_inner();
-        let mut request = self
-            .websocket_url(&resp.ws_path)?
-            .into_client_request()
-            .map_err(|e| Error::Stream(e.to_string()))?;
-        for (k, v) in self.websocket_headers().await? {
-            if let (Ok(k), Ok(v)) = (
-                http::HeaderName::from_bytes(k.as_bytes()),
-                http::HeaderValue::from_str(&v),
-            ) {
-                request.headers_mut().insert(k, v);
-            }
-        }
-        cua_spacesd_client::transport::ensure_crypto_provider();
         let config = tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(16 << 20))
             .max_frame_size(Some(16 << 20));
-        let ws =
-            match tokio_tungstenite::connect_async_with_config(request, Some(config), true).await {
-                Ok((ws, _)) => ws,
-                Err(e) => {
-                    let _ = self
-                        .spacesd()?
-                        .tunnel()
-                        .stop_spawn(pb::StopSpawnRequest {
-                            spawn_id: resp.spawn_id.clone(),
-                        })
-                        .await;
-                    return Err(Error::Stream(format!("spawn socket: {e}")));
-                }
-            };
+        let ws = match self
+            .open_websocket("spawn", &resp.ws_path, Some(config))
+            .await
+        {
+            Ok(ws) => ws,
+            Err(e) => {
+                let _ = self
+                    .spacesd()?
+                    .tunnel()
+                    .stop_spawn(pb::StopSpawnRequest {
+                        spawn_id: resp.spawn_id.clone(),
+                    })
+                    .await;
+                return Err(e);
+            }
+        };
         let (sink, stream) = ws.split();
         let sink = sink.with(|bytes: Vec<u8>| async move {
             Ok::<_, tungstenite::Error>(tungstenite::Message::Binary(bytes.into()))

@@ -110,6 +110,20 @@ impl Default for ElasticPolicy {
     }
 }
 
+impl ElasticPolicy {
+    /// Spends nothing: for a saved policy that cannot be read.
+    fn closed() -> Self {
+        Self {
+            autoscale: false,
+            max_usd_per_hour: 0.0,
+            monthly_usd: 0.0,
+            max_new_hosts: 0,
+            warm: false,
+            ..Self::default()
+        }
+    }
+}
+
 /// Refuses a change of the pool's caps by `agent` (`None`: a person). The
 /// caps exist to limit what agents spend, and no change is safe to leave to
 /// them: a first cap, however low, also lets Spaces overflow into the clouds
@@ -451,21 +465,32 @@ fn dir(home: &Path) -> PathBuf {
     home.join("elastic")
 }
 
-/// Reads the policy of `home` (defaults when there is none).
+/// Reads the policy of `home`: the defaults when none was ever saved, and
+/// [`ElasticPolicy::closed`] when there is one that cannot be read. The
+/// person's caps are unknown then, and the defaults may allow more than
+/// they did.
 pub fn load_policy(home: &Path) -> ElasticPolicy {
-    std::fs::read(dir(home).join("policy.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    let path = dir(home).join("policy.json");
+    let read = match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice(&b).map_err(std::io::Error::from),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ElasticPolicy::default(),
+        Err(e) => Err(e),
+    };
+    read.unwrap_or_else(|e| {
+        tracing::warn!(
+            path = %path.display(),
+            "the cloud budget cannot be read, so no cloud host is added until it is set again \
+             (`cua cloud budget`): {e}"
+        );
+        ElasticPolicy::closed()
+    })
 }
 
 /// Writes the policy of `home`.
 pub fn save_policy(home: &Path, p: &ElasticPolicy) -> Result<()> {
-    let d = dir(home);
-    std::fs::create_dir_all(&d)?;
-    let tmp = d.join("policy.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(p)?)?;
-    std::fs::rename(tmp, d.join("policy.json"))?;
+    let path = dir(home).join("policy.json");
+    cua_home::guard_write(&path)?;
+    cua_home::write_private(&path, &serde_json::to_vec_pretty(p)?)?;
     Ok(())
 }
 
@@ -3110,6 +3135,29 @@ mod tests {
         let y = offer_of(&m, None);
         assert!(y.one_space_each);
         assert_eq!(y.capacity.millicpus, 2000);
+    }
+
+    #[test]
+    fn a_policy_that_cannot_be_read_spends_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let mine = ElasticPolicy {
+            autoscale: false,
+            monthly_usd: 5.0,
+            ..Default::default()
+        };
+        save_policy(home.path(), &mine).unwrap();
+        let file = dir(home.path()).join("policy.json");
+        let whole = std::fs::read(&file).unwrap();
+        for broken in [&whole[..whole.len() / 2], b"", b"[]x"] {
+            std::fs::write(&file, broken).unwrap();
+            let p = load_policy(home.path());
+            assert!(!p.autoscale && !p.budget_set && !p.allow_metal);
+            assert_eq!((p.max_usd_per_hour, p.monthly_usd), (0.0, 0.0));
+            assert_eq!(p.max_new_hosts, 0);
+        }
+        // Setting it again is all it takes.
+        save_policy(home.path(), &mine).unwrap();
+        assert_eq!(load_policy(home.path()), mine);
     }
 
     #[test]

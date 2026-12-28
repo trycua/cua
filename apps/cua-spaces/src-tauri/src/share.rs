@@ -6,11 +6,11 @@
 //! commands run its requests through the app's Spaces runtime and the
 //! account's relay.
 //!
-//! Sharing hands the Space to someone else, so [`AppShareConsent`] asks for
-//! presence on macOS (Touch ID or the login password). Elsewhere the Share
-//! button the person just pressed in this app is the confirmation: this
-//! runtime is not reachable by agents (they use the daemon, which asks for
-//! presence itself).
+//! Sharing hands the Space to someone else, so [`AppShareConsent`] asks the
+//! system to confirm it is the user: Touch ID or the login password on
+//! macOS, Windows Hello or the account password on Windows, polkit on Linux
+//! (the action the daemon's shares ask for). Where the system has no prompt
+//! to show, nothing is shared.
 
 use cua_spaces::share::{ShareConsent, ShareRole, SpaceShares};
 
@@ -21,12 +21,23 @@ pub struct AppShareConsent;
 
 impl ShareConsent for AppShareConsent {
     fn confirm(&self, reason: &str) -> Result<(), String> {
-        if cfg!(target_os = "macos") {
+        #[cfg(target_os = "macos")]
+        {
             crate::biometric::authorize(reason)
-        } else {
-            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            use cua_teleport::biometric::{confirm_user, POLKIT_ACTION};
+            answer(confirm_user(POLKIT_ACTION, reason))
         }
     }
+}
+
+/// The system prompt's answer. Only a yes shares: a refusal, a cancelled or
+/// broken prompt and a system with none are all errors.
+#[cfg(any(test, not(target_os = "macos")))]
+fn answer(asked: Result<(), cua_teleport::AuthError>) -> Result<(), String> {
+    asked.map_err(msg)
 }
 
 /// Someone who lost access to a computer because sharing is for teams now
@@ -84,5 +95,34 @@ impl AppCore {
             .unshare_space(space, Some(who))
             .await
             .map_err(msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cua_teleport::AuthError;
+
+    #[test]
+    fn only_a_yes_from_the_system_shares() {
+        assert_eq!(answer(Ok(())), Ok(()));
+        for no in [
+            AuthError::Unavailable,
+            AuthError::Denied,
+            AuthError::Cancelled,
+            AuthError::Failed("no agent".into()),
+        ] {
+            assert_eq!(answer(Err(no.clone())), Err(no.to_string()));
+        }
+    }
+
+    // No prompt is raised: the teleport crate's test sandbox refuses to run
+    // pkcheck, as on a machine that has none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn without_a_system_prompt_nothing_is_shared() {
+        std::env::set_var(cua_teleport::host::TEST_SANDBOX_ENV, "1");
+        let e = AppShareConsent.confirm("share a Space").unwrap_err();
+        assert!(e.contains("confirmation is unavailable"), "{e}");
     }
 }

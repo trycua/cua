@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Testing
 
@@ -307,25 +308,74 @@ final class RegistryRequestCredentialTests {
     @Test("a digest that would leave the image cache is refused",
           arguments: ["../../../../victim", "sha256:../../../victim", "sha256:abc"])
     func traversalDigest(digest: String) async throws {
-        let valid = "sha256:" + String(repeating: "a", count: 64)
         let layer = #"{"mediaType":"x","size":1,"digest":"\#(digest)"}"#
         let manifest = { (layers: String) in
             Data(#"{"schemaVersion":2,"mediaType":"m","layers":[\#(layers)]}"#.utf8)
         }
-        for (header, body) in [(digest, manifest("")), (valid, manifest(layer))] {
+        let withLayer = manifest(layer)
+        let valid = "sha256:" + withLayer.sha256String()
+        for (header, body) in [(digest, manifest("")), (valid, withLayer)] {
             network.set(
                 "GET ghcr.io/v2/org/img/manifests/latest",
                 FakeReply(headers: ["Docker-Content-Digest": header], body: body))
-            await #expect(throws: PullError.self) {
+            do {
                 _ = try await client("ghcr.io").fetchManifest(
                     repository: "org/img", tag: "latest", token: "t")
+                Issue.record("accepted \(digest)")
+            } catch PullError.invalidDigest(let refused) {
+                #expect(refused == digest)
+            }
+        }
+    }
+
+    @Test("a manifest that is not the one a digest names is refused")
+    func manifestDigestMismatch() async throws {
+        let real = "sha256:" + emptyManifest.sha256String()
+        let other = "sha256:" + String(repeating: "a", count: 64)
+        let otherSHA512 = "sha512:" + String(repeating: "a", count: 128)
+        // The reference asked for, the digest the registry claims, and the one refused.
+        let cases: [(reference: String, claimed: String?, refused: String)] = [
+            ("latest", other, other), ("latest", otherSHA512, otherSHA512),
+            (other, nil, other), (other, other, other), (other, real, other), (real, other, other),
+        ]
+        for (reference, claimed, refused) in cases {
+            network.set(
+                "GET ghcr.io/v2/org/img/manifests/\(reference)",
+                FakeReply(
+                    headers: claimed.map { ["Docker-Content-Digest": $0] } ?? [:],
+                    body: emptyManifest))
+            do {
+                _ = try await client("ghcr.io").fetchManifest(
+                    repository: "org/img", tag: reference, token: "t")
+                Issue.record("accepted \(reference) claimed as \(claimed ?? "nothing")")
+            } catch PullError.manifestVerificationFailed(let expected, _) {
+                #expect(expected == refused)
+            }
+        }
+    }
+
+    @Test("the manifest digest is computed, also when the registry states none or a sha512 one")
+    func manifestDigestIsComputed() async throws {
+        let real = "sha256:" + emptyManifest.sha256String()
+        let sha512 =
+            "sha512:" + SHA512.hash(data: emptyManifest).map { String(format: "%02x", $0) }.joined()
+        for reference in ["latest", real] {
+            for claimed in [nil, real, sha512] {
+                network.set(
+                    "GET ghcr.io/v2/org/img/manifests/\(reference)",
+                    FakeReply(
+                        headers: claimed.map { ["Docker-Content-Digest": $0] } ?? [:],
+                        body: emptyManifest))
+                let (_, digest) = try await client("ghcr.io").fetchManifest(
+                    repository: "org/img", tag: reference, token: "t")
+                #expect(digest == real)
             }
         }
     }
 
     @Test("a manifest request carries the registry token, also over a same-origin redirect")
     func manifestSameOriginRedirect() async throws {
-        let manifestDigest = "sha256:" + String(repeating: "a", count: 64)
+        let manifestDigest = "sha256:" + emptyManifest.sha256String()
         network.set(
             "GET ghcr.io/v2/org/img/manifests/latest",
             FakeReply(status: 307, headers: ["Location": "/v2/org/img/manifests/moved"]))

@@ -1063,9 +1063,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             ])
 
         // Nothing is installed, and no existing VM is touched, unless this is complete.
-        try PulledImage.requireComplete(tempVMDir, diskSize: diskSize)
-        try Task.checkCancellation()
-        try vmDir.install(tempVMDir, replacing: force)
+        try PulledImage.install(tempVMDir, as: vmDir, diskSize: diskSize, replacing: force)
 
         // If caching is disabled, clean up the cache entry
         if !cachingEnabled {
@@ -1685,6 +1683,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         return token
     }
 
+    /// The manifest `tag` names (a tag or a digest) and its sha256 digest,
+    /// computed from the bytes received and never taken from the registry.
     func fetchManifest(repository: String, tag: String, token: String) async throws -> (
         Manifest, String
     ) {
@@ -1697,15 +1697,19 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
         let (data, response) = try await send(request)
         guard let httpResponse = response as? HTTPURLResponse,
-            httpResponse.statusCode == 200,
-            let digest = httpResponse.value(forHTTPHeaderField: "Docker-Content-Digest")
+            httpResponse.statusCode == 200
         else {
             throw PullError.manifestFetchFailed
         }
 
+        // A tag has no colon, so a reference with one is a digest.
+        let requested = tag.contains(":") ? tag : nil
+        let claimed = httpResponse.value(forHTTPHeaderField: "Docker-Content-Digest")
+        let digest = try PulledImage.manifestDigest(
+            of: data, stated: [requested, claimed].compactMap { $0 })
+
         let manifest = try JSONDecoder().decode(Manifest.self, from: data)
         // Digests become file names in the image cache.
-        try OCIReference.validateDigest(digest)
         for layer in manifest.layers + (manifest.config.map { [$0] } ?? []) {
             try OCIReference.validateDigest(layer.digest)
         }
@@ -4364,9 +4368,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                 ?? layout.totalSize,
             display: annotations?["org.trycua.lume.display"] ?? "1920x1080",
             hardwareModel: Data(base64Encoded: ociConfig.hardwareModel),
-            machineIdentifier: Data(base64Encoded: ociConfig.machineIdentifier),
-            networkMode: NetworkMode.parse(
-                annotations?["org.trycua.lume.network-mode"] ?? "nat") ?? .nat
+            // The image's network-mode label is not read: see PulledImage.install.
+            machineIdentifier: Data(base64Encoded: ociConfig.machineIdentifier)
         )
 
         // Write config.json

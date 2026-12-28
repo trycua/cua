@@ -4,6 +4,33 @@ import Foundation
 
 /// The one check every pulled image passes before it becomes a VM or replaces one.
 enum PulledImage {
+    /// Installs the image unpacked in `staged` as `vm`, or throws and leaves
+    /// any existing VM as it was. Every image format installs through here.
+    static func install(
+        _ staged: URL, as vm: VMDirectory, diskSize: UInt64?, replacing: Bool
+    ) throws {
+        try requireComplete(staged, diskSize: diskSize)
+        try resetNetwork(staged)
+        try Task.checkCancellation()
+        try vm.install(staged, replacing: replacing)
+    }
+
+    /// Gives the VM NAT networking, whatever the image's configuration asks
+    /// for. Bridged networking puts the guest on the host's LAN and gateway
+    /// networking connects it to a socket on the host, so only the user of
+    /// this Mac chooses them, never the image's publisher.
+    private static func resetNetwork(_ directory: URL) throws {
+        let staged = VMDirectory(Path(directory.path))
+        var config = try staged.loadConfig()
+        if config.networkMode != .nat {
+            Logger.info(
+                "Ignoring the network mode the image asks for; the VM uses NAT",
+                metadata: ["requested": config.networkMode.description])
+        }
+        config.setNetworkMode(.nat)
+        try staged.saveConfig(config)
+    }
+
     /// Throws unless `directory` holds a VM that can run: a readable
     /// `config.json`, `nvram.bin` and a disk of exactly `diskSize` bytes.
     /// `diskSize` is nil only for an image that is one verified archive.
@@ -30,6 +57,26 @@ enum PulledImage {
             throw PullError.incompleteImage("\(path.name) is empty or not a file")
         }
         return UInt64(info.st_size)
+    }
+
+    /// The sha256 digest of the manifest `body`, computed from the bytes the
+    /// registry sent. Throws unless they match each digest in `stated`: the
+    /// one the request named and the one the registry's answer claims.
+    static func manifestDigest(of body: Data, stated: [String]) throws -> String {
+        let computed = "sha256:" + hex(SHA256.hash(data: body))
+        for digest in stated {
+            try OCIReference.validateDigest(digest)
+            let actual =
+                digest.hasPrefix("sha512:") ? "sha512:" + hex(SHA512.hash(data: body)) : computed
+            guard actual == digest else {
+                throw PullError.manifestVerificationFailed(expected: digest, actual: actual)
+            }
+        }
+        return computed
+    }
+
+    private static func hex(_ digest: some Sequence<UInt8>) -> String {
+        digest.map { String(format: "%02x", $0) }.joined()
     }
 
     /// Throws unless the file has the digest a manifest gives for it.
@@ -60,7 +107,7 @@ enum PulledImage {
             hasher.update(data: data)
             return true
         }) {}
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return hex(hasher.finalize())
     }
 }
 

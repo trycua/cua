@@ -65,6 +65,8 @@ enum PullError: Error, LocalizedError {
     case invalidImageFormat
     case tokenFetchFailed
     case manifestFetchFailed
+    /// The manifest the registry sent is not the one its digest names.
+    case manifestVerificationFailed(expected: String, actual: String)
     case layerDownloadFailed(String)
     case layerVerificationFailed(expected: String, actual: String)
     case missingPart(Int)
@@ -87,6 +89,10 @@ enum PullError: Error, LocalizedError {
             return "Failed to fetch authentication token from registry."
         case .manifestFetchFailed:
             return "Failed to fetch image manifest from registry."
+        case .manifestVerificationFailed(let expected, let actual):
+            return
+                "The image manifest does not match its digest (expected \(expected), got \(actual)). "
+                + "No VM was installed or replaced."
         case .layerDownloadFailed(let digest):
             return "Failed to download layer: \(digest)"
         case .layerVerificationFailed(let expected, let actual):

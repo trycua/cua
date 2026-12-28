@@ -118,9 +118,7 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         try Self.requireOrdinaryFiles(in: staging)
         let vm = try Self.vmDirectory(in: staging)
         // The archive matched its checksum, so its disk has the size it was pushed with.
-        try PulledImage.requireComplete(vm, diskSize: nil)
-        try Task.checkCancellation()
-        try vmDir.install(vm, replacing: force)
+        try PulledImage.install(vm, as: vmDir, diskSize: nil, replacing: force)
 
         Logger.info("Pull complete", metadata: ["vm_path": vmDir.dir.path])
 

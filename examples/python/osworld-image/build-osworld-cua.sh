@@ -8,7 +8,8 @@
 set -euxo pipefail
 cd /work
 : "${DRIVER_TGZ:=cua-driver-rs-0.26.1-linux-x86_64-binary.tar.gz}"
-: "${SUPERGATEWAY_VERSION:=3.4.3}"
+# 4.2.0 is the first supergateway with --apiKeyFile; step 2 refuses an older one.
+: "${SUPERGATEWAY_VERSION:=4.5.0}"
 : "${NODE_VERSION:=22.12.0}"
 
 # 1. Inputs: cua-driver release binary, Node.js, supergateway (npm package).
@@ -38,7 +39,7 @@ virt-customize -a work.qcow2 --no-network --smp 4 --memsize 4096 \
   --run-command 'usermod -aG input user' \
   --chmod 0600:/etc/netplan/99-cua-dhcp.yaml \
   --run-command 'mkdir -p /etc/cloud/cloud.cfg.d && printf "network: {config: disabled}\n" > /etc/cloud/cloud.cfg.d/99-disable-network-config.cfg' \
-  --run-command 'export PATH=/usr/local/bin:/opt/node/bin:$PATH; cua-driver --version && node --version && supergateway --help >/dev/null' \
+  --run-command 'export PATH=/usr/local/bin:/opt/node/bin:$PATH; cua-driver --version && node --version && supergateway --help | grep -e --apiKeyFile' \
   --run-command 'systemctl enable cua-driver-mcp.service'
 
 # 3. Flatten the overlay onto its base and compress: this is the containerDisk payload.

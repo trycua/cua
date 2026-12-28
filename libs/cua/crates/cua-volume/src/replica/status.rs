@@ -32,8 +32,13 @@ pub struct PeerView {
     pub owner: bool,
     /// Records it has applied that this machine knows of.
     pub applied: Pos,
-    /// Records behind the owner's tail (0: caught up).
+    /// Records behind the owner's tail (0: caught up). Never 0 while its copy
+    /// is not whole or changes of its own wait for the owner.
     pub lag: u64,
+    /// It holds a whole copy, and no change of its own still waits for the
+    /// owner.
+    #[serde(default)]
+    pub copy_complete: bool,
     pub problem: Option<String>,
 }
 
@@ -58,6 +63,10 @@ pub struct ReplicaStatus {
     pub epoch: u64,
     pub applied: Pos,
     pub tail: Pos,
+    /// This machine holds a whole copy of the volume, and no change of its
+    /// own still waits for the owner.
+    #[serde(default)]
+    pub copy_complete: bool,
     pub peers: Vec<PeerView>,
     pub pending: Vec<PendingView>,
     pub pending_bytes: u64,

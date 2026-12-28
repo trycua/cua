@@ -825,6 +825,10 @@ async fn a_big_file_is_stored_as_a_blob_and_delivered_whole() {
     struct Big;
     #[async_trait::async_trait]
     impl Backend for Big {
+        fn resolve_target(&self, name: &str) -> cua_keyvault::Result<String> {
+            Ok(format!("instance-of-{name}"))
+        }
+
         fn inventory(
             &self,
             _: &str,
@@ -840,7 +844,7 @@ async fn a_big_file_is_stored_as_a_blob_and_delivered_whole() {
         }
         async fn deliver(
             &self,
-            _: &str,
+            _: &cua_keyvault::broker::Target,
             _: &str,
             _: &str,
             entries: Vec<cua_keyvault::model::PayloadEntry>,
@@ -855,7 +859,12 @@ async fn a_big_file_is_stored_as_a_blob_and_delivered_whole() {
             assert!(got.iter().all(|b| *b == 9));
             Ok(Default::default())
         }
-        async fn wipe(&self, _: &str, _: &str) -> cua_keyvault::Result<Vec<String>> {
+        async fn wipe(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+        ) -> cua_keyvault::Result<Vec<String>> {
             Ok(vec![])
         }
     }

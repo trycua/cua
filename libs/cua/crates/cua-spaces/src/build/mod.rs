@@ -37,6 +37,7 @@ pub use engine::{
     BuildEvent, BuildHost, BuildSink, BuilderSpec, ExecOutcome, ExecSpec, LineSink, as_user_in,
 };
 pub use host::BUILD_IMAGE_PREFIX;
+pub(crate) use host::refuse_network_rules;
 pub use recipe::{
     BuildOptions, BuildRecipe, BuildResult, BuildStep, ImageConfig, RECIPE_VERSION, StepResult,
 };

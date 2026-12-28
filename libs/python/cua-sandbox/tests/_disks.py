@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import struct
 from pathlib import Path
 
@@ -103,6 +104,13 @@ class FakeProcesses:
             return Path(last).read_text()
         elif program in ("ls", "cat"):
             raise RuntimeError(f"{program}: {last}: No such file or directory")
+        elif program == "mktemp":
+            # Like mktemp(1), only letters and digits; Python's own names may have a "_".
+            made = Path(last.replace("X" * 8, secrets.token_hex(4)))
+            made.mkdir(mode=0o700)
+            return f"{made}\n"
+        elif program == "rmdir":
+            Path(last).rmdir()
         elif program == "rm":
             Path(last).unlink(missing_ok=True)
         elif program == "kill":

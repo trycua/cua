@@ -1350,7 +1350,8 @@ impl FilesystemService for FilesystemServiceImpl {
             &body.download_name,
             &body.run_as,
             body.create_parents,
-        );
+        )
+        .map_err(crate::error::invalid)?;
         Ok(Response::new(CreateSignedUrlResponse {
             url_path: signed.url_path,
             expires_at: Some(timestamp(signed.expires_at)),

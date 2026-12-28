@@ -682,6 +682,11 @@ impl Sandboxes {
         };
         let ep = &inst.endpoints;
         let mut extra = template.extra;
+        // A fork is another sandbox: never its source's instance id.
+        extra.insert(
+            crate::state::INSTANCE_ID_KEY.into(),
+            Value::String(crate::state::new_instance_id()),
+        );
         extra.remove("env_token");
         if let Some(t) = &token {
             extra.insert("env_token".into(), Value::String(t.clone()));

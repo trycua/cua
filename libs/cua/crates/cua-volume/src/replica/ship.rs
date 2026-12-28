@@ -166,6 +166,7 @@ impl Inner {
             let Some(link) = self.ctl_link(peer) else {
                 return;
             };
+            // `None`: it needs a full copy.
             let (epoch, lineage, acked, recs, tail) = {
                 let st = self.st.lock().await;
                 if st.eras.owner() != self.me {
@@ -176,12 +177,22 @@ impl Inner {
                     // It would take this volume's files for its own.
                     return;
                 }
+                if st.copy.lost_log {
+                    // The positions in this log may be used twice: nothing
+                    // leaves until it has started over.
+                    return;
+                }
                 let acked = p.map_or(super::era::Pos::ZERO, |p| p.acked);
+                let partial = p.is_some_and(|p| p.copy_complete == Some(false));
                 (
                     st.eras.epoch(),
                     st.eras.lineage.clone(),
                     acked,
-                    st.log.after(acked, self.cfg.batch),
+                    if partial {
+                        None
+                    } else {
+                        st.log.after(acked, self.cfg.batch)
+                    },
                     st.log.tail(),
                 )
             };
@@ -190,7 +201,8 @@ impl Inner {
                 return;
             }
             let Some(recs) = recs else {
-                // The log no longer reaches this replica: it pulls a snapshot.
+                // The log no longer reaches this replica, or its copy is not
+                // whole: it pulls a snapshot.
                 let r = link
                     .call(Msg::Snapshot { at: tail }, &[], self.cfg.data_timeout * 30)
                     .await;
@@ -202,6 +214,14 @@ impl Inner {
                         {
                             return;
                         }
+                        // The records since then can follow. It counts as a
+                        // copy when it next says how it stands (it may have
+                        // found files the owner has never seen).
+                        let mut st = self.st.lock().await;
+                        if let Some(p) = st.peers.get_mut(peer) {
+                            p.acked = applied;
+                            p.copy_complete = None;
+                        }
                     }
                     Ok((Msg::Error { message, .. }, _)) => {
                         tracing::warn!(peer, %message, "replica: a snapshot could not be applied");
@@ -209,7 +229,7 @@ impl Inner {
                     }
                     _ => return,
                 }
-                last_acked = Some(acked);
+                last_acked = None;
                 continue;
             };
             if recs.is_empty() {
@@ -282,9 +302,13 @@ impl Inner {
                 Ok((Msg::Behind { applied }, _)) => {
                     {
                         let mut st = self.st.lock().await;
-                        if !same_lineage(&st, peer, &lineage) {
+                        if !same_lineage(&st, peer, &lineage)
+                            || self.beyond_partial_copy(&st, peer, applied)
+                            || self.check_history(&mut st, applied)
+                        {
                             return;
                         }
+                        let applied = st.eras.divergence(applied).unwrap_or(applied);
                         if let Some(p) = st.peers.get_mut(peer) {
                             p.acked = applied;
                         }
@@ -303,6 +327,7 @@ impl Inner {
                         let a = st.eras.adopt_from(&eras);
                         if a {
                             let _ = save_eras(&self.dir, &st.eras);
+                            self.refresh_roles(&mut st);
                         }
                         a
                     };
@@ -327,7 +352,7 @@ impl Inner {
     }
 
     async fn set_acked(
-        &self,
+        self: &Arc<Self>,
         peer: &str,
         applied: super::era::Pos,
         lineage: &str,
@@ -335,7 +360,10 @@ impl Inner {
     ) -> bool {
         {
             let mut st = self.st.lock().await;
-            if !same_lineage(&st, peer, lineage) {
+            if !same_lineage(&st, peer, lineage)
+                || self.beyond_partial_copy(&st, peer, applied)
+                || self.check_history(&mut st, applied)
+            {
                 return false;
             }
             if let Some(p) = st.peers.get_mut(peer) {
@@ -427,7 +455,7 @@ mod tests {
         .unwrap();
         node.set_facts(members[0].facts.clone());
         let mut st = node.inner.st.lock().await;
-        node.inner.peer_state(&mut st, "laptop");
+        node.inner.peer_state(&mut st, "laptop").copy_complete = Some(true);
         drop(st);
         node
     }
@@ -456,6 +484,7 @@ mod tests {
                 tail: applied,
                 facts: Facts::default(),
                 pending: 0,
+                copy_complete: Some(true),
             }
         };
         node.inner.on_beat("laptop", b).await;
@@ -474,6 +503,8 @@ mod tests {
             tail: applied,
             facts: Facts::default(),
             v: wire::VERSION,
+            copy_complete: Some(true),
+            pending: 0,
         }
     }
 
@@ -490,6 +521,7 @@ mod tests {
 
     /// Two writes wait for a laptop that has gone quiet after `at(5)`.
     async fn miss_two(node: &ReplicaNode) {
+        write_up_to(node, 9).await;
         assert!(ack(node, at(5)).await);
         assert_eq!(node.inner.wait_durable(at(5)).await, (2, true));
         assert_eq!(node.ack_waits(), 0);
@@ -552,6 +584,7 @@ mod tests {
     async fn a_repeated_or_late_ack_does_not_change_what_is_known_of_the_machine() {
         let dir = tempfile::tempdir().unwrap();
         let node = studio(dir.path()).await;
+        write_up_to(&node, 6).await;
         assert!(ack(&node, at(5)).await);
         {
             let mut st = node.inner.st.lock().await;
@@ -594,7 +627,10 @@ mod tests {
             node.inner.peer_up(h).await;
             assert_eq!(standing(&node).await, (known, known, 0));
             assert_eq!(node.inner.wait_durable(at(8)).await, (1, false));
-            assert_eq!((missed(&node).await, node.ack_waits()), (1, 3));
+            // Only a machine of this volume is waited for.
+            let waited = u32::from(lineage.is_none());
+            let now = (missed(&node).await, node.ack_waits());
+            assert_eq!(now, (waited, 2 + u64::from(waited)));
             // The first position past the one it came back with is news.
             let next = Pos {
                 epoch: 1,
@@ -605,7 +641,7 @@ mod tests {
                 // it joins this one.
                 let rx = node.inner.acks.subscribe();
                 assert!(!ack(&node, next).await);
-                assert_eq!(standing(&node).await, (Pos::ZERO, Pos::ZERO, 1));
+                assert_eq!(standing(&node).await, (Pos::ZERO, Pos::ZERO, 0));
                 assert!(!rx.has_changed().unwrap());
                 beat(&node, None, Pos::ZERO).await;
             }
@@ -666,6 +702,12 @@ mod tests {
     /// One record in the studio's log, for the laptop to miss.
     async fn write_one(node: &ReplicaNode) {
         write_at(node, 1).await;
+    }
+
+    async fn write_up_to(node: &ReplicaNode, last: u64) {
+        for seq in 1..=last {
+            write_at(node, seq).await;
+        }
     }
 
     async fn write_at(node: &ReplicaNode, seq: u64) {
@@ -1042,6 +1084,7 @@ mod tests {
         let node = studio_on(&net, dir.path()).await;
         let rtt = async || node.inner.st.lock().await.peers["laptop"].ack_rtt_ms;
 
+        write_up_to(&node, 3).await;
         assert_eq!(rtt().await, None);
         // A batch sample does not initialize an unset estimate.
         assert!(ack_with(&node, at(1), RttSample::Batch(50.0)).await);
@@ -1229,5 +1272,327 @@ mod tests {
             .unwrap();
         let cur = rtt().await.unwrap();
         assert!(cur < high, "rtt={cur} high={high}");
+    }
+
+    /// The laptop's copy counts only once it is whole, the laptop has nothing
+    /// of its own to settle, and it says so itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_copy_that_is_not_whole_or_not_settled_is_not_counted() {
+        for (whole, pending, counts) in [
+            (Some(true), 0, true),
+            (Some(true), 1, false),
+            (Some(false), 0, false),
+            (None, 0, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = studio(dir.path()).await;
+            write_one(&node).await;
+            let mut h = hello(&node, None, at(1)).await;
+            (h.copy_complete, h.pending) = (whole, pending);
+            node.inner.peer_up(h).await;
+            let want = if counts { (2, true) } else { (1, false) };
+            assert_eq!(node.inner.wait_durable(at(1)).await, want);
+            // Nor waited for.
+            node.inner.wait_durable(at(2)).await;
+            assert_eq!(node.ack_waits(), u64::from(counts));
+            let s = node.status().await;
+            assert_eq!(s.copies_now, want.0, "{whole:?}/{pending}");
+            assert_eq!(s.unreplicated == 0, counts, "{whole:?}/{pending}");
+            assert_eq!(s.peers[0].lag == 0, counts, "{whole:?}/{pending}");
+        }
+    }
+
+    /// A laptop still copying is sent a full copy, however far it says it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_machine_whose_copy_is_not_whole_gets_a_full_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let net = SimNet::new();
+        let (_laptop, mut dialed) = net.join("laptop");
+        let node = studio_on(&net, dir.path()).await;
+        write_one(&node).await;
+        let mut h = hello(&node, None, at(1)).await;
+        h.copy_complete = Some(false);
+        let (laptop, mut requests) = connect(&node, &mut dialed, h).await;
+        let inner = node.inner.clone();
+        let ship = tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+        let f = requests.recv().await.unwrap();
+        assert_eq!(f.msg, Msg::Snapshot { at: at(1) });
+        laptop.reply(f.id, Msg::Ack { applied: at(1) }, &[]);
+        ship.await.unwrap();
+        assert!(requests.try_recv().is_err(), "sent once");
+        // Its answer is not yet its word that nothing waits there.
+        assert_eq!(node.status().await.copies_now, 1);
+        beat(&node, None, at(1)).await;
+        assert_eq!(node.status().await.copies_now, 2);
+    }
+
+    /// The laptop holds records the studio's log no longer has. However the
+    /// studio hears of it, that is no copy of what the studio wrote: a new
+    /// era begins, and the laptop has to copy everything.
+    #[tokio::test(start_paused = true)]
+    async fn a_replica_ahead_of_the_owner_starts_a_new_era_and_a_full_copy() {
+        for how in ["hello", "beat", "ack"] {
+            let dir = tempfile::tempdir().unwrap();
+            let net = SimNet::new();
+            let (_laptop, mut dialed) = net.join("laptop");
+            let node = studio_on(&net, dir.path()).await;
+            write_up_to(&node, 3).await;
+            let from = if how == "hello" { at(5) } else { at(3) };
+            let h = hello(&node, None, from).await;
+            let (_link, mut requests) = connect(&node, &mut dialed, h).await;
+            match how {
+                "beat" => beat(&node, None, at(5)).await,
+                "ack" => assert!(!ack(&node, at(5)).await),
+                _ => {}
+            }
+            let floor = Pos { epoch: 2, seq: 0 };
+            {
+                let st = node.inner.st.lock().await;
+                assert_eq!(st.eras.epoch(), 2, "{how}");
+                assert_eq!((st.eras.owner(), st.eras.current().base), ("studio", at(3)));
+                assert_eq!((st.log.tail(), st.log.floor()), (floor, floor));
+                // The laptop's last two are its divergent tail.
+                assert_eq!(st.eras.divergence(at(5)), Some(at(3)));
+            }
+            for seq in 1..=5 {
+                assert_eq!(node.inner.wait_durable(at(seq)).await, (1, false), "{how}");
+            }
+            let s = node.status().await;
+            assert_eq!(s.copies_now, 1, "{how}");
+            assert!(s.unreplicated > 0, "{how}");
+            // It is told of the era, and to copy in full.
+            let inner = node.inner.clone();
+            tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+            let (mut told, mut copies) = (false, false);
+            while !(told && copies) {
+                match requests.recv().await.unwrap().msg {
+                    Msg::Era { recs } => told = recs.last().unwrap().epoch == 2,
+                    Msg::Snapshot { at } => copies = at == floor,
+                    other => panic!("sent {other:?}"),
+                }
+            }
+            // Its word from before the era does not start another one.
+            beat(&node, None, at(5)).await;
+            assert_eq!(node.inner.st.lock().await.eras.epoch(), 2, "{how}");
+        }
+    }
+
+    /// The log ended in half a line, or was gone. No other machine is asked
+    /// before one is met; then every copy starts over.
+    #[tokio::test(start_paused = true)]
+    async fn a_log_cut_short_starts_a_new_era_when_another_machine_is_met() {
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = studio(dir.path()).await;
+            write_up_to(&node, 3).await;
+            drop(node);
+            let log = dir.path().join("replica/oplog.jsonl");
+            if gone {
+                std::fs::remove_file(&log).unwrap();
+            } else {
+                let mut bytes = std::fs::read(&log).unwrap();
+                bytes.extend_from_slice(b"{\"pos\":{\"ep");
+                std::fs::write(&log, bytes).unwrap();
+            }
+            // Remembered across one more restart.
+            drop(studio(dir.path()).await);
+            let node = studio(dir.path()).await;
+            let tail = if gone { at(0) } else { at(3) };
+            assert_eq!(node.inner.st.lock().await.log.tail(), tail);
+            assert_eq!(node.inner.st.lock().await.eras.epoch(), 1);
+            let h = hello(&node, None, at(3)).await;
+            node.inner.peer_up(h).await;
+            assert_eq!(node.status().await.copies_now, 1);
+            {
+                let st = node.inner.st.lock().await;
+                let floor = Pos { epoch: 2, seq: 0 };
+                assert_eq!((st.eras.epoch(), st.log.floor()), (2, floor));
+                assert!(st.log.after(st.peers["laptop"].acked, 1).is_none());
+            }
+            // Once.
+            beat(&node, None, at(3)).await;
+            drop(node);
+            let node = studio(dir.path()).await;
+            beat(&node, None, at(3)).await;
+            assert_eq!(node.inner.st.lock().await.eras.epoch(), 2);
+        }
+    }
+
+    /// The disk refuses the new log: one era, not one with every heartbeat,
+    /// and no copy counts until it is done.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_era_that_cannot_be_finished_is_not_started_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = studio(dir.path()).await;
+        write_up_to(&node, 3).await;
+        let in_the_way = node.inner.dir.join("oplog.tmp");
+        std::fs::create_dir(&in_the_way).unwrap();
+        for _ in 0..5 {
+            beat(&node, None, at(5)).await;
+            assert_eq!(node.status().await.copies_now, 1);
+            // Not even one that says it is where the old log ends.
+            beat(&node, None, at(3)).await;
+            assert_eq!(node.status().await.copies_now, 1);
+        }
+        assert_eq!(node.inner.st.lock().await.eras.epoch(), 2);
+        std::fs::remove_dir(&in_the_way).unwrap();
+        beat(&node, None, at(5)).await;
+        let st = node.inner.st.lock().await;
+        let floor = Pos { epoch: 2, seq: 0 };
+        assert_eq!((st.eras.epoch(), st.log.floor()), (2, floor));
+        assert!(!st.copy.lost_log);
+    }
+
+    #[tokio::test]
+    async fn a_damaged_or_unreadable_log_does_not_open() {
+        for unreadable in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = studio(dir.path()).await;
+            write_up_to(&node, 3).await;
+            drop(node);
+            let log = dir.path().join("replica/oplog.jsonl");
+            if unreadable {
+                std::fs::remove_file(&log).unwrap();
+                std::fs::create_dir(&log).unwrap();
+            } else {
+                let text = std::fs::read_to_string(&log).unwrap();
+                std::fs::write(&log, text.replacen("a-2", "a-2\"{", 1)).unwrap();
+            }
+            let (transport, _) = SimNet::new().join("studio");
+            let r = ReplicaNode::open(
+                Config::fast(),
+                "studio",
+                "studio",
+                dir.path(),
+                FsBackend::new(dir.path().join("data")),
+                Arc::new(transport),
+                vec![],
+            )
+            .await;
+            assert!(r.unwrap_err().to_string().contains("replication log"));
+        }
+    }
+
+    /// While the log cannot start over, nothing is written in the new era and
+    /// nothing is shipped from the old log, also after a restart. A write
+    /// finishes it, without waiting for another machine.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_whose_log_has_yet_to_start_over_takes_no_writes() {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let net = SimNet::new();
+            let (_laptop, mut dialed) = net.join("laptop");
+            let mut node = studio_on(&net, dir.path()).await;
+            write_up_to(&node, 3).await;
+            let in_the_way = node.inner.dir.join("oplog.tmp");
+            std::fs::create_dir(&in_the_way).unwrap();
+            let h = hello(&node, None, at(5)).await;
+            let (_link, mut requests) = connect(&node, &mut dialed, h).await;
+            if restart {
+                drop(node);
+                node = studio(dir.path()).await;
+            } else {
+                // The old log has two records the laptop says it lacks.
+                beat(&node, None, at(1)).await;
+                let inner = node.inner.clone();
+                tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+                assert_quiet(&mut requests).await;
+            }
+            let write = async || {
+                let b = node.backend();
+                b.put("a", b"a".to_vec(), Condition::None).await
+            };
+            for _ in 0..2 {
+                write().await.unwrap_err();
+                let st = node.inner.st.lock().await;
+                assert_eq!((st.eras.epoch(), st.log.tail()), (2, at(3)));
+                assert!(st.copy.lost_log);
+            }
+            std::fs::remove_dir(&in_the_way).unwrap();
+            write().await.unwrap();
+            let st = node.inner.st.lock().await;
+            assert_eq!(st.eras.epoch(), 2);
+            assert_eq!(st.log.tail(), Pos { epoch: 2, seq: 1 });
+            assert_eq!(st.log.floor(), Pos { epoch: 2, seq: 0 });
+            assert!(!st.copy.lost_log);
+        }
+    }
+
+    /// The studio took the volume in era 2 and its log lost every record of
+    /// it. The laptop may hold one: era 2 is not used again.
+    #[tokio::test(start_paused = true)]
+    async fn an_era_that_may_have_had_records_is_not_used_to_start_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = studio(dir.path()).await;
+        write_up_to(&node, 3).await;
+        {
+            let mut st = node.inner.st.lock().await;
+            st.eras.adopt(EraRec {
+                epoch: 2,
+                owner: "studio".into(),
+                base: at(3),
+                at_ms: 0,
+            });
+            st.copy.lost_log = true;
+        }
+        beat(&node, None, at(3)).await;
+        assert_eq!(node.inner.st.lock().await.eras.epoch(), 3);
+    }
+
+    /// A machine that is still copying may say where the log of the volume it
+    /// left had got to. That is no news of records lost here.
+    #[tokio::test(start_paused = true)]
+    async fn the_position_of_a_copy_that_is_not_whole_starts_no_era() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = studio(dir.path()).await;
+        write_up_to(&node, 3).await;
+        let far = Pos { epoch: 7, seq: 100 };
+        let mut h = hello(&node, None, far).await;
+        h.copy_complete = Some(false);
+        node.inner.peer_up(h).await;
+        assert!(!ack(&node, far).await);
+        {
+            let st = node.inner.st.lock().await;
+            assert_eq!((st.eras.epoch(), st.log.tail()), (1, at(3)));
+        }
+        assert_eq!(standing(&node).await, (Pos::ZERO, Pos::ZERO, 0));
+        // Later answers are not hidden by it.
+        assert!(ack(&node, at(3)).await);
+        assert_eq!(standing(&node).await.1, at(3));
+    }
+
+    /// Adopting a later era on a heartbeat refreshes roles right away.
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_with_a_new_owner_refreshes_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = studio(dir.path()).await;
+        {
+            let mut st = node.inner.st.lock().await;
+            st.copy.lost_log = true;
+            node.inner.refresh_roles(&mut st);
+        }
+        assert!(!node.backend().remote());
+        let mut eras = node.inner.st.lock().await.eras.recs.clone();
+        eras.push(EraRec {
+            epoch: 2,
+            owner: "laptop".into(),
+            base: Pos::ZERO,
+            at_ms: 0,
+        });
+        let b = Beat {
+            epoch: 2,
+            owner: "laptop".into(),
+            // Empty lineage skips `check_history`, so only `refresh_roles` runs.
+            lineage: String::new(),
+            eras,
+            problem: None,
+            applied: Pos::ZERO,
+            tail: Pos::ZERO,
+            facts: Facts::default(),
+            pending: 0,
+            copy_complete: Some(true),
+        };
+        node.inner.on_beat("laptop", b).await;
+        assert!(node.backend().remote());
     }
 }

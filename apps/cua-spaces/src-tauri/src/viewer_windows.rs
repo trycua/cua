@@ -23,6 +23,7 @@ use tauri::{
 };
 
 use crate::commands::AppState;
+use crate::media_csp;
 use crate::webview_data::IsolateWebview as _;
 
 #[cfg(target_os = "macos")]
@@ -33,7 +34,7 @@ const PIP_HEIGHT: f64 = 200.0;
 const PIP_MARGIN: f64 = 24.0;
 
 /// The teleport picker is a single, fixed-label window.
-const TELEPORT_PICKER_LABEL: &str = "teleport-picker";
+pub(crate) const TELEPORT_PICKER_LABEL: &str = "teleport-picker";
 const TELEPORT_PICKER_WIDTH: f64 = 720.0;
 const TELEPORT_PICKER_HEIGHT: f64 = 500.0;
 
@@ -715,6 +716,17 @@ pub fn open_space_window_impl(
     Ok(())
 }
 
+/// Starts a window that plays a Space's streams. Only these windows may open
+/// WebSockets (`media_csp`), to the address of the Space they show.
+fn stream_window_builder<'a>(
+    app: &'a AppHandle,
+    label: &str,
+) -> tauri::WebviewWindowBuilder<'a, tauri::Wry, AppHandle> {
+    tauri::WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .isolated(app)
+        .on_web_resource_request(|_, response| media_csp::allow_media_sockets(response))
+}
+
 /// Create and configure a Space desktop window (shared by `open_space_window`
 /// and `begin_space_transfer`). A normal, resizable, decorated window: it
 /// never enters native fullscreen on its own (that switched the user's macOS
@@ -726,13 +738,12 @@ fn build_space_window(
     label: &str,
     space: &SpaceWindowRequest,
 ) -> Result<WebviewWindow, String> {
-    let window = tauri::WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+    let window = stream_window_builder(app, label)
         .title(format!("{} - Cua Space", space.name))
         .inner_size(1280.0, 800.0)
         .min_inner_size(480.0, 320.0)
         .resizable(true)
         .center()
-        .isolated(app)
         .build()
         .map_err(|e| e.to_string())?;
 
@@ -790,14 +801,12 @@ fn open_window_stream(
     }
 
     store_config(state, &label, ViewerConfig::new("windows", space.clone()));
-    let window =
-        tauri::WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-            .title(format!("{} — Windows", space.name))
-            .inner_size(1200.0, 800.0)
-            .resizable(true)
-            .isolated(app)
-            .build()
-            .map_err(|e| e.to_string())?;
+    let window = stream_window_builder(app, &label)
+        .title(format!("{} — Windows", space.name))
+        .inner_size(1200.0, 800.0)
+        .resizable(true)
+        .build()
+        .map_err(|e| e.to_string())?;
 
     let _ = window.show();
     window.set_focus().map_err(|e| e.to_string())?;
@@ -930,18 +939,16 @@ pub async fn open_winone_impl(
     // The viewer appends its live rcdp session id once the session opens (see
     // WindowStream's `single` title), which is the on-screen proof that the two
     // windows really are two participants.
-    let window =
-        tauri::WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-            .title(if instance > 1 {
-                format!("{app_name} — {title} (stream {instance})")
-            } else {
-                format!("{app_name} — {title}")
-            })
-            .inner_size(960.0, 600.0)
-            .resizable(true)
-            .isolated(app)
-            .build()
-            .map_err(|e| e.to_string())?;
+    let window = stream_window_builder(app, &label)
+        .title(if instance > 1 {
+            format!("{app_name} — {title} (stream {instance})")
+        } else {
+            format!("{app_name} — {title}")
+        })
+        .inner_size(960.0, 600.0)
+        .resizable(true)
+        .build()
+        .map_err(|e| e.to_string())?;
 
     // Make it a normal, movable, standalone window rather than one trapped in
     // the Space's fullscreen macOS Space (see `configure_winone_ns_window`).
@@ -1005,19 +1012,17 @@ pub fn pin_space_pip_impl(
     }
 
     store_config(configs, &label, ViewerConfig::new("pip", space.clone()));
-    let window =
-        tauri::WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
-            .title(space.name.clone())
-            .inner_size(PIP_WIDTH, PIP_HEIGHT)
-            .decorations(true)
-            .resizable(true)
-            .always_on_top(true)
-            .visible_on_all_workspaces(true)
-            .skip_taskbar(true)
-            .shadow(true)
-            .isolated(app)
-            .build()
-            .map_err(|e| e.to_string())?;
+    let window = stream_window_builder(app, &label)
+        .title(space.name.clone())
+        .inner_size(PIP_WIDTH, PIP_HEIGHT)
+        .decorations(true)
+        .resizable(true)
+        .always_on_top(true)
+        .visible_on_all_workspaces(true)
+        .skip_taskbar(true)
+        .shadow(true)
+        .build()
+        .map_err(|e| e.to_string())?;
 
     // Bottom-right corner of the window's monitor (fall back to primary).
     if let Ok(Some(monitor)) = window

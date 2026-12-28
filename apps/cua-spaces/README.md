@@ -59,6 +59,19 @@ view at launch in debug builds (release builds ignore the recording hooks).
   on this Mac (pin PiP, open viewer, stream a window) call back into the app's
   loopback control server (`~/.cua/spaces-control.json`).
 
+### Window access
+
+Each window may call only the commands its page uses. `src-tauri/build.rs`
+declares the commands in `src-tauri/src/app_commands.rs`, and
+`src-tauri/capabilities/*.json` grants them per window label. A command that no
+page calls is granted to none. To add a command, register it in `lib.rs`, list
+it in `app_commands.rs`, and add `allow-<command-name>` to the capability of
+each window that calls it. Rust and vitest tests fail when these disagree.
+
+Only the stream windows (`space-*`, `pip-*`, `win-*`, `winone-*`) may open
+WebSockets. They attach straight to a Space at whatever address it was added
+with, so their policy allows any `ws:` / `wss:` host (`media_csp.rs`).
+
 ### Adding Spaces
 
 **New Space** (Cmd+N, the sidebar's +, the notch's New, or the menu bar item)

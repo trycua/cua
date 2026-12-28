@@ -862,7 +862,7 @@ impl RecordingSession {
         turn: PendingTurn,
         result: &Result<crate::driver::Outcome, crate::driver::Refusal>,
     ) {
-        use crate::{driver::Outcome, protocol::Content};
+        use crate::driver::{Outcome, Refusal};
         match result {
             Ok(Outcome::Delivered(_, _, sent, _)) => {
                 self.finish_turn_with_outcome(turn, "", Some(&sent.record), false)
@@ -879,27 +879,57 @@ impl RecordingSession {
                 .record;
                 self.finish_turn_with_outcome(turn, "", Some(&record), false)
             }
-            Ok(Outcome::Reply(r)) => {
-                let message = r
-                    .content
-                    .iter()
-                    .find_map(|c| {
-                        if let Content::Text { text, .. } = c {
-                            Some(text.as_str())
-                        } else {
-                            None
-                        }
-                    })
-                    .unwrap_or_default();
-                self.finish_turn_with_outcome(
-                    turn,
-                    message,
-                    r.action_record.as_ref(),
-                    r.is_error == Some(true),
-                )
+            Ok(Outcome::Reply(reply)) => {
+                self.finish_reply(turn, reply, reply.is_error == Some(true))
             }
-            _ => self.finish_turn_with_outcome(turn, "", None, result.is_err()),
+            Err(Refusal::Failed(reply)) => self.finish_reply(turn, reply, true),
+            Err(Refusal::Denied(message)) => {
+                self.finish_turn_with_outcome(turn, message, None, true)
+            }
+            Err(Refusal::SessionEnded) => self.finish_turn_with_outcome(
+                turn,
+                "session_ended: the session has ended",
+                None,
+                true,
+            ),
+            Err(Refusal::NeedsConsent(_)) => self.finish_turn_with_outcome(
+                turn,
+                "this operation requires host approval",
+                None,
+                true,
+            ),
+            Ok(_) => self.finish_turn(turn, ""),
         }
+    }
+
+    fn finish_reply(&self, turn: PendingTurn, reply: &crate::protocol::ToolResult, failed: bool) {
+        let message = reply
+            .content
+            .iter()
+            .find_map(|part| match part {
+                crate::protocol::Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        // A native target check can refuse before an actuator has a record.
+        // Only an explicit refusal establishes that no input went out.
+        let refusal = reply
+            .structured_content
+            .as_ref()
+            .filter(|fields| {
+                failed
+                    && reply.action_record.is_none()
+                    && (fields["status"] == "refused" || fields["effect"] == "refused")
+            })
+            .and_then(|fields| {
+                ActionExecutionRecord::from_legacy(&turn.tool_name, &turn.args, fields)
+            });
+        self.finish_turn_with_outcome(
+            turn,
+            message,
+            reply.action_record.as_ref().or(refusal.as_ref()),
+            failed,
+        );
     }
 
     pub(crate) fn begin_turn_if_armed<B: crate::driver::Backend>(

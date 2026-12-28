@@ -13,7 +13,7 @@ type FindElement = dyn Fn(i64, &Value, bool) -> Option<(u64, Point)> + Send + Sy
 /// A platform made of closures; each test replaces the ones it needs. The
 /// default one has nothing to show.
 struct Platform {
-    screenshot: Box<dyn Fn() -> Option<Vec<u8>> + Send + Sync>,
+    screenshot: Box<dyn Fn() -> Result<Vec<u8>, &'static str> + Send + Sync>,
     walk: Box<dyn Fn(StateCaptureBudget) -> Option<Vec<u8>> + Send + Sync>,
     element: Box<FindElement>,
     pixel_point: Box<dyn Fn(f64, f64) -> Point + Send + Sync>,
@@ -22,7 +22,7 @@ struct Platform {
 impl Default for Platform {
     fn default() -> Self {
         Self {
-            screenshot: Box::new(|| None),
+            screenshot: Box::new(|| Err(CAPTURE_FAILED)),
             walk: Box::new(|_| None),
             element: Box::new(|_, _, _| None),
             pixel_point: Box::new(|x, y| Some((x, y))),
@@ -36,9 +36,7 @@ impl EvidenceSource for Platform {
         _window_id: Option<u64>,
         _pid: Option<i64>,
     ) -> Result<CapturedImage, &'static str> {
-        (self.screenshot)()
-            .map(CapturedImage::Png)
-            .ok_or(CAPTURE_FAILED)
+        (self.screenshot)().map(CapturedImage::Png)
     }
 
     fn app_state(
@@ -727,7 +725,7 @@ fn turn_capture_brackets_action_and_preserves_post_action_aliases() {
     let platform = Platform {
         // The first capture is the first turn's before image.
         screenshot: Box::new(move || {
-            Some(frame(u8::from(
+            Ok(frame(u8::from(
                 screenshots.fetch_add(1, Ordering::SeqCst) != 0,
             )))
         }),
@@ -1327,6 +1325,100 @@ fn state_hook_admits_one_running_walk_per_pid() {
     assert!(first.join().unwrap().bytes.is_some());
     let after = run_state_hook(fast, None, Some(PID), budget);
     assert!(after.bytes.is_some(), "a finished walk frees its pid");
+}
+
+#[test]
+fn refusals_without_a_tool_result_keep_their_reason() {
+    use crate::driver::Refusal;
+    let session = RecordingSession::new();
+    for (refusal, reason) in [
+        (Refusal::Denied("capture denied".into()), "capture denied"),
+        (
+            Refusal::SessionEnded,
+            "session_ended: the session has ended",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        session.inner.lock().unwrap().recorder = Recorder::Live(live_at(dir.path()));
+        session.finish_call(dispatch_pending(dir.path()), &Err(refusal));
+        let action: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("action.json")).unwrap())
+                .unwrap();
+        assert_eq!(action["result_summary"], reason);
+        assert_eq!(action["result_error"], true);
+        assert!(action.get("action_truth").is_none());
+    }
+}
+
+#[test]
+fn failed_click_preserves_the_minimized_refusal_and_any_attached_record() {
+    use crate::{
+        action_record::{ActionEffect, ActionTransport, RequestedDelivery},
+        driver::Refusal,
+        os_backend::{Refusal as NativeRefusal, RefusalCode},
+        protocol::ToolResult,
+    };
+    let recorder = RecordingSession::new();
+    recorder.observe_with(Arc::new(Platform {
+        screenshot: Box::new(|| Err("target_minimized")),
+        walk: Box::new(|_| Some(b"{}".to_vec())),
+        element: Box::new(|_, _, _| Some((2, Some((3., 4.))))),
+        ..Default::default()
+    }));
+    let record = ActionExecutionRecord::builder(
+        ActionEffect::Refused,
+        ActionTransport::WindowsUiaInvoke,
+        RequestedDelivery::Background,
+    )
+    .detail("refused before invoking the control")
+    .build()
+    .unwrap();
+    for attached in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        recorder.inner.lock().unwrap().recorder = Recorder::Live(live_at(dir.path()));
+        let args = serde_json::json!({"pid": 9142, "window_id": 2, "element_token": "s00000001:0"});
+        let turn = recorder
+            .begin_turn("click", &args, now_ms(), RecordingCaller::default())
+            .unwrap();
+        let path = turn.turn_dir.clone();
+        let mut reply = ToolResult::from(NativeRefusal::new(
+            RefusalCode::WindowMinimized,
+            "the window is minimized",
+        ));
+        let summary = reply.structured_content.as_ref().unwrap()["refusal"]["message"].clone();
+        if attached {
+            reply.action_record = Some(record.clone());
+        }
+        recorder.finish_call(turn, &Err(Refusal::Failed(Box::new(reply))));
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(path.join(name)).unwrap()).unwrap()
+        };
+        let action = read("action.json");
+        assert_eq!(action["result_summary"], summary);
+        assert!(summary.as_str().unwrap().starts_with("window_minimized:"));
+        assert_eq!(action["result_error"], true);
+        assert_eq!(action["action_truth"]["effect"], "refused");
+        if attached {
+            assert_eq!(action["action_truth"], record.debug_json());
+        } else {
+            assert_eq!(
+                action["action_truth"]["refusal"]["code"],
+                "window_minimized"
+            );
+        }
+        let evidence = read("evidence.json");
+        for phase in ["before", "after"] {
+            assert_eq!(
+                evidence[phase]["screenshot"]["classification"],
+                "target_minimized"
+            );
+        }
+        assert_eq!(
+            evidence["click"]["classification"],
+            "action_refused_before_dispatch"
+        );
+        assert!(!path.join("click.png").exists());
+    }
 }
 
 #[test]
@@ -1994,7 +2086,7 @@ async fn registry_hands_the_recorded_click_through_the_window_guard() {
     );
     registry.recording.observe_with(Arc::new(Platform {
         screenshot: Box::new(|| {
-            Some(crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap())
+            Ok(crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap())
         }),
         ..Platform::default()
     }));

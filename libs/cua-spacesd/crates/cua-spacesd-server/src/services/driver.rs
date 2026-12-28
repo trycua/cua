@@ -25,6 +25,9 @@ use crate::error::status;
 /// Limitation reported when no registry is linked.
 pub const NO_REGISTRY: &str = "this cua-spacesd build has no cua-driver tool registry";
 
+/// Limitation reported when there is nothing to open a sealed call with.
+const NO_SEAL_IDENTITY: &str = "this guest has no sealed-delivery key or identity";
+
 /// The one tool a sealed site login needs, and the only one it may call: the
 /// purpose of an envelope is no way around the approval other tools ask for.
 const SITE_LOGIN_TOOL: &str = "browser_cdp";
@@ -87,6 +90,29 @@ impl DriverServiceImpl {
         self.tools
             .as_ref()
             .ok_or_else(|| crate::error::unsupported("driver", NO_REGISTRY))
+    }
+
+    /// What a sealed call is opened with: this guest's key and id. `None`
+    /// while the guest waits for its token, or when either is unreadable.
+    fn seal_identity(&self) -> Option<(Arc<cua_machine_seal::MachineKeypair>, String)> {
+        Some((self.ctx.machine_seal()?, self.ctx.machine_seal_guest_id()?))
+    }
+
+    /// Whether `CallSealedTool` works right now. Asked for every
+    /// `GetCapabilities`: the key only exists once the guest has its token.
+    pub(crate) fn sealed_call_feature(&self) -> Feature {
+        let limitation = if self.tools.is_none() {
+            NO_REGISTRY
+        } else if self.seal_identity().is_none() {
+            NO_SEAL_IDENTITY
+        } else {
+            ""
+        };
+        crate::provider::feature(
+            cua_machine_seal::SEALED_CALL_FEATURE,
+            limitation.is_empty(),
+            limitation,
+        )
     }
 
     /// Runs one tool for `principal` through cua-driver's own MCP handler.
@@ -168,12 +194,10 @@ impl DriverServiceImpl {
     ) -> Result<(SealedCall, cua_machine_seal::ReplyKey), Status> {
         let refused = |e| crate::error::invalid(format!("sealed call: {e}"));
         let envelope = cua_machine_seal::SealedEnvelope::from_bytes(wire).map_err(refused)?;
-        let (Some(keypair), Some(guest_id)) =
-            (self.ctx.machine_seal(), self.ctx.machine_seal_guest_id())
-        else {
+        let Some((keypair, guest_id)) = self.seal_identity() else {
             return Err(crate::error::unsupported(
                 cua_machine_seal::SEALED_CALL_FEATURE,
-                "this guest has no sealed-delivery key or identity",
+                NO_SEAL_IDENTITY,
             ));
         };
         let (plaintext, reply) = cua_machine_seal::open_for_reply(

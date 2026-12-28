@@ -115,6 +115,11 @@ impl Guest {
         self.client.refresh_capabilities().await.unwrap()
     }
 
+    /// Whether the guest says it takes sealed calls, and why not.
+    async fn takes_sealed_calls(&self) -> (bool, String) {
+        sealed_call_feature(&self.caps().await)
+    }
+
     async fn recipient(&self) -> (MachinePublicKey, String) {
         let caps = self.caps().await;
         let key = caps.machine_seal_public_key.as_slice().try_into().unwrap();
@@ -138,6 +143,14 @@ impl Guest {
     fn invoked(&self) -> Vec<String> {
         std::mem::take(&mut *self.browser.0.lock().unwrap())
     }
+}
+
+fn sealed_call_feature(caps: &GetCapabilitiesResponse) -> (bool, String) {
+    let name = cua_machine_seal::SEALED_CALL_FEATURE;
+    let mut found = caps.features.iter().filter(|f| f.name == name);
+    let f = found.next().expect("always reported");
+    assert!(found.next().is_none());
+    (f.supported, f.limitation.clone())
 }
 
 fn login(tool: &str, outcome: &str) -> String {
@@ -292,10 +305,14 @@ async fn a_site_login_envelope_calls_no_other_tool() {
 async fn a_guest_that_cannot_read_its_machine_id_opens_nothing() {
     let guest = Guest::start(MACHINE_A, None).await;
     let (key, id) = guest.recipient().await;
+    assert_eq!(guest.takes_sealed_calls().await, (true, String::new()));
     let file = &guest.ctx.config().machine_id_files[0];
     std::fs::remove_file(file).unwrap();
     std::fs::create_dir(file).unwrap();
     assert_eq!(guest.recipient().await, (key, String::new()));
+    let (supported, why) = guest.takes_sealed_calls().await;
+    assert!(!supported);
+    assert!(why.contains("no sealed-delivery key or identity"), "{why}");
     let wire = seal(
         key,
         &id,
@@ -306,4 +323,64 @@ async fn a_guest_that_cannot_read_its_machine_id_opens_nothing() {
     .to_bytes();
     assert!(guest.call(wire).await.is_err());
     assert!(guest.invoked().is_empty());
+}
+
+/// A guest waiting for its token has no key yet: it takes sealed calls from
+/// the moment the token arrives, without a restart.
+#[tokio::test]
+async fn sealed_calls_are_reported_once_the_guest_has_its_token() {
+    let (data, run) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let machine_id_file = run.path().join("machine-id");
+    std::fs::write(&machine_id_file, format!("{MACHINE_A}\n")).unwrap();
+    let config = ServerConfig {
+        await_token_file: Some(run.path().join("env-token")),
+        data_dir: data.path().to_path_buf(),
+        machine_id_files: vec![machine_id_file],
+        ..ServerConfig::default()
+    };
+    let ctx = ServerContext::new(config, None);
+    let server = ServerBuilder::new(ctx.clone())
+        .tools(Arc::new(Browser::default()))
+        .build();
+    let addr = cua_spacesd_server::spawn_local(server).await.unwrap();
+    let caps = |token: Option<&'static str>| async move {
+        let mut options = ConnectOptions::parse(&format!("http://{addr}"))
+            .unwrap()
+            .transport(TransportPreference::Native)
+            .probe(false);
+        if let Some(token) = token {
+            options = options.token(token);
+        }
+        let client = SpacesdClient::connect(options).await.unwrap();
+        client.refresh_capabilities().await.unwrap()
+    };
+
+    let waiting = caps(None).await;
+    assert!(waiting.machine_seal_public_key.is_empty());
+    assert!(!sealed_call_feature(&waiting).0);
+    assert!(!ctx.machine_seal_path().exists());
+
+    assert!(ctx.apply_file_token(Some(TOKEN)));
+    let ready = caps(Some(TOKEN)).await;
+    assert_eq!(ready.machine_seal_public_key.len(), 32);
+    assert_eq!(sealed_call_feature(&ready), (true, String::new()));
+}
+
+#[tokio::test]
+async fn a_guest_without_a_driver_reports_no_sealed_calls() {
+    let data = tempfile::tempdir().unwrap();
+    let config = ServerConfig {
+        data_dir: data.path().to_path_buf(),
+        ..ServerConfig::default()
+    };
+    let ctx = ServerContext::new(config, Some(TOKEN.into()));
+    let addr = cua_spacesd_server::spawn_local(ServerBuilder::new(ctx).build())
+        .await
+        .unwrap();
+    let client = SpacesdClient::connect_url(&format!("http://{addr}"), Some(TOKEN.into()))
+        .await
+        .unwrap();
+    let (supported, why) = sealed_call_feature(&client.refresh_capabilities().await.unwrap());
+    assert!(!supported);
+    assert!(why.contains("no cua-driver tool registry"), "{why}");
 }

@@ -45,7 +45,8 @@
     "audio.opus",
     "volume.mount",
     "files.multipart",
-    "process.exec_ledger"
+    "process.exec_ledger",
+    "driver.sealed_call"
   ],
   "feature_attributes": {
     "presence.cursor_shape": {

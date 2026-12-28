@@ -36,6 +36,17 @@ enum Gate {
     Cooling { until: Instant },
 }
 
+/// Result of waiting for a healthy [`SingleFlight`] holder to leave the gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusyWait {
+    /// The gate opened, switched to a different worker ticket, or entered cooldown.
+    Changed,
+    /// The active worker's deadline expired and the gate is now stalled.
+    Stalled,
+    /// The wait deadline elapsed while the same healthy worker still held the gate.
+    TimedOut,
+}
+
 /// What kept a [`SingleFlight`] gate from admitting a worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -146,6 +157,64 @@ impl SingleFlight {
         self.acquire(target, None)
     }
 
+    /// Like [`Self::try_acquire_for`], reusing a caller-supplied cancellation
+    /// flag so the caller can signal the worker synchronously before or after
+    /// acquisition without marking the gate stalled, and returning the active
+    /// worker's ticket on a healthy (non-stalled) `Busy` refusal so callers can
+    /// wait for that specific flight via [`Self::wait_while_busy_until`].
+    pub fn try_acquire_for_with_flag_or_ticket(
+        self: &Arc<Self>,
+        target: u64,
+        timed_out: Arc<AtomicBool>,
+    ) -> Result<SingleFlightPermit, (Refusal, Option<u64>)> {
+        self.acquire_with_flag(target, None, timed_out)
+    }
+
+    /// Wait until the gate is no longer held by a healthy (non-stalled) worker
+    /// matching `expected_ticket` (or any healthy worker when `None`), or until
+    /// `until` elapses.
+    pub fn wait_while_busy_until(&self, expected_ticket: Option<u64>, until: Instant) -> BusyWait {
+        let mut gate = self.lock();
+        loop {
+            match *gate {
+                Gate::Busy {
+                    ticket,
+                    stalled: None,
+                    ..
+                } if expected_ticket.is_none_or(|expected| ticket == expected) => {}
+                Gate::Busy {
+                    stalled: Some(_), ..
+                } => return BusyWait::Stalled,
+                Gate::Open | Gate::Busy { .. } | Gate::Cooling { .. } => {
+                    return BusyWait::Changed;
+                }
+            }
+            let Some(remaining) = until.checked_duration_since(Instant::now()) else {
+                return BusyWait::TimedOut;
+            };
+            let (guard, timeout) = self
+                .turn
+                .wait_timeout(gate, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gate = guard;
+            if timeout.timed_out() {
+                return match *gate {
+                    Gate::Busy {
+                        ticket,
+                        stalled: None,
+                        ..
+                    } if expected_ticket.is_none_or(|expected| ticket == expected) => {
+                        BusyWait::TimedOut
+                    }
+                    Gate::Busy {
+                        stalled: Some(_), ..
+                    } => BusyWait::Stalled,
+                    Gate::Open | Gate::Busy { .. } | Gate::Cooling { .. } => BusyWait::Changed,
+                };
+            }
+        }
+    }
+
     /// Admit a worker, behind the one that holds the gate if `until` allows.
     /// One that stalled is not waited for: nobody knows when it returns.
     fn acquire(
@@ -153,21 +222,38 @@ impl SingleFlight {
         target: u64,
         until: Option<Instant>,
     ) -> Result<SingleFlightPermit, Refusal> {
+        self.acquire_with_flag(target, until, Arc::default())
+            .map_err(|(refusal, _)| refusal)
+    }
+
+    fn acquire_with_flag(
+        self: &Arc<Self>,
+        target: u64,
+        until: Option<Instant>,
+        timed_out: Arc<AtomicBool>,
+    ) -> Result<SingleFlightPermit, (Refusal, Option<u64>)> {
         let mut gate = self.lock();
         loop {
             match *gate {
                 Gate::Busy {
-                    target, stalled, ..
+                    ticket,
+                    target,
+                    stalled,
                 } => {
-                    let left = until
+                    let Some(left) = until
                         .filter(|_| stalled.is_none())
                         .and_then(|until| until.checked_duration_since(Instant::now()))
                         .filter(|left| !left.is_zero())
-                        .ok_or(Refusal::Busy { target, stalled })?;
+                    else {
+                        let busy_ticket = stalled.is_none().then_some(ticket);
+                        return Err((Refusal::Busy { target, stalled }, busy_ticket));
+                    };
                     let woken = self.turn.wait_timeout(gate, left);
                     gate = woken.unwrap_or_else(|poisoned| poisoned.into_inner()).0;
                 }
-                Gate::Cooling { until } if Instant::now() < until => return Err(Refusal::Cooling),
+                Gate::Cooling { until } if Instant::now() < until => {
+                    return Err((Refusal::Cooling, None));
+                }
                 Gate::Open | Gate::Cooling { .. } => break,
             }
         }
@@ -180,7 +266,7 @@ impl SingleFlight {
         Ok(SingleFlightPermit {
             gate: Arc::clone(self),
             ticket,
-            timed_out: Arc::default(),
+            timed_out,
         })
     }
 
@@ -312,6 +398,7 @@ impl Drop for SingleFlightPermit {
         } else {
             Gate::Open
         };
+        drop(gate);
         self.gate.turn.notify_all();
     }
 }
@@ -332,17 +419,26 @@ impl SingleFlightDeadline {
     pub fn expire(&self) {
         self.timed_out.store(true, Ordering::Release);
         let mut gate = self.gate.lock();
-        match &mut *gate {
+        let notify = match &mut *gate {
             Gate::Busy {
                 ticket, stalled, ..
             } => {
-                if *ticket == self.ticket {
-                    stalled.get_or_insert_with(Instant::now);
+                if *ticket == self.ticket && stalled.is_none() {
+                    *stalled = Some(Instant::now());
+                    true
+                } else {
+                    false
                 }
             }
-            Gate::Open | Gate::Cooling { .. } => *gate = self.gate.after_timeout(),
+            Gate::Open | Gate::Cooling { .. } => {
+                *gate = self.gate.after_timeout();
+                true
+            }
+        };
+        drop(gate);
+        if notify {
+            self.gate.turn.notify_all();
         }
-        self.gate.turn.notify_all();
     }
 }
 
@@ -718,5 +814,65 @@ mod tests {
         assert_eq!(second, first);
         drop(permit);
         assert_eq!(state(&gate), Gate::Open);
+    }
+
+    #[test]
+    fn wait_while_busy_wakes_on_release_ticket_change_stall_and_timeout() {
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let permit = gate.try_acquire_for(1).expect("first acquires");
+        let (refusal, ticket) = gate
+            .try_acquire_for_with_flag_or_ticket(2, Arc::new(AtomicBool::new(false)))
+            .expect_err("second refused");
+        assert_eq!(
+            refusal,
+            Refusal::Busy {
+                target: 1,
+                stalled: None
+            }
+        );
+        let ticket = ticket.expect("healthy busy returns ticket");
+
+        // Timeout when the same healthy holder remains past `until`.
+        assert_eq!(
+            gate.wait_while_busy_until(Some(ticket), Instant::now() + Duration::from_millis(10)),
+            BusyWait::TimedOut
+        );
+
+        // Stale ticket returns Changed immediately even while another healthy holder is active.
+        assert_eq!(
+            gate.wait_while_busy_until(
+                Some(ticket.wrapping_add(1)),
+                Instant::now() + Duration::from_secs(5),
+            ),
+            BusyWait::Changed
+        );
+
+        // Dropping the permit wakes a waiter with Changed.
+        let gate_rel = Arc::clone(&gate);
+        let (started_tx, started_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            gate_rel.wait_while_busy_until(Some(ticket), Instant::now() + Duration::from_secs(5))
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(permit);
+        assert_eq!(waiter.join().unwrap(), BusyWait::Changed);
+
+        // Expiring the active deadline wakes a waiter immediately with Stalled.
+        let permit2 = gate.try_acquire_for(3).expect("reacquires");
+        let deadline2 = permit2.deadline();
+        let (_, ticket2) = gate
+            .try_acquire_for_with_flag_or_ticket(4, Arc::new(AtomicBool::new(false)))
+            .expect_err("busy");
+        let gate_stall = Arc::clone(&gate);
+        let (started2_tx, started2_rx) = mpsc::channel();
+        let waiter2 = std::thread::spawn(move || {
+            started2_tx.send(()).unwrap();
+            gate_stall.wait_while_busy_until(ticket2, Instant::now() + Duration::from_secs(5))
+        });
+        started2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        deadline2.expire();
+        assert_eq!(waiter2.join().unwrap(), BusyWait::Stalled);
+        drop(permit2);
     }
 }

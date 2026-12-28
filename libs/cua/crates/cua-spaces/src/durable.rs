@@ -215,8 +215,7 @@ impl Spaces {
         if machine.is_empty() {
             return None;
         }
-        let dir = cua_host::Host::new(self.home_dir()).paths().dir.clone();
-        cua_host::provided::load_provided(&dir)
+        self.provided_now()
             .ok()?
             .into_iter()
             .rev()
@@ -237,8 +236,7 @@ impl Spaces {
         if !space.starts_with("local:") {
             return None;
         }
-        let dir = cua_host::Host::new(self.home_dir()).paths().dir.clone();
-        cua_host::provided::load_provided(&dir)
+        self.provided_now()
             .ok()?
             .into_iter()
             .rev()
@@ -247,8 +245,7 @@ impl Spaces {
     }
 
     fn provided_relay_map(&self) -> HashMap<String, String> {
-        let dir = cua_host::Host::new(self.home_dir()).paths().dir.clone();
-        cua_host::provided::load_provided(&dir)
+        self.provided_now()
             .unwrap_or_default()
             .into_iter()
             .filter(|p| !p.local_space.is_empty() && !p.relay_machine.is_empty())

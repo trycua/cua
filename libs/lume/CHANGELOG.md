@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.9](https://github.com/trycua/cua/compare/lume-v0.11.8...lume-v0.11.9) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** require bearer auth on HTTP server and move daemon logs to private user directories ([#10796](https://github.com/trycua/cua/issues/10796)) ([f8189f9](https://github.com/trycua/cua/commit/f8189f949942bb3990f4668c1a326484d96cfce6))
+
 ## [0.11.8](https://github.com/trycua/cua/compare/lume-v0.11.7...lume-v0.11.8) (2026-12-28)
 
 

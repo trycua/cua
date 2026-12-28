@@ -539,6 +539,16 @@ impl Sandboxes {
     /// does not have its source's lifetime: it is kept until it is given one
     /// ([`Sandboxes::set_local_expiry`]).
     pub async fn fork(&self, source: &str, new_name: &str) -> Result<Sandbox> {
+        self.fork_with(source, new_name, false).await
+    }
+
+    /// [`Sandboxes::fork`] for another account than the source's: the fork
+    /// is a tree of its own, sharing no network with the source's tree.
+    pub async fn fork_apart(&self, source: &str, new_name: &str) -> Result<Sandbox> {
+        self.fork_with(source, new_name, true).await
+    }
+
+    async fn fork_with(&self, source: &str, new_name: &str, apart: bool) -> Result<Sandbox> {
         valid_name(new_name)?;
         if self.inner.state.load(new_name).is_some() || self.local_name_in_use(new_name).await {
             return Err(Error::InvalidArgument(format!(
@@ -565,7 +575,10 @@ impl Sandboxes {
         // Held before the fork starts, so the checkpoint's last other fork
         // ending meanwhile does not take it away.
         let held = from_checkpoint && self.hold(source, new_name).await?;
-        let made = if from_checkpoint {
+        let made = if apart {
+            let engine = from_checkpoint.then_some(runtime_type.as_str());
+            rt.fork_apart(engine, source, new_name).await
+        } else if from_checkpoint {
             rt.fork_on(&runtime_type, source, new_name).await
         } else {
             rt.fork(source, new_name).await
@@ -695,6 +708,13 @@ impl Sandboxes {
             extra.insert(crate::state::NETWORK_KEY.into(), serde_json::to_value(n)?);
         }
         extra.insert("forked_from".into(), Value::String(source.to_string()));
+        // A fork is a new machine: give it its own identity on first connect
+        // (unless the runtime already initialized it, in which case `spacesd`
+        // sees `caps.initialized == true` and clears the flag).
+        extra.insert(
+            crate::state::NEEDS_NEW_MACHINE_KEY.into(),
+            Value::Bool(true),
+        );
         for (key, own) in [
             ("container_id", &ep.container_id),
             ("serial_log", &ep.serial_log),
@@ -807,7 +827,10 @@ impl Sandbox {
                         })
                         .await;
                     match init {
-                        Ok(_) => return Ok(()),
+                        Ok(_) => {
+                            self.mark_machine_initialized()?;
+                            return Ok(());
+                        }
                         // The driver has not applied the delivered token
                         // yet; a wrong one never heals, past the grace.
                         Err(

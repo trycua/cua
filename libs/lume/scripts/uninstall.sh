@@ -164,7 +164,7 @@ fi
 # Remove log files
 echo ""
 echo "${BOLD}Removing log files...${NORMAL}"
-for logfile in /tmp/lume_daemon.log /tmp/lume_daemon.error.log /tmp/lume_updater.log /tmp/lume_updater.error.log; do
+for logfile in "$HOME/Library/Logs/lume/lume_daemon.log" "$HOME/Library/Logs/lume/lume_daemon.error.log" /tmp/lume_daemon.log /tmp/lume_daemon.error.log /tmp/lume_updater.log /tmp/lume_updater.error.log; do
   if [ -f "$logfile" ]; then
     rm -f "$logfile"
     echo "  ${GREEN}Removed $logfile${NORMAL}"

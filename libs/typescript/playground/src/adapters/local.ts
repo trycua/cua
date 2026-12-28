@@ -17,6 +17,7 @@ import {
   loadItemFromLocalStorage,
   saveItemToLocalStorage,
 } from '../utils/localStorage';
+import { parseHttpUrl, requireSecureAgentUrl } from '../utils/endpointUrl';
 
 // =============================================================================
 // Storage Keys
@@ -117,8 +118,13 @@ class LocalComputerAdapter implements ComputerAdapter {
   }
 
   async addCustomComputer(computer: Omit<ComputerInfo, 'id'>): Promise<ComputerInfo> {
+    const agentUrl = requireSecureAgentUrl(computer.agentUrl);
+    if (computer.vncUrl && !parseHttpUrl(computer.vncUrl)) {
+      throw new Error('Invalid VNC URL. Use an http:// or https:// URL.');
+    }
     const newComputer: ComputerInfo = {
       ...computer,
+      agentUrl,
       id: crypto.randomUUID(),
       isCustom: true,
     };
@@ -148,9 +154,10 @@ class LocalComputerAdapter implements ComputerAdapter {
     if (!computer) return false;
 
     try {
-      const response = await fetch(`${computer.agentUrl}/health`, {
+      const response = await fetch(`${requireSecureAgentUrl(computer.agentUrl)}/health`, {
         method: 'GET',
         signal: AbortSignal.timeout(5000),
+        redirect: 'error',
       });
       return response.ok;
     } catch {
@@ -167,6 +174,8 @@ class LocalInferenceAdapter implements InferenceAdapter {
   constructor(private config: LocalAdapterConfig) {}
 
   async getConfig(computer: ComputerInfo): Promise<InferenceConfig> {
+    // Check the destination before handing out any key.
+    const baseUrl = requireSecureAgentUrl(computer.agentUrl);
     const env: Record<string, string> = {};
 
     if (this.config.providerApiKeys?.anthropic) {
@@ -177,7 +186,7 @@ class LocalInferenceAdapter implements InferenceAdapter {
     }
 
     return {
-      baseUrl: computer.agentUrl,
+      baseUrl,
       env,
     };
   }

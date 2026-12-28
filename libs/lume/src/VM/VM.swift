@@ -457,7 +457,10 @@ class VM {
                         "port": "\(port)", "path": lumeConfigDir.path])
                 }
                 Logger.info(
-                    "VNC setup successful", metadata: ["name": vmDirContext.name, "vncInfo": url])
+                    "VNC setup successful",
+                    metadata: [
+                        "name": vmDirContext.name, "port": vncPortValue.map(String.init) ?? "-",
+                    ])
             } else {
                 vncInfo = nil
                 // No listener, no credentials, no vnc.env. The session marker
@@ -1080,6 +1083,28 @@ class VM {
         try await forcePowerOff(owner: owner, graceful: true)
     }
 
+    /// The `POST /lume/vms/:name/stop` that asks a `lume serve` on `port` to
+    /// stop a VM, carrying the server's API `token`.
+    nonisolated static func serverStopRequest(
+        name: String, storage: String?, port: UInt16, force: Bool, timeout: TimeInterval,
+        token: String?
+    ) throws -> URLRequest {
+        let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? name
+        guard let url = URL(string: "http://127.0.0.1:\(port)/lume/vms/\(encoded)/stop") else {
+            throw VMError.internalError("Invalid lume serve URL for port \(port)")
+        }
+        var body: [String: Any] = ["force": force, "timeout": timeout]
+        if let storage { body["storage"] = storage }
+        var request = URLRequest(url: url, timeoutInterval: max(timeout, 0) + 30)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let token {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return request
+    }
+
     /// Stops this VM through the `lume serve` (process `pid`, API on `port`)
     /// that runs it, leaving the server and its other VMs running.
     @MainActor
@@ -1089,18 +1114,9 @@ class VM {
         Logger.info(
             "VM runs in lume serve; asking the server to stop it",
             metadata: ["name": vmDirContext.name, "pid": "\(pid)", "port": "\(port)"])
-        let name =
-            vmDirContext.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)
-            ?? vmDirContext.name
-        guard let url = URL(string: "http://127.0.0.1:\(port)/lume/vms/\(name)/stop") else {
-            throw VMError.internalError("Invalid lume serve URL for port \(port)")
-        }
-        var body: [String: Any] = ["force": force, "timeout": timeout]
-        if let storage = vmDirContext.storage { body["storage"] = storage }
-        var request = URLRequest(url: url, timeoutInterval: max(timeout, 0) + 30)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let request = try Self.serverStopRequest(
+            name: vmDirContext.name, storage: vmDirContext.storage, port: port, force: force,
+            timeout: timeout, token: ServerToken.forClient())
         let data: Data
         let response: URLResponse
         do {
@@ -1717,8 +1733,6 @@ class VM {
 
             let vncInfo = try await setupSession(
                 port: vncPort, sharedDirectories: sharedDirectories)
-            Logger.info("VNC info", metadata: ["vncInfo": vncInfo])
-
             // Write VNC config to shared directory for guest discovery
             var vncPortValue: Int?
             var vncPasswordValue: String?

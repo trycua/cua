@@ -213,8 +213,10 @@ async fn diagnose_without_a_doctor_is_a_clear_precondition_failure() {
 
 /// A cua-driver registry with nothing in it: enough for the server to report
 /// the driver's features.
+#[cfg(unix)]
 struct NoTools;
 
+#[cfg(unix)]
 #[async_trait::async_trait]
 impl cua_driver_core::server::ToolProvider for NoTools {
     async fn tools_list(&self) -> serde_json::Value {

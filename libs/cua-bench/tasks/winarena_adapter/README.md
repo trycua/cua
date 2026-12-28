@@ -90,6 +90,7 @@ Options:
   --cpus NUM          VM CPU cores (default: 8)
   --browser-port PORT noVNC port (default: 8006)
   --rdp-port PORT     RDP port (default: 3390)
+  --bind-address IP   Address to publish both ports on (default: 127.0.0.1)
 ```
 
 #### `vm start`
@@ -104,6 +105,7 @@ Options:
   --cpus NUM          VM CPU cores (default: 8)
   --browser-port PORT noVNC port (default: 8006)
   --rdp-port PORT     RDP port (default: 3390)
+  --bind-address IP   Address to publish both ports on (default: 127.0.0.1)
   --container-name    Container name (default: winarena)
 ```
 
@@ -150,6 +152,7 @@ Options:
   --cpus NUM          VM CPU cores (default: 8)
   --browser-port PORT noVNC port (default: 8006)
   --rdp-port PORT     RDP port (default: 3390)
+  --bind-address IP   Address to publish both ports on (default: 127.0.0.1)
   --container-name    Container name (default: winarena)
 ```
 
@@ -252,6 +255,11 @@ User: Docker
 Password: (none)
 ```
 
+Both ports are published on `127.0.0.1` only, because neither asks for a password.
+From another machine, use an SSH tunnel
+(`ssh -L 8006:localhost:8006 -L 3390:localhost:3390 <host>`). `--bind-address`
+publishes them on another address; do that only on a network you trust.
+
 ## Troubleshooting
 
 ### Golden image creation fails
@@ -259,7 +267,7 @@ Password: (none)
 1. Check Docker is running: `docker info`
 2. Verify KVM is available: `ls -la /dev/kvm`
 3. Check disk space: `df -h ~/.local/share/cua-bench`
-4. View logs: `docker logs winarena-setup`
+4. View logs: `docker logs winarena-setup`, and `C:\Users\Public\ps_script_log.txt` inside the VM
 
 ### Connection to the VM's control server fails
 
@@ -288,7 +296,7 @@ The setup scripts (`setup.ps1`, `tools_config.json`, etc.) control how the Windo
 
 **Local CLI (vm setup, vm start, task run):**
 
-- Setup folder is **mounted** at `/shared` inside the container
+- Setup folder is **mounted** read-only at `/shared` inside the container
 - Changes to `infra/vm/setup/` take effect immediately without rebuilding
 - Edit `tools_config.json` to update download mirrors, then re-run `vm setup`
 
@@ -311,20 +319,7 @@ infra/vm/setup/
 To update tool mirrors or setup behavior:
 
 1. Edit files in `infra/vm/setup/`
-2. Sync to remote VM: `./sync-to-remote.sh`
-3. Re-run `vm setup` (local setup folder is auto-mounted)
-
-### Syncing to Remote VM
-
-For testing on a remote x86_64 VM with KVM:
-
-```bash
-# Edit sync-to-remote.sh with your VM details
-./sync-to-remote.sh
-
-# Watch for changes and auto-sync
-./sync-to-remote.sh --watch
-```
+2. Re-run `vm setup` (local setup folder is auto-mounted)
 
 ### Rebuilding Docker Image
 

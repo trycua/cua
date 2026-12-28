@@ -1007,31 +1007,46 @@ impl Session {
     /// Makes an (empty) folder visible: stores the folder marker.
     pub async fn mkdir(&self, path: &str) -> Result<String> {
         let folder = path::folder(path)?;
+        self.put_marker(&folder, vec![], Condition::None).await?;
+        Ok(folder)
+    }
+
+    /// [`Session::mkdir`] only if the folder has no marker yet: of several
+    /// callers one gets it. The marker's content is this claim's own, so its
+    /// etag tells it from one another [`Session::mkdir`] put there since
+    /// (see [`Session::release_folder`]).
+    pub(crate) async fn claim_folder(&self, path: &str) -> Result<ObjectMeta> {
+        let folder = path::folder(path)?;
+        let claim = crate::new_id().into_bytes();
+        self.put_marker(&folder, claim, Condition::IfNoneMatch)
+            .await
+    }
+
+    /// Takes back a folder marker this session put at `marker`.
+    pub(crate) async fn release_folder(&self, marker: &str, cond: Condition) -> Result<()> {
+        self.require(marker, Mode::ReadWrite, "delete")?;
+        self.drive.backend().delete(marker, cond).await?;
+        self.drive.notify(Change::Delete(marker.to_string()));
+        Ok(())
+    }
+
+    async fn put_marker(&self, folder: &str, body: Vec<u8>, cond: Condition) -> Result<ObjectMeta> {
         if folder.is_empty() {
             return Err(Error::Invalid("the root always exists".into()));
         }
-        if is_internal(&folder) {
+        if is_internal(folder) {
             return Err(Error::Invalid(format!(
                 "names starting with {INTERNAL_PREFIX} are reserved"
             )));
         }
         let marker = format!("{folder}{FOLDER_MARKER}");
         self.require(&marker, Mode::ReadWrite, "write")?;
-        self.drive
-            .backend()
-            .put(&marker, vec![], Condition::None)
-            .await?;
+        let m = self.drive.backend().put(&marker, body, cond).await?;
         if !self.quiet() {
-            self.drive.log(&self.who(), "mkdir", &folder, "");
+            self.drive.log(&self.who(), "mkdir", folder, "");
         }
-        self.drive.notify(Change::Put(ObjectMeta {
-            key: marker,
-            size: 0,
-            etag: String::new(),
-            version: String::new(),
-            modified_ms: now_ms(),
-        }));
-        Ok(folder)
+        self.drive.notify(Change::Put(m.clone()));
+        Ok(m)
     }
 
     /// Removes an empty folder's marker (a folder with files keeps
@@ -1100,6 +1115,15 @@ impl Session {
     /// secret scanner runs on the source when the copy lands in an agent
     /// home it was not already in.
     pub async fn copy(&self, from: &str, to: &str) -> Result<ObjectMeta> {
+        self.copy_checked(from, to, false).await
+    }
+
+    /// [`Session::copy`] only if nothing is at `to`.
+    pub async fn copy_new(&self, from: &str, to: &str) -> Result<ObjectMeta> {
+        self.copy_checked(from, to, true).await
+    }
+
+    async fn copy_checked(&self, from: &str, to: &str, only_new: bool) -> Result<ObjectMeta> {
         let src = Self::file_key(from)?;
         let dst = Self::file_key(to)?;
         if is_internal(&src) || is_internal(&dst) {
@@ -1142,7 +1166,11 @@ impl Session {
                 });
             }
         }
-        let m = backend.copy(&src, &dst).await?;
+        let m = if only_new {
+            backend.copy_new(&src, &dst).await?
+        } else {
+            backend.copy(&src, &dst).await?
+        };
         if !self.quiet() {
             self.drive
                 .log(&self.who(), "copy", &dst, &format!("from={src}"));

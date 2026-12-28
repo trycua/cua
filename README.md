@@ -271,7 +271,7 @@ Cua no longer maintains these. They will not receive updates or fixes, their CI/
 
 | Package                                                  | Registry | Use instead                                                                                                                                      |
 | -------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [cuabot](libs/cuabot/README.md)                          | npm      | **Do not run it:** it has known security issues. Stop it and uninstall it ([how](libs/cuabot/README.md)), then use Cua Driver or the `cua` CLI. |
+| `cuabot`                                                 | npm, Docker Hub | **Do not run it:** it has known security issues and its source has been removed. Stop it and uninstall it ([how](https://cua.ai/docs/cua-sdk/guides/cua-cloud-ended#cuabot)), then use Cua Driver or the `cua` CLI. |
 | `cua-computer`                                           | PyPI     | The [`cua` SDK](#cua-sdk-and-cli) for sandboxes, [Cua Driver](#cua-driver) for the computer you are on                                           |
 | `cua-computer-server`                                    | PyPI     | Images that ship [cua-spacesd](libs/cua-spacesd/README.md), or [Cua Driver](#cua-driver)                                                         |
 | `cua-agent`                                              | PyPI     | A coding agent with the [Cua Driver MCP](https://cua.ai/docs/cua-driver/guides/connect-your-agent), or `sandbox.agents()` in the `cua` SDK       |

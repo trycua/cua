@@ -232,6 +232,128 @@ def test_lume_daemon_is_bootstrapped_into_the_gui_session_and_checked(tmp_path: 
     assert "launchctl unload" not in updater_cleanup
 
 
+def test_lume_daemon_logs_are_private_to_the_user(tmp_path: Path):
+    source = LUME_INSTALLER.read_text()
+    logs = tmp_path / "Library" / "Logs" / "lume"
+    logs.mkdir(parents=True)
+    (logs / "lume_daemon.log").write_text("old\n")
+    (logs / "lume_daemon.log").chmod(0o644)
+    script = f"""
+        set -eu
+        LOG_DIR="{logs}"
+        rm() {{ echo "rm $*"; }}
+        {shell_function(source, "prepare_daemon_logs")}
+        prepare_daemon_logs
+    """
+    result = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, check=True)
+    # The world-readable logs of earlier versions go.
+    assert result.stdout.splitlines() == [
+        "rm -f /tmp/lume_daemon.log",
+        "rm -f /tmp/lume_daemon.error.log",
+    ]
+    assert logs.stat().st_mode & 0o777 == 0o700
+    for name in ("lume_daemon.log", "lume_daemon.error.log"):
+        assert (logs / name).stat().st_mode & 0o777 == 0o600
+        assert f"<string>$LOG_DIR/{name}</string>" in source
+    assert 'LOG_DIR="$HOME/Library/Logs/lume"' in source
+    assert "<string>/tmp/" not in source
+
+
+def test_lume_daemon_logs_use_umask_077_and_reject_symlinks(tmp_path: Path):
+    source = LUME_INSTALLER.read_text()
+    logs = tmp_path / "Library" / "Logs" / "lume"
+    # Even under umask 000, mkdir and file creation start private before chmod runs.
+    script = f"""
+        set -eu
+        umask 000
+        LOG_DIR="{logs}"
+        rm() {{ :; }}
+        chmod() {{
+          /bin/chmod "$@"
+        }}
+        {shell_function(source, "prepare_daemon_logs")}
+        prepare_daemon_logs
+    """
+    subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, check=True)
+    assert "(umask 077 &&" in shell_function(source, "prepare_daemon_logs")
+    assert logs.stat().st_mode & 0o777 == 0o700
+    assert (logs / "lume_daemon.log").stat().st_mode & 0o777 == 0o600
+    assert (logs / "lume_daemon.error.log").stat().st_mode & 0o777 == 0o600
+
+    # Verify creation mode without chmod by replacing chmod with a no-op under umask 000.
+    fresh = tmp_path / "fresh" / "lume"
+    no_chmod = f"""
+        set -eu
+        umask 000
+        LOG_DIR="{fresh}"
+        rm() {{ :; }}
+        chmod() {{ :; }}
+        {shell_function(source, "prepare_daemon_logs")}
+        prepare_daemon_logs
+    """
+    subprocess.run(["/bin/bash", "-c", no_chmod], capture_output=True, text=True, check=True)
+    assert fresh.stat().st_mode & 0o777 == 0o700
+    assert (fresh / "lume_daemon.log").stat().st_mode & 0o777 == 0o600
+    assert (fresh / "lume_daemon.error.log").stat().st_mode & 0o777 == 0o600
+
+    victim_dir = tmp_path / "victim-dir"
+    victim_dir.mkdir()
+    victim_dir.chmod(0o755)
+    victim_file = tmp_path / "victim-file"
+    victim_file.write_text("keep\n")
+    victim_file.chmod(0o644)
+
+    for case in ("dir", "dir-slash", "dangling-dir", "log", "error-log", "dangling-log"):
+        case_root = tmp_path / f"case-{case}"
+        case_logs = case_root / "lume"
+        log_dir_arg = str(case_logs)
+        if case == "dir":
+            case_root.mkdir()
+            case_logs.symlink_to(victim_dir)
+        elif case == "dir-slash":
+            case_root.mkdir()
+            case_logs.symlink_to(victim_dir)
+            log_dir_arg = f"{case_logs}/"
+        elif case == "dangling-dir":
+            case_root.mkdir()
+            case_logs.symlink_to(tmp_path / "missing")
+        elif case == "log":
+            case_logs.mkdir(parents=True)
+            (case_logs / "lume_daemon.log").symlink_to(victim_file)
+        elif case == "error-log":
+            case_logs.mkdir(parents=True)
+            (case_logs / "lume_daemon.error.log").symlink_to(victim_file)
+        elif case == "dangling-log":
+            case_logs.mkdir(parents=True)
+            (case_logs / "lume_daemon.log").symlink_to(tmp_path / "missing")
+
+        refuse_script = f"""
+            set -eu
+            LOG_DIR="{log_dir_arg}"
+            rm() {{ :; }}
+            {shell_function(source, "prepare_daemon_logs")}
+            prepare_daemon_logs
+        """
+        res = subprocess.run(["/bin/bash", "-c", refuse_script], capture_output=True, text=True)
+        assert res.returncode != 0, case
+        assert "symlink" in res.stderr, case
+
+    assert victim_dir.stat().st_mode & 0o777 == 0o755
+    assert list(victim_dir.iterdir()) == []
+    assert victim_file.read_text() == "keep\n"
+    assert victim_file.stat().st_mode & 0o777 == 0o644
+
+
+def test_lume_no_background_service_cleans_legacy_tmp_logs():
+    source = LUME_INSTALLER.read_text()
+    main = shell_function(source, "main")
+    no_bg = main.split('if [ "$INSTALL_BACKGROUND_SERVICE" = true ]; then', 1)[1].split(
+        "\n  else\n", 1
+    )[1].split("\n  fi\n", 1)[0]
+    assert "rm -f /tmp/lume_daemon.log" in no_bg
+    assert "rm -f /tmp/lume_daemon.error.log" in no_bg
+
+
 def test_lume_daemon_launchd_refuses_fails_the_install(tmp_path: Path):
     result = run_lume_daemon_loader(tmp_path, refuse=True)
     assert result.returncode == 1

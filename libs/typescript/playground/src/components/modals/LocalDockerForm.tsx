@@ -3,6 +3,7 @@
 
 import { Check, Copy } from 'lucide-react';
 import type { SandboxPreset } from '../../constants/sandboxPresets';
+import { buildAgentUrl, buildVncUrl } from '../../utils/endpointUrl';
 import { TestConnectionButton, type TestStatus } from './TestConnectionButton';
 
 export interface LocalDockerFormProps {
@@ -105,13 +106,12 @@ export function LocalDockerForm({
         <p className="mt-2 text-xs text-neutral-500 dark:text-neutral-400">
           Agent URL:{' '}
           <code className="text-neutral-700 dark:text-neutral-300">
-            http://{host}:{preset.apiPort}
+            {buildAgentUrl(preset, host)}
           </code>
           {' | '}
           VNC URL:{' '}
           <code className="text-neutral-700 dark:text-neutral-300">
-            http://{host}:{preset.vncPort}
-            {preset.vncPath}
+            {buildVncUrl(preset, host)}
           </code>
         </p>
       </div>

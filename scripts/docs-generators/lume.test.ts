@@ -43,6 +43,9 @@ test('lume: CLI groups, HTTP API and MCP render from one dump', () => {
   const page = byName('http-api.mdx');
   const [http, mcp] = page.split('\n## MCP tools\n');
   assert.ok(http.includes('Get VM &#123;name&#125;') && http.includes('VM \\| name'));
+  assert.ok(http.includes('## Authentication'));
+  assert.ok(http.includes('-H "Authorization: Bearer $LUME_API_TOKEN"'), 'curl examples send the token');
+  assert.ok(http.includes('headers=headers') && http.includes('headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` }'));
   assert.ok(!/^#### /m.test(http), 'endpoint sub-sections must not repeat headings');
   assert.ok(mcp.includes('### VM tools') && mcp.includes('#### `lume_list_vms`') && mcp.includes('### Maintenance tools'));
   assert.deepEqual(JSON.parse(byName(join('reference', 'meta.json'))).pages, ['index', 'cli', 'http-api']);

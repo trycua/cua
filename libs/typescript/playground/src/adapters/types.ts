@@ -92,7 +92,7 @@ export interface ComputerAdapter {
 
 /**
  * Configuration for making inference requests.
- * Returned by the inference adapter based on the selected computer.
+ * Returned by the inference adapter for the computer the chat runs on.
  */
 export interface InferenceConfig {
   /** Base URL for the inference API (optional, computer server has default) */
@@ -113,7 +113,7 @@ export interface InferenceConfig {
  * - Local implementation: user-provided API keys
  */
 export interface InferenceAdapter {
-  /** Get inference configuration for a specific computer */
+  /** Get inference configuration for the computer the request will be sent to */
   getConfig(computer: ComputerInfo): Promise<InferenceConfig>;
 
   /** Get available model providers and their models */
@@ -129,7 +129,10 @@ export interface InferenceAdapter {
  * Used when running the playground locally with user-provided resources.
  */
 export interface LocalAdapterConfig {
-  /** URL of an agent endpoint exposing POST /responses (e.g., http://localhost:8080) */
+  /**
+   * URL of an agent endpoint exposing POST /responses (e.g., http://localhost:8080).
+   * Must use https:// unless the host is localhost, 127.0.0.1 or [::1].
+   */
   agentUrl?: string;
 
   /** API keys for different providers */

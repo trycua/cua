@@ -1079,10 +1079,32 @@ public final class LiveSpacesBackend: SpacesBackend, @unchecked Sendable {
     public func runningMacosVms() async -> Int? {
         let base = ProcessInfo.processInfo.environment["LUME_API"] ?? "http://127.0.0.1:7777"
         guard let url = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/lume/vms") else { return nil }
-        let request = URLRequest(url: url, timeoutInterval: Self.probeSeconds)
-        let answer = await withTimeout(seconds: Self.probeSeconds) { try await URLSession.shared.data(for: request).0 }
+        var request = URLRequest(url: url, timeoutInterval: Self.probeSeconds)
+        if let token = Self.lumeAPIToken(for: url) {
+            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let answer = await withTimeout(seconds: Self.probeSeconds) { [request] in try await URLSession.shared.data(for: request).0 }
         guard case .success(let data) = answer else { return nil }
         return Self.runningMacosVms(lumeVms: data)
+    }
+
+    /// The API token the `lume serve` at `url` requires: `$LUME_API_TOKEN`,
+    /// else `server.token` in the Lume home. The file holds this Mac's token,
+    /// so it goes to loopback addresses only.
+    static func lumeAPIToken(
+        for url: URL, environment: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> String? {
+        func trimmed(_ value: String?) -> String? {
+            let value = value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value?.isEmpty == false ? value : nil
+        }
+        if let given = trimmed(environment["LUME_API_TOKEN"]) { return given }
+        guard ["localhost", "127.0.0.1", "::1"].contains(url.host() ?? "") else { return nil }
+        let homes = [trimmed(environment["LUME_HOME"]).map { URL(fileURLWithPath: $0) }, home.appending(path: ".lume")]
+        return homes.compactMap { $0 }.lazy.compactMap {
+            trimmed(try? String(contentsOf: $0.appending(path: "server.token"), encoding: .utf8))
+        }.first
     }
 
     /// The running macOS VMs in `GET /lume/vms`.

@@ -8,8 +8,7 @@ set -e
 #   ~/.local/bin/lume-local              the command
 #   ~/.local/share/lume-local            the binary and its resources
 #   ~/Library/LaunchAgents/com.trycua.lume_daemon.local.plist
-#   /tmp/lume_daemon.local*.log          the daemon logs
-#   ~/Library/Logs/lume-local            logs of detached runs (`run --detach`)
+#   ~/Library/Logs/lume-local            daemon and detached-run logs
 #   ~/.lume-local                        home: VMs, settings, cache (asks first)
 #
 # The released Lume (~/.local/bin/lume, ~/.local/share/lume, ~/.lume, the
@@ -47,7 +46,7 @@ WRAPPER_MARKER="# lume-local wrapper, managed by libs/lume/scripts/install-local
 INSTALL_DIR="${LUME_LOCAL_INSTALL_DIR:-$HOME/.local/bin}"
 APP_INSTALL_DIR="$HOME/.local/share/lume-local"
 LUME_LOCAL_HOME="${LUME_LOCAL_HOME:-$HOME/.lume-local}"
-LOG_DIR="${LUME_LOCAL_LOG_DIR:-/tmp}"
+LOG_DIR="${LUME_LOCAL_LOG_DIR:-$HOME/Library/Logs/lume-local}"
 
 ASSUME_YES=false
 KEEP_VMS=false
@@ -97,13 +96,24 @@ case "$INSTALL_DIR" in
   /*) ;;
   *) echo "${RED}Error: --install-dir must be an absolute path, got '$INSTALL_DIR'.${NORMAL}" >&2; exit 2 ;;
 esac
+case "$LOG_DIR" in
+  /*) ;;
+  *) echo "${RED}Error: LUME_LOCAL_LOG_DIR must be an absolute path, got '$LOG_DIR'.${NORMAL}" >&2; exit 2 ;;
+esac
 lume_local_check "the lume-local command ($INSTALL_DIR/$LOCAL_BIN_NAME)" "$INSTALL_DIR/$LOCAL_BIN_NAME" >/dev/null || exit 2
 INSTALL_DIR="$(lume_local_canon "$INSTALL_DIR")" || exit 2
 LOCAL_BIN="$INSTALL_DIR/$LOCAL_BIN_NAME"
 APP_INSTALL_DIR="$(lume_local_check "the lume-local files directory" "$APP_INSTALL_DIR")" || exit 2
 PLIST_PATH="$(lume_local_check "the lume-local LaunchAgent plist" "$HOME/Library/LaunchAgents/$SERVICE_NAME.plist")" || exit 2
-LOG_FILE="$(lume_local_check "the lume-local daemon log" "$LOG_DIR/lume_daemon.local.log")" || exit 2
-ERROR_LOG_FILE="$(lume_local_check "the lume-local daemon error log" "$LOG_DIR/lume_daemon.local.error.log")" || exit 2
+lume_local_reject_symlink "LUME_LOCAL_LOG_DIR" "$LOG_DIR" || exit 2
+lume_local_reject_symlink "the lume-local daemon log" "$LOG_DIR/lume_daemon.local.log" || exit 2
+lume_local_reject_symlink "the lume-local daemon error log" "$LOG_DIR/lume_daemon.local.error.log" || exit 2
+lume_local_check "the lume-local daemon log" "$LOG_DIR/lume_daemon.local.log" >/dev/null || exit 2
+lume_local_check "the lume-local daemon error log" "$LOG_DIR/lume_daemon.local.error.log" >/dev/null || exit 2
+LOG_DIR="$(lume_local_canon "$LOG_DIR")" || exit 2
+LOG_FILE="$LOG_DIR/lume_daemon.local.log"
+ERROR_LOG_FILE="$LOG_DIR/lume_daemon.local.error.log"
+lume_local_reject_symlink "the lume-local run logs directory" "$HOME/Library/Logs/lume-local" || exit 2
 RUN_LOG_DIR="$(lume_local_check "the lume-local run logs directory" "$HOME/Library/Logs/lume-local")" || exit 2
 
 # Ask a yes/no question. Defaults to no. --yes answers yes.
@@ -193,11 +203,13 @@ else
 fi
 
 for logfile in "$LOG_FILE" "$ERROR_LOG_FILE"; do
-  if [ -f "$logfile" ]; then
+  if [ -f "$logfile" ] && [ ! -L "$logfile" ]; then
     rm -f "$logfile"
     echo "  ${GREEN}Removed $logfile${NORMAL}"
   fi
 done
+rm -f /tmp/lume_daemon.local.log 2>/dev/null || true
+rm -f /tmp/lume_daemon.local.error.log 2>/dev/null || true
 
 if [ -d "$RUN_LOG_DIR" ]; then
   rm -rf "$RUN_LOG_DIR"

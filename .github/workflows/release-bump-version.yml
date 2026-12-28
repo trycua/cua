@@ -8,7 +8,6 @@ on:
         required: true
         type: choice
         options:
-          - docker/cuabot
           - docker/lumier
       bump_type:
         description: "Version bump type"
@@ -56,11 +55,6 @@ jobs:
         id: package
         run: |
           case "${{ inputs.service }}" in
-            "docker/cuabot")
-              echo "directory=libs/cuabot" >> $GITHUB_OUTPUT
-              echo "type=docker" >> $GITHUB_OUTPUT
-              echo "bumpversion_config=.bumpversion.docker.cfg" >> $GITHUB_OUTPUT
-              ;;
             "docker/lumier")
               echo "directory=libs/lumier" >> $GITHUB_OUTPUT
               echo "type=docker" >> $GITHUB_OUTPUT

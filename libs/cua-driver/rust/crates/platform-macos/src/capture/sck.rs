@@ -67,6 +67,8 @@ fn list(all: bool) -> anyhow::Result<Arc<Listed>> {
     Ok(listed)
 }
 
+pub(super) const GIVEN_UP: &str = "ScreenCaptureKit: the capture was given up";
+
 /// Run `read` on the list that is held, then on a new one, and then on a list
 /// of every window. `read` answers `None` for what the list does not have.
 fn on_list<T>(
@@ -79,10 +81,7 @@ fn on_list<T>(
         return Ok(found);
     }
     for all in [all, true] {
-        anyhow::ensure!(
-            !gave_up.load(Ordering::Acquire),
-            "ScreenCaptureKit: the capture was given up"
-        );
+        anyhow::ensure!(!gave_up.load(Ordering::Acquire), GIVEN_UP);
         if let Some(found) = look(list(all)?)? {
             return Ok(found);
         }

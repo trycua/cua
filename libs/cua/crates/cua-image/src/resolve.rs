@@ -730,7 +730,9 @@ pub async fn resolve(reference: &str, backend: Backend, arch: &str) -> Result<Re
 }
 
 /// [`resolve`] with explicit registry credentials (a `RegistrySecret`) at
-/// the head of the auth chain. Without credentials this is [`resolve`]. A
+/// the head of the auth chain. Without credentials this is [`resolve`]; with
+/// [`crate::RegistryCredentials::anonymous`] only public registries are read,
+/// with nobody's login ([`crate::public::PublicRegistry`]). A
 /// source installed with [`set_source`] still wins (tests); results are not
 /// cached (they depend on the credentials).
 pub async fn resolve_with_credentials(
@@ -750,6 +752,10 @@ pub async fn resolve_with_credentials(
     let src = source_slot().read().unwrap().clone();
     match src {
         Some(src) => resolve_with(src.as_ref(), reference, backend, arch).await,
+        None if creds.is_anonymous() => {
+            let public = crate::public::PublicRegistry::default();
+            resolve_with(&public, reference, backend, arch).await
+        }
         None => {
             let client = RegistryClient::with_credentials(creds, reference);
             resolve_with(&client, reference, backend, arch).await

@@ -206,7 +206,7 @@ impl E2b {
         if let Some(c) = spec
             .registry_credentials
             .as_ref()
-            .filter(|c| c.applies_to(&registry))
+            .filter(|c| !c.is_anonymous() && c.applies_to(&registry))
         {
             start_body["fromImageRegistry"] = json!({
                 "type": "registry",

@@ -985,10 +985,9 @@ impl Scanner {
                 .unwrap_or_default()
         };
         let mut files: Vec<PathBuf> = files_in(&self.layout.logs());
-        // The Lume installer's /tmp logs, tracked when cua installed Lume.
+        // The Lume installer's daemon logs, tracked when cua installed Lume.
         if self.layout.lume().join("installed-by-cua").exists() {
-            for p in cua_vmm::lume::LUME_DAEMON_LOGS {
-                let p = PathBuf::from(p);
+            for p in cua_vmm::lume::lume_daemon_logs() {
                 files.extend(disk::logs::rotated(&p, 9));
                 if p.exists() {
                     files.push(p);

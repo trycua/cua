@@ -2258,6 +2258,11 @@ mod engine_impl {
             self.engine().await?.fork(source, new_name).await
         }
 
+        async fn fork_apart(&self, source: &str, new_name: &str) -> Result<()> {
+            let _busy = self.busy();
+            self.engine().await?.fork_apart(source, new_name).await
+        }
+
         async fn checkpoint(&self, name: &str, checkpoint: &str) -> Result<CheckpointInfo> {
             let _busy = self.busy();
             self.engine().await?.checkpoint(name, checkpoint).await

@@ -2,6 +2,8 @@
 
 _Published on February 6, 2026 by Francesco Bonacci and Dillon DuPont_
 
+> **CuaBot is retired. Do not run the commands in this post.** It is no longer maintained and has known security issues. If you installed it, [stop and remove it](https://cua.ai/docs/cua-sdk/guides/cua-cloud-ended#cuabot). To give a coding agent a computer, use [Cua Driver](https://cua.ai/docs/cua-driver/guides/connect-your-agent) or [Cua Spaces](https://cua.ai/docs/spaces/quickstart).
+
 ClawCon brought over 700 attendees to Frontier Tower, with a waitlist that had people lining up down Market Street, and another 20k tuned into the livestream. It was the first community event for OpenClaw, and we had the 2nd demo session.
 
 We're early OpenClaw contributors and sponsors (we documented [how to deploy OpenClaw to macOS sandboxes with Lume](https://docs.trycua.com/lume/examples/openclaw)), and we genuinely believe computer-use works best as a tool inside more general agentic systems like OpenClaw rather than as standalone screen-takeover agents.

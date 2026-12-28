@@ -55,9 +55,10 @@ This workspace is preconfigured with Swift language support, build tasks, and de
 | Files | `~/.local/share/lume` | `~/.local/share/lume-local` |
 | LaunchAgent | `com.trycua.lume_daemon` | `com.trycua.lume_daemon.local` |
 | Port | 7777 | 7787 |
+| API token | `~/.lume/server.token` | `~/.lume-local/server.token` |
 | Home and VMs | `~/.lume` | `~/.lume-local` |
 | Settings | `~/.config/lume/config.yaml` | `~/.lume-local/config.yaml` |
-| Daemon logs | `/tmp/lume_daemon.log` | `/tmp/lume_daemon.local.log` (or `$LUME_LOCAL_LOG_DIR`) |
+| Daemon logs | `~/Library/Logs/lume/lume_daemon.log` | `~/Library/Logs/lume-local/lume_daemon.local.log` (or `$LUME_LOCAL_LOG_DIR`) |
 | `run --detach` logs | `~/Library/Logs/lume/<vm>.log` | `~/Library/Logs/lume-local/<vm>.log` |
 
 ```bash
@@ -70,7 +71,7 @@ A binary named `lume-local` implies these defaults, like `cua-driver-local`. Exp
 
 `lume-local` uses `LUME_HOME` exactly as given, whitespace included (it is never trimmed into another path), and the scripts refuse a value with leading or trailing whitespace.
 
-The `lume-local` command is a small wrapper that sets `LUME_HOME` to the Local home and `LUME_LOCAL_LOG_DIR` to the daemon's log directory, overriding any values it inherits (often the released Lume's), so the command line and the daemon always agree. The LaunchAgent gets the same two variables, so `lume-local logs` and the logs API read where the daemon writes, also when `LUME_LOCAL_LOG_DIR` moved the logs away from `/tmp`. The installer reads a custom home from `LUME_LOCAL_HOME` (it ignores `LUME_HOME`, which may be the released Lume's) and refuses port 7777. Give `uninstall-local.sh` the same `LUME_LOCAL_HOME`, `LUME_LOCAL_INSTALL_DIR` and `LUME_LOCAL_LOG_DIR` you gave the installer.
+The `lume-local` command is a small wrapper that sets `LUME_HOME` to the Local home and `LUME_LOCAL_LOG_DIR` to the daemon's log directory, overriding any values it inherits (often the released Lume's), so the command line and the daemon always agree. The LaunchAgent gets the same two variables, so `lume-local logs` and the logs API read where the daemon writes, also when `LUME_LOCAL_LOG_DIR` moved the logs away from `~/Library/Logs/lume-local`. The installer reads a custom home from `LUME_LOCAL_HOME` (it ignores `LUME_HOME`, which may be the released Lume's) and refuses port 7777. Give `uninstall-local.sh` the same `LUME_LOCAL_HOME`, `LUME_LOCAL_INSTALL_DIR` and `LUME_LOCAL_LOG_DIR` you gave the installer.
 
 Both scripts canonicalise every path they write or delete (`.`, `..` and symlinks resolved) and refuse any that equals, sits inside, or contains a path the released Lume uses (`~/.lume`, `~/.config/lume`, `~/.local/bin/lume`, `~/.local/share/lume`, the stable plist, daemon logs and `~/Library/Logs/lume`). `$HOME/./.lume`, `$HOME/x/../.lume` and a symlink to `~/.lume` are all refused, so `uninstall-local.sh --yes` cannot delete the released Lume's VMs.
 

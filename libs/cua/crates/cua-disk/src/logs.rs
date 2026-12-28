@@ -24,11 +24,7 @@ pub const RUNNING_CONSOLE_MAX: u64 = 10 * MAX_BYTES;
 
 /// Caps every host log; returns the files it rotated or trimmed.
 pub fn rotate_all(layout: &Layout) -> Vec<PathBuf> {
-    let lume: Vec<PathBuf> = cua_vmm::lume::LUME_DAEMON_LOGS
-        .iter()
-        .map(PathBuf::from)
-        .collect();
-    rotate_all_with(layout, &lume)
+    rotate_all_with(layout, &cua_vmm::lume::lume_daemon_logs())
 }
 
 /// [`rotate_all`] with the Lume installer's log paths given (tests).

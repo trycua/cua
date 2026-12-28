@@ -279,8 +279,7 @@
   },
   "typescript": {
    "paths": [
-    "libs/typescript/**",
-    "libs/cuabot/**"
+    "libs/typescript/**"
    ],
    "workflows": [
     "ci-check-docs-image-refs.yml",

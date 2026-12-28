@@ -723,6 +723,94 @@ impl ContainerRuntime {
             .await
     }
 
+    /// [`Runtime::fork`]; `apart` leaves the source's tree
+    /// ([`Runtime::fork_apart`]).
+    async fn fork_with(&self, source: &str, new_name: &str, apart: bool) -> Result<()> {
+        validate_name(new_name)?;
+        if self.inspect_named(new_name).await?.is_some() {
+            return Err(VmmError::AlreadyExists(new_name.into()));
+        }
+        let src = self.find_owned_container(source).await?;
+        let mut labels = HashMap::new();
+        labels.insert("cua.vmm.source".to_string(), source.to_string());
+        // A fork inherits its source's egress policy and network settings
+        // (applied at its start), and stays in its tree unless it is
+        // another account's.
+        if apart {
+            egress::copy_apart(source, new_name)?;
+        } else {
+            egress::copy(source, new_name)?;
+        }
+        // Memory: a running gVisor Space (checkpointed now) or a memory
+        // checkpoint; the fork restores it when it starts.
+        if let Some(OwnedContainer { info: i, .. }) = &src
+            && Self::under_wrapper(i)
+            && Self::status_from(i) == Status::Running
+            && self.support().await.ok()
+        {
+            let rec = self
+                .mem_checkpoint(source, i, &format!("fork-{new_name}"))
+                .await?;
+            return self.create_restoring(new_name, &rec, labels).await;
+        }
+        if src.is_none()
+            && let Some(rec) = snapshot::read_record("checkpoints", source)
+            && rec.engine == self.endpoint.uri
+        {
+            return self.create_restoring(new_name, &rec, labels).await;
+        }
+        let mut spec = StartSpec::new(new_name, ImageSource::Existing);
+        let image = if let Some(OwnedContainer { id, info: i }) = src {
+            let tag = format!("fork-{new_name}");
+            if self.needs_rootfs_stream(&i).await {
+                self.export_import(&id, &i, &tag).await?;
+            } else {
+                self.commit(&id, CKPT_REPO, &tag, true).await?;
+            }
+            if let Some(cfg) = &i.config {
+                spec.env = cfg
+                    .env
+                    .iter()
+                    .flatten()
+                    .filter_map(|kv| {
+                        kv.split_once('=')
+                            .map(|(k, v)| (k.to_string(), v.to_string()))
+                    })
+                    .collect();
+            }
+            spec.ports = Self::published(&i);
+            format!("{CKPT_REPO}:{tag}")
+        } else if self
+            .docker
+            .inspect_image(&format!("{CKPT_REPO}:{source}"))
+            .await
+            .is_ok()
+        {
+            format!("{CKPT_REPO}:{source}")
+        } else if self
+            .docker
+            .inspect_image(&format!("{BASE_REPO}:{source}"))
+            .await
+            .is_ok()
+        {
+            format!("{BASE_REPO}:{source}")
+        } else {
+            return Err(VmmError::NotFound(source.into()));
+        };
+        let _ = self
+            .create(
+                new_name,
+                &image,
+                &spec,
+                labels,
+                None,
+                None,
+                CreateEgress::Existing { resolv_key: None },
+            )
+            .await?;
+        Ok(())
+    }
+
     /// [`Self::ensure_image_with`], knowing the image's layers `(digest,
     /// size)` from its manifest, so the pull's progress has its total, and
     /// counts the layers the engine already has, from the start.
@@ -2084,84 +2172,11 @@ impl Runtime for ContainerRuntime {
     /// `source` is a container, a checkpoint or a base. The new container is
     /// created (stopped) with the source's config and runtime.
     async fn fork(&self, source: &str, new_name: &str) -> Result<()> {
-        validate_name(new_name)?;
-        if self.inspect_named(new_name).await?.is_some() {
-            return Err(VmmError::AlreadyExists(new_name.into()));
-        }
-        let src = self.find_owned_container(source).await?;
-        let mut labels = HashMap::new();
-        labels.insert("cua.vmm.source".to_string(), source.to_string());
-        // A fork inherits its source's egress policy and network settings
-        // (applied at its start), and stays in its tree.
-        egress::copy(source, new_name)?;
-        // Memory: a running gVisor Space (checkpointed now) or a memory
-        // checkpoint; the fork restores it when it starts.
-        if let Some(OwnedContainer { info: i, .. }) = &src
-            && Self::under_wrapper(i)
-            && Self::status_from(i) == Status::Running
-            && self.support().await.ok()
-        {
-            let rec = self
-                .mem_checkpoint(source, i, &format!("fork-{new_name}"))
-                .await?;
-            return self.create_restoring(new_name, &rec, labels).await;
-        }
-        if src.is_none()
-            && let Some(rec) = snapshot::read_record("checkpoints", source)
-            && rec.engine == self.endpoint.uri
-        {
-            return self.create_restoring(new_name, &rec, labels).await;
-        }
-        let mut spec = StartSpec::new(new_name, ImageSource::Existing);
-        let image = if let Some(OwnedContainer { id, info: i }) = src {
-            let tag = format!("fork-{new_name}");
-            if self.needs_rootfs_stream(&i).await {
-                self.export_import(&id, &i, &tag).await?;
-            } else {
-                self.commit(&id, CKPT_REPO, &tag, true).await?;
-            }
-            if let Some(cfg) = &i.config {
-                spec.env = cfg
-                    .env
-                    .iter()
-                    .flatten()
-                    .filter_map(|kv| {
-                        kv.split_once('=')
-                            .map(|(k, v)| (k.to_string(), v.to_string()))
-                    })
-                    .collect();
-            }
-            spec.ports = Self::published(&i);
-            format!("{CKPT_REPO}:{tag}")
-        } else if self
-            .docker
-            .inspect_image(&format!("{CKPT_REPO}:{source}"))
-            .await
-            .is_ok()
-        {
-            format!("{CKPT_REPO}:{source}")
-        } else if self
-            .docker
-            .inspect_image(&format!("{BASE_REPO}:{source}"))
-            .await
-            .is_ok()
-        {
-            format!("{BASE_REPO}:{source}")
-        } else {
-            return Err(VmmError::NotFound(source.into()));
-        };
-        let _ = self
-            .create(
-                new_name,
-                &image,
-                &spec,
-                labels,
-                None,
-                None,
-                CreateEgress::Existing { resolv_key: None },
-            )
-            .await?;
-        Ok(())
+        self.fork_with(source, new_name, false).await
+    }
+
+    async fn fork_apart(&self, source: &str, new_name: &str) -> Result<()> {
+        self.fork_with(source, new_name, true).await
     }
 
     /// Snapshot the container filesystem to `cua-vmm/checkpoint:<checkpoint>`.

@@ -111,12 +111,10 @@ uv run python scripts/run_calibration.py \
 
 ## 4. Cleaning Up
 
-Kill all running containers between runs:
-```bash
-docker ps -a --format "{{.Names}}" | grep "cua-" | xargs -r docker rm -f
-```
+`run_calibration.py` removes the containers its own runs left behind. It never touches
+other `cua-*` containers: they can belong to Spaces or to other people on the host.
 
-Stop all active cb runs:
+Stop a run and release its sandboxes:
 ```bash
-uv run cb run list | grep "^[a-f0-9]" | awk '{print $1}' | xargs -I{} uv run cb run stop {}
+uv run cb run stop <run_id>
 ```

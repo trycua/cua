@@ -272,6 +272,9 @@ pub(crate) mod imp {
             widen: r.widen,
             // Opting out travels as the `cua.relay=off` label.
             relay: None,
+            // Only a host create for another account sets these.
+            create_new: false,
+            public_image: false,
         })
     }
 

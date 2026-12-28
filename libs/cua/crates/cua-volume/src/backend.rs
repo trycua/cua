@@ -123,6 +123,12 @@ pub trait Backend: Send + Sync {
         let (bytes, _) = self.get(from, None).await?;
         self.put(to, bytes, Condition::None).await
     }
+    /// [`Backend::copy`] only if nothing is at `to`
+    /// ([`Condition::IfNoneMatch`]).
+    async fn copy_new(&self, from: &str, to: &str) -> Result<ObjectMeta> {
+        let (bytes, _) = self.get(from, None).await?;
+        self.put(to, bytes, Condition::IfNoneMatch).await
+    }
     /// Whether reads cross a network (the block cache only sits in front of
     /// remote backends).
     fn remote(&self) -> bool {

@@ -145,6 +145,9 @@ importers:
       bumpp:
         specifier: ^10.1.0
         version: 10.4.0
+      happy-dom:
+        specifier: 21.0.4
+        version: 21.0.4
       lucide-react:
         specifier: ^0.400.0
         version: 0.400.0(react@19.2.4)

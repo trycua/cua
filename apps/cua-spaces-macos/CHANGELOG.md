@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.46.15](https://github.com/trycua/cua/compare/cua-spaces-v0.46.14...cua-spaces-v0.46.15) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-daemon,cua-share:** require OS user presence for team/public shares and harden file serving against symlink swaps ([#10786](https://github.com/trycua/cua/issues/10786)) ([0932a43](https://github.com/trycua/cua/commit/0932a43ea1166b5c3ef337bdcf6f050bfc0e2c39))
+* **spaces-desktop:** elevate System32 wsl.exe directly, drop root in Linux prerm, and preserve agent backups ([#10803](https://github.com/trycua/cua/issues/10803)) ([a94075c](https://github.com/trycua/cua/commit/a94075cda918f836671eecd79607cb8935e31227))
+
 ## [0.46.14](https://github.com/trycua/cua/compare/cua-spaces-v0.46.13...cua-spaces-v0.46.14) (2026-12-28)
 
 

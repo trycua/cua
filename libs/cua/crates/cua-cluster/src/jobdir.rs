@@ -18,7 +18,9 @@
 //!   (checkpoints), removed 7 days after the run's last attempt here ended.
 //! - **Caches** `<cua home>/job-cache/` ([`JobDirs::cache_dir`]): uv's cache
 //!   and Python installs, and the Hugging Face cache, shared by the jobs of
-//!   this host's owner on purpose (a second run starts fast).
+//!   this host's owner on purpose (a second run starts fast). A member's
+//!   Space gets each tool's directory ([`TOOL_CACHES`]), never the one they
+//!   are in, and nothing the host itself relies on is kept there.
 //! - **Another account's** run data and caches (a job of someone the host is
 //!   shared with, [`JobSpec::shared_with`]) are directories of their own in
 //!   `<cua home>/job-data/` ([`JobDirs::data_dir_of`],
@@ -68,6 +70,10 @@ pub const CONTROL: &str = ".cua";
 pub const HEARTBEAT: &str = "heartbeat";
 /// The start barrier directory in [`CONTROL`].
 pub const BARRIER: &str = "barrier";
+
+/// The tools' directories in [`JobDirs::cache_dir_of`]: all a job may write
+/// to there.
+pub const TOOL_CACHES: [&str; 4] = ["uv", "python", "python-downloads", "hf"];
 
 /// Most bytes of a heartbeat read.
 const MAX_HEARTBEAT: u64 = 64 * 1024;
@@ -253,20 +259,18 @@ impl JobDirs {
         let data = self.data_dir_of(job);
         std::fs::create_dir_all(&data).map_err(|e| at(&data, e))?;
         let cache = self.cache_dir_of(job);
-        std::fs::create_dir_all(&cache).map_err(|e| at(&cache, e))?;
+        // Passed through, not written to: only the tools' directories are.
+        create_with(&cache, self.parents).map_err(|e| at(&cache, e))?;
         self.mark_used(job);
         if shared {
-            // The bundle's files, and the top of the run's data and the
-            // caches (what the member makes there it makes open: it runs
-            // with umask 000).
+            // The bundle's files, and the top of the run's data (what the
+            // member makes there it makes open: it runs with umask 000).
             open_tree(&work).map_err(|e| at(&work, e))?;
-            for d in [&data, &cache] {
-                open_dir(d).map_err(|e| at(d, e))?;
-            }
+            open_dir(&data).map_err(|e| at(&data, e))?;
         }
         // Earlier jobs could write here: a link in place of one of these is
         // an error, not where the cache goes.
-        for sub in ["uv", "python", "hf"] {
+        for sub in TOOL_CACHES {
             beneath::make_dir(&cache, sub, shared).map_err(|e| at(&cache.join(sub), e))?;
         }
         Ok(())
@@ -605,7 +609,7 @@ mod tests {
         assert!(work.join(".cua/barrier").is_dir());
         let data = dirs.run_data_dir("acct/run-1");
         assert!(data.is_dir() && data.ends_with(run_dir_name("acct/run-1")));
-        for sub in ["uv", "python", "hf"] {
+        for sub in TOOL_CACHES {
             assert!(dirs.cache_dir().join(sub).is_dir());
         }
         #[cfg(unix)]
@@ -619,6 +623,10 @@ mod tests {
             assert_eq!(mode(&dirs.jobs_dir()), 0o700);
             assert_eq!(mode(&dirs.attempt_dir(&j.job_id, 2)), 0o700);
             assert_eq!(mode(&dirs.data_root()), 0o700);
+            assert_eq!(mode(&dirs.cache_dir()), 0o700);
+            for sub in TOOL_CACHES {
+                assert_eq!(mode(&dirs.cache_dir().join(sub)), 0o777, "{sub}");
+            }
         }
         // A new attempt of the same job starts from a fresh directory.
         std::fs::write(work.join("left-over"), b"x").unwrap();

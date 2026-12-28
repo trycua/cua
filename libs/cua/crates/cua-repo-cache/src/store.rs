@@ -11,9 +11,13 @@
 //! <root>/gitconfig       the system git config a Space includes
 //! <root>/bin/git-remote-cuarepo
 //! <root>/tmp/            fills in progress
+//! <root>/trash/          mirrors on their way out
 //! <root>/home/           an empty home for the daemon's own git runs
 //! <root>/stats.jsonl     what the last week saved
 //! ```
+//!
+//! Only this machine's user writes here. What a Space reads is readable by
+//! every user (its own is another one), the rest is the user's alone.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -78,14 +82,121 @@ pub fn home_dir(root: &Path) -> PathBuf {
     root.join("home")
 }
 
+pub fn trash_dir(root: &Path) -> PathBuf {
+    root.join("trash")
+}
+
+/// Makes the cache's directories, each a real one with no write access for
+/// anyone but this user.
+pub fn make_dirs(root: &Path) -> std::io::Result<()> {
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    for d in [root.to_path_buf(), m_dir(root), root.join("bin")] {
+        own_dir(&d, 0o755)?;
+    }
+    for d in [tmp_dir(root), trash_dir(root), home_dir(root)] {
+        own_dir(&d, 0o700)?;
+    }
+    Ok(())
+}
+
+/// Makes the directory `path` with `mode`. A link (or anything else) with
+/// its name is an error, never followed.
+fn own_dir(path: &Path, mode: u32) -> std::io::Result<()> {
+    if let Err(e) = std::fs::create_dir(path)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return Err(e);
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a directory of the repo cache's own",
+        ));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777 != mode {
+        set_mode(path, mode)?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(())
+}
+
+/// Sets the permission bits of `path` (one of the cache's own, not a link).
+pub fn set_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
+}
+
 /// Writes `data` to `path` through a rename, so a reader (a Space on the
 /// read-only mount) never sees half a file.
 pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    write_atomic_mode(path, data, 0o644)
+}
+
+/// [`write_atomic`] with the file's permission bits. The temporary file is a
+/// new one beside `path` with a random name (made with `O_EXCL`, so nothing
+/// that is there is opened or followed), on disk before it takes the name.
+/// A link at `path` is replaced, not written through.
+pub fn write_atomic_mode(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    // `<key>.<random>.tmp`: swept with the mirror it belongs to.
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!("{stem}."))
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    tmp.write_all(data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Removes whatever has the name `path`: a link itself, never what it names.
+pub fn remove_any(path: &Path) -> std::io::Result<()> {
+    let gone = match std::fs::symlink_metadata(path) {
+        // Does not follow the links in it either.
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    match gone {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+/// Empties the directory an older version kept the cache in, reading and
+/// keeping nothing of it: the cache fills again in its own directory. The
+/// empty directory stays, because Spaces and checkpoints made before name it
+/// as a mount.
+pub fn retire_legacy(dir: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() && std::fs::read_dir(dir)?.next().is_none() => return Ok(()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    remove_any(dir)?;
+    std::fs::create_dir(dir)
 }
 
 /// The size of everything under `path` (symlinks are not followed).
@@ -176,8 +287,8 @@ pub fn touch(root: &Path, key: &str) {
 pub fn drop_entry(root: &Path, key: &str) {
     let _ = std::fs::remove_file(side(root, key, "ok"));
     let _ = std::fs::remove_file(side(root, key, "fresh"));
-    let trash = root.join("trash").join(format!("{key}-{}", now_ms()));
-    let moved = std::fs::create_dir_all(root.join("trash"))
+    let trash = trash_dir(root).join(format!("{key}-{}", now_ms()));
+    let moved = own_dir(&trash_dir(root), 0o700)
         .and_then(|()| std::fs::rename(mirror_dir(root, key), &trash))
         .is_ok();
     let _ = std::fs::remove_file(side(root, key, "json"));
@@ -202,23 +313,22 @@ pub fn clear(root: &Path) {
             let _ = std::fs::remove_file(p);
         }
         for p in all {
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
-            }
+            let _ = remove_any(&p);
         }
     }
-    for d in ["tmp", "trash"] {
-        let _ = std::fs::remove_dir_all(root.join(d));
+    empty_work_dirs(root);
+}
+
+/// Empties the directories of fills in progress and mirrors on their way out.
+fn empty_work_dirs(root: &Path) {
+    for d in [tmp_dir(root), trash_dir(root)] {
+        let _ = remove_any(&d).and_then(|()| own_dir(&d, 0o700));
     }
 }
 
 /// Removes what an interrupted fill or eviction left.
 pub fn sweep_leftovers(root: &Path) {
-    for d in ["tmp", "trash"] {
-        let _ = std::fs::remove_dir_all(root.join(d));
-    }
+    empty_work_dirs(root);
     // A record or stamp without its mirror, a mirror without a record.
     let Ok(rd) = std::fs::read_dir(m_dir(root)) else {
         return;
@@ -238,12 +348,7 @@ pub fn sweep_leftovers(root: &Path) {
             _ => !has_mirror,
         };
         if orphan {
-            let p = m_dir(root).join(n);
-            let _ = if p.is_dir() {
-                std::fs::remove_dir_all(&p)
-            } else {
-                std::fs::remove_file(&p)
-            };
+            let _ = remove_any(&m_dir(root).join(n));
         }
     }
 }

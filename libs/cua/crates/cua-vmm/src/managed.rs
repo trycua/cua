@@ -24,11 +24,12 @@
 //!   containers, exec, checkpoints and published ports work as on any
 //!   engine. Ports published on the VM's 127.0.0.1 are forwarded to the
 //!   Mac's 127.0.0.1 by Lima.
-//! * **Host files: job members' only.** The VM shares (virtiofs) the
+//! * **Host files: job members' and the repo cache.** The VM shares (virtiofs) the
 //!   directories cua's job runner keeps a job member's files in
 //!   ([`JOB_SHARES`] under the cua home: its work directory, its run's
 //!   data, the caches and `uv`), at the same paths, so a job member's
-//!   container binds them like on any Linux host. Nothing else of the Mac
+//!   container binds them like on any Linux host. The host's repo cache is
+//!   shared too, read-only ([`REPO_CACHE_SHARE`]). Nothing else of the Mac
 //!   is in the VM. A VM that booted before it shared them (an older cua)
 //!   gets them at its next start: it is restarted at once when no Linux
 //!   Space runs, else a job member is refused until it stops by itself.
@@ -78,7 +79,38 @@ pub const INSTANCE_NAME: &str = "colima-cua";
 /// directories, runs' data, the caches, `uv` for the guest).
 pub const JOB_SHARES: [&str; 4] = ["jobs", "job-data", "job-cache", "job-tools"];
 
-/// The host directories the VM shares ([`JOB_SHARES`] under the cua home).
+/// The host's repo cache under the cua home (`cua_repo_cache::DIR_NAME`),
+/// which the VM shares read-only: Spaces clone from it, and only the host
+/// writes to it.
+pub const REPO_CACHE_SHARE: &str = "repo-cache";
+
+/// A host directory the VM shares, at the same path in the VM.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Share {
+    /// The directory.
+    pub path: PathBuf,
+    /// The VM may write to it.
+    pub writable: bool,
+}
+
+/// Every host directory the VM shares: [`job_shares`], writable, and the
+/// repo cache, read-only.
+pub fn shares() -> Vec<Share> {
+    let mut out: Vec<Share> = job_shares()
+        .into_iter()
+        .map(|path| Share {
+            path,
+            writable: true,
+        })
+        .collect();
+    out.push(Share {
+        path: host::cua_home().join(REPO_CACHE_SHARE),
+        writable: false,
+    });
+    out
+}
+
+/// The job directories the VM shares ([`JOB_SHARES`] under the cua home).
 pub fn job_shares() -> Vec<PathBuf> {
     JOB_SHARES
         .iter()
@@ -88,7 +120,28 @@ pub fn job_shares() -> Vec<PathBuf> {
 
 /// Whether the host directory `path` is in the VM, at the same path.
 pub fn is_shared(path: &Path) -> bool {
-    job_shares().iter().any(|s| path.starts_with(s))
+    share_of(path).is_some()
+}
+
+/// The share `path` is in.
+fn share_of(path: &Path) -> Option<Share> {
+    shares().into_iter().find(|s| path.starts_with(&s.path))
+}
+
+/// Whether the VM can give `m` to a Space: its host directory is shared, and
+/// a read-only share is only mounted read-only.
+fn check_shared(m: &crate::Mount) -> Result<()> {
+    match share_of(&m.host) {
+        None => Err(VmmError::invalid(format!(
+            "the built-in Linux runtime shares only cua's job directories and repo cache, not {}",
+            m.host.display()
+        ))),
+        Some(s) if !s.writable && !m.read_only => Err(VmmError::invalid(format!(
+            "{} is mounted read-only",
+            m.host.display()
+        ))),
+        Some(_) => Ok(()),
+    }
 }
 
 /// The pinned Colima release.
@@ -345,18 +398,20 @@ fn runtime_of(hyperv: setup::State, wsl: setup::State) -> Option<hyperv::Backend
     }
 }
 
-/// Whether the VM as it runs now shares every job directory (Lima's
-/// configuration of the running instance names each).
-pub fn shares_job_dirs() -> bool {
+/// Whether the VM as it runs now shares the host directory `path` (Lima's
+/// configuration of the running instance names the share it is in): one that
+/// booted under an older cua may lack a share this version has.
+pub fn shares_now(path: &Path) -> bool {
     if cfg!(windows) {
         return false;
     }
+    let Some(share) = share_of(path) else {
+        return false;
+    };
     let Ok(y) = std::fs::read_to_string(instance_dir().join("lima.yaml")) else {
         return false;
     };
-    job_shares()
-        .iter()
-        .all(|s| y.contains(&s.display().to_string()))
+    y.contains(&share.path.display().to_string())
 }
 
 /// The VM runs and its Docker engine answers on [`socket`].
@@ -570,17 +625,20 @@ pub fn profile_yaml(arch: &str, cpus: u32, memory_gib: u32) -> String {
     profile_yaml_sharing(arch, cpus, memory_gib, &[])
 }
 
-/// [`profile_yaml`] sharing `shares` (host directories, writable, over
-/// virtiofs, at the same paths in the VM). None: no `mounts:` key at all
+/// [`profile_yaml`] sharing `shares` (over virtiofs, at the same paths in
+/// the VM; the host enforces a read-only one). None: no `mounts:` key at all
 /// (an empty list would make Colima mount the home directory).
-pub fn profile_yaml_sharing(arch: &str, cpus: u32, memory_gib: u32, shares: &[PathBuf]) -> String {
+pub fn profile_yaml_sharing(arch: &str, cpus: u32, memory_gib: u32, shares: &[Share]) -> String {
     let mut y = profile_base(arch, cpus, memory_gib);
     if !shares.is_empty() {
         y.push_str("mountType: virtiofs\nmounts:\n");
         for s in shares {
             // Lima's YAML takes a JSON string (paths with spaces, quotes).
-            let loc = serde_json::to_string(&s.display().to_string()).unwrap_or_default();
-            y.push_str(&format!("  - location: {loc}\n    writable: true\n"));
+            let loc = serde_json::to_string(&s.path.display().to_string()).unwrap_or_default();
+            y.push_str(&format!(
+                "  - location: {loc}\n    writable: {}\n",
+                s.writable
+            ));
         }
     }
     y
@@ -939,9 +997,9 @@ pub async fn ensure() -> Result<String> {
     let profile_dir = vm_dir().join(PROFILE);
     std::fs::create_dir_all(&profile_dir)?;
     std::fs::create_dir_all(home())?;
-    // Job members' directories exist before the VM shares them.
-    let shares = job_shares();
-    for d in &shares {
+    // The directories exist before the VM shares them.
+    let shares = shares();
+    for d in shares.iter().map(|s| &s.path) {
         if !d.is_dir() {
             std::fs::create_dir_all(d)?;
             #[cfg(unix)]
@@ -1927,7 +1985,8 @@ mod engine_impl {
 
         /// On Windows: cua's job directories (a job member's work, data, cache
         /// and tools) are mounted into the distribution with `drvfs`
-        /// (`/mnt/cua-host/<name>`), and the mounts of `spec` name them there.
+        /// (`/mnt/cua-host/<name>`), the repo cache read-only, and the mounts of
+        /// `spec` name them there.
         /// Nothing else of the PC's drives is reachable.
         #[cfg(windows)]
         async fn windows_job_mounts(&self, spec: &StartSpec) -> Result<StartSpec> {
@@ -1936,32 +1995,39 @@ mod engine_impl {
             let home = host::cua_home();
             let mut out = spec.clone();
             for m in &mut out.mounts {
-                let Some((name, rest)) = JOB_SHARES.iter().find_map(|n| {
+                check_shared(m)?;
+                let mut names = JOB_SHARES.iter().chain([&REPO_CACHE_SHARE]);
+                let Some((name, rest)) = names.find_map(|n| {
                     let root = home.join(n);
                     m.host
                         .strip_prefix(&root)
                         .ok()
                         .map(|r| (*n, r.to_path_buf()))
                 }) else {
-                    return Err(VmmError::invalid(format!(
-                        "the built-in Linux runtime shares only cua's job directories, not {}",
-                        m.host.display()
-                    )));
+                    continue;
                 };
                 let root = home.join(name);
                 let at = format!("{}{name}", crate::types::ENGINE_MOUNT_ROOT);
+                let rel = rest.to_string_lossy().replace('\\', "/");
+                let host = if rel.is_empty() {
+                    at.clone()
+                } else {
+                    format!("{at}/{rel}")
+                };
                 // The caches (uv's wheels and the environments built from them, the
                 // Hugging Face cache) are only used inside the Spaces: they live on the
                 // distribution's own disk, many times faster than a Windows folder for
                 // the thousands of small files of a PyTorch environment. The other
                 // directories the host reads and writes too.
                 let script = if name == "job-cache" {
-                    format!("mkdir -p '{at}' && chmod 777 '{at}'")
+                    let dir = host.replace('\'', "'\\''");
+                    format!("mkdir -p '{dir}' && chmod 777 '{dir}'")
                 } else {
                     std::fs::create_dir_all(&root)?;
+                    let access = if name == REPO_CACHE_SHARE { "ro," } else { "" };
                     format!(
                         "mountpoint -q '{at}' || {{ mkdir -p '{at}' && \
-                         mount -t drvfs '{}' '{at}' -o metadata,uid=0,gid=0,umask=000; }}",
+                         mount -t drvfs '{}' '{at}' -o {access}metadata,uid=0,gid=0,umask=000; }}",
                         root.display().to_string().replace('\'', "'\\''")
                     )
                 };
@@ -1975,12 +2041,7 @@ mod engine_impl {
                         r.stderr.trim()
                     )));
                 }
-                let rel = rest.to_string_lossy().replace('\\', "/");
-                m.host = if rel.is_empty() {
-                    PathBuf::from(&at)
-                } else {
-                    PathBuf::from(format!("{at}/{rel}"))
-                };
+                m.host = PathBuf::from(host);
             }
             Ok(out)
         }
@@ -1996,13 +2057,8 @@ mod engine_impl {
                 // [`windows_job_mounts`] before the Space is created.
                 return Ok(());
             }
-            if let Some(m) = spec.mounts.iter().find(|m| !is_shared(&m.host)) {
-                return Err(VmmError::invalid(format!(
-                    "the built-in Linux runtime shares only cua's job directories, not {}",
-                    m.host.display()
-                )));
-            }
-            if !running() || shares_job_dirs() {
+            spec.mounts.iter().try_for_each(check_shared)?;
+            if !running() || spec.mounts.iter().all(|m| shares_now(&m.host)) {
                 return Ok(());
             }
             // Booted before it shared them: restart it now if nothing runs
@@ -2012,7 +2068,7 @@ mod engine_impl {
                 return Ok(());
             }
             Err(VmmError::other(
-                "the built-in Linux runtime started before it shared job directories, and Linux \
+                "the built-in Linux runtime started before it shared these directories, and Linux \
                  Spaces run in it now: it shares them from its next start (it stops once no \
                  Linux Space runs)",
             ))
@@ -2726,26 +2782,62 @@ mod tests {
     }
 
     #[test]
-    fn the_profile_shares_only_the_job_directories_it_is_given() {
+    fn the_profile_shares_only_the_directories_it_is_given() {
+        let share = |path: &str, writable| Share {
+            path: path.into(),
+            writable,
+        };
         let shares = vec![
-            PathBuf::from("/Users/ada/.cua/jobs"),
-            PathBuf::from("/Users/ada/My Cua/job-data"),
+            share("/home/ada/.cua/jobs", true),
+            share("/home/ada/My Cua/job-data", true),
+            share("/home/ada/.cua/repo-cache", false),
         ];
         let y = profile_yaml_sharing("aarch64", 4, 4, &shares);
         assert!(y.contains("mountType: virtiofs\nmounts:\n"), "{y}");
         assert!(
-            y.contains("  - location: \"/Users/ada/.cua/jobs\"\n    writable: true\n"),
+            y.contains("  - location: \"/home/ada/.cua/jobs\"\n    writable: true\n"),
             "{y}"
         );
         assert!(
-            y.contains("  - location: \"/Users/ada/My Cua/job-data\"\n"),
+            y.contains("  - location: \"/home/ada/My Cua/job-data\"\n    writable: true\n"),
             "{y}"
         );
-        assert_eq!(y.matches("location:").count(), 2);
+        assert!(
+            y.contains("  - location: \"/home/ada/.cua/repo-cache\"\n    writable: false\n"),
+            "{y}"
+        );
+        assert_eq!(y.matches("location:").count(), 3);
         // Everything else is the same profile.
         assert!(y.starts_with(&profile_yaml("aarch64", 4, 4)));
         assert!(is_shared(&host::cua_home().join("jobs/cj-1-1/job")));
         assert!(!is_shared(&host::cua_home().join("host")));
+    }
+
+    #[test]
+    fn the_repo_cache_is_shared_read_only_and_apart_from_what_jobs_write() {
+        let shares = shares();
+        let (writable, read_only): (Vec<&Share>, Vec<&Share>) =
+            shares.iter().partition(|s| s.writable);
+        assert_eq!(writable.len(), JOB_SHARES.len());
+        let [cache] = read_only.as_slice() else {
+            panic!("{read_only:?}");
+        };
+        assert_eq!(cache.path, host::cua_home().join(REPO_CACHE_SHARE));
+        for w in writable {
+            assert!(!w.path.starts_with(&cache.path) && !cache.path.starts_with(&w.path));
+        }
+        let mount = |host: PathBuf, read_only| crate::Mount {
+            host,
+            guest: "/x".into(),
+            read_only,
+        };
+        assert!(check_shared(&mount(cache.path.clone(), true)).is_ok());
+        for inside in [cache.path.clone(), cache.path.join("m")] {
+            let e = check_shared(&mount(inside, false)).unwrap_err().to_string();
+            assert!(e.contains("mounted read-only"), "{e}");
+        }
+        assert!(check_shared(&mount(host::cua_home().join("job-cache/uv"), false)).is_ok());
+        assert!(check_shared(&mount(host::cua_home(), true)).is_err());
     }
 
     #[test]

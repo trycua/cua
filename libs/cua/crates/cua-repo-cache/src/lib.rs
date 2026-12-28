@@ -7,7 +7,7 @@
 //! - The daemon sees a `git clone <https url>` (a command it runs or relays,
 //!   or one reported by a Space's helper), asks the remote for its refs with
 //!   no credentials at all, and, when that works, keeps a bare **mirror** of
-//!   the repository under `$CUA_HOME/job-cache/repos`: filled by one normal clone,
+//!   the repository under `$CUA_HOME/repo-cache`: filled by one normal clone,
 //!   verified (`git fsck` connectivity and each pack's trailer), then
 //!   refreshed in the background. Repositories that need a credential, hosts
 //!   on a private network, and anything else that is not plainly public are
@@ -21,6 +21,11 @@
 //!   older than the remote; it copies the mirror's packs into the clone, so
 //!   the clone never depends on the mirror; and any failure runs the plain
 //!   `git remote-https` instead.
+//! - Only this crate writes to the directory. It is a directory of its own,
+//!   apart from the tool caches that cluster jobs write to (`job-cache`), and
+//!   no Space, job or runtime VM ever gets it writable. The daemon's own git
+//!   runs still take nothing from a mirror but its objects and refs: see
+//!   [`git::in_mirror`].
 //! - The cache is bounded ([`Config::cap_bytes`], default the smaller of 5 GB
 //!   and a tenth of the free disk), evicts the least recently used mirror
 //!   first, can be turned off and cleared.
@@ -44,6 +49,9 @@ pub use url::RepoUrl;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+/// The cache's directory in the cua home.
+pub const DIR_NAME: &str = "repo-cache";
 
 /// Where a Space sees the cache.
 pub const GUEST_ROOT: &str = "/cua/repo-cache";
@@ -167,6 +175,8 @@ impl Status {
 #[derive(Clone, Debug)]
 pub struct RepoCache {
     root: PathBuf,
+    /// Where an older version kept the cache (see [`store::retire_legacy`]).
+    legacy: Option<PathBuf>,
     cfg: Config,
     pub(crate) policy: Policy,
 }
@@ -207,6 +217,7 @@ impl RepoCache {
     pub fn new(root: impl Into<PathBuf>, cfg: Config) -> Self {
         Self {
             root: root.into(),
+            legacy: None,
             cfg,
             policy: STRICT,
         }
@@ -222,16 +233,28 @@ impl RepoCache {
         self
     }
 
-    /// `$CUA_HOME/job-cache/repos`: under the one directory of the cua home
-    /// that the built-in Linux runtime of a Mac already shares into its VM
-    /// (a container there can only bind what the VM sees).
-    pub fn default_root() -> PathBuf {
-        cua_home::cua_home().join("job-cache").join("repos")
+    /// The cache's directory in the cua home `home`: its own, never inside a
+    /// directory a job may write to.
+    pub fn root_in(home: &Path) -> PathBuf {
+        home.join(DIR_NAME)
     }
 
-    /// The cache in [`RepoCache::default_root`].
+    /// [`RepoCache::root_in`] of this machine's cua home.
+    pub fn default_root() -> PathBuf {
+        Self::root_in(&cua_home::cua_home())
+    }
+
+    /// The cache of the cua home `home`.
+    pub fn in_home(home: &Path, cfg: Config) -> Self {
+        Self {
+            legacy: Some(home.join("job-cache").join("repos")),
+            ..Self::new(Self::root_in(home), cfg)
+        }
+    }
+
+    /// The cache of this machine's cua home.
     pub fn at_default(cfg: Config) -> Self {
-        Self::new(Self::default_root(), cfg)
+        Self::in_home(&cua_home::cua_home(), cfg)
     }
 
     pub fn root(&self) -> &Path {
@@ -262,22 +285,30 @@ impl RepoCache {
     /// Creates what a Space reads (the helper, the git config) and removes
     /// what an interrupted run left. Call before mounting.
     pub fn prepare(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(store::m_dir(&self.root))?;
-        std::fs::create_dir_all(store::home_dir(&self.root))?;
+        store::make_dirs(&self.root)?;
         let first = state()
             .swept
             .lock()
             .map(|mut s| s.insert(self.root.clone()))
             .unwrap_or(false);
         if first {
+            self.retire_legacy();
             store::sweep_leftovers(&self.root);
-            std::fs::create_dir_all(store::m_dir(&self.root))?;
         }
         shim::write_helper(&self.root)?;
         if !self.root.join("gitconfig").exists() || first {
             shim::write_config(&self.root)?;
         }
         Ok(())
+    }
+
+    /// Empties the directory an older version kept the cache in.
+    fn retire_legacy(&self) {
+        if let Some(dir) = &self.legacy
+            && let Err(e) = store::retire_legacy(dir)
+        {
+            tracing::debug!(error = %e, "repo cache: the old directory was not emptied");
+        }
     }
 
     /// The directory to mount read-only at [`GUEST_ROOT`] in a container
@@ -429,6 +460,7 @@ impl RepoCache {
     /// and refreshes the ones used in the last week that were not refreshed
     /// for `older_than`, one at a time.
     pub async fn maintain(&self, older_than: Duration) {
+        self.retire_legacy();
         if !self.cfg.enabled {
             self.sync_config();
             return;

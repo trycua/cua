@@ -274,10 +274,24 @@ async fn a_job_runs_once_in_a_fresh_space_that_is_deleted() {
         [
             ("/cua/job", false),
             ("/cua/data", false),
-            ("/cua/cache", false),
+            ("/cua/cache/uv", false),
+            ("/cua/cache/python", false),
+            ("/cua/cache/hf", false),
             ("/cua/tools", true)
         ]
     );
+    // What a job may write to is never the host's repo cache, in it or
+    // around it, nor the directory the caches are in.
+    let trusted = cua_sandbox_core::repo_cache::RepoCache::root_in(&f.home);
+    for m in started.iter().flat_map(|s| &s.mounts) {
+        let h = &m.host;
+        assert!(
+            !h.starts_with(&trusted) && !trusted.starts_with(h),
+            "{}",
+            h.display()
+        );
+        assert!(!f.home.join("job-cache").starts_with(h), "{}", h.display());
+    }
     // A Space with mounts never comes from a warm pool.
     assert_eq!(first.warm, Some(false));
     let bad = ended(&jobs, "c1-2").await;
@@ -594,7 +608,13 @@ async fn an_editors_job_gets_a_public_image_and_directories_of_its_own() {
         let m = s.mounts.iter().find(|m| m.guest == guest).unwrap();
         m.host.clone()
     };
-    for guest in ["/cua/job", "/cua/data", "/cua/cache"] {
+    for guest in [
+        "/cua/job",
+        "/cua/data",
+        "/cua/cache/uv",
+        "/cua/cache/python",
+        "/cua/cache/hf",
+    ] {
         let (a, b) = (host(own, guest), host(bobs, guest));
         assert!(!a.starts_with(&b) && !b.starts_with(&a), "{guest}");
     }

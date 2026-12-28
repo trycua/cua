@@ -46,6 +46,19 @@ mod tests {
     }
 
     #[test]
+    fn the_built_in_runtime_shares_the_cache_where_it_is_and_only_to_read() {
+        use cua_vmm::managed;
+        assert_eq!(managed::REPO_CACHE_SHARE, cua_repo_cache::DIR_NAME);
+        let home = std::path::Path::new("/home/u/.cua");
+        let root = RepoCache::root_in(home);
+        assert_eq!(root, home.join(managed::REPO_CACHE_SHARE));
+        for name in managed::JOB_SHARES {
+            let writable = home.join(name);
+            assert!(!root.starts_with(&writable) && !writable.starts_with(&root));
+        }
+    }
+
+    #[test]
     fn a_clone_in_a_space_never_names_a_secret_or_a_url_in_what_the_helper_logs() {
         // The helper's log line is a time, a fixed word, the repository's
         // hash key and seconds: the parser takes nothing else.

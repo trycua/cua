@@ -1424,7 +1424,7 @@ mod tests {
     #[test]
     fn a_checkpoint_remembers_the_sources_mounts_and_a_fork_gets_them() {
         let binds = vec![
-            "/home/u/.cua/job-cache/repos:/cua/repo-cache:ro".to_string(),
+            "/home/u/.cua/repo-cache:/cua/repo-cache:ro".to_string(),
             "/var/lib/cua/resolv/src.conf:/etc/resolv.conf".to_string(),
             "/data/in:/mnt/in".to_string(),
             "/data/out:/mnt/out:rw".to_string(),
@@ -1435,7 +1435,7 @@ mod tests {
             mounts,
             vec![
                 crate::Mount {
-                    host: "/home/u/.cua/job-cache/repos".into(),
+                    host: "/home/u/.cua/repo-cache".into(),
                     guest: "/cua/repo-cache".into(),
                     read_only: true
                 },

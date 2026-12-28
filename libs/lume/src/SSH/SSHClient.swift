@@ -40,8 +40,12 @@ public actor SSHClient {
         self.connectTimeout = connectTimeout
     }
 
-    /// Execute a command on the remote host
-    public func execute(command: String, timeout: TimeInterval = 60) async throws -> SSHResult {
+    /// Execute a command on the remote host.
+    /// `standardInput` is sent to the command; a secret belongs there, not in
+    /// `command`, which every user of the remote host can read in the process list.
+    public func execute(
+        command: String, standardInput: Data? = nil, timeout: TimeInterval = 60
+    ) async throws -> SSHResult {
         let hasTimeout = timeout > 0 && timeout.isFinite
         let deadline: NIODeadline? = hasTimeout ? .now() + Self.timeAmount(for: timeout) : nil
         let effectiveConnectTimeout = Self.effectiveConnectTimeout(
@@ -125,6 +129,7 @@ public actor SSHClient {
                         return childChannel.eventLoop.makeCompletedFuture {
                             let execHandler = CommandExecHandler(
                                 command: command,
+                                standardInput: standardInput,
                                 resultState: resultState
                             )
                             try childChannel.pipeline.syncOperations.addHandler(execHandler)
@@ -343,7 +348,7 @@ private final class PasswordAuthDelegate: NIOSSHClientUserAuthenticationDelegate
 
 // MARK: - Command Execution Handler
 
-private final class CommandResultState: @unchecked Sendable {
+final class CommandResultState: @unchecked Sendable {
     private let promise: EventLoopPromise<SSHResult>
     private let completed = NIOLockedValueBox(false)
 
@@ -374,20 +379,22 @@ private final class CommandResultState: @unchecked Sendable {
 
 /// Handles command execution on an SSH channel
 /// Note: @unchecked Sendable is safe because this handler is only used on a single event loop
-private final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendable {
+final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendable {
     typealias InboundIn = SSHChannelData
     typealias InboundOut = ByteBuffer
     typealias OutboundIn = ByteBuffer
     typealias OutboundOut = SSHChannelData
 
     private let command: String
+    private let standardInput: Data?
     private let resultState: CommandResultState
     private var outputBuffer: ByteBuffer
     private var exitStatus: Int32?
     private var channelClosed = false
 
-    init(command: String, resultState: CommandResultState) {
+    init(command: String, standardInput: Data? = nil, resultState: CommandResultState) {
         self.command = command
+        self.standardInput = standardInput
         self.resultState = resultState
         self.outputBuffer = ByteBuffer()
     }
@@ -408,6 +415,13 @@ private final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendabl
         context.triggerUserOutboundEvent(execRequest).whenFailure { [weak self] error in
             self?.failWithError(error, context: ctx)
         }
+        guard let standardInput else { return }
+        // A command may end without reading its input, so a failed write is no
+        // error: its exit status tells how it went.
+        let input = SSHChannelData(
+            type: .channel, data: .byteBuffer(context.channel.allocator.buffer(data: standardInput)))
+        context.writeAndFlush(wrapOutboundOut(input), promise: nil)
+        context.close(mode: .output, promise: nil)
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {

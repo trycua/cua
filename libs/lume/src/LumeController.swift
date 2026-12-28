@@ -700,6 +700,12 @@ final class LumeController {
         }
     }
 
+    /// Whether this process runs the VM and its guest has started.
+    @MainActor
+    func isGuestRunning(name: String) -> Bool {
+        SharedVM.shared.liveVM(name: normalizeVMName(name: name))?.isGuestRunning == true
+    }
+
     @MainActor
     public func create(
         name: String,
@@ -1778,9 +1784,10 @@ final class LumeController {
             let ghcrDir = URL(fileURLWithPath: cacheDir).appendingPathComponent("ghcr")
 
             if FileManager.default.fileExists(atPath: ghcrDir.path) {
-                try FileManager.default.removeItem(at: ghcrDir)
-                try FileManager.default.createDirectory(
-                    at: ghcrDir, withIntermediateDirectories: true)
+                let kept = try pruneImageCache(at: ghcrDir)
+                if kept > 0 {
+                    Logger.info("Kept \(kept) cached image(s) that a pull is using")
+                }
                 Logger.info("Successfully removed cached images")
             } else {
                 Logger.info("No cached images found")

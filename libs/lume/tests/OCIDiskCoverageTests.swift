@@ -30,7 +30,7 @@ struct OCIDiskCoverageTests {
 
   @Test func contiguousChunksCoverTheDisk() throws {
     #expect(diskChunkCoverageGap([(0, 512), (512, 512), (1024, 100)], total: 1124) == nil)
-    try ImageContainerRegistry.checkDiskCoverage(manifest(parts: [0, 1, 2, 3], total: 4 * chunk))
+    _ = try OCIDiskLayout(manifest(parts: [0, 1, 2, 3], total: 4 * chunk))
   }
 
   @Test func aMissingChunkIsAGap() {
@@ -45,15 +45,44 @@ struct OCIDiskCoverageTests {
 
   @Test func pullRefusesAManifestWithMissingParts() {
     #expect(throws: PullError.self) {
-      try ImageContainerRegistry.checkDiskCoverage(manifest(parts: [0, 1, 3], total: 4 * chunk))
+      _ = try OCIDiskLayout(manifest(parts: [0, 1, 3], total: 4 * chunk))
     }
   }
 
-  @Test func manifestsWithoutOffsetsAreNotChecked() throws {
-    let legacy = Manifest(
-      layers: [Layer(mediaType: OCIMediaType.disk, digest: "sha256:a", size: 1, annotations: nil)],
-      config: nil, mediaType: "application/vnd.oci.image.manifest.v1+json", schemaVersion: 2,
-      annotations: ["org.trycua.lume.total-uncompressed-size": "4096"])
-    try ImageContainerRegistry.checkDiskCoverage(legacy)
+  private func layout(_ layers: [[String: String]], total: String? = nil) throws -> OCIDiskLayout {
+    try OCIDiskLayout(
+      Manifest(
+        layers: layers.map {
+          Layer(mediaType: OCIMediaType.disk, digest: "sha256:a", size: 1, annotations: $0)
+        },
+        config: nil, mediaType: "application/vnd.oci.image.manifest.v1+json", schemaVersion: 2,
+        annotations: total.map { [OCIDiskLayout.totalSizeAnnotation: $0] }))
+  }
+
+  @Test func missingLabelsAreDerivedOrRefused() throws {
+    let size = OCIDiskLayout.sizeAnnotation
+    let offset = OCIAnnotation.partOffset
+    // One layer is the whole disk; sizes alone give the offsets and the total.
+    #expect(try layout([[:]], total: "4096").offsets == [0])
+    let sized = try layout([[size: "512"], [size: "100"]])
+    #expect(sized.offsets == [0, 512])
+    #expect(sized.totalSize == 612)
+
+    for (layers, total) in [
+      ([], "4096"), ([[:]], nil), ([[:], [:]], "4096"), ([[offset: "0"], [:]], "4096"),
+      ([[size: "512"]], "4096"), ([[size: "x"]], "4096"), ([[:]], "0"), ([[:]], "x"),
+      ([[OCIAnnotation.partTotal: "2"]], "4096"), ([[offset: "4096"]], "4096"),
+      ([[offset: "0", size: "18446744073709551615"], [offset: "9", size: "18446744073709551615"]],
+        "4096"),
+    ] as [([[String: String]], String?)] {
+      #expect(throws: PullError.self, "\(layers)") { try layout(layers, total: total) }
+    }
+  }
+
+  @Test func unpackedBytesMustFillTheDisk() throws {
+    let layout = try layout([[OCIAnnotation.partOffset: "0"], [OCIAnnotation.partOffset: "512"]], total: "1024")
+    try layout.requireCoverage([512, 512])
+    #expect(throws: PullError.self) { try layout.requireCoverage([512, 511]) }
+    #expect(throws: PullError.self) { try layout.requireCoverage([100, 512]) }
   }
 }

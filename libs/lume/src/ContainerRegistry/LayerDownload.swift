@@ -25,11 +25,12 @@ enum LayerDownloadError: Error, LocalizedError {
 /// task, which stops the transfer and removes URLSession's temp file.
 enum LayerDownload {
     /// Downloads `request` to `destination` and returns the number of bytes written.
+    /// `onBytes` gets the bytes written so far and the expected total (-1 if unknown).
     static func run(
         request: URLRequest,
         configuration: URLSessionConfiguration,
         to destination: URL,
-        onBytes: @escaping @Sendable (Int64) -> Void
+        onBytes: @escaping @Sendable (Int64, Int64) -> Void
     ) async throws -> Int64 {
         try Task.checkCancellation()
         let delegate = Delegate(destination: destination, onBytes: onBytes)
@@ -50,14 +51,14 @@ enum LayerDownload {
 
     private final class Delegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         private let destination: URL
-        private let onBytes: @Sendable (Int64) -> Void
+        private let onBytes: @Sendable (Int64, Int64) -> Void
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Int64, Error>?
         private var moveError: Error?
         private var moved = false
         private var bytesWritten: Int64 = 0
 
-        init(destination: URL, onBytes: @escaping @Sendable (Int64) -> Void) {
+        init(destination: URL, onBytes: @escaping @Sendable (Int64, Int64) -> Void) {
             self.destination = destination
             self.onBytes = onBytes
         }
@@ -89,7 +90,7 @@ enum LayerDownload {
             // Only a successful response carries blob bytes.
             guard statusCode(of: downloadTask) == 200 else { return }
             lock.withLock { self.bytesWritten = totalBytesWritten }
-            onBytes(totalBytesWritten)
+            onBytes(totalBytesWritten, totalBytesExpectedToWrite)
         }
 
         func urlSession(

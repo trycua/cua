@@ -132,7 +132,9 @@ struct Sip: AsyncParsableCommand {
             savedRecoveryLanguage = try await SipRecoveryLanguage.ensureEnglish(
                 password: password,
                 timeout: { limit, operation in try deadline.remaining(upTo: limit, operation: operation) },
-                run: { command, limit in try await ssh.execute(command: command, timeout: limit) })
+                run: { command, input, limit in
+                    try await ssh.execute(command: command, standardInput: input, timeout: limit)
+                })
             try await stopNormalBoot(
                 child: child, controller: controller, deadline: deadline, operation: "credential preflight")
             child.cleanup()
@@ -222,7 +224,9 @@ struct Sip: AsyncParsableCommand {
                 await SipRecoveryLanguage.restore(
                     saved, password: password,
                     timeout: { limit, operation in try deadline.remaining(upTo: limit, operation: operation) },
-                    run: { command, limit in try await ssh.execute(command: command, timeout: limit) })
+                    run: { command, input, limit in
+                        try await ssh.execute(command: command, standardInput: input, timeout: limit)
+                    })
                 pendingLanguageRestore = nil
             }
 
@@ -610,7 +614,8 @@ enum RecoveryLanguageState: Equatable, Sendable {
 /// Recovery starts in English with a US QWERTY layout regardless of host region,
 /// while restoring the guest's original NVRAM state afterward.
 enum SipRecoveryLanguage {
-    typealias CommandRunner = (String, Double) async throws -> SSHResult
+    /// Runs a command in the guest with this standard input and timeout.
+    typealias CommandRunner = (String, Data?, Double) async throws -> SSHResult
 
     static let nvramKey = "prev-lang:kbd"
     static let englishValue = "en-US:0"
@@ -656,27 +661,23 @@ enum SipRecoveryLanguage {
         return qwertyKeyboardIDs.contains(String(parts[1]))
     }
 
-    static func setCommand(value: String, password: String) -> String {
-        let escapedPassword = shellSingleQuoteEscape(password)
-        let escapedAssignment = shellSingleQuoteEscape("\(nvramKey)=\(value)")
-        return "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S -p '' /usr/sbin/nvram '\(escapedAssignment)'"
+    // sudo reads the password from the command's input, where the guest's
+    // process list does not show it.
+    private static let sudo = "/usr/bin/sudo -S -p ''"
+
+    private static func passwordInput(_ password: String) -> Data { Data("\(password)\n".utf8) }
+
+    static func setCommand(value: String) -> String {
+        "\(sudo) /usr/sbin/nvram '\(shellSingleQuoteEscape("\(nvramKey)=\(value)"))'"
     }
 
-    static func deleteCommand(password: String) -> String {
-        let escapedPassword = shellSingleQuoteEscape(password)
-        let escapedKey = shellSingleQuoteEscape(nvramKey)
-        return "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S -p '' /usr/sbin/nvram -d '\(escapedKey)'"
-    }
+    static let deleteCommand = "\(sudo) /usr/sbin/nvram -d '\(nvramKey)'"
+    static let syncCommand = "\(sudo) /usr/sbin/nvram -s"
 
-    static func syncCommand(password: String) -> String {
-        let escapedPassword = shellSingleQuoteEscape(password)
-        return "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S -p '' /usr/sbin/nvram -s"
-    }
-
-    static func restoreCommand(for state: RecoveryLanguageState, password: String) -> String {
+    static func restoreCommand(for state: RecoveryLanguageState) -> String {
         switch state {
-        case .unset: return deleteCommand(password: password)
-        case .value(let raw): return setCommand(value: raw, password: password)
+        case .unset: return deleteCommand
+        case .value(let raw): return setCommand(value: raw)
         }
     }
 
@@ -691,7 +692,7 @@ enum SipRecoveryLanguage {
         let readTimeout = try timeout(15, "recovery language check")
         let readResult: SSHResult
         do {
-            readResult = try await run(readCommand, readTimeout)
+            readResult = try await run(readCommand, nil, readTimeout)
         } catch {
             Logger.warning(
                 "Could not read guest NVRAM \(nvramKey); continuing without overriding recovery language",
@@ -718,7 +719,8 @@ enum SipRecoveryLanguage {
 
         let writeTimeout = try timeout(15, "recovery language update")
         do {
-            let writeResult = try await run(setCommand(value: englishValue, password: password), writeTimeout)
+            let writeResult = try await run(
+                setCommand(value: englishValue), passwordInput(password), writeTimeout)
             guard writeResult.exitCode == 0 else {
                 Logger.warning(
                     "Could not set guest NVRAM \(nvramKey)=\(englishValue); continuing",
@@ -756,7 +758,8 @@ enum SipRecoveryLanguage {
     ) async {
         do {
             let restoreTimeout = try timeout(15, "recovery language restore")
-            let result = try await run(restoreCommand(for: previous, password: password), restoreTimeout)
+            let result = try await run(
+                restoreCommand(for: previous), passwordInput(password), restoreTimeout)
             guard result.exitCode == 0 else {
                 Logger.warning(
                     "Could not restore guest NVRAM \(nvramKey)",
@@ -788,7 +791,7 @@ enum SipRecoveryLanguage {
     ) async {
         do {
             let syncTimeout = try timeout(15, "recovery NVRAM sync")
-            let result = try await run(syncCommand(password: password), syncTimeout)
+            let result = try await run(syncCommand, passwordInput(password), syncTimeout)
             if result.exitCode != 0 {
                 Logger.warning(
                     "Guest NVRAM sync returned non-zero status",

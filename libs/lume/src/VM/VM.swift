@@ -116,6 +116,9 @@ class VM {
     /// starts until the guest stops or the run fails.
     var isRunActive: Bool { !sessionCleanedUp }
 
+    /// Whether the guest itself runs, not only the run that starts it.
+    var isGuestRunning: Bool { isRunActive && virtualizationService?.state == .running }
+
     /// The network mode of the run in progress (the run's override, or the
     /// VM's configured mode), while it runs.
     private(set) var activeNetworkMode: NetworkMode?

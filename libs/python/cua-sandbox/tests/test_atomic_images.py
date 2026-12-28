@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 from cua_sandbox._atomic import atomic_file, staging_dir
-from cua_sandbox.builder import build, overlay, windows_unattend
+from cua_sandbox.builder import build, build_guest, cache, overlay, windows_unattend
 from cua_sandbox.image import Image
 from cua_sandbox.registry import qemu_builder
 
@@ -149,7 +149,7 @@ async def test_a_rebuild_replaces_the_base_only_when_it_worked(monkeypatch, fail
 
 
 @pytest.fixture
-def user_build(monkeypatch):
+def user_build(monkeypatch, tmp_path):
     """A build VM whose layers can fail. Returns what it saw."""
     from cua_sandbox.builder import executor
     from cua_sandbox.runtime import qemu
@@ -208,6 +208,10 @@ def user_build(monkeypatch):
         async def run_command(self, command):
             if seen.clean_shutdown:
                 seen.alive = False
+            return {"success": True, "return_code": 0}
+
+    async def connect(url, access, *, ready_timeout):
+        return object()
 
     async def no_sleep(_seconds):
         pass
@@ -217,70 +221,76 @@ def user_build(monkeypatch):
     monkeypatch.setattr(build.asyncio, "sleep", no_sleep)
     monkeypatch.setattr(qemu, "QEMUBaremetalRuntime", Runtime)
     monkeypatch.setattr(executor, "LayerExecutor", Executor)
+    monkeypatch.setattr(build_guest, "connect", connect)
+    seen.base = tmp_path / "base.qcow2"
+    seen.base.write_bytes(b"base")
     return seen
 
 
-async def test_a_failed_user_image_is_not_cached(user_build, tmp_path):
+def _user_disk(image, base):
+    inputs = build._cache_inputs(image, base)
+    return overlay.user_image_path("windows", "11", cache.cache_key(inputs))
+
+
+async def test_a_failed_user_image_is_not_cached(user_build):
     image = Image.windows("11").run("setup.exe")
-    user_disk = overlay.user_image_path("windows", "11", build.build_hash(image))
+    user_disk = _user_disk(image, user_build.base)
 
     user_build.error = RuntimeError("layer failed")
     with pytest.raises(RuntimeError, match="layer failed"):
-        await build.build_user_image(image, tmp_path / "base.qcow2")
+        await build.build_user_image(image, user_build.base)
     assert user_build.stopped == 1 and list(overlay.images_dir().iterdir()) == []
 
     user_build.error = None
-    assert await build.build_user_image(image, tmp_path / "base.qcow2") == user_disk
+    assert await build.build_user_image(image, user_build.base) == user_disk
     assert user_disk.read_bytes() == b"baked"
-    assert json.loads(user_disk.with_suffix(".json").read_text())["os_type"] == "windows"
+    assert json.loads(user_disk.with_suffix(".json").read_text())["inputs"]["os_type"] == "windows"
     assert list(overlay.images_dir().iterdir()) == [user_disk.parent]
-    await build.build_user_image(image, tmp_path / "base.qcow2")
+    await build.build_user_image(image, user_build.base)
     assert len(user_build.disks) == 2
 
     user_build.error = RuntimeError("layer failed")
     with pytest.raises(RuntimeError, match="layer failed"):
-        await build.build_user_image(image, tmp_path / "base.qcow2", force=True)
+        await build.build_user_image(image, user_build.base, force=True)
     assert user_disk.read_bytes() == b"baked"
 
 
-async def test_a_user_image_without_its_metadata_is_built_again(user_build, tmp_path):
+async def test_a_user_image_without_its_metadata_is_built_again(user_build):
     """What an older version left when it was interrupted."""
     image = Image.windows("11").run("setup.exe")
-    user_disk = overlay.user_image_path("windows", "11", build.build_hash(image))
+    user_disk = _user_disk(image, user_build.base)
     user_disk.parent.mkdir(parents=True)
     user_disk.write_bytes(b"half")
-    await build.create_session_disk(image, "box", base_disk=tmp_path / "base.qcow2")
+    await build.create_session_disk(image, "box", base_disk=user_build.base)
     assert user_disk.read_bytes() == b"baked"
 
 
-async def test_a_user_image_that_does_not_shut_down_cleanly_is_not_cached(
-    user_build, tmp_path, monkeypatch
-):
+async def test_a_user_image_that_does_not_shut_down_cleanly_is_not_cached(user_build, monkeypatch):
     image = Image.windows("11").run("setup.exe")
     clock = iter(range(0, 10_000, 60))
     monkeypatch.setattr(build.time, "monotonic", lambda: next(clock))
     user_build.clean_shutdown = False
     with pytest.raises(RuntimeError, match="did not shut down cleanly"):
-        await build.build_user_image(image, tmp_path / "base.qcow2")
+        await build.build_user_image(image, user_build.base)
     assert user_build.stopped == 1
     assert user_build.checked == []
     assert list(overlay.images_dir().iterdir()) == []
 
 
-async def test_a_user_image_with_nonzero_vm_exit_is_not_cached(user_build, tmp_path):
+async def test_a_user_image_with_nonzero_vm_exit_is_not_cached(user_build):
     image = Image.windows("11").run("setup.exe")
     user_build.proc = SimpleNamespace(returncode=139, poll=lambda: 139)
     with pytest.raises(RuntimeError, match="exited with code 139"):
-        await build.build_user_image(image, tmp_path / "base.qcow2")
+        await build.build_user_image(image, user_build.base)
     assert user_build.stopped == 1
     assert user_build.checked == []
     assert list(overlay.images_dir().iterdir()) == []
 
 
-async def test_a_user_image_waits_for_delayed_clean_shutdown(user_build, tmp_path):
+async def test_a_user_image_waits_for_delayed_clean_shutdown(user_build):
     image = Image.windows("11").run("setup.exe")
     user_build.polls_before_exit = 2
-    user_disk = await build.build_user_image(image, tmp_path / "base.qcow2")
+    user_disk = await build.build_user_image(image, user_build.base)
     assert user_disk.read_bytes() == b"baked"
     assert len(user_build.checked) == 1 and user_build.checked[0].parent.name.endswith(".partial")
 
@@ -291,7 +301,7 @@ async def test_a_user_image_runs_qemu_img_check_before_publish(user_build, monke
     base = overlay.base_image_path("windows", "11")
     base.parent.mkdir(parents=True)
     base.write_bytes(qcow2())
-    user_disk = overlay.user_image_path("windows", "11", build.build_hash(image))
+    user_disk = _user_disk(image, base)
     user_build.baked_bytes = overlay_of(base.resolve())
     seen_cmds: list[list[str]] = []
 

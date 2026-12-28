@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import email.message
+import hashlib
+import io
 import stat
+import urllib.request
+import urllib.response
 import zipfile
 from pathlib import Path
 
@@ -21,17 +26,30 @@ def serve(monkeypatch, tmp_path):
     monkeypatch.setenv("CUA_HOME", str(tmp_path / "home"))
     fetched: list[str] = []
 
-    def configure(content):
-        def retrieve(url, dest):
-            fetched.append(url)
-            if isinstance(content, bytes):
-                Path(dest).write_bytes(content)
-                return
-            with zipfile.ZipFile(dest, "w") as zf:
+    def configure(content, *, redirects=None, length=None):
+        if not isinstance(content, bytes):
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as zf:
                 for name, data in content:
                     zf.writestr(name, data)
+            content = archive.getvalue()
 
-        monkeypatch.setattr("urllib.request.urlretrieve", retrieve)
+        def answer(handler, request):
+            url = request.full_url
+            fetched.append(url)
+            headers = email.message.Message()
+            target = (redirects or {}).get(url)
+            if target:
+                headers["Location"] = target
+            headers["Content-Length"] = str(0 if target else length or len(content))
+            body = io.BytesIO(b"" if target else content)
+            response = urllib.response.addinfourl(body, headers, url, 302 if target else 200)
+            response.msg = "answer"
+            return response
+
+        # Below urllib's redirect handling, so that is what the tests run.
+        monkeypatch.setattr(urllib.request.HTTPSHandler, "https_open", answer)
+        monkeypatch.setattr(urllib.request.HTTPHandler, "http_open", answer)
         return fetched
 
     return configure
@@ -118,3 +136,86 @@ def test_a_cached_image_is_checked_again(serve):
     Path(Image.from_file(url)._disk_path).write_bytes(overlay_of("/etc/passwd", "raw"))
     with pytest.raises(ValueError, match="backing file"):
         Image.from_file(url)
+
+
+URL = "https://example.test/disk.qcow2"
+
+
+@pytest.mark.parametrize("url", ["http://example.test/disk.qcow2", "HTTP://example.test/d.img"])
+def test_plain_http_is_refused_before_anything_is_sent(serve, url):
+    fetched = serve(qcow2())
+    with pytest.raises(ValueError, match="insecure connection"):
+        Image.from_file(url)
+    assert fetched == [] and _cached() == []
+
+
+def test_a_redirect_to_http_is_refused(serve):
+    hop, plain = "https://cdn.example.test/disk", "http://cdn.example.test/disk"
+    fetched = serve(qcow2(), redirects={URL: hop, hop: plain})
+    with pytest.raises(ValueError, match="insecure connection"):
+        Image.from_file(URL)
+    assert fetched == [URL, hop] and _cached() == []
+
+
+def test_a_redirect_to_https_is_followed(serve):
+    hop = "https://cdn.example.test/disk"
+    fetched = serve(qcow2(), redirects={URL: hop})
+    assert Path(Image.from_file(URL)._disk_path).read_bytes() == qcow2()
+    assert fetched == [URL, hop]
+
+
+def test_a_download_that_ends_early_is_refused(serve):
+    serve(qcow2(), length=1 << 20)
+    with pytest.raises(RuntimeError, match="ended after"):
+        Image.from_file(URL)
+    assert _cached() == []
+
+
+@pytest.mark.parametrize("sha256", ["", "abc", "g" * 64])
+def test_a_malformed_sha256_is_refused(serve, sha256):
+    fetched = serve(qcow2())
+    with pytest.raises(ValueError, match="Invalid sha256"):
+        Image.from_file(URL, sha256=sha256)
+    assert fetched == []
+
+
+@pytest.mark.parametrize("zipped", [False, True])
+def test_a_download_has_to_match_its_sha256(serve, monkeypatch, zipped):
+    url = ZIP_URL if zipped else URL
+    served = []
+    real = image_mod._fetch
+    monkeypatch.setattr(image_mod, "_fetch", lambda *a: served.append(real(*a)) or served[-1])
+    serve([("disk.qcow2", qcow2())] if zipped else qcow2())
+
+    with pytest.raises(ValueError, match="does not match its sha256"):
+        Image.from_file(url, sha256="0" * 64)
+    assert _cached() == []
+
+    path = Image.from_file(url, sha256=served[0].upper())._disk_path
+    assert Path(path).read_bytes() == qcow2()
+    assert Image.from_file(url, sha256=f"sha256:{served[0]}")._disk_path == path
+    assert len(served) == 2
+    # The digest is in the cache key: without it, the entry is another one.
+    assert Image.from_file(url)._disk_path != path
+
+    Path(path).write_bytes(qcow2(size=1 << 31))
+    with pytest.raises(ValueError, match="changed after its sha256 was verified"):
+        Image.from_file(url, sha256=served[0])
+
+
+def test_a_disk_an_older_version_downloaded_is_not_used(serve):
+    old = image_mod._image_cache() / hashlib.sha256(URL.encode()).hexdigest() / "disk.qcow2"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(qcow2(size=1 << 31))
+    fetched = serve(qcow2())
+    assert Path(Image.from_file(URL)._disk_path).read_bytes() == qcow2()
+    assert fetched == [URL]
+
+
+def test_a_local_disk_has_to_match_its_sha256(tmp_path):
+    disk = tmp_path / "disk.qcow2"
+    disk.write_bytes(qcow2())
+    good = hashlib.sha256(qcow2()).hexdigest()
+    assert Image.from_file(str(disk), sha256=good)._disk_path == str(disk)
+    with pytest.raises(ValueError, match="does not match its sha256"):
+        Image.from_file(str(disk), sha256="0" * 64)

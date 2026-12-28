@@ -27,6 +27,7 @@ import socket
 import subprocess
 import time
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
@@ -417,6 +418,21 @@ def _bubblewrap_bin(npm: str, env: dict) -> Path:
     return binary
 
 
+def _run_step(what: str, cmd: list[str], *, env: dict, timeout: float) -> str:
+    """Run a build step and return its stdout. Raises ``RuntimeError`` when it
+    fails or does not finish."""
+    try:
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, errors="replace", env=env, timeout=timeout
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(f"{what} did not finish within {timeout:.0f}s") from error
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip() or "no output"
+        raise RuntimeError(f"{what} failed with exit code {result.returncode}: {detail}")
+    return result.stdout or ""
+
+
 def _check_apk_url(url: str) -> None:
     """Require https. http is for a loopback server, and only when opted in."""
     parts = urlsplit(url)
@@ -647,8 +663,13 @@ class AndroidEmulatorRuntime(Runtime):
         return endpoint
 
     async def _apply_layers(self, image: Image, adb: str, env: dict) -> None:
-        """Apply image layers post-boot (APK installs, shell commands, etc.)."""
+        """Apply the env, files and layers of ``image`` after boot. Raises on the
+        first step that fails, so that :meth:`start` never returns a device that
+        is missing one."""
         serial = f"emulator-{self.adb_port - 1}"
+
+        def run_adb(what: str, *args: str, timeout: float) -> str:
+            return _run_step(what, [adb, "-s", serial, *args], env=env, timeout=timeout)
 
         # Write image env vars to a persistent file so every subsequent
         # adb shell command (including those from the transport) can source it.
@@ -662,17 +683,19 @@ class AndroidEmulatorRuntime(Runtime):
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
                     raise ValueError(f"Invalid environment variable name: {k!r}")
                 lines.append(f"export {k}={shlex.quote(v)}")
-            exports = "\n".join(lines) + "\n"
-            with tempfile.NamedTemporaryFile(mode="w", suffix=".sh", delete=False) as f:
-                f.write(exports)
-                tmp_path = f.name
-            subprocess.run(
-                [adb, "-s", serial, "push", tmp_path, "/data/local/tmp/.cua_env"],
-                capture_output=True,
-                env=env,
-                timeout=10,
-            )
-            Path(tmp_path).unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory() as tmp:
+                exports = Path(tmp) / "cua_env"
+                exports.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+                run_adb(
+                    "Setting the environment variables",
+                    "push",
+                    str(exports),
+                    "/data/local/tmp/.cua_env",
+                    timeout=10,
+                )
+
+        for src, dst in image._files:
+            run_adb(f"Copying {src} to {dst}", "push", src, dst, timeout=120)
 
         for layer in image._layers:
             lt = layer["type"]
@@ -680,18 +703,7 @@ class AndroidEmulatorRuntime(Runtime):
                 for apk in layer["packages"]:
                     # Download URL-based APKs
                     local_apk = await self._resolve_apk(apk)
-                    logger.info(f"Installing APK: {local_apk}")
-                    result = subprocess.run(
-                        [adb, "-s", serial, "install", "-r", str(local_apk)],
-                        capture_output=True,
-                        text=True,
-                        env=env,
-                        timeout=120,
-                    )
-                    if result.returncode != 0:
-                        logger.warning(f"APK install failed: {result.stderr}")
-                    else:
-                        logger.info(f"APK installed: {result.stdout.strip()}")
+                    self._install_apk(run_adb, local_apk)
             elif lt == "pwa_install":
                 manifest_url = layer["manifest_url"]
                 pkg = layer.get("package_name")
@@ -712,21 +724,9 @@ class AndroidEmulatorRuntime(Runtime):
                     )
 
                 logger.info(
-                    f"PWA APK built ({builder}): {apk_path}\n"
-                    f"  SHA-256 fingerprint: {fingerprint}"
+                    f"PWA APK built ({builder}): {apk_path}\n  SHA-256 fingerprint: {fingerprint}"
                 )
-                logger.info(f"Installing PWA APK: {apk_path}")
-                result = subprocess.run(
-                    [adb, "-s", serial, "install", "-r", str(apk_path)],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=120,
-                )
-                if result.returncode != 0:
-                    logger.warning(f"PWA APK install failed: {result.stderr}")
-                else:
-                    logger.info(f"PWA APK installed: {result.stdout.strip()}")
+                self._install_apk(run_adb, apk_path)
 
                 # For bubblewrap TWA, set Chrome flags.  pwa2apk doesn't need this.
                 if builder == "bubblewrap":
@@ -741,25 +741,22 @@ class AndroidEmulatorRuntime(Runtime):
                         f'--disable-digital-asset-link-verification-for-url="{origin}"\' '
                         "> /data/local/tmp/chrome-command-line",
                     ]:
-                        subprocess.run(
-                            [adb, "-s", serial, "shell", cmd],
-                            capture_output=True,
-                            env=env,
-                            timeout=10,
-                        )
+                        run_adb("Setting the Chrome flags of the PWA", "shell", cmd, timeout=10)
             elif lt == "run":
                 cmd = layer["command"]
                 logger.info(f"Running: {cmd}")
-                subprocess.run(
-                    [adb, "-s", serial, "shell", cmd],
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=60,
-                )
-            elif lt == "pip_install":
-                # pip install via termux or similar — skip for now
-                logger.warning("pip_install not supported on Android emulator, skipping")
+                run_adb(f"The run step {cmd!r}", "shell", cmd, timeout=60)
+            else:
+                raise ValueError(f"{lt} is not supported on the Android emulator")
+
+    @staticmethod
+    def _install_apk(run_adb: Callable[..., str], apk: Path) -> None:
+        logger.info(f"Installing APK: {apk}")
+        what = f"Installing {Path(apk).name}"
+        output = run_adb(what, "install", "-r", str(apk), timeout=120)
+        # Some adb versions report a refused install on stdout and still exit with 0.
+        if "Failure [" in output:
+            raise RuntimeError(f"{what} failed: {output.strip()}")
 
     @staticmethod
     async def _build_pwa_apk(

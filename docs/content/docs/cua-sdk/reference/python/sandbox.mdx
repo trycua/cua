@@ -941,6 +941,7 @@ def from_file(
     os_type: str = 'windows',
     kind: str = 'vm',
     agent_type: Optional[str] = None,
+    sha256: Optional[str] = None,
 ) -> Image
 ```
 
@@ -950,17 +951,18 @@ Supported formats: self-contained qcow2, raw (.raw, .img) and iso. The
 format is read from the header, and an image that names other files
 (a backing file, VMDK, VHD, VHDX and so on) is refused; convert it with
 `qemu-img convert -O qcow2` first, if you trust it.
-URLs (http/https) are downloaded automatically. A zip file has to hold
-exactly one disk image.
+An https URL is downloaded and cached; http, also after a redirect, is
+refused. A zip file has to hold exactly one disk image.
 For ISOs, the runtime will create a qcow2 disk and attach the ISO
 as a CD-ROM for installation/boot.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `path` | `str` | required | Local file path or URL (http/https). |
+| `path` | `str` | required | Local file path or https URL. |
 | `os_type` | `str` | `'windows'` | OS type hint ("linux", "windows", "macos", "android"). |
 | `kind` | `str` | `'vm'` | "vm" or "container". |
 | `agent_type` | `Optional[str]` | `None` | Agent type hint (e.g. "osworld" for OSWorld Flask server). |
+| `sha256` | `Optional[str]` | `None` | The expected SHA-256 of the file at `path` (the archive, for a zip). `ValueError` when it does not match. |
 
 #### Image.from_dict
 

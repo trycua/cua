@@ -1,9 +1,9 @@
 """QEMU qcow2 overlay (backing file) management.
 
 Provides the 3-layer chain:
-  Layer 0 (base):    windows-11-base.qcow2     — unattend + cua-spacesd
-  Layer 1 (user):    {hash}.qcow2              — user's .winget_install()/.run() etc
-  Layer 2 (session): session-{uuid}.qcow2       — ephemeral sandbox runtime
+  Layer 0 (base):    windows-11-base-v2        - unattend + cua-spacesd
+  Layer 1 (user):    windows-11-{key}          - user's .winget_install()/.run() etc
+  Layer 2 (session): session-{uuid}.qcow2       - ephemeral sandbox runtime
 """
 
 from __future__ import annotations
@@ -159,6 +159,12 @@ def check_overlay(overlay: Path) -> None:
             raise RuntimeError(f"The built disk {overlay} is damaged: {detail}") from exc
 
 
+def backing_file(overlay: Path) -> Path | None:
+    """The backing file ``overlay`` names, as a path on this host."""
+    backing = read_header(overlay.resolve(strict=True)).backing
+    return None if backing is None else Path(_host_path(backing))
+
+
 def commit_overlay(overlay: Path) -> None:
     """Commit an overlay's changes into its backing file (flattens one level)."""
     disk = admit_boot_disk(overlay)
@@ -178,20 +184,19 @@ def rebase_standalone(disk: Path) -> None:
     logger.info(f"Rebased standalone: {disk}")
 
 
-def layers_hash(layers: list[dict]) -> str:
-    """Compute a stable hash for a list of Image layers."""
-    raw = json.dumps(layers, sort_keys=True).encode()
-    return hashlib.sha256(raw).hexdigest()[:16]
+#: Bump it when the setup of the base changes (``build.SETUP_SPACESD_PS1``). Older
+#: bases keep their own path, because the overlays on them still need them.
+BASE_REVISION = "v2"
 
 
 def base_image_path(os_type: str, version: str) -> Path:
     """Path to the cached base image (OS + cua-spacesd installed)."""
-    return images_dir() / f"{os_type}-{version}-base" / "disk.qcow2"
+    return images_dir() / f"{os_type}-{version}-base-{BASE_REVISION}" / "disk.qcow2"
 
 
-def user_image_path(os_type: str, version: str, layer_hash: str) -> Path:
-    """Path to a cached user layer image."""
-    return images_dir() / f"{os_type}-{version}-{layer_hash}" / "disk.qcow2"
+def user_image_path(os_type: str, version: str, key: str) -> Path:
+    """Path to the cached user image with this ``cache.cache_key``."""
+    return images_dir() / f"{os_type}-{version}-{key}" / "disk.qcow2"
 
 
 def session_overlay_path(name: str) -> Path:

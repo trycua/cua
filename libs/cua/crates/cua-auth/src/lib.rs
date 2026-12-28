@@ -1040,20 +1040,7 @@ impl Store {
             Store::Keyring => {
                 // First, while the item itself still says a session is
                 // stored: the next read would take a staged copy back.
-                let mut staged = false;
-                for service in std::iter::once(keyring_service()).chain(legacy_keyring_service()) {
-                    staged |= keychain_call(
-                        move || {
-                            macos_keychain::drop_staged(
-                                macos_keychain::Keychain::Default,
-                                service,
-                                KEYRING_ACCOUNT,
-                            )
-                        },
-                        || macos_keychain::Status(macos_keychain::ERR_SEC_INTERACTION_NOT_ALLOWED),
-                    )
-                    .map_err(store_err)?;
-                }
+                let staged = drop_staged_copies(KEYRING_ACCOUNT)?;
                 let existed = match vault_delete(keyring_entry()?) {
                     Ok(()) => true,
                     Err(keyring::Error::NoEntry) => false,
@@ -1338,12 +1325,15 @@ impl Store {
         match self {
             #[cfg(target_os = "macos")]
             Store::Keyring => {
+                let account = format!("{KEYRING_ACCOUNT}.{name}");
+                // First, as in `remove_stored`.
+                let staged = drop_staged_copies(&account)?;
                 let existed = match vault_delete(secret_entry(name)?) {
                     Ok(()) => true,
                     Err(keyring::Error::NoEntry) => false,
                     Err(e) => return Err(store_err(e)),
                 };
-                Ok(drop_legacy_item(&format!("{KEYRING_ACCOUNT}.{name}"))? || existed)
+                Ok(drop_legacy_item(&account)? || existed || staged)
             }
             #[cfg(target_os = "windows")]
             Store::Keyring => {
@@ -2038,6 +2028,25 @@ fn move_legacy_item(account: &str) -> Result<Option<String>> {
             "could not move the Cua sign-in to its new vault item; the old item was kept".into(),
         )),
     }
+}
+
+/// Deletes the staged copies of `account` that interrupted recreates left,
+/// under the current and the legacy service; whether there were any. Signing
+/// out and clearing a secret call this: a later read would take a copy back.
+#[cfg(target_os = "macos")]
+fn drop_staged_copies(account: &str) -> Result<bool> {
+    let mut staged = false;
+    for service in std::iter::once(keyring_service()).chain(legacy_keyring_service()) {
+        let account = account.to_string();
+        staged |= keychain_call(
+            move || {
+                macos_keychain::drop_staged(macos_keychain::Keychain::Default, service, &account)
+            },
+            || macos_keychain::Status(macos_keychain::ERR_SEC_INTERACTION_NOT_ALLOWED),
+        )
+        .map_err(store_err)?;
+    }
+    Ok(staged)
 }
 
 /// Deletes the legacy vault item `account` if there is one; whether there

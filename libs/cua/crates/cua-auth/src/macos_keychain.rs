@@ -569,7 +569,28 @@ pub(crate) fn set_generic_password(
 }
 
 /// [`set_generic_password`] in `kc`, for a writer that is Cua-signed or not.
+/// Once written, `secret` also outdates any staged copy an interrupted
+/// recreate left: that copy goes, so [`recover_staged`] never brings back an
+/// older secret when the item is deleted later.
 pub(crate) fn set_in(
+    kc: Keychain<'_>,
+    service: &str,
+    account: &str,
+    secret: &[u8],
+    signed: bool,
+) -> Result<(), Status> {
+    write_item(kc, service, account, secret, signed)?;
+    // `secret` is stored, so this is no failed write. Signing out tries
+    // again, and reports a copy that stays.
+    if let Err(e) = drop_staged(kc, service, account) {
+        tracing::warn!("could not delete an outdated keychain copy: {e}");
+    }
+    Ok(())
+}
+
+/// Creates, updates or recreates the item. When this fails, a staged copy
+/// may be the only one left and has to stay.
+fn write_item(
     kc: Keychain<'_>,
     service: &str,
     account: &str,
@@ -1233,6 +1254,61 @@ mod tests {
         let item = find_item(t.at(), SERVICE, "cua-cli").unwrap().unwrap();
         check(unsafe { SecKeychainItemDelete(item.0) }).unwrap();
         assert!(!recover_staged(t.at(), SERVICE, "cua-cli"));
+    }
+
+    /// A write replaces the session, so an older staged copy goes with it,
+    /// whichever way the item is written; nothing is left to bring back once
+    /// the item is deleted, even by a build that knows no staged copies.
+    #[test]
+    fn a_write_drops_an_older_staged_copy() {
+        let t = TestKeychain::new();
+        let delete = |account: &str| {
+            let item = find_item(t.at(), SERVICE, account).unwrap().unwrap();
+            check(unsafe { SecKeychainItemDelete(item.0) }).unwrap();
+        };
+        // What is there before the write: nothing (created), an item with
+        // the Cua access list (updated), one without it (recreated).
+        for before in ["none", "current", "older"] {
+            match before {
+                "current" => create(t.at(), SERVICE, "cua-cli", b"s1", true).unwrap(),
+                "older" => create_with(t.at(), SERVICE, "cua-cli", b"s1", None).unwrap(),
+                _ => {}
+            }
+            create(t.at(), SERVICE, "cua-cli~staging", b"old", true).unwrap();
+            // Another account's staged copy is not this write's business.
+            create(t.at(), SERVICE, "cua-cli.key~staging", b"key", true).unwrap();
+
+            set_in(t.at(), SERVICE, "cua-cli", b"s2", true).unwrap();
+            assert_eq!(
+                secret(&t, SERVICE, "cua-cli").as_deref(),
+                Some(&b"s2"[..]),
+                "{before}"
+            );
+            assert!(!exists(&t, SERVICE, "cua-cli~staging"), "{before}");
+            assert!(exists(&t, SERVICE, "cua-cli.key~staging"), "{before}");
+
+            delete("cua-cli");
+            assert!(!recover_staged(t.at(), SERVICE, "cua-cli"), "{before}");
+            assert!(!exists(&t, SERVICE, "cua-cli"), "{before}");
+            delete("cua-cli.key~staging");
+        }
+    }
+
+    /// A crash before the rename is still recovered, and signing out after
+    /// that leaves nothing for the next launch.
+    #[test]
+    fn a_recovered_session_stays_signed_out() {
+        let t = TestKeychain::new();
+        create(t.at(), SERVICE, "cua-cli~staging", b"s1", true).unwrap();
+        assert!(recover_staged(t.at(), SERVICE, "cua-cli"));
+        assert_eq!(secret(&t, SERVICE, "cua-cli").as_deref(), Some(&b"s1"[..]));
+        set_in(t.at(), SERVICE, "cua-cli", b"s2", true).unwrap();
+        // As `Store::remove_stored` does.
+        assert!(!drop_staged(t.at(), SERVICE, "cua-cli").unwrap());
+        let item = find_item(t.at(), SERVICE, "cua-cli").unwrap().unwrap();
+        check(unsafe { SecKeychainItemDelete(item.0) }).unwrap();
+        assert!(!recover_staged(t.at(), SERVICE, "cua-cli"));
+        assert!(!exists(&t, SERVICE, "cua-cli"));
     }
 
     /// An access list that trusts only `/usr/bin/true`: this process is not

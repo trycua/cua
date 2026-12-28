@@ -55,6 +55,8 @@ pub struct CursorState {
     pub show_label: bool,
     /// The window the cursor acts on, to be stacked directly above.
     pub pin: Option<u64>,
+    /// Process and window whose activity this cursor indicates.
+    browser: Option<(i64, u64)>,
     idle: AgentCursorVisibility,
 }
 
@@ -72,6 +74,7 @@ impl CursorState {
             label: None,
             show_label: true,
             pin: None,
+            browser: None,
             idle: AgentCursorVisibility::new(),
         }
     }
@@ -130,6 +133,10 @@ impl CursorState {
         self.idle.tick(dt, self.moving() || self.pressed);
     }
 
+    pub(crate) fn browser_indicator(&self) -> bool {
+        self.browser.is_some()
+    }
+
     fn moving(&self) -> bool {
         self.glide.is_some() || self.ripple.is_some()
     }
@@ -177,7 +184,31 @@ impl Cursors {
             CursorState::new(*created)
         });
         let glide = !self.reduced_motion;
+        // Labels and activity notifications share the cursor. Taking it
+        // over for native input, changing its pin or disabling it ends the
+        // browser's hold.
+        if !matches!(
+            command,
+            OverlayCommand::Touch
+                | OverlayCommand::SetSessionLabel(_)
+                | OverlayCommand::SetSessionLabelVisible(_)
+                | OverlayCommand::SetEnabled(true)
+        ) && cursor.browser.take().is_some()
+        {
+            cursor.pin = None;
+            cursor.target = None;
+        }
         let acts = match command {
+            OverlayCommand::BrowserAim { pid, window, x, y } => {
+                if !cursor.enabled || !x.is_finite() || !y.is_finite() {
+                    return;
+                }
+                cursor.move_to((x, y), false);
+                cursor.ripple = None;
+                cursor.browser = Some((pid, window));
+                cursor.pin = Some(window);
+                true
+            }
             OverlayCommand::MoveTo { x, y } => {
                 cursor.move_to((x, y), glide);
                 true
@@ -251,6 +282,30 @@ impl Cursors {
         }
     }
 
+    /// At the normal fade deadline, keep a live browser indicator for
+    /// another idle interval. Respect custom timeouts and never poll at
+    /// frame rate while the browser is quiet.
+    pub(crate) fn renew_browsers(&mut self, live: impl Fn(i64, u64, Point) -> bool) {
+        if self.idle_hide_ms != cua_driver_core::agent_cursor::default_idle_hide_ms() {
+            return;
+        }
+        for cursor in self.map.values_mut() {
+            let Some((pid, window)) = cursor.browser else {
+                continue;
+            };
+            if cursor.idle.idle_secs() < self.idle_hide_ms / 1000.0 {
+                continue;
+            }
+            if cursor.target.is_some_and(|point| live(pid, window, point)) {
+                cursor.idle.activity();
+            } else {
+                cursor.browser = None;
+                cursor.target = None;
+                cursor.pin = None;
+            }
+        }
+    }
+
     /// Seconds until the first resting cursor starts to fade. `None` when no
     /// cursor will change by itself, so the host needs no timer at all.
     pub fn next_fade(&self) -> Option<f64> {
@@ -282,6 +337,64 @@ mod tests {
     use OverlayCommand::*;
 
     const HIDE_MS: f64 = 15_000.0;
+
+    const BROWSER: OverlayCommand = BrowserAim {
+        pid: 8,
+        window: 42,
+        x: 100.0,
+        y: 50.0,
+    };
+
+    #[test]
+    fn a_live_browser_renews_only_its_own_cursor_at_the_fade_deadline() {
+        let mut c = cursors();
+        c.apply("browser", BROWSER);
+        c.apply("peer", MoveTo { x: 1.0, y: 2.0 });
+        c.renew_browsers(|_, _, _| panic!("no check before the idle deadline"));
+        for _ in 0..2 {
+            c.step(18.0);
+            c.renew_browsers(|pid, window, point| (pid, window, point) == (8, 42, (100.0, 50.0)));
+            let visible = c.visible();
+            assert_eq!(visible.len(), 1);
+            assert_eq!(visible[0].0, "browser");
+            assert_eq!(visible[0].1.pin, Some(42));
+            assert_eq!(visible[0].2, 1.0);
+            assert_eq!(c.next_fade(), Some(15.0));
+        }
+        c.step(15.0);
+        c.renew_browsers(|_, _, _| false);
+        c.apply("browser", Touch);
+        assert!(c.visible().is_empty(), "a closed window stays gone");
+        assert_eq!(c.next_fade(), None);
+    }
+
+    #[test]
+    fn browser_feedback_yields_to_native_input_disable_and_session_end() {
+        let mut c = cursors();
+        c.apply("b", BROWSER);
+        c.apply("b", MoveTo { x: 5.0, y: 5.0 });
+        assert_eq!(c.get("b").unwrap().pin, None);
+        c.step(18.0);
+        c.renew_browsers(|_, _, _| panic!("native input ends the hold"));
+        assert!(c.visible().is_empty());
+        c.apply("b", SetEnabled(false));
+        c.apply("b", BROWSER);
+        assert!(c.visible().is_empty());
+        c.apply("b", SetEnabled(true));
+        c.apply("b", BROWSER);
+        assert!(c.remove("b"));
+        assert!(c.visible().is_empty());
+        assert_eq!(c.next_fade(), None);
+    }
+
+    #[test]
+    fn a_custom_idle_timeout_applies_to_browser_feedback_too() {
+        let mut c = Cursors::new(false, 1000.0);
+        c.apply("b", BROWSER);
+        c.step(2.0);
+        c.renew_browsers(|_, _, _| panic!("custom timeout"));
+        assert!(c.visible().is_empty());
+    }
 
     fn cursors() -> Cursors {
         Cursors::new(false, HIDE_MS)

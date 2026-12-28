@@ -89,6 +89,11 @@ pub struct SurfaceLost(pub String);
 /// takes focus and never appears in a window list. All calls come from the
 /// host thread.
 pub trait OverlaySurface {
+    /// Is the browser indicator still over its original window?
+    fn browser_at(&self, _pid: i64, _window: u64, _point: (f64, f64)) -> bool {
+        false
+    }
+
     /// The displays as they are now.
     fn sync_displays(&mut self) -> Result<Vec<Display>, SurfaceLost>;
 
@@ -598,11 +603,13 @@ impl HostThread {
             let Some(model) = model.as_mut() else {
                 return Ok(None);
             };
-            (
-                model.step(),
-                model.cursors.next_fade(),
-                sprites(&model.cursors),
-            )
+            let activity = model.step();
+            if let Some(surface) = &self.surface {
+                model
+                    .cursors
+                    .renew_browsers(|pid, window, point| surface.browser_at(pid, window, point));
+            }
+            (activity, model.cursors.next_fade(), sprites(&model.cursors))
         };
         if std::mem::take(&mut self.commanded) {
             self.restacks = RESTACKS;
@@ -730,7 +737,8 @@ impl HostThread {
 /// Copy what is visible out of the model, so painting never holds its lock.
 fn sprites(cursors: &Cursors) -> Vec<Sprite> {
     let visible = cursors.visible();
-    let labels = match settings::badges() {
+    let badges = settings::badges();
+    let labels = match badges {
         BadgeMode::Off => false,
         BadgeMode::Verbose => true,
         BadgeMode::Minimal => visible.len() > 1,
@@ -745,7 +753,17 @@ fn sprites(cursors: &Cursors) -> Vec<Sprite> {
                     at: cursor.position()?,
                     target: cursor.target()?,
                     fill: session_fill(session),
-                    label: cursor.label.clone().filter(|_| labels && cursor.show_label),
+                    // In minimal mode a lone browser cursor still explains
+                    // the activity without revealing the session name.
+                    label: if !cursor.show_label || badges == BadgeMode::Off {
+                        None
+                    } else {
+                        cursor
+                            .label
+                            .clone()
+                            .filter(|_| labels)
+                            .or_else(|| cursor.browser_indicator().then(|| "Browser".to_owned()))
+                    },
                     clicks: cursor.clicks,
                     acted: cursor.acted,
                 },
@@ -864,6 +882,32 @@ mod tests {
 
     fn sessions(tiles: &[Tile]) -> Vec<&str> {
         tiles.iter().map(|tile| tile.session.as_str()).collect()
+    }
+
+    #[test]
+    fn a_browser_action_places_and_labels_the_first_cursor_without_a_native_move() {
+        let (host, screen) = running(CursorConfig::default());
+        let key = "browser-start";
+        host.send(key, SetSessionLabel("Private session".into()));
+        host.send(
+            key,
+            BrowserAim {
+                pid: 8,
+                window: 42,
+                x: 1100.0,
+                y: 100.0,
+            },
+        );
+        let tiles = screen.settled();
+        assert_eq!(tiles.len(), 1);
+        assert_eq!(tiles[0].pin, Some(42));
+        assert_eq!(tiles[0].pose.at, (1100.0, 100.0));
+        assert_eq!(tiles[0].pose.label.as_deref(), Some("Browser"));
+        assert_eq!(tiles[0].pose.clicks, 0);
+        host.send(key, SetSessionLabelVisible(false));
+        assert_eq!(screen.settled()[0].pose.label, None);
+        host.remove(key);
+        assert!(screen.settled().is_empty());
     }
 
     #[test]

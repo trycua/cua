@@ -92,12 +92,23 @@ pub fn profile_for_shell(home: &Path, shell: Option<&str>, xdg_config: Option<&P
     }
 }
 
-/// The line that puts `dir` on PATH in `profile`.
+/// The line that puts `dir` on PATH in `profile`. The profile runs in every
+/// new shell, so what is special inside double quotes there is escaped.
 pub fn path_line(dir: &Path, profile: &Path) -> String {
+    let quoted = |special: &[char]| {
+        let mut out = String::new();
+        for c in dir.display().to_string().chars() {
+            if special.contains(&c) {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    };
     if profile.extension().is_some_and(|e| e == "fish") {
-        format!("fish_add_path \"{}\"", dir.display())
+        format!("fish_add_path \"{}\"", quoted(&['\\', '"', '$']))
     } else {
-        format!("export PATH=\"{}:$PATH\"", dir.display())
+        format!("export PATH=\"{}:$PATH\"", quoted(&['\\', '"', '$', '`']))
     }
 }
 
@@ -649,19 +660,19 @@ fn program_in(dir: &Path, relative: &str) -> Result<PathBuf, String> {
 #[cfg(all(windows, feature = "installer"))]
 fn add_to_windows_user_path(dir: &Path) -> Result<(), String> {
     // HKCU\Environment Path through .NET, which also broadcasts the change.
-    let script = format!(
-        "$d='{}'; $p=[Environment]::GetEnvironmentVariable('Path','User'); \
-         $parts=@(if($p){{$p -split ';' | ? {{ $_ }}}}); \
-         if($parts -notcontains $d){{[Environment]::SetEnvironmentVariable('Path',(($parts+$d) -join ';'),'User')}}",
-        dir.display().to_string().replace('\'', "''")
-    );
+    // The directory goes in as a variable, never as script text: PowerShell
+    // ends a quoted string at typographic quotes too.
+    const SCRIPT: &str = "$d=$env:CUA_PATH_DIR; $p=[Environment]::GetEnvironmentVariable('Path','User'); \
+         $parts=@(if($p){$p -split ';' | ? { $_ }}); \
+         if($parts -notcontains $d){[Environment]::SetEnvironmentVariable('Path',(($parts+$d) -join ';'),'User')}";
     let mut cmd = std::process::Command::new(windows_system_program(
         r"WindowsPowerShell\v1.0\powershell.exe",
     )?);
     // CREATE_NO_WINDOW: the app has no console, so PowerShell would open one (#7641).
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
     let status = cmd
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
+        .env("CUA_PATH_DIR", dir)
         .status()
         .map_err(|e| format!("cannot run powershell: {e}"))?;
     status
@@ -848,13 +859,7 @@ fn rewrite_desktop_entry(entry: &Path, old_app: &Path, new_app: &Path) -> std::i
     let Some(updated) = rewrite_desktop_entry_content(&content, old, new) else {
         return Ok(());
     };
-    let tmp = entry.with_file_name(format!(".cua-spaces.desktop.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, updated)?;
-    if let Err(err) = std::fs::rename(&tmp, entry) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
+    replace_profile(entry, updated.as_bytes())
 }
 
 #[cfg(feature = "installer")]
@@ -940,6 +945,28 @@ pub fn keeps_installed(installed: Option<&str>, bundled: Option<&str>) -> bool {
 #[cfg(feature = "installer")]
 const ETXTBSY: i32 = 26;
 
+/// The most a `--version` may print. Whatever is called `cua` on PATH is
+/// asked, so what it prints is not read without a limit.
+#[cfg(feature = "installer")]
+const VERSION_MAX: u64 = 4096;
+
+/// Runs `cmd` to its end: what it printed, or `None` when it failed or
+/// printed more than [`VERSION_MAX`] (it is stopped then).
+#[cfg(feature = "installer")]
+async fn short_output(cmd: &mut tokio::process::Command) -> std::io::Result<Option<Vec<u8>>> {
+    use tokio::io::AsyncReadExt as _;
+    let mut child = cmd.spawn()?;
+    let mut out = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        stdout.take(VERSION_MAX + 1).read_to_end(&mut out).await?;
+    }
+    if out.len() as u64 > VERSION_MAX {
+        child.kill().await?;
+        return Ok(None);
+    }
+    Ok(child.wait().await?.success().then_some(out))
+}
+
 /// `cua --version`, first line, or `None` if it does not run.
 #[cfg(feature = "installer")]
 pub async fn cli_version(cli: &Path) -> Option<String> {
@@ -954,21 +981,21 @@ pub async fn cli_version(cli: &Path) -> Option<String> {
         let run = cmd
             .arg("--version")
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .output();
-        match tokio::time::timeout(VERSION_TIMEOUT, run).await.ok()? {
+            .kill_on_drop(true);
+        match tokio::time::timeout(VERSION_TIMEOUT, short_output(run))
+            .await
+            .ok()?
+        {
             Err(e) if e.raw_os_error() == Some(ETXTBSY) && attempt < 10 => {
                 attempt += 1;
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
-            r => break r.ok()?,
+            r => break r.ok()??,
         }
     };
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&out.stdout)
+    String::from_utf8_lossy(&out)
         .lines()
         .next()
         .map(|l| l.trim().to_string())
@@ -1866,6 +1893,86 @@ mod tests {
                 PathBuf::from("/d/applications/cua-spaces.desktop"),
                 PathBuf::from("/c/autostart/cua-spaces.desktop"),
             ]
+        );
+    }
+
+    /// The profile runs in every new shell: a folder name is only a name.
+    #[test]
+    fn a_path_line_never_runs_the_folder_name() {
+        let dir = Path::new(r#"/h/a"b$(id)`id`\c"#);
+        assert_eq!(
+            path_line(dir, Path::new("/h/.zshrc")),
+            r#"export PATH="/h/a\"b\$(id)\`id\`\\c:$PATH""#
+        );
+        // fish has no backtick substitution, and would keep that backslash.
+        assert_eq!(
+            path_line(dir, Path::new("/c/config.fish")),
+            r#"fish_add_path "/h/a\"b\$(id)`id`\\c""#
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sh_reads_a_path_line_back_as_the_folder() {
+        let dir = r#"/h/a"b$(echo no)`echo no`\c $HOME"#;
+        let line = path_line(Path::new(dir), Path::new("/h/.profile"));
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{line}; printf %s \"$PATH\"")])
+            .env("PATH", "/usr/bin")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{dir}:/usr/bin")
+        );
+    }
+
+    /// Whatever is called `cua` on PATH is asked for its version: one that
+    /// never stops printing is read for a line, not into memory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_that_never_stops_printing_is_not_read_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cua");
+        std::fs::write(&cli, "#!/bin/sh\nwhile :; do echo 'cua 1.2.3'; done\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let began = std::time::Instant::now();
+        assert_eq!(cli_version(&cli).await, None);
+        assert!(
+            began.elapsed() < Duration::from_secs(3),
+            "read until the timeout: {:?}",
+            began.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_rewritten_desktop_entry_keeps_its_mode_and_never_follows_a_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("cua-spaces.desktop");
+        std::fs::write(&entry, "[Desktop Entry]\nExec=/b/cua-spaces\n").unwrap();
+        std::fs::set_permissions(&entry, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "keep me").unwrap();
+        let guessed = format!(".cua-spaces.desktop.tmp.{}", std::process::id());
+        std::os::unix::fs::symlink(&victim, dir.path().join(guessed)).unwrap();
+        rewrite_desktop_entry(
+            &entry,
+            Path::new("/b/cua-spaces"),
+            Path::new("/b/cua-spaces-app"),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(
+            std::fs::read_to_string(&entry)
+                .unwrap()
+                .contains("Exec=/b/cua-spaces-app")
+        );
+        assert_eq!(
+            std::fs::metadata(&entry).unwrap().permissions().mode() & 0o777,
+            0o600
         );
     }
 }

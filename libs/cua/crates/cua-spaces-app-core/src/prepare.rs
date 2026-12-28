@@ -38,6 +38,9 @@
 //!   ([`Effect::VerifyDelivery`]) and the answer
 //!   ([`Action::ThreadHas`]) decides: found is delivered, not found goes back
 //!   to the queue;
+//! * a message whose post failed goes back to the queue and is posted again
+//!   after a wait that grows up to [`RETRY_MAX_MS`]; the ones after it wait
+//!   with it, and none is dropped;
 //! * a message id seen twice ([`Action::Send`]) is one message.
 //!
 //! # Time
@@ -61,9 +64,6 @@ pub const RETRY_MAX_MS: u64 = 60_000;
 /// Failed attempts that are not the network's (a full disk, a refused pull)
 /// before the page stops retrying and offers Try again.
 pub const OTHER_ATTEMPTS: u32 = 2;
-/// Times a message is posted again after its post failed, before it stays
-/// queued with an error (the person can retry the whole thing).
-pub const DELIVERY_ATTEMPTS: u32 = 5;
 
 /// The four steps, in the order they run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -178,6 +178,10 @@ pub struct Message {
     pub state: MessageState,
     /// Posts that failed.
     pub attempts: u32,
+    /// Earliest time of the next post, while the last one's failure is
+    /// waited out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_at_ms: Option<u64>,
     pub sent_ms: u64,
     pub claimed_ms: Option<u64>,
     pub delivered_ms: Option<u64>,
@@ -458,6 +462,10 @@ fn step_of(phase: &str, detail: &str) -> Option<Step> {
     }
 }
 
+/// Claims the first queued message for a post. One whose last post failed
+/// is held until its wait is over, and holds the ones after it (they are
+/// delivered in order). A wait longer than any backoff means the clock was
+/// set back: it is over.
 fn claim_next(s: &mut State, now: u64, effects: &mut Vec<Effect>) {
     if !s.is_ready() || s.delivering().is_some() || s.home_space_id.is_none() {
         return;
@@ -467,6 +475,12 @@ fn claim_next(s: &mut State, now: u64, effects: &mut Vec<Effect>) {
         .iter_mut()
         .find(|m| m.state == MessageState::Queued)
     {
+        if m.retry_at_ms
+            .is_some_and(|at| at > now && at - now <= RETRY_MAX_MS)
+        {
+            return;
+        }
+        m.retry_at_ms = None;
         m.state = MessageState::Delivering;
         m.claimed_ms = Some(now);
         effects.push(Effect::Deliver { id: m.id.clone() });
@@ -760,6 +774,7 @@ pub fn reduce(state: &State, action: &Action) -> Reduced {
                     repo: repo.clone(),
                     state: MessageState::Queued,
                     attempts: 0,
+                    retry_at_ms: None,
                     sent_ms: *now_ms,
                     claimed_ms: None,
                     delivered_ms: None,
@@ -788,19 +803,15 @@ pub fn reduce(state: &State, action: &Action) -> Reduced {
             claim_next(&mut s, *now_ms, &mut fx);
         }
         Action::DeliveryFailed { now_ms, id } => {
-            let mut wake = None;
             if let Some(m) = s
                 .messages
                 .iter_mut()
                 .find(|m| &m.id == id && m.state == MessageState::Delivering)
             {
                 m.state = MessageState::Queued;
-                m.attempts += 1;
-                if m.attempts < DELIVERY_ATTEMPTS {
-                    wake = Some(now_ms + backoff(m.attempts));
-                }
-            }
-            if let Some(at) = wake {
+                m.attempts = m.attempts.saturating_add(1);
+                let at = now_ms.saturating_add(backoff(m.attempts));
+                m.retry_at_ms = Some(at);
                 fx.push(Effect::WakeAt { at_ms: at });
             }
         }
@@ -1984,5 +1995,70 @@ mod tests {
         }
         assert_eq!(view(&ready()).title, "Claude Code is ready");
         assert!(view(&ready()).composer_hint.is_none());
+    }
+
+    /// The app ticks every second, so the wait has to live in the state: a
+    /// post that keeps failing goes again after its backoff, not every tick.
+    #[test]
+    fn ticks_do_not_cut_a_failed_posts_wait_short() {
+        let send = |s: &State, id: &str, now_ms: u64| {
+            go(
+                s,
+                Action::Send {
+                    now_ms,
+                    id: id.into(),
+                    text: "hello".into(),
+                    agent: "claude-code".into(),
+                    model: None,
+                    repo: None,
+                },
+            )
+        };
+        let mut s = send(&ready(), "m1", 20_000).state;
+        let mut now = 20_000;
+        for attempt in 1..=10u32 {
+            let failed = go(
+                &s,
+                Action::DeliveryFailed {
+                    now_ms: now,
+                    id: "m1".into(),
+                },
+            );
+            let due = now + backoff(attempt);
+            assert_eq!(
+                failed.effects,
+                vec![Effect::WakeAt { at_ms: due }],
+                "attempt {attempt} is always followed by a next one"
+            );
+            let early = go(
+                &failed.state,
+                Action::Tick {
+                    now_ms: now + 1_000,
+                },
+            );
+            assert!(
+                early.effects.is_empty(),
+                "attempt {attempt}: {:?}",
+                early.effects
+            );
+            // The wait survives a quit, and a later message does not overtake.
+            let json = serde_json::to_string(&early.state).unwrap();
+            let back: State = serde_json::from_str(&json).unwrap();
+            assert!(send(&back, "m2", now + 1_000).effects.is_empty());
+            let t = go(&back, Action::Tick { now_ms: due });
+            assert_eq!(t.effects, vec![Effect::Deliver { id: "m1".into() }]);
+            s = t.state;
+            now = due;
+        }
+        // A clock set back does not hold the message for longer than a wait.
+        let failed = go(
+            &s,
+            Action::DeliveryFailed {
+                now_ms: now,
+                id: "m1".into(),
+            },
+        );
+        let t = go(&failed.state, Action::Tick { now_ms: 1_000 });
+        assert_eq!(t.effects, vec![Effect::Deliver { id: "m1".into() }]);
     }
 }

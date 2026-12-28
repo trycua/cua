@@ -217,8 +217,8 @@ fn mirror<T: Serialize, U: serde::de::DeserializeOwned>(v: &T) -> Result<U, KvFa
     })?)
 }
 
-/// What a command returned.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// What a command returned. `Debug` never prints the recovery key.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum KvOutcome {
     /// Nothing to show.
@@ -263,6 +263,21 @@ pub enum KvOutcome {
         /// Grant.
         grant: KvGrant,
     },
+}
+
+impl std::fmt::Debug for KvOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RecoveryKey { key } => f
+                .debug_struct("RecoveryKey")
+                .field("key", &key.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            other => match serde_json::to_string(other) {
+                Ok(json) => f.write_str(&json),
+                Err(_) => f.write_str("KvOutcome"),
+            },
+        }
+    }
 }
 
 /// The page commands, over any [`KvTransport`].
@@ -752,5 +767,22 @@ impl KeyvaultCommands {
                 KvOutcome::Done
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_never_holds_the_recovery_key() {
+        let shown = format!(
+            "{:?}",
+            KvOutcome::RecoveryKey {
+                key: Some("ABCD-EFGH".into())
+            }
+        );
+        assert!(!shown.contains("ABCD"), "{shown}");
+        assert!(format!("{:?}", KvOutcome::Revoked { count: 3 }).contains('3'));
     }
 }

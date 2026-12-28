@@ -346,10 +346,8 @@ struct Config: ParsableCommand {
             var type: String?
 
             func run() throws {
-                let settings = SettingsManager.shared.getSettings()
-
                 guard let typeStr = type else {
-                    let registry = settings.registry ?? .defaultConfig
+                    let registry = SettingsManager.shared.getSettings().registry ?? .defaultConfig
                     print("Registry type: \(registry.type.rawValue)")
                     return
                 }
@@ -358,11 +356,7 @@ struct Config: ParsableCommand {
                     throw ValidationError("Invalid registry type '\(typeStr)'. Valid types: ghcr, gcs")
                 }
 
-                var updated = settings
-                var registry = updated.registry ?? .defaultConfig
-                registry.type = newType
-                updated.registry = registry
-                try SettingsManager.shared.saveSettings(updated)
+                try SettingsManager.shared.setRegistryType(newType)
                 print("Registry type set to: \(newType.rawValue)")
             }
         }
@@ -380,31 +374,21 @@ struct Config: ParsableCommand {
             var organization: String?
 
             func run() throws {
-                let settings = SettingsManager.shared.getSettings()
-                let currentRegistry = settings.registry ?? .defaultConfig
-
                 // If no flags, just print current
                 if registry == nil && organization == nil {
+                    let current = SettingsManager.shared.getSettings().registry ?? .defaultConfig
                     print("GHCR configuration:")
-                    print("  Registry: \(currentRegistry.ghcr.registry)")
-                    print("  Organization: \(currentRegistry.ghcr.organization)")
+                    print("  Registry: \(current.ghcr.registry)")
+                    print("  Organization: \(current.ghcr.organization)")
                     return
                 }
 
-                var updated = settings
-                var reg = updated.registry ?? .defaultConfig
-                if let registry = registry {
-                    reg.ghcr.registry = registry
-                }
-                if let organization = organization {
-                    reg.ghcr.organization = organization
-                }
-                updated.registry = reg
-                try SettingsManager.shared.saveSettings(updated)
+                let saved = try SettingsManager.shared.setGHCR(
+                    registry: registry, organization: organization)
 
                 print("GHCR configuration updated:")
-                print("  Registry: \(reg.ghcr.registry)")
-                print("  Organization: \(reg.ghcr.organization)")
+                print("  Registry: \(saved.registry)")
+                print("  Organization: \(saved.organization)")
             }
         }
 
@@ -443,12 +427,11 @@ struct Config: ParsableCommand {
             }
 
             func run() throws {
-                let settings = SettingsManager.shared.getSettings()
-                let currentRegistry = settings.registry ?? .defaultConfig
+                let current = SettingsManager.shared.getSettings().registry?.gcs
 
                 // If no flags, just print current
                 if apiUrl == nil && apiKey == nil && !apiKeyStdin {
-                    if let gcs = currentRegistry.gcs {
+                    if let gcs = current {
                         print("GCS configuration:")
                         print("  API URL: \(gcs.apiUrl)")
                         print("  API Key: \(GCSAPIKey.status(gcs.apiKey))")
@@ -459,28 +442,26 @@ struct Config: ParsableCommand {
                     return
                 }
 
-                var updated = settings
-                var reg = updated.registry ?? .defaultConfig
-                let currentGcs = reg.gcs ?? GCSConfig(apiUrl: "", apiKey: "")
-
-                let newApiUrl = apiUrl ?? currentGcs.apiUrl
+                // Checked before the key is asked for.
+                let newApiUrl = apiUrl ?? current?.apiUrl ?? ""
                 if newApiUrl.isEmpty {
                     throw ValidationError("API URL is required. Use --api-url <url>")
                 }
+                try GCSConfig(apiUrl: newApiUrl, apiKey: "").requireSecureEndpoint()
 
                 if apiKey != nil {
                     FileHandle.standardError.write(Data((GCSAPIKey.argumentWarning + "\n").utf8))
                 }
                 let newApiKey = try GCSAPIKey.resolve(
-                    argument: apiKey, fromStandardInput: apiKeyStdin, saved: currentGcs.apiKey)
+                    argument: apiKey, fromStandardInput: apiKeyStdin,
+                    hasSaved: current?.apiKey.isEmpty == false)
 
-                reg.gcs = GCSConfig(apiUrl: newApiUrl, apiKey: newApiKey)
-                updated.registry = reg
-                try SettingsManager.shared.saveSettings(updated)
+                // Only what was given: the rest can have changed since it was read.
+                let saved = try SettingsManager.shared.setGCS(apiUrl: apiUrl, apiKey: newApiKey)
 
                 print("GCS configuration updated:")
-                print("  API URL: \(newApiUrl)")
-                print("  API Key: \(GCSAPIKey.status(newApiKey))")
+                print("  API URL: \(saved.apiUrl)")
+                print("  API Key: \(GCSAPIKey.status(saved.apiKey))")
             }
         }
     }
@@ -537,16 +518,17 @@ enum GCSAPIKey {
     }
 
     /// The key to save: the one asked for on the command line, then the
-    /// environment, then the one already saved, then a prompt.
+    /// environment, then a prompt. Nil keeps the one already saved, which is
+    /// used before a prompt.
     static func resolve(
         argument: String?,
         fromStandardInput: Bool,
-        saved: String,
+        hasSaved: Bool,
         environment: [String: String] = ProcessInfo.processInfo.environment,
         standardInput: FileHandle = .standardInput,
         isTerminal: Bool = isatty(STDIN_FILENO) == 1,
         prompt: () throws -> String = promptWithoutEcho
-    ) throws -> String {
+    ) throws -> String? {
         if fromStandardInput {
             if isTerminal { return try validated(prompt()) }
             let data = try standardInput.readToEnd() ?? Data()
@@ -556,7 +538,7 @@ enum GCSAPIKey {
         if let value = environment[environmentVariable], !value.isEmpty {
             return try validated(value)
         }
-        if !saved.isEmpty { return saved }
+        if hasSaved { return nil }
         guard isTerminal else {
             throw ValidationError(
                 "API key is required. Pipe it to --api-key-stdin or set \(environmentVariable).")

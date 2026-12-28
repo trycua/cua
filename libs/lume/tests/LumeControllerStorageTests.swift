@@ -109,9 +109,7 @@ struct LumeControllerStorageTests {
 
     @Test("a default that names no location is an error to repair, not a crash")
     func danglingDefault() throws {
-        var broken = settings.getSettings()
-        broken.defaultLocationName = "gone"
-        try settings.saveSettings(broken)
+        try settings.update { $0.defaultLocationName = "gone" }
         let controller = LumeController(home: Home(settingsManager: settings), vmFactory: factory)
         #expect(throws: VMLocationError.self) { try controller.home.getVMDirectory("vm") }
         #expect(throws: VMLocationError.self) { try controller.home.createTempVMDirectory() }

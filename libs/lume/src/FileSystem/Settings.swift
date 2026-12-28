@@ -104,19 +104,17 @@ final class SettingsManager: @unchecked Sendable {
         }
     }
 
-    /// Writes the settings file. It can hold the registry's API key, so only
-    /// this user can read it. A file that cannot be read is never overwritten.
-    func saveSettings(_ settings: LumeSettings) throws {
-        try withSettingsLock { try write(settings) }
-    }
-
     /// Changes the settings in the file as one step, so that changes other
-    /// processes make at the same time are not lost.
-    private func update(_ change: (inout LumeSettings) throws -> Void) throws {
+    /// processes make at the same time are not lost. This is the only way to
+    /// save settings: ones read earlier can be out of date. `change` must not
+    /// wait for input, as every other Lume process waits for it.
+    @discardableResult
+    func update<T>(_ change: (inout LumeSettings) throws -> T) throws -> T {
         try withSettingsLock {
             var settings = try readSettingsFromFile() ?? LumeSettings.defaults(layout: layout)
-            try change(&settings)
+            let result = try change(&settings)
             try write(settings)
+            return result
         }
     }
 
@@ -138,6 +136,8 @@ final class SettingsManager: @unchecked Sendable {
         NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: path])
     }
 
+    /// Writes the settings file. It can hold the registry's API key, so only
+    /// this user can read it. A file that cannot be read is never overwritten.
     private func write(_ settings: LumeSettings) throws {
         let current = try readSettingsFromFile()
         if let gcs = settings.registry?.gcs, gcs != current?.registry?.gcs {
@@ -311,6 +311,50 @@ final class SettingsManager: @unchecked Sendable {
         return getSettings().cachingEnabled
     }
 
+    // MARK: - Registry Management
+
+    func setRegistryType(_ type: RegistryType) throws {
+        try updateRegistry { $0.type = type }
+    }
+
+    /// Changes what is given and keeps the rest. Returns what is saved.
+    func setGHCR(registry: String?, organization: String?) throws -> GHCRConfig {
+        // What a pull or push would refuse must not be saved.
+        if let registry {
+            do { _ = try RegistryURL.registry(registry) } catch {
+                throw SettingsError.invalidRegistryHost(registry)
+            }
+        }
+        if let organization { try OCIReference.validateRepository(organization) }
+        return try updateRegistry { config in
+            if let registry { config.ghcr.registry = registry }
+            if let organization { config.ghcr.organization = organization }
+            return config.ghcr
+        }
+    }
+
+    /// Changes what is given and keeps the rest. Returns what is saved.
+    func setGCS(apiUrl: String?, apiKey: String?) throws -> GCSConfig {
+        try updateRegistry { config in
+            var gcs = config.gcs ?? GCSConfig(apiUrl: "", apiKey: "")
+            if let apiUrl { gcs.apiUrl = apiUrl }
+            if let apiKey { gcs.apiKey = apiKey }
+            try gcs.requireSecureEndpoint()
+            guard !gcs.apiKey.isEmpty else { throw RegistryConfigError.missingApiKey }
+            config.gcs = gcs
+            return gcs
+        }
+    }
+
+    private func updateRegistry<T>(_ change: (inout RegistryConfig) throws -> T) throws -> T {
+        try update { settings in
+            var registry = settings.registry ?? .defaultConfig
+            let result = try change(&registry)
+            settings.registry = registry
+            return result
+        }
+    }
+
     // MARK: - Telemetry Management
 
     func setTelemetryEnabled(_ enabled: Bool) throws {
@@ -407,8 +451,9 @@ final class SettingsManager: @unchecked Sendable {
         }
 
         var gcs: GCSConfig?
-        if let apiUrl = file.registry?.gcs?.apiUrl, let apiKey = file.registry?.gcs?.apiKey {
-            gcs = GCSConfig(apiUrl: apiUrl, apiKey: apiKey)
+        // Half of it is kept too, or the next change to any setting would erase it.
+        if let saved = file.registry?.gcs, saved.apiUrl != nil || saved.apiKey != nil {
+            gcs = GCSConfig(apiUrl: saved.apiUrl ?? "", apiKey: saved.apiKey ?? "")
         }
         let ghcr = GHCRConfig.defaultConfig
         return LumeSettings(
@@ -458,17 +503,18 @@ final class SettingsManager: @unchecked Sendable {
 // MARK: - Registry Endpoint
 
 extension GCSConfig {
-    /// Throws unless the API is reached over HTTPS, or runs on this Mac: every
-    /// request carries the API key.
+    /// Throws unless requests can reach the API over HTTPS, or it runs on this
+    /// Mac: every request carries the API key.
     func requireSecureEndpoint() throws {
         let components = URLComponents(string: apiUrl)
         let host = components?.host?.lowercased() ?? ""
         let isLocal = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
         switch components?.scheme?.lowercased() {
-        case "https" where !host.isEmpty: return
-        case "http" where isLocal: return
-        default: throw SettingsError.insecureEndpoint(url: apiUrl)
+        case "https" where !host.isEmpty: break
+        case "http" where isLocal: break
+        default: throw SettingsError.insecureEndpoint(url: RegistryURL.redacted(apiUrl))
         }
+        _ = try RegistryURL.make(apiUrl)
     }
 }
 
@@ -477,6 +523,7 @@ extension GCSConfig {
 enum SettingsError: Error, LocalizedError {
     case unreadable(path: String)
     case insecureEndpoint(url: String)
+    case invalidRegistryHost(String)
     case notADirectory(path: String)
     case directoryNotWritable(path: String)
     case directoryCreationFailed(path: String, error: Error)
@@ -487,6 +534,9 @@ enum SettingsError: Error, LocalizedError {
             return "The settings file at \(path) is not readable YAML. It was left unchanged; repair or remove it."
         case .insecureEndpoint(let url):
             return "The registry API URL must start with https://: \(url)"
+        case .invalidRegistryHost(let registry):
+            return "The registry must be a host such as ghcr.io, without https://: "
+                + RegistryURL.redacted(registry).debugDescription
         case .notADirectory(let path):
             return "Path is not a directory: \(path)"
         case .directoryNotWritable(let path):

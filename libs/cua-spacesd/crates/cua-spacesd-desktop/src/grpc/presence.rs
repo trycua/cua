@@ -64,6 +64,11 @@ pub const HUMAN_IDLE: Duration = Duration::from_secs(60);
 pub const STALLED: Duration = Duration::from_secs(5);
 /// Shortest honored `roster_interval`.
 pub const MIN_ROSTER_INTERVAL: Duration = Duration::from_secs(1);
+/// Longest honored `roster_interval` and `keepalive_interval`. The wire
+/// allows billions of years, which no clock can add to now.
+pub const MAX_INTERVAL: Duration = Duration::from_secs(3600);
+/// Shortest honored `keepalive_interval`.
+pub const MIN_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(1);
 /// A datagram ticket must be used within this long.
 pub const DATAGRAM_TICKET_TTL: Duration = Duration::from_secs(60);
 const SUBSCRIBER_QUEUE: usize = 256;
@@ -109,7 +114,7 @@ impl JoinOptions {
                 .roster_interval
                 .and_then(|duration| Duration::try_from(duration).ok())
                 .filter(|duration| !duration.is_zero())
-                .map(|duration| duration.max(MIN_ROSTER_INTERVAL)),
+                .map(|duration| duration.clamp(MIN_ROSTER_INTERVAL, MAX_INTERVAL)),
         }
     }
 }
@@ -1021,6 +1026,35 @@ impl Drop for JoinStream {
 
 type JoinResponseStream = Pin<Box<dyn Stream<Item = Result<JoinResponse, Status>> + Send>>;
 
+impl Presence {
+    /// The principal of a participant `caller` may act for. Every
+    /// participant's id is in the roster, so a caller whose identity the
+    /// server established may move or remove only its own.
+    fn owned_participant(
+        &self,
+        caller: &cua_spacesd_server::CallerIdentity,
+        participant_id: &str,
+    ) -> Result<Principal, Status> {
+        let owner = self
+            .0
+            .presence
+            .principal(participant_id)
+            .ok_or_else(|| not_found("unknown participant"))?;
+        let own = caller
+            .principal
+            .as_ref()
+            .is_some_and(|principal| principal.id == owner.id);
+        if caller.asserted && !own {
+            return Err(super::status::status(
+                tonic::Code::PermissionDenied,
+                cua_proto::env::v1::ErrorReason::PermissionDenied,
+                "this participant belongs to someone else",
+            ));
+        }
+        Ok(owner)
+    }
+}
+
 #[tonic::async_trait]
 impl PresenceService for Presence {
     type JoinStream = JoinResponseStream;
@@ -1089,7 +1123,8 @@ impl PresenceService for Presence {
             .keepalive_interval
             .and_then(|duration| Duration::try_from(duration).ok())
             .filter(|duration| !duration.is_zero())
-            .unwrap_or(Duration::from_secs(30));
+            .unwrap_or(Duration::from_secs(30))
+            .clamp(MIN_KEEPALIVE_INTERVAL, MAX_INTERVAL);
         let mut keepalive = tokio::time::interval_at(
             tokio::time::Instant::now() + keepalive_every,
             keepalive_every,
@@ -1116,7 +1151,9 @@ impl PresenceService for Presence {
         &self,
         request: Request<UpdateCursorRequest>,
     ) -> Result<Response<UpdateCursorResponse>, Status> {
+        let caller = cua_spacesd_server::caller(&request);
         let request = request.into_inner();
+        self.owned_participant(&caller, &request.participant_id)?;
         let cursor = request
             .cursor
             .ok_or_else(|| invalid("cursor is required"))?;
@@ -1139,10 +1176,10 @@ impl PresenceService for Presence {
         &self,
         request: Request<LeaveRequest>,
     ) -> Result<Response<LeaveResponse>, Status> {
+        let caller = cua_spacesd_server::caller(&request);
         let id = request.into_inner().participant_id;
-        if let Some(principal) = self.0.presence.principal(&id) {
-            self.0.leases.release_principal(&principal.id);
-        }
+        let principal = self.owned_participant(&caller, &id)?;
+        self.0.leases.release_principal(&principal.id);
         if !self.0.presence.leave(&id, LeaveReason::Left) {
             return Err(not_found("unknown participant"));
         }

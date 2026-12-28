@@ -338,6 +338,9 @@ impl Inner {
             if let Some(entry) = queue.cells.get(&cell) {
                 return Some(entry.resolved);
             }
+            // An entry past the interval says the same as none: it is due.
+            let every = self.config.per_participant;
+            queue.last_work.retain(|_, last| last.elapsed() < every);
             queue
                 .last_work
                 .insert(request.participant_id.clone(), Instant::now());

@@ -58,6 +58,9 @@ const MOUNT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Maximum length of one JSON request line accepted on the helper socket.
 const MAX_REQUEST_LINE: usize = 64 * 1024;
 
+/// How long a caller of the helper may take to send its request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Arguments of `volume-bind`.
 #[derive(Args, Debug)]
 pub struct VolumeBindArgs {
@@ -871,9 +874,9 @@ async fn handle(
     let (uid, gid) = (cred.uid(), cred.gid());
     let (read, mut write) = stream.into_split();
     let mut line = String::new();
-    BufReader::new(read.take((MAX_REQUEST_LINE + 1) as u64))
-        .read_line(&mut line)
-        .await?;
+    // Any user may connect, so a silent peer must not hold a descriptor.
+    let mut request = BufReader::new(read.take((MAX_REQUEST_LINE + 1) as u64));
+    tokio::time::timeout(REQUEST_TIMEOUT, request.read_line(&mut line)).await??;
     let parsed = if line.len() > MAX_REQUEST_LINE {
         Err(format!("request exceeds {MAX_REQUEST_LINE} bytes"))
     } else {
@@ -1042,14 +1045,17 @@ pub async fn run_helper(args: VolumeHelperArgs) -> i32 {
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                if let Ok((stream, _)) = accepted {
-                    let m = mounts.clone();
-                    let allow = args.allow_uid;
-                    tokio::spawn(async move {
-                        if let Err(e) = handle(stream, allow, m).await {
-                            eprintln!("volume-helper: {e}");
-                        }
-                    });
+                match accepted {
+                    Ok((stream, _)) => {
+                        let m = mounts.clone();
+                        let allow = args.allow_uid;
+                        tokio::spawn(async move {
+                            if let Err(e) = handle(stream, allow, m).await {
+                                eprintln!("volume-helper: {e}");
+                            }
+                        });
+                    }
+                    Err(e) => cua_spacesd::accept_failed("volume-helper", &e).await,
                 }
             }
             _ = term.recv() => break,
@@ -1309,6 +1315,14 @@ mod tests {
         assert!(mounts.lock().await.get(&volume).unwrap().is_ready());
         let removed = mounts.lock().await.remove(&volume).unwrap();
         stop_slot(removed, Duration::ZERO).await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_caller_is_dropped() {
+        let (_client, server) = tokio::net::UnixStream::pair().unwrap();
+        let served =
+            tokio::time::timeout(REQUEST_TIMEOUT * 2, handle(server, None, Arc::default()));
+        assert!(served.await.unwrap().is_err());
     }
 
     #[tokio::test]

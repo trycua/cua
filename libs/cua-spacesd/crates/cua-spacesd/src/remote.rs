@@ -17,6 +17,8 @@ use cua_media_transport::{decode_packet, encode_packet, MAX_PAYLOAD_BYTES};
 use cua_spacesd_session::{Connection, OutboundPacket, ServerRuntime};
 use futures_util::StreamExt as _;
 
+use crate::conn::send_within;
+
 const VIEWER: &str = include_str!("../../../examples/browser/window-stream-client.html");
 type ClientPacket = (cua_media_protocol::ClientMessage, Vec<u8>);
 
@@ -124,6 +126,13 @@ async fn connect(
     State(state): State<RemoteState>,
     headers: HeaderMap,
 ) -> Response {
+    if !same_origin(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            "cross-origin connections are refused",
+        )
+            .into_response();
+    }
     let identity = match authorize(&headers, &state.config) {
         Ok(identity) => identity,
         Err(response) => return response.into_response(),
@@ -132,6 +141,27 @@ async fn connect(
         .max_message_size(MAX_PAYLOAD_BYTES + 1024 * 1024 + 8)
         .max_frame_size(MAX_PAYLOAD_BYTES + 1024 * 1024 + 8)
         .on_upgrade(move |socket| serve_socket(socket, state.runtime.connect(), identity))
+}
+
+/// Whether a handshake comes from this share's own page, or from a client
+/// that is not a browser (no `Origin`). Tailscale Serve adds the user's
+/// identity to every request their browser makes, whichever site made it, so
+/// identity alone would let any page they visit open the session.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get("origin") else {
+        return true;
+    };
+    let Some((_, authority)) = origin
+        .to_str()
+        .ok()
+        .and_then(|origin| origin.split_once("://"))
+    else {
+        return false;
+    };
+    ["host", "x-forwarded-host"]
+        .into_iter()
+        .filter_map(|name| headers.get(name)?.to_str().ok())
+        .any(|host| host.eq_ignore_ascii_case(authority))
 }
 
 fn authorize(
@@ -247,18 +277,18 @@ async fn write_outbound(
                 payload,
             } => {
                 let packet = encode_packet(&WireHeader::Video(descriptor), &payload)?;
-                socket.send(Message::Binary(packet)).await?;
+                send_within(packet.len(), socket.send(Message::Binary(packet))).await?;
             }
             OutboundPacket::AppIcon {
                 descriptor,
                 payload,
             } => {
                 let packet = encode_packet(&WireHeader::AppIcon(descriptor), &payload)?;
-                socket.send(Message::Binary(packet)).await?;
+                send_within(packet.len(), socket.send(Message::Binary(packet))).await?;
             }
             OutboundPacket::ClipboardFiles { message, payload } => {
                 let packet = encode_packet(&WireHeader::Server(message), &payload)?;
-                socket.send(Message::Binary(packet)).await?;
+                send_within(packet.len(), socket.send(Message::Binary(packet))).await?;
             }
         }
     }
@@ -270,7 +300,7 @@ async fn send_control(
     message: ServerMessage,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let text = serde_json::to_string(&WireHeader::Server(message))?;
-    socket.send(Message::Text(text)).await?;
+    send_within(text.len(), socket.send(Message::Text(text))).await?;
     Ok(())
 }
 
@@ -297,6 +327,41 @@ mod tests {
             r#"{"trycua.com/cap/rcdp":[{}]}"#.parse().unwrap(),
         );
         assert_eq!(authorize(&headers, &config()).unwrap(), "user@example.com");
+    }
+
+    /// Any website an allowed user visits can open a WebSocket to the share,
+    /// and Tailscale Serve signs that request with the user's identity.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_share_s_own_page_may_connect_from_a_browser() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut config = config();
+        config.required_capability = None;
+        let server = tokio::spawn(serve_remote_listener(
+            listener,
+            crate::tests::fixture_runtime(),
+            config,
+        ));
+        let connect = |origin: Option<String>| async move {
+            let mut request = format!("ws://{address}/v1/connect")
+                .into_client_request()
+                .unwrap();
+            let headers = request.headers_mut();
+            headers.insert("tailscale-user-login", "user@example.com".parse().unwrap());
+            headers.insert("x-forwarded-host", "share.example".parse().unwrap());
+            if let Some(origin) = origin {
+                headers.insert("origin", origin.parse().unwrap());
+            }
+            tokio_tungstenite::connect_async(request).await.is_ok()
+        };
+        assert!(connect(None).await);
+        assert!(connect(Some(format!("http://{address}"))).await);
+        assert!(connect(Some("https://Share.example".into())).await);
+        assert!(!connect(Some("https://evil.example".into())).await);
+        assert!(!connect(Some("null".into())).await);
+        server.abort();
     }
 
     #[cfg(unix)]

@@ -921,10 +921,18 @@ impl DesktopBackend for ToolBackend {
                 ))
             })
             .collect();
-        self.a11y_generation
-            .lock()
-            .unwrap()
-            .insert((native.pid, native.window_id), (generation, tokens));
+        {
+            let mut generations = self.a11y_generation.lock().unwrap();
+            generations.insert((native.pid, native.window_id), (generation, tokens));
+            // Clients can act on the newest snapshots only.
+            if generations.len() > super::A11Y_HISTORY {
+                let oldest = generations
+                    .iter()
+                    .min_by_key(|(_, (generation, _))| *generation)
+                    .map(|(window, _)| *window);
+                oldest.and_then(|window| generations.remove(&window));
+            }
+        }
         let nodes: Vec<A11yNode> = elements
             .iter()
             .enumerate()

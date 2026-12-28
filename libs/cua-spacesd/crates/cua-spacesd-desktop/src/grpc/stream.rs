@@ -307,7 +307,7 @@ impl StreamService for Stream {
                 display_id: if id.is_empty() { "primary".into() } else { id },
             },
             Some(media_target::Target::Window(window)) => {
-                let record = self.0.window(&window)?;
+                let record = self.0.window(&window).await?;
                 MediaTargetSpec::Window {
                     handle: TargetHandle(record.handle.0),
                     epoch: TargetEpoch(record.epoch.0),

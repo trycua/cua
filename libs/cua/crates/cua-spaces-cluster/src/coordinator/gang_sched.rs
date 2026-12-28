@@ -149,7 +149,7 @@ impl Coordinator {
             .persist_ops(vec![Op::GangSubmit {
                 run: run.to_string(),
                 now_ms: now_ms(),
-                gang: spec.clone(),
+                gang: Box::new(spec.clone()),
             }])
             .await
             .map_err(CoordError::Store)?;

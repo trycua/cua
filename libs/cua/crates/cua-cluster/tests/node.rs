@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{FakeExec, spec};
-use cua_cluster::node::{FENCED, NodeConfig, NodeJobs, lease_ref};
+use cua_cluster::node::{FENCED, NodeConfig, NodeJobs, SharedRoom, SharedUse, lease_ref};
 use cua_proto::env::v1::{HostJobRef, ListHostJobsRequest};
 
 fn config(dir: &std::path::Path, cpus: u32) -> NodeConfig {
@@ -794,4 +794,110 @@ async fn a_lease_is_kept_while_a_member_lives_by_it() {
         std::time::Instant::now() < end,
         "a feed call without a term kept it running"
     );
+}
+
+/// The jobs of the accounts a host is shared with fit in what its owner
+/// leaves them, together; a job's end gives its part back, and the owner's
+/// own jobs neither count nor are limited.
+#[tokio::test]
+async fn jobs_of_other_accounts_stay_within_the_owners_limits_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 16), Arc::new(FakeExec::new())).unwrap();
+    let hang = |id: &str| vec![spec(id, 1, &["hang"])];
+    let two = SharedRoom {
+        jobs: Some(2),
+        ..Default::default()
+    };
+    for (who, id) in [("bob", "p-1"), ("carol", "p-1")] {
+        let a = jobs.run_batch_shared(who, hang(id), "s", &two).await;
+        assert_eq!(a[0].outcome, "accepted", "{a:?}");
+        assert_eq!(a[0].job_id, id);
+    }
+    let used = SharedUse {
+        jobs: 2,
+        memory_mb: 512,
+        macos_vms: 0,
+    };
+    assert_eq!(jobs.shared_use(), used);
+    let a = jobs.run_batch_shared("bob", hang("p-2"), "s", &two).await;
+    assert_eq!(a[0].outcome, "rejected");
+    assert!(a[0].reason.contains("limits the Spaces"), "{}", a[0].reason);
+    let memory = SharedRoom {
+        memory_mb: Some(700),
+        ..Default::default()
+    };
+    let a = jobs
+        .run_batch_shared("bob", hang("p-2"), "s", &memory)
+        .await;
+    assert!(a[0].reason.contains("limits the memory"), "{}", a[0].reason);
+    // A size that would wrap around does not fit either.
+    let mut huge = hang("p-3");
+    huge[0].memory_mb = u64::MAX;
+    let a = jobs
+        .run_batch_shared("bob", huge, "s", &SharedRoom::default())
+        .await;
+    assert_eq!(a[0].outcome, "rejected", "{a:?}");
+    // The owner's.
+    let a = jobs.run_batch_for("ada", hang("p-1"), "s").await;
+    assert_eq!(a[0].outcome, "accepted");
+    assert_eq!(jobs.shared_use(), used);
+    // Bob cancels his: Carol's and the owner's run on, and there is room.
+    jobs.cancel_shared("bob", "p-1", 0, "").await.unwrap();
+    for _ in 0..500 {
+        if jobs.shared_use().jobs == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(jobs.shared_use().jobs, 1);
+    for who in ["carol", "ada"] {
+        assert_eq!(jobs.get_for(who, "p-1", false).unwrap().state, "running");
+    }
+    let a = jobs.run_batch_shared("bob", hang("p-2"), "s", &two).await;
+    assert_eq!(a[0].outcome, "accepted", "{a:?}");
+}
+
+/// The runner refuses what is the owner's whatever its caller checked.
+#[tokio::test]
+async fn the_runner_refuses_the_owners_space_and_services_to_other_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut exec = FakeExec::new();
+    exec.kinds.push("machine".into());
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(exec.clone())).unwrap();
+    let mut machine = spec("p-1", 1, &["echo"]);
+    machine.kind = "machine".into();
+    let mut service = spec("p-2", 1, &["echo"]);
+    service.services = vec!["compat:x".into()];
+    let mut gang = spec("p-3", 1, &["echo"]);
+    gang.env = [("CUA_RANK", "0"), ("CUA_PEERS", "a:1,b:1")]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into();
+    let acks = jobs
+        .run_batch_shared(
+            "bob",
+            vec![machine, service, gang, spec("p-4", 1, &["echo"])],
+            "s",
+            &SharedRoom::default(),
+        )
+        .await;
+    let outcomes: Vec<&str> = acks.iter().map(|a| a.outcome.as_str()).collect();
+    assert_eq!(
+        outcomes,
+        ["rejected", "rejected", "rejected", "accepted"],
+        "{acks:?}"
+    );
+    for id in ["p-1", "p-2", "p-3"] {
+        assert_eq!(exec.starts(&format!("bob/{id}")), 0);
+        assert!(jobs.get_for("bob", id, false).is_none());
+    }
+}
+
+/// A cancel's reason is kept, so it is bounded.
+#[tokio::test]
+async fn a_long_cancel_reason_is_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 4), Arc::new(FakeExec::new())).unwrap();
+    let why = "x".repeat(1 << 20);
+    let job = jobs.cancel_shared("bob", "p-1", 1, &why).await.unwrap();
+    assert_eq!(job.error.len(), 1000);
 }

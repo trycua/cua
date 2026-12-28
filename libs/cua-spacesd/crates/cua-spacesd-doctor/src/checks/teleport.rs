@@ -111,11 +111,11 @@ pub async fn run(ctx: &Ctx, rec: &mut Recorder<'_>) {
         )
         .await;
     }
-    rec.run_effectful(
+    rec.run_undoing(
         "teleport.receive_files",
         &[FILES_CLAIM],
         Duration::from_secs(60),
-        receive_files(&ctx.client, &ctx.nonce),
+        |work| receive_files(&ctx.client, &ctx.nonce, work),
     )
     .await;
 }
@@ -503,8 +503,9 @@ fn entry(rel: &str, bytes: Option<&[u8]>) -> pb::TransferEntry {
     }
 }
 
-/// A file transfer into `Downloads/cua-doctor-<nonce>`, removed afterwards.
-pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
+/// A file transfer into `Downloads/cua-doctor-<nonce>`. Works for at most
+/// `work`, then removes what landed.
+pub async fn receive_files(client: &SpacesdClient, nonce: &str, work: Duration) -> Check {
     let id = "teleport.receive_files";
     let subdir = format!("cua-doctor-{nonce}");
     let mut teleport = client.teleport();
@@ -545,7 +546,7 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
             }),
         };
     let mut destination = String::new();
-    let result = async {
+    let transfer = async {
         // 1. The transfer, with ignore rules and a resent chunk.
         let t1 = format!("cua-doctor-{nonce}-1");
         let begun = teleport
@@ -643,13 +644,20 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
             return Err("an aborted transfer was committed".into());
         }
         Ok((duplicate, renamed_path))
-    }
-    .await;
-    // Remove what landed, whatever happened.
+    };
+    let result = tokio::time::timeout(work, transfer)
+        .await
+        .unwrap_or_else(|_| Err(format!("timed out after {} ms", work.as_millis())));
+    // Remove what landed, whatever happened. An unfinished transfer is
+    // staging the service drops with its TTL.
     let cleaned = if destination.is_empty() {
         true
     } else {
-        client.remove(&destination, true).await.is_ok()
+        let remove = client.remove(&destination, true);
+        matches!(
+            tokio::time::timeout(crate::TIDY_TIME, remove).await,
+            Ok(Ok(_))
+        )
     };
     match result {
         Ok((duplicate, renamed)) => Check::new(
@@ -661,6 +669,11 @@ pub async fn receive_files(client: &SpacesdClient, nonce: &str) -> Check {
                 renamed.rsplit(['/', '\\']).next().unwrap_or_default(),
                 if cleaned { "ok" } else { "FAILED" }
             ),
+        ),
+        Err(message) if !cleaned => Check::new(
+            id,
+            Status::Fail,
+            format!("{message}; {destination} could not be removed"),
         ),
         Err(message) => Check::new(id, Status::Fail, message),
     }

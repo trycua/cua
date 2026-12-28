@@ -48,18 +48,20 @@ pub async fn call_json(
     args: Value,
     timeout: Duration,
 ) -> Result<Value, String> {
+    let mut driver = ctx.client.driver();
+    let call = driver.call_tool(pb::CallToolRequest {
+        name: name.into(),
+        arguments_json: args.to_string(),
+        timeout: Some(pbjson_types::Duration {
+            seconds: timeout.as_secs() as i64,
+            nanos: 0,
+        }),
+    });
+    // The service applies `timeout`; one that hangs does not.
     let response = ctx
-        .client
-        .driver()
-        .call_tool(pb::CallToolRequest {
-            name: name.into(),
-            arguments_json: args.to_string(),
-            timeout: Some(pbjson_types::Duration {
-                seconds: timeout.as_secs() as i64,
-                nanos: 0,
-            }),
-        })
+        .within(timeout + Duration::from_secs(5), call)
         .await
+        .ok_or_else(|| format!("{name}: no answer"))?
         .map_err(|s| format!("{} ({:?})", s.message(), s.code()))?
         .into_inner();
     let text = if !response.structured_json.is_empty() {

@@ -87,7 +87,7 @@ async fn hotspot_egress_round_trips_and_stops() {
     assert_eq!(c.facts.get("state").map(String::as_str), Some("stopped"));
     let c = tokio::time::timeout(
         Duration::from_secs(60),
-        cua_spacesd_doctor::checks::tunnel::hotspot_egress(&client, "t1"),
+        cua_spacesd_doctor::checks::tunnel::hotspot_egress(&client, "t1", Duration::from_secs(45)),
     )
     .await
     .unwrap();
@@ -120,7 +120,9 @@ async fn hotspot_egress_never_replaces_a_live_hotspot() {
         .await
         .unwrap()
         .into_inner();
-    let c = cua_spacesd_doctor::checks::tunnel::hotspot_egress(&client, "t2").await;
+    let c =
+        cua_spacesd_doctor::checks::tunnel::hotspot_egress(&client, "t2", Duration::from_secs(45))
+            .await;
     assert_eq!(c.status, Status::Skip, "{}", c.message);
     assert_eq!(
         c.facts.get("skip_reason").map(String::as_str),
@@ -182,7 +184,7 @@ async fn teleport_receive_files_round_trips_and_cleans_up() {
     let client = client(&server).await;
     let c = tokio::time::timeout(
         Duration::from_secs(60),
-        cua_spacesd_doctor::checks::teleport::receive_files(&client, "t4"),
+        cua_spacesd_doctor::checks::teleport::receive_files(&client, "t4", Duration::from_secs(60)),
     )
     .await
     .unwrap();

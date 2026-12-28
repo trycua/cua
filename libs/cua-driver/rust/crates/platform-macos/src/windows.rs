@@ -22,8 +22,8 @@ pub(crate) use cache::{
     thread_ipc_counters_for_test, thread_presence_lookups_for_test, WINDOW_CACHE_TEST_LOCK,
 };
 pub(crate) use covering::{
-    same_app_surface_over_in, same_app_surface_over_targeted, window_covering, Cover,
-    TargetedPopupCheck,
+    is_visible_window, same_app_surface_over_in, same_app_surface_over_targeted, window_covering,
+    Cover, TargetedPopupCheck, DOCK_WINDOW_LAYER,
 };
 pub(crate) use services::{
     is_description_indicator_shaped, is_indicator_shaped, is_open_save_panel, panel_key_recipient,

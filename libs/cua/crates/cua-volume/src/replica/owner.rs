@@ -11,7 +11,6 @@
 //! The order is `gate`, then `st`; nothing takes `gate` while holding `st`.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -20,7 +19,7 @@ use std::time::{Duration, Instant};
 use super::era::Pos;
 use super::link::{CallError, Link};
 use super::merge::{self, Resolution};
-use super::node::{Inner, State};
+use super::node::{Inner, State, write_synced};
 use super::oplog::{Op, Record};
 use super::status::Durability;
 use super::wire::{Chan, Cond, Msg, Outcome, Pending, Rep, Req, Src};
@@ -102,16 +101,7 @@ impl Inner {
             epoch: turn.epoch,
             ..i
         };
-        let p = self.intent_path();
-        cua_home::guard_write(&p)?;
-        let tmp = p.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec(&i)?)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &p)?;
-        Ok(())
+        write_synced(&self.intent_path(), &serde_json::to_vec(&i)?)
     }
 
     fn clear_intent(&self) {
@@ -119,9 +109,11 @@ impl Inner {
     }
 
     /// Whether this machine orders writes now, with nothing in its log that
-    /// a later era left behind.
+    /// a later era left behind, and no log still to be started over.
     fn orders_writes(&self, st: &State) -> bool {
-        st.eras.owner() == self.me && st.eras.divergence(st.log.tail()).is_none()
+        st.eras.owner() == self.me
+            && st.eras.divergence(st.log.tail()).is_none()
+            && !st.copy.lost_log
     }
 
     /// Whether `turn` may still log what it wrote: this machine orders
@@ -147,7 +139,8 @@ impl Inner {
         // A machine that lost the volume and took it back may still hold a
         // tail another owner did not see. New records must not cover it.
         self.settle_past().await?;
-        let st = self.st.lock().await;
+        let mut st = self.st.lock().await;
+        self.finish_restart(&mut st)?;
         Ok(self.orders_writes(&st).then(|| Turn {
             _gate: gate,
             epoch: st.eras.epoch(),
@@ -259,6 +252,9 @@ impl Inner {
         }
         if !ops.is_empty() || !unsure.is_empty() {
             let mut st = self.st.lock().await;
+            if st.eras.divergence(st.log.tail()).is_none() {
+                self.finish_restart(&mut st)?;
+            }
             let tail = st.log.tail();
             if self.orders_writes(&st) {
                 let epoch = st.eras.epoch();
@@ -475,7 +471,9 @@ impl Inner {
     /// acknowledged yet) (state lock held). A holder whose link is down at
     /// this instant still counts while it is believed up: a link that drops
     /// and is redialed within a beat is not a machine that went away, and
-    /// the failure detector (or a goodbye) says when one has.
+    /// the failure detector (or a goodbye) says when one has. A machine still
+    /// making its copy, or settling changes of its own, is not one, and is
+    /// not waited for.
     fn copies_at(&self, st: &State, pos: Pos) -> (usize, usize, usize) {
         let layout = self.layout_locked(st);
         let want = layout.replicas.len().max(1);
@@ -488,10 +486,12 @@ impl Inner {
             if let Some(p) = st.peers.get(r)
                 && !p.last_health.is_down()
             {
-                if p.acked >= pos {
+                if self.peer_holds(st, p, p.acked, pos) {
                     copies += 1;
                     possible += 1;
-                } else if p.missed_acks < 2
+                } else if !st.copy.lost_log
+                    && p.settled()
+                    && p.missed_acks < 2
                     && p.ack_rtt_ms
                         .is_none_or(|ms| ms * 2.0 < self.cfg.ack_wait.as_millis() as f64)
                 {
@@ -818,6 +818,23 @@ impl Inner {
             remap.insert(meta.version.clone(), h.version.clone());
             return Outcome::Merged;
         }
+        // A remote divergent-tail replay after a lost log can return a version
+        // the owner already holds and deleted; match `offer_unseen` and keep
+        // the delete (a key left headless with no delete marker is still
+        // restored). Skip this when draining our own outbox (`link.is_none()`),
+        // where `self.store` already contains locally spooled versions and
+        // local or incoming delete markers.
+        if link.is_some()
+            && head.is_none()
+            && matches!(cond, Condition::None)
+            && self.store.versions(&op.key).await.is_ok_and(|vs| {
+                vs.first()
+                    .is_some_and(|v| v.deleted && v.version > meta.version)
+                    && vs.iter().any(|v| !v.deleted && v.version == meta.version)
+            })
+        {
+            return Outcome::Kept;
+        }
         let Some(body) = body else {
             // The head had this content when we looked, and changed since.
             return Outcome::Failed {
@@ -921,7 +938,30 @@ impl Inner {
                     },
                 }
             }
-            Resolution::Copy(ckey) => {
+            Resolution::Copy(mut ckey) => {
+                // The copy may be there already: the writer did not hear the
+                // answer and asks again. Another one of the same second gets
+                // a name of its own.
+                let mut ts_ms = op.ts_ms;
+                loop {
+                    match self.store.head(&ckey).await {
+                        Ok(None) => break,
+                        Ok(Some(h)) if h.etag == meta.etag => {
+                            remap.insert(meta.version.clone(), head.version.clone());
+                            let pos = self.st.lock().await.log.tail();
+                            return Outcome::Copy { key: h.key, pos };
+                        }
+                        Ok(Some(_)) => {
+                            ts_ms += 1000;
+                            ckey = crate::feed::conflict_path(&op.key, &op.name, ts_ms);
+                        }
+                        Err(e) => {
+                            return Outcome::Failed {
+                                message: e.to_string(),
+                            };
+                        }
+                    }
+                }
                 match self.put_in_turn(&turn, &ckey, body, Condition::None).await {
                     Ok(Wrote::Moved(_)) => Outcome::Failed {
                         message: NOT_OWNER.into(),
@@ -1439,7 +1479,9 @@ impl Inner {
         }
     }
 
-    /// Hands the outbox to the owner once this machine is caught up with it.
+    /// Hands the outbox to the owner once this machine is caught up with it:
+    /// a full copy still under way may yet find that the owner has the change,
+    /// or what it follows.
     pub(super) async fn submit_outbox(self: &Arc<Self>) {
         self.forget_lost_changes().await;
         if self.drain_own_outbox().await {
@@ -1461,7 +1503,7 @@ impl Inner {
                     .take(200)
                     .cloned()
                     .collect::<Vec<_>>(),
-                client || st.log.tail() >= owner_tail,
+                client || (self.copy_complete(&st) && st.log.tail() >= owner_tail),
             )
         };
         if !caught_up {
@@ -1562,24 +1604,29 @@ impl Inner {
         if outcomes.len() != n {
             return Err(Error::Backend("short answer".into()));
         }
-        let mut done = vec![];
-        let mut st = self.st.lock().await;
         for (op, o) in ops.iter().zip(outcomes) {
             tracing::debug!(key = %op.key, outcome = ?std::mem::discriminant(&o), detail = ?o, "replica: owner took a change");
             if let Outcome::Failed { message } = &o {
                 tracing::warn!(key = %op.key, %message, "replica: the owner could not take a change yet");
                 continue;
             }
+            // An applied change comes back in the log. After any other answer
+            // the owner's version is not this one, and the change stays in
+            // the outbox (and counts as waiting) until that version is here.
+            // The owner answers the same when it is asked again.
+            if !matches!(o, Outcome::Applied { .. } | Outcome::Deleted { .. })
+                && let Err(e) = self.take_owners_version(owner, op).await
+            {
+                tracing::warn!(key = %op.key, error = %e, "replica: could not take the owner's version yet");
+                continue;
+            }
+            let mut st = self.st.lock().await;
             st.outbox.remove(&op.id)?;
             if let (Outcome::Applied { meta: new, .. }, Some(old)) = (&o, &op.meta) {
                 st.outbox.rebase(&old.version, &new.version)?;
             }
-            done.push(op.clone());
-        }
-        drop(st);
-        for op in done {
-            if let (Some(m), Src::Spool { key, version }) = (&op.meta, &op.src) {
-                let _ = m;
+            drop(st);
+            if let (Some(_), Src::Spool { key, version }) = (&op.meta, &op.src) {
                 let _ = self.spool.purge_version(key, version).await;
             }
         }
@@ -1776,14 +1823,20 @@ mod tests {
     /// A link to a laptop that answers every request with `heads`. The
     /// second value is the laptop's end.
     fn laptop_link(chan: Chan, heads: Vec<ObjectMeta>) -> (Arc<Link>, Arc<Link>) {
-        let answer: Handler = Arc::new(move |link, frame, _| {
-            let items = heads.clone();
-            Box::pin(async move {
-                let at = Pos { epoch: 2, seq: 1 };
-                let done = true;
-                link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[]);
-            })
-        });
+        laptop_link_with(
+            chan,
+            Arc::new(move |link, frame, _| {
+                let items = heads.clone();
+                Box::pin(async move {
+                    let at = Pos { epoch: 2, seq: 1 };
+                    let done = true;
+                    link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[]);
+                })
+            }),
+        )
+    }
+
+    fn laptop_link_with(chan: Chan, answer: Handler) -> (Arc<Link>, Arc<Link>) {
         let (a, b) = tokio::io::duplex(1 << 16);
         let end = |stream, peer: &str, initiated| {
             Link::spawn(
@@ -2255,5 +2308,485 @@ mod tests {
                 assert_eq!(tail(&node).await, Pos { epoch: 1, seq: 1 });
             }
         }
+    }
+
+    fn use_for_data(node: &ReplicaNode, link: &Arc<Link>) {
+        let data = PeerLinks {
+            ctl: None,
+            data: Some(link.clone()),
+        };
+        let mut links = node.inner.links.lock().unwrap();
+        links.insert("laptop".into(), data);
+    }
+
+    /// The laptop owns the volume and deletes `a` in era 2, as this machine's
+    /// log says. Returns the version that was deleted.
+    async fn deleted_by_laptop(node: &ReplicaNode) -> ObjectMeta {
+        // Empty: a full copy has no bytes to ask for.
+        let a = put(node, "a", b"").await;
+        laptop_takes_over(node).await;
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        let rec = RecordW {
+            pos: Pos { epoch: 2, seq: 1 },
+            op: Op::Delete {
+                key: "a".into(),
+                version: FsBackend::new_version(),
+                prev: Some(a.clone()),
+            },
+            at_ms: crate::now_ms(),
+            body: None,
+        };
+        let applied = rec.pos;
+        let m = node.inner.handle_append(&link, 2, vec![rec], vec![]).await;
+        assert_eq!(m, Msg::Ack { applied });
+        a
+    }
+
+    /// The laptop starts era 3 without the delete, and its full copy arrives
+    /// before word of the era: the copy waits, and the delete is handed over.
+    #[tokio::test]
+    async fn a_snapshot_waits_for_the_era_it_belongs_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let a = deleted_by_laptop(&node).await;
+        let (link, _laptop) = laptop_link(Chan::Data, vec![a.clone()]);
+        use_for_data(&node, &link);
+        let had = Pos { epoch: 2, seq: 1 };
+        let at = Pos { epoch: 3, seq: 0 };
+        let m = node.inner.handle_snapshot(&link, at).await;
+        assert_eq!(m, Msg::Behind { applied: had });
+        // Nor one from before the delete, which says nothing of an era.
+        let m = node.inner.handle_snapshot(&link, Pos { epoch: 1, seq: 1 });
+        assert_eq!(m.await, Msg::Behind { applied: had });
+        {
+            let st = node.inner.st.lock().await;
+            assert!(st.log.has(had) && node.inner.copy_complete(&st));
+        }
+        assert_eq!(node.inner.store.head("a").await.unwrap(), None);
+
+        takes_over_at(&node, "laptop", Pos { epoch: 1, seq: 1 }).await;
+        let m = node.inner.handle_snapshot(&link, at).await;
+        assert_eq!(m, Msg::Ack { applied: at });
+        let st = node.inner.st.lock().await;
+        let [p] = st.outbox.items() else {
+            panic!("one change waits: {:?}", st.outbox.items());
+        };
+        assert_eq!((p.key.as_str(), &p.meta), ("a", &None));
+        assert_eq!(p.base, Some(a.version));
+        assert_eq!(st.log.tail(), at);
+    }
+
+    /// Era 3 begins while the files are being compared: the records it leaves
+    /// behind are still in the log to be handed over.
+    #[tokio::test]
+    async fn a_snapshot_does_not_outlive_the_era_it_began_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let a = deleted_by_laptop(&node).await;
+        let (n, heads) = (node.clone(), vec![a.clone()]);
+        let (link, _laptop) = laptop_link_with(
+            Chan::Data,
+            Arc::new(move |link, frame, _| {
+                let (node, items) = (n.clone(), heads.clone());
+                Box::pin(async move {
+                    takes_over_at(&node, "laptop", Pos { epoch: 1, seq: 1 }).await;
+                    let at = Pos { epoch: 3, seq: 0 };
+                    let done = true;
+                    link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[]);
+                })
+            }),
+        );
+        use_for_data(&node, &link);
+        let had = Pos { epoch: 2, seq: 1 };
+        let m = node.inner.handle_snapshot(&link, had).await;
+        assert!(matches!(m, Msg::Error { .. }), "{m:?}");
+        {
+            let st = node.inner.st.lock().await;
+            assert!(st.log.has(had) && !node.inner.copy_complete(&st));
+        }
+        node.inner.reconcile_eras().await;
+        let st = node.inner.st.lock().await;
+        let [p] = st.outbox.items() else {
+            panic!("one change waits: {:?}", st.outbox.items());
+        };
+        assert_eq!((p.key.as_str(), &p.meta), ("a", &None));
+        assert_eq!(p.base, Some(a.version));
+    }
+
+    async fn try_open(dir: &std::path::Path) -> Result<ReplicaNode> {
+        let (transport, _) = SimNet::new().join("studio");
+        ReplicaNode::open(
+            Config::fast(),
+            "studio",
+            "studio",
+            dir,
+            FsBackend::new(dir.join("data")),
+            Arc::new(transport),
+            vec![],
+        )
+        .await
+    }
+
+    fn damage_log(dir: &std::path::Path, gone: bool) {
+        let log = dir.join("replica/oplog.jsonl");
+        if gone {
+            std::fs::remove_file(&log).unwrap();
+        } else {
+            let mut bytes = std::fs::read(&log).unwrap();
+            bytes.extend_from_slice(b"{\"pos\":{\"ep");
+            std::fs::write(&log, bytes).unwrap();
+        }
+    }
+
+    /// A solo owner whose log was cut short or removed cannot order writes in
+    /// the old era: its first write starts a new era before writing, reuses
+    /// that era across retries, and commits at `(epoch + 1, 1)`.
+    #[tokio::test]
+    async fn a_lost_log_owner_starts_a_new_era_before_writing() {
+        for gone in [false, true] {
+            for delete in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let node = open(dir.path()).await;
+                put(&node, "a", b"a").await;
+                put(&node, "b", b"b").await;
+                drop(node);
+                damage_log(dir.path(), gone);
+
+                let base = if gone {
+                    Pos { epoch: 1, seq: 0 }
+                } else {
+                    Pos { epoch: 1, seq: 2 }
+                };
+                let node = open(dir.path()).await;
+                {
+                    let st = node.inner.st.lock().await;
+                    assert_eq!((st.eras.epoch(), st.log.tail()), (1, base));
+                    assert!(st.copy.lost_log && st.copy.restart.is_none());
+                    assert!(!node.inner.orders_writes(&st));
+                }
+                let in_the_way = node.inner.dir.join("oplog.tmp");
+                std::fs::create_dir(&in_the_way).unwrap();
+                let do_write = async || {
+                    if delete {
+                        node.inner.owner_delete("b", Condition::None).await
+                    } else {
+                        node.inner
+                            .owner_put("c", Body::Bytes(b"c".to_vec()), Condition::None)
+                            .await
+                            .map(|(_, pos)| pos)
+                    }
+                };
+                for _ in 0..2 {
+                    do_write().await.unwrap_err();
+                    let st = node.inner.st.lock().await;
+                    assert_eq!((st.eras.epoch(), st.log.tail()), (2, base));
+                    assert!(st.copy.lost_log && st.copy.restart == Some(2));
+                }
+                std::fs::remove_dir(&in_the_way).unwrap();
+                let pos = do_write().await.unwrap();
+                let floor = Pos { epoch: 2, seq: 0 };
+                let want = Pos { epoch: 2, seq: 1 };
+                assert_eq!(pos, want);
+                let st = node.inner.st.lock().await;
+                assert_eq!((st.eras.epoch(), st.eras.current().base), (2, base));
+                assert_eq!((st.log.floor(), st.log.tail()), (floor, want));
+                assert!(!st.copy.lost_log && st.copy.restart.is_none());
+                assert!(node.inner.orders_writes(&st));
+                drop(st);
+                if delete {
+                    assert!(node.inner.store.head("b").await.unwrap().is_none());
+                } else {
+                    assert!(node.inner.store.head("c").await.unwrap().is_some());
+                }
+            }
+        }
+    }
+
+    /// Startup intent recovery on an owner with a lost log starts the new era
+    /// before committing, and keeps the intent until the new log succeeds.
+    #[tokio::test]
+    async fn a_lost_log_owner_starts_a_new_era_before_recovering_intent() {
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            put(&node, "a", b"a").await;
+            put(&node, "b", b"b").await;
+            unfinished_write(&node, &[("c", None)]).await;
+            node.inner
+                .store
+                .put("c", b"c".to_vec(), Condition::None)
+                .await
+                .unwrap();
+            drop(node);
+            damage_log(dir.path(), gone);
+
+            let base = if gone {
+                Pos { epoch: 1, seq: 0 }
+            } else {
+                Pos { epoch: 1, seq: 2 }
+            };
+            let in_the_way = dir.path().join("replica/oplog.tmp");
+            std::fs::create_dir(&in_the_way).unwrap();
+            for _ in 0..2 {
+                try_open(dir.path()).await.unwrap_err();
+                assert!(dir.path().join("replica/intent.json").exists());
+            }
+            std::fs::remove_dir(&in_the_way).unwrap();
+
+            let node = open(dir.path()).await;
+            let floor = Pos { epoch: 2, seq: 0 };
+            let want = Pos { epoch: 2, seq: 1 };
+            let st = node.inner.st.lock().await;
+            assert_eq!((st.eras.epoch(), st.eras.current().base), (2, base));
+            assert_eq!((st.log.floor(), st.log.tail()), (floor, want));
+            assert!(!st.copy.lost_log && st.copy.restart.is_none());
+            assert!(st.outbox.is_empty());
+            assert!(!node.inner.intent_path().exists());
+            drop(st);
+            assert!(node.inner.store.head("c").await.unwrap().is_some());
+        }
+    }
+
+    /// Startup adoption of unlogged changes on an owner with a lost log starts
+    /// the new era before committing them, without minting another era on retry.
+    #[tokio::test]
+    async fn a_lost_log_owner_starts_a_new_era_before_adopting_unlogged() {
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            put(&node, "a", b"a").await;
+            let base = if gone {
+                Pos { epoch: 1, seq: 0 }
+            } else {
+                Pos { epoch: 1, seq: 1 }
+            };
+            super::super::migrate::save_snap(&node.inner.dir, &node.inner.store, base)
+                .await
+                .unwrap();
+            node.inner
+                .store
+                .put("b", b"b".to_vec(), Condition::None)
+                .await
+                .unwrap();
+            drop(node);
+            damage_log(dir.path(), gone);
+
+            let in_the_way = dir.path().join("replica/oplog.tmp");
+            std::fs::create_dir(&in_the_way).unwrap();
+            for _ in 0..2 {
+                try_open(dir.path()).await.unwrap_err();
+            }
+            std::fs::remove_dir(&in_the_way).unwrap();
+
+            let node = open(dir.path()).await;
+            let floor = Pos { epoch: 2, seq: 0 };
+            let want = Pos { epoch: 2, seq: 1 };
+            let st = node.inner.st.lock().await;
+            assert_eq!((st.eras.epoch(), st.eras.current().base), (2, base));
+            assert_eq!((st.log.floor(), st.log.tail()), (floor, want));
+            assert!(!st.copy.lost_log && st.copy.restart.is_none());
+            assert!(st.outbox.is_empty());
+            drop(st);
+            assert!(node.inner.store.head("b").await.unwrap().is_some());
+        }
+    }
+
+    /// An append from a newer era does not report the log tail of a volume left
+    /// behind while `stale_log` is still set.
+    #[tokio::test]
+    async fn an_append_from_a_later_era_hides_a_stale_log_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        put(&node, "a", b"a").await;
+        laptop_takes_over(&node).await;
+        node.inner.st.lock().await.copy.stale_log = true;
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        let m = node.inner.handle_append(&link, 3, vec![], vec![]).await;
+        assert_eq!(m, Msg::Behind { applied: Pos::ZERO });
+    }
+
+    /// Sets up `studio` (owner in era 1) and `laptop` (follower in era 1) with
+    /// `a` replicated at `(1, 1)`. Returns both nodes, `a`'s initial metadata,
+    /// a control link whose peer is `laptop`, and one whose peer is `studio`.
+    async fn pair_with_initial_file(
+        studio_dir: &std::path::Path,
+        laptop_dir: &std::path::Path,
+    ) -> (ReplicaNode, ReplicaNode, ObjectMeta, Arc<Link>, Arc<Link>) {
+        let studio = open(studio_dir).await;
+        let initial = put(&studio, "a", b"initial").await;
+        let (transport, _) = SimNet::new().join("laptop");
+        let laptop = ReplicaNode::open(
+            Config::fast(),
+            "laptop",
+            "laptop",
+            laptop_dir,
+            FsBackend::new(laptop_dir.join("data")),
+            Arc::new(transport),
+            vec![],
+        )
+        .await
+        .unwrap();
+        {
+            let mut st = laptop.inner.st.lock().await;
+            st.eras.recs[0].owner = "studio".into();
+            super::super::node::save_eras(&laptop.inner.dir, &st.eras).unwrap();
+        }
+        let (from_laptop, from_studio) = laptop_link(Chan::Control, vec![]);
+        let rec = RecordW {
+            pos: Pos { epoch: 1, seq: 1 },
+            op: Op::Put {
+                meta: initial.clone(),
+                prev: None,
+            },
+            at_ms: crate::now_ms(),
+            body: Some((0, 7)),
+        };
+        let ack = laptop
+            .inner
+            .handle_append(&from_studio, 1, vec![rec], b"initial".to_vec())
+            .await;
+        assert_eq!(
+            ack,
+            Msg::Ack {
+                applied: Pos { epoch: 1, seq: 1 }
+            }
+        );
+        (studio, laptop, initial, from_laptop, from_studio)
+    }
+
+    /// Draining a new owner's own outbox after an offline put and delete logs
+    /// the delete in era 2 so the returning former owner converges to deleted
+    /// instead of keeping its old version forever.
+    #[tokio::test]
+    async fn draining_own_outbox_logs_delete_after_offline_put() {
+        let studio_dir = tempfile::tempdir().unwrap();
+        let laptop_dir = tempfile::tempdir().unwrap();
+        let (studio, laptop, _initial, from_laptop, _from_studio) =
+            pair_with_initial_file(studio_dir.path(), laptop_dir.path()).await;
+        laptop
+            .inner
+            .save_pending_put("a", Body::Bytes(b"offline".to_vec()))
+            .await
+            .unwrap();
+        laptop.inner.save_pending_delete("a").await.unwrap();
+        assert_eq!(laptop.inner.store.head("a").await.unwrap(), None);
+        assert_eq!(laptop.inner.st.lock().await.outbox.len(), 2);
+
+        takes_over(&laptop, "laptop").await;
+        assert!(laptop.inner.drain_own_outbox().await);
+        assert!(laptop.inner.st.lock().await.outbox.is_empty());
+        assert_eq!(laptop.inner.store.head("a").await.unwrap(), None);
+
+        let era2: Vec<Record> = {
+            let st = laptop.inner.st.lock().await;
+            assert_eq!(st.log.tail(), Pos { epoch: 2, seq: 2 });
+            st.log.range(Pos { epoch: 2, seq: 0 }, st.log.tail())
+        };
+        assert!(
+            matches!(
+                era2.last().map(|r| &r.op),
+                Some(Op::Delete { key, .. }) if key == "a"
+            ),
+            "expected era 2 delete, got {era2:?}"
+        );
+
+        let mut data = Vec::new();
+        let mut recs = Vec::with_capacity(era2.len());
+        for r in era2 {
+            let body = match &r.op {
+                Op::Put { meta, .. } => {
+                    let bytes = laptop
+                        .inner
+                        .store
+                        .get(&meta.key, Some(&meta.version))
+                        .await
+                        .unwrap()
+                        .0;
+                    let off = data.len() as u64;
+                    data.extend_from_slice(&bytes);
+                    Some((off, bytes.len() as u64))
+                }
+                Op::Delete { .. } => None,
+            };
+            recs.push(RecordW {
+                pos: r.pos,
+                op: r.op,
+                at_ms: r.at_ms,
+                body,
+            });
+        }
+        takes_over_at(&studio, "laptop", Pos { epoch: 1, seq: 1 }).await;
+        let ack = studio
+            .inner
+            .handle_append(&from_laptop, 2, recs, data)
+            .await;
+        assert_eq!(
+            ack,
+            Msg::Ack {
+                applied: Pos { epoch: 2, seq: 2 }
+            }
+        );
+        assert_eq!(studio.inner.store.head("a").await.unwrap(), None);
+    }
+
+    /// Draining a new owner's own outbox after an offline put is overlaid by an
+    /// incoming delete from the former owner still applies the offline put
+    /// instead of silently dropping it.
+    #[tokio::test]
+    async fn draining_own_outbox_applies_offline_put_after_incoming_delete() {
+        let studio_dir = tempfile::tempdir().unwrap();
+        let laptop_dir = tempfile::tempdir().unwrap();
+        let (_studio, laptop, initial, _from_laptop, from_studio) =
+            pair_with_initial_file(studio_dir.path(), laptop_dir.path()).await;
+        laptop
+            .inner
+            .save_pending_put("a", Body::Bytes(b"offline".to_vec()))
+            .await
+            .unwrap();
+        let del = RecordW {
+            pos: Pos { epoch: 1, seq: 2 },
+            op: Op::Delete {
+                key: "a".into(),
+                version: FsBackend::new_version(),
+                prev: Some(initial),
+            },
+            at_ms: crate::now_ms(),
+            body: None,
+        };
+        let ack = laptop
+            .inner
+            .handle_append(&from_studio, 1, vec![del], vec![])
+            .await;
+        assert_eq!(
+            ack,
+            Msg::Ack {
+                applied: Pos { epoch: 1, seq: 2 }
+            }
+        );
+        assert_eq!(laptop.inner.store.head("a").await.unwrap(), None);
+        assert!(laptop.inner.store.versions("a").await.unwrap()[0].deleted);
+        assert_eq!(laptop.inner.st.lock().await.outbox.len(), 1);
+
+        takes_over(&laptop, "laptop").await;
+        assert!(laptop.inner.drain_own_outbox().await);
+        assert!(laptop.inner.st.lock().await.outbox.is_empty());
+        assert_eq!(
+            laptop.inner.store.get("a", None).await.unwrap().0,
+            b"offline"
+        );
+        let st = laptop.inner.st.lock().await;
+        let want = Pos { epoch: 2, seq: 1 };
+        assert_eq!(st.log.tail(), want);
+        let era2 = st.log.range(Pos { epoch: 2, seq: 0 }, want);
+        assert!(
+            matches!(
+                era2.as_slice(),
+                [Record {
+                    op: Op::Put { meta, .. },
+                    ..
+                }] if meta.key == "a"
+            ),
+            "expected era 2 put, got {era2:?}"
+        );
     }
 }

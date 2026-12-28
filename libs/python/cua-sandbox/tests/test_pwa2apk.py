@@ -14,12 +14,14 @@ from types import SimpleNamespace
 
 import pytest
 from cua_sandbox._paths import cua_home
-from cua_sandbox.builder import pwa2apk
+from cua_sandbox.builder import cache, pwa2apk
+from cua_sandbox.image import Image
 from cua_sandbox.runtime._twa_manifest import UnsafeManifestError
 
 URL = "https://todo.example.com/manifest.json"
 PASSWORD = "s3cr#t \\pa:ss=!\nstoreFile=/evil"
 FINGERPRINT = "AB:CD:EF"
+WRAPPER = "template/gradle/wrapper/gradle-wrapper.properties"
 
 NODE = shutil.which("node")
 needs_node = pytest.mark.skipif(
@@ -66,6 +68,8 @@ def upstream(tmp_path, monkeypatch):
     git(repo, "config", "uploadpack.allowAnySHA1InWant", "true")
     index = repo / "src" / "index.js"
     index.write_text("reviewed\n")
+    (repo / WRAPPER).parent.mkdir(parents=True)
+    (repo / WRAPPER).write_text("distributionUrl=x\n")
     git(repo, "add", ".")
     git(repo, "commit", "--quiet", "-m", "one")
     commit = git(repo, "rev-parse", "HEAD")
@@ -122,6 +126,114 @@ def test_the_repository_of_a_git_hook_is_left_alone(upstream, monkeypatch, tmp_p
     monkeypatch.delenv("GIT_WORK_TREE")
     assert git(upstream, "rev-parse", "HEAD") == before
     assert (upstream / "src" / "index.js").read_text() == "not reviewed\n"
+
+
+# -- the pinned source in Image.to_cloud_init ----------------------------------
+
+needs_bash = pytest.mark.skipif(
+    os.name != "posix" or not shutil.which("bash"), reason="no POSIX shell"
+)
+
+
+def run_cloud_init(tmp_path: Path, before: str = "true") -> tuple[int, str, list[str]]:
+    """Run the script with a node and an adb that only record their arguments."""
+    bin_dir, tmp, log = tmp_path / "bin", tmp_path / "tmp", tmp_path / "log"
+    bin_dir.mkdir()
+    tmp.mkdir()
+    log.write_text("")
+    for name in ("node", "adb"):
+        tool = bin_dir / name
+        tool.write_text(f'#!/bin/sh\necho {name} "$@" >> "$TEST_LOG"\n')
+        tool.chmod(0o755)
+    env = {**os.environ, "TMPDIR": str(tmp), "TEST_LOG": str(log)}
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+    script = Image.android().run(before).pwa_install(URL).to_cloud_init()
+    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
+    return result.returncode, result.stderr, log.read_text().splitlines()
+
+
+def test_cloud_init_names_the_pinned_commit():
+    script = Image.android().pwa_install(URL).to_cloud_init()
+    commit = pwa2apk.PWA2APK_COMMIT
+    lines = script.splitlines()
+    fetch = next(line for line in lines if " fetch " in line)
+    assert fetch.endswith(f" {pwa2apk.PWA2APK_REPO} {commit}")
+    order = [
+        lines.index(fetch),
+        lines.index(f'git -C "$pwa2apk" checkout --quiet --detach {commit}'),
+        lines.index(f'if [ "$(git -C "$pwa2apk" rev-parse HEAD)" != {commit} ]; then'),
+        next(i for i, line in enumerate(lines) if line.startswith("node ")),
+    ]
+    assert order == sorted(order)
+    assert "git clone" not in script
+    # A fixed path in /tmp could hold a checkout that another user put there.
+    assert "mktemp -d" in script and "/tmp/pwa2apk/" not in script
+
+
+@needs_bash
+def test_cloud_init_runs_the_pinned_commit_not_the_branch(upstream, tmp_path):
+    code, stderr, calls = run_cloud_init(tmp_path)
+    assert code == 0, stderr
+    (checkout,) = (tmp_path / "tmp").iterdir()
+    assert git(checkout, "rev-parse", "HEAD") == pwa2apk.PWA2APK_COMMIT
+    assert (checkout / "src" / "index.js").read_text() == "reviewed\n"
+    assert stat.S_IMODE(checkout.stat().st_mode) == 0o700
+    wrapper = (checkout / WRAPPER).read_text().splitlines()
+    assert "distributionUrl=x" in wrapper
+    assert f"distributionSha256Sum={pwa2apk.GRADLE_SHA256}" in wrapper
+    apk = calls[1].removeprefix("adb install ")
+    assert calls[0].startswith("node ") and calls[0].endswith(f"/src/cli.js {URL} --output {apk}")
+
+
+@needs_bash
+@pytest.mark.parametrize("before", ["true", "set +e"])
+def test_cloud_init_runs_nothing_when_the_commit_cannot_be_fetched(
+    upstream, tmp_path, monkeypatch, before
+):
+    monkeypatch.setattr(pwa2apk, "PWA2APK_COMMIT", "0" * 40)
+    code, _, calls = run_cloud_init(tmp_path, before)
+    assert code != 0
+    assert calls == []
+
+
+@needs_bash
+def test_cloud_init_refuses_a_different_commit(upstream, tmp_path):
+    # A git that checks out the right commit but reports another HEAD.
+    lie = f'git() {{ case "$*" in *rev-parse*) echo {"f" * 40};; *) command git "$@";; esac; }}'
+    code, stderr, calls = run_cloud_init(tmp_path, lie)
+    assert code == 1
+    assert "not at the pinned commit" in stderr
+    assert calls == []
+
+
+def test_a_new_pin_changes_the_layer_and_the_cache_key(tmp_path, monkeypatch):
+    base = tmp_path / "base.qcow2"
+    base.write_text("base")
+
+    def key(image):
+        return cache.cache_key(cache.cache_inputs(image, base, disk_format="qcow2", arch="x86_64"))
+
+    def layer(image):
+        return image.to_dict()["layers"][0]
+
+    old = Image.android().pwa_install(URL)
+    twa = Image.android().pwa_install(URL, builder="bubblewrap")
+    assert layer(old)["pwa2apk_commit"] == pwa2apk.PWA2APK_COMMIT
+    assert "pwa2apk_commit" not in layer(twa)
+    assert key(Image.from_dict(old.to_dict())) == key(old)
+
+    monkeypatch.setattr(pwa2apk, "PWA2APK_COMMIT", "a" * 40)
+    new = Image.android().pwa_install(URL)
+    assert key(new) != key(old)
+    assert key(Image.android().pwa_install(URL, builder="bubblewrap")) == key(twa)
+    # A saved image is built with the pinned commit, whatever commit it names.
+    saved = old.to_dict()
+    assert key(Image.from_dict(saved)) == key(new)
+    assert layer(Image.from_dict(saved))["pwa2apk_commit"] == "a" * 40
+    assert Image.from_dict(saved).to_cloud_init() == new.to_cloud_init()
+    del saved["layers"][0]["pwa2apk_commit"], saved["layers"][0]["builder"]
+    assert layer(Image.from_dict(saved))["pwa2apk_commit"] == "a" * 40
+    assert "pwa2apk_commit" not in saved["layers"][0]
 
 
 # -- the build -----------------------------------------------------------------

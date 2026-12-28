@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.54](https://github.com/trycua/cua/compare/bench-v0.4.53...bench-v0.4.54) (2026-12-28)
+
+
+### Bug Fixes
+
+* **images:** remove the deprecated XFCE and Kasm images ([#10828](https://github.com/trycua/cua/issues/10828)) ([13837dd](https://github.com/trycua/cua/commit/13837dd7cf86d8e242e9f80d66132dd913effdec))
+
 ## [0.4.53](https://github.com/trycua/cua/compare/bench-v0.4.52...bench-v0.4.53) (2026-12-28)
 
 

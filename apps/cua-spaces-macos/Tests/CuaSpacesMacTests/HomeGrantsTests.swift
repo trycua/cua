@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 @testable import CuaSpacesMacKit
+import Darwin
 import Foundation
 import Testing
 
@@ -48,6 +49,70 @@ struct HomeGrantsTests {
         let m = try #require(try read(home)["local:home-m"] as? [String: Any])
         #expect(m["list_all"] as? Bool == true)
         #expect(m["mentions"] as? [String] == ["ci", "local:ci", "studio"])
+    }
+
+    @Test func losesNoGrantWhenSeveralWritersWriteAtOnce() throws {
+        let home = temp()
+        defer { try? FileManager.default.removeItem(at: home) }
+        // Each write opens the lock file itself, so threads exclude each other as two apps do.
+        DispatchQueue.concurrentPerform(iterations: 40) { i in
+            do { try HomeGrants.write(home: home, space: "local:shared", HomeGrants(mentions: ["s-\(i)"])) } catch { Issue.record(error) }
+        }
+        let m = try #require(try read(home)["local:shared"] as? [String: Any])
+        #expect((m["mentions"] as? [String])?.count == 40)
+        let left = try FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("agent-home").path)
+        #expect(left.sorted() == ["grants.json", "grants.json.lock"])
+    }
+
+    @Test func waitsForAnotherAppsLockAndClearsWhatACrashLeft() async throws {
+        let home = temp()
+        defer { try? FileManager.default.removeItem(at: home) }
+        try HomeGrants.write(home: home, space: "local:a", HomeGrants(listAll: true))
+        let file = home.appendingPathComponent("agent-home/grants.json")
+        try Data("part".utf8).write(to: URL(fileURLWithPath: file.path + ".tmp"))
+        let fd = open(file.path + ".lock", O_RDWR)
+        try #require(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
+        let write = Task { try await HomeGrants.save(home: home, space: "local:b", HomeGrants(listAll: true)) }
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(try read(home).keys.sorted() == ["local:a"])
+        close(fd)
+        try await write.value
+        #expect(try read(home).keys.sorted() == ["local:a", "local:b"])
+        #expect(!FileManager.default.fileExists(atPath: file.path + ".tmp"))
+    }
+
+    @Test func makesTheDirectoryAndItsFilesPrivateAlsoOnesThatWereNot() throws {
+        let home = temp()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let dir = home.appendingPathComponent("agent-home")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let files = ["grants.json", "grants.json.lock"].map { dir.appendingPathComponent($0).path }
+        for f in files { try Data("{}".utf8).write(to: URL(fileURLWithPath: f)) }
+        for f in files { try #require(chmod(f, 0o644) == 0) }
+        try #require(chmod(dir.path, 0o755) == 0)
+        try HomeGrants.write(home: home, space: "local:a", HomeGrants(listAll: true))
+        let modes = try ([dir.path] + files).map { try FileManager.default.attributesOfItem(atPath: $0)[.posixPermissions] as? Int }
+        #expect(modes == [0o700, 0o600, 0o600])
+    }
+
+    @Test(arguments: ["agent-home", "agent-home/grants.json", "agent-home/grants.json.lock"])
+    func refusesASymlink(_ name: String) throws {
+        let home = temp()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let link = home.appendingPathComponent(name), target = home.appendingPathComponent("target")
+        try FileManager.default.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if name == "agent-home" {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        } else {
+            try Data("untouched".utf8).write(to: target)
+        }
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        #expect(throws: (any Error).self) { try HomeGrants.write(home: home, space: "local:a", HomeGrants(listAll: true)) }
+        if name == "agent-home" {
+            #expect(try FileManager.default.contentsOfDirectory(atPath: target.path).isEmpty)
+        } else {
+            #expect(try String(contentsOf: target, encoding: .utf8) == "untouched")
+        }
     }
 
     @Test func usesCuaHomeElseDotCua() {

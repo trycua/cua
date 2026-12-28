@@ -227,90 +227,8 @@ fn harness_wpf_smoke() {
 #[ignore]
 fn harness_wpf_query_projects_structured_elements() {
     run_case(
-        native_readonly_case(
-            "wpf",
-            "query_projection",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, wid, driver| {
-            let response = driver.call(
-                "get_window_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "query": "btn-increment",
-                    "include_screenshot": false
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "query snapshot failed: {}",
-                response.text()
-            );
-            let total = response.structured()["total_element_count"]
-                .as_u64()
-                .expect("total_element_count");
-            let returned = response.structured()["returned_element_count"]
-                .as_u64()
-                .expect("returned_element_count");
-            let elements = response.structured()["elements"]
-                .as_array()
-                .expect("projected elements");
-            assert_eq!(returned as usize, elements.len());
-            assert!(
-                returned < total,
-                "query did not compact {returned}/{total} elements"
-            );
-            assert_eq!(
-                response.structured()["elements_complete"].as_bool(),
-                Some(true),
-                "query projection must preserve the complete underlying UIA snapshot"
-            );
-            let _ = element_token_by_id(&response, "btn-increment");
-
-            let bounded = driver.call(
-                "get_window_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "max_elements": 1,
-                    "include_screenshot": false
-                }),
-            );
-            assert!(
-                !bounded.is_error(),
-                "bounded snapshot failed: {}",
-                bounded.text()
-            );
-            assert_eq!(
-                bounded.structured()["elements_complete"].as_bool(),
-                Some(false),
-                "a bound that skips the WPF root's descendants must report an incomplete snapshot"
-            );
-
-            let shallow = driver.call(
-                "get_window_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "max_depth": 1,
-                    "include_screenshot": false
-                }),
-            );
-            assert!(
-                !shallow.is_error(),
-                "depth-bounded snapshot failed: {}",
-                shallow.text()
-            );
-            assert_eq!(
-                shallow.structured()["elements_complete"].as_bool(),
-                Some(false),
-                "a depth bound that skips WPF descendants must report an incomplete snapshot"
-            );
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
+        pointer::tree_case("wpf", "query_projection"),
+        pointer::query_projection,
     );
 }
 
@@ -318,33 +236,8 @@ fn harness_wpf_query_projects_structured_elements() {
 #[ignore]
 fn harness_wpf_stale_element_token_fails_closed() {
     run_case(
-        native_readonly_case(
-            "wpf",
-            "stale_element_token",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, wid, driver| {
-            let first = snapshot(driver, pid, wid);
-            let token = element_token_by_id(&first, "btn-increment");
-            let _newer = snapshot(driver, pid, wid);
-            let refused = driver.call(
-                "click",
-                serde_json::json!({"pid": pid as i64, "element_token": token}),
-            );
-            assert!(
-                refused.is_error(),
-                "stale token was accepted: {}",
-                refused.text()
-            );
-            assert_eq!(
-                refused.structured()["refusal"]["code"].as_str(),
-                Some("stale_element_token")
-            );
-            assert!(snapshot(driver, pid, wid).tree_text().contains("counter=0"));
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
+        pointer::tree_case("wpf", "stale_element_token"),
+        pointer::stale_element_token,
     );
 }
 

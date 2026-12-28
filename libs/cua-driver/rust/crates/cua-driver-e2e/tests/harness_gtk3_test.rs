@@ -309,45 +309,8 @@ fn harness_gtk3_rejects_exited_target_and_recovers_with_fresh_app() {
 #[ignore]
 fn harness_gtk3_query_projects_structured_elements() {
     run_case(
-        native_readonly_case(
-            "gtk3",
-            "query_projection",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, window_id, driver| {
-            let response = driver.call(
-                "get_window_state",
-                serde_json::json!({
-                    "pid": pid,
-                    "window_id": window_id,
-                    "query": "btn-increment",
-                    "include_screenshot": false
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "query snapshot failed: {}",
-                response.text()
-            );
-            let total = response.structured()["total_element_count"]
-                .as_u64()
-                .expect("total_element_count");
-            let returned = response.structured()["returned_element_count"]
-                .as_u64()
-                .expect("returned_element_count");
-            let elements = response.structured()["elements"]
-                .as_array()
-                .expect("projected elements");
-            assert_eq!(returned as usize, elements.len());
-            assert!(
-                returned < total,
-                "query did not compact {returned}/{total} elements"
-            );
-            let _ = element_token(&response, "btn-increment");
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
+        pointer::tree_case("gtk3", "query_projection"),
+        pointer::query_projection,
     );
 }
 
@@ -465,35 +428,8 @@ fn harness_gtk3_modified_click_preserves_selection() {
 #[ignore]
 fn harness_gtk3_stale_element_token_fails_closed() {
     run_case(
-        native_readonly_case(
-            "gtk3",
-            "stale_element_token",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, window_id, driver| {
-            let first = snapshot(driver, pid, window_id);
-            let token = element_token(&first, "btn-increment");
-            let _newer = snapshot(driver, pid, window_id);
-            let refused = driver.call(
-                "click",
-                serde_json::json!({"pid": pid, "element_token": token}),
-            );
-            assert!(
-                refused.is_error(),
-                "stale token was accepted: {}",
-                refused.text()
-            );
-            assert_eq!(
-                refused.structured()["refusal"]["code"].as_str(),
-                Some("stale_element_token")
-            );
-            assert!(snapshot(driver, pid, window_id)
-                .tree_text()
-                .contains("counter=0"));
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
+        pointer::tree_case("gtk3", "stale_element_token"),
+        pointer::stale_element_token,
     );
 }
 

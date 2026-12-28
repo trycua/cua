@@ -1034,78 +1034,8 @@ fn harness_appkit_first_snapshot_waits_for_a_launching_app() {
 #[ignore]
 fn harness_appkit_query_projects_structured_elements() {
     run_case(
-        native_readonly_case(
-            "appkit",
-            "query_projection",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, wid, driver| {
-            let response = driver.call(
-                "get_window_state",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "query": "btn-increment",
-                    "include_screenshot": false
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "query snapshot failed: {}",
-                response.text()
-            );
-            let total = response.structured()["total_element_count"]
-                .as_u64()
-                .expect("total_element_count");
-            let returned = response.structured()["returned_element_count"]
-                .as_u64()
-                .expect("returned_element_count");
-            let elements = response.structured()["elements"]
-                .as_array()
-                .expect("projected elements");
-            assert_eq!(returned as usize, elements.len());
-            assert!(
-                returned < total,
-                "query did not compact {returned}/{total} elements"
-            );
-            assert!(has_id(response.tree_text(), "btn-increment"));
-            let _ = element_token_by_id(&response, "btn-increment");
-            assert!(!response.text().contains("elements match query"));
-
-            let mut query = |query: &str| {
-                driver.call(
-                    "get_window_state",
-                    serde_json::json!({
-                        "pid": pid as i64,
-                        "window_id": wid,
-                        "query": query,
-                        "include_screenshot": false
-                    }),
-                )
-            };
-            // `|` separates alternatives: each one's row is kept.
-            let either = query("btn-increment|btn-reset");
-            assert!(!either.is_error(), "alternation read: {}", either.text());
-            assert!(
-                has_id(either.tree_text(), "btn-increment"),
-                "{}",
-                either.text()
-            );
-            assert!(has_id(either.tree_text(), "btn-reset"), "{}", either.text());
-
-            // A query that matches nothing says so in the text.
-            let none = query("no-such-control|nor-this-one");
-            assert!(!none.is_error(), "empty query read: {}", none.text());
-            assert!(
-                none.text()
-                    .contains("elements match query \"no-such-control|nor-this-one\""),
-                "{}",
-                none.text()
-            );
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
+        pointer::tree_case("appkit", "query_projection"),
+        pointer::query_projection,
     );
 }
 
@@ -1113,84 +1043,8 @@ fn harness_appkit_query_projects_structured_elements() {
 #[ignore]
 fn harness_appkit_stale_element_token_fails_closed() {
     run_case(
-        native_readonly_case(
-            "appkit",
-            "stale_element_token",
-            Targeting::Ax,
-            DriverRoute::AxRead,
-            vec![OracleKind::AxState],
-        ),
-        |pid, wid, driver| {
-            let first = snapshot_elements(driver, pid, wid);
-            assert!(first.tree_text().contains("counter=0"));
-            let token = element_token_by_id(&first, "btn-increment");
-            let index = element_index_by_id(first.tree_text(), "btn-increment").unwrap();
-            let newer = snapshot_elements(driver, pid, wid);
-            assert!(
-                !newer.is_error(),
-                "replacement read failed: {}",
-                newer.text()
-            );
-            assert_ne!(first.snapshot_id(), newer.snapshot_id());
-            let refused = driver.call(
-                "click",
-                serde_json::json!({"pid": pid as i64, "element_token": token}),
-            );
-            assert!(
-                refused.is_error(),
-                "stale token was accepted: {}",
-                refused.text()
-            );
-            assert_eq!(
-                refused.structured()["refusal"]["code"].as_str(),
-                Some("stale_element_token")
-            );
-            let refused_index = driver.call(
-                "click",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "element_token": first.element_token(index)
-                }),
-            );
-            assert!(
-                refused_index.is_error(),
-                "stale snapshot/index was accepted"
-            );
-            assert_eq!(
-                refused_index.structured()["refusal"]["code"].as_str(),
-                Some("stale_element_token")
-            );
-            let post = snapshot_elements(driver, pid, wid);
-            assert!(
-                post.tree_text().contains("counter=0"),
-                "stale targeting mutated counter"
-            );
-            let fresh_token = element_token_by_id(&post, "btn-increment");
-            let delivered = driver.call(
-                "click",
-                serde_json::json!({"pid": pid as i64, "element_token": fresh_token}),
-            );
-            assert!(
-                !delivered.is_error(),
-                "fresh recovery failed: {}",
-                delivered.text()
-            );
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                let recovered = snapshot_elements(driver, pid, wid);
-                if recovered.tree_text().contains("counter=1") {
-                    break;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "fresh recovery did not increment exactly once: {}",
-                    recovered.tree_text()
-                );
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Observation::delivered(vec![OracleKind::AxState], Evidence::default())
-        },
+        pointer::tree_case("appkit", "stale_element_token"),
+        pointer::stale_element_token,
     );
 }
 

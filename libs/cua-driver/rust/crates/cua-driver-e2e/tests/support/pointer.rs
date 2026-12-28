@@ -3,7 +3,16 @@
 
 //! The three native fixtures expose the same slider and a click counter.
 //! Resolve controls through each harness's own accessibility geometry.
-use cua_driver_testkit::{Driver, McpDriver, ToolResponse};
+#[cfg(target_os = "linux")]
+use super::element_token as token;
+#[cfg(not(target_os = "linux"))]
+use super::element_token_by_id as token;
+use cua_driver_testkit::{
+    e2e::{
+        native_readonly_case, CaseSpec, DriverRoute, Evidence, Observation, OracleKind, Targeting,
+    },
+    Driver, McpDriver, ToolResponse,
+};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
@@ -11,6 +20,121 @@ use super::pixels::Rect;
 
 pub fn snapshot(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
     driver.call("get_window_state", json!({"pid":pid,"window_id":window_id}))
+}
+
+pub fn tree_case(toolkit: &str, action: &str) -> CaseSpec {
+    native_readonly_case(
+        toolkit,
+        action,
+        Targeting::Ax,
+        DriverRoute::AxRead,
+        vec![OracleKind::AxState],
+    )
+}
+
+pub fn query_projection(pid: u32, window_id: u64, driver: &mut McpDriver) -> Observation {
+    let mut read = |field: &str, value: serde_json::Value| {
+        let mut args = json!({"pid":pid, "window_id":window_id, "include_screenshot":false});
+        args[field] = value;
+        let state = driver.call("get_window_state", args);
+        assert!(
+            !state.is_error(),
+            "snapshot with {field} failed: {}",
+            state.text()
+        );
+        state
+    };
+    let state = read("query", json!("btn-increment"));
+    let data = state.structured();
+    let total = data["total_element_count"].as_u64().unwrap();
+    let returned = data["returned_element_count"].as_u64().unwrap();
+    assert_eq!(
+        returned as usize,
+        data["elements"].as_array().unwrap().len()
+    );
+    assert!(
+        returned < total,
+        "query did not compact {returned}/{total} elements"
+    );
+    assert!(!token(&state, "btn-increment").is_empty());
+
+    #[cfg(windows)]
+    {
+        // Filtering keeps a complete UIA snapshot. Traversal limits do not.
+        assert_eq!(data["elements_complete"], true);
+        for limit in ["max_elements", "max_depth"] {
+            let bounded = read(limit, json!(1));
+            assert_eq!(
+                bounded.structured()["elements_complete"],
+                false,
+                "{limit} skipped descendants"
+            );
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use cua_driver_testkit::ax::has_id;
+        assert!(has_id(state.tree_text(), "btn-increment"));
+        assert!(!state.text().contains("elements match query"));
+        let either = read("query", json!("btn-increment|btn-reset"));
+        for id in ["btn-increment", "btn-reset"] {
+            assert!(has_id(either.tree_text(), id), "{}", either.text());
+        }
+        let none = read("query", json!("no-such-control|nor-this-one"));
+        assert!(
+            none.text()
+                .contains("elements match query \"no-such-control|nor-this-one\""),
+            "{}",
+            none.text()
+        );
+    }
+    Observation::delivered(vec![OracleKind::AxState], Evidence::default())
+}
+
+pub fn stale_element_token(pid: u32, window_id: u64, driver: &mut McpDriver) -> Observation {
+    let first = snapshot(driver, pid, window_id);
+    assert!(first.tree_text().contains("counter=0"));
+    let stale = token(&first, "btn-increment");
+    let newer = snapshot(driver, pid, window_id);
+    assert!(
+        !newer.is_error(),
+        "replacement read failed: {}",
+        newer.text()
+    );
+    assert_ne!(first.snapshot_id(), newer.snapshot_id());
+    for args in [
+        json!({"pid":pid, "element_token":stale}),
+        json!({"pid":pid, "window_id":window_id, "element_token":stale}),
+        json!({"pid":pid, "window_id":window_id, "element_token":stale, "hold":"down"}),
+    ] {
+        let refused = driver.call("click", args);
+        assert!(
+            refused.is_error(),
+            "stale token was accepted: {}",
+            refused.text()
+        );
+        assert_eq!(
+            refused.structured()["refusal"]["code"],
+            "stale_element_token"
+        );
+    }
+    let post = snapshot(driver, pid, window_id);
+    assert!(
+        post.tree_text().contains("counter=0"),
+        "stale targeting mutated counter"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let fresh = token(&post, "btn-increment");
+        let delivered = driver.call("click", json!({"pid":pid,"element_token":fresh}));
+        assert!(
+            !delivered.is_error(),
+            "fresh recovery failed: {}",
+            delivered.text()
+        );
+        wait(driver, pid, window_id, |tree| tree.contains("counter=1"));
+    }
+    Observation::delivered(vec![OracleKind::AxState], Evidence::default())
 }
 
 /// A peer can capture the same window at a different scale. It cannot use

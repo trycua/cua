@@ -74,6 +74,17 @@ def check_ocr_box(image_path: Union[str, Path]) -> Tuple[List[str], List[List[fl
     if isinstance(image_path, str):
         image_path = Path(image_path)
 
+    # OpenCV decodes images of up to 2**30 pixels; Pillow refuses such a small file
+    # that takes gigabytes of memory when it only reads the header.
+    try:
+        with Image.open(image_path):
+            pass
+    except Image.DecompressionBombError as e:
+        logger.error(f"Refusing to decode {image_path}: {e}")
+        return [], []
+    except OSError:
+        pass  # Missing, or a format that only OpenCV reads
+
     # Read image into memory
     image_cv = cv2.imread(str(image_path))
     if image_cv is None:

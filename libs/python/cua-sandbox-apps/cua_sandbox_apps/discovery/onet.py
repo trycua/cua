@@ -96,15 +96,19 @@ def write_jsonl(records: list[dict], path: Path) -> None:
 
 
 def read_jsonl(path: Path) -> list[dict]:
-    """Read all records from a JSONL file."""
+    """Read all records from a JSONL file, without the lines an interrupted run left half-written."""
     if not path.exists():
         return []
     records = []
     with open(path, encoding="utf-8") as f:
-        for line in f:
+        for number, line in enumerate(f, 1):
             line = line.strip()
-            if line:
+            if not line:
+                continue
+            try:
                 records.append(json.loads(line))
+            except json.JSONDecodeError as e:
+                logger.warning("Skipping line %d of %s: %s", number, path, e)
     return records
 
 

@@ -86,7 +86,11 @@ def _content_app(html_content: str | None = None, folder_path: str | None = None
 
 
 def _control_app(window: webview.Window, ready_event: threading.Event, token: str):
-    """``/rect`` and ``/eval``, only for callers that have ``token``."""
+    """``/rect`` and ``/eval``, only for callers that have ``token``.
+
+    Calls into the window block until the page answers, which can be never, so
+    they run in threads (pywebview allows that) and not on the server's loop.
+    """
 
     async def rect_handler(request: web.Request):
         try:
@@ -101,13 +105,13 @@ def _control_app(window: webview.Window, ready_event: threading.Event, token: st
         # Ensure window content is loaded
         if not ready_event.is_set():
             # give it a short chance to finish loading
-            ready_event.wait(timeout=2.0)
+            await asyncio.to_thread(ready_event.wait, 2.0)
         if not ready_event.is_set():
             return web.json_response({"error": "window_not_ready"}, status=409)
 
         # Safely embed selector into JS
         selector_js = json.dumps(selector)
-        origin = _client_origin(window) if space == "screen" else None
+        origin = await asyncio.to_thread(_client_origin, window) if space == "screen" else None
         if origin is not None:
             # The toolkit knows where the page's client area is on screen;
             # window.screenX/screenY are the frame's origin (decorations
@@ -147,8 +151,7 @@ def _control_app(window: webview.Window, ready_event: threading.Event, token: st
                 "})()"
             )
         try:
-            # Evaluate JS on the target window; this call is thread-safe in pywebview
-            result = window.evaluate_js(js)
+            result = await asyncio.to_thread(window.evaluate_js, js)
         except Exception as e:
             return web.json_response({"error": str(e)}, status=500)
         return web.json_response({"rect": result})
@@ -163,12 +166,12 @@ def _control_app(window: webview.Window, ready_event: threading.Event, token: st
             return web.json_response({"error": "javascript_required"}, status=400)
 
         if not ready_event.is_set():
-            ready_event.wait(timeout=2.0)
+            await asyncio.to_thread(ready_event.wait, 2.0)
         if not ready_event.is_set():
             return web.json_response({"error": "window_not_ready"}, status=409)
 
         try:
-            result = window.evaluate_js(code)
+            result = await asyncio.to_thread(window.evaluate_js, code)
         except Exception as e:
             return web.json_response({"error": str(e)}, status=500)
         return web.json_response({"result": result})

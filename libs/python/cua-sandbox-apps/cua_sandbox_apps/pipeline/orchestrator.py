@@ -114,6 +114,7 @@ async def run_orchestrator(
         limit: Max number of (app, os) pairs to process. None = all.
     """
     from .creator_agent import create_installer_from_entry
+    from .sandbox_tools import cleanup_all_sandboxes
 
     # Detect or filter OS types
     if os_filter:
@@ -194,7 +195,10 @@ async def run_orchestrator(
             return ok
 
     tasks = [_run_one(entry, os_type) for entry, os_type in work]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    try:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        await cleanup_all_sandboxes()
 
     for r in results:
         if r is True:

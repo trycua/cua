@@ -1089,7 +1089,7 @@ async fn cleanup_retries_a_failed_release_before_returning_the_button() {
 }
 
 #[tokio::test]
-async fn invalid_holds_send_no_input_and_an_idle_end_releases() {
+async fn invalid_holds_send_no_input() {
     let desk = os(Acts::default());
     let session = with_tools(&desk, &[Operation::Click]).session(Default::default());
     for (field, value) in [
@@ -1104,12 +1104,7 @@ async fn invalid_holds_send_no_input_and_an_idle_end_releases() {
         args[field] = value;
         assert_eq!(call(&session, "click", args).await.is_error, Some(true));
     }
-    assert!(button(&session, 2, "right", "down").await);
-    session.transition(
-        Some(crate::session::SessionEndReason::IdleTimeout),
-        Some(std::time::Duration::ZERO),
-    );
-    assert_eq!(steps(&desk), ["down right", "up right"]);
+    assert!(steps(&desk).is_empty());
 }
 
 #[tokio::test]

@@ -546,6 +546,49 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn end_session_idle_expiry_and_disconnect_all_release_the_transport_hold() {
+        use crate::engine::{act::tests::steps, observe::window::tests::Fake};
+        use serde_json::json;
+        let desk = Fake::<'l'>::default();
+        let mut wire = Wire::build(desk.clone());
+        wire.register_session_tools();
+        wire.operations.insert("click".into(), Operation::Click);
+        wire.describe(Operation::Click.definition(Fake::<'l'>::PLATFORM));
+        for label in ["explicit", "idle", "disconnect"] {
+            let transport = format!("client-{label}");
+            let reply = wire
+                .invoke_transport(
+                    "click",
+                    json!({
+                        "session":label,"pid":1,"window_id":2,"x":2,"y":3,"hold":"down"
+                    }),
+                    Some(&transport),
+                )
+                .await;
+            assert_ne!(reply.is_error, Some(true), "{reply:?}");
+            match label {
+                "explicit" => {
+                    let end = wire
+                        .invoke_transport("end_session", json!({"session":label}), Some(&transport))
+                        .await;
+                    assert_ne!(end.is_error, Some(true), "{end:?}");
+                }
+                "idle" => assert_eq!(
+                    wire.sweep(std::time::Duration::ZERO),
+                    [wire.runtime_session_key(label)]
+                ),
+                _ => assert_eq!(
+                    session::end_trusted_adapter_transport(&wire.runtime_session_key(&transport)),
+                    1
+                ),
+            }
+            assert_eq!(steps(&desk), ["down left", "up left"]);
+        }
+        drop(wire);
+        assert!(steps(&desk).is_empty());
+    }
+
+    #[tokio::test]
     async fn runtime_cleanups_run_at_shutdown_and_again_at_the_last_drop() {
         for drain in [true, false] {
             let mut wire = Wire::new();

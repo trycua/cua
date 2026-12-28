@@ -79,11 +79,9 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// else (native queues, configuration and overlay) remains shared.
     fn bind(
         &self,
-        _rows: Arc<crate::observations::Observations<Self::Snapshot>>,
-        _captures: Arc<CaptureService>,
-    ) -> Self {
-        self.clone()
-    }
+        rows: Arc<crate::observations::Observations<Self::Snapshot>>,
+        captures: Arc<CaptureService>,
+    ) -> Self;
     const TARGETS: Option<crate::window_target::TargetResolver> = None;
     fn capabilities(&self) -> OsCapabilities;
 

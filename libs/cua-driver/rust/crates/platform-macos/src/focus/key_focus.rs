@@ -226,7 +226,7 @@ impl KeyFocus {
         self.current_stack().raised(target, front)
     }
 
-    /// The on-screen window order now, as the guard reads it.
+    #[cfg(test)]
     pub(super) fn current_stack(self) -> WindowStack {
         self.native.stack()
     }

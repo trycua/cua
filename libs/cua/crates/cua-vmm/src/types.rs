@@ -604,11 +604,16 @@ impl RegistryCredentials {
     }
 
     /// Whether these credentials may be sent to `registry` (compared by
-    /// [`normalize_registry`]). Unbound credentials apply to no registry.
+    /// [`normalize_registry`]). Unbound credentials and credentials bound to
+    /// an empty or malformed host apply to no registry.
     pub fn applies_to(&self, registry: &str) -> bool {
-        self.registry
-            .as_deref()
-            .is_some_and(|r| normalize_registry(r) == normalize_registry(registry))
+        self.registry.as_deref().is_some_and(|r| {
+            let bound = normalize_registry(r);
+            !bound.is_empty()
+                && !bound.contains('@')
+                && !bound.contains(char::is_whitespace)
+                && bound == normalize_registry(registry)
+        })
     }
 }
 

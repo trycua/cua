@@ -388,7 +388,7 @@ impl RegistrySecret {
                 ))
             }
             RegistrySecret::AwsEcr { region } => {
-                let host = cua_image::registry_of(image);
+                let host = cua_image::registry_of(cua_sandbox_core::strip_backend_prefix(image));
                 let region = region
                     .clone()
                     .filter(|r| !r.is_empty())

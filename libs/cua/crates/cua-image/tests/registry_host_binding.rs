@@ -36,11 +36,16 @@ struct Registry {
 
 impl Registry {
     async fn start() -> Self {
+        Self::start_with_challenge("Basic realm=\"r\"").await
+    }
+
+    async fn start_with_challenge(challenge: impl Into<String>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
         let replies: Arc<Mutex<HashMap<String, Reply>>> = Arc::default();
         let seen: Seen = Arc::default();
         let want = basic("bot", "s3cret");
+        let challenge = challenge.into();
         let (docs, log) = (replies.clone(), seen.clone());
         let server = tokio::spawn(async move {
             // Bounded: the test aborts this task; one request per connection.
@@ -66,7 +71,7 @@ impl Registry {
                 log.lock().unwrap().push((path.clone(), sent.clone()));
                 let (head, body) = if sent.as_deref() != Some(want.as_str()) {
                     (
-                        "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"".to_string(),
+                        format!("401 Unauthorized\r\nWWW-Authenticate: {challenge}"),
                         br#"{"errors":[{"code":"UNAUTHORIZED","message":"auth required"}]}"#
                             .to_vec(),
                     )
@@ -285,4 +290,54 @@ async fn a_redirect_to_another_host_drops_the_credentials() {
     assert!(home.credentials().contains(&basic("bot", "s3cret")));
     assert!(away.requests() > 0, "the redirect was followed");
     assert_eq!(away.credentials(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_bearer_challenge_on_another_registry_never_receives_basic_credentials() {
+    let _guard = ENV.lock().await;
+    let home = Registry::start().await;
+    let realm = Registry::start().await;
+    let challenge = format!(
+        "Bearer realm=\"http://{}/token\",service=\"away\",scope=\"repository:team/app:pull\"",
+        realm.host
+    );
+    let away = Registry::start_with_challenge(challenge).await;
+
+    // Env credentials scoped to `home` (and default `ghcr.io` when unset).
+    for host in [Some(home.host.as_str()), None] {
+        let _env = env(true, host, &[&home, &away, &realm]);
+        RegistryClient::default()
+            .manifest(&format!("{}/team/app:1", away.host))
+            .await
+            .unwrap_err();
+    }
+
+    // Explicit credentials bound to `home`.
+    let _env = env(false, None, &[&home, &away, &realm]);
+    let creds = RegistryCredentials::new("bot", "s3cret");
+    RegistryClient::with_credentials(&creds, &format!("{}/team/app:1", home.host))
+        .manifest(&format!("{}/team/app:1", away.host))
+        .await
+        .unwrap_err();
+
+    assert!(away.requests() > 0, "the registry was contacted");
+    assert_eq!(away.credentials(), Vec::<String>::new());
+    assert!(realm.requests() > 0, "the bearer realm was contacted");
+    assert_eq!(realm.credentials(), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn empty_github_token_is_ignored() {
+    let _guard = ENV.lock().await;
+    let _env = env(false, None, &[]);
+    for tok in ["", "   "] {
+        unsafe {
+            std::env::set_var("GITHUB_TOKEN", tok);
+        }
+        let (_, source) = auth::resolve("ghcr.io").await;
+        assert_eq!(source, auth::AuthSource::Anonymous, "{tok:?}");
+    }
+    unsafe {
+        std::env::remove_var("GITHUB_TOKEN");
+    }
 }

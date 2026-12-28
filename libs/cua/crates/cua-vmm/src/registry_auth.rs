@@ -24,27 +24,59 @@ pub const DEFAULT_REGISTRY_HOST: &str = "ghcr.io";
 /// another registry.
 pub fn normalize_registry(host: &str) -> String {
     let host = host.trim().to_ascii_lowercase();
-    let host = host.strip_suffix(":443").unwrap_or(&host);
+    let host = strip_default_https_port(&host);
     match host {
         "index.docker.io" | "registry-1.docker.io" => "docker.io".into(),
         other => other.into(),
     }
 }
 
+/// Strips `:443` only when it is unambiguously a port (bracketed `[...]:443`
+/// or single-colon `host:443`), leaving unbracketed IPv6 literals intact.
+fn strip_default_https_port(host: &str) -> &str {
+    let Some(base) = host.strip_suffix(":443") else {
+        return host;
+    };
+    let bracketed = base.len() > 2
+        && base.starts_with('[')
+        && base.ends_with(']')
+        && !base[1..base.len() - 1].contains(['[', ']']);
+    let single_colon = !base.is_empty() && !base.contains([':', '[', ']']);
+    if bracketed || single_colon {
+        base
+    } else {
+        host
+    }
+}
+
+/// Whether the first `/` segment of a reference names an explicit (or
+/// malformed) registry host rather than a repository namespace.
+pub(crate) fn has_registry_prefix(first: &str) -> bool {
+    // Docker reads an uppercase first component as a host too:
+    // repository names are lowercase.
+    first.is_empty()
+        || first.contains(['.', ':', '@'])
+        || first == "localhost"
+        || first.contains(|c: char| c.is_ascii_uppercase() || c.is_whitespace())
+}
+
 /// The normalized registry host of an image reference, docker-CLI style
 /// (`python` and `library/python` are `docker.io`).
+///
+/// Splits on the first `/` before considering digests (`@sha256:...` belongs
+/// after `/`), so userinfo before `/` is never stripped into a default-host
+/// lookup. Malformed first segments containing `@` or internal whitespace fail
+/// closed instead of falling back to `docker.io`.
 pub fn registry_of(reference: &str) -> String {
-    let reference = reference.split('@').next().unwrap_or(reference);
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return String::new();
+    }
     match reference.split_once('/') {
-        // Docker reads an uppercase first component as a host too:
-        // repository names are lowercase.
-        Some((first, _))
-            if first.contains(['.', ':'])
-                || first == "localhost"
-                || first.contains(|c: char| c.is_ascii_uppercase()) =>
-        {
-            normalize_registry(first)
+        Some((first, _)) if first.is_empty() || first.contains(char::is_whitespace) => {
+            String::new()
         }
+        Some((first, _)) if has_registry_prefix(first) => normalize_registry(first),
         _ => "docker.io".into(),
     }
 }
@@ -112,6 +144,16 @@ mod tests {
         assert_eq!(normalize_registry(" GHCR.io "), "ghcr.io");
         assert_eq!(normalize_registry("ghcr.io:443"), "ghcr.io");
         assert_eq!(normalize_registry("ghcr.io:8443"), "ghcr.io:8443");
+        assert_eq!(normalize_registry("[2001:db8::1]:443"), "[2001:db8::1]");
+        assert_eq!(
+            normalize_registry("[2001:db8::1]:8443"),
+            "[2001:db8::1]:8443"
+        );
+        assert_eq!(normalize_registry("2001:db8::443"), "2001:db8::443");
+        assert_eq!(normalize_registry("[::1]:443"), "[::1]");
+        assert_eq!(normalize_registry("::443"), "::443");
+        assert_eq!(normalize_registry(":443"), ":443");
+        assert_eq!(normalize_registry("[]:443"), "[]:443");
         for hub in ["docker.io", "Index.Docker.io", "registry-1.docker.io:443"] {
             assert_eq!(normalize_registry(hub), "docker.io");
         }
@@ -121,15 +163,42 @@ mod tests {
     fn references_name_their_registry() {
         for (reference, host) in [
             ("python", "docker.io"),
+            ("python@sha256:00", "docker.io"),
             ("library/python", "docker.io"),
             ("localhost/app", "localhost"),
+            (" localhost/app", "localhost"),
             ("LOCALHOST/app", "localhost"),
             ("GHCR.io/org/app", "ghcr.io"),
             ("evil.example/img", "evil.example"),
             ("evil.example:5000/ghcr.io/app", "evil.example:5000"),
             ("evil.example/app@sha256:00", "evil.example"),
+            ("[2001:db8::1]:443/org/app", "[2001:db8::1]"),
+            ("2001:db8::443/org/app", "2001:db8::443"),
+            ("ghcr.io@evil.example/org/app", "ghcr.io@evil.example"),
+            ("evil.example@ghcr.io/org/app", "evil.example@ghcr.io"),
+            ("user@localhost/app", "user@localhost"),
+            ("foo bar/app", ""),
+            ("ghcr.io /app", ""),
+            ("/app", ""),
+            ("", ""),
         ] {
             assert_eq!(registry_of(reference), host, "{reference}");
+        }
+        // Malformed references never match valid registry credentials.
+        for malformed in [
+            "ghcr.io@evil.example/org/app",
+            "evil.example@ghcr.io/org/app",
+            "foo bar/app",
+            "ghcr.io /app",
+            "/app",
+            "",
+        ] {
+            let parsed = registry_of(malformed);
+            for target in ["docker.io", "ghcr.io", "evil.example"] {
+                assert!(!sent_to(Some(target), &parsed), "{malformed} vs {target}");
+            }
+            let bound = RegistryCredentials::new("u", "p").bound_to(malformed);
+            assert!(!bound.applies_to(&parsed), "{malformed}");
         }
     }
 

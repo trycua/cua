@@ -1849,16 +1849,16 @@ impl Runtime for ContainerRuntime {
                     };
                 };
                 let platform = Self::platform_for(spec);
+                let creds = spec.bound_registry_auth();
                 self.ensure_image_sized(
                     reference,
                     platform.as_deref(),
-                    spec.registry_auth.as_ref(),
+                    creds.as_ref(),
                     &spec.pull_layers,
                 )
                 .await?;
                 // Pull sidecar images before anything is created, so a bad
                 // sidecar ref leaves nothing behind.
-                let creds = spec.bound_registry_auth();
                 for sc in &spec.sidecars {
                     self.ensure_image_with(&sc.image, platform.as_deref(), creds.as_ref())
                         .await?;

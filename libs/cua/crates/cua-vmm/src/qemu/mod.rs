@@ -3398,7 +3398,7 @@ impl Runtime for QemuRuntime {
                                 self.resolve_source(
                                     other,
                                     spec.effective_arch(),
-                                    spec.registry_auth.as_ref(),
+                                    spec.bound_registry_auth().as_ref(),
                                 )
                                 .await?,
                             ),

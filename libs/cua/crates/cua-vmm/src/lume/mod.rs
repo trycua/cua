@@ -2270,6 +2270,7 @@ impl LumeRuntime {
                 ));
             }
         }
+        let effective_registry = client::pull_registry(reference)?;
         crate::disk::ensure_space(
             &self.vm_dir(),
             lume_pull_need(pull_bytes),
@@ -2289,7 +2290,7 @@ impl LumeRuntime {
         OwnedVms::default().mark(base_name, OwnedKind::Base, Some(pinned));
         let creds = creds
             .map(|c| c.bound_to(reference))
-            .filter(|c| c.applies_to(&crate::registry_of(reference)));
+            .filter(|c| c.applies_to(&effective_registry));
         let pulled = match &creds {
             // `lume serve`'s pull API takes no credentials: the `lume pull`
             // CLI reads them from its environment (never argv).
@@ -2592,10 +2593,16 @@ pub fn clone_resources(vm: &VmDetails, spec: &StartSpec) -> client::SetVm {
     set
 }
 
-/// `lume pull` arguments for `reference` into VM `name` (same split as
-/// [`client::pull_body`]).
-pub fn cli_pull_args(reference: &str, name: &str) -> Vec<String> {
-    let b = client::pull_body(reference, name);
+/// Ambient environment variables `lume` reads as registry credentials.
+const LUME_AUTH_ENV_VARS: &[&str] = &[
+    "GITHUB_USERNAME",
+    "GITHUB_TOKEN",
+    "GHCR_USERNAME",
+    "GHCR_TOKEN",
+];
+
+fn pull_args_and_registry(reference: &str, name: &str) -> Result<(Vec<String>, String)> {
+    let b = client::pull_body(reference, name)?;
     let mut args = vec![
         "pull".to_string(),
         b["image"].as_str().unwrap_or(reference).to_string(),
@@ -2607,11 +2614,53 @@ pub fn cli_pull_args(reference: &str, name: &str) -> Vec<String> {
             args.push(v.to_string());
         }
     }
-    args
+    let effective_registry = b["registry"]
+        .as_str()
+        .unwrap_or(client::DEFAULT_PULL_REGISTRY)
+        .to_string();
+    Ok((args, effective_registry))
+}
+
+/// `lume pull` arguments for `reference` into VM `name` (same split as
+/// [`client::pull_body`]).
+pub fn cli_pull_args(reference: &str, name: &str) -> Result<Vec<String>> {
+    Ok(pull_args_and_registry(reference, name)?.0)
+}
+
+fn cli_pull_command(
+    lume: &LumeCmd,
+    reference: &str,
+    name: &str,
+    creds: &RegistryCredentials,
+) -> Result<(tokio::process::Command, String, bool)> {
+    let (args, effective_registry) = pull_args_and_registry(reference, name)?;
+    let bound = creds.bound_to(reference);
+    let inject_creds = bound.applies_to(&effective_registry);
+    let mut cmd = lume.tokio_command();
+    cmd.args(&args);
+    if inject_creds
+        || crate::normalize_registry(&effective_registry) != client::DEFAULT_PULL_REGISTRY
+    {
+        for var in LUME_AUTH_ENV_VARS {
+            cmd.env_remove(var);
+        }
+    }
+    if inject_creds {
+        cmd.env("GITHUB_USERNAME", &bound.username)
+            .env("GITHUB_TOKEN", &bound.password);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    Ok((cmd, effective_registry, inject_creds))
 }
 
 /// Pulls a private image with the `lume` CLI, which reads registry
 /// credentials from `GITHUB_USERNAME` / `GITHUB_TOKEN` in its environment.
+/// Credentials are injected only when they apply to the effective `--registry`
+/// value passed to `lume pull` (or `ghcr.io` when omitted), and ambient GitHub
+/// registry credentials are scrubbed for any non-`ghcr.io` registry.
 /// The credentials never go on argv or into a log line or error.
 pub async fn cli_pull(
     lume: &LumeCmd,
@@ -2620,20 +2669,22 @@ pub async fn cli_pull(
     creds: &RegistryCredentials,
     timeout: Duration,
 ) -> Result<()> {
-    let args = cli_pull_args(reference, name);
-    let mut cmd = lume.tokio_command();
-    cmd.args(&args)
-        .env("GITHUB_USERNAME", &creds.username)
-        .env("GITHUB_TOKEN", &creds.password)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    tracing::info!(
-        reference,
-        name,
-        "pulling private lume image with credentials"
-    );
+    let (mut cmd, effective_registry, inject_creds) =
+        cli_pull_command(lume, reference, name, creds)?;
+    if inject_creds {
+        tracing::info!(
+            reference,
+            name,
+            "pulling private lume image with credentials"
+        );
+    } else {
+        tracing::info!(
+            reference,
+            name,
+            effective_registry,
+            "pulling lume image without explicit credentials"
+        );
+    }
     let out = tokio::time::timeout(timeout, cmd.output())
         .await
         .map_err(|_| VmmError::Timeout {
@@ -2649,7 +2700,11 @@ pub async fn cli_pull(
         stderr = String::from_utf8_lossy(&out.stdout).into_owned();
     }
     // Belt and braces: never echo the secret back.
-    let stderr = stderr.replace(&creds.password, "***");
+    let stderr = if inject_creds && !creds.password.is_empty() {
+        stderr.replace(&creds.password, "***")
+    } else {
+        stderr
+    };
     Err(VmmError::Command {
         cmd: format!("lume pull {reference}"),
         code: out.status.code(),
@@ -3127,13 +3182,9 @@ impl LumeRuntime {
             (None, ImageSource::Existing) => return Err(VmmError::NotFound(spec.name.clone())),
             (None, ImageSource::Oci { reference }) => {
                 let base = base_vm_name(reference);
-                self.ensure_base_sized(
-                    &spec.image,
-                    &base,
-                    spec.registry_auth.as_ref(),
-                    spec.pull_bytes,
-                )
-                .await?;
+                let creds = spec.bound_registry_auth();
+                self.ensure_base_sized(&spec.image, &base, creds.as_ref(), spec.pull_bytes)
+                    .await?;
                 crate::disk::ensure_space(
                     &self.vm_dir(),
                     crate::disk::VM_CREATE_ESTIMATE,
@@ -3627,13 +3678,9 @@ impl LumeRuntime {
         }
         self.ensure_serving().await?;
         let base = base_vm_name(reference);
-        self.ensure_base_sized(
-            &spec.image,
-            &base,
-            spec.registry_auth.as_ref(),
-            spec.pull_bytes,
-        )
-        .await?;
+        let creds = spec.bound_registry_auth();
+        self.ensure_base_sized(&spec.image, &base, creds.as_ref(), spec.pull_bytes)
+            .await?;
         let mut made = Vec::new();
         for warm in warm_vm_names(&base) {
             self.prepare_one_warm(spec, reference, &base, &warm, settle)
@@ -6177,7 +6224,7 @@ mod tests {
     #[test]
     fn cli_pull_args_split_like_the_api() {
         assert_eq!(
-            cli_pull_args("ghcr.io/me/macos-private:26", "cua-base-x"),
+            cli_pull_args("ghcr.io/me/macos-private:26", "cua-base-x").unwrap(),
             vec![
                 "pull",
                 "macos-private:26",
@@ -6189,9 +6236,100 @@ mod tests {
             ]
         );
         assert_eq!(
-            cli_pull_args("me/img:1", "b"),
+            cli_pull_args("localhost:5000/org/img:1", "b").unwrap(),
+            vec![
+                "pull",
+                "img:1",
+                "b",
+                "--registry",
+                "localhost:5000",
+                "--organization",
+                "org"
+            ]
+        );
+        assert_eq!(
+            cli_pull_args("localhost/org/img:1", "b").unwrap(),
+            vec![
+                "pull",
+                "img:1",
+                "b",
+                "--registry",
+                "localhost",
+                "--organization",
+                "org"
+            ]
+        );
+        assert_eq!(
+            cli_pull_args("me/img:1", "b").unwrap(),
             vec!["pull", "img:1", "b", "--organization", "me"]
         );
+        assert!(cli_pull_args("evil.example/img:1", "b").is_err());
+        assert!(cli_pull_args("localhost:5000/img:1", "b").is_err());
+        assert!(cli_pull_args("ghcr.io@evil.example/org/img:1", "b").is_err());
+    }
+
+    #[test]
+    fn cli_pull_command_binds_credentials_and_scrubs_non_ghcr_env() {
+        use std::collections::HashMap;
+        use std::ffi::OsStr;
+
+        let lume = LumeCmd::plain("lume");
+        let env_map = |cmd: &tokio::process::Command| -> HashMap<String, Option<String>> {
+            cmd.as_std()
+                .get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val: &OsStr| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        // ghcr.io creds must not be injected for localhost:5000, and all
+        // ambient GitHub/GHCR auth variables must be explicitly removed.
+        let ghcr_creds = RegistryCredentials::new("gh-user", "gh-tok").for_registry("ghcr.io");
+        let (cmd, registry, injected) =
+            cli_pull_command(&lume, "localhost:5000/org/img:1", "base", &ghcr_creds).unwrap();
+        assert_eq!(registry, "localhost:5000");
+        assert!(!injected);
+        let envs = env_map(&cmd);
+        for var in LUME_AUTH_ENV_VARS {
+            assert_eq!(envs.get(*var), Some(&None), "{var} should be scrubbed");
+        }
+
+        // Matching credentials for localhost:5000 are injected while GHCR_* stay scrubbed.
+        let local_creds =
+            RegistryCredentials::new("local-user", "local-tok").for_registry("localhost:5000");
+        let (cmd, registry, injected) =
+            cli_pull_command(&lume, "localhost:5000/org/img:1", "base", &local_creds).unwrap();
+        assert_eq!(registry, "localhost:5000");
+        assert!(injected);
+        let envs = env_map(&cmd);
+        assert_eq!(
+            envs.get("GITHUB_USERNAME"),
+            Some(&Some("local-user".to_string()))
+        );
+        assert_eq!(
+            envs.get("GITHUB_TOKEN"),
+            Some(&Some("local-tok".to_string()))
+        );
+        assert_eq!(envs.get("GHCR_USERNAME"), Some(&None));
+        assert_eq!(envs.get("GHCR_TOKEN"), Some(&None));
+
+        // Unbound credentials for a 2-segment ref bind to docker.io and must
+        // not be sent when lume omits --registry and defaults to ghcr.io.
+        let unbound = RegistryCredentials::new("hub-user", "hub-tok");
+        let (cmd, registry, injected) =
+            cli_pull_command(&lume, "me/img:1", "base", &unbound).unwrap();
+        assert_eq!(registry, "ghcr.io");
+        assert!(!injected);
+        let envs = env_map(&cmd);
+        assert_eq!(envs.get("GITHUB_USERNAME"), None);
+        assert_eq!(envs.get("GITHUB_TOKEN"), None);
+
+        // Two-segment host ref is rejected before spawning.
+        assert!(cli_pull_command(&lume, "evil.example/img:1", "base", &unbound).is_err());
     }
 
     #[cfg(unix)]
@@ -6243,6 +6381,65 @@ mod tests {
         .to_string();
         assert!(err.contains("denied for ***"), "{err}");
         assert!(!err.contains("s3cret"));
+
+        // `localhost:5000` emits `--registry` and receives only matching creds.
+        std::fs::remove_file(&out).unwrap();
+        let local_creds = RegistryCredentials::new("local", "tok").for_registry("localhost:5000");
+        cli_pull(
+            &LumeCmd::plain(&bin),
+            "localhost:5000/org/img:1",
+            "base",
+            &local_creds,
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        let seen = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            seen.lines().collect::<Vec<_>>(),
+            vec![
+                "pull img:1 base --registry localhost:5000 --organization org",
+                "local",
+                "tok",
+            ]
+        );
+
+        // Two-segment host ref is rejected without invoking the lume binary.
+        std::fs::remove_file(&out).unwrap();
+        let evil_creds = RegistryCredentials::new("u", "p").for_registry("evil.example");
+        assert!(
+            cli_pull(
+                &LumeCmd::plain(&bin),
+                "evil.example/img:1",
+                "base",
+                &evil_creds,
+                Duration::from_secs(20),
+            )
+            .await
+            .is_err()
+        );
+        assert!(!out.exists());
+
+        // Mismatched ghcr.io creds are not injected when pulling localhost:5000.
+        let ghcr_creds = RegistryCredentials::new("gh", "gh-secret").for_registry("ghcr.io");
+        cli_pull(
+            &LumeCmd::plain(&bin),
+            "localhost:5000/org/img:1",
+            "base",
+            &ghcr_creds,
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        let seen = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(
+            seen.lines().collect::<Vec<_>>(),
+            vec![
+                "pull img:1 base --registry localhost:5000 --organization org",
+                "",
+                "",
+            ]
+        );
     }
 
     #[test]

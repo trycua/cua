@@ -215,25 +215,37 @@ impl Rights {
 
     /// Whether the order of `target` below `front` is being kept. A transient
     /// raise from an earlier step is not the user's resting window order.
-    fn restores(&mut self, target: i32, front: i32, now: Instant) -> bool {
+    pub(super) fn restores(&mut self, target: i32, front: i32, now: Instant) -> bool {
         self.order(target)
             .is_some_and(|o| o.front == front && o.raises && o.is_live(now) && o.undo.is_armed())
     }
 
-    /// The covering windows recorded for an order of `target` below `front`.
-    pub(super) fn covering(&self, target: i32, front: i32) -> Vec<StackedWindow> {
+    /// The windows to put back above `target`, if `stack` shows it over one it
+    /// was below. When no kept order is disturbed, `stack` is how the user has
+    /// their windows now, so later restores follow it.
+    pub(super) fn displaced(
+        &mut self,
+        target: i32,
+        front: i32,
+        stack: &WindowStack,
+    ) -> Option<Vec<StackedWindow>> {
         let now = Instant::now();
-        self.orders
-            .iter()
-            .find(|o| {
-                o.target == target
-                    && o.front == front
-                    && o.raises
-                    && o.is_live(now)
-                    && o.undo.is_armed()
-            })
-            .map(|o| o.covering.clone())
-            .unwrap_or_default()
+        let kept = |o: &Order| o.front == front && o.raises && o.is_live(now) && o.undo.is_armed();
+        let disturbed =
+            |o: &Order| stack.raised(o.target, front) || stack.displaced(o.target, &o.covering);
+        let orders = || self.orders.iter().filter(|o| kept(o));
+        if let Some(order) = orders().find(|o| o.target == target) {
+            if stack.displaced(target, &order.covering) {
+                return Some(order.covering.clone());
+            }
+        }
+        // An empty order is a failed read.
+        if !stack.0.is_empty() && !orders().any(disturbed) {
+            for order in self.orders.iter_mut().filter(|o| kept(o)) {
+                order.covering = stack.covering(order.target);
+            }
+        }
+        None
     }
 
     /// An action on `target` begins. Whether the order is restored, and
@@ -405,7 +417,7 @@ impl OrderWatch {
                 self.ops
                     .revert_observing_front(target, front, &self.undo, observed_front);
             if self.raises && self.undo.is_armed() {
-                self.ops.restore_raise_with_front(target, front, current);
+                self.ops.restore_raise(target, front, current);
             }
         }
         let now = Instant::now();
@@ -494,7 +506,7 @@ impl KeyFocus {
                 spent.step(
                     &order,
                     || self.revert_observing_front(target, order.front, &order.undo, None),
-                    |front| self.restore_raise_with_front(target, order.front, front),
+                    |front| self.restore_order(target, order.front, front),
                 );
                 self.desktop()
                     .changed_after(epoch, Instant::now() + ORDER_POLL);
@@ -757,7 +769,7 @@ mod tests {
             win(OTHER, true, 4),
         ]);
 
-        assert!(guard.restore_raise(TARGET, USER));
+        assert!(guard.restore_order(TARGET, USER, None));
         assert_eq!(fake.desk().stack, original);
     }
 
@@ -789,10 +801,10 @@ mod tests {
         ]);
         fake.desk().deny_window = Some((OTHER, 4));
 
-        assert!(guard.restore_raise(TARGET, USER));
+        assert!(guard.restore_order(TARGET, USER, None));
         assert_ne!(fake.desk().stack, original);
         fake.desk().deny_window = None;
-        assert!(guard.restore_raise(TARGET, USER));
+        assert!(guard.restore_order(TARGET, USER, None));
         assert_eq!(fake.desk().stack, original);
     }
 
@@ -823,8 +835,136 @@ mod tests {
             win(USER, true, 6),
         ]);
 
-        assert!(guard.restore_raise(TARGET, USER));
+        assert!(guard.restore_order(TARGET, USER, None));
         assert_eq!(fake.desk().stack, original);
+    }
+
+    /// A watched order of `TARGET` below `USER`, as an action that found
+    /// `resting` on screen begins it.
+    fn ordered(guard: KeyFocus, resting: &WindowStack) {
+        let undo = armed(guard.desktop());
+        let covering = resting.covering(TARGET);
+        let now = Instant::now();
+        let rights = &mut guard.state().lock().rights;
+        rights.begin_with_covering(TARGET, USER, true, undo, now, covering);
+    }
+
+    #[test]
+    fn windows_of_the_user_between_those_of_the_target_are_no_raise() {
+        let (fake, guard) = desk();
+        let resting = stack(&[
+            win(USER, true, 5),
+            win(TARGET, true, 7),
+            win(USER, true, 6),
+            win(TARGET, true, 3),
+        ]);
+        fake.desk().stack = resting.clone();
+        ordered(guard, &resting);
+        assert!(!guard.restore_order(TARGET, USER, None));
+        // The upper window rises alone, and one restore is enough.
+        fake.desk().lift_window(TARGET, 7);
+        assert!(guard.restore_order(TARGET, USER, None));
+        assert_eq!(fake.desk().stack, resting);
+        assert!(!guard.restore_order(TARGET, USER, None));
+        // So does a window that is new.
+        fake.desk().stack.0.insert(0, win(TARGET, true, 9));
+        assert!(guard.restore_order(TARGET, USER, None));
+        assert_eq!(fake.desk().stack.0[..3], resting.0[..3]);
+    }
+
+    #[test]
+    fn a_restore_follows_what_the_user_did_to_their_windows_since() {
+        const OTHER: i32 = -73;
+        let (fake, guard) = desk();
+        ordered(
+            guard,
+            &stack(&[
+                win(USER, true, 5),
+                win(USER, true, 6),
+                win(OTHER, true, 4),
+                win(TARGET, true, 3),
+            ]),
+        );
+        // They closed 4, opened 8 and went to 6 while the target stayed below.
+        let now = stack(&[
+            win(USER, true, 6),
+            win(OTHER, true, 8),
+            win(USER, true, 5),
+            win(TARGET, true, 3),
+        ]);
+        fake.desk().stack = now.clone();
+        assert!(!guard.restore_order(TARGET, USER, None));
+        fake.desk().lift(TARGET);
+        assert!(guard.restore_order(TARGET, USER, None));
+        assert_eq!(fake.desk().stack, now);
+        assert_eq!(fake.called(&format!("raise_window {OTHER} 4")), 0);
+
+        // They go to a new window while the target is raised: it stays on top.
+        fake.desk().lift(TARGET);
+        fake.desk().stack.0.insert(0, win(USER, true, 9));
+        fake.desk().focused = Some(9);
+        assert!(guard.restore_order(TARGET, USER, None));
+        assert_eq!(fake.desk().stack.0[0], win(USER, true, 9));
+        assert_eq!(fake.desk().stack.0[1..], now.0);
+    }
+
+    #[test]
+    fn a_failed_read_or_another_raised_target_does_not_change_the_order_to_restore() {
+        const OTHER: i32 = -73;
+        let (fake, guard) = desk();
+        let resting = stack(&[
+            win(USER, true, 5),
+            win(OTHER, true, 4),
+            win(TARGET, true, 3),
+        ]);
+        ordered(guard, &resting);
+        let undo = armed(guard.desktop());
+        let covering = resting.covering(OTHER);
+        let now = Instant::now();
+        guard
+            .state()
+            .lock()
+            .rights
+            .begin_with_covering(OTHER, USER, true, undo, now, covering);
+        fake.desk().stack = WindowStack::default();
+        assert!(!guard.restore_order(TARGET, USER, None));
+        // The target is over the other one, which is not disturbed itself.
+        let partly = stack(&[
+            win(USER, true, 5),
+            win(TARGET, true, 3),
+            win(OTHER, true, 4),
+        ]);
+        fake.desk().stack = partly;
+        assert!(!guard.restore_order(OTHER, USER, None));
+        assert!(guard.restore_order(TARGET, USER, None));
+        assert_eq!(fake.desk().stack, resting);
+    }
+
+    /// An action, and the release of a key-focus theft, put back the user's
+    /// window only, and do not wait while the thread restores the others.
+    #[test]
+    fn an_action_neither_raises_the_other_windows_nor_waits_for_them() {
+        let (fake, guard) = desk();
+        let resting = stack(&[win(USER, true, 5), win(USER, true, 6), win(TARGET, true, 3)]);
+        ordered(guard, &resting);
+        fake.desk().stack = resting;
+        fake.desk().lift(TARGET);
+        let _restoring = guard.state().try_restore().unwrap();
+        assert!(guard.restore_raise(TARGET, USER, None));
+        assert_eq!(fake.called(&format!("raise {USER}")), 1);
+        assert_eq!(fake.called(&format!("raise_window {USER} 6")), 0);
+    }
+
+    #[test]
+    fn a_restore_stops_once_the_driver_activated_an_app() {
+        let (fake, guard) = desk();
+        let resting = stack(&[win(USER, true, 5), win(USER, true, 6), win(TARGET, true, 3)]);
+        ordered(guard, &resting);
+        fake.desk().stack = resting;
+        fake.desk().lift(TARGET);
+        guard.desktop().note_activation();
+        guard.restore_order(TARGET, USER, None);
+        assert_eq!(fake.called(&format!("raise_window {USER} 6")), 0);
     }
 
     #[test]
@@ -837,14 +977,13 @@ mod tests {
             rights.begin_with_covering(42, USER, true, armed(desktop), now, covering.clone()),
             (true, true)
         );
-        assert_eq!(rights.covering(42, USER), covering);
-        assert!(rights.covering(42, 9).is_empty());
+        assert_eq!(rights.order(42).unwrap().covering, covering);
 
         assert_eq!(
             rights.begin_with_covering(42, USER, false, armed(desktop), now, Vec::new()),
             (true, false)
         );
-        assert_eq!(rights.covering(42, USER), covering);
+        assert_eq!(rights.order(42).unwrap().covering, covering);
     }
 
     #[test]

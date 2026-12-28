@@ -12,7 +12,7 @@
 //!
 //! [`UndoWatch`]: cua_driver_core::desktop_state::UndoWatch
 
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::ThreadId;
 
 pub mod front;
@@ -55,7 +55,12 @@ impl FocusState {
         unpoisoned(self.state.lock())
     }
 
-    fn restore_lock(&self) -> MutexGuard<'_, ()> {
-        unpoisoned(self.restore.lock())
+    /// `None` while another thread restores a window order.
+    fn try_restore(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.restore.try_lock() {
+            Err(TryLockError::WouldBlock) => None,
+            Err(TryLockError::Poisoned(held)) => Some(held.into_inner()),
+            Ok(held) => Some(held),
+        }
     }
 }

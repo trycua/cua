@@ -7,6 +7,10 @@ use crate::session_authorization::SessionModeCeiling;
 use serde_json::json;
 
 fn surface() -> Arc<DriverSurface> {
+    surface_with_registry(registry)
+}
+
+fn surface_with_registry(build: impl FnOnce() -> ToolRegistry) -> Arc<DriverSurface> {
     let ceiling = SessionModeCeiling::for_trusted_sessions(
         [PermissionMode::Standard],
         false,
@@ -18,7 +22,7 @@ fn surface() -> Arc<DriverSurface> {
     let context = authorization
         .compatibility_context(PermissionMode::Standard, None)
         .unwrap();
-    DriverSurface::open(authorization, context, None, registry)
+    DriverSurface::open(authorization, context, None, build)
 }
 
 fn registry() -> ToolRegistry {
@@ -319,4 +323,26 @@ async fn a_process_surface_dispatches_in_the_process_scope_and_leaves_it_running
         .invoke("end_session", json!({"session": public}))
         .await;
     assert_ne!(ended.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn shutdown_runs_runtime_cleanups_once_before_drop() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let runtime = surface_with_registry(|| {
+        let mut registry = registry();
+        let calls = Arc::clone(&calls);
+        registry.retain_runtime_cleanup(move || {
+            calls.fetch_add(1, Ordering::Relaxed);
+        });
+        registry
+    });
+    let retained_registry = Arc::clone(runtime.registry());
+
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    runtime.shutdown().await;
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    runtime.shutdown().await;
+    drop(runtime);
+    drop(retained_registry);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }

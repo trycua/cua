@@ -218,6 +218,7 @@ impl DriverSurface {
             generation.retire(None);
             let recording = self.registry.recording.clone();
             let _ = tokio::task::spawn_blocking(move || recording.stop(StopBy::Anyone)).await;
+            self.registry.run_runtime_cleanups();
         }
     }
 

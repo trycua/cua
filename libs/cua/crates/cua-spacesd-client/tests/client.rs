@@ -404,6 +404,32 @@ async fn small_upload_download_and_typed_errors(t: Transport) {
         .unwrap();
     assert_eq!(std::fs::read(&long).unwrap(), body[..1000].to_vec());
 
+    // A new file is private, a replaced one keeps its mode, and a replaced
+    // link does not pass on its target's.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &std::path::Path| {
+            let meta = std::fs::symlink_metadata(p).unwrap();
+            assert!(meta.is_file());
+            meta.permissions().mode() & 0o7777
+        };
+        assert_eq!(mode(&out), 0o600);
+        for old in [0o600, 0o640, 0o755] {
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(old)).unwrap();
+            env.download_to_file("/tmp/b.bin", &out, Default::default())
+                .await
+                .unwrap();
+            assert_eq!(mode(&out), old);
+        }
+        let link = dir.path().join("link.bin");
+        std::os::unix::fs::symlink(&out, &link).unwrap();
+        env.download_to_file("/tmp/b.bin", &link, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(mode(&link), 0o600);
+    }
+
     // A failed download leaves an existing local file intact and no temp
     // file behind.
     let kept = dir.path().join("kept.bin");
@@ -1112,6 +1138,12 @@ async fn download_under_never_leaves_the_folder_or_replaces_a_file() {
     assert_eq!(r.sha256, sha(b"guest"));
     let landed = root.join("a").join("b.txt");
     assert_eq!(std::fs::read(&landed).unwrap(), b"guest");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&landed).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
     // A file already there stays as it is.
     std::fs::write(&landed, b"mine").unwrap();

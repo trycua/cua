@@ -516,12 +516,28 @@ pub mod opus {
             frame_samples: usize,
             fec: bool,
         ) -> Result<Vec<i16>> {
+            // libopus writes up to `max` samples per channel into `buf`, and
+            // `frame_samples` comes from the packet header.
+            let capacity = self.buf.len() / usize::from(self.format.channels);
             let max = if fec || data.is_none() {
                 frame_samples
             } else {
-                self.buf.len() / usize::from(self.format.channels)
+                capacity
             };
-            let (ptr, len) = data.map_or((std::ptr::null(), 0), |d| (d.as_ptr(), d.len() as i32));
+            if max > capacity {
+                return Err(CodecError::InvalidArgument(format!(
+                    "an Opus frame has at most {capacity} samples per channel, not {max}"
+                )));
+            }
+            let (ptr, len) = match data {
+                Some(d) => (
+                    d.as_ptr(),
+                    i32::try_from(d.len()).map_err(|_| {
+                        CodecError::InvalidArgument("the Opus packet is too large".into())
+                    })?,
+                ),
+                None => (std::ptr::null(), 0),
+            };
             let n = unsafe {
                 sys::opus_decode(
                     self.st.as_ptr(),

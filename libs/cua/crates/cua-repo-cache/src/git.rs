@@ -3,9 +3,10 @@
 //! and never running a program a repository or its configuration names.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
-use tokio::process::Command;
+use tokio::io::AsyncReadExt as _;
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 
 use crate::store;
 
@@ -24,6 +25,8 @@ pub enum GitError {
     Missing,
     /// It did not finish in time (and was stopped).
     TimedOut,
+    /// It printed more than anything the cache asks for (and was stopped).
+    TooMuchOutput,
     /// It could not be started.
     Spawn(String),
 }
@@ -63,8 +66,8 @@ const NO_PROGRAMS: [&str; 14] = [
 
 /// A `git` command that cannot use anything of the user's: a home with
 /// nothing in it (so no `~/.netrc`, no credential helper, no config), no
-/// system config, no prompts, `https` only, and a redirect followed only
-/// from the first request. It runs no hook, filter, credential helper or
+/// system config, no prompts, `https` only, and no redirect followed (see
+/// [`FIRST_REDIRECT`]). It runs no hook, filter, credential helper or
 /// other program that configuration can name ([`NO_PROGRAMS`]).
 pub fn command(bin: &Path, home: &Path, allow: &str) -> Command {
     let mut c = Command::new(bin);
@@ -113,7 +116,7 @@ pub fn command(bin: &Path, home: &Path, allow: &str) -> Command {
             "-c",
             "protocol.ext.allow=never",
             "-c",
-            "http.followRedirects=initial",
+            "http.followRedirects=false",
             "-c",
             "http.lowSpeedLimit=1000",
             "-c",
@@ -131,6 +134,11 @@ pub fn command(bin: &Path, home: &Path, allow: &str) -> Command {
     }
     c
 }
+
+/// Lets a [`command`] follow a redirect of its first request, which it then
+/// names on standard error. Only for asking what a remote has: where it leads
+/// is checked before anything is downloaded from there.
+pub const FIRST_REDIRECT: [&str; 2] = ["-c", "http.followRedirects=initial"];
 
 /// A mirror's whole configuration: a bare repository that keeps what it
 /// fetches as packs (a Space copies packs, never loose objects). The refs a
@@ -172,24 +180,161 @@ pub fn in_mirror(bin: &Path, home: &Path, allow: &str, dir: &Path) -> std::io::R
     Ok(c)
 }
 
+/// A running git with everything it started: git downloads and unpacks in
+/// processes of its own, which outlive a git that is killed alone. They are
+/// one process group, stopped as a whole when this is dropped.
+pub struct Running(Child);
+
+impl Running {
+    pub fn spawn(cmd: &mut Command) -> std::io::Result<Running> {
+        #[cfg(unix)]
+        cmd.process_group(0);
+        cmd.spawn().map(Running)
+    }
+
+    /// What it writes to standard output and error, when piped.
+    pub fn output(&mut self) -> (Option<ChildStdout>, Option<ChildStderr>) {
+        (self.0.stdout.take(), self.0.stderr.take())
+    }
+
+    pub async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.0.wait().await
+    }
+
+    /// Stops it and returns once git is gone.
+    pub async fn stop(&mut self) {
+        self.kill_group();
+        let _ = self.0.kill().await;
+    }
+
+    fn kill_group(&self) {
+        // The id is the group's too (`process_group(0)`), and ours for as
+        // long as git was not waited for: after that there is none here.
+        #[cfg(unix)]
+        if let Some(id) = self.0.id().and_then(|id| libc::pid_t::try_from(id).ok())
+            && id > 1
+        {
+            // SAFETY: a plain system call, for the group of our own child.
+            unsafe { libc::kill(-id, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
+/// The most a git run may print (what a remote lists comes from the
+/// remote). Of its messages the first part is kept.
+const STDOUT_MAX: u64 = 64 << 20;
+const STDERR_MAX: u64 = 64 << 10;
+
 /// Runs `cmd` to the end within `limit`.
 pub async fn run(mut cmd: Command, limit: Duration) -> Result<Run, GitError> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = cmd.spawn().map_err(|e| {
+    let mut git = Running::spawn(&mut cmd).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             GitError::Missing
         } else {
             GitError::Spawn(e.to_string())
         }
     })?;
-    match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(o)) => Ok(Run {
-            ok: o.status.success(),
-            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-        }),
-        Ok(Err(e)) => Err(GitError::Spawn(e.to_string())),
-        // `kill_on_drop` stops it.
-        Err(_) => Err(GitError::TimedOut),
+    let (Some(out), Some(mut err)) = git.output() else {
+        return Err(GitError::Spawn("no output pipes".into()));
+    };
+    let failed = |e: std::io::Error| GitError::Spawn(e.to_string());
+    let printed = async {
+        let mut text = Vec::new();
+        let n = out
+            .take(STDOUT_MAX + 1)
+            .read_to_end(&mut text)
+            .await
+            .map_err(failed)?;
+        if n as u64 > STDOUT_MAX {
+            return Err(GitError::TooMuchOutput);
+        }
+        Ok(text)
+    };
+    let said = async {
+        let mut text = Vec::new();
+        (&mut err)
+            .take(STDERR_MAX)
+            .read_to_end(&mut text)
+            .await
+            .map_err(failed)?;
+        tokio::io::copy(&mut err, &mut tokio::io::sink())
+            .await
+            .map_err(failed)?;
+        Ok(text)
+    };
+    let done = async {
+        let (stdout, stderr) = tokio::try_join!(printed, said)?;
+        let status = git.wait().await.map_err(failed)?;
+        Ok(Run {
+            ok: status.success(),
+            stdout: String::from_utf8_lossy(&stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
+        })
+    };
+    // Leaving early drops `git`, which stops it.
+    tokio::time::timeout(limit, done)
+        .await
+        .unwrap_or(Err(GitError::TimedOut))
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A stand-in for a git that waits for a helper of its own: writes the
+    /// helper's process id to `pid`.
+    pub(crate) fn with_a_helper(pid: &Path) -> Command {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "sleep 20 & echo $! >\"$0\"; wait"])
+            .arg(pid)
+            .kill_on_drop(true);
+        c
+    }
+
+    /// Whether the helper started by [`with_a_helper`] ends soon.
+    pub(crate) async fn helper_ends(pid: &Path) -> bool {
+        let id: libc::pid_t = std::fs::read_to_string(pid)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(id > 1);
+        for _ in 0..100 {
+            // Signal 0 only asks whether the process is there.
+            if unsafe { libc::kill(id, 0) } != 0 {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_git_that_takes_too_long_is_stopped_with_its_helpers() {
+        let t = tempfile::tempdir().unwrap();
+        let pid = t.path().join("pid");
+        let r = run(with_a_helper(&pid), Duration::from_secs(1)).await;
+        assert!(matches!(r, Err(GitError::TimedOut)), "{r:?}");
+        assert!(helper_ends(&pid).await, "the helper still runs");
+    }
+
+    #[tokio::test]
+    async fn output_without_end_is_not_taken_in() {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "head -c 100000000 /dev/zero"]);
+        let r = run(c, Duration::from_secs(60)).await;
+        assert!(r.is_err(), "took {} bytes", r.unwrap().stdout.len());
+        // Messages past what is kept do not block it.
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", "head -c 1000000 /dev/zero >&2; echo done"]);
+        let r = run(c, Duration::from_secs(60)).await.unwrap();
+        assert!(r.ok && r.stdout == "done\n" && r.stderr.len() <= 64 << 10);
     }
 }

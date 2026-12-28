@@ -447,3 +447,26 @@ mod pulse {
         assert!((peak - 660.0).abs() < 15.0);
     }
 }
+
+/// The length of a lost frame comes from a packet header. One longer than
+/// any Opus frame is refused: libopus would write that many samples into a
+/// buffer that holds 120 ms.
+#[test]
+fn a_lost_frame_longer_than_any_opus_frame_is_refused() {
+    let cfg = AudioEncodingConfig::downlink();
+    let mut enc = open_audio_encoder(&cfg).unwrap();
+    let pcm = tone(440.0, 48_000, 2, 960, 0.5);
+    let packet = enc.encode(&pcm).unwrap().data;
+    let mut dec = open_audio_decoder(&cfg).unwrap();
+    dec.decode(&packet).unwrap();
+    for samples in [5_880, 65_520] {
+        assert!(dec.conceal(samples).is_err(), "conceal {samples}");
+        assert!(
+            dec.decode_fec(&packet, samples).is_err(),
+            "decode_fec {samples}"
+        );
+    }
+    // The longest frame there is still works, and so does the decoder.
+    assert_eq!(dec.conceal(5_760).unwrap().len(), 5_760 * 2);
+    assert_eq!(dec.decode(&packet).unwrap().len(), 960 * 2);
+}

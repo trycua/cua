@@ -187,7 +187,7 @@ def _run_traj(monkeypatch, tmp_path, capsys, sessions, port=0):
         if len(sessions) > 1:
             status, page = fetch(url)
             assert status == 200 and b"my <task>" not in page and b"my &lt;task&gt;" in page
-            links = re.findall(r'href="([^"]+)"', page.decode())
+            links = re.findall(r'<a [^>]*href="([^"]+)"', page.decode())
             assert len(links) == len(sessions)
             url = links[0]
         zipped = zip_url(url)

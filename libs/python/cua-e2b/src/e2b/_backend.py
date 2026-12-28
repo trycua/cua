@@ -34,16 +34,25 @@ import asyncio
 import concurrent.futures
 import contextlib
 import contextvars
+import errno
 import inspect
 import json
+import logging
 import os
 import posixpath
 import secrets
 import subprocess
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Protocol, Tuple
+from typing import Callable, Dict, List, Optional, Protocol, Tuple, TypeVar
+
+from e2b.exceptions import SandboxException
+
+logger = logging.getLogger("e2b")
+
+T = TypeVar("T")
 
 
 @dataclass
@@ -198,6 +207,7 @@ class Backend(Protocol):
     async def connect(self, sandbox_id: str, reboot: bool = False) -> Machine: ...
     async def save_template(self, name: str, record: dict) -> None: ...
     def template(self, name: str) -> Optional[dict]: ...
+    def edit_templates(self, change: Callable[[dict], T]) -> T: ...
     async def delete_template(self, name: str) -> bool: ...
     async def list_snapshots(self) -> List[dict]: ...
     async def delete_snapshot(self, name: str) -> bool: ...
@@ -1261,12 +1271,16 @@ class CuaMachine:
             await asyncio.sleep(2)
 
     async def delete(self) -> bool:
+        deleted = await self._delete()
         for fwd in list(self._forwards.values()):
             try:
                 await fwd.stop()
             except Exception:  # noqa: BLE001
                 pass
         self._forwards.clear()
+        return deleted
+
+    async def _delete(self) -> bool:
         try:
             if self._release is not None:
                 # a `direct:` machine is one Space shared by every sandbox: only
@@ -1327,65 +1341,132 @@ def _records_path() -> str:
     return os.path.join(home, "e2b-sandboxes.json")
 
 
-def _load_records() -> dict:
+class StateFileError(SandboxException):
+    """The records file exists but cannot be read. It is left as it is."""
+
+
+def _read_records(path: str) -> dict:
+    """The records in `path`; none when there is no file yet. A file that is
+    there but unreadable is an error, never "no records": the next save would
+    replace every record in it."""
     try:
-        with open(_records_path()) as f:
-            return json.load(f)
-    except (OSError, ValueError):
+        with open(path, encoding="utf-8") as f:
+            records = json.load(f)
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError) as e:
+        raise StateFileError(
+            f"cannot read the sandbox and template records in {path}: {e}. The file was left "
+            "as it is: repair it, or move it away to start without records"
+        ) from e
+    if not isinstance(records, dict):
+        raise StateFileError(
+            f"the sandbox and template records in {path} are not a JSON object. The file was "
+            "left as it is: repair it, or move it away to start without records"
+        )
+    return records
 
 
-def _save_record(sandbox_id: str, record: Optional[dict]) -> None:
-    """Sets or drops one record. The read-modify-write is serialised across
-    processes with an advisory lock, so many rollout workers on one machine
-    never lose each other's updates."""
+def _load_records() -> dict:
+    path = _records_path()
+    if os.name == "nt" and os.path.exists(path):
+        # Windows cannot replace a file somebody has open: readers take turns
+        # with writers. Elsewhere a reader sees the old file or the new one.
+        with _records_lock(path):
+            return _read_records(path)
+    return _read_records(path)
+
+
+def _write_records(path: str, records: dict) -> None:
+    """Replaces the file in one step, on disk before it takes the old one's
+    place, so a crash leaves the old records or the new ones."""
+    tmp = f"{path}.tmp-{secrets.token_hex(4)}"
+    try:
+        with open(tmp, "x", encoding="utf-8") as f:
+            json.dump(records, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    # Nothing below may fail: the new records are in place.
+    if os.name != "nt":
+        with contextlib.suppress(OSError):
+            fd = os.open(os.path.dirname(path), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+
+def _edit_records(change: Callable[[dict], T]) -> T:
+    """Runs `change` on the records and saves them, as one step for every
+    process on this machine. Nothing is saved when `change` raises. `change`
+    must not await: the lock is held while it runs."""
     path = _records_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with _records_lock(path):
-        records = _load_records()
+        records = _read_records(path)
+        result = change(records)
+        _write_records(path, records)
+    return result
+
+
+def _save_record(sandbox_id: str, record: Optional[dict]) -> None:
+    """Sets or drops one record."""
+
+    def change(records: dict) -> None:
         if record is None:
             records.pop(sandbox_id, None)
         else:
             records[sandbox_id] = record
-        tmp = f"{path}.tmp-{secrets.token_hex(4)}"
-        with open(tmp, "w") as f:
-            json.dump(records, f)
-        os.replace(tmp, path)
+
+    _edit_records(change)
 
 
 def _update_record(sandbox_id: str, **fields) -> None:
-    """Merges `fields` into one record (a `None` value drops the field) under
-    the records lock."""
-    path = _records_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with _records_lock(path):
-        records = _load_records()
-        record = records.get(sandbox_id, {})
+    """Merges `fields` into one record (a `None` value drops the field)."""
+
+    def change(records: dict) -> None:
+        record = records.setdefault(sandbox_id, {})
         for k, v in fields.items():
             if v is None:
                 record.pop(k, None)
             else:
                 record[k] = v
-        records[sandbox_id] = record
-        tmp = f"{path}.tmp-{secrets.token_hex(4)}"
-        with open(tmp, "w") as f:
-            json.dump(records, f)
-        os.replace(tmp, path)
+
+    _edit_records(change)
 
 
 @contextlib.contextmanager
 def _records_lock(path: str):
-    try:
-        import fcntl
-    except ImportError:  # Windows: single-process use
-        yield
-        return
-    with open(path + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    """An exclusive lock across processes (and threads), beside the file."""
+    with open(path + ".lock", "a+b") as lock:
         try:
-            yield
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            import fcntl
+        except ImportError:
+            import msvcrt
+
+            while True:
+                lock.seek(0)
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as e:
+                    if e.errno not in (errno.EACCES, errno.EDEADLK):
+                        raise
+                    time.sleep(0.01)  # held by another process or thread
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                with contextlib.suppress(OSError):  # closing the file releases it too
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield  # closing the file releases the lock
 
 
 def _has_core_labels() -> bool:
@@ -1543,6 +1624,7 @@ class CuaBackend:
                 "Restrict that machine's network where it runs and create without them, or "
                 "let Cua create the sandbox (CUA_E2B_ON=auto)",
             )
+        _load_records()  # unreadable records fail here, before there is a VM to lose
         c = await self.client()
         name = f"{NAME_PREFIX}{secrets.token_hex(5)}"
         if on.lower().startswith("direct:"):
@@ -1661,6 +1743,22 @@ class CuaBackend:
         """Keeps `record` as template `name`."""
         _save_record(f"template/{name}", record)
 
+    def edit_templates(self, change: Callable[[dict], T]) -> T:
+        """Runs `change` on the template records (name -> record) and saves
+        what it did to them, all in one step: builds in other processes wait,
+        and a crash leaves either all of it or none."""
+        prefix = "template/"
+
+        def edit(records: dict) -> T:
+            templates = {k[len(prefix) :]: v for k, v in records.items() if k.startswith(prefix)}
+            result = change(templates)
+            for k in [k for k in records if k.startswith(prefix)]:
+                del records[k]
+            records.update({prefix + name: rec for name, rec in templates.items()})
+            return result
+
+        return _edit_records(edit)
+
     async def delete_template(self, name: str) -> bool:
         rec = self.template(name)
         if rec is None:
@@ -1750,14 +1848,16 @@ class CuaBackend:
             space_id, url = held
             self._direct_claims[url] -= 1
             last = self._direct_claims[url] <= 0
-        _save_record(name, None)
         if last:
-            c = await self.client()
             try:
-                await c.spaces().delete(space_id)
-            except Exception as e:  # noqa: BLE001
+                await (await self.client()).spaces().delete(space_id)
+            except BaseException as e:
                 if type(e).__name__ != "NotFound":
+                    with self._guard:  # still there: the claim stays, to delete it again
+                        self._direct[name] = held
+                        self._direct_claims[url] += 1
                     raise
+        self.forget(name)
         return True
 
     async def state(self, sandbox_id: str) -> Optional[str]:
@@ -1765,7 +1865,7 @@ class CuaBackend:
         c = await self.client()
         if sandbox_id in self._direct:
             return "running"
-        for s in await self._spaces(c, _load_records()):
+        for s in await self._spaces(c):
             if s.name == sandbox_id:
                 return "paused" if await self._off(c, s) else "running"
         for sb in await c.sandboxes().list("local"):
@@ -1821,13 +1921,15 @@ class CuaBackend:
             pass
 
     def forget(self, sandbox_id: str) -> None:
+        """Drops the record of a sandbox that is gone. It is gone whether or
+        not that works, so a failure is only logged."""
         try:
             _save_record(sandbox_id, None)
-        except OSError:
-            pass
+        except (OSError, StateFileError) as e:
+            logger.warning("cua-e2b: could not drop the record of %s: %s", sandbox_id, e)
 
     @staticmethod
-    async def _spaces(c, records: dict) -> list:
+    async def _spaces(c) -> list:
         """The Spaces of this machine. When the account's other machines cannot
         be listed (signed out / relay refused), the Spaces this machine created
         are resolved one by one from the records, so listing never depends on
@@ -1838,7 +1940,7 @@ class CuaBackend:
             if type(e).__name__ != "Unauthenticated":
                 raise
         out = []
-        for name, rec in records.items():
+        for name, rec in _load_records().items():
             ref = rec.get("space_id") if isinstance(rec, dict) else None
             if not ref or not name.startswith(NAME_PREFIX):
                 continue
@@ -1854,7 +1956,7 @@ class CuaBackend:
         out = []
         seen = set()
         shared = {space_id for space_id, _ in self._direct.values()}
-        for s in await self._spaces(c, records):
+        for s in await self._spaces(c):
             if not s.name.startswith(NAME_PREFIX) or s.id in shared:
                 continue  # a `direct:` machine is listed once per sandbox below
             seen.add(s.name)

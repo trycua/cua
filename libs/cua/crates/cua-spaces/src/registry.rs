@@ -251,6 +251,16 @@ impl RelaySetting {
     }
 }
 
+/// Whether a create keeps its Space off the account: its `relay` option, or
+/// the label that says the same.
+pub(crate) fn asks_relay_off(create: &crate::SpaceCreate) -> bool {
+    create.relay == Some(false)
+        || create
+            .labels
+            .get(RELAY_LABEL)
+            .is_some_and(|v| RelaySetting::parse(v).is_ok_and(|s| !s.is_on()))
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -536,6 +546,13 @@ impl Registry {
     /// What is kept about one Space (any accepted spelling of its id).
     pub fn meta(&self, id: &str) -> Option<SpaceMeta> {
         self.all_meta().remove(&crate::id::canonical_id(id))
+    }
+
+    /// [`Self::meta`], or why the records can't be read: for a decision that
+    /// must not take an unreadable file for a Space with no record.
+    pub fn try_meta(&self, id: &str) -> Result<Option<SpaceMeta>> {
+        let _g = self.lock.lock().expect("registry lock");
+        Ok(self.read_meta()?.remove(&crate::id::canonical_id(id)))
     }
 
     /// Changes what is kept about a Space (atomic; an empty record is
@@ -1060,6 +1077,20 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn try_meta_tells_an_unreadable_file_from_no_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = Registry::new(dir.path().join("cua"));
+        assert!(reg.try_meta("local:a").unwrap().is_none());
+        reg.update_meta("local:a", |m| m.depth = 1).unwrap();
+        assert_eq!(reg.try_meta("local:a").unwrap().unwrap().depth, 1);
+        assert!(reg.try_meta("local:b").unwrap().is_none());
+        for raw in ["", "{\"local:a\":", "[]"] {
+            std::fs::write(reg.meta_path(), raw).unwrap();
+            assert!(reg.try_meta("local:a").is_err(), "{raw:?}");
+        }
+    }
 
     #[test]
     fn meta_survives_upserts_and_leaves_with_the_space() {

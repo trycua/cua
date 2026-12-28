@@ -54,53 +54,22 @@ pub(crate) fn terminate_running(host: &dyn HostEffects, pattern: &str) {
     std::thread::sleep(std::time::Duration::from_millis(500));
 }
 
-/// Write one verified bundle entry to `dest`, creating parent directories.
-/// Unix permissions come from the entry (0600 when it carries none, or when
-/// `owner_only` is set — credential blobs are always tightened). The file and
-/// any directory created for it are reported in `record`.
+/// Write one verified bundle entry to `dest` (see
+/// [`ImportRecord::write_file`]). Unix permissions come from the entry (0600
+/// when it carries none, or when `owner_only` is set: credential blobs are
+/// always tightened).
 pub(crate) fn write_entry(
     dest: &Path,
     entry: &VerifiedEntry,
     owner_only: bool,
     record: &mut ImportRecord,
 ) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        record.create_dir_all(parent)?;
-    }
-    // Recorded before the write: a failure part way through still leaves a
-    // path for the cleanup to remove.
-    record.file_written(dest);
-    std::fs::write(dest, &entry.bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = if owner_only || entry.mode & 0o777 == 0 {
-            0o600
-        } else {
-            entry.mode & 0o777
-        };
-        let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(mode));
-    }
-    #[cfg(not(unix))]
-    let _ = owner_only;
-    Ok(())
-}
-
-/// Write `bytes` to `dest`, creating parent directories, at mode 0600 (unix).
-/// Used by imports that synthesize a file (profiles.ini, user.js) rather than
-/// copying one from the bundle.
-pub(crate) fn write_new(dest: &Path, bytes: &[u8], record: &mut ImportRecord) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        record.create_dir_all(parent)?;
-    }
-    record.file_written(dest);
-    std::fs::write(dest, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    let mode = if owner_only || entry.mode & 0o777 == 0 {
+        0o600
+    } else {
+        entry.mode & 0o777
+    };
+    Ok(record.write_file(dest, mode, &entry.bytes)?)
 }
 
 /// Test fixtures: bundles written with the shared [`BundleWriter`], exactly

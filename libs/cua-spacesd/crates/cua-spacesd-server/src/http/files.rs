@@ -7,7 +7,8 @@
 //! The signature is HMAC-SHA256 (key derived from the root token) over the
 //! method, absolute path, expiry and the optional response overrides, the
 //! user to act as and the create-parents flag, so none of them can be
-//! altered. Expiry is mandatory. A full disk answers `507 Insufficient
+//! altered. Each field is signed with its length, so text cannot move from one
+//! to another, and control characters are refused. Expiry is mandatory. A full disk answers `507 Insufficient
 //! Storage`.
 //!
 //! A URL signed for `PUT` takes the raw body with `PUT`, or the first file
@@ -74,33 +75,57 @@ pub struct Extras {
     pub create_parents: bool,
 }
 
+/// Key purpose of the signature. The version names the byte encoding of
+/// [`signature`]: changing the encoding needs a new one, so a signature over
+/// the old bytes never verifies as one over the new.
+const KEY_PURPOSE: &str = "files-v2";
+
+/// Appends one field so that no other list of fields has the same bytes:
+/// whether it is set, its length, then its bytes. Text in one field can never
+/// be read as the start of another.
+fn sign_field(mac: &mut Hmac<Sha256>, value: Option<&[u8]>) {
+    let bytes = value.unwrap_or_default();
+    mac.update(&[u8::from(value.is_some())]);
+    mac.update(&(bytes.len() as u64).to_be_bytes());
+    mac.update(bytes);
+}
+
+/// The signature. Every field is always written, in this order, set or not.
 fn signature(ctx: &ServerContext, method: &str, path: &str, exp: u64, extras: &Extras) -> Vec<u8> {
-    let key = ctx.auth().derive_key("files-v1");
+    fn optional(text: &str) -> Option<&[u8]> {
+        (!text.is_empty()).then_some(text.as_bytes())
+    }
+    let key = ctx.auth().derive_key(KEY_PURPOSE);
     let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("hmac key");
-    for part in [
-        method,
-        path,
-        &exp.to_string(),
-        &extras.content_type,
-        &extras.download_name,
-    ] {
-        mac.update(part.as_bytes());
-        mac.update(b"\n");
-    }
-    // Optional parts are appended only when set, so URLs signed before they
-    // existed (and URLs without them) keep their signatures.
-    if !extras.run_as.is_empty() {
-        mac.update(b"run_as=");
-        mac.update(extras.run_as.as_bytes());
-        mac.update(b"\n");
-    }
-    if extras.create_parents {
-        mac.update(b"create_parents=1\n");
-    }
+    sign_field(&mut mac, Some(method.as_bytes()));
+    sign_field(&mut mac, Some(path.as_bytes()));
+    sign_field(&mut mac, Some(&exp.to_be_bytes()));
+    sign_field(&mut mac, optional(&extras.content_type));
+    sign_field(&mut mac, optional(&extras.download_name));
+    sign_field(&mut mac, optional(&extras.run_as));
+    sign_field(&mut mac, Some(&[u8::from(extras.create_parents)]));
     mac.finalize().into_bytes().to_vec()
 }
 
-/// Mints a signed URL for `method` on the absolute `path`.
+/// Refuses ASCII control characters in any text field. None has a use for
+/// them, and the content type and download name become response headers.
+fn check_text(method: &str, path: &str, extras: &Extras) -> Result<(), &'static str> {
+    for (value, refusal) in [
+        (method, "control character in method"),
+        (path, "control character in path"),
+        (&extras.content_type, "control character in content type"),
+        (&extras.download_name, "control character in download name"),
+        (&extras.run_as, "control character in run_as"),
+    ] {
+        if value.bytes().any(|b| b.is_ascii_control()) {
+            return Err(refusal);
+        }
+    }
+    Ok(())
+}
+
+/// Mints a signed URL for `method` on the absolute `path`. Fails when a field
+/// holds a control character.
 #[allow(clippy::too_many_arguments)]
 pub fn sign(
     ctx: &ServerContext,
@@ -111,7 +136,7 @@ pub fn sign(
     download_name: &str,
     run_as: &str,
     create_parents: bool,
-) -> SignedUrl {
+) -> Result<SignedUrl, &'static str> {
     let exp = expires_at
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -122,6 +147,7 @@ pub fn sign(
         run_as: run_as.to_owned(),
         create_parents,
     };
+    check_text(method, path, &extras)?;
     let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .encode(signature(ctx, method, path, exp, &extras));
     let mut url = format!(
@@ -145,10 +171,10 @@ pub fn sign(
         url.push_str("&pp=1");
     }
     url.push_str(&format!("&sig={sig}"));
-    SignedUrl {
+    Ok(SignedUrl {
         url_path: url,
         expires_at: UNIX_EPOCH + Duration::from_secs(exp),
-    }
+    })
 }
 
 /// Why a signed request was refused.
@@ -214,6 +240,7 @@ pub fn verify(ctx: &ServerContext, method: &Method, uri: &Uri) -> Result<Verifie
         run_as: q.get("ru").cloned().unwrap_or_default(),
         create_parents: q.get("pp").is_some_and(|v| v == "1"),
     };
+    check_text(signed_method, path, &extras).map_err(Refusal::BadRequest)?;
     let expected = signature(ctx, signed_method, path, exp, &extras);
     if !crate::util::constant_time_eq(&sig, &expected) {
         return Err(Refusal::Forbidden);
@@ -763,7 +790,8 @@ mod tests {
             "x.png",
             "",
             false,
-        );
+        )
+        .unwrap();
         let ok = verify(&ctx, &Method::GET, &uri(&signed.url_path)).unwrap();
         assert_eq!(ok.path, "/tmp/a b.png");
         assert_eq!(ok.download_name, "x.png");
@@ -807,7 +835,8 @@ mod tests {
             "",
             "",
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(
             verify(&ctx, &Method::PUT, &uri(&signed.url_path)).unwrap_err(),
             Refusal::Expired
@@ -823,7 +852,7 @@ mod tests {
     fn the_user_and_create_parents_are_signed_and_post_uses_a_put_url() {
         let ctx = ctx();
         let exp = SystemTime::now() + Duration::from_secs(60);
-        let signed = sign(&ctx, "PUT", "/tmp/u", exp, "", "", "bob", true);
+        let signed = sign(&ctx, "PUT", "/tmp/u", exp, "", "", "bob", true).unwrap();
         assert!(signed.url_path.contains("&ru=bob") && signed.url_path.contains("&pp=1"));
         let ok = verify(&ctx, &Method::PUT, &uri(&signed.url_path)).unwrap();
         assert_eq!((ok.run_as.as_str(), ok.create_parents), ("bob", true));
@@ -845,7 +874,7 @@ mod tests {
                 "{tampered}"
             );
         }
-        let plain = sign(&ctx, "PUT", "/tmp/u", exp, "", "", "", false);
+        let plain = sign(&ctx, "PUT", "/tmp/u", exp, "", "", "", false).unwrap();
         let added = format!("{}&ru=root", plain.url_path.replace("&sig=", "&x=1&sig="));
         assert_eq!(
             verify(&ctx, &Method::PUT, &uri(&added)).unwrap_err(),
@@ -853,31 +882,200 @@ mod tests {
             "a user cannot be added to a URL signed without one"
         );
         // A POST never works on a URL signed for GET.
-        let get = sign(&ctx, "GET", "/tmp/u", exp, "", "", "", false);
+        let get = sign(&ctx, "GET", "/tmp/u", exp, "", "", "", false).unwrap();
         assert_eq!(
             verify(&ctx, &Method::POST, &uri(&get.url_path)).unwrap_err(),
             Refusal::Forbidden
         );
     }
 
-    #[test]
-    fn urls_signed_without_the_new_parts_keep_their_signatures() {
-        // The signature of a URL with no user and no create-parents flag is
-        // the original one (method, path, expiry, content type, name), so
-        // outstanding URLs stay valid across an upgrade.
-        let ctx = ctx();
-        let key = ctx.auth().derive_key("files-v1");
-        let exp = 1_900_000_000u64;
+    fn later() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(60)
+    }
+
+    fn encode(sig: impl AsRef<[u8]>) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig)
+    }
+
+    /// The signature of the first format: fields ended by a newline, the
+    /// optional ones left out when unset.
+    fn v1_signature(ctx: &ServerContext, purpose: &str, fields: &[&str]) -> String {
+        let key = ctx.auth().derive_key(purpose);
         let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
-        for part in ["GET", "/tmp/a", &exp.to_string(), "", ""] {
-            mac.update(part.as_bytes());
+        for field in fields {
+            mac.update(field.as_bytes());
             mac.update(b"\n");
         }
-        let legacy = mac.finalize().into_bytes().to_vec();
+        encode(mac.finalize().into_bytes())
+    }
+
+    #[test]
+    fn a_user_cannot_be_moved_into_the_download_name() {
+        let ctx = ctx();
+        let signed = sign(&ctx, "GET", "/tmp/a", later(), "", "", "bob", false).unwrap();
+        assert!(verify(&ctx, &Method::GET, &uri(&signed.url_path)).is_ok());
+        // The same bytes under the first format: `run_as=bob` as text of the
+        // name, and no user.
+        for dn in ["%0Arun_as%3Dbob", "%0Arun_as=bob", "run_as%3Dbob", "bob"] {
+            let moved = signed.url_path.replace("&ru=bob", &format!("&dn={dn}"));
+            assert_ne!(moved, signed.url_path);
+            assert!(verify(&ctx, &Method::GET, &uri(&moved)).is_err(), "{moved}");
+        }
+        let stripped = signed.url_path.replace("&ru=bob", "");
         assert_eq!(
-            legacy,
-            signature(&ctx, "GET", "/tmp/a", exp, &Extras::default())
+            verify(&ctx, &Method::GET, &uri(&stripped)).unwrap_err(),
+            Refusal::Forbidden
         );
+        let emptied = signed.url_path.replace("&ru=bob", "&ru=");
+        assert_eq!(
+            verify(&ctx, &Method::GET, &uri(&emptied)).unwrap_err(),
+            Refusal::Forbidden
+        );
+    }
+
+    #[test]
+    fn a_download_name_cannot_add_a_user_or_a_flag() {
+        let ctx = ctx();
+        for name in ["x\nrun_as=root", "\nrun_as=root", "x\ncreate_parents=1"] {
+            assert!(sign(&ctx, "GET", "/tmp/a", later(), "", name, "", false).is_err());
+        }
+        // Without the newline the name can be signed, and stays a name.
+        let name = "xrun_as=root";
+        let signed = sign(&ctx, "GET", "/tmp/a", later(), "", name, "", false).unwrap();
+        let ok = verify(&ctx, &Method::GET, &uri(&signed.url_path)).unwrap();
+        assert_eq!((ok.download_name.as_str(), ok.run_as.as_str()), (name, ""));
+        let split = signed.url_path.replace("dn=xrun_as%3Droot", "dn=x&ru=root");
+        assert_ne!(split, signed.url_path);
+        assert_eq!(
+            verify(&ctx, &Method::GET, &uri(&split)).unwrap_err(),
+            Refusal::Forbidden
+        );
+    }
+
+    #[test]
+    fn no_two_field_lists_share_a_signature() {
+        // The same text split differently over neighbouring fields.
+        let ctx = ctx();
+        let extras = |ct: &str, dn: &str, ru: &str, pp: bool| Extras {
+            content_type: ct.into(),
+            download_name: dn.into(),
+            run_as: ru.into(),
+            create_parents: pp,
+        };
+        let cases = [
+            ("GET", "/a", extras("", "", "", false)),
+            ("GET", "/a", extras("", "", "", true)),
+            ("GET", "/a", extras("ab", "", "", false)),
+            ("GET", "/a", extras("a", "b", "", false)),
+            ("GET", "/a", extras("", "ab", "", false)),
+            ("GET", "/a", extras("", "a", "b", false)),
+            ("GET", "/a", extras("", "", "ab", false)),
+            ("GET", "/a", extras("", "\nrun_as=ab", "", false)),
+            ("GET", "/aab", extras("", "", "", false)),
+            ("GET/a", "", extras("", "", "", false)),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (method, path, extras) in &cases {
+            assert!(
+                seen.insert(signature(&ctx, method, path, 7, extras)),
+                "{method} {path} {extras:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_characters_are_refused_when_signing_and_when_verifying() {
+        let ctx = ctx();
+        for byte in (0u8..=0x1f).chain([0x7f]) {
+            let bad = format!("a{}b", char::from(byte));
+            for (path, ct, dn, ru) in [
+                (format!("/tmp/{bad}"), "", "", ""),
+                ("/tmp/a".into(), bad.as_str(), "", ""),
+                ("/tmp/a".into(), "", bad.as_str(), ""),
+                ("/tmp/a".into(), "", "", bad.as_str()),
+            ] {
+                assert!(
+                    sign(&ctx, "GET", &path, later(), ct, dn, ru, false).is_err(),
+                    "{byte:#x}"
+                );
+                // Even under a signature that is right for these fields.
+                let extras = Extras {
+                    content_type: ct.into(),
+                    download_name: dn.into(),
+                    run_as: ru.into(),
+                    create_parents: false,
+                };
+                let exp = crate::util::unix_now() + 60;
+                let encoded = |text: &str| utf8_percent_encode(text, QUERY).to_string();
+                let url = format!(
+                    "/files?path={}&method=GET&exp={exp}&ct={}&dn={}&ru={}&sig={}",
+                    encoded(&path),
+                    encoded(ct),
+                    encoded(dn),
+                    encoded(ru),
+                    encode(signature(&ctx, "GET", &path, exp, &extras)),
+                );
+                assert!(
+                    matches!(
+                        verify(&ctx, &Method::GET, &uri(&url)),
+                        Err(Refusal::BadRequest(_))
+                    ),
+                    "{url}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signatures_of_the_first_format_are_refused() {
+        let ctx = ctx();
+        let exp = (crate::util::unix_now() + 60).to_string();
+        // Neither under the first key nor under the current one.
+        for purpose in ["files-v1", KEY_PURPOSE] {
+            let plain = v1_signature(&ctx, purpose, &["GET", "/tmp/a", &exp, "", ""]);
+            let url = format!("/files?path=%2Ftmp%2Fa&method=GET&exp={exp}&sig={plain}");
+            assert_eq!(
+                verify(&ctx, &Method::GET, &uri(&url)).unwrap_err(),
+                Refusal::Forbidden
+            );
+            let user = v1_signature(
+                &ctx,
+                purpose,
+                &["GET", "/tmp/a", &exp, "", "", "run_as=bob"],
+            );
+            for rest in ["&ru=bob", "&dn=%0Arun_as%3Dbob"] {
+                let url = format!("/files?path=%2Ftmp%2Fa&method=GET&exp={exp}{rest}&sig={user}");
+                assert!(verify(&ctx, &Method::GET, &uri(&url)).is_err(), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_field_survives_the_round_trip() {
+        let ctx = ctx();
+        let get = sign(
+            &ctx,
+            "GET",
+            "/tmp/r\u{e9}sum\u{e9} &=%.pdf",
+            later(),
+            "text/plain; charset=utf-8",
+            "r\u{e9}sum\u{e9} \"1\".pdf",
+            "bob",
+            false,
+        )
+        .unwrap();
+        for method in [Method::GET, Method::HEAD] {
+            let ok = verify(&ctx, &method, &uri(&get.url_path)).unwrap();
+            assert_eq!(ok.path, "/tmp/r\u{e9}sum\u{e9} &=%.pdf");
+            assert_eq!(ok.content_type, "text/plain; charset=utf-8");
+            assert_eq!(ok.download_name, "r\u{e9}sum\u{e9} \"1\".pdf");
+            assert_eq!((ok.run_as.as_str(), ok.create_parents), ("bob", false));
+        }
+        let put = sign(&ctx, "PUT", "/tmp/up", later(), "", "", "", true).unwrap();
+        for method in [Method::PUT, Method::POST] {
+            let ok = verify(&ctx, &method, &uri(&put.url_path)).unwrap();
+            assert_eq!((ok.path.as_str(), ok.create_parents), ("/tmp/up", true));
+        }
     }
 
     #[test]

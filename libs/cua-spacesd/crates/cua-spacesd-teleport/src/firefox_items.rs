@@ -222,8 +222,11 @@ pub fn install_cookies(
         return Ok(0);
     }
     let db = profile.join("cookies.sqlite");
-    let existed = db.is_file();
-    std::fs::create_dir_all(profile).map_err(perr)?;
+    record.guard(&db)?;
+    record.create_dir_all(profile)?;
+    if !db.try_exists()? {
+        record.file_created(&db)?;
+    }
     let conn = rusqlite::Connection::open(&db)
         .map_err(|e| perr(format!("opening cookies.sqlite: {e}")))?;
     conn.execute_batch(&format!(
@@ -235,9 +238,6 @@ pub fn install_cookies(
           CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes));"
     ))
     .map_err(|e| perr(format!("creating moz_cookies: {e}")))?;
-    if !existed {
-        record.file_written(&db);
-    }
     let now_us = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
@@ -911,7 +911,7 @@ fn master_key(profile: &Path) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ledger::{block_private_write, Ledger, LedgerStore, WipeReport};
+    use crate::ledger::{block_private_write, LedgerStore, WipeReport};
     use cua_teleport_bundle::cookies::CookieExtra;
     use cua_teleport_bundle::firefox_nss::testing as nss;
 
@@ -1099,27 +1099,19 @@ mod tests {
             self.home.path().join("profile")
         }
 
-        /// Imports and ledgers a delivery, merged with an earlier one under
-        /// the same id, as the service does.
+        /// Imports and ledgers a delivery, as the receiver does.
         fn deliver(&self, id: &str, logins: &[LoginItem], storage: &[LocalStorageItem]) {
             let mut record = ImportRecord::default();
             install_logins(&self.profile(), logins, &mut record).unwrap();
             install_local_storage(&self.profile(), storage, &mut record).unwrap();
-            if let Some(earlier) = self.ledgers.read(id).unwrap() {
-                let mut merged = earlier.record();
-                merged.merge(&record);
-                record = merged;
-            }
-            self.ledgers
-                .write(&Ledger::new(id, "firefox", &record, 0, 1))
-                .unwrap();
+            self.ledgers.commit(&record, id, "firefox", 0).unwrap();
         }
 
         fn wipe(&self, id: &str) -> WipeReport {
-            let ledger = self.ledgers.read(id).unwrap().expect("ledgered");
             self.ledgers
-                .wipe_and_forget(&ledger, self.home.path(), &crate::host::FakeHost::new())
+                .wipe_and_forget(id, self.home.path(), &crate::host::FakeHost::new())
                 .unwrap()
+                .expect("ledgered")
         }
 
         fn wipe_completely(&self, id: &str) -> WipeReport {
@@ -1498,11 +1490,11 @@ mod tests {
 
     /// Undoes a failed import the way the receiver does.
     fn undo_partial(s: &Space, record: &ImportRecord) {
-        let receiver = crate::Receiver::with_host(
-            s.home.path().to_path_buf(),
-            std::sync::Arc::new(crate::host::FakeHost::new()),
-        );
-        let report = receiver.wipe(&Ledger::new("", "firefox", record, 0, 0));
+        let host = crate::host::FakeHost::new();
+        let report = s
+            .ledgers
+            .roll_back("firefox", record, s.home.path(), &host)
+            .unwrap();
         assert!(report.complete(), "{:?}", report.errors);
         assert!(report.refused.is_empty(), "{:?}", report.refused);
     }
@@ -1683,7 +1675,16 @@ mod tests {
             std::sync::Arc::new(crate::host::FakeHost::new()),
         );
         let e = receiver
-            .import_bytes(&bundle, "firefox", false)
+            .import_bytes(
+                &bundle,
+                "firefox",
+                false,
+                &crate::Delivery {
+                    ledgers: &s.ledgers,
+                    import_id: "broken",
+                    expires_at_ms: 0,
+                },
+            )
             .unwrap_err();
         assert!(e.to_string().contains("logins.json is not valid"), "{e}");
         assert_eq!(std::fs::read(profile.join(LOGINS)).unwrap(), b"{broken");

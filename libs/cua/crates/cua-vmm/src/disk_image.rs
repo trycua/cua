@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Result, VmmError};
 
 const QCOW2_MAGIC: &[u8] = b"QFI\xfb";
-const V2_HEADER: usize = 72;
+pub(crate) const V2_HEADER: usize = 72;
 const V3_HEADER: usize = 104;
 
 /// `incompatible_features`: the guest data is in another file.

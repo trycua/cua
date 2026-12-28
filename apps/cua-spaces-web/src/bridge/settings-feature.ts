@@ -39,6 +39,7 @@ import type {
   UpdateState,
 } from "./contracts/settings";
 import type { HostEvent, SettingsValues } from "./protocol";
+import { Reads } from "./reads";
 import {
   aboutView,
   approveOpen,
@@ -187,7 +188,7 @@ export class SettingsFeature {
   private ensured = new Set<FeatureName>();
   /** Shown by the parity harness: host answers no longer replace them. */
   private pinned = new Set<FeatureName>();
-  private inflight = new Map<FeatureName, Promise<void>>();
+  private readonly reads = new Reads<FeatureName>((name) => this.load(name));
   private postListeners = new Set<(note: SystemNote) => void>();
   private timers = new Map<string, ReturnType<typeof setInterval>>();
   private unsubscribe: () => void;
@@ -253,21 +254,18 @@ export class SettingsFeature {
     this.ensured.add(name);
     // The launch-at-login line and Storage's place follow the experiments.
     if (name === "loginItem" || name === "storage") this.ensure("experiments");
-    if (name === "update") this.every("update-slow", UPDATE_POLL_MS, () => this.refresh("update"));
-    if (name === "notifications") this.every("notifications", NOTIFICATIONS_POLL_MS, () => this.refresh("notifications"));
-    void this.refresh(name);
+    if (name === "update") this.every("update-slow", UPDATE_POLL_MS, () => this.reads.join("update"));
+    if (name === "notifications") this.every("notifications", NOTIFICATIONS_POLL_MS, () => this.reads.join("notifications"));
+    void this.reads.join(name);
   }
 
+  /** Reads `name` again: its answer is never from before this call (`Reads.fresh`). */
   refresh(name: FeatureName): Promise<void> {
-    const running = this.inflight.get(name);
-    if (running) return running;
-    const p = this.load(name).finally(() => this.inflight.delete(name));
-    this.inflight.set(name, p);
-    return p;
+    return this.reads.fresh(name);
   }
 
   private async load(name: FeatureName): Promise<void> {
-    if (this.pinned.has(name)) return;
+    if (this.disposed || this.pinned.has(name)) return;
     this.set(name, { isLoading: this.resources[name].data === undefined, error: null });
     try {
       // Read first, then apply unless the parity harness pinned it meanwhile.
@@ -284,7 +282,7 @@ export class SettingsFeature {
           if (pinned()) return;
           this.update = state;
           // A running download is followed closely; the host's event covers the rest.
-          if (state.status === "downloading") this.every("update", UPDATE_DOWNLOAD_POLL_MS, () => this.refresh("update"));
+          if (state.status === "downloading") this.every("update", UPDATE_DOWNLOAD_POLL_MS, () => this.reads.join("update"));
           else this.stop("update");
           break;
         }
@@ -756,7 +754,7 @@ export class SettingsFeature {
   private watchStorage(section: SettingsSection | null): void {
     const rows = section?.rows ?? [];
     const settling = rows.some((r) => r.id === "mount-approval" || r.id === "s3-prompt" || (r.id === "mount-path" && !r.button));
-    if (settling && !this.pinned.has("storage")) this.every("storage", STORAGE_POLL_MS, () => this.refresh("storage"));
+    if (settling && !this.pinned.has("storage")) this.every("storage", STORAGE_POLL_MS, () => this.reads.join("storage"));
     else this.stop("storage");
   }
 
@@ -791,8 +789,6 @@ export class SettingsFeature {
     this.publish("notifications");
     if (this.pinned.has("notifications")) return;
     await this.adapter.call("notifications.markRead", { ids: [id] });
-    // A poll that started before the ack may answer it unread: read again after it.
-    await this.inflight.get("notifications");
     await this.refresh("notifications");
   }
 
@@ -807,8 +803,6 @@ export class SettingsFeature {
     if (mine || theirs.length) this.publish("notifications");
     if (!theirs.length || this.pinned.has("notifications")) return;
     await this.adapter.call("notifications.delete", { ids: theirs });
-    // A poll that started before the delete may still list them: read again after it.
-    await this.inflight.get("notifications");
     await this.refresh("notifications");
   }
 
@@ -820,7 +814,6 @@ export class SettingsFeature {
     if (had) this.publish("notifications");
     if (this.pinned.has("notifications")) return;
     await this.adapter.call("notifications.deleteAll", {});
-    await this.inflight.get("notifications");
     await this.refresh("notifications");
   }
 

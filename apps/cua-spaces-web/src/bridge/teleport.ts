@@ -394,6 +394,8 @@ export class TeleportStore {
     const s = this.session;
     const t = tile ?? this.view?.grid.sections.flatMap((x) => x.tiles).find((x) => x.selected);
     if (!s || !t || t.disabled) return;
+    const opened = this.generation;
+    const live = () => this.generation === opened;
     this.select(t.id);
     if (s.tab === "apps") {
       this.send({ type: "choose", id: t.id });
@@ -402,10 +404,11 @@ export class TeleportStore {
       if (!path) return;
       try {
         const entry = await this.adapter.call("teleport.entryForPath", { path });
+        if (!live()) return;
         this.patch({ tab: "apps" });
         this.send({ type: "preselect", entry });
       } catch (e) {
-        this.send({ type: "failed", message: words(e) });
+        if (live()) this.send({ type: "failed", message: words(e) });
       }
     } else {
       const w = s.remoteWindows?.find((x) => x.id === t.id);
@@ -416,7 +419,7 @@ export class TeleportStore {
         appName: w?.appName ?? "",
         title: w?.title ?? t.title,
       });
-      this.close();
+      if (live()) this.close();
     }
   }
 

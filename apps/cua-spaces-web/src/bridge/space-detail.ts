@@ -220,6 +220,7 @@ export type PipOutcome = "done" | "open-window";
 
 export class SpaceDetailStore {
   private readings = new Map<string, DetailReadings>();
+  /** Each watched Space's watchers, and the next timer of each of its loops. */
   private watched = new Map<string, { count: number; timers: ReturnType<typeof setTimeout>[] }>();
   /** Spaces whose readings the parity harness put on screen: not polled. */
   private held = new Set<string>();
@@ -269,16 +270,17 @@ export class SpaceDetailStore {
     w.count += 1;
     this.watched.set(spaceId, w);
     if (w.count === 1 && !this.held.has(spaceId)) {
-      const loop = (read: () => Promise<void>, every: number) => {
+      const loop = (i: number, read: () => Promise<void>, every: number) => {
         const tick = async () => {
           await read();
-          if (this.watched.get(spaceId)?.count && !this.disposed) w.timers.push(setTimeout(tick, every));
+          // Not one a later watch replaced: that watch has loops of its own.
+          if (this.watched.get(spaceId) === w && !this.disposed) w.timers[i] = setTimeout(tick, every);
         };
         void tick();
       };
-      loop(() => this.readUsage(spaceId), USAGE_REFRESH_MS);
-      loop(() => this.readWindows(spaceId), WINDOWS_REFRESH_MS);
-      loop(() => this.readRuns(spaceId), RUNS_REFRESH_MS);
+      loop(0, () => this.readUsage(spaceId), USAGE_REFRESH_MS);
+      loop(1, () => this.readWindows(spaceId), WINDOWS_REFRESH_MS);
+      loop(2, () => this.readRuns(spaceId), RUNS_REFRESH_MS);
     }
     return () => {
       w.count -= 1;

@@ -77,6 +77,11 @@ describe.skipIf(process.platform === "win32")("running cua", () => {
     expect(r.ok).toBe(false);
     expect(failureText(r.stderr, r.status)).toBe("host setup failed at register: the pairing code expired");
   });
+  it("reads the reason to its end, also what comes after cua exited", async () => {
+    const cua = script("late", `(sleep 0.2; echo "the pairing code expired" >&2) & exit 1`);
+    const r = await runCua(cua, [], {});
+    expect(failureText(r.stderr, r.status)).toBe("the pairing code expired");
+  });
   it("stops a run that takes too long", async () => {
     const cua = script("slow", "sleep 5");
     expect(await runCua(cua, [], {}, 100)).toMatchObject({ ok: false, status: "timed out" });

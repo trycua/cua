@@ -110,6 +110,7 @@ func newHarnessWith(t *testing.T, rules string, edit func(*config.Config)) *harn
 		t.Fatal(err)
 	}
 	h.gw = gw
+	t.Cleanup(func() { gw.Close() })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -540,7 +541,6 @@ func TestForwardsReachTheGuest(t *testing.T) {
 		c.Forwards = []config.Forward{{Host: "127.0.0.1:" + strconv.Itoa(hostPort), Guest: guestIP + ":8080"}}
 		c.StaticLeases = map[string]string{guestIP: guestMAC}
 	})
-	t.Cleanup(func() { h.gw.Close() })
 	gl, err := gonet.ListenTCP(h.guest, tcpip.FullAddress{NIC: 1, Port: 8080}, ipv4.ProtocolNumber)
 	if err != nil {
 		t.Fatal(err)

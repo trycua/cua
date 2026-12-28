@@ -68,6 +68,9 @@ type Gateway struct {
 	pool  *tap.IPPool
 	// The VM's tree (nil: none): its running members, by tree address.
 	tree *tree.Peers
+	// closed is closed by Close.
+	closed    chan struct{}
+	closeOnce sync.Once
 
 	// HostLoopback is where a connection to the host address goes when a
 	// rule allows it (127.0.0.1; tests change it).
@@ -166,6 +169,7 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 		conns:        newRegistry(maxFlows),
 		bound:        newBindings(),
 		pool:         pool,
+		closed:       make(chan struct{}),
 		HostLoopback: netip.MustParseAddr("127.0.0.1"),
 		dialTimeout:  time.Duration(cfg.TCPConnectTimeoutSecs) * time.Second,
 		dial:         (&net.Dialer{}).DialContext,
@@ -246,8 +250,9 @@ func (g *Gateway) treeSocket(dst netip.Addr) (string, bool) {
 	return g.tree.Socket(dst)
 }
 
-// Close stops the published ports.
+// Close stops the published ports and following the host's name servers.
 func (g *Gateway) Close() error {
+	g.closeOnce.Do(func() { close(g.closed) })
 	if g.ports != nil {
 		return g.ports.Close()
 	}

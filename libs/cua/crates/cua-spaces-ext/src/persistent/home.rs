@@ -11,15 +11,20 @@
 //! channel, so a home of many small files costs one round trip, not one per
 //! file. Both run as the agent (`agent:<name>` in its Space), so the drive's
 //! access rules and secret scanner apply to what the agent wrote.
+//!
+//! A save deletes a stored file only when the run being saved is known to
+//! have held it ([`Restored`]), so a folder that was never filled, or is not
+//! there, can never empty the home.
 
 use crate::DriveResult as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use cua_spacesd_client::{Command, SpacesdClient, UploadOptions, pb};
 use cua_volume::sync::{self, FileState};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use cua_spaces::agents::quote;
 use cua_spaces::{Error, Result};
@@ -40,8 +45,73 @@ const PRUNE: &[&str] = &[
 /// Separates the two listings in the guest manifest output.
 const RS: &str = "--cua-manifest-hashes--";
 
+/// The last line of the guest manifest output: without it, the listing was
+/// cut short and says nothing about the files it lacks.
+const END: &str = "--cua-manifest-end--";
+
 /// Largest home moved in one transfer.
 pub const MAX_HOME_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Where a run of session 1 keeps the home, decided when it starts. Its
+/// saves go the same way, whatever the volume's state is by then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HomeRoute {
+    /// The agent's folder on the Space's mounted Cua Volume.
+    Volume,
+    /// A folder in the Space, copied in and out. `restored` is the id of the
+    /// [`Restored`] list of the files this run holds.
+    Copy { restored: String },
+}
+
+/// The files a copied home is known to have held: what its restore put
+/// there, then what each save found. The only ones a save may delete from
+/// the drive. Kept on this computer, one list per agent.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Restored {
+    id: String,
+    files: BTreeSet<String>,
+}
+
+impl Restored {
+    pub(super) fn path(dir: &Path, name: &str) -> PathBuf {
+        dir.join("homes").join(format!("{name}.json"))
+    }
+
+    /// The files list `id` holds. Empty (a save then deletes nothing) when
+    /// the agent's list is another run's, or cannot be read.
+    pub(crate) fn files(dir: &Path, name: &str, id: &str) -> BTreeSet<String> {
+        std::fs::read(Self::path(dir, name))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Restored>(&b).ok())
+            .filter(|r| r.id == id)
+            .map(|r| r.files)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn write(dir: &Path, name: &str, id: &str, files: BTreeSet<String>) -> Result<()> {
+        let path = Self::path(dir, name);
+        cua_home::guard_write(&path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let list = Restored {
+            id: id.to_string(),
+            files,
+        };
+        cua_home::write_private(&path, &serde_json::to_vec(&list)?)?;
+        Ok(())
+    }
+
+    pub(crate) fn forget(dir: &Path, name: &str) -> Result<()> {
+        let path = Self::path(dir, name);
+        cua_home::guard_write(&path)?;
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+}
 
 /// What one restore or save moved.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -100,7 +170,18 @@ async fn sh(guest: &SpacesdClient, script: &str, timeout: Duration) -> Result<Ve
             ),
         ));
     }
-    Ok(out.stdout.to_vec())
+    whole_output(out)
+}
+
+/// The command's stdout, unless some of its output never arrived.
+fn whole_output(out: cua_spacesd_client::Output) -> Result<Vec<u8>> {
+    if out.dropped_bytes > 0 {
+        return Err(Error::Transfer(format!(
+            "{} bytes of the Space's answer were lost on the way",
+            out.dropped_bytes
+        )));
+    }
+    Ok(out.stdout)
 }
 
 /// Checks that the agent's folder `dir` on the guest's mounted Cua Volume
@@ -123,13 +204,14 @@ pub async fn probe_mounted(guest: &SpacesdClient, dir: &str, timeout: Duration) 
 }
 
 /// Every file under `dir` in the guest with its SHA-256 and size (relative
-/// `/` paths; ignored files left out).
+/// `/` paths; ignored files left out). A `dir` that is not there is an
+/// error, never an empty home.
 pub async fn guest_manifest(
     guest: &SpacesdClient,
     dir: &str,
 ) -> Result<BTreeMap<String, FileState>> {
     let out = sh(guest, &manifest_script(dir), Duration::from_secs(300)).await?;
-    Ok(parse_manifest(&out))
+    parse_manifest(&out)
 }
 
 fn manifest_script(dir: &str) -> String {
@@ -143,8 +225,8 @@ fn manifest_script(dir: &str) -> String {
     // also avoids invoking a hash tool on stdin for an empty home.
     let find = format!("find . \\( {prune} \\) -prune -o -type f");
     format!(
-        r#"[ -d {d} ] || exit 0
-cd {d} || exit
+        r#"[ -d {d} ] || {{ echo "the home folder is missing: "{d} >&2; exit 66; }}
+cd -- {d} || exit
 if stat -c '%s' . >/dev/null 2>&1; then
     {find} -exec stat -c "$(printf '%s\t%s' '%s' '%n')" {{}} +
 else
@@ -155,14 +237,19 @@ if command -v sha256sum >/dev/null 2>&1; then
     {find} -exec sha256sum {{}} +
 else
     {find} -exec shasum -a 256 {{}} +
-fi"#,
+fi || exit
+echo {END}"#,
         d = quote(dir),
     )
 }
 
-fn parse_manifest(out: &[u8]) -> BTreeMap<String, FileState> {
+fn parse_manifest(out: &[u8]) -> Result<BTreeMap<String, FileState>> {
     let text = String::from_utf8_lossy(out);
-    let (sizes, hashes) = text.split_once(RS).unwrap_or((&text, ""));
+    // The end counts only as the last line, never inside a file's name.
+    let (sizes, hashes) = text
+        .strip_suffix(&format!("\n{END}\n"))
+        .and_then(|t| t.split_once(RS))
+        .ok_or_else(|| Error::Transfer("the list of the home's files is incomplete".into()))?;
     let mut size_of = std::collections::HashMap::new();
     for line in sizes.lines() {
         if let Some((s, p)) = line.split_once('\t') {
@@ -195,18 +282,25 @@ fn parse_manifest(out: &[u8]) -> BTreeMap<String, FileState> {
             },
         );
     }
-    m
+    Ok(m)
 }
 
-/// Pulls the drive's copy of `name`'s home into `dir` in the guest.
+/// Pulls the drive's copy of `name`'s home into `dir` in the guest. Also
+/// returns every file `dir` then holds: the first [`save`]'s `restored`.
 pub async fn restore(
     guest: &SpacesdClient,
     session: &cua_volume::Session,
     name: &str,
     dir: &str,
-) -> Result<Transfer> {
+) -> Result<(Transfer, BTreeSet<String>)> {
     let t0 = Instant::now();
     let prefix = cua_volume::path::agent_home(name).drive()?;
+    sh(
+        guest,
+        &format!("umask 077; mkdir -p {}", quote(dir)),
+        Duration::from_secs(30),
+    )
+    .await?;
     let have = guest_manifest(guest, dir).await?;
     let pulled = sync::pull(session, &prefix, &have).await.drive()?;
     let mut report = Transfer {
@@ -222,12 +316,6 @@ pub async fn restore(
             report.bytes
         )));
     }
-    sh(
-        guest,
-        &format!("umask 077; mkdir -p {}", quote(dir)),
-        Duration::from_secs(30),
-    )
-    .await?;
     if !pulled.files.is_empty() {
         let mut ar = tar::Builder::new(Vec::new());
         for (rel, bytes) in &pulled.files {
@@ -258,7 +346,7 @@ pub async fn restore(
         sh(
             guest,
             &format!(
-                "cd {d} && tar -xf {t} && rm -f {t}",
+                "cd -- {d} && tar -xf {t} && rm -f -- {t}",
                 d = quote(dir),
                 t = quote(&tmp)
             ),
@@ -275,23 +363,73 @@ pub async fn restore(
             .join(" ");
         sh(
             guest,
-            &format!("cd {} && rm -f {list}", quote(dir)),
+            &format!("cd -- {} && rm -f -- {list}", quote(dir)),
             Duration::from_secs(60),
         )
         .await?;
     }
     report.millis = t0.elapsed().as_millis() as u64;
-    Ok(report)
+    Ok((report, pulled.held))
+}
+
+/// The list `tar -T` reads. GNU tar takes a line that starts with `-` as an
+/// option, so every path starts with `./`.
+fn archive_list(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("./{p}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The files `wanted` in the archive `tarball`. All of them, whole: an
+/// archive cut short at a block boundary still reads as a valid one, and a
+/// file recorded as saved without its bytes is lost.
+fn unpack(tarball: &[u8], wanted: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+    let bad = |e: std::io::Error| Error::Transfer(format!("read home archive: {e}"));
+    let name = |p: &Path| p.to_string_lossy().trim_start_matches("./").to_string();
+    let wanted: BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for entry in tar::Archive::new(tarball).entries().map_err(bad)? {
+        let mut entry = entry.map_err(bad)?;
+        let rel = name(&entry.path().map_err(bad)?);
+        if !wanted.contains(rel.as_str()) {
+            continue;
+        }
+        let kind = entry.header().entry_type();
+        if kind.is_hard_link() {
+            // A second name of a file archived before it.
+            let first = entry.link_name().map_err(bad)?.map(|p| name(&p));
+            if let Some(bytes) = first.and_then(|f| files.get(&f)).cloned() {
+                files.insert(rel, bytes);
+            }
+        } else if kind.is_file() {
+            let mut buf = Vec::new();
+            entry.read_to_end(&mut buf).map_err(bad)?;
+            if buf.len() as u64 == entry.size() {
+                files.insert(rel, buf);
+            }
+        }
+    }
+    match wanted.iter().find(|w| !files.contains_key(**w)) {
+        Some(missing) => Err(Error::Transfer(format!(
+            "the home was not saved: its archive is incomplete ({missing} is missing)"
+        ))),
+        None => Ok(files),
+    }
 }
 
 /// Pushes what changed in `dir` in the guest into the drive's copy of
-/// `name`'s home.
+/// `name`'s home. A stored file missing from `dir` is deleted only when it
+/// is in `restored`, the files this copy is known to have held; also returns
+/// that list for the next save.
 pub async fn save(
     guest: &SpacesdClient,
     session: &cua_volume::Session,
     name: &str,
     dir: &str,
-) -> Result<Transfer> {
+    restored: &BTreeSet<String>,
+) -> Result<(Transfer, BTreeSet<String>)> {
     let t0 = Instant::now();
     let prefix = cua_volume::path::agent_home(name).drive()?;
     let local = guest_manifest(guest, dir).await?;
@@ -303,7 +441,7 @@ pub async fn save(
     }
     let remote = sync::manifest(session, &prefix).await.drive()?;
     let changed = sync::changed(&local, &remote);
-    let mut files = vec![];
+    let mut files = BTreeMap::new();
     if !changed.is_empty() {
         let id = cua_volume::new_id();
         let list = format!("{dir}/.cua-save-{id}.list");
@@ -311,7 +449,7 @@ pub async fn save(
         guest
             .upload(
                 &list,
-                changed.join("\n").into_bytes(),
+                archive_list(&changed).into_bytes(),
                 UploadOptions {
                     mode: pb::WriteMode::Overwrite,
                     create_parents: true,
@@ -324,7 +462,7 @@ pub async fn save(
         sh(
             guest,
             &format!(
-                "cd {d} && tar -cf {t} -T {l}",
+                "cd -- {d} && tar -cf {t} -T {l}",
                 d = quote(dir),
                 t = quote(&tarball),
                 l = quote(&list)
@@ -335,36 +473,18 @@ pub async fn save(
         let bytes = guest.download(&tarball).await.map_err(Error::Env);
         let _ = sh(
             guest,
-            &format!("rm -f {} {}", quote(&tarball), quote(&list)),
+            &format!("rm -f -- {} {}", quote(&tarball), quote(&list)),
             Duration::from_secs(30),
         )
         .await;
         let bytes = bytes?;
-        let mut ar = tar::Archive::new(bytes.as_ref());
-        for entry in ar
-            .entries()
-            .map_err(|e| Error::Transfer(format!("read home archive: {e}")))?
-        {
-            let mut entry =
-                entry.map_err(|e| Error::Transfer(format!("read home archive: {e}")))?;
-            if !entry.header().entry_type().is_file() {
-                continue;
-            }
-            let rel = entry
-                .path()
-                .map_err(|e| Error::Transfer(e.to_string()))?
-                .to_string_lossy()
-                .trim_start_matches("./")
-                .to_string();
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| Error::Transfer(e.to_string()))?;
-            files.push((rel, buf));
-        }
+        files = unpack(&bytes, &changed)?;
     }
-    let pushed = sync::push(session, &prefix, &local, files).await.drive()?;
-    Ok(Transfer {
+    let files = files.into_iter().collect();
+    let pushed = sync::push(session, &prefix, &local, files, restored)
+        .await
+        .drive()?;
+    let moved = Transfer {
         files: pushed.uploaded.len(),
         bytes: pushed.bytes,
         unchanged: pushed.unchanged,
@@ -372,7 +492,8 @@ pub async fn save(
         blocked: pushed.blocked,
         millis: t0.elapsed().as_millis() as u64,
         ..Default::default()
-    })
+    };
+    Ok((moved, pushed.held))
 }
 
 #[cfg(all(test, unix))]

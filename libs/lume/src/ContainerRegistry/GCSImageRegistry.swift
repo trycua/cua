@@ -9,7 +9,8 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
     /// Chunk size for multipart uploads (100MB as per Richmond API)
     private static let chunkSize: Int = 100 * 1024 * 1024
 
-    init(config: GCSConfig) throws {
+    /// `urlProtocolClasses` lets tests serve the API locally.
+    init(config: GCSConfig, urlProtocolClasses: [AnyClass]? = nil) throws {
         guard !config.apiUrl.isEmpty else {
             throw RegistryConfigError.invalidApiUrl(config.apiUrl)
         }
@@ -22,7 +23,12 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         let sessionConfig = URLSessionConfiguration.default
         sessionConfig.timeoutIntervalForRequest = 300 // 5 minutes
         sessionConfig.timeoutIntervalForResource = 3600 // 1 hour for large downloads
-        self.urlSession = URLSession(configuration: sessionConfig)
+        if let urlProtocolClasses {
+            sessionConfig.protocolClasses = urlProtocolClasses
+        }
+        // The API key goes in a custom header, which redirects would carry to any host.
+        self.urlSession = URLSession(
+            configuration: sessionConfig, delegate: CredentialRedirectGuard(), delegateQueue: nil)
     }
 
     // MARK: - ImageRegistry Protocol

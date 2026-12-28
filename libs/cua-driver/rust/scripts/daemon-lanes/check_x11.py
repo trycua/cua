@@ -108,7 +108,9 @@ def check(binary):
         tool = dict(name="get_window_state", arguments=args)
         original = screenshot(path, tool)
         for flags in ([], ["--text-only"]):
-            with start(binary, "mcp", "--socket", path, *flags, env=env, **pipes) as proxy:
+            with start(
+                binary, "mcp", "--legacy-mcp", "--socket", path, *flags, env=env, **pipes
+            ) as proxy:
 
                 def request(command):
                     proxy.stdin.write(command)

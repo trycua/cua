@@ -392,6 +392,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl cua_keyvault::broker::Backend for TestBackend {
+        fn resolve_target(&self, name: &str) -> cua_keyvault::Result<String> {
+            Ok(format!("instance-of-{name}"))
+        }
+
         fn inventory(
             &self,
             app: &str,
@@ -452,7 +456,7 @@ mod tests {
 
         async fn deliver(
             &self,
-            target: &str,
+            target: &cua_keyvault::broker::Target,
             _provider_id: &str,
             _scope: &str,
             entries: Vec<cua_keyvault::model::PayloadEntry>,
@@ -460,7 +464,7 @@ mod tests {
         ) -> cua_keyvault::Result<cua_keyvault::broker::DeliveryOutcome> {
             let paths: Vec<String> = entries.iter().map(|e| e.rel_path.clone()).collect();
             let mut d = self.delivered.lock().unwrap();
-            d.push((target.into(), entries));
+            d.push((target.name.clone(), entries));
             Ok(cua_keyvault::broker::DeliveryOutcome {
                 import_id: format!("imp-{}", d.len()),
                 imported: paths,
@@ -468,7 +472,12 @@ mod tests {
             })
         }
 
-        async fn wipe(&self, _target: &str, _import_id: &str) -> cua_keyvault::Result<Vec<String>> {
+        async fn wipe(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: &str,
+        ) -> cua_keyvault::Result<Vec<String>> {
             Ok(vec![])
         }
     }

@@ -342,6 +342,8 @@ pub struct Output {
     pub stderr: Vec<u8>,
     /// PTY bytes (PTY processes only).
     pub pty: Vec<u8>,
+    /// Output bytes missing from the above ([`ProcessHandle::dropped_bytes`]).
+    pub dropped_bytes: u64,
 }
 
 impl Output {
@@ -748,6 +750,7 @@ impl ProcessHandle {
                 }
             }
         }
+        out.dropped_bytes = self.dropped_bytes;
         Ok(out)
     }
 

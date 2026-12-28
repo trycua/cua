@@ -11,6 +11,8 @@
 //!   until the new disk and its state are written, and
 //! * after reading every disk header and state file in the state root and
 //!   finding none that leads to it. What cannot be read counts as a use.
+//!
+//! Disk layers are collected under the same lock ([`super::layers`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -47,15 +49,15 @@ impl Drop for GoldenLock {
 /// Golden snapshots by directory name, with who uses each.
 type Users = BTreeMap<OsString, BTreeSet<String>>;
 
-fn unknown(path: &Path, why: impl std::fmt::Display) -> VmmError {
+pub(super) fn unknown(path: &Path, why: impl std::fmt::Display) -> VmmError {
     VmmError::other(format!(
-        "cannot tell which golden snapshots are in use: {}: {why}",
+        "cannot tell which disks are in use: {}: {why}",
         path.display()
     ))
 }
 
 /// `r`, with something that is gone (deleted meanwhile) as `None`.
-fn present<T>(path: &Path, r: std::io::Result<T>) -> Result<Option<T>> {
+pub(super) fn present<T>(path: &Path, r: std::io::Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -63,7 +65,7 @@ fn present<T>(path: &Path, r: std::io::Result<T>) -> Result<Option<T>> {
     }
 }
 
-fn resolved(path: &Path) -> PathBuf {
+pub(super) fn resolved(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
@@ -120,7 +122,7 @@ fn entry_uses(dir: &Path, name: &str) -> Result<(String, Vec<PathBuf>)> {
 
 /// Adds the overlays under `dir` to `backing`, each with its backing file.
 /// Symlinks in it are not followed: what they lead to is found where it is.
-fn collect_overlays(dir: &Path, backing: &mut BTreeMap<PathBuf, PathBuf>) -> Result<()> {
+pub(super) fn collect_overlays(dir: &Path, backing: &mut BTreeMap<PathBuf, PathBuf>) -> Result<()> {
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let Some(entries) = present(&dir, std::fs::read_dir(&dir))? else {
@@ -142,6 +144,28 @@ fn collect_overlays(dir: &Path, backing: &mut BTreeMap<PathBuf, PathBuf>) -> Res
         }
     }
     Ok(())
+}
+
+/// The directories in state root `root`, by name. A link to nothing is an
+/// error: an entry moved to a volume that is not there now is still one.
+pub(super) fn root_dirs(root: &Path) -> Result<Vec<(OsString, PathBuf)>> {
+    let mut dirs = Vec::new();
+    let Some(children) = present(root, std::fs::read_dir(root))? else {
+        return Ok(dirs);
+    };
+    for child in children {
+        let child = child.map_err(|e| unknown(root, e))?;
+        let path = child.path();
+        match present(&path, std::fs::metadata(&path))? {
+            Some(m) if m.is_dir() => dirs.push((child.file_name(), path)),
+            Some(_) => {}
+            None if present(&path, std::fs::symlink_metadata(&path))?.is_some() => {
+                return Err(unknown(&path, "a link to nothing"));
+            }
+            None => {}
+        }
+    }
+    Ok(dirs)
 }
 
 impl QemuRuntime {
@@ -175,7 +199,7 @@ impl QemuRuntime {
     /// The exclusive golden lock, or `None` while a disk layered on a golden
     /// one may be in the making. Never waits: that can take as long as
     /// writing a VM's memory.
-    fn lock_goldens(&self) -> Result<Option<GoldenLock>> {
+    pub(super) fn lock_goldens(&self) -> Result<Option<GoldenLock>> {
         let file = self.golden_lock_file()?;
         match file.try_lock() {
             Ok(()) => Ok(Some(GoldenLock(file))),
@@ -189,22 +213,13 @@ impl QemuRuntime {
     /// could name one cannot be read.
     fn golden_users(&self) -> Result<Users> {
         let mut users = Users::new();
-        let root = &self.cfg.root;
-        let Some(children) = present(root, std::fs::read_dir(root))? else {
-            return Ok(users);
-        };
         let golden = GoldenPaths::of(&self.golden_root());
         let mut backing = BTreeMap::new();
         // The paths each use starts from, and whose it is.
         let mut tops: Vec<(PathBuf, String)> = Vec::new();
-        for child in children {
-            let child = child.map_err(|e| unknown(root, e))?;
-            let (path, name) = (child.path(), child.file_name());
+        for (name, path) in root_dirs(&self.cfg.root)? {
             // `_run` holds only links to entries.
             if name == "_golden" || name == RUN_LINKS {
-                continue;
-            }
-            if !present(&path, std::fs::metadata(&path))?.is_some_and(|m| m.is_dir()) {
                 continue;
             }
             let name = name.to_string_lossy();

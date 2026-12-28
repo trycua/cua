@@ -4380,6 +4380,7 @@ impl Spaces {
     /// removed or is gone; nothing reaches those Spaces through it any more.
     /// Returns the Spaces forgotten.
     pub(crate) async fn forget_host_spaces(&self, host_space: &str) -> Vec<String> {
+        let before = self.registry().all_meta();
         let gone = match self.registry().forget_direct_host(host_space) {
             Ok(g) => g,
             Err(e) => {
@@ -4392,6 +4393,10 @@ impl Spaces {
                 self.drop_connection(&sid).await;
             }
             self.inner.thumbnails.remove(id);
+            if let Some(m) = before.get(id).filter(|m| !m.instance_id.is_empty()) {
+                self.retire_instance(id, &m.instance_id, crate::instance::SpaceEnd::Unreachable)
+                    .await;
+            }
         }
         if !gone.is_empty() {
             tracing::info!(host = host_space, spaces = ?gone, "forgot the Spaces of a removed host");

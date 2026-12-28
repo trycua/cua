@@ -14,6 +14,7 @@ mod coalesce;
 mod displays;
 mod frame_status;
 pub mod live;
+mod parent;
 mod pixels;
 mod sck;
 mod shared_display;
@@ -22,9 +23,13 @@ mod tool;
 pub use cua_driver_core::image_utils::CapturedImage;
 pub(crate) use displays::invalidate_active_display_cache;
 pub(crate) use frame_status::frame_status;
+#[cfg(test)]
+pub(crate) use parent::{has_cached_window_parent_for_test, seed_window_parent_for_test};
+pub(crate) use parent::{invalidate_window_parent, invalidate_window_parent_cache};
 
 use crate::{
     capture_consent,
+    event_cache::Bounded,
     windows::{self, WindowDescription},
 };
 use cua_driver_core::{
@@ -242,19 +247,29 @@ fn no_image(detail: String) -> Refusal {
     Refusal::new(RefusalCode::CaptureUnavailable, detail)
 }
 
-/// Capture `seen`. An image without a rectangle WindowServer confirmed after
-/// the capture is no use, so it comes with one.
-pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotRequest) -> ShotRead {
-    window_with_description(seen, off_space, request).0
+fn has_verified_pixels(image: &CapturedImage) -> bool {
+    match image {
+        CapturedImage::Rgba(frame) => !frame.rgba.is_empty() && !pixels::is_transparent(frame),
+        CapturedImage::Png(bytes) => !bytes.is_empty(),
+    }
 }
 
-/// Like [`window`], also returning the post-capture [`WindowDescription`]
-/// confirmed by WindowServer so `get_window_state` can reuse it for
-/// `window_facts` instead of issuing another `describe_window` IPC.
+/// Capture `seen` and return the post-capture [`WindowDescription`] confirmed
+/// by WindowServer so callers can reuse it without issuing another
+/// `describe_window` IPC. An image without a confirmed rectangle is no use.
 pub(crate) fn window_with_description(
     seen: &WindowDescription,
     off_space: bool,
     request: ShotRequest,
+) -> (ShotRead, Option<WindowDescription>) {
+    capture_window(seen, off_space, request, true)
+}
+
+fn capture_window(
+    seen: &WindowDescription,
+    off_space: bool,
+    request: ShotRequest,
+    warm_parent: bool,
 ) -> (ShotRead, Option<WindowDescription>) {
     let ShotRequest { cap, deadline, .. } = request;
     let started = Instant::now();
@@ -287,6 +302,16 @@ pub(crate) fn window_with_description(
             || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         match shared_display::try_crop_window(seen, off_space, &root, &path) {
             Ok((pixels, now)) => {
+                let attempt_ms = elapsed_ms();
+                if warm_parent {
+                    parent::prewarm_if_eligible(
+                        &now,
+                        seen.layer,
+                        has_verified_pixels(&pixels.image),
+                        cua_driver_core::desktop_state::DesktopMode::foreground(),
+                        deadline,
+                    );
+                }
                 let b = now.bounds.clone();
                 return (
                     ShotRead {
@@ -298,7 +323,7 @@ pub(crate) fn window_with_description(
                         }),
                         attempts: vec![ShotAttempt {
                             backend: shared_display::BACKEND_NAME,
-                            ms: elapsed_ms(),
+                            ms: attempt_ms,
                             outcome: AttemptOutcome::Ok,
                             retake: false,
                             detail: None,
@@ -353,6 +378,15 @@ pub(crate) fn window_with_description(
     let mut verified = None;
     let shot = match taken {
         Some((pixels, now)) => confirmed(now).map_or_else(gone, |now| {
+            if warm_parent {
+                parent::prewarm_if_eligible(
+                    &now,
+                    seen.layer,
+                    has_verified_pixels(&pixels.image),
+                    cua_driver_core::desktop_state::DesktopMode::foreground(),
+                    deadline,
+                );
+            }
             let b = now.bounds.clone();
             verified = Some(now);
             Ok(WindowShot {
@@ -400,15 +434,36 @@ pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<CapturedImage> 
 }
 
 pub(crate) fn native_image(seen: &WindowDescription) -> Result<CapturedImage, Refusal> {
+    match native_image_within(seen, None) {
+        Bounded::Ready(result) => result,
+        Bounded::TimedOut => unreachable!("unbounded capture cannot time out"),
+    }
+}
+
+pub(crate) fn native_image_within(
+    seen: &WindowDescription,
+    deadline: Option<Instant>,
+) -> Bounded<Result<CapturedImage, Refusal>> {
+    let now = Instant::now();
+    if deadline.is_some_and(|d| now >= d) {
+        return Bounded::TimedOut;
+    }
     let off_space = windows::on_current_space_for_description(seen) == Some(false);
+    let default_deadline = now + DEFAULT_TIMEOUT;
+    let effective_deadline = deadline.map_or(default_deadline, |d| d.min(default_deadline));
     let request = ShotRequest {
         cap: 0,
-        deadline: Instant::now() + DEFAULT_TIMEOUT,
+        deadline: effective_deadline,
         image_only: true,
     };
-    window(seen, off_space, request)
+    let result = capture_window(seen, off_space, request, false)
+        .0
         .shot
-        .map(|shot| shot.pixels.image)
+        .map(|shot| shot.pixels.image);
+    if result.is_err() && deadline.is_some_and(|d| Instant::now() >= d) {
+        return Bounded::TimedOut;
+    }
+    Bounded::Ready(result)
 }
 
 /// Pixels per point of the display a window is on.
@@ -424,9 +479,16 @@ pub(crate) struct KnownSize {
 }
 
 /// What a capture of `window` would measure. An error says why it has to be
-/// taken: the size is not certain, or the capture would be refused.
-pub(crate) fn known_window_size(window: &WindowDescription) -> Result<KnownSize, &'static str> {
-    let displays = displays::active();
+/// taken: the size is not certain, or the capture would be refused. Returns
+/// [`Bounded::TimedOut`] if a single-flight display or parent lookup reaches
+/// `deadline`.
+pub(crate) fn known_window_size_within(
+    window: &WindowDescription,
+    deadline: Option<Instant>,
+) -> Bounded<Result<KnownSize, &'static str>> {
+    let Bounded::Ready(displays) = displays::active_within(deadline) else {
+        return Bounded::TimedOut;
+    };
     let sized = |source| {
         move |(pixels, scale)| KnownSize {
             pixels,
@@ -437,29 +499,34 @@ pub(crate) fn known_window_size(window: &WindowDescription) -> Result<KnownSize,
     let known = match shown_size(window, &displays, screenshot_size) {
         Some(shown) => sized("screenshot")(shown),
         None => {
-            let certain = displays::certain_size(window, &displays).map(sized("computed"));
-            let certain = certain.ok_or("no screenshot of it, and its bounds do not tell")?;
+            let Some(certain) = displays::certain_size(window, &displays).map(sized("computed"))
+            else {
+                return Bounded::Ready(Err("no screenshot of it, and its bounds do not tell"));
+            };
             if windows::on_current_space_for_description(window) == Some(false) {
-                return Err("it is on another Space");
+                return Bounded::Ready(Err("it is on another Space"));
             }
             certain
         }
     };
     // Attached sheets, child windows and Open/Save panels are what a capture
     // has shown as something other than their bounds (#2237, #9254).
-    if crate::input::skylight::query_window_parent(window.window_id) != Some(None) {
-        return Err("it has a parent, or none could be read");
+    let Bounded::Ready(parent) = parent::query_window_parent_cached_within(window, deadline) else {
+        return Bounded::TimedOut;
+    };
+    if parent != Some(None) {
+        return Bounded::Ready(Err("it has a parent, or none could be read"));
     }
     if windows::is_open_save_panel(window) {
-        return Err("it is an Open or Save panel");
+        return Bounded::Ready(Err("it is an Open or Save panel"));
     }
     if refuse_without_direct_capture_consent().is_err() {
-        return Err("captures have no consent");
+        return Bounded::Ready(Err("captures have no consent"));
     }
     if !crate::permissions::status::screen_recording_granted_cached() {
-        return Err("Screen Recording is not granted");
+        return Bounded::Ready(Err("Screen Recording is not granted"));
     }
-    Ok(known)
+    Bounded::Ready(Ok(known))
 }
 
 /// The size and scale the last screenshot of an ordinary visible window

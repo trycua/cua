@@ -15,7 +15,7 @@ use super::{
     cursor::resolve_cursor_key,
     event_transport,
     foreground::{Front, Guard},
-    gate::{Asked, SpeculativeClickOutcome},
+    gate::{self, Asked, SpeculativeClickOutcome},
     guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
     pixel_route::{self, PixelClickRoute},
     px_frame,
@@ -55,7 +55,10 @@ use hit_test::{press_under_point, refuse_menu_at};
 use link::{resolve_live_link_point, PixelElementOrigin};
 use std::{
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Instant,
 };
 
@@ -563,7 +566,8 @@ impl Native {
             Ok(frame.to_screen(x, y))
         };
         let asked = Asked::new(pid, wid, BackgroundAction::WindowPointer);
-        if !call.delivery.is_foreground() && pid > 0 {
+        let bg_started = (!call.delivery.is_foreground()).then(Instant::now);
+        if let Some(started) = bg_started.filter(|_| pid > 0) {
             let snap_before = desktop().snapshot();
             let candidate = snap_before
                 .connected
@@ -580,7 +584,7 @@ impl Native {
                 });
             if let Some((desc, obs_gen, token)) = candidate {
                 match asked
-                    .admit_speculative_pixel_click(desc, snap_before, obs_gen, token)
+                    .admit_speculative_pixel_click(desc, snap_before, obs_gen, token, started)
                     .await
                 {
                     SpeculativeClickOutcome::Accepted(hit) => {
@@ -608,26 +612,68 @@ impl Native {
                     SpeculativeClickOutcome::Fallback => {
                         crate::windows::invalidate_window_description(wid);
                     }
-                    SpeculativeClickOutcome::TimedOut(refusal) => {
+                    SpeculativeClickOutcome::TimedOut(timeout) => {
                         crate::windows::invalidate_window_description(wid);
-                        return Err(refusal);
+                        for (step, value) in [
+                            ("aim_px_frame_ms", timeout.px_ms),
+                            ("aim_gate_ms", timeout.gate_ms),
+                            ("aim_gate_ax_ms", timeout.ax_ms),
+                            ("aim_gate_lock_ms", timeout.lock_ms),
+                            ("aim_gate_gathers", timeout.gathers),
+                        ] {
+                            steps.put(step, value);
+                        }
+                        tracing::debug!(
+                            window_id = wid,
+                            px_desc_source = "observer_cache",
+                            stop = timeout.stop,
+                            "speculative pixel click timed out"
+                        );
+                        return Err(timeout.refusal);
                     }
                 }
             }
         }
-        let lookup = async {
+        // The gate reads the app while the window is looked up: the two take
+        // about the same time, and neither needs the other. On background
+        // delivery both share `gate::HARD_DEADLINE` (anchored to `bg_started`,
+        // including any speculative Path-1 attempt) so a stalled WindowServer
+        // lookup or discarded fallback cannot overshoot the deadline.
+        let ((frame, description), early) = if let Some(started) = bg_started {
+            let deadline = started + gate::HARD_DEADLINE;
+            let lookup_ms = AtomicU64::new(u64::MAX);
+            let lookup = async {
+                let lookup_started = Instant::now();
+                let resolved =
+                    match px_frame::resolve_or_refuse_within(pid, wid, Some(deadline)).await {
+                        crate::event_cache::Bounded::Ready(res) => res,
+                        crate::event_cache::Bounded::TimedOut => {
+                            Err(gate::windowserver_timeout_refusal(pid, wid))
+                        }
+                    };
+                lookup_ms.store(
+                    lookup_started.elapsed().as_millis() as u64,
+                    Ordering::Release,
+                );
+                resolved
+            };
+            let result = asked.beside(started, lookup).await;
+            let recorded = lookup_ms.load(Ordering::Acquire);
+            steps.put(
+                "aim_px_frame_ms",
+                if recorded == u64::MAX {
+                    started.elapsed().as_millis() as u64
+                } else {
+                    recorded
+                },
+            );
+            let (found, early) = result?;
+            (found, Some(early))
+        } else {
             let started = Instant::now();
             let resolved = px_frame::resolve_or_refuse(pid, wid).await;
             steps.add("aim_px_frame_ms", started);
-            resolved
-        };
-        // The gate reads the app while the window is looked up: the two take
-        // about the same time, and neither needs the other.
-        let ((frame, description), early) = if call.delivery.is_foreground() {
-            (lookup.await?, None)
-        } else {
-            let (found, early) = asked.beside(lookup).await?;
-            (found, Some(early))
+            (resolved?, None)
         };
         snapshot.seed_window_description(description);
         let (screen, local) = project(&frame)?;

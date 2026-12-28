@@ -103,13 +103,14 @@ pub(super) struct LiveFacts {
 }
 
 impl LiveFacts {
-    pub(super) fn new(
+    pub(super) fn new_anchored(
         asked: Asked,
         element: Option<usize>,
         window: Option<WindowDescription>,
-        started: Instant,
         probe: Arc<Probe>,
+        anchor: Instant,
     ) -> Self {
+        let started = anchor.min(Instant::now());
         let policy = RetryPolicy::DEFAULT;
         let budget = policy.unresponsive_budget.max(policy.unproven_budget);
         Self {
@@ -271,7 +272,7 @@ mod tests {
         let probe = Arc::<Probe>::default();
         probe.cancel.store(true, Ordering::Release);
         let asked = Asked::new(42, 7, BackgroundAction::WindowPointer);
-        let mut source = LiveFacts::new(asked, None, None, Instant::now(), probe);
+        let mut source = LiveFacts::new_anchored(asked, None, None, probe, Instant::now());
         assert_eq!(source.gather(), nothing_known(false));
         let started = Instant::now();
         source.pause(Duration::from_secs(5));

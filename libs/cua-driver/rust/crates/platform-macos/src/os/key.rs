@@ -1617,7 +1617,7 @@ mod tests {
 
     #[test]
     fn popup_check_refuses_closed_popup_and_preserves_sheet_and_dropdown_parity() {
-        use cua_driver_core::os_backend::RefusalCode;
+        use cua_driver_core::os::RefusalCode;
 
         let win = FakeAxNode::window(1, 7);
         let mut popup = FakeAxNode::element(2, "AXPopUpButton", win);
@@ -1830,7 +1830,7 @@ mod tests {
             kAXErrorFailure, kAXErrorNoValue,
         };
         use crate::ax::exact_target::classify_focused_attr_read;
-        use cua_driver_core::os_backend::{Effect, RefusalCode};
+        use cua_driver_core::os::{Effect, RefusalCode};
 
         let now = Instant::now();
         let future = now + Duration::from_secs(5);
@@ -2166,7 +2166,7 @@ mod tests {
 
     #[tokio::test]
     async fn popup_check_shares_single_gate_deadline_and_skips_when_ineligible() {
-        use cua_driver_core::os_backend::{Effect, RefusalCode};
+        use cua_driver_core::os::{Effect, RefusalCode};
 
         assert!(should_run_popup_check(false, false, false, "space", &[]));
         assert!(!should_run_popup_check(false, true, false, "space", &[]));

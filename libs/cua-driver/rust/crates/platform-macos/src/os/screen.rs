@@ -33,24 +33,35 @@ unsafe extern "C" fn displays_changed(
     crate::events::note_displays();
 }
 
+fn watch_displays_with(
+    registered: &OnceLock<bool>,
+    has_graphic_access: impl FnOnce() -> bool,
+    register: impl FnOnce() -> bool,
+) -> bool {
+    if let Some(&registered) = registered.get() {
+        return registered;
+    }
+    if !has_graphic_access() {
+        return false;
+    }
+    *registered.get_or_init(register)
+}
+
 /// Have CoreGraphics report display changes; `false` when it does not.
 pub(crate) fn watch_displays() -> bool {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
-    if let Some(&registered) = REGISTERED.get() {
-        return registered;
-    }
-    if !crate::session::has_graphic_access() {
-        return false;
-    }
-    *REGISTERED.get_or_init(|| {
+    watch_displays_with(&REGISTERED, crate::session::has_graphic_access, || {
         // SAFETY: the callback lives as long as the process, makes no
         // CoreGraphics call and never reads `user_info`.
         let status =
             unsafe { CGDisplayRegisterReconfigurationCallback(displays_changed, std::ptr::null()) };
         if status != 0 {
             tracing::debug!(status, "display changes will not be reported");
+            false
+        } else {
+            crate::capture::invalidate_active_display_cache();
+            true
         }
-        status == 0
     })
 }
 
@@ -173,5 +184,36 @@ mod tests {
         assert_eq!(backing_scale_from_widths(1920, 2880), 1.5);
         assert_eq!(backing_scale_from_widths(0, 3840), 1.0);
         assert_eq!(backing_scale_from_widths(1920, 0), 1.0);
+    }
+
+    #[test]
+    fn watch_displays_fast_path_skips_graphic_access_once_registered() {
+        use std::cell::Cell;
+
+        let registered = OnceLock::new();
+        let graphic_checks = Cell::new(0u32);
+        assert!(!watch_displays_with(
+            &registered,
+            || {
+                graphic_checks.set(graphic_checks.get() + 1);
+                false
+            },
+            || panic!("must not register without graphic access"),
+        ));
+        assert_eq!(graphic_checks.get(), 1);
+        assert!(watch_displays_with(
+            &registered,
+            || {
+                graphic_checks.set(graphic_checks.get() + 1);
+                true
+            },
+            || true,
+        ));
+        assert_eq!(graphic_checks.get(), 2);
+        assert!(watch_displays_with(
+            &registered,
+            || panic!("must not query graphic access after callback is registered"),
+            || panic!("must not re-register"),
+        ));
     }
 }

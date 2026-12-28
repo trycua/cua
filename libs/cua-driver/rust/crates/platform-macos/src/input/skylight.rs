@@ -1298,7 +1298,11 @@ impl ManagedDisplaySpaces {
 
 /// Safety TTL for cached managed-display Space metadata while workspace Space,
 /// session-activation, and display-reconfiguration observers are installed.
-const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(60);
+const MANAGED_SPACE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn managed_space_cache_ttl() -> Duration {
+    crate::event_cache::jittered_observer_ttl(MANAGED_SPACE_CACHE_TTL)
+}
 
 /// The active Space and the Space map of the displays.
 type ManagedSpaces = (Option<u64>, Arc<ManagedDisplaySpaces>);
@@ -1319,6 +1323,7 @@ pub(crate) fn invalidate_space_cache() {
     MANAGED_SPACES.invalidate();
     invalidate_primed_key_windows();
     crate::windows::invalidate_window_description_cache();
+    crate::capture::invalidate_window_parent_cache();
 }
 
 pub(crate) fn ensure_active_space_observer() -> bool {
@@ -1369,7 +1374,7 @@ fn managed_spaces(
     fetch: impl FnOnce() -> (Option<u64>, ManagedDisplaySpaces),
 ) -> ManagedSpaces {
     let mut unmapped = ManagedSpaces::default();
-    let mapped = cache.get(MANAGED_SPACE_CACHE_TTL, || {
+    let mapped = cache.get(managed_space_cache_ttl(), || {
         let (current, managed) = fetch();
         let read = (current, Arc::new(managed));
         if read.1.display_current_space.is_empty() {
@@ -1592,7 +1597,7 @@ impl SpaceQuery {
     /// cache with zero IPC (`false` when cold or expired).
     pub(crate) fn cached_all_displays_single_space() -> bool {
         MANAGED_SPACES
-            .peek(MANAGED_SPACE_CACHE_TTL)
+            .peek(managed_space_cache_ttl())
             .is_some_and(|(_, managed)| managed.all_displays_single_space)
     }
 
@@ -3390,9 +3395,17 @@ mod key_prime_tests {
 
     #[test]
     fn a_space_map_is_kept_unless_it_names_no_display() {
-        use super::{managed_spaces, ManagedDisplaySpaces, MANAGED_SPACES};
+        use super::{
+            managed_space_cache_ttl, managed_spaces, ManagedDisplaySpaces, MANAGED_SPACES,
+            MANAGED_SPACE_CACHE_TTL,
+        };
         use crate::event_cache::EventCache;
         use std::collections::HashMap;
+        use std::time::Duration;
+
+        assert_eq!(MANAGED_SPACE_CACHE_TTL, Duration::from_secs(300));
+        let jittered = managed_space_cache_ttl();
+        assert!(jittered >= Duration::from_secs(255) && jittered <= Duration::from_secs(345));
 
         let single = ManagedDisplaySpaces {
             space_to_display_current_space: HashMap::from([(1, 1)]),

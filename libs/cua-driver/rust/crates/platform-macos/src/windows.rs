@@ -15,9 +15,10 @@ mod services;
 pub(crate) use action::{ActionWindowSnapshot, FocusedElementStamp, OnScreenWindows};
 pub(crate) use cache::{
     cached_descriptions_for_pid, cached_window_description, describe_window_coalesced,
-    invalidate_window_description, invalidate_window_description_cache,
-    observer_backed_cached_window_description, try_cached_preflight_window_owner,
-    window_description_invalidation_token, InvalidateWindowCacheGuard,
+    describe_window_coalesced_within, invalidate_window_description,
+    invalidate_window_description_cache, observer_backed_cached_window_description,
+    try_cached_preflight_window_owner, window_description_invalidation_token,
+    InvalidateWindowCacheGuard,
 };
 #[cfg(test)]
 pub(crate) use cache::{

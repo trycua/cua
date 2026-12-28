@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -73,6 +74,9 @@ type Gateway struct {
 	HostLoopback netip.Addr
 
 	dialTimeout time.Duration
+	// dial opens the outbound side of a connection or flow (tests change
+	// it).
+	dial func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // New builds the network of cfg. The rules are checked on every new
@@ -159,11 +163,12 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 			HostIP:    hostIP,
 			HostAddrs: hostAddrs(),
 		},
-		conns:        newRegistry(),
+		conns:        newRegistry(maxFlows),
 		bound:        newBindings(),
 		pool:         pool,
 		HostLoopback: netip.MustParseAddr("127.0.0.1"),
 		dialTimeout:  time.Duration(cfg.TCPConnectTimeoutSecs) * time.Second,
+		dial:         (&net.Dialer{}).DialContext,
 	}
 	if cfg.Tree != nil {
 		g.tree = tree.Open(cfg.Tree.Peers)
@@ -259,23 +264,54 @@ func (g *Gateway) AcceptQemu(ctx context.Context, conn net.Conn) error {
 	return g.sw.Accept(ctx, conn, types.QemuProtocol)
 }
 
-// decide is the rules' answer, with an event when they refuse.
-func (g *Gateway) decide(proto policy.Proto, dst netip.Addr, port uint16) policy.Verdict {
-	v := g.rules.Current().DecideNamed(&g.network, proto, dst, port, g.bound.names(dst))
+// judge is the answer of rules f for fl: for the names its address was
+// bound to when it opened, and for those it is bound to now.
+func (g *Gateway) judge(f *policy.File, fl *flow) policy.Verdict {
+	names := append(slices.Clone(fl.names), g.bound.names(fl.dst)...)
+	return f.DecideNamed(&g.network, fl.proto, fl.dst, fl.port, names)
+}
+
+// decide is the answer of the rules in force, with an event when they
+// refuse.
+func (g *Gateway) decide(fl *flow) policy.Verdict {
+	v := g.judge(g.rules.Current(), fl)
 	if !v.Accept {
-		g.events.Emit(events.Blocked, v.Reason, string(proto), netip.AddrPortFrom(dst, port))
-		log.Debugf("refused %s %s: %s", proto, netip.AddrPortFrom(dst, port), v.Reason)
+		g.refused(fl, v.Reason)
 	}
 	return v
 }
 
-// recheck closes the open connections the new rules refuse.
+func (g *Gateway) refused(fl *flow, reason string) {
+	g.events.Emit(events.Blocked, reason, string(fl.proto), netip.AddrPortFrom(fl.dst, fl.port))
+	log.Debugf("refused %s %s: %s", fl.proto, netip.AddrPortFrom(fl.dst, fl.port), reason)
+}
+
+// admit registers fl, which the rules just allowed, before anything is
+// dialled for it. False: the VM is at its limit, or the rules changed.
+//
+// From here on no change of rules misses fl. The store puts new rules in
+// force first and calls recheck second, so new rules are either the ones a
+// later decide reads, or their recheck finds fl registered and closes it
+// (cancelling its dial).
+func (g *Gateway) admit(fl *flow) bool {
+	if !g.conns.add(fl) {
+		g.refused(fl, policy.ReasonFlowLimit)
+		return false
+	}
+	if !g.decide(fl).Accept {
+		fl.end()
+		return false
+	}
+	return true
+}
+
+// recheck closes the connections and flows the new rules refuse, those
+// still being dialled included.
 func (g *Gateway) recheck(f *policy.File) {
-	for _, c := range g.conns.snapshot() {
-		v := f.DecideNamed(&g.network, c.proto, c.dst, c.port, g.bound.names(c.dst))
-		if !v.Accept {
-			g.events.Emit(events.Blocked, v.Reason, string(c.proto), netip.AddrPortFrom(c.dst, c.port))
-			c.close()
+	for _, fl := range g.conns.snapshot() {
+		if v := g.judge(f, fl); !v.Accept {
+			g.refused(fl, v.Reason)
+			fl.end()
 		}
 	}
 }

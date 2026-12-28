@@ -73,9 +73,10 @@ type File struct {
 // Domains are the rules by name. A denied name gets REFUSED from the
 // gateway's resolver, and the addresses it resolved to are refused. An
 // allowed name is resolved, and the addresses it resolved to (for as long
-// as the answer lives) are reachable even where only a default deny would
-// refuse them; the platform's denies, the host and the user's own address
-// denies still win, and an answer in a blocked range is still removed.
+// as the answer lives) are reachable where only the catch-all
+// "default:none" would refuse them. Every other refusal still wins (the
+// platform's, the host, private and reserved ranges, the user's own address
+// denies), and an answer in a refused range is still removed.
 type Domains struct {
 	Allow []string `json:"allow,omitempty"`
 	Deny  []string `json:"deny,omitempty"`
@@ -177,6 +178,9 @@ const (
 	ReasonHostAddress  = "default:host-address"
 	ReasonUserDeny     = "user:deny"
 	ReasonDefaultNone  = "default:none"
+	// ReasonFlowLimit: the VM has as many connections and flows open as it
+	// may.
+	ReasonFlowLimit = "platform:flow-limit"
 )
 
 // Parse checks a rules file.
@@ -296,6 +300,31 @@ var (
 		netip.MustParsePrefix("240.0.0.0/4"),
 		netip.MustParsePrefix("ff00::/8"),
 	}
+	// Private, link-local, shared, benchmark, documentation and other
+	// special ranges: an allowed name never opens an address in one (an
+	// address rule still can).
+	nonPublicNets = []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 64, 0, 0}), 10), // CGNAT
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+		netip.MustParsePrefix("203.0.113.0/24"),
+		// IPv6 forms that carry an IPv4 address (compatible, local NAT64,
+		// Teredo, 6to4), then documentation, unique, link and site local.
+		netip.MustParsePrefix("::/96"),
+		netip.MustParsePrefix("64:ff9b:1::/48"),
+		netip.MustParsePrefix("2001::/32"),
+		netip.MustParsePrefix("2002::/16"),
+		netip.MustParsePrefix("2001:db8::/32"),
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("fec0::/10"),
+	}
 )
 
 func inAny(nets []netip.Prefix, a netip.Addr) bool {
@@ -335,102 +364,93 @@ func (f *File) Decide(n *Network, proto Proto, dst netip.Addr, port uint16) Verd
 
 // DecideNamed is Decide for a destination the gateway's resolver answered
 // for `names` (live answers only): a denied name refuses it, an allowed
-// name lets it through where only a default deny would refuse it.
+// name lets it through where only the catch-all "default:none" would
+// refuse it.
 func (f *File) DecideNamed(n *Network, proto Proto, dst netip.Addr, port uint16, names []string) Verdict {
+	return f.judge(n, dst, names, &endpoint{proto: proto, port: port})
+}
+
+// StripAnswer reports whether a DNS answer of dst to a question for one of
+// `names` (none: judged by address alone) should be removed, and why: the
+// address is refused on every port, so a name that resolves to it (a
+// rebinding answer such as 127.0.0.1 or 10.0.0.1) never reaches the guest.
+// Rules limited to ports or one protocol do not count, and the host's
+// addresses are removed even where a rule opens them.
+func (f *File) StripAnswer(n *Network, dst netip.Addr, names []string) (bool, string) {
+	v := f.judge(n, dst, names, nil)
+	return !v.Accept, v.Reason
+}
+
+// endpoint is the protocol and port of a connection.
+type endpoint struct {
+	proto Proto
+	port  uint16
+}
+
+// judge is the one order of precedence, for connections (DecideNamed) and
+// for DNS answers (StripAnswer; to is nil: the address as a whole).
+func (f *File) judge(n *Network, dst netip.Addr, names []string, to *endpoint) Verdict {
 	dst = Normalize(dst)
 	switch {
 	case inAny(loopbackNets, dst):
 		return Verdict{Reason: ReasonLoopback}
 	case inAny(metadataNets, dst):
 		return Verdict{Reason: ReasonMetadata}
-	case inAny(multicastNets, dst) || dst == netip.AddrFrom4([4]byte{255, 255, 255, 255}):
+	case inAny(multicastNets, dst):
 		return Verdict{Reason: ReasonMulticast}
 	}
 	if n.HostIP.IsValid() && dst == n.HostIP {
-		if r := f.exact(dst, proto, port); r != nil {
-			if r.Accept {
-				return Verdict{Accept: true, ToHostLoopback: true}
-			}
-			return Verdict{Reason: r.Reason}
-		}
-		return Verdict{Reason: ReasonHostLoopback}
+		v := f.judgeHost(dst, to, ReasonHostLoopback)
+		v.ToHostLoopback = v.Accept
+		return v
 	}
 	if n.Subnet.IsValid() && n.Subnet.Contains(dst) {
 		return Verdict{Reason: ReasonGateway}
 	}
 	if f.blockHostAddrs() && n.HostAddrs != nil && slices.Contains(n.HostAddrs(), dst) {
-		if r := f.exact(dst, proto, port); r != nil {
-			if r.Accept {
-				return Verdict{Accept: true}
-			}
-			return Verdict{Reason: r.Reason}
-		}
-		return Verdict{Reason: ReasonHostAddress}
+		return f.judgeHost(dst, to, ReasonHostAddress)
 	}
-	named := 0
+	named := false
 	for _, name := range names {
 		switch f.DomainVerdict(name) {
 		case -1:
 			return Verdict{Reason: ReasonUserDeny}
 		case 1:
-			named = 1
+			named = true
 		}
 	}
+	// What an allowed name opens: the catch-all, and only for a public
+	// address. Whoever runs the name picks its addresses, so it must not
+	// reach a private one even when no rule lists that range.
+	opens := named && !inAny(nonPublicNets, dst)
 	for i := range f.Rules {
 		r := &f.Rules[i]
-		if r.matches(dst, proto, port) {
-			if r.Accept {
-				return Verdict{Accept: true}
-			}
-			// An allowed name beats the defaults, never a user's or the
-			// platform's deny.
-			if named == 1 && strings.HasPrefix(r.Reason, "default:") {
-				return Verdict{Accept: true}
-			}
-			return Verdict{Reason: r.Reason}
+		if !r.matches(dst, to) {
+			continue
 		}
+		if r.Accept || opens && r.catchAll() {
+			return Verdict{Accept: true}
+		}
+		return Verdict{Reason: r.Reason}
 	}
-	if f.DefaultAccept || named == 1 {
+	if f.DefaultAccept || opens && f.DefaultReason == ReasonDefaultNone {
 		return Verdict{Accept: true}
 	}
 	return Verdict{Reason: f.DefaultReason}
 }
 
-// StripAnswer reports whether a DNS answer of dst should be removed (and
-// why): the address is refused on every port, so a name that resolves to
-// it (a rebinding answer such as 127.0.0.1 or 10.0.0.1) never reaches the
-// guest. Rules limited to ports or one protocol do not count.
-func (f *File) StripAnswer(n *Network, dst netip.Addr) (bool, string) {
-	dst = Normalize(dst)
-	switch {
-	case inAny(loopbackNets, dst):
-		return true, ReasonLoopback
-	case inAny(metadataNets, dst):
-		return true, ReasonMetadata
-	case inAny(multicastNets, dst):
-		return true, ReasonMulticast
-	case n.HostIP.IsValid() && dst == n.HostIP:
-		return true, ReasonHostLoopback
-	case n.Subnet.IsValid() && n.Subnet.Contains(dst):
-		return true, ReasonGateway
-	}
-	if f.blockHostAddrs() && n.HostAddrs != nil && slices.Contains(n.HostAddrs(), dst) {
-		return true, ReasonHostAddress
-	}
-	for i := range f.Rules {
-		r := &f.Rules[i]
-		if len(r.Ports) > 0 || r.Proto != "" || !r.prefix.Contains(dst) {
-			continue
+// judgeHost judges one of the host's addresses: only an exact rule opens
+// it, and never for a DNS answer.
+func (f *File) judgeHost(dst netip.Addr, to *endpoint, reason string) Verdict {
+	if to != nil {
+		if r := f.exact(dst, to); r != nil {
+			if r.Accept {
+				return Verdict{Accept: true}
+			}
+			reason = r.Reason
 		}
-		if r.Accept {
-			return false, ""
-		}
-		return true, r.Reason
 	}
-	if f.DefaultAccept {
-		return false, ""
-	}
-	return true, f.DefaultReason
+	return Verdict{Reason: reason}
 }
 
 func (f *File) blockHostAddrs() bool {
@@ -438,23 +458,34 @@ func (f *File) blockHostAddrs() bool {
 }
 
 // exact is the first rule that names exactly dst (a /32 or /128) and
-// matches proto and port.
-func (f *File) exact(dst netip.Addr, proto Proto, port uint16) *Rule {
+// matches to.
+func (f *File) exact(dst netip.Addr, to *endpoint) *Rule {
 	for i := range f.Rules {
 		r := &f.Rules[i]
-		if r.prefix.Bits() == dst.BitLen() && r.prefix.Addr() == dst && r.matches(dst, proto, port) {
+		if r.prefix.Bits() == dst.BitLen() && r.prefix.Addr() == dst && r.matches(dst, to) {
 			return r
 		}
 	}
 	return nil
 }
 
-func (r *Rule) matches(dst netip.Addr, proto Proto, port uint16) bool {
+// catchAll reports whether r is the refusal of everything no other rule
+// names (cua writes it as 0.0.0.0/0 and ::/0).
+func (r *Rule) catchAll() bool {
+	return !r.Accept && r.prefix.Bits() == 0 && r.Reason == ReasonDefaultNone
+}
+
+// matches reports whether r decides dst. Without an endpoint (a DNS
+// answer) only a rule for every port and protocol does.
+func (r *Rule) matches(dst netip.Addr, to *endpoint) bool {
 	if !r.prefix.Contains(dst) {
 		return false
 	}
-	if r.Proto != "" && r.Proto != proto {
+	if to == nil {
+		return r.Proto == "" && len(r.Ports) == 0
+	}
+	if r.Proto != "" && r.Proto != to.proto {
 		return false
 	}
-	return len(r.Ports) == 0 || slices.Contains(r.Ports, port)
+	return len(r.Ports) == 0 || slices.Contains(r.Ports, to.port)
 }

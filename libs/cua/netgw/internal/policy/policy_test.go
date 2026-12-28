@@ -137,7 +137,7 @@ func TestStripAnswer(t *testing.T) {
 		"10.9.1.1":        "",
 		"93.184.216.34":   "",
 	} {
-		strip, reason := f.StripAnswer(testNet, a(ip))
+		strip, reason := f.StripAnswer(testNet, a(ip), nil)
 		if strip != (want != "") || reason != want {
 			t.Errorf("%s: strip=%v %q, want %q", ip, strip, reason, want)
 		}

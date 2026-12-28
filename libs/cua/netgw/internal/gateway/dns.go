@@ -7,7 +7,7 @@ package gateway
 // resolver (so the host's VPN and split DNS apply), other types forwarded
 // to the host's name servers. Before an answer goes back, every address in
 // it (A, AAAA, and the address hints of SVCB/HTTPS records) that the rules
-// refuse on every port is removed, so a name that resolves to 127.0.0.1,
+// refuse on every port for that name is removed, so a name that resolves to 127.0.0.1,
 // 10.0.0.1 or a metadata address (DNS rebinding) never reaches the guest.
 // A reverse lookup of such an address gets NXDOMAIN, and so do the cloud
 // metadata names.
@@ -37,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 
 	"github.com/trycua/cua/libs/cua/netgw/internal/events"
+	"github.com/trycua/cua/libs/cua/netgw/internal/policy"
 )
 
 // answerTTL is the TTL of answers made from the host's resolver.
@@ -104,9 +105,9 @@ func (r *resolver) serve(w dns.ResponseWriter, req *dns.Msg) {
 	m := r.answer(req)
 	size := dns.MinMsgSize
 	if _, ok := w.RemoteAddr().(*net.TCPAddr); ok {
+		// The size a client gives with EDNS is for UDP only.
 		size = dns.MaxMsgSize
-	}
-	if e := req.IsEdns0(); e != nil {
+	} else if e := req.IsEdns0(); e != nil {
 		size = int(e.UDPSize())
 	}
 	m.Truncate(size)
@@ -148,7 +149,7 @@ func (r *resolver) answer(req *dns.Msg) *dns.Msg {
 	}
 	if q.Qtype == dns.TypePTR {
 		if ip, ok := reverseAddr(name); ok {
-			if strip, _ := r.strip(ip); strip {
+			if strip, _ := rules.StripAnswer(&r.g.network, ip, nil); strip {
 				m.Rcode = dns.RcodeNameError
 				return m
 			}
@@ -199,23 +200,16 @@ func (r *resolver) answer(req *dns.Msg) *dns.Msg {
 		got.Id = req.Id
 		m = got
 	}
-	r.filter(m)
-	// The addresses an allowed name resolved to stay reachable for as long
-	// as the answer lives.
-	if rules.DomainVerdict(name) == 1 {
-		for _, rr := range m.Answer {
-			switch a := rr.(type) {
-			case *dns.A:
-				if ip, ok := netip.AddrFromSlice(a.A); ok {
-					r.g.bound.add(ip.Unmap(), name, time.Duration(a.Hdr.Ttl)*time.Second)
-				}
-			case *dns.AAAA:
-				if ip, ok := netip.AddrFromSlice(a.AAAA); ok {
-					r.g.bound.add(ip, name, time.Duration(a.Hdr.Ttl)*time.Second)
-				}
-			}
-		}
+	// The rules may have changed during the lookup: the reply goes by the
+	// ones in force now.
+	rules = r.g.rules.Current()
+	if q.Qtype != dns.TypePTR && !rules.DNSAllowed(name) {
+		refused := new(dns.Msg)
+		refused.SetRcode(req, dns.RcodeRefused)
+		refused.RecursionAvailable = true
+		return refused
 	}
+	r.filter(m, rules, name)
 	return m
 }
 
@@ -267,31 +261,42 @@ func (r *resolver) forward(req *dns.Msg) *dns.Msg {
 	return nil
 }
 
-// strip asks the rules whether an answer of ip is removed.
-func (r *resolver) strip(ip netip.Addr) (bool, string) {
-	return r.g.rules.Current().StripAnswer(&r.g.network, ip)
+// filter removes the refused addresses from every section of m, the reply
+// to a question for name. The answer section is judged as name's (through
+// any CNAME), and the addresses an allowed name keeps there stay reachable
+// for as long as the answer lives. The other sections hold other names'
+// addresses, judged by address alone.
+func (r *resolver) filter(m *dns.Msg, rules *policy.File, name string) {
+	answers := &answerFilter{g: r.g, rules: rules, names: []string{name}, bind: rules.DomainVerdict(name) == 1}
+	others := &answerFilter{g: r.g, rules: rules}
+	m.Answer = answers.rrs(m.Answer)
+	m.Ns = others.rrs(m.Ns)
+	m.Extra = others.rrs(m.Extra)
 }
 
-// filter removes the refused addresses from every section of m.
-func (r *resolver) filter(m *dns.Msg) {
-	m.Answer = r.filterRRs(m.Answer)
-	m.Ns = r.filterRRs(m.Ns)
-	m.Extra = r.filterRRs(m.Extra)
+// answerFilter judges the addresses of one section of a reply.
+type answerFilter struct {
+	g     *Gateway
+	rules *policy.File
+	names []string
+	// bind: a kept address is bound to names ([bindings]).
+	bind bool
 }
 
-func (r *resolver) filterRRs(rrs []dns.RR) []dns.RR {
+func (f *answerFilter) rrs(rrs []dns.RR) []dns.RR {
 	out := rrs[:0]
 	for _, rr := range rrs {
 		keep := true
+		ttl := time.Duration(rr.Header().Ttl) * time.Second
 		switch v := rr.(type) {
 		case *dns.A:
-			keep = r.keep(v.A)
+			keep = f.keep(v.A, ttl)
 		case *dns.AAAA:
-			keep = r.keep(v.AAAA)
+			keep = f.keep(v.AAAA, ttl)
 		case *dns.SVCB:
-			v.Value = r.filterHints(v.Value)
+			v.Value = f.hints(v.Value, ttl)
 		case *dns.HTTPS:
-			v.Value = r.filterHints(v.Value)
+			v.Value = f.hints(v.Value, ttl)
 		}
 		if keep {
 			out = append(out, rr)
@@ -300,17 +305,17 @@ func (r *resolver) filterRRs(rrs []dns.RR) []dns.RR {
 	return out
 }
 
-func (r *resolver) filterHints(kvs []dns.SVCBKeyValue) []dns.SVCBKeyValue {
+func (f *answerFilter) hints(kvs []dns.SVCBKeyValue, ttl time.Duration) []dns.SVCBKeyValue {
 	out := kvs[:0]
 	for _, kv := range kvs {
 		switch h := kv.(type) {
 		case *dns.SVCBIPv4Hint:
-			h.Hint = r.keepIPs(h.Hint)
+			h.Hint = f.ips(h.Hint, ttl)
 			if len(h.Hint) == 0 {
 				continue
 			}
 		case *dns.SVCBIPv6Hint:
-			h.Hint = r.keepIPs(h.Hint)
+			h.Hint = f.ips(h.Hint, ttl)
 			if len(h.Hint) == 0 {
 				continue
 			}
@@ -320,24 +325,30 @@ func (r *resolver) filterHints(kvs []dns.SVCBKeyValue) []dns.SVCBKeyValue {
 	return out
 }
 
-func (r *resolver) keepIPs(ips []net.IP) []net.IP {
+func (f *answerFilter) ips(ips []net.IP, ttl time.Duration) []net.IP {
 	out := ips[:0]
 	for _, ip := range ips {
-		if r.keep(ip) {
+		if f.keep(ip, ttl) {
 			out = append(out, ip)
 		}
 	}
 	return out
 }
 
-func (r *resolver) keep(ip net.IP) bool {
+func (f *answerFilter) keep(ip net.IP, ttl time.Duration) bool {
 	a, ok := netip.AddrFromSlice(ip)
 	if !ok {
 		return false
 	}
-	if strip, reason := r.strip(a); strip {
-		r.g.events.Emit(events.DNSStripped, reason, "", netip.AddrPortFrom(a.Unmap(), 0))
+	a = a.Unmap()
+	if strip, reason := f.rules.StripAnswer(&f.g.network, a, f.names); strip {
+		f.g.events.Emit(events.DNSStripped, reason, "", netip.AddrPortFrom(a, 0))
 		return false
+	}
+	if f.bind {
+		for _, name := range f.names {
+			f.g.bound.add(a, name, ttl)
+		}
 	}
 	return true
 }

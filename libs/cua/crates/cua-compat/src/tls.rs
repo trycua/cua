@@ -254,25 +254,35 @@ pub(crate) fn write_new_file(path: &Path, data: &[u8], mode: u32) -> std::io::Re
     Ok(())
 }
 
+/// The state saved in the JSON file `path`, or `None` when it does not exist.
+/// A file that cannot be read or parsed is an error and stays as it is:
+/// starting from nothing would overwrite it, and end every Space it still
+/// records.
+pub(crate) fn read_optional_json<T: serde::de::DeserializeOwned>(
+    path: &Path,
+) -> std::io::Result<Option<T>> {
+    match std::fs::read(path) {
+        Ok(b) => serde_json::from_slice(&b).map(Some).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {e}", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(std::io::Error::new(
+            e.kind(),
+            format!("{}: {e}", path.display()),
+        )),
+    }
+}
+
 /// The state saved in the JSON file `path` (missing: the default). A file
 /// that cannot be read or parsed is an error and stays as it is: starting
 /// from nothing would overwrite it, and end every Space it still records.
 pub(crate) fn read_json<T: serde::de::DeserializeOwned + Default>(
     path: &Path,
 ) -> std::io::Result<T> {
-    match std::fs::read(path) {
-        Ok(b) => serde_json::from_slice(&b).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{}: {e}", path.display()),
-            )
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(std::io::Error::new(
-            e.kind(),
-            format!("{}: {e}", path.display()),
-        )),
-    }
+    Ok(read_optional_json(path)?.unwrap_or_default())
 }
 
 pub(crate) fn restrict_dir(dir: &Path) -> std::io::Result<()> {

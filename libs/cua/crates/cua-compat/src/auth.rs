@@ -57,11 +57,8 @@ impl Keys {
     /// Loads `path`, creating it with one new key (`<prefix><40 hex>`) when
     /// it does not exist.
     pub fn load_or_create(path: &Path, prefix: &str) -> std::io::Result<Keys> {
-        let found: Keys = crate::tls::read_json(path)?;
-        if !found.keys.is_empty() {
-            return Ok(found);
-        }
-        let keys = Keys {
+        let found: Option<Keys> = crate::tls::read_optional_json(path)?;
+        let make_default = || Keys {
             keys: vec![KeyEntry {
                 key: new_key(prefix),
                 label: "default".into(),
@@ -69,11 +66,16 @@ impl Keys {
                 token: None,
             }],
         };
-        if path.exists() {
+        if let Some(found) = found {
+            if !found.keys.is_empty() {
+                return Ok(found);
+            }
             // A key file without a key: this one is its first.
+            let keys = make_default();
             keys.save(path)?;
             return Ok(keys);
         }
+        let keys = make_default();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -203,5 +205,17 @@ mod tests {
         assert_eq!(again.keys, keys.keys);
         assert!(again.find(k).is_some());
         assert!(again.find("e2b_0000").is_none());
+    }
+
+    #[test]
+    fn an_empty_key_file_gets_a_default_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("keys.json");
+        std::fs::write(&p, br#"{"keys": []}"#).unwrap();
+        let keys = Keys::load_or_create(&p, "e2b_").unwrap();
+        assert_eq!(keys.keys.len(), 1);
+        assert_eq!(keys.keys[0].label, "default");
+        assert!(keys.keys[0].key.starts_with("e2b_") && keys.keys[0].key.len() == 44);
+        assert_eq!(Keys::load_or_create(&p, "e2b_").unwrap().keys, keys.keys);
     }
 }

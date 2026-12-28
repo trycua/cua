@@ -81,6 +81,7 @@ impl Vm {
         let dir = root.join(&name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("ports.json"), "[3211]").unwrap();
+        fake_lume::own(&name);
         if os == "linux" {
             std::fs::write(dir.join("disk.img"), "disk").unwrap();
         }

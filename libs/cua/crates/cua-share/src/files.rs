@@ -9,10 +9,14 @@
 //!   and friends in a shared folder are neither served nor listed;
 //! - the resolved path is canonicalised and must stay inside the canonical
 //!   root, so a symlink that points out of the folder is a 403 (and is not
-//!   listed), while one that points inside it works;
+//!   listed), while one that points inside it works, unless it points at a
+//!   hidden entry;
+//! - the resolved path is then opened without following any symlink, so one
+//!   swapped in after the check is refused too;
 //! - only regular files are served (no sockets, devices or FIFOs);
 //! - a folder with an `index.html` serves it, otherwise a listing.
 
+use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -25,6 +29,7 @@ use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio_util::io::ReaderStream;
 
 use crate::GwBody;
+use crate::beneath::{self, Dir, Entries, Entry, Node};
 
 /// Entries a listing shows at most.
 pub const MAX_LISTING: usize = 5_000;
@@ -93,6 +98,50 @@ fn segments(raw_path: &str) -> Result<Vec<String>, StatusCode> {
     Ok(out)
 }
 
+/// The status for a path that could not be opened.
+fn refusal(e: std::io::Error) -> StatusCode {
+    if beneath::is_moved(&e) {
+        StatusCode::FORBIDDEN
+    } else {
+        StatusCode::NOT_FOUND
+    }
+}
+
+fn refused(code: StatusCode) -> Response<GwBody> {
+    text(
+        code,
+        match code {
+            StatusCode::NOT_FOUND => "not found",
+            _ => "not available",
+        },
+    )
+}
+
+/// Resolves `path` and opens it, if it is in the canonical folder `dir` and
+/// not hidden there.
+fn find(dir: &Path, path: &Path) -> Result<(PathBuf, Node), StatusCode> {
+    let real = std::fs::canonicalize(path).map_err(|_| StatusCode::NOT_FOUND)?;
+    let rel = real.strip_prefix(dir).map_err(|_| StatusCode::FORBIDDEN)?;
+    // The request named nothing hidden, but a symlink may.
+    if rel
+        .components()
+        .any(|c| c.as_os_str().as_encoded_bytes().starts_with(b"."))
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let node = beneath::open(dir, rel).map_err(refusal)?;
+    Ok((real, node))
+}
+
+/// Runs file system work off the async threads.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, StatusCode> + Send + 'static,
+) -> Result<T, StatusCode> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .unwrap_or(Err(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
 /// Serves `rest` (the request path below the share, with its query) from
 /// `root`.
 pub async fn serve(
@@ -137,10 +186,17 @@ async fn serve_inner(
             // The path was canonical when it was shared: if it leads
             // elsewhere now (a symlink took its place), it is not the file
             // the owner shared.
-            match tokio::fs::canonicalize(path).await {
-                Ok(real) if real == *path => serve_file(path, headers, head).await,
-                Ok(_) => text(StatusCode::FORBIDDEN, "not available"),
-                Err(_) => text(StatusCode::NOT_FOUND, "not found"),
+            let at = path.clone();
+            let found = blocking(move || {
+                let (Some(dir), Some(name)) = (at.parent(), at.file_name()) else {
+                    return Err(StatusCode::NOT_FOUND);
+                };
+                beneath::open(dir, Path::new(name)).map_err(refusal)
+            });
+            match found.await {
+                Ok(Node::File(file, meta)) => serve_file(path, file, &meta, headers, head).await,
+                Ok(Node::Dir(_)) => refused(StatusCode::NOT_FOUND),
+                Err(code) => refused(code),
             }
         }
         Root::Dir(dir) => {
@@ -148,45 +204,36 @@ async fn serve_inner(
             for s in &segs {
                 joined.push(s);
             }
-            let real = match tokio::fs::canonicalize(&joined).await {
-                Ok(p) => p,
-                Err(_) => return text(StatusCode::NOT_FOUND, "not found"),
+            let root = dir.clone();
+            let (real, folder) = match blocking(move || find(&root, &joined)).await {
+                Ok((real, Node::File(file, meta))) => {
+                    return serve_file(&real, file, &meta, headers, head).await;
+                }
+                Ok((real, Node::Dir(folder))) => (real, folder),
+                Err(code) => return refused(code),
             };
-            if !real.starts_with(dir) {
-                return text(StatusCode::FORBIDDEN, "not available");
+            let path_part = rest.split(['?', '#']).next().unwrap_or("");
+            if !segs.is_empty() && !path_part.ends_with('/') {
+                // Relative, so it is right whatever prefix the client sees.
+                let last = segs.last().map(String::as_str).unwrap_or("");
+                let mut r = text(StatusCode::PERMANENT_REDIRECT, "");
+                if let Ok(v) = HeaderValue::from_str(&format!(
+                    "{}/",
+                    utf8_percent_encode(last, NON_ALPHANUMERIC)
+                )) {
+                    r.headers_mut().insert(header::LOCATION, v);
+                }
+                return r;
             }
-            let meta = match tokio::fs::metadata(&real).await {
-                Ok(m) => m,
-                Err(_) => return text(StatusCode::NOT_FOUND, "not found"),
-            };
-            if meta.is_dir() {
-                let path_part = rest.split(['?', '#']).next().unwrap_or("");
-                if !segs.is_empty() && !path_part.ends_with('/') {
-                    // Relative, so it is right whatever prefix the client sees.
-                    let last = segs.last().map(String::as_str).unwrap_or("");
-                    let mut r = text(StatusCode::PERMANENT_REDIRECT, "");
-                    if let Ok(v) = HeaderValue::from_str(&format!(
-                        "{}/",
-                        utf8_percent_encode(last, NON_ALPHANUMERIC)
-                    )) {
-                        r.headers_mut().insert(header::LOCATION, v);
-                    }
-                    return r;
-                }
-                let index = real.join("index.html");
-                if let Ok(real_index) = tokio::fs::canonicalize(&index).await
-                    && real_index.starts_with(dir)
-                    && tokio::fs::metadata(&real_index)
-                        .await
-                        .is_ok_and(|m| m.is_file())
-                {
-                    return serve_file(&real_index, headers, head).await;
-                }
-                listing(dir, &real, &segs, head).await
-            } else if meta.is_file() {
-                serve_file(&real, headers, head).await
-            } else {
-                text(StatusCode::NOT_FOUND, "not found")
+            let (root, index) = (dir.clone(), real.join("index.html"));
+            if let Ok((index, Node::File(file, meta))) = blocking(move || find(&root, &index)).await
+            {
+                return serve_file(&index, file, &meta, headers, head).await;
+            }
+            let root = dir.clone();
+            match blocking(move || rows(&root, &real, folder)).await {
+                Ok((rows, truncated)) => listing(&rows, truncated, &segs, head),
+                Err(code) => refused(code),
             }
         }
     }
@@ -277,15 +324,14 @@ fn parse_range(h: Option<&HeaderValue>, len: u64) -> Result<Option<(u64, u64)>, 
     Ok(Some((start, end)))
 }
 
-async fn serve_file(path: &Path, req_headers: &HeaderMap, head: bool) -> Response<GwBody> {
-    let mut file = match tokio::fs::File::open(path).await {
-        Ok(f) => f,
-        Err(_) => return text(StatusCode::NOT_FOUND, "not found"),
-    };
-    let meta = match file.metadata().await {
-        Ok(m) if m.is_file() => m,
-        _ => return text(StatusCode::NOT_FOUND, "not found"),
-    };
+async fn serve_file(
+    path: &Path,
+    file: File,
+    meta: &Metadata,
+    req_headers: &HeaderMap,
+    head: bool,
+) -> Response<GwBody> {
+    let mut file = tokio::fs::File::from_std(file);
     let len = meta.len();
     let modified = meta.modified().ok();
     let tag = etag(len, modified);
@@ -372,42 +418,62 @@ fn human(n: u64) -> String {
     }
 }
 
-async fn listing(root: &Path, dir: &Path, segs: &[String], head: bool) -> Response<GwBody> {
-    let mut rd = match tokio::fs::read_dir(dir).await {
-        Ok(r) => r,
-        Err(_) => return text(StatusCode::NOT_FOUND, "not found"),
-    };
-    let mut rows: Vec<(bool, String, u64, Option<SystemTime>)> = Vec::new();
+/// A line of a listing.
+struct Row {
+    is_dir: bool,
+    name: String,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+/// The entries of `folder` (at `real`, in the shared folder `root`) to list,
+/// and whether there are more than [`MAX_LISTING`].
+fn rows(root: &Path, real: &Path, folder: Dir) -> Result<(Vec<Row>, bool), StatusCode> {
+    let mut entries = Entries::of(folder).map_err(refusal)?;
+    let mut rows = Vec::new();
     let mut truncated = false;
-    while let Ok(Some(entry)) = rd.next_entry().await {
-        let name = entry.file_name().to_string_lossy().to_string();
+    while let Some(entry) = entries.next() {
+        let name = entry.to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
         }
-        // An entry that resolves outside the folder (a symlink out) is not
-        // listed, so the listing never advertises what a request would refuse.
-        let Ok(real) = tokio::fs::canonicalize(entry.path()).await else {
+        let Ok(kind) = entries.entry(&entry) else {
             continue;
         };
-        if !real.starts_with(root) {
-            continue;
-        }
-        let Ok(meta) = tokio::fs::metadata(&real).await else {
-            continue;
+        let (is_dir, len, modified) = match kind {
+            Entry::File { len, modified } => (false, len, modified),
+            Entry::Dir { modified } => (true, 0, modified),
+            // A symlink a request would refuse (out of the folder, or to a
+            // hidden entry) is not listed.
+            Entry::Symlink => match find(root, &real.join(&entry)) {
+                Ok((_, Node::File(_, meta))) => (false, meta.len(), meta.modified().ok()),
+                Ok((_, Node::Dir(d))) => {
+                    (true, 0, d.metadata().ok().and_then(|m| m.modified().ok()))
+                }
+                Err(_) => continue,
+            },
+            Entry::Other => continue,
         };
-        if !(meta.is_dir() || meta.is_file()) {
-            continue;
-        }
         if rows.len() >= MAX_LISTING {
             truncated = true;
             break;
         }
-        rows.push((meta.is_dir(), name, meta.len(), meta.modified().ok()));
+        rows.push(Row {
+            is_dir,
+            name,
+            len,
+            modified,
+        });
     }
     rows.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
+    Ok((rows, truncated))
+}
+
+fn listing(rows: &[Row], truncated: bool, segs: &[String], head: bool) -> Response<GwBody> {
     let title = if segs.is_empty() {
         "/".to_string()
     } else {
@@ -433,7 +499,13 @@ padding-left:.75rem}a{color:inherit}</style></head><body><h1>",
     if !segs.is_empty() {
         html.push_str("<tr><td class=\"n\"><a href=\"../\">../</a></td><td class=\"s\"></td><td class=\"m\"></td></tr>");
     }
-    for (is_dir, name, size, modified) in &rows {
+    for Row {
+        is_dir,
+        name,
+        len: size,
+        modified,
+    } in rows
+    {
         let href = utf8_percent_encode(name, NON_ALPHANUMERIC).to_string();
         let slash = if *is_dir { "/" } else { "" };
         let when = modified
@@ -529,6 +601,81 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, "v2").unwrap();
         assert_eq!(get(&one, "/").await.2, "v2");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shared_file_whose_folder_became_a_symlink_is_refused() {
+        let (_d, root) = tree();
+        let Root::Dir(dir) = &root else {
+            unreachable!()
+        };
+        let one = Root::File(dir.join("sub/b.html"));
+        assert_eq!(get(&one, "/").await.0, StatusCode::OK);
+        let out = dir.parent().unwrap().join("out");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::write(out.join("b.html"), "OUTSIDE").unwrap();
+        std::fs::rename(dir.join("sub"), dir.join("old")).unwrap();
+        std::os::unix::fs::symlink(&out, dir.join("sub")).unwrap();
+        let (s, _, b) = get(&one, "/").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(!b.contains("OUTSIDE"), "{b}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_is_refused_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        let (_d, root) = tree();
+        let Root::Dir(dir) = &root else {
+            unreachable!()
+        };
+        // It took the place of a file that was shared.
+        let path = dir.join("a.txt");
+        std::fs::remove_file(&path).unwrap();
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(&path, dir.join("link.txt")).unwrap();
+        let wait = std::time::Duration::from_secs(10);
+        let one = Root::File(path);
+        for (root, p) in [(&one, "/"), (&root, "/a.txt"), (&root, "/link.txt")] {
+            let r = tokio::time::timeout(wait, get(root, p)).await;
+            assert_eq!(r.expect("no hang").0, StatusCode::NOT_FOUND, "{p}");
+        }
+        let (_, _, b) = get(&root, "/").await;
+        assert!(!b.contains("a.txt") && !b.contains("link.txt"), "{b}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlink_does_not_expose_a_hidden_entry() {
+        let (_d, root) = tree();
+        let Root::Dir(dir) = &root else {
+            unreachable!()
+        };
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(dir.join(to), dir.join(at)).unwrap();
+        };
+        link(".env", "env.txt");
+        link(".git", "repo");
+        link(".git/config", "sub/config.txt");
+        for p in ["/env.txt", "/repo/", "/repo/config", "/sub/config.txt"] {
+            let (s, _, b) = get(&root, p).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{p}");
+            assert!(!b.contains("SECRET"), "{p}");
+        }
+        for p in ["/", "/sub/"] {
+            let (s, _, b) = get(&root, p).await;
+            assert_eq!(s, StatusCode::OK);
+            for hidden in ["env.txt", "repo", "config.txt"] {
+                assert!(!b.contains(hidden), "{p}: {b}");
+            }
+        }
+        // Nor does an index page that is one.
+        link(".env", "index.html");
+        let (_, _, b) = get(&root, "/").await;
+        assert!(!b.contains("SECRET") && b.contains("a.txt"), "{b}");
     }
 
     #[tokio::test]

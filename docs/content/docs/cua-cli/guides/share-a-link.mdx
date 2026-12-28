@@ -89,7 +89,7 @@ one is sent to the same share on `m.cua.sh`.
 | Public links | A random 160-bit token, an expiry, revocable with `cua share stop`, rate limited |
 | Nothing exposed without a check | The share gateway has no network address; only your relay-joined host reaches it |
 | Team and public links | Go live only after you confirm them on this computer |
-| Files and folders | Read-only (GET and HEAD), no `..`, no hidden files (`.git`, `.env`), no symlink that leaves the folder |
+| Files and folders | Read-only (GET and HEAD), no `..`, no hidden files (`.git`, `.env`), no symlink that leaves the folder or leads to a hidden file |
 | Audit | Every create, open and stop is a line in `<cua home>/share/audit.jsonl` (hash-chained) |
 
 ## From code and agents

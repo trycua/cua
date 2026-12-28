@@ -399,6 +399,111 @@ async fn approving_an_agents_share_needs_the_user_and_a_no_keeps_it_waiting() {
     assert!(r.hub.settings().always_allow_spaces.is_empty());
 }
 
+/// An agent withdraws its waiting share while the prompt is open and queues
+/// another one *named* like it, for longer and on another port.
+#[tokio::test]
+async fn a_share_swapped_in_under_the_same_name_is_not_approved() {
+    let r = Rig::new().await;
+    let (_env, space) = r.space().await;
+    let mut first = tcp(&space, Some(&space));
+    first.ttl = Some(Duration::from_secs(60));
+    let s = r.create(first).await.unwrap();
+
+    let (hub, rt, id, sp) = (r.hub.clone(), r.rt.clone(), s.handle.clone(), space.clone());
+    let yes = r.presence(Presence {
+        allow: true,
+        during: Some(Box::new(move || {
+            hub.stop_from(&rt, &sp, Some(&id), false).unwrap();
+            let mut other = tcp(&sp, Some(&sp));
+            other.target = Target::SpacePort {
+                space: sp.clone(),
+                port: 25566,
+            };
+            other.ttl = Some(Duration::from_secs(24 * 3600));
+            other.name = Some(id.clone());
+            let s = tokio::runtime::Handle::current()
+                .block_on(hub.create(&rt, other))
+                .unwrap();
+            assert!(s.waiting.is_some());
+        })),
+        ..Default::default()
+    });
+    let e = r.hub.approve(&r.rt, &s.handle, true).await.unwrap_err();
+    assert!(matches!(e, Error::NotFound(_)), "{e:?}");
+    assert_eq!(yes.asked().len(), 1);
+    assert!(r.hub.settings().always_allow_spaces.is_empty());
+    // The other one still waits: nobody confirmed it.
+    let left = r.hub.list();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].name.as_deref(), Some(s.handle.as_str()));
+    assert!(left[0].waiting.is_some());
+}
+
+#[tokio::test]
+async fn an_id_is_never_taken_for_another_shares_name() {
+    let r = Rig::new().await;
+    let (_env, space) = r.space().await;
+    let s = r.create(tcp(&space, Some(&space))).await.unwrap();
+    let mut other = tcp(&space, Some(&space));
+    other.target = Target::SpacePort { space, port: 25566 };
+    other.name = Some(s.handle.clone());
+    let other = r.create(other).await.unwrap();
+    // Whichever comes first in the file.
+    let file = r.dir.path().join("home/share/pending.json");
+    let mut v: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    v.reverse();
+    std::fs::write(&file, serde_json::to_vec(&v).unwrap()).unwrap();
+    assert_eq!(r.hub.deny(&s.handle).unwrap().handle, s.handle);
+    assert_eq!(r.hub.list()[0].handle, other.handle);
+}
+
+#[tokio::test]
+async fn a_waiting_share_changed_while_the_prompt_is_open_is_not_approved() {
+    let r = Rig::new().await;
+    let (_env, space) = r.space().await;
+    let s = r.create(tcp(&space, Some(&space))).await.unwrap();
+    let file = r.dir.path().join("home/share/pending.json");
+    r.presence(Presence {
+        allow: true,
+        during: Some(Box::new(move || {
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            v[0]["req"]["ttl"]["secs"] = 86_400.into();
+            std::fs::write(&file, v.to_string()).unwrap();
+        })),
+        ..Default::default()
+    });
+    let e = r.hub.approve(&r.rt, &s.handle, true).await.unwrap_err();
+    assert!(matches!(e, Error::PermissionDenied(_)), "{e:?}");
+    assert!(r.hub.list()[0].waiting.is_some());
+    assert!(r.hub.settings().always_allow_spaces.is_empty());
+}
+
+#[tokio::test]
+async fn settings_tightened_while_the_prompt_is_open_stay_tight() {
+    let r = Rig::new().await;
+    let mut open = r.hub.settings();
+    open.approve_agent_shares = false;
+    let mut tight = r.hub.settings();
+    tight.default_allow = vec!["203.0.113.7/32".into()];
+    tight.relay_fallback = false;
+    let (hub, rt, saved) = (r.hub.clone(), r.rt.clone(), tight.clone());
+    let yes = r.presence(Presence {
+        allow: true,
+        during: Some(Box::new(move || {
+            tokio::runtime::Handle::current()
+                .block_on(hub.change_settings(&rt, saved.clone()))
+                .unwrap();
+        })),
+        ..Default::default()
+    });
+    let e = r.hub.change_settings(&r.rt, open).await.unwrap_err();
+    assert!(matches!(e, Error::PermissionDenied(_)), "{e:?}");
+    assert_eq!(yes.asked().len(), 1);
+    assert_eq!(r.hub.settings(), tight);
+}
+
 #[tokio::test]
 async fn letting_agents_share_without_asking_needs_the_user() {
     let r = Rig::new().await;

@@ -44,7 +44,7 @@ pub struct ShareHub {
     store: Arc<ShareStore>,
     audit: Arc<AuditFile>,
     space_forwards: Mutex<HashMap<(String, u16), SpaceForward>>,
-    /// Guards the side files (waiting shares).
+    /// Guards the side files (waiting shares, settings).
     side: Mutex<()>,
     /// This hub, for work it hands to background tasks.
     me: std::sync::Weak<ShareHub>,
@@ -72,7 +72,7 @@ impl cua_share::AuditSink for AuditFile {
 }
 
 /// What a create asked for, after the surface parsed its input.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CreateShare {
     /// The target (paths absolute).
     pub target: Target,
@@ -93,7 +93,7 @@ pub struct CreateShare {
 }
 
 /// What a public TCP share asks for.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TcpRequest {
     /// SRV service (`minecraft`): also a name people can type instead of
     /// the port.
@@ -107,8 +107,8 @@ pub struct TcpRequest {
     /// Drop Minecraft Java connections that did not dial the address.
     #[serde(default)]
     pub check_host: bool,
-    /// The owner agrees now to the share edge the route needs (never set
-    /// on a Space's spawn channel).
+    /// The owner agrees now to the share edge the route needs (ignored
+    /// when a Space asks).
     #[serde(default)]
     pub consent: bool,
 }
@@ -412,7 +412,8 @@ impl ShareHub {
             Vec::new()
         };
         if req.access != Access::Private {
-            confirm::ask(rt, confirm::web_reason(&target, req.access, ttl)).await?;
+            let from = req.origin.as_deref();
+            confirm::ask(rt, confirm::web_reason(&target, req.access, ttl, from)).await?;
             // The prompt can stay open for minutes: what goes live is what
             // it named.
             if self.validate_target(rt, target.clone()).await? != target {

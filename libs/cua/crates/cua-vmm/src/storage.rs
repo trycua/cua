@@ -114,7 +114,7 @@ pub fn qemu_dir() -> PathBuf {
     host::cua_home()
 }
 
-fn expand_home(p: &str, home: &Path) -> PathBuf {
+pub(crate) fn expand_home(p: &str, home: &Path) -> PathBuf {
     match p.strip_prefix("~/") {
         Some(rest) => home.join(rest),
         None if p == "~" => home.to_path_buf(),

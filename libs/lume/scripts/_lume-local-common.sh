@@ -62,6 +62,24 @@ lume_local_no_edge_space() {
   fi
 }
 
+# lume_local_reject_symlink LABEL PATH: fail closed (status 2) when PATH is a
+# symlink (including a dangling one). Trailing slashes and `/.` segments are
+# stripped so `[ -L ]` inspects the entry itself rather than its target.
+lume_local_reject_symlink() {
+  local label="$1" raw="$2" p="$2"
+  while [ "$p" != "/" ]; do
+    case "$p" in
+      */) p="${p%/}"; p="${p:-/}" ;;
+      */.) p="${p%/.}"; p="${p:-/}" ;;
+      *) break ;;
+    esac
+  done
+  if [ -L "$p" ]; then
+    echo "${RED:-}Error: refusing $label '$raw': path must not be a symlink.${NORMAL:-}" >&2
+    return 2
+  fi
+}
+
 # Lower-case $1. APFS is case-insensitive by default, so "$HOME/.LUME" is
 # "$HOME/.lume"; comparing lower-cased also refuses it on a case-sensitive
 # volume, where it would be a different directory nobody needs.
@@ -97,8 +115,13 @@ lume_local_stable_paths() {
   if [ -n "${LOG_DIR:-}" ]; then
     case "$LOG_DIR" in
       /*)
-        lume_local_canon "$LOG_DIR/lume_daemon.log" || true
-        lume_local_canon "$LOG_DIR/lume_daemon.error.log" || true
+        local log_canon default_local_logs
+        log_canon="$(lume_local_canon "$LOG_DIR" || printf '%s\n' "$LOG_DIR")"
+        default_local_logs="$(lume_local_canon "$HOME/Library/Logs/lume-local" || printf '%s\n' "$HOME/Library/Logs/lume-local")"
+        if ! lume_local_within "$(lume_local_lower "$log_canon")" "$(lume_local_lower "$default_local_logs")"; then
+          lume_local_canon "$LOG_DIR/lume_daemon.log" || true
+          lume_local_canon "$LOG_DIR/lume_daemon.error.log" || true
+        fi
         ;;
     esac
   fi

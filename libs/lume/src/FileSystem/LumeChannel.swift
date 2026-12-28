@@ -74,36 +74,41 @@ enum LumeChannel: String, CaseIterable, Sendable {
 
     /// The environment variable that moves the Local daemon's logs. The
     /// installer sets it (in the LaunchAgent and in the `lume-local` command)
-    /// when the logs go somewhere other than `/tmp`. Stable ignores it.
+    /// when the logs go somewhere other than `~/Library/Logs/lume-local`.
+    /// Stable ignores it.
     static let localLogDirVariable = "LUME_LOCAL_LOG_DIR"
 
     /// The directory the daemon's LaunchAgent writes its logs in, and where
-    /// `logs` and the logs API read them: `/tmp`, or for Local the absolute
-    /// `LUME_LOCAL_LOG_DIR` when set.
+    /// `logs` and the logs API read them: the user-private
+    /// `~/Library/Logs/lume` for Stable, and `~/Library/Logs/lume-local` for
+    /// Local (or the absolute `LUME_LOCAL_LOG_DIR` when set).
     func lumeDaemonLogDir(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> String {
         guard self == .local,
             let dir = environment[Self.localLogDirVariable],
             dir.hasPrefix("/")
-        else { return "/tmp" }
+        else { return lumeLogDir(userHome: userHome).path }
         return URL(fileURLWithPath: dir, isDirectory: true).standardizedFileURL.path
     }
 
     /// The daemon's stdout log, as written by its LaunchAgent.
     func lumeDaemonLogPath(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> String {
         let name = self == .stable ? "lume_daemon.log" : "lume_daemon.local.log"
-        return "\(lumeDaemonLogDir(environment: environment))/\(name)"
+        return "\(lumeDaemonLogDir(environment: environment, userHome: userHome))/\(name)"
     }
 
     /// The daemon's stderr log, as written by its LaunchAgent.
     func lumeDaemonErrorLogPath(
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        userHome: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> String {
         let name = self == .stable ? "lume_daemon.error.log" : "lume_daemon.local.error.log"
-        return "\(lumeDaemonLogDir(environment: environment))/\(name)"
+        return "\(lumeDaemonLogDir(environment: environment, userHome: userHome))/\(name)"
     }
 
     /// Where `run --detach` writes `<vm>.log` by default:

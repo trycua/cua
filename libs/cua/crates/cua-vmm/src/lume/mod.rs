@@ -911,7 +911,7 @@ impl NewDirGuard {
 
 impl LumeRuntime {
     pub fn new(cfg: LumeConfig) -> Self {
-        let client = LumeClient::new(serving_url(&cfg.url));
+        let client = LumeClient::for_channel(serving_url(&cfg.url), cfg.channel);
         Self {
             cfg,
             client,
@@ -1267,7 +1267,7 @@ impl LumeRuntime {
         let ports: Vec<u16> = builtin::fallback_ports_for(self.cfg.channel, port).collect();
         for &p in &ports {
             let url = builtin::with_port(old_url, p);
-            let candidate = LumeClient::new(url.clone());
+            let candidate = LumeClient::for_channel(url.clone(), self.cfg.channel);
             if candidate.reachable().await {
                 // Only a Lume known to be current (cua's own from an earlier
                 // run); anything else on the port is left alone.
@@ -3024,7 +3024,13 @@ pub fn lume_installed_marker() -> PathBuf {
 }
 
 /// Logs the Lume installer's LaunchAgent writes (`lume serve` as a daemon).
-pub const LUME_DAEMON_LOGS: [&str; 2] = ["/tmp/lume_daemon.log", "/tmp/lume_daemon.error.log"];
+pub fn lume_daemon_logs() -> [PathBuf; 2] {
+    let dir = host::home_dir().join("Library/Logs/lume");
+    [
+        dir.join("lume_daemon.log"),
+        dir.join("lume_daemon.error.log"),
+    ]
+}
 
 /// The GPU options Lume offers `spec`: GPU acceleration for a macOS guest.
 /// An OCI image is one (Lume pulls and clones macOS bases; a Linux guest

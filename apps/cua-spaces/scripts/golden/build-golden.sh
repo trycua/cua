@@ -35,8 +35,15 @@ REMOTE_SRC="/Users/lume/golden-src"
 say()  { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 fail() { printf '\033[1;31m!! %s\033[0m\n' "$*" >&2; exit 1; }
 
+# curl for the Lume API with its token, kept out of the process arguments.
+lume_curl() {
+  local token="${LUME_API_TOKEN:-}"
+  [ -n "$token" ] || token="$(cat "${LUME_HOME:-$HOME/.lume}/server.token" 2>/dev/null || cat "$HOME/.lume/server.token" 2>/dev/null || true)"
+  curl -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$@"
+}
+
 ip_of() {
-  curl -s -m 8 "http://127.0.0.1:7777/lume/vms/$VM" \
+  lume_curl -s -m 8 "http://127.0.0.1:7777/lume/vms/$VM" \
     | /usr/bin/python3 -c 'import json,sys; print(json.load(sys.stdin).get("ipAddress") or "")' 2>/dev/null
 }
 
@@ -174,7 +181,7 @@ step "Sanitize (identity + scaffolding)" "~/.cua/sanitize-golden.sh"
 step "Verify golden contents" "~/.cua/verify-golden.sh ~/.cua/golden-required.txt"
 
 say "Freezing"
-curl -s -X POST "http://127.0.0.1:7777/lume/vms/$VM/stop" -m 60 >/dev/null 2>&1
+lume_curl -s -X POST "http://127.0.0.1:7777/lume/vms/$VM/stop" -m 60 >/dev/null 2>&1
 for _ in $(seq 1 10); do
   sleep 6
   [ -z "$(ip_of)" ] && break
@@ -187,7 +194,7 @@ done
 if [ -n "$(ip_of)" ]; then
   fail "$VM did not stop. A foreground \`lume run $VM\` still owns it — kill that
 process, then finish by hand:
-  curl -s -X POST http://127.0.0.1:7777/lume/vms/$VM/stop
+  curl -s -X POST -H \"Authorization: Bearer \$(cat ~/.lume/server.token)\" http://127.0.0.1:7777/lume/vms/$VM/stop
   lume set $VM --cpu 8"
 fi
 

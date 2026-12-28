@@ -62,6 +62,29 @@ def _lume_path() -> str | None:
     return None
 
 
+def _api_token(host: str) -> str | None:
+    """The token ``lume serve`` at *host* requires, or None if there is none.
+
+    ``LUME_API_TOKEN``, else the ``server.token`` file Lume keeps in its home.
+    The file holds this Mac's token, so it is used for loopback hosts only.
+    """
+    token = os.environ.get("LUME_API_TOKEN", "").strip()
+    if token:
+        return token
+    if host not in ("localhost", "127.0.0.1", "::1", "[::1]"):
+        return None
+    lume_home = os.environ.get("LUME_HOME", "")
+    for home in ([lume_home] if lume_home.strip() else []) + ["~/.lume"]:
+        try:
+            with open(os.path.join(os.path.expanduser(home), "server.token")) as f:
+                token = f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if token:
+            return token
+    return None
+
+
 def _base_vm_name(oci_ref: str) -> str:
     """Return a stable base-VM name for an OCI image ref (12-char sha256 prefix)."""
     import hashlib
@@ -146,6 +169,12 @@ class LumeRuntime(NativeRuntime):
     def _lume_url(self) -> str:
         return f"http://{self.lume_host}:{self.lume_port}"
 
+    def _client(self, timeout: float) -> httpx.AsyncClient:
+        """An HTTP client that sends Lume's API token with every request."""
+        token = _api_token(self.lume_host)
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        return httpx.AsyncClient(timeout=timeout, headers=headers)
+
     def _is_local_lume(self) -> bool:
         """Whether this runtime targets the local default Lume server."""
         return self.lume_host in ("localhost", "127.0.0.1") and self.lume_port == LUME_PROVIDER_PORT
@@ -177,7 +206,7 @@ class LumeRuntime(NativeRuntime):
 
     async def _run_vm(self, name: str, lume_url: str, opts: dict) -> None:
         """POST /lume/vms/{name}/run and raise on failure."""
-        async with httpx.AsyncClient(timeout=120) as client:
+        async with self._client(timeout=120) as client:
             run_resp = await client.post(
                 f"{lume_url}/lume/vms/{name}/run",
                 json={
@@ -208,7 +237,7 @@ class LumeRuntime(NativeRuntime):
         from cua_sandbox.runtime.base import CheckpointInfo
 
         lume_url = f"http://{self.lume_host}:{self.lume_port}"
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with self._client(timeout=30) as client:
             resp = await client.get(f"{lume_url}/lume/vms/{base_name}")
         if resp.status_code == 200:
             vm = resp.json()
@@ -252,7 +281,7 @@ class LumeRuntime(NativeRuntime):
         """
         lume_url = f"http://{self.lume_host}:{self.lume_port}"
         logger.info(f"Cloning base VM '{base_name}' → '{new_name}'")
-        async with httpx.AsyncClient(timeout=60) as client:
+        async with self._client(timeout=60) as client:
             resp = await client.post(
                 f"{lume_url}/lume/vms/clone",
                 json={"name": base_name, "newName": new_name},
@@ -268,7 +297,7 @@ class LumeRuntime(NativeRuntime):
 
     async def _vm_status(self, name: str, lume_url: str) -> Optional[str]:
         """The VM's Lume status, or None when Lume has no such VM."""
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with self._client(timeout=30) as client:
             resp = await client.get(f"{lume_url}/lume/vms/{name}")
         if resp.status_code < 400:
             return str(resp.json().get("status") or "").lower()
@@ -297,7 +326,7 @@ class LumeRuntime(NativeRuntime):
         """Stop the VM and return once Lume reports it stopped. Never deletes it."""
         failure = ""
         try:
-            async with httpx.AsyncClient(timeout=self._STOP_TIMEOUT) as client:
+            async with self._client(timeout=self._STOP_TIMEOUT) as client:
                 resp = await client.post(f"{lume_url}/lume/vms/{name}/stop", json={})
             if resp.status_code >= 400:
                 failure = _resp_detail(resp)
@@ -396,7 +425,7 @@ class LumeRuntime(NativeRuntime):
     async def _fetch_created_at(self, name: str, lume_url: str) -> Optional[float]:
         """Read a VM's creation timestamp from Lume, or None if unavailable."""
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with self._client(timeout=10) as client:
                 resp = await client.get(f"{lume_url}/lume/vms/{name}")
             if resp.status_code == 200:
                 data = resp.json()
@@ -444,7 +473,7 @@ class LumeRuntime(NativeRuntime):
         Tries /lume/pull/start (async with progress polling) first, falls back
         to the synchronous /lume/pull for older lume versions.
         """
-        async with httpx.AsyncClient(timeout=30) as client:
+        async with self._client(timeout=30) as client:
             try:
                 start_resp = await self._pull_start_with_retry(lume_url, pull_payload)
             except (httpx.ReadError, httpx.RemoteProtocolError):
@@ -557,7 +586,7 @@ class LumeRuntime(NativeRuntime):
         for attempt in range(retries):
             if attempt > 0:
                 await asyncio.sleep(1)
-            async with httpx.AsyncClient(timeout=30) as pull_client:
+            async with self._client(timeout=30) as pull_client:
                 resp = await pull_client.post(
                     f"{lume_url}/lume/pull/start",
                     json=payload,
@@ -660,7 +689,7 @@ class LumeRuntime(NativeRuntime):
         cua-spacesd captures the display natively and needs no VNC config.
         """
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with self._client(timeout=10) as client:
                 resp = await client.get(f"{lume_url}/lume/vms/{name}")
                 data = resp.json()
                 vnc_url = data.get("vncUrl") or data.get("vnc_url")
@@ -694,7 +723,7 @@ class LumeRuntime(NativeRuntime):
 
     async def _wait_for_ip(self, name: str, lume_url: str, timeout: float = 300) -> str:
         deadline = asyncio.get_event_loop().time() + timeout
-        async with httpx.AsyncClient(timeout=10) as client:
+        async with self._client(timeout=10) as client:
             while asyncio.get_event_loop().time() < deadline:
                 resp = await client.get(f"{lume_url}/lume/vms/{name}")
                 data = resp.json()
@@ -711,7 +740,7 @@ class LumeRuntime(NativeRuntime):
         """List all Lume VMs."""
         lume_url = f"http://{self.lume_host}:{self.lume_port}"
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            async with self._client(timeout=10) as client:
                 resp = await client.get(f"{lume_url}/lume/vms")
                 vms = resp.json()
                 if isinstance(vms, dict):

@@ -527,13 +527,6 @@ extension Server {
     func handleRunVM(name: String, body: Data?) async throws -> HTTPResponse {
         Logger.info("Running VM", metadata: ["name": name])
 
-        // Log the raw body data if available
-        if let body = body, let bodyString = String(data: body, encoding: .utf8) {
-            Logger.info("Run VM raw request body", metadata: ["name": name, "body": bodyString])
-        } else {
-            Logger.info("No request body or could not decode as string", metadata: ["name": name])
-        }
-
         do {
             Logger.info("Creating VM controller and parsing request", metadata: ["name": name])
             let request: RunVMRequest

@@ -37,6 +37,7 @@ use crate::disk_image::{self, AdmittedDisk};
 use crate::error::{Result, VmmError};
 use crate::exec::{GuestExec, SshExec};
 use crate::host;
+use crate::registry_auth::registry_of;
 use crate::runtime::{CheckpointExport, DiskResolver, GuestIdentity, Runtime};
 use crate::types::*;
 
@@ -916,8 +917,12 @@ impl QemuRuntime {
             ImageSource::Oci { reference } => match &self.cfg.resolver {
                 // Credentials only for the image's own registry.
                 Some(r) => {
-                    let creds = creds.filter(|c| c.applies_to(registry_of(reference)));
-                    let disk = r.resolve_with_credentials(reference, arch, creds).await?;
+                    let creds = creds
+                        .map(|c| c.bound_to(reference))
+                        .filter(|c| c.applies_to(&registry_of(reference)));
+                    let disk = r
+                        .resolve_with_credentials(reference, arch, creds.as_ref())
+                        .await?;
                     AdmittedDisk::admit(&disk)
                 }
                 None => Err(VmmError::invalid(format!(
@@ -3405,7 +3410,7 @@ impl Runtime for QemuRuntime {
                                 self.resolve_source(
                                     other,
                                     spec.effective_arch(),
-                                    spec.registry_auth.as_ref(),
+                                    spec.bound_registry_auth().as_ref(),
                                 )
                                 .await?,
                             ),

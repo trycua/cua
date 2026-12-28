@@ -565,7 +565,8 @@ async fn resolve_placement_inner(
             if !hub && matches!(e, cua_image::ImageError::Unauthorized(_)) {
                 return Err(Error::ProviderNotConfigured(format!(
                     "cannot read {reference}: {e}. Log in to {host} (`docker login`, or for ECR \
-                     `aws ecr get-login-password | docker login`), or set CUA_REGISTRY_USERNAME/PASSWORD"
+                     `aws ecr get-login-password | docker login`), or set CUA_REGISTRY_USERNAME, \
+                     CUA_REGISTRY_PASSWORD and CUA_REGISTRY_HOST={host}"
                 )));
             }
             tracing::debug!(reference, error = %e, "registry resolution failed; using the image string as given");

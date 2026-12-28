@@ -13,3 +13,7 @@ The VM runs `cua-spacesd` (gRPC + gRPC-Web on port 3211) from the
 inside the VM; place a file named `env-token` next to the setup scripts
 (`/oem`) at image-build time to choose it. The Windows release artifact name is a
 placeholder until the cua-spacesd release workflow publishes it.
+
+QEMU's control socket (QMP) is `/run/cua-qmp/qmp.sock` inside the container, in a
+directory only root can open. It is not on the network; use `docker exec` to
+reach it.

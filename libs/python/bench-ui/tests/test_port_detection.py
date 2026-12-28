@@ -3,7 +3,7 @@ import time
 import psutil
 import pytest
 from bench_ui import execute_javascript, launch_window
-from bench_ui.api import _pid_to_port
+from bench_ui.api import _sessions
 
 HTML = """
 <!doctype html>
@@ -19,7 +19,7 @@ HTML = """
 """
 
 
-def test_execute_js_after_clearing_port_mapping():
+def test_execute_js_after_clearing_session_cache():
     # Skip if pywebview backend is unavailable on this machine
     pywebview = pytest.importorskip("webview")
 
@@ -29,12 +29,12 @@ def test_execute_js_after_clearing_port_mapping():
         time.sleep(1.0)
 
         # Sanity: mapping should exist initially
-        assert pid in _pid_to_port
+        assert pid in _sessions
 
         # Clear the cached mapping to simulate a fresh process lookup
-        del _pid_to_port[pid]
+        del _sessions[pid]
 
-        # Now execute JS; this should succeed by detecting the port via psutil
+        # Now execute JS; this should succeed by reading the record of the window
         result = execute_javascript(pid, "document.querySelector('#t')?.textContent")
         assert result == "hello-world"
     finally:

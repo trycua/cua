@@ -110,6 +110,9 @@ pub struct ConnectOptions {
   pub connect_timeout: Duration,
   pub probe_timeout: Duration,
   pub start_timeout: Duration,
+  pub call_timeout: Duration,
+  pub idle_timeout: Duration,
+  pub max_collected_bytes: u64,
   pub keepalive: Keepalive,
   pub retry: RetryPolicy,
   pub probe: bool,
@@ -126,6 +129,9 @@ impl ConnectOptions {
   fn keepalive(self, keepalive: Keepalive) -> Self;
   fn probe_timeout(self, timeout: Duration) -> Self;
   fn start_timeout(self, timeout: Duration) -> Self;
+  fn call_timeout(self, timeout: Duration) -> Self;
+  fn idle_timeout(self, timeout: Duration) -> Self;
+  fn max_collected_bytes(self, bytes: u64) -> Self;
   fn header(self, name: impl Into<String>, value: impl Into<String>) -> Self;
   fn probe(self, probe: bool) -> Self;
 }

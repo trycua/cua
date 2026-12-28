@@ -27,8 +27,17 @@ fn changed(app: &AppHandle) {
     let _ = app.emit("spaces:changed", ());
 }
 
-fn hotspot_changed(app: &AppHandle, status: &HotspotStatus) {
-    let _ = app.emit("hotspot:changed", status);
+/// Emits `hotspot:changed` for as long as the app runs, whatever changed it:
+/// a command, a sign-out, or the tunnel dropping or coming back on its own.
+pub fn forward_hotspot(app: AppHandle, core: Arc<AppCore>) {
+    let mut changes = core.hotspot_changes();
+    tauri::async_runtime::spawn(async move { core.watch_hotspot().await });
+    tauri::async_runtime::spawn(async move {
+        while changes.changed().await.is_ok() {
+            let status = changes.borrow_and_update().clone();
+            let _ = app.emit("hotspot:changed", status);
+        }
+    });
 }
 
 // ------------------------------------------------------------- account
@@ -111,7 +120,6 @@ pub async fn begin_sign_in(app: AppHandle, state: State<'_, AppState>) -> CmdRes
 pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     state.0.sign_out().await;
     let _ = app.emit("auth:signed-out", ());
-    hotspot_changed(&app, &state.0.hotspot_status());
     changed(&app);
     Ok(())
 }
@@ -276,7 +284,6 @@ pub async fn delete_space(
     let r = state.0.delete_space(&space_id).await;
     crate::telemetry::feature("space_delete");
     changed(&app);
-    hotspot_changed(&app, &state.0.hotspot_status());
     r
 }
 
@@ -295,7 +302,6 @@ pub async fn set_space_power(
     }
     let r = state.0.set_space_power(&space_id, on).await;
     changed(&app);
-    hotspot_changed(&app, &state.0.hotspot_status());
     r
 }
 
@@ -319,7 +325,6 @@ pub async fn remove_space(
 ) -> CmdResult<()> {
     let r = state.0.remove_space(&space_id).await;
     changed(&app);
-    hotspot_changed(&app, &state.0.hotspot_status());
     r
 }
 
@@ -740,26 +745,22 @@ pub async fn teleport_choose_files(app: AppHandle) -> Vec<String> {
 
 #[tauri::command]
 pub async fn start_hotspot(
-    app: AppHandle,
     state: State<'_, AppState>,
     space_id: String,
 ) -> CmdResult<HotspotStatus> {
     let r = state.0.start_hotspot(&space_id).await;
     crate::telemetry::feature("hotspot");
-    hotspot_changed(&app, &state.0.hotspot_status());
     r
 }
 
 #[tauri::command]
-pub async fn stop_hotspot(app: AppHandle, state: State<'_, AppState>) -> CmdResult<HotspotStatus> {
-    let r = state.0.stop_hotspot().await;
-    hotspot_changed(&app, &state.0.hotspot_status());
-    r
+pub async fn stop_hotspot(state: State<'_, AppState>) -> CmdResult<HotspotStatus> {
+    state.0.stop_hotspot().await
 }
 
 #[tauri::command]
-pub fn hotspot_status(state: State<'_, AppState>) -> HotspotStatus {
-    state.0.hotspot_status()
+pub async fn hotspot_status(state: State<'_, AppState>) -> CmdResult<HotspotStatus> {
+    Ok(state.0.refresh_hotspot().await)
 }
 
 // ---------------------------------------------------------------- host

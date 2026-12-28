@@ -23,7 +23,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use cua_daemon::client::{DaemonAddress, DaemonClient};
@@ -33,6 +33,7 @@ use cua_sandbox_core::LocalRuntime;
 use cua_spaces::files::SendFileOptions;
 use cua_spaces::hotspot::HotspotOptions;
 use cua_spaces::operator::OperatorDisplay;
+use cua_spaces::reattach::{Backoff, Policy};
 use cua_spaces::{Provider, Space, SpaceCreate, SpaceInfo, Spaces};
 use cua_spaces_app_core::installer::cli_file_name;
 use cua_spaces_ext::teleport::{
@@ -43,6 +44,8 @@ use cua_spacesd_client::pb;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::{Credentials, SessionHandle, Store};
+use crate::hotspot::HotspotTracker;
+use crate::telemetry::UsageLink;
 
 /// Result type of every command: the error is the user-facing message.
 pub type CmdResult<T> = Result<T, String>;
@@ -123,6 +126,9 @@ pub struct CoreConfig {
     pub teleport_app_roots: Option<Vec<PathBuf>>,
     /// Teleport recents file; `None` is `~/.cua/teleport-recents.json`.
     pub teleport_recents: Option<PathBuf>,
+    /// Usage data's link to the signed-in account; `None` in tests and
+    /// tools that send none.
+    pub usage: Option<Arc<UsageLink>>,
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -214,6 +220,7 @@ impl CoreConfig {
             relay: None,
             teleport_app_roots: None,
             teleport_recents: Some(home.join("teleport-recents.json")),
+            usage: None,
             home,
         }
     }
@@ -238,6 +245,7 @@ impl CoreConfig {
             local_macos_image: None,
             teleport_app_roots: Some(vec![home.join("Applications")]),
             teleport_recents: Some(home.join("teleport-recents.json")),
+            usage: None,
         }
     }
 }
@@ -747,7 +755,7 @@ pub struct TeleportResult {
 }
 
 /// `hotspot_*`.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HotspotStatus {
     pub active: bool,
@@ -767,7 +775,14 @@ pub struct AppCore {
     teleport_recents: Option<PathBuf>,
     daemon_mode: DaemonMode,
     daemon: tokio::sync::Mutex<Option<DaemonClient>>,
-    hotspot: Mutex<Option<String>>,
+    hotspot: HotspotTracker,
+    /// Held while a hotspot starts or stops, or `spaces` is replaced: one
+    /// started on a handle being replaced would run where nothing sees it.
+    hotspot_turn: tokio::sync::Mutex<()>,
+    usage: Option<Arc<UsageLink>>,
+    /// Held while a sign-in is installed or a sign-out runs, so the two
+    /// never interleave.
+    identity_turn: tokio::sync::Mutex<()>,
     local_container_image: String,
     local_macos_image: Option<String>,
     has_local: bool,
@@ -815,7 +830,10 @@ impl AppCore {
             teleport_recents: cfg.teleport_recents,
             daemon_mode: cfg.daemon,
             daemon: tokio::sync::Mutex::new(None),
-            hotspot: Mutex::new(None),
+            hotspot: HotspotTracker::default(),
+            hotspot_turn: tokio::sync::Mutex::new(()),
+            usage: cfg.usage,
+            identity_turn: tokio::sync::Mutex::new(()),
             local_container_image: cfg.local_container_image,
             local_macos_image: cfg.local_macos_image,
             rebuild,
@@ -932,9 +950,8 @@ impl AppCore {
     /// Rebuilds the Spaces handle after the signed-in identity changed (the
     /// relay account follows it). Hotspots stop.
     async fn identity_changed(&self) {
-        let old = self.spaces();
-        let _ = old.hotspot_stop(None).await;
-        *self.hotspot.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let _hotspot = self.hotspot_turn.lock().await;
+        let _ = self.end_hotspot(&self.spaces()).await;
         // A new identity gets a fresh device session.
         *self.device.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let fresh = self.build_spaces();
@@ -970,9 +987,19 @@ impl AppCore {
 
     /// Installs a freshly approved user session.
     pub async fn install_user_session(&self, c: Credentials) -> CmdResult<Option<String>> {
-        let identity = self.session.install(c).await?;
-        self.signed_in.store(true, Ordering::Relaxed);
-        self.identity_changed().await;
+        let identity = {
+            let _turn = self.identity_turn.lock().await;
+            let before = self.subject();
+            let identity = self.session.install(c).await?;
+            if let Some(usage) = &self.usage {
+                usage.signed_in(before.is_some() && before != self.subject());
+            }
+            self.signed_in.store(true, Ordering::Relaxed);
+            self.identity_changed().await;
+            identity
+        };
+        // Outside the turn: a sign-out never waits for this request, and
+        // its answer is dropped when one runs meanwhile.
         self.sync_usage_link().await;
         Ok(identity)
     }
@@ -981,13 +1008,24 @@ impl AppCore {
     /// an account id (CUA-1881); none unlinks. Best effort: offline or
     /// signed out, nothing changes. Called at launch and after a sign-in.
     pub async fn sync_usage_link(&self) {
-        crate::telemetry::sync_account(&self.session).await;
+        if let Some(usage) = &self.usage {
+            if self.signed_in.load(Ordering::Relaxed) {
+                crate::telemetry::sync_account(usage, &self.session).await;
+            }
+        }
+    }
+
+    /// The signed-in account's opaque subject.
+    fn subject(&self) -> Option<String> {
+        self.session.profile().and_then(|p| p.subject)
     }
 
     /// Signs out.
     pub async fn sign_out(&self) {
-        // Usage data goes back to a new anonymous install id.
-        let _ = cua_telemetry::global().forget_account();
+        let _turn = self.identity_turn.lock().await;
+        // Usage data goes back to a new anonymous install id now, and no
+        // account is linked until the sign-out is over.
+        let _unlinked = self.usage.as_ref().map(|usage| usage.sign_out());
         self.session.clear().await;
         self.signed_in.store(false, Ordering::Relaxed);
         self.identity_changed().await;
@@ -1345,8 +1383,9 @@ impl AppCore {
     pub async fn delete_space(&self, space: &str) -> CmdResult<String> {
         let spaces = self.spaces();
         let id = spaces.resolve(space).map_err(msg)?.to_string();
-        self.forget_hotspot(&id);
-        spaces.delete(&id).await.map_err(msg)
+        let r = spaces.delete(&id).await.map_err(msg);
+        self.space_ended(&id, r.is_ok()).await;
+        r
     }
 
     /// Turns a Space off (`on` false: suspended or stopped, as its provider
@@ -1361,8 +1400,9 @@ impl AppCore {
         if on {
             spaces.start(&id).await.map_err(msg)
         } else {
-            self.forget_hotspot(&id);
-            spaces.stop(&id).await.map_err(msg)
+            let r = spaces.stop(&id).await.map_err(msg);
+            self.space_ended(&id, r.is_ok()).await;
+            r
         }
     }
 
@@ -1370,8 +1410,9 @@ impl AppCore {
     pub async fn remove_space(&self, space: &str) -> CmdResult<()> {
         let spaces = self.spaces();
         let id = spaces.resolve(space).map_err(msg)?.to_string();
-        self.forget_hotspot(&id);
-        spaces.remove(&id).await.map(drop).map_err(msg)
+        let r = spaces.remove(&id).await.map(drop).map_err(msg);
+        self.space_ended(&id, r.is_ok()).await;
+        r
     }
 
     async fn space(&self, space: &str) -> CmdResult<Space> {
@@ -1869,43 +1910,83 @@ impl AppCore {
 
     // --------------------------------------------------------- hotspot
 
-    fn forget_hotspot(&self, id: &str) {
-        let mut h = self.hotspot.lock().unwrap_or_else(|p| p.into_inner());
-        if h.as_deref() == Some(id) {
-            *h = None;
+    /// `id` was deleted, removed or turned off, and its hotspot with it; when
+    /// that failed (`ended` false), its hotspot may still be running.
+    async fn space_ended(&self, id: &str, ended: bool) {
+        if ended {
+            self.hotspot.clear_space(id);
+        } else {
+            self.refresh_hotspot().await;
         }
+    }
+
+    /// Stops every hotspot on `spaces`. The runtime closes its end even when
+    /// the Space cannot be told, so nothing is shared after this either way.
+    /// Call with `hotspot_turn` held.
+    async fn end_hotspot(&self, spaces: &Spaces) -> CmdResult<()> {
+        let mut stopped = Ok(vec![]);
+        if let Some((id, _)) = self.hotspot.tracked() {
+            // First: stopping every hotspot ends at the first failure.
+            stopped = spaces.hotspot_stop(Some(&id)).await;
+        }
+        let rest = spaces.hotspot_stop(None).await;
+        self.hotspot.clear();
+        stopped.and(rest).map(drop).map_err(msg)
     }
 
     /// Shares this machine's network with one Space (replaces any other).
     pub async fn start_hotspot(&self, space: &str) -> CmdResult<HotspotStatus> {
+        let _turn = self.hotspot_turn.lock().await;
         let spaces = self.spaces();
         let id = spaces.resolve(space).map_err(msg)?.to_string();
-        let _ = spaces.hotspot_stop(None).await;
+        let _ = self.end_hotspot(&spaces).await;
         spaces
             .hotspot_start(&id, HotspotOptions::default())
             .await
             .map_err(msg)?;
-        *self.hotspot.lock().unwrap_or_else(|p| p.into_inner()) = Some(id);
-        Ok(self.hotspot_status())
+        self.hotspot.track(id);
+        Ok(self.hotspot.status())
     }
 
     /// Stops sharing. Idempotent.
     pub async fn stop_hotspot(&self) -> CmdResult<HotspotStatus> {
-        self.spaces().hotspot_stop(None).await.map_err(msg)?;
-        *self.hotspot.lock().unwrap_or_else(|p| p.into_inner()) = None;
-        Ok(self.hotspot_status())
+        let _turn = self.hotspot_turn.lock().await;
+        self.end_hotspot(&self.spaces()).await?;
+        Ok(self.hotspot.status())
     }
 
-    /// Current hotspot.
-    pub fn hotspot_status(&self) -> HotspotStatus {
-        let id = self
-            .hotspot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        HotspotStatus {
-            active: id.is_some(),
-            space_id: id,
+    /// Whether a hotspot runs now, asked of the runtime.
+    pub async fn refresh_hotspot(&self) -> HotspotStatus {
+        if let Some((id, epoch)) = self.hotspot.tracked() {
+            let live = crate::hotspot::probe(&self.spaces(), &id).await;
+            self.hotspot.settle(epoch, live, Instant::now());
+        }
+        self.hotspot.status()
+    }
+
+    /// Follows the hotspot's status.
+    pub fn hotspot_changes(&self) -> tokio::sync::watch::Receiver<HotspotStatus> {
+        self.hotspot.subscribe()
+    }
+
+    /// Keeps the hotspot's status true while one is wanted: the tunnel can
+    /// drop, and come back, on its own. Runs for the app's life.
+    pub async fn watch_hotspot(&self) {
+        let mut down = Backoff::new(&Policy {
+            initial_backoff: crate::hotspot::POLL,
+            max_backoff: crate::hotspot::POLL_DOWN_MAX,
+            ..Policy::default()
+        });
+        loop {
+            self.hotspot.wait_tracked().await;
+            let wait = if self.hotspot.status().active {
+                down.reset();
+                crate::hotspot::POLL
+            } else {
+                down.fail()
+            };
+            tokio::time::sleep(wait).await;
+            self.refresh_hotspot().await;
         }
     }
 }
@@ -2193,6 +2274,60 @@ mod cua_bin_tests {
             // A CUA_BIN that is not a file is passed over.
             assert_eq!(find(Some(d.path().join("gone"))), Some(sidecar));
         }
+    }
+}
+
+#[cfg(test)]
+mod hotspot_tests {
+    use super::*;
+    use cua_spacesd_client::testing::{MockAuth, MockServer};
+
+    /// A core with a Space whose guest offers a hotspot but refuses to start
+    /// it, and that Space's id.
+    async fn core_with_space(home: &Path) -> (Arc<AppCore>, MockServer, String) {
+        let guest = MockServer::start(MockAuth::default()).await;
+        guest.state.advertise(&["hotspot"]);
+        let core = AppCore::new(CoreConfig::hermetic(home));
+        let row = core
+            .add_space(&guest.addr.to_string(), None, Some("a".into()))
+            .await
+            .unwrap();
+        (core, guest, row.id)
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_does_not_leave_the_last_space_sharing() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _guest, id) = core_with_space(home.path()).await;
+        core.hotspot.track("direct:127.0.0.1:9".into());
+        assert!(core.start_hotspot(&id).await.is_err());
+        assert_eq!(core.hotspot.status(), HotspotStatus::default());
+        assert!(core.hotspot.tracked().is_none());
+    }
+
+    #[tokio::test]
+    async fn only_a_space_that_really_ended_ends_its_hotspot() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _guest, id) = core_with_space(home.path()).await;
+        core.hotspot.track(id.clone());
+        // A Space added by address cannot be turned off.
+        assert!(core.set_space_power(&id, false).await.is_err());
+        assert!(core.hotspot.tracked().is_some());
+        core.remove_space(&id).await.unwrap();
+        assert!(core.hotspot.tracked().is_none());
+        assert!(!core.hotspot.status().active);
+    }
+
+    #[tokio::test]
+    async fn signing_out_ends_the_hotspot() {
+        let home = tempfile::tempdir().unwrap();
+        let (core, _guest, id) = core_with_space(home.path()).await;
+        let mut changes = core.hotspot_changes();
+        core.hotspot.track(id);
+        assert!(changes.borrow_and_update().active);
+        core.sign_out().await;
+        assert!(changes.has_changed().unwrap());
+        assert!(!changes.borrow_and_update().active);
     }
 }
 

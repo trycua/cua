@@ -577,7 +577,7 @@ async fn teleport_consent_is_enforced_by_the_sdk_approval() {
 async fn hotspot_and_daemon_state_are_honest_when_idle() {
     let home = tempfile::tempdir().unwrap();
     let app = core(home.path());
-    let h = app.hotspot_status();
+    let h = app.refresh_hotspot().await;
     assert!(!h.active && h.space_id.is_none());
     let h = app.stop_hotspot().await.unwrap();
     assert!(!h.active);

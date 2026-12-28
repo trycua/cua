@@ -92,13 +92,14 @@ pub fn check_peers(
     peer
 }
 
-fn wait(driver: &mut McpDriver, pid: u32, window_id: u64, done: impl Fn(&str) -> bool) {
+pub fn wait(driver: &mut McpDriver, pid: u32, window_id: u64, done: impl Fn(&str) -> bool) {
     let end = Instant::now() + Duration::from_secs(4);
     loop {
         let state = driver.call(
             "get_window_state",
             json!({"pid":pid,"window_id":window_id,"include_screenshot":false}),
         );
+        assert!(!state.is_error(), "fixture read failed: {}", state.text());
         let tree = state.tree_text();
         if done(tree) {
             return;

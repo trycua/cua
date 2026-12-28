@@ -35,7 +35,8 @@ use std::time::{Duration, Instant};
 use cua_driver_testkit::ax::{element_index_by_id, element_index_containing, has_id, looks_empty};
 use cua_driver_testkit::e2e::{
     execute_case, native_background_case, native_foreground_case, native_readonly_case,
-    recording_evidence, DriverRoute, Evidence, Observation, OracleKind, RefusalCode, Targeting,
+    recording_evidence, Delivery, DriverRoute, Evidence, Observation, OracleKind, RefusalCode,
+    Targeting,
 };
 use cua_driver_testkit::observer::{NativeObserver, ObserverBackend, TargetWindow};
 use cua_driver_testkit::sentinel::{run_with_background_oracles, ForegroundSentinel};
@@ -330,7 +331,7 @@ fn run_case_with(
         let (wid, _) = driver
             .find_window(harness.pid as i64, "CuaTestHarness AppKit")
             .expect("AppKit main window not found");
-        if delivery != cua_driver_testkit::e2e::Delivery::Background {
+        if delivery != Delivery::Background {
             driver.start_behavior_recording();
         }
         test(harness.pid, wid, &mut driver)
@@ -2237,17 +2238,41 @@ fn harness_appkit_click_on_a_text_role_focuses_it() {
     );
 }
 
-#[test]
-#[ignore]
-fn harness_appkit_scroll_foreground() {
-    run_case(
-        native_foreground_case(
-            "appkit",
-            "scroll",
-            Targeting::Ax,
-            DriverRoute::MacosAxAction,
-        ),
-        |pid, wid, driver| {
+/// Each pair makes the same assertion about the receiver. Only the background
+/// case has to prove the sentinel kept focus and the pointer stayed put.
+fn run_input_pair(
+    action: &str,
+    targeting: Targeting,
+    delivery: Delivery,
+    test: impl FnOnce(u32, u64, &mut McpDriver, &str),
+) {
+    let route = match (targeting, delivery) {
+        (Targeting::Ax, _) => DriverRoute::MacosAxAction,
+        (Targeting::Px, Delivery::Background) => DriverRoute::MacosCgEventPid,
+        (Targeting::Px, Delivery::Foreground) => DriverRoute::MacosCgEventHid,
+        _ => unreachable!("AppKit pointer input requires a native target and delivery mode"),
+    };
+    if delivery == Delivery::Background {
+        run_background_case_targeting(action, targeting, route, |pid, wid, driver| {
+            test(pid, wid, driver, "background")
+        });
+    } else {
+        run_case(
+            native_foreground_case("appkit", action, targeting, route),
+            |pid, wid, driver| {
+                test(pid, wid, driver, "foreground");
+                Observation::delivered_with_fixture_state(Vec::new())
+            },
+        );
+    }
+}
+
+fn scroll_tall_view(delivery: Delivery) {
+    run_input_pair(
+        "scroll",
+        Targeting::Ax,
+        delivery,
+        |pid, wid, driver, mode| {
             let pre = snapshot_elements(driver, pid, wid);
             assert!(pre.tree_text().contains("scroll_offset=0"));
             let index = element_index_by_id(pre.tree_text(), "scroll-tall")
@@ -2258,67 +2283,32 @@ fn harness_appkit_scroll_foreground() {
             let response = driver.call(
                 "scroll",
                 serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "element_token": pre.element_token(index),
-                    "direction": "down",
-                    "amount": 5,
-                    "delivery_mode": "foreground"
+                    "pid": pid, "window_id": wid, "element_token": pre.element_token(index),
+                    "direction": "down", "amount": 5, "delivery_mode": mode
                 }),
             );
             assert!(
                 !response.is_error(),
-                "AppKit foreground scroll failed: {}; raw={}",
-                response.text(),
+                "AppKit {mode} scroll failed: {}",
                 response.raw
             );
-            std::thread::sleep(Duration::from_millis(300));
-            let post = snapshot_elements(driver, pid, wid);
-            assert!(
-                !post.tree_text().contains("scroll_offset=0"),
-                "AppKit foreground scroll did not move the NSScrollView; response={}; raw={}",
-                response.text(),
-                response.raw
-            );
-            Observation::delivered_with_fixture_state(Vec::new())
+            pointer::wait(driver, pid, wid, |tree| {
+                tree.contains("scroll_offset=") && !tree.contains("scroll_offset=0")
+            });
         },
     );
 }
 
 #[test]
 #[ignore]
+fn harness_appkit_scroll_foreground() {
+    scroll_tall_view(Delivery::Foreground);
+}
+
+#[test]
+#[ignore]
 fn harness_appkit_scroll_background() {
-    run_background_case("scroll", DriverRoute::MacosAxAction, |pid, wid, driver| {
-        let pre = snapshot_elements(driver, pid, wid);
-        assert!(pre.tree_text().contains("scroll_offset=0"));
-        let index = element_index_by_id(pre.tree_text(), "scroll-tall")
-            .or_else(|| element_index_containing(pre.tree_text(), "SCROLL_TOP_MARKER_v1"))
-            .unwrap_or_else(|| panic!("scroll-tall element_index not found:\n{}", pre.tree_text()));
-        let response = driver.call(
-            "scroll",
-            serde_json::json!({
-                "pid": pid as i64,
-                "window_id": wid,
-                "element_token": pre.element_token(index),
-                "direction": "down",
-                "amount": 5,
-                "delivery_mode": "background"
-            }),
-        );
-        assert!(
-            !response.is_error(),
-            "AppKit background scroll failed: {}; raw={}",
-            response.text(),
-            response.raw
-        );
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            !snapshot_elements(driver, pid, wid)
-                .tree_text()
-                .contains("scroll_offset=0"),
-            "AppKit background AX scroll did not move the NSScrollView"
-        );
-    });
+    scroll_tall_view(Delivery::Background);
 }
 
 /// counter: click the increment button via element_index, verify the
@@ -3124,154 +3114,106 @@ fn harness_appkit_counter_px_background() {
     );
 }
 
+fn click_target(action: &str, delivery: Delivery, mut args: serde_json::Value) {
+    use serde_json::json;
+    run_input_pair(action, Targeting::Px, delivery, |pid, wid, driver, mode| {
+        let pre = snapshot_elements(driver, pid, wid);
+        let (x, y, w, h) = element_pixel_frame(&pre, "btn-clicktarget");
+        args["pid"] = json!(pid);
+        args["window_id"] = json!(wid);
+        args["x"] = json!(x + w / 2.);
+        args["y"] = json!(y + h / 2.);
+        args["delivery_mode"] = json!(mode);
+        let response = driver.call("click", args);
+        assert!(
+            !response.is_error(),
+            "AppKit {mode} {action} failed: {}",
+            response.raw
+        );
+        let expected = format!("last_action={action}");
+        pointer::wait(driver, pid, wid, |tree| {
+            tree.contains(&expected)
+                && (action != "double_click"
+                    || delivery != Delivery::Background
+                    || tree.contains("clicks=2"))
+        });
+    });
+}
+
 #[test]
 #[ignore]
 fn harness_appkit_right_click_px_foreground() {
-    run_case(
-        native_foreground_case(
-            "appkit",
-            "right_click",
-            Targeting::Px,
-            DriverRoute::MacosCgEventHid,
-        ),
-        |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
-            let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
-            let response = driver.call(
-                "click",
-                serde_json::json!({"button":"right",
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "x": x + width / 2.0,
-                    "y": y + height / 2.0,
-                    "delivery_mode": "foreground"
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "AppKit right click failed: {}",
-                response.text()
-            );
-            std::thread::sleep(Duration::from_millis(250));
-            assert!(
-                snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("last_action=right_click"),
-                "AppKit right-click handler did not fire"
-            );
-            Observation::delivered_with_fixture_state(Vec::new())
-        },
+    click_target(
+        "right_click",
+        Delivery::Foreground,
+        serde_json::json!({"button":"right"}),
     );
 }
 
 #[test]
 #[ignore]
 fn harness_appkit_right_click_px_background() {
-    run_background_case_targeting(
+    click_target(
         "right_click",
-        Targeting::Px,
-        DriverRoute::MacosCgEventPid,
-        |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
-            let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
-            let response = driver.call(
-                "click",
-                serde_json::json!({"button":"right",
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "x": x + width / 2.0,
-                    "y": y + height / 2.0,
-                    "delivery_mode": "background"
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "AppKit right click failed: {}",
-                response.text()
-            );
-            std::thread::sleep(Duration::from_millis(250));
-            assert!(
-                snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("last_action=right_click"),
-                "AppKit background right-click handler did not fire"
-            );
-        },
+        Delivery::Background,
+        serde_json::json!({"button":"right"}),
     );
 }
 
 #[test]
 #[ignore]
 fn harness_appkit_double_click_px_foreground() {
-    run_case(
-        native_foreground_case(
-            "appkit",
-            "double_click",
-            Targeting::Px,
-            DriverRoute::MacosCgEventHid,
-        ),
-        |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
-            let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
-            let response = driver.call(
-                "click",
-                serde_json::json!({"count":2,
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "x": x + width / 2.0,
-                    "y": y + height / 2.0,
-                    "delivery_mode": "foreground"
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "AppKit double click failed: {}",
-                response.text()
-            );
-            std::thread::sleep(Duration::from_millis(250));
-            assert!(
-                snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("last_action=double_click"),
-                "AppKit double-click handler did not fire"
-            );
-            Observation::delivered_with_fixture_state(Vec::new())
-        },
+    click_target(
+        "double_click",
+        Delivery::Foreground,
+        serde_json::json!({"count":2}),
     );
 }
 
 #[test]
 #[ignore]
 fn harness_appkit_double_click_px_background() {
-    run_background_case_targeting(
+    click_target(
         "double_click",
+        Delivery::Background,
+        serde_json::json!({"count":2}),
+    );
+}
+
+fn drag_slider(delivery: Delivery) {
+    run_input_pair(
+        "slider_drag",
         Targeting::Px,
-        DriverRoute::MacosCgEventPid,
-        |pid, wid, driver| {
+        delivery,
+        |pid, wid, driver, mode| {
             let pre = snapshot_elements(driver, pid, wid);
-            let (x, y, width, height) = element_pixel_frame(&pre, "btn-clicktarget");
+            assert!(pre.tree_text().contains("slider_value=0"));
+            let (x, y, w, h) = element_pixel_frame(&pre, "sld-value");
             let response = driver.call(
-                "click",
-                serde_json::json!({"count":2,
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "x": x + width / 2.0,
-                    "y": y + height / 2.0,
-                    "delivery_mode": "background"
+                "drag",
+                serde_json::json!({
+                    "pid": pid, "window_id": wid,
+                    "from_x": x + w * 0.05, "from_y": y + h / 2.,
+                    "to_x": x + w * 0.90, "to_y": y + h / 2.,
+                    "duration_ms": 500, "steps": 30, "delivery_mode": mode
                 }),
             );
             assert!(
                 !response.is_error(),
-                "AppKit double click failed: {}",
-                response.text()
+                "AppKit {mode} drag failed: {}",
+                response.raw
             );
-            std::thread::sleep(Duration::from_millis(250));
-            let receiver_snapshot = snapshot_elements(driver, pid, wid);
-            let receiver = receiver_snapshot.tree_text();
-            assert!(
-                receiver.contains("last_action=double_click") && receiver.contains("clicks=2"),
-                "AppKit background double-click receiver did not record exactly two clicks"
-            );
+            if delivery == Delivery::Background {
+                assert_eq!(
+                    response.action_delivery_mode(),
+                    Some(mode),
+                    "{}",
+                    response.raw
+                );
+            }
+            pointer::wait(driver, pid, wid, |tree| {
+                tree.contains("slider_value=") && !tree.contains("slider_value=0")
+            });
         },
     );
 }
@@ -3279,109 +3221,13 @@ fn harness_appkit_double_click_px_background() {
 #[test]
 #[ignore]
 fn harness_appkit_slider_drag_px_foreground() {
-    run_case(
-        native_foreground_case(
-            "appkit",
-            "slider_drag",
-            Targeting::Px,
-            DriverRoute::MacosCgEventHid,
-        ),
-        |pid, wid, driver| {
-            let pre = snapshot_elements(driver, pid, wid);
-            assert!(pre.tree_text().contains("slider_value=0"));
-            let (x, y, width, height) = element_pixel_frame(&pre, "sld-value");
-            let response = driver.call(
-                "drag",
-                serde_json::json!({
-                    "pid": pid as i64,
-                    "window_id": wid,
-                    "from_x": x + width * 0.05,
-                    "from_y": y + height / 2.0,
-                    "to_x": x + width * 0.90,
-                    "to_y": y + height / 2.0,
-                    "duration_ms": 500,
-                    "steps": 30,
-                    "delivery_mode": "foreground"
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "AppKit slider drag failed: {}",
-                response.text()
-            );
-            std::thread::sleep(Duration::from_millis(300));
-            assert!(
-                !snapshot_elements(driver, pid, wid)
-                    .tree_text()
-                    .contains("slider_value=0"),
-                "AppKit foreground drag did not move the slider"
-            );
-            Observation::delivered_with_fixture_state(Vec::new())
-        },
-    );
+    drag_slider(Delivery::Foreground);
 }
 
 #[test]
 #[ignore]
 fn harness_appkit_slider_drag_px_background() {
-    let case = native_background_case(
-        "appkit",
-        "slider_drag",
-        Targeting::Px,
-        DriverRoute::MacosCgEventPid,
-    );
-    run_case(case, |pid, wid, driver| {
-        let pre = snapshot_elements(driver, pid, wid);
-        assert!(pre.tree_text().contains("slider_value=0"));
-        let (x, y, width, height) = element_pixel_frame(&pre, "sld-value");
-        // The background oracles fail the case if the drag moves the user's
-        // pointer, raises or activates the fixture, or takes key focus from
-        // the foreground sentinel.
-        let (response, mut passed) = run_with_background_oracles(
-            driver,
-            TargetWindow {
-                pid,
-                native_id: wid,
-            },
-            |driver| {
-                driver.call(
-                    "drag",
-                    serde_json::json!({
-                        "pid": pid as i64,
-                        "window_id": wid,
-                        "from_x": x + width * 0.05,
-                        "from_y": y + height / 2.0,
-                        "to_x": x + width * 0.90,
-                        "to_y": y + height / 2.0,
-                        "duration_ms": 500,
-                        "steps": 30,
-                        "delivery_mode": "background"
-                    }),
-                )
-            },
-        )
-        .unwrap_or_else(|error| panic!("background desktop contract failed: {error}"));
-        assert!(
-            !response.is_error(),
-            "AppKit background drag failed: {}",
-            response.text()
-        );
-        assert_eq!(
-            response.action_delivery_mode(),
-            Some("background"),
-            "AppKit background drag left the background: {}",
-            response.raw
-        );
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(
-            !snapshot_elements(driver, pid, wid)
-                .tree_text()
-                .contains("slider_value=0"),
-            "AppKit background drag did not move the slider"
-        );
-        passed.push(OracleKind::FixtureState);
-        Observation::delivered_with_fixture_state(passed)
-    });
+    drag_slider(Delivery::Background);
 }
 
 /// Run `action` on the AppKit fixture element `element_id` while the
@@ -3801,16 +3647,12 @@ fn own_menu_window_on_screen(driver: &mut McpDriver, pid: u32) -> bool {
 #[test]
 #[ignore]
 fn harness_appkit_drag_path_px_foreground() {
-    run_case(
-        native_foreground_case(
-            "appkit",
-            "drag_path",
-            Targeting::Px,
-            DriverRoute::MacosCgEventHid,
-        ),
-        |pid, wid, driver| {
+    run_input_pair(
+        "drag_path",
+        Targeting::Px,
+        Delivery::Foreground,
+        |pid, wid, driver, _| {
             pointer::stroke(driver, pid, wid, |_, s| element_pixel_frame(s, "sld-value"));
-            Observation::delivered_with_fixture_state(Vec::new())
         },
     );
 }
@@ -3818,14 +3660,11 @@ fn harness_appkit_drag_path_px_foreground() {
 #[test]
 #[ignore]
 fn harness_appkit_region_click_px_foreground() {
-    run_case(
-        native_foreground_case(
-            "appkit",
-            "region_click",
-            Targeting::Px,
-            DriverRoute::MacosCgEventHid,
-        ),
-        |pid, wid, driver| {
+    run_input_pair(
+        "region_click",
+        Targeting::Px,
+        Delivery::Foreground,
+        |pid, wid, driver, _| {
             pointer::crop_click(
                 driver,
                 pid,
@@ -3833,7 +3672,6 @@ fn harness_appkit_region_click_px_foreground() {
                 |_, s| element_pixel_frame(s, "btn-increment"),
                 "counter=1",
             );
-            Observation::delivered_with_fixture_state(Vec::new())
         },
     );
 }

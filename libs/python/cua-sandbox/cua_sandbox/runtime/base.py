@@ -67,7 +67,11 @@ class Runtime(ABC):
 
     @abstractmethod
     async def stop(self, name: str) -> None:
-        """Stop and clean up a VM/container."""
+        """Stop and clean up a VM/container.
+
+        This may delete it (an ephemeral one, for example). Code that needs the
+        sandbox afterwards, such as :meth:`checkpoint`, must not call it.
+        """
 
     @abstractmethod
     async def is_ready(self, info: RuntimeInfo, timeout: float = 120) -> bool:
@@ -109,7 +113,10 @@ class Runtime(ABC):
         raise NotImplementedError(f"{type(self).__name__} does not support fork()")
 
     async def checkpoint(self, name: str, checkpoint_name: str, **opts) -> CheckpointInfo:
-        """Capture the current state of a running sandbox as a named checkpoint."""
+        """Capture the current state of a running sandbox as a named checkpoint.
+
+        Never deletes the sandbox, ephemeral or not.
+        """
         raise NotImplementedError(f"{type(self).__name__} does not support checkpoint()")
 
     async def list_checkpoints(self) -> list[CheckpointInfo]:

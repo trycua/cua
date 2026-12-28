@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     pass
 from cua_sandbox.runtime.base import RuntimeInfo
 from cua_sandbox.runtime.images import LUME_API_PORT, LUME_PROVIDER_PORT
-from cua_sandbox.runtime.native import NativeRuntime
+from cua_sandbox.runtime.native import NativeRuntime, is_native_state
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,10 @@ def _resp_detail(resp: "httpx.Response") -> str:
         return str(resp.json())
     except Exception:
         return resp.text
+
+
+def _is_stopped(status: Optional[str]) -> bool:
+    return status in ("stopped", "stop", "suspended")
 
 
 def _parse_created_at(vm: dict) -> Optional[float]:
@@ -234,17 +238,73 @@ class LumeRuntime(NativeRuntime):
             raise RuntimeError(f"Lume clone '{base_name}' → '{new_name}' failed: {detail}")
         logger.info(f"Cloned '{base_name}' → '{new_name}' successfully")
 
+    async def _vm_status(self, name: str, lume_url: str) -> Optional[str]:
+        """The VM's Lume status, or None when Lume has no such VM."""
+        async with httpx.AsyncClient(timeout=30) as client:
+            resp = await client.get(f"{lume_url}/lume/vms/{name}")
+        if resp.status_code < 400:
+            return str(resp.json().get("status") or "").lower()
+        detail = _resp_detail(resp)
+        # Lume reports a missing VM as an error message, not always as a 404.
+        if resp.status_code == 404 or "not found" in detail.lower():
+            return None
+        raise RuntimeError(f"Lume could not read VM '{name}': {detail}")
+
+    async def _stop_vm(self, name: str, lume_url: str) -> None:
+        """Stop the VM and return once Lume reports it stopped. Never deletes it."""
+        failure = ""
+        try:
+            async with httpx.AsyncClient(timeout=self._STOP_TIMEOUT) as client:
+                resp = await client.post(f"{lume_url}/lume/vms/{name}/stop", json={})
+            if resp.status_code >= 400:
+                failure = _resp_detail(resp)
+        except httpx.TransportError as exc:
+            # Lume can drop the connection of a stop it carries out.
+            failure = str(exc) or type(exc).__name__
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._STOP_SETTLE_TIMEOUT
+        while True:
+            status = await self._vm_status(name, lume_url)
+            if status is None:
+                raise RuntimeError(f"Lume VM '{name}' no longer exists after stopping it")
+            if _is_stopped(status):
+                return
+            if loop.time() >= deadline:
+                reason = f": {failure}" if failure else ""
+                raise RuntimeError(f"Lume VM '{name}' did not stop (status {status!r}){reason}")
+            await asyncio.sleep(self._STOP_POLL_INTERVAL)
+
+    async def _restart_vm(self, name: str, lume_url: str, opts: dict, *, recorded: bool) -> None:
+        """Boot *name* again after a checkpoint, unless it is still running."""
+        if not _is_stopped(await self._vm_status(name, lume_url)):
+            return
+        if recorded and not opts:
+            # The SDK boots it as start() did: with its setup share (the
+            # cua-spacesd token) and its published ports.
+            await self.resume(None, name)
+        else:
+            await self._run_vm(name, lume_url, opts)
+
+    # `lume serve` answers a stop within its own shutdown budget.
+    _STOP_TIMEOUT = 120.0
+    # How long the VM may take to be reported stopped after that answer.
+    _STOP_SETTLE_TIMEOUT = 15.0
+    _STOP_POLL_INTERVAL = 0.5
+
     # Prefix used to distinguish checkpoint VMs from ordinary sandboxes
     _CHECKPOINT_PREFIX = "cua-ckpt-"
 
     async def checkpoint(self, name: str, checkpoint_name: str, **opts):  # -> CheckpointInfo
         """Stop *name*, clone it into a checkpoint, then restart *name*.
 
-        Stops, clones and restarts, so clones are always taken from a clean
-        stopped state.
+        Stops, clones and restarts, so clones are always taken from a stopped
+        VM. *name* is never deleted, ephemeral or not. Raises ``RuntimeError``
+        without cloning when *name* does not exist or cannot be stopped.
         """
         import time
 
+        from cua_sandbox import sandbox_state
         from cua_sandbox.runtime.base import CheckpointInfo
 
         lume_url = f"http://{self.lume_host}:{self.lume_port}"
@@ -255,22 +315,22 @@ class LumeRuntime(NativeRuntime):
         ) and not checkpoint_name.startswith("cua-base-"):
             checkpoint_name = f"{self._CHECKPOINT_PREFIX}{checkpoint_name}"
 
-        # Determine whether the source VM is running so we can restart it after
-        async with httpx.AsyncClient(timeout=30) as client:
-            resp = await client.get(f"{lume_url}/lume/vms/{name}")
-            vm = resp.json() if resp.status_code == 200 else {}
-        was_running = vm.get("status") == "running"
-
-        if was_running:
-            logger.info(f"Stopping '{name}' before checkpoint clone")
-            await self.stop(name)
-
-        try:
-            await self.fork(name, checkpoint_name)
-        finally:
-            if was_running:
+        status = await self._vm_status(name, lume_url)
+        if status is None:
+            raise RuntimeError(f"Cannot checkpoint '{name}': Lume has no such VM")
+        if status == "running":
+            recorded = is_native_state(sandbox_state.load(name))
+            try:
+                logger.info(f"Stopping '{name}' before checkpoint clone")
+                await self._stop_vm(name, lume_url)
+                await self.fork(name, checkpoint_name)
+            finally:
                 logger.info(f"Restarting '{name}' after checkpoint clone")
-                await self._run_vm(name, lume_url, opts)
+                await self._restart_vm(name, lume_url, opts, recorded=recorded)
+        elif _is_stopped(status):
+            await self.fork(name, checkpoint_name)
+        else:
+            raise RuntimeError(f"Cannot checkpoint '{name}' while its status is {status!r}")
 
         created_at = await self._fetch_created_at(checkpoint_name, lume_url)
         return CheckpointInfo(

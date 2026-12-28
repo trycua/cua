@@ -258,8 +258,7 @@ class NativeRuntime(Runtime):
             from cua_sandbox._placement import translate
 
             raise translate(error) from None
-        if token:
-            _remember_token(name, token)
+        _remember(name, ephemeral=ephemeral, token=token)
         info = self._info(name, handle, image)
         try:
             if build is None:
@@ -271,7 +270,7 @@ class NativeRuntime(Runtime):
             raise
         self._ephemeral_by_name[name] = ephemeral
         if ephemeral:
-            logger.debug("sandbox %r is ephemeral; it is deleted on destroy()", name)
+            logger.debug("sandbox %r is ephemeral; stop() and destroy() delete it", name)
         return info
 
     def _info(self, name: str, handle: Any, image: Optional[Image]) -> RuntimeInfo:
@@ -317,18 +316,39 @@ class NativeRuntime(Runtime):
         except Exception as error:  # noqa: BLE001 - cleanup after a failed start
             logger.warning("Failed to remove sandbox %r after a failed start: %s", name, error)
 
+    def _is_ephemeral(self, name: str) -> bool:
+        """Whether ``name`` is known to have been created ephemeral.
+
+        The sandbox record answers for any process; this runtime's own memory
+        answers when there is no record. The constructor's ``ephemeral`` is only
+        the default for new sandboxes: it says nothing about an existing one, so
+        an unknown sandbox is never ephemeral.
+        """
+        from cua_sandbox import sandbox_state
+
+        recorded = (sandbox_state.load(name) or {}).get("ephemeral")
+        if recorded is None:
+            recorded = self._ephemeral_by_name.get(name)
+        return recorded is True
+
     async def stop(self, name: str) -> None:
-        if self._ephemeral_by_name.get(name, self.ephemeral):
+        """Release the sandbox: delete it when it was created ephemeral, else suspend it.
+
+        A sandbox not known to be ephemeral is kept. Code that needs the sandbox
+        afterwards must use :meth:`suspend`, which never deletes.
+        """
+        if self._is_ephemeral(name):
             await self.delete(name)
-            self._ephemeral_by_name.pop(name, None)
         else:
             await self.suspend(name)
 
     async def delete(self, name: str) -> None:
+        """Permanently delete the sandbox, ephemeral or not."""
         await local_runtime().sandboxes().delete(name)
         self._ephemeral_by_name.pop(name, None)
 
     async def suspend(self, name: str) -> None:
+        """Stop the sandbox and keep it, ephemeral or not."""
         await (await self._handle(name)).suspend()
 
     async def resume(self, image: Optional[Image], name: str, **opts: Any) -> RuntimeInfo:
@@ -361,17 +381,21 @@ class NativeRuntime(Runtime):
         return rows
 
 
-def _remember_token(name: str, token: str) -> None:
-    """Keep the spacesd token with the sandbox record (owner-only file).
+def _remember(name: str, *, ephemeral: bool, token: Optional[str]) -> None:
+    """Keep what the SDK does not record with the sandbox record (owner-only file).
 
-    The SDK holds tokens in memory only, so a later ``Sandbox.connect(name,
-    local=True)`` from another process reads it from here.
+    ``ephemeral`` tells a later runtime instance or process whether ``stop()``
+    may delete the sandbox. The SDK holds spacesd tokens in memory only, so a
+    later ``Sandbox.connect(name, local=True)`` reads the token from here.
     """
     from cua_sandbox import sandbox_state
 
     if sandbox_state.load(name) is None:
         return
-    sandbox_state.update(name, env_token=token)
+    fields: dict[str, Any] = {"ephemeral": ephemeral}
+    if token:
+        fields["env_token"] = token
+    sandbox_state.update(name, **fields)
     try:
         os.chmod(sandbox_state._state_path(name), 0o600)
     except OSError:

@@ -187,6 +187,11 @@ struct OCIDiskLayout {
         if everySizeStated { try requireCoverage(sizes) }
     }
 
+    /// The unpacked size a disk layer's label states.
+    static func declaredSize(of layer: Layer) -> UInt64? {
+        layer.annotations?[sizeAnnotation].flatMap(UInt64.init)
+    }
+
     /// Throws unless disk layers of these unpacked sizes fill the disk exactly.
     func requireCoverage(_ unpacked: [UInt64]) throws {
         let spans = zip(offsets, unpacked).map { (offset: $0, size: $1) }

@@ -10,136 +10,13 @@ import Swift
 // Extension to calculate SHA256 hash
 extension Data {
     func sha256String() -> String {
-        let hash = self.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> [UInt8] in
-            var hash = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-            CC_SHA256(bytes.baseAddress, CC_LONG(self.count), &hash)
-            return hash
-        }
-        return hash.map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: self).map { String(format: "%02x", $0) }.joined()
     }
 }
 
 /// Streaming SHA256 of a file.
 func sha256OfFile(at url: URL) throws -> String {
     try PulledImage.hash(of: url, with: SHA256.self)
-}
-
-private let sparseHoleGranularityBytes = 4 * 1024 * 1024
-private let sparseZeroChunk = Data(count: sparseHoleGranularityBytes)
-
-/// Gunzip-decompress a chunk and write it sparsely into an output file handle,
-/// skipping zero-filled 4 MiB blocks to create holes in the sparse file.
-func gunzipChunkAndWriteSparse(
-    inputPath: URL, outputHandle: FileHandle, startOffset: UInt64
-) throws -> UInt64 {
-    try gunzipChunkAndWriteSparse(
-        inputPath: inputPath, outputHandle: outputHandle, startOffsets: [startOffset])
-}
-
-/// Decompresses a gzip blob once and writes it sparsely at every offset in
-/// `startOffsets` (a blob that several disk parts share, such as an all-zero
-/// chunk). Returns the decompressed size of the blob.
-func gunzipChunkAndWriteSparse(
-    inputPath: URL, outputHandle: FileHandle, startOffsets: [UInt64]
-) throws -> UInt64 {
-    guard FileManager.default.fileExists(atPath: inputPath.path) else {
-        throw PullError.layerDownloadFailed(inputPath.lastPathComponent)
-    }
-
-    // Apple's Compression framework (.zlib) only handles raw DEFLATE, not
-    // gzip headers, so stream through the system gunzip executable first.
-    let decompressedPath = inputPath.appendingPathExtension("raw")
-    defer { try? FileManager.default.removeItem(at: decompressedPath) }
-
-    FileManager.default.createFile(atPath: decompressedPath.path, contents: nil)
-    let tempHandle = try FileHandle(forWritingTo: decompressedPath)
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: "/usr/bin/gunzip")
-    process.arguments = ["-c", inputPath.path]
-    process.standardOutput = tempHandle
-    try process.run()
-    // Poll instead of waitUntilExit so a cancelled pull stops gunzip at once.
-    while process.isRunning {
-        if Task.isCancelled {
-            process.terminate()
-            process.waitUntilExit()
-            try? tempHandle.close()
-            throw CancellationError()
-        }
-        usleep(20_000)
-    }
-    try tempHandle.close()
-
-    if Task.isCancelled { throw CancellationError() }
-    guard process.terminationStatus == 0 else {
-        throw PullError.layerDownloadFailed(inputPath.lastPathComponent)
-    }
-
-    return try writeFileSparse(decompressedPath, to: outputHandle, startOffsets: startOffsets)
-}
-
-func writeFileSparse(
-    _ url: URL, to outputHandle: FileHandle, startOffsets: [UInt64]
-) throws -> UInt64 {
-    let readHandle = try FileHandle(forReadingFrom: url)
-    defer { try? readHandle.close() }
-
-    let blockSize = sparseHoleGranularityBytes
-
-    // One offset: stream the blob once, skipping all-zero blocks.
-    if startOffsets.count == 1 {
-        var currentWriteOffset = startOffsets[0]
-        var totalDecompressedBytes: UInt64 = 0
-        while true {
-            // A cancelled pull stops between blocks instead of finishing the chunk.
-            if Task.isCancelled { throw CancellationError() }
-            let written: Int = try autoreleasepool {
-                let data = readHandle.readData(ofLength: blockSize)
-                if data.isEmpty { return 0 }
-                if !(data.count == blockSize && data == sparseZeroChunk) {
-                    try outputHandle.seek(toOffset: currentWriteOffset)
-                    try outputHandle.write(contentsOf: data)
-                }
-                return data.count
-            }
-            if written == 0 { break }
-            currentWriteOffset += UInt64(written)
-            totalDecompressedBytes += UInt64(written)
-        }
-        return totalDecompressedBytes
-    }
-
-    // Several offsets: find the blocks that hold data once, then write only
-    // those at each offset. A shared all-zero blob (common in disk images)
-    // then costs one scan instead of one full pass per offset.
-    var dataBlocks: [UInt64] = []
-    var totalDecompressedBytes: UInt64 = 0
-    while true {
-        if Task.isCancelled { throw CancellationError() }
-        let count: Int = autoreleasepool {
-            let data = readHandle.readData(ofLength: blockSize)
-            if data.isEmpty { return 0 }
-            if !(data.count == blockSize && data == sparseZeroChunk) {
-                dataBlocks.append(totalDecompressedBytes)
-            }
-            return data.count
-        }
-        if count == 0 { break }
-        totalDecompressedBytes += UInt64(count)
-    }
-    for startOffset in startOffsets {
-        for blockOffset in dataBlocks {
-            if Task.isCancelled { throw CancellationError() }
-            try autoreleasepool {
-                try readHandle.seek(toOffset: blockOffset)
-                let data = readHandle.readData(ofLength: blockSize)
-                try outputHandle.seek(toOffset: startOffset + blockOffset)
-                try outputHandle.write(contentsOf: data)
-            }
-        }
-    }
-
-    return totalDecompressedBytes
 }
 
 // Push-related errors
@@ -159,6 +36,38 @@ enum PushError: Error {
     case layerDownloadFailed(String)  // Added for download retries
     case manifestFetchFailed  // Added for manifest fetching
     case insufficientPermissions(String)  // Added for permission issues
+    case invalidChunkSize(Int)
+}
+
+extension PushError: LocalizedError {
+    var errorDescription: String? {
+        switch self {
+        case .invalidChunkSize(let megabytes):
+            let range = DiskChunking.megabytes
+            return "Invalid chunk size of \(megabytes) MB. "
+                + "Use a value from \(range.lowerBound) to \(range.upperBound)."
+        case .uploadInitiationFailed: return "The registry did not accept the upload"
+        case .blobUploadFailed: return "Failed to upload a layer to the registry"
+        case .manifestPushFailed: return "Failed to upload the image manifest to the registry"
+        case .authenticationFailed: return "The registry refused the credentials, or none were given"
+        case .missingToken: return "The registry returned no access token"
+        case .fileCreationFailed(let path): return "Missing or unwritable file: \(path)"
+        case .missingPart(let part): return "Part \(part) of the disk was not uploaded"
+        case .insufficientPermissions(let reason): return reason
+        default: return "Failed to push the image: \(self)"
+        }
+    }
+}
+
+/// How a push splits a disk.
+enum DiskChunking {
+    /// Each chunk is held in memory while it is compressed.
+    static let megabytes = 1...4096
+
+    static func bytes(megabytes size: Int) throws -> Int {
+        guard megabytes.contains(size) else { throw PushError.invalidChunkSize(size) }
+        return size * 1024 * 1024
+    }
 }
 
 // Define a specific error type for when no underlying error exists
@@ -166,11 +75,44 @@ struct NoSpecificUnderlyingError: Error, CustomStringConvertible {
     var description: String { "No specific underlying error was provided." }
 }
 
-struct ChunkMetadata: Codable {
+struct ChunkMetadata: Codable, Equatable {
     let uncompressedDigest: String
     let uncompressedSize: UInt64
     let compressedDigest: String
     let compressedSize: Int
+}
+
+/// The compressed disk chunks an interrupted older-format push left behind.
+/// A chunk is reused only for the disk content it was made from.
+struct LegacyChunkCache {
+    let directory: URL
+
+    /// The compressed form of `content`, disk chunk number `index`.
+    func chunk(_ index: Int, of content: Data) throws -> (file: URL, metadata: ChunkMetadata) {
+        let file = directory.appendingPathComponent("chunk.\(index)")
+        let metadataFile = directory.appendingPathComponent("chunk_metadata.\(index).json")
+        let digest = "sha256:" + content.sha256String()
+
+        if let data = try? Data(contentsOf: metadataFile),
+            let cached = try? JSONDecoder().decode(ChunkMetadata.self, from: data),
+            cached.uncompressedDigest == digest, cached.uncompressedSize == UInt64(content.count),
+            let compressed = try? Data(contentsOf: file, options: .alwaysMapped),
+            compressed.count == cached.compressedSize,
+            "sha256:" + compressed.sha256String() == cached.compressedDigest
+        {
+            Logger.info("Reusing compressed disk chunk \(index + 1) from the push cache")
+            return (file, cached)
+        }
+
+        let compressed = try (content as NSData).compressed(using: .lz4) as Data
+        let metadata = ChunkMetadata(
+            uncompressedDigest: digest, uncompressedSize: UInt64(content.count),
+            compressedDigest: "sha256:" + compressed.sha256String(),
+            compressedSize: compressed.count)
+        try compressed.write(to: file, options: .atomic)
+        try JSONEncoder().encode(metadata).write(to: metadataFile, options: .atomic)
+        return (file, metadata)
+    }
 }
 
 // Define struct to decode relevant parts of config.json
@@ -421,10 +363,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
     /// The assembled disk of an older-format image in its cache entry, and its size.
     static let assembledDiskName = "disk.img.reassembled"
     static let assembledDiskSizeName = "disk.img.reassembled.size"
-
-    // Constants for zero-skipping write logic
-    private static let holeGranularityBytes = 4 * 1024 * 1024  // 4MB block size for checking zeros
-    private static let zeroChunk = Data(count: holeGranularityBytes)
 
     init(registry: String, organization: String, username: String? = nil, password: String? = nil) {
         self.registry = registry
@@ -695,14 +633,14 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         }
     }
 
-    private func optimizeNetworkSettings() {
+    private func optimizeNetworkSettings() throws {
         // Set global URLSession configuration properties for better performance
         URLSessionConfiguration.default.httpMaximumConnectionsPerHost = 10
         URLSessionConfiguration.default.httpShouldUsePipelining = true
         URLSessionConfiguration.default.timeoutIntervalForResource = 3600
 
         // Pre-warm DNS resolution
-        let preWarmTask = URLSession.shared.dataTask(with: URL(string: "https://\(self.registry)")!)
+        let preWarmTask = URLSession.shared.dataTask(with: try RegistryURL.registry(registry))
         preWarmTask.resume()
     }
 
@@ -758,7 +696,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         }
 
         // Optimize network early in the process
-        optimizeNetworkSettings()
+        try optimizeNetworkSettings()
 
         // Parse image name and tag
         let components = image.split(separator: ":")
@@ -1472,9 +1410,12 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         for part in parts {
             let written =
                 try rawParts
-                ? writeFileSparse(part.file, to: outputHandle, startOffsets: [unpacked])
+                ? writeFileSparse(
+                    part.file, to: outputHandle, startOffset: unpacked,
+                    declaredSize: part.unpackedSize)
                 : decompressChunkAndWriteSparse(
-                    inputPath: part.file.path, outputHandle: outputHandle, startOffset: unpacked)
+                    inputPath: part.file.path, outputHandle: outputHandle, startOffset: unpacked,
+                    declaredSize: part.unpackedSize)
             if let expected = part.unpackedSize, written != expected {
                 throw PullError.incompleteImage(
                     "disk part \(part.number) unpacked to \(written) bytes instead of \(expected)")
@@ -1589,10 +1530,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         Logger.debug("Requesting token with scopes: \(scopeString) for repository: \(repository)")
 
         // Request both pull and push scope for uploads
-        let url = URL(
-            string:
-                "https://\(self.registry)/token?scope=repository:\(encodedRepo):\(scopeString)&service=\(self.registry)"
-        )!
+        let url = try RegistryURL.registry(
+            registry, "/token?scope=repository:\(encodedRepo):\(scopeString)&service=\(registry)")
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"  // Token endpoint uses GET
@@ -1665,7 +1604,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             // Handle other authentication failures
             let responseBody = String(data: data, encoding: .utf8) ?? "(Could not decode body)"
             Logger.error(
-                "Token request failed with status code: \(httpResponse.statusCode). Response: \(responseBody)"
+                "Token request failed with status code: \(httpResponse.statusCode). Response: \(RegistryURL.redactingURLs(in: responseBody))"
             )
 
             throw PushError.authenticationFailed
@@ -1689,7 +1628,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         Manifest, String
     ) {
         var request = URLRequest(
-            url: URL(string: "https://\(self.registry)/v2/\(repository)/manifests/\(tag)")!)
+            url: try RegistryURL.registry(registry, "/v2/\(repository)/manifests/\(tag)"))
 
         authorize(&request, token: token)
 
@@ -1710,8 +1649,14 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
         let manifest = try JSONDecoder().decode(Manifest.self, from: data)
         // Digests become file names in the image cache.
+        var totalSize = 0
         for layer in manifest.layers + (manifest.config.map { [$0] } ?? []) {
             try OCIReference.validateDigest(layer.digest)
+            let (sum, overflow) = totalSize.addingReportingOverflow(layer.size)
+            guard layer.size >= 0, !overflow else {
+                throw PullError.incompleteImage("a layer states a size of \(layer.size) bytes")
+            }
+            totalSize = sum
         }
         return (manifest, digest)
     }
@@ -1745,7 +1690,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             let transferId = "\(digest)#\(UUID().uuidString)"
             do {
                 var request = URLRequest(
-                    url: URL(string: "https://\(self.registry)/v2/\(repository)/blobs/\(digest)")!)
+                    url: try RegistryURL.registry(registry, "/v2/\(repository)/blobs/\(digest)"))
 
                 authorize(&request, token: token)
 
@@ -1877,7 +1822,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
     private func listRepositories() async throws -> [String] {
         var request = URLRequest(
-            url: URL(string: "https://\(registry)/v2/\(organization)/repositories/list")!)
+            url: try RegistryURL.registry(registry, "/v2/\(organization)/repositories/list"))
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         let (data, response) = try await send(request)
@@ -1977,7 +1922,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
     private func listRemoteImageTags(repository: String) async throws -> [String] {
         var request = URLRequest(
-            url: URL(string: "https://\(registry)/v2/\(organization)/\(repository)/tags/list")!)
+            url: try RegistryURL.registry(registry, "/v2/\(organization)/\(repository)/tags/list"))
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         let (data, response) = try await send(request)
@@ -2500,12 +2445,15 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         singleLayer: Bool = false,
         legacy: Bool = false
     ) async throws {
+        try OCIReference.validateRepository("\(organization)/\(imageName)")
+        for tag in tags { try OCIReference.validateTag(tag) }
+        let chunkSizeBytes = try DiskChunking.bytes(megabytes: chunkSizeMb)
         if !legacy {
             try await pushOCI(
                 vmDirPath: vmDirPath,
                 imageName: imageName,
                 tags: tags,
-                chunkSizeMb: chunkSizeMb,
+                chunkSize: UInt64(chunkSizeBytes),
                 singleLayer: singleLayer,
                 verbose: verbose,
                 dryRun: dryRun
@@ -2546,7 +2494,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             Logger.info("Dry run mode: skipping authentication token request")
         }
 
-        // Create working directory inside the VM folder for caching/resuming
+        // Compressed disk chunks stay here so that an interrupted push can resume
         let workDir = URL(fileURLWithPath: vmDirPath).appendingPathComponent(".lume_push_cache")
         try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
         Logger.info("Using push cache directory: \(workDir.path)")
@@ -2559,34 +2507,16 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         var layers: [OCIManifestLayer] = []
         var uncompressedDiskSize: UInt64? = nil
 
-        // Process config.json
-        let cachedConfigPath = workDir.appendingPathComponent("config.json")
+        // Process config.json. Always read from the VM: it may have changed since the last push.
         var configDigest: String? = nil
         var configSize: Int? = nil
+        var configData = Data()
 
-        if FileManager.default.fileExists(atPath: cachedConfigPath.path) {
-            Logger.info("Using cached config.json")
-            do {
-                let configData = try Data(contentsOf: cachedConfigPath)
-                configDigest = "sha256:" + configData.sha256String()
-                configSize = configData.count
-                // Try to get uncompressed disk size from cached config
-                if let vmConfig = try? JSONDecoder().decode(VMConfig.self, from: configData) {
-                    uncompressedDiskSize = vmConfig.diskSize
-                    Logger.info(
-                        "Found disk size in cached config: \(uncompressedDiskSize ?? 0) bytes")
-                }
-            } catch {
-                Logger.error("Failed to read cached config.json: \(error). Will re-process.")
-                // Force re-processing by leaving configDigest nil
-            }
-        } else if FileManager.default.fileExists(atPath: configPath.path) {
+        if FileManager.default.fileExists(atPath: configPath.path) {
             Logger.info("Processing config.json")
-            let configData = try Data(contentsOf: configPath)
+            configData = try Data(contentsOf: configPath)
             configDigest = "sha256:" + configData.sha256String()
             configSize = configData.count
-            try configData.write(to: cachedConfigPath)  // Save to cache
-            // Try to get uncompressed disk size from original config
             if let vmConfig = try? JSONDecoder().decode(VMConfig.self, from: configData) {
                 uncompressedDiskSize = vmConfig.diskSize
                 Logger.info("Found disk size in config: \(uncompressedDiskSize ?? 0) bytes")
@@ -2600,7 +2530,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                     repository: "\(self.organization)/\(imageName)", digest: digest, token: token))
                 {
                     Logger.info("Uploading config.json blob")
-                    let configData = try Data(contentsOf: cachedConfigPath)  // Read from cache for upload
                     digest = try await uploadBlobFromData(
                         repository: "\(self.organization)/\(imageName)",
                         data: configData,
@@ -2620,25 +2549,15 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         }
 
         // Process nvram.bin
-        let cachedNvramPath = workDir.appendingPathComponent("nvram.bin")
         var nvramDigest: String? = nil
         var nvramSize: Int? = nil
+        var nvramData = Data()
 
-        if FileManager.default.fileExists(atPath: cachedNvramPath.path) {
-            Logger.info("Using cached nvram.bin")
-            do {
-                let nvramData = try Data(contentsOf: cachedNvramPath)
-                nvramDigest = "sha256:" + nvramData.sha256String()
-                nvramSize = nvramData.count
-            } catch {
-                Logger.error("Failed to read cached nvram.bin: \(error). Will re-process.")
-            }
-        } else if FileManager.default.fileExists(atPath: nvramPath.path) {
+        if FileManager.default.fileExists(atPath: nvramPath.path) {
             Logger.info("Processing nvram.bin")
-            let nvramData = try Data(contentsOf: nvramPath)
+            nvramData = try Data(contentsOf: nvramPath)
             nvramDigest = "sha256:" + nvramData.sha256String()
             nvramSize = nvramData.count
-            try nvramData.write(to: cachedNvramPath)  // Save to cache
         }
 
         if var digest = nvramDigest, let size = nvramSize {  // Use 'var'
@@ -2648,7 +2567,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                     repository: "\(self.organization)/\(imageName)", digest: digest, token: token))
                 {
                     Logger.info("Uploading nvram.bin blob")
-                    let nvramData = try Data(contentsOf: cachedNvramPath)  // Read from cache
                     digest = try await uploadBlobFromData(
                         repository: "\(self.organization)/\(imageName)",
                         data: nvramData,
@@ -2681,11 +2599,9 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             let chunksDir = workDir.appendingPathComponent("disk.img.parts")
             try FileManager.default.createDirectory(
                 at: chunksDir, withIntermediateDirectories: true)
-            let chunkSizeBytes = chunkSizeMb * 1024 * 1024
             let totalChunks = Int((diskSize + UInt64(chunkSizeBytes) - 1) / UInt64(chunkSizeBytes))
             Logger.info("Splitting disk into \(totalChunks) chunks")
-            let fileHandle = try FileHandle(forReadingFrom: diskPath)
-            defer { try? fileHandle.close() }
+            let chunkCache = LegacyChunkCache(directory: chunksDir)
             var pushedDiskLayers: [(index: Int, layer: OCIManifestLayer)] = []
             var diskChunks: [(index: Int, path: URL, digest: String)] = []
 
@@ -2700,100 +2616,27 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                         }
                     }
                     group.addTask { [token, verbose, dryRun, organization, imageName] in
-                        let chunkIndex = chunkIndex
-                        let chunkPath = chunksDir.appendingPathComponent("chunk.\(chunkIndex)")
-                        let metadataPath = chunksDir.appendingPathComponent(
-                            "chunk_metadata.\(chunkIndex).json")
-                        var layer: OCIManifestLayer? = nil
-                        var finalCompressedDigest: String? = nil
-                        if FileManager.default.fileExists(atPath: metadataPath.path),
-                            FileManager.default.fileExists(atPath: chunkPath.path)
-                        {
-                            do {
-                                let metadataData = try Data(contentsOf: metadataPath)
-                                let metadata = try JSONDecoder().decode(
-                                    ChunkMetadata.self, from: metadataData)
-                                Logger.info(
-                                    "Resuming chunk \(chunkIndex + 1)/\(totalChunks) from cache")
-                                finalCompressedDigest = metadata.compressedDigest
-                                if !dryRun {
-                                    if !(try await self.blobExists(
-                                        repository: "\(organization)/\(imageName)",
-                                        digest: metadata.compressedDigest, token: token))
-                                    {
-                                        Logger.info("Uploading cached chunk \(chunkIndex + 1) blob")
-                                        _ = try await self.uploadBlobFromPath(
-                                            repository: "\(organization)/\(imageName)",
-                                            path: chunkPath, digest: metadata.compressedDigest,
-                                            token: token)
-                                    } else {
-                                        Logger.info(
-                                            "Chunk \(chunkIndex + 1) blob already exists on registry"
-                                        )
-                                    }
-                                }
-                                layer = OCIManifestLayer(
-                                    mediaType: "application/octet-stream+lz4",
-                                    size: metadata.compressedSize,
-                                    digest: metadata.compressedDigest,
-                                    uncompressedSize: metadata.uncompressedSize,
-                                    uncompressedContentDigest: metadata.uncompressedDigest)
-                            } catch {
-                                Logger.info(
-                                    "Failed to load cached metadata/chunk for index \(chunkIndex): \(error). Re-processing."
-                                )
-                                finalCompressedDigest = nil
-                                layer = nil
-                            }
+                        Logger.debug("Processing chunk \(chunkIndex + 1)/\(totalChunks)")
+                        let handle = try FileHandle(forReadingFrom: diskPath)
+                        defer { try? handle.close() }
+                        try handle.seek(toOffset: UInt64(chunkIndex) * UInt64(chunkSizeBytes))
+                        let content = try handle.read(upToCount: chunkSizeBytes) ?? Data()
+                        let (chunkPath, metadata) = try chunkCache.chunk(chunkIndex, of: content)
+                        if !dryRun {
+                            // Uploads only when the registry does not have the blob.
+                            _ = try await self.uploadBlobFromPath(
+                                repository: "\(organization)/\(imageName)", path: chunkPath,
+                                digest: metadata.compressedDigest, token: token)
                         }
-                        if layer == nil {
-                            Logger.debug("Processing chunk \(chunkIndex + 1)/\(totalChunks)")
-                            let localFileHandle = try FileHandle(forReadingFrom: diskPath)
-                            defer { try? localFileHandle.close() }
-                            try localFileHandle.seek(toOffset: UInt64(chunkIndex * chunkSizeBytes))
-                            let chunkData =
-                                try localFileHandle.read(upToCount: chunkSizeBytes) ?? Data()
-                            let uncompressedSize = UInt64(chunkData.count)
-                            let uncompressedDigest = "sha256:" + chunkData.sha256String()
-                            let compressedData =
-                                try (chunkData as NSData).compressed(using: .lz4) as Data
-                            let compressedSize = compressedData.count
-                            let compressedDigest = "sha256:" + compressedData.sha256String()
-                            try compressedData.write(to: chunkPath)
-                            let metadata = ChunkMetadata(
-                                uncompressedDigest: uncompressedDigest,
-                                uncompressedSize: uncompressedSize,
-                                compressedDigest: compressedDigest, compressedSize: compressedSize)
-                            let metadataData = try JSONEncoder().encode(metadata)
-                            try metadataData.write(to: metadataPath)
-                            finalCompressedDigest = compressedDigest
-                            if !dryRun {
-                                if !(try await self.blobExists(
-                                    repository: "\(organization)/\(imageName)",
-                                    digest: compressedDigest, token: token))
-                                {
-                                    Logger.info("Uploading processed chunk \(chunkIndex + 1) blob")
-                                    _ = try await self.uploadBlobFromPath(
-                                        repository: "\(organization)/\(imageName)", path: chunkPath,
-                                        digest: compressedDigest, token: token)
-                                } else {
-                                    Logger.info(
-                                        "Chunk \(chunkIndex + 1) blob already exists on registry (processed fresh)"
-                                    )
-                                }
-                            }
-                            layer = OCIManifestLayer(
-                                mediaType: "application/octet-stream+lz4", size: compressedSize,
-                                digest: compressedDigest, uncompressedSize: uncompressedSize,
-                                uncompressedContentDigest: uncompressedDigest)
-                        }
-                        guard let finalLayer = layer, let finalDigest = finalCompressedDigest else {
-                            throw PushError.blobUploadFailed
-                        }
+                        let layer = OCIManifestLayer(
+                            mediaType: "application/octet-stream+lz4",
+                            size: metadata.compressedSize, digest: metadata.compressedDigest,
+                            uncompressedSize: metadata.uncompressedSize,
+                            uncompressedContentDigest: metadata.uncompressedDigest)
                         if verbose {
                             Logger.info("Finished chunk \(chunkIndex + 1)/\(totalChunks)")
                         }
-                        return (chunkIndex, finalLayer, chunkPath, finalDigest)
+                        return (chunkIndex, layer, chunkPath, metadata.compressedDigest)
                     }
                 }
                 for try await (index, layer, path, digest) in group {
@@ -3221,7 +3064,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
     private func blobExists(repository: String, digest: String, token: String) async throws -> Bool
     {
-        let url = URL(string: "https://\(registry)/v2/\(repository)/blobs/\(digest)")!
+        let url = try RegistryURL.registry(registry, "/v2/\(repository)/blobs/\(digest)")
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
         authorize(&request, token: token)
@@ -3236,45 +3079,32 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
     }
 
     private func startBlobUpload(repository: String, token: String) async throws -> URL {
-        let url = URL(string: "https://\(registry)/v2/\(repository)/blobs/uploads/")!
+        let url = try RegistryURL.registry(registry, "/v2/\(repository)/blobs/uploads/")
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         authorize(&request, token: token)
         request.setValue("0", forHTTPHeaderField: "Content-Length")  // Explicitly set Content-Length to 0 for POST
 
-        let (_, response) = try await send(request)
+        let (body, response) = try await send(request)
 
         guard let httpResponse = response as? HTTPURLResponse,
             httpResponse.statusCode == 202,
             let locationString = httpResponse.value(forHTTPHeaderField: "Location")
         else {
-            // Log response details on failure
-            let responseBody =
-                String(
-                    data: (try? await send(request).0) ?? Data(),
-                    encoding: .utf8) ?? "(No Body)"
+            // The headers can hold cookies and an upload URL with a credential.
+            let responseBody = String(data: body, encoding: .utf8) ?? "(No Body)"
             Logger.error(
-                "Failed to initiate blob upload. Status: \( (response as? HTTPURLResponse)?.statusCode ?? 0 ). Headers: \( (response as? HTTPURLResponse)?.allHeaderFields ?? [:] ). Body: \(responseBody)"
+                "Failed to initiate blob upload. Status: \((response as? HTTPURLResponse)?.statusCode ?? 0). Body: \(RegistryURL.redactingURLs(in: responseBody))"
             )
             throw PushError.uploadInitiationFailed
         }
 
-        // Construct the base URL for the registry
-        guard let baseRegistryURL = URL(string: "https://\(registry)") else {
-            Logger.error("Failed to create base registry URL from: \(registry)")
-            throw PushError.invalidURL
-        }
-
-        // Create the final upload URL, resolving the location against the base URL
-        guard let uploadURL = URL(string: locationString, relativeTo: baseRegistryURL) else {
-            Logger.error(
-                "Failed to create absolute upload URL from location: \(locationString) relative to base: \(baseRegistryURL.absoluteString)"
-            )
-            throw PushError.invalidURL
-        }
-
-        Logger.debug("Blob upload initiated. Upload URL: \(uploadURL.absoluteString)")
-        return uploadURL.absoluteURL  // Ensure it's absolute
+        // The location may be relative to the registry.
+        let uploadURL = try RegistryURL.make(
+            locationString, relativeTo: RegistryURL.registry(registry))
+        Logger.debug(
+            "Blob upload initiated. Upload URL: \(RegistryURL.redacted(uploadURL.absoluteString))")
+        return uploadURL
     }
 
     /// Upload a blob from a file path with real byte-level progress tracking.
@@ -3282,14 +3112,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         url: URL, filePath: URL, digest: String, token: String,
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws {
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: true)!
-        var queryItems = components.queryItems ?? []
-        queryItems.append(URLQueryItem(name: "digest", value: digest))
-        components.queryItems = queryItems
-
-        guard let uploadURL = components.url else {
-            throw PushError.invalidURL
-        }
+        let uploadURL = try RegistryURL.adding([URLQueryItem(name: "digest", value: digest)], to: url)
 
         let attrs = try FileManager.default.attributesOfItem(atPath: filePath.path)
         let fileSize = attrs[.size] as? Int64 ?? 0
@@ -3311,7 +3134,9 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        let (_, response) = try await session.upload(for: request, fromFile: filePath)
+        let (_, response) = try await RegistryURL.withRedactedErrors {
+            try await session.upload(for: request, fromFile: filePath)
+        }
 
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 201 else {
             throw PushError.blobUploadFailed
@@ -3319,16 +3144,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
     }
 
     private func uploadBlob(url: URL, data: Data, digest: String, token: String) async throws {
-        var components = URLComponents(url: url, resolvingAgainstBaseURL: true)!
-
-        // Add digest parameter
-        var queryItems = components.queryItems ?? []
-        queryItems.append(URLQueryItem(name: "digest", value: digest))
-        components.queryItems = queryItems
-
-        guard let uploadURL = components.url else {
-            throw PushError.invalidURL
-        }
+        let uploadURL = try RegistryURL.adding([URLQueryItem(name: "digest", value: digest)], to: url)
 
         var request = URLRequest(url: uploadURL)
         request.httpMethod = "PUT"
@@ -3345,7 +3161,9 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         let session = URLSession(
             configuration: config, delegate: CredentialRedirectGuard(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
-        let (_, response) = try await session.data(for: request)
+        let (_, response) = try await RegistryURL.withRedactedErrors {
+            try await session.data(for: request)
+        }
 
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 201 else {
             throw PushError.blobUploadFailed
@@ -3355,7 +3173,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
     func pushManifest(repository: String, tag: String, manifest: Data, token: String)
         async throws
     {
-        let url = URL(string: "https://\(registry)/v2/\(repository)/manifests/\(tag)")!
+        let url = try RegistryURL.registry(registry, "/v2/\(repository)/manifests/\(tag)")
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
         authorize(&request, token: token)
@@ -3388,13 +3206,17 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
     private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
         let redirectGuard = CredentialRedirectGuard()
         guard let urlProtocolClasses else {
-            return try await URLSession.shared.data(for: request, delegate: redirectGuard)
+            return try await RegistryURL.withRedactedErrors {
+                try await URLSession.shared.data(for: request, delegate: redirectGuard)
+            }
         }
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = urlProtocolClasses
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
-        return try await session.data(for: request, delegate: redirectGuard)
+        return try await RegistryURL.withRedactedErrors {
+            try await session.data(for: request, delegate: redirectGuard)
+        }
     }
 
     private func requirePushCredentials() throws {
@@ -3415,7 +3237,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
     // NEW Helper function using Compression framework and sparse writing
     private func decompressChunkAndWriteSparse(
-        inputPath: String, outputHandle: FileHandle, startOffset: UInt64
+        inputPath: String, outputHandle: FileHandle, startOffset: UInt64,
+        declaredSize: UInt64? = nil
     ) throws -> UInt64 {
         guard FileManager.default.fileExists(atPath: inputPath) else {
             throw PullError.layerDownloadFailed(
@@ -3424,8 +3247,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
         let sourceData = try Data(
             contentsOf: URL(fileURLWithPath: inputPath), options: .alwaysMapped)
-        var currentWriteOffset = startOffset
-        var totalDecompressedBytes: UInt64 = 0
+        var writer = try SparseDiskWriter(
+            output: outputHandle, offsets: [startOffset], declaredSize: declaredSize)
         var sourceReadOffset = 0  // Keep track of how much compressed data we've provided
 
         // Use the initializer with the readingFrom closure
@@ -3441,28 +3264,10 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         }
 
         // Process the decompressed output by reading from the filter
-        while let decompressedData = try filter.readData(ofLength: Self.holeGranularityBytes) {
-            if Task.isCancelled { throw CancellationError() }
-            if decompressedData.isEmpty { break }  // End of stream
-
-            // Check if the chunk is all zeros
-            if decompressedData.count == Self.holeGranularityBytes
-                && decompressedData == Self.zeroChunk
-            {
-                // It's a zero chunk, just advance the offset, don't write
-                currentWriteOffset += UInt64(decompressedData.count)
-            } else {
-                // Not a zero chunk (or a partial chunk at the end), write it
-                try outputHandle.seek(toOffset: currentWriteOffset)
-                try outputHandle.write(contentsOf: decompressedData)
-                currentWriteOffset += UInt64(decompressedData.count)
-            }
-            totalDecompressedBytes += UInt64(decompressedData.count)
+        while let block = try filter.readData(ofLength: SparseDiskWriter.blockSize), !block.isEmpty {
+            try writer.write(block)
         }
-
-        // No explicit finalize needed when initialized with source data
-
-        return totalDecompressedBytes
+        return writer.written
     }
 
     // Helper function to calculate SHA256 hash of a file
@@ -3546,6 +3351,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         var totalRead: UInt64 = 0
 
         while true {
+            try Task.checkCancellation()
             let inputData = inputHandle.readData(ofLength: readSize)
             let isLast = inputData.count < readSize
             totalRead += UInt64(inputData.count)
@@ -3596,25 +3402,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         let compressedDigest = "sha256:" + compHash.map { String(format: "%02x", $0) }.joined()
 
         return (compressedDigest, totalCompressed, uncompressedDigest, uncompressedSize)
-    }
-
-    /// Gunzip a file to an output path.
-    private func gunzipFile(inputPath: URL, outputPath: URL) throws {
-        FileManager.default.createFile(atPath: outputPath.path, contents: nil)
-        let outputHandle = try FileHandle(forWritingTo: outputPath)
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/gunzip")
-        process.arguments = ["-c", inputPath.path]
-        process.standardOutput = outputHandle
-
-        try process.run()
-        process.waitUntilExit()
-        try outputHandle.close()
-
-        guard process.terminationStatus == 0 else {
-            throw PullError.layerDownloadFailed(inputPath.lastPathComponent)
-        }
     }
 
     /// Build the OCI config JSON blob from a VMConfig.
@@ -3762,20 +3549,18 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         vmDirPath: String,
         imageName: String,
         tags: [String],
-        chunkSizeMb: Int = 512,
+        chunkSize: UInt64,
         singleLayer: Bool = false,
         verbose: Bool,
         dryRun: Bool
     ) async throws {
-        let chunkSize = UInt64(chunkSizeMb) * 1024 * 1024
-
         Logger.debug(
             "Pushing VM in OCI-compliant format\(singleLayer ? " (single-layer)" : " (chunked)")",
             metadata: [
                 "vm_path": vmDirPath,
                 "imageName": imageName,
                 "tags": tags.joined(separator: ", "),
-                "chunk_size": "\(chunkSizeMb)MB",
+                "chunk_size": "\(chunkSize >> 20)MB",
                 "single_layer": "\(singleLayer)",
                 "dry_run": "\(dryRun)",
             ])
@@ -3913,7 +3698,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         } else {
             // ── Chunked mode (default, parallel) ─────────────────────────────
             let chunkCount = Int((diskSize + chunkSize - 1) / chunkSize)
-            Logger.debug("Disk size: \(diskSize) bytes, splitting into \(chunkCount) chunks of \(chunkSizeMb) MB")
+            Logger.debug("Disk size: \(diskSize) bytes, splitting into \(chunkCount) chunks of \(chunkSize >> 20) MB")
 
             let progress = LayerProgressDisplay()
             await progress.setTotalUncompressed(Int64(diskSize))
@@ -3954,11 +3739,13 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             let (uploadStream, uploadContinuation) = AsyncStream<CompressedChunk>.makeStream(
                 bufferingPolicy: .unbounded)
 
-            // ── Run compress + upload pipelines concurrently ──
-            try await withThrowingTaskGroup(of: Void.self) { pipeline in
+            // Run both pipelines at once. The first error stops both.
+            do { try await withThrowingTaskGroup(of: Void.self) { pipeline in
 
                 // ── Compression pipeline: N parallel workers ──
                 pipeline.addTask { [self] in
+                    // Also when compression fails: the uploader waits until the stream ends.
+                    defer { uploadContinuation.finish() }
                     try await withThrowingTaskGroup(
                         of: CompressedChunk.self
                     ) { compressGroup in
@@ -3988,6 +3775,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                                     "disk.img.part.\(partNumber)")
                                 let gzChunkPath = workDir.appendingPathComponent(
                                     "disk.img.part.\(partNumber).gz")
+                                defer { try? FileManager.default.removeItem(at: chunkPath) }
                                 try chunkData.write(to: chunkPath)
 
                                 let (compDigest, compSize, uncompDigest, uncompSize) =
@@ -4002,8 +3790,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                                                 totalBytes: Int64(totalBytes))
                                         }
                                     }
-
-                                try? FileManager.default.removeItem(at: chunkPath)
 
                                 let isDuplicate = await seenDigests.markSeen(digest: compDigest)
                                 await progress.setDigest(id: chunkId, digest: compDigest)
@@ -4035,8 +3821,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                             uploadContinuation.yield(result)
                         }
                     }
-                    // Signal no more chunks to upload
-                    uploadContinuation.finish()
                 }
 
                 // ── Upload pipeline: N parallel workers consuming from queue ──
@@ -4076,6 +3860,9 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
                             let chunkCopy = chunk
                             uploadGroup.addTask { [self] in
+                                // Ends the wait for more chunks, so that a failure surfaces now.
+                                var uploaded = false
+                                defer { if !uploaded { uploadContinuation.finish() } }
                                 let token = capturedToken
                                 if !(try await self.blobExists(
                                     repository: repository, digest: chunkCopy.compDigest,
@@ -4110,6 +3897,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                                 }
 
                                 try? FileManager.default.removeItem(at: chunkCopy.gzPath)
+                                uploaded = true
 
                                 return (
                                     chunkCopy.partNumber,
@@ -4132,6 +3920,12 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                         }
                     }
                 }
+
+                // Leaving the group without this would drop the tasks' errors.
+                for try await _ in pipeline {}
+            } } catch {
+                await progress.finish()
+                throw error
             }
 
             await progress.finish()
@@ -4468,7 +4262,10 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                         let unpacked = try gunzipChunkAndWriteSparse(
                             inputPath: completedPath,
                             outputHandle: handle,
-                            startOffsets: completedGroup.references.map(\.offset))
+                            startOffsets: completedGroup.references.map(\.offset),
+                            declaredSize: completedGroup.references.compactMap {
+                                OCIDiskLayout.declaredSize(of: sortedChunks[$0.index])
+                            }.min())
                         try handle.close()
                         for reference in completedGroup.references {
                             unpackedSizes[reference.index] = unpacked
@@ -4533,7 +4330,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                 defer { try? diskHandle.close() }
                 try diskHandle.truncate(atOffset: layout.totalSize)
                 let unpacked = try gunzipChunkAndWriteSparse(
-                    inputPath: blobDest, outputHandle: diskHandle, startOffset: 0)
+                    inputPath: blobDest, outputHandle: diskHandle, startOffset: 0,
+                    declaredSize: OCIDiskLayout.declaredSize(of: singleDiskLayer))
                 try layout.requireCoverage([unpacked])
                 Logger.info("Disk image decompressed (sparse)")
             } else {

@@ -98,8 +98,10 @@ final class GuestVolume {
         }
     }
 
-    /// Creates the directory and any missing parents, and sets its mode.
+    /// Creates the directory with `mode`, and any missing parents. One that
+    /// exists keeps its mode: the guest may have made it private.
     func createDirectory(_ path: String, mode: mode_t) throws {
+        if try exists(path) { return }
         var current = ""
         for component in try Self.components(path) {
             current = current.isEmpty ? component : "\(current)/\(component)"
@@ -109,6 +111,8 @@ final class GuestVolume {
                     throw VolumeError.operationFailed(current, code: errno)
                 }
             }
+            // mkdirat applies this process's umask.
+            try setPermissions(current, 0o755)
         }
         try setPermissions(path, mode)
     }

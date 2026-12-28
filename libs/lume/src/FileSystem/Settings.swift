@@ -83,31 +83,66 @@ final class SettingsManager: @unchecked Sendable {
     // MARK: - Settings Access
 
     func getSettings() -> LumeSettings {
+        var defaultSettings = LumeSettings.defaults(layout: layout)
         do {
             if let settings = try readSettingsFromFile() { return settings }
-        } catch {
-            // The file stays as it is, for its owner to repair.
+            return try withSettingsLock {
+                // Another process may have written the file meanwhile.
+                if let settings = try readSettingsFromFile() { return settings }
+                try write(defaultSettings)
+                return defaultSettings
+            }
+        } catch let error as SettingsError {
+            // The file stays as it is, for its owner to repair. It may turn
+            // telemetry off, so nothing is sent until it can be read.
             Logger.error(error.localizedDescription)
-            return LumeSettings.defaults(layout: layout)
+            defaultSettings.telemetryEnabled = false
+            return defaultSettings
+        } catch {
+            // The defaults could not be saved.
+            return defaultSettings
         }
-
-        // No settings file found, use defaults
-        let defaultSettings = LumeSettings.defaults(layout: layout)
-
-        // Try to save default settings
-        try? saveSettings(defaultSettings)
-
-        return defaultSettings
     }
 
     /// Writes the settings file. It can hold the registry's API key, so only
     /// this user can read it. A file that cannot be read is never overwritten.
     func saveSettings(_ settings: LumeSettings) throws {
+        try withSettingsLock { try write(settings) }
+    }
+
+    /// Changes the settings in the file as one step, so that changes other
+    /// processes make at the same time are not lost.
+    private func update(_ change: (inout LumeSettings) throws -> Void) throws {
+        try withSettingsLock {
+            var settings = try readSettingsFromFile() ?? LumeSettings.defaults(layout: layout)
+            try change(&settings)
+            try write(settings)
+        }
+    }
+
+    /// Runs `body` while no other thread or process changes the settings. The
+    /// lock is on the directory, because every write replaces the file. It is
+    /// not reentrant.
+    private func withSettingsLock<T>(_ body: () throws -> T) throws -> T {
+        try fileManager.createDirectory(atPath: configDir, withIntermediateDirectories: true)
+        let descriptor = open(configDir, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard descriptor >= 0 else { throw Self.posixError(configDir) }
+        defer { close(descriptor) }
+        while flock(descriptor, LOCK_EX) != 0 {
+            guard errno == EINTR else { throw Self.posixError(configDir) }
+        }
+        return try body()
+    }
+
+    private static func posixError(_ path: String) -> Error {
+        NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: path])
+    }
+
+    private func write(_ settings: LumeSettings) throws {
         let current = try readSettingsFromFile()
         if let gcs = settings.registry?.gcs, gcs != current?.registry?.gcs {
             try gcs.requireSecureEndpoint()
         }
-        try fileManager.createDirectory(atPath: configDir, withIntermediateDirectories: true)
         // Written where a link the user put there leads, so the link stays.
         try PrivateFile.write(
             Data(Self.yaml(for: settings).utf8),
@@ -156,57 +191,52 @@ final class SettingsManager: @unchecked Sendable {
     // MARK: - VM Location Management
 
     func addLocation(_ location: VMLocation) throws {
-        var settings = getSettings()
-
         // Validate location name (alphanumeric, dash, underscore)
-        let nameRegex = try NSRegularExpression(pattern: "^[a-zA-Z0-9_-]+$")
-        let nameRange = NSRange(location.name.startIndex..., in: location.name)
-        if nameRegex.firstMatch(in: location.name, range: nameRange) == nil {
+        guard location.name.wholeMatch(of: /[a-zA-Z0-9_-]+/) != nil else {
             throw VMLocationError.invalidLocationName(name: location.name)
         }
-
-        // Check for duplicate name
-        if settings.vmLocations.contains(where: { $0.name == location.name }) {
-            throw VMLocationError.duplicateLocationName(name: location.name)
+        // `Home` keeps VMs in this one in the temporary directory.
+        guard location.name != "ephemeral" else {
+            throw VMLocationError.reservedLocationName(name: location.name)
         }
+        let location = VMLocation(name: location.name, path: Self.absolute(location.path))
 
-        // Validate location path
-        try location.validate()
-
-        // Add location
-        settings.vmLocations.append(location)
-        try saveSettings(settings)
+        try update { settings in
+            if settings.vmLocations.contains(where: { $0.name == location.name }) {
+                throw VMLocationError.duplicateLocationName(name: location.name)
+            }
+            try location.validate()
+            settings.vmLocations.append(location)
+        }
     }
 
     func removeLocation(name: String) throws {
-        var settings = getSettings()
-
-        // Check location exists
-        guard settings.vmLocations.contains(where: { $0.name == name }) else {
-            throw VMLocationError.locationNotFound(name: name)
+        try update { settings in
+            guard settings.vmLocations.contains(where: { $0.name == name }) else {
+                throw VMLocationError.locationNotFound(name: name)
+            }
+            if name == settings.defaultLocationName {
+                throw VMLocationError.defaultLocationCannotBeRemoved(name: name)
+            }
+            settings.vmLocations.removeAll(where: { $0.name == name })
         }
-
-        // Prevent removing default location
-        if name == settings.defaultLocationName {
-            throw VMLocationError.defaultLocationCannotBeRemoved(name: name)
-        }
-
-        // Remove location
-        settings.vmLocations.removeAll(where: { $0.name == name })
-        try saveSettings(settings)
     }
 
     func setDefaultLocation(name: String) throws {
-        var settings = getSettings()
-
-        // Check location exists
-        guard settings.vmLocations.contains(where: { $0.name == name }) else {
-            throw VMLocationError.locationNotFound(name: name)
+        try update { settings in
+            guard settings.vmLocations.contains(where: { $0.name == name }) else {
+                throw VMLocationError.locationNotFound(name: name)
+            }
+            settings.defaultLocationName = name
         }
+    }
 
-        // Set default
-        settings.defaultLocationName = name
-        try saveSettings(settings)
+    /// `path` as given, unless it is relative: the settings are read by
+    /// processes with other working directories.
+    private static func absolute(_ path: String) -> String {
+        let expanded = (path as NSString).expandingTildeInPath
+        guard !expanded.isEmpty, !expanded.hasPrefix("/") else { return path }
+        return URL(fileURLWithPath: expanded).standardizedFileURL.path(percentEncoded: false)
     }
 
     func getLocation(name: String) throws -> VMLocation {
@@ -221,27 +251,24 @@ final class SettingsManager: @unchecked Sendable {
 
     // MARK: - Legacy Home Directory Compatibility
 
+    /// Makes `path` the "home" location, and that the default one.
     func setHomeDirectory(path: String) throws {
-        var settings = getSettings()
-
-        let defaultLocation = VMLocation(name: "home", path: path)
-        try defaultLocation.validate()
-
-        // Replace default location
-        if let index = settings.vmLocations.firstIndex(where: { $0.name == "home" }) {
-            settings.vmLocations[index] = defaultLocation
-        } else {
-            settings.vmLocations.append(defaultLocation)
-            settings.defaultLocationName = "home"
+        let home = VMLocation(name: "home", path: Self.absolute(path))
+        try update { settings in
+            try home.validate()
+            if let index = settings.vmLocations.firstIndex(where: { $0.name == home.name }) {
+                settings.vmLocations[index] = home
+            } else {
+                settings.vmLocations.append(home)
+            }
+            settings.defaultLocationName = home.name
         }
-
-        try saveSettings(settings)
     }
 
     // MARK: - Cache Directory Management
 
     func setCacheDirectory(path: String) throws {
-        var settings = getSettings()
+        let path = Self.absolute(path)
 
         // Validate path
         let expandedPath = (path as NSString).expandingTildeInPath
@@ -269,8 +296,7 @@ final class SettingsManager: @unchecked Sendable {
         }
 
         // Update settings
-        settings.cacheDirectory = path
-        try saveSettings(settings)
+        try update { $0.cacheDirectory = path }
     }
 
     func getCacheDirectory() -> String {
@@ -278,9 +304,7 @@ final class SettingsManager: @unchecked Sendable {
     }
 
     func setCachingEnabled(_ enabled: Bool) throws {
-        var settings = getSettings()
-        settings.cachingEnabled = enabled
-        try saveSettings(settings)
+        try update { $0.cachingEnabled = enabled }
     }
 
     func isCachingEnabled() -> Bool {
@@ -290,9 +314,7 @@ final class SettingsManager: @unchecked Sendable {
     // MARK: - Telemetry Management
 
     func setTelemetryEnabled(_ enabled: Bool) throws {
-        var settings = getSettings()
-        settings.telemetryEnabled = enabled
-        try saveSettings(settings)
+        try update { $0.telemetryEnabled = enabled }
     }
 
     func isTelemetryEnabled() -> Bool {
@@ -391,7 +413,8 @@ final class SettingsManager: @unchecked Sendable {
         let ghcr = GHCRConfig.defaultConfig
         return LumeSettings(
             vmLocations: vmLocations,
-            defaultLocationName: file.defaultLocationName ?? "home",
+            defaultLocationName: file.defaultLocationName
+                ?? (vmLocations.first { $0.name == "home" } ?? vmLocations[0]).name,
             cacheDirectory: file.cacheDirectory ?? layout.cacheSetting,
             cachingEnabled: file.cachingEnabled ?? false,  // off saves disk space
             registry: RegistryConfig(

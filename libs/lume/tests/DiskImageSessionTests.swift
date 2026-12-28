@@ -195,6 +195,56 @@ struct OfflineSetupPatcherDetachTests {
     }
   }
 
+  private func withVM(_ body: (VM) throws -> Void) throws {
+    let storage = FileManager.default.temporaryDirectory
+      .appendingPathComponent("lume-patcher-vm-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: storage) }
+    let directory = VMDirectory(Path(storage.path).directory("vm"))
+    try FileManager.default.createDirectory(at: directory.dir.url, withIntermediateDirectories: true)
+    let config = try VMConfig(os: "macOS", display: "1024x768")
+    try directory.saveConfig(config)
+    try body(
+      MockVM(
+        vmDirContext: VMDirContext(dir: directory, config: config, home: Home(), storage: nil),
+        virtualizationServiceFactory: { _ in MockVMVirtualizationService() },
+        vncServiceFactory: { MockVNCService(vmDirectory: $0) }))
+  }
+
+  @Test("the VM cannot start while its disk is patched")
+  func patchHoldsVM() throws {
+    try withVolume { host, _ in
+      try withVM { vm in
+        let directory = vm.vmDirContext.dir
+        var wasReserved = false
+        let patcher = MacOSOfflineSetupPatcher(makeSession: { _ in
+          // What a run takes first.
+          wasReserved = (try? directory.tryAcquireResizeGuard(exclusive: false)) == .some(nil)
+          return host.session()
+        })
+        try patcher.patch(vm: vm)
+        #expect(wasReserved)
+        #expect(!host.attached)
+        LockFile.release(try directory.acquireExclusiveUse())
+      }
+    }
+  }
+
+  @Test("a VM that runs or is starting is not patched")
+  func patchRefusesRun() throws {
+    try withVolume { host, patcher in
+      try withVM { vm in
+        let directory = vm.vmDirContext.dir
+        let starting = try #require(try directory.tryAcquireResizeGuard(exclusive: false))
+        #expect(throws: VMError.self) { try patcher.patch(vm: vm) }
+        LockFile.release(starting)
+        let running = try #require(try directory.tryAcquireRunLock())
+        #expect(throws: VMError.self) { try patcher.patch(vm: vm) }
+        running.release()
+        #expect(host.calls.isEmpty)
+      }
+    }
+  }
+
   @Test("a failed detach fails the patch, so the installer does not boot the VM")
   func detachFailure() throws {
     try withVolume { host, patcher in

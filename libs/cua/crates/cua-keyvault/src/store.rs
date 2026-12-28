@@ -681,7 +681,8 @@ impl Vault {
     }
 
     /// Seals `bytes` as a content-addressed blob and returns its SHA-256
-    /// (hex). The same bytes are stored once, however many items name them.
+    /// (hex). The same bytes are stored once, however many items name them. A
+    /// stored copy that no longer reads back is replaced.
     pub fn put_blob(&self, bytes: &[u8]) -> Result<String> {
         let keys = self.keys()?;
         if bytes.len() > MAX_ITEM_BYTES {
@@ -692,7 +693,7 @@ impl Vault {
         }
         let hash = hex::encode(crypto::sha256(bytes));
         let path = self.blob_path(&hash)?;
-        if !path.exists() {
+        if self.read_blob(&hash).is_err() {
             private_dir(&self.dir.join("blobs"))?;
             let sealed = crypto::seal(&keys.blob, &blob_aad(&self.header.vault_id, &hash), bytes)?;
             write_private(&path, &serde_json::to_vec(&sealed)?)?;
@@ -2910,7 +2911,9 @@ mod tests {
         assert!(!String::from_utf8_lossy(&on_disk).contains("BwcHBwcH"));
         std::fs::write(&blob, b"{}").unwrap();
         assert!(v.read_blob(&hash).is_err());
-        std::fs::write(&blob, &on_disk).unwrap();
+        // Saving the file again repairs a damaged blob.
+        v.upsert_items(vec![rec("Default/History", &big)]).unwrap();
+        assert_eq!(&v.read_blob(&hash).unwrap()[..], &big[..]);
 
         // Deleting one holder keeps the blob; deleting the last shreds it.
         v.delete_items(&[out[0].id.clone()]).unwrap();

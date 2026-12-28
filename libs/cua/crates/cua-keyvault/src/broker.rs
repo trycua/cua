@@ -1261,8 +1261,13 @@ pub struct ImportReport {
     pub unchanged: usize,
 }
 
-/// The most items one [`Broker::list_items`] page returns.
+/// The most items one [`Broker::list_items`] page returns. A page of items
+/// with long names holds fewer, so that it fits [`MAX_LIST_BYTES`].
 pub const MAX_PAGE: usize = 1000;
+
+/// The most JSON one listing returns, leaving room in a frame
+/// ([`crate::ipc::MAX_FRAME`]) for what wraps it.
+const MAX_LIST_BYTES: usize = crate::ipc::MAX_FRAME / 4 * 3;
 
 /// One page of items.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2178,12 +2183,17 @@ impl Broker {
             ))
         });
         let total = all.len();
-        let items = all
-            .into_iter()
-            .skip(offset)
-            .take(limit.clamp(1, MAX_PAGE))
-            .map(|i| if names { i.clone() } else { i.redacted() })
-            .collect();
+        let mut items: Vec<ItemMeta> = Vec::new();
+        let mut bytes = 0;
+        for i in all.into_iter().skip(offset).take(limit.clamp(1, MAX_PAGE)) {
+            let i = if names { i.clone() } else { i.redacted() };
+            bytes += serde_json::to_vec(&i)?.len() + 1;
+            // Never empty before the end: callers page by what they got.
+            if bytes > MAX_LIST_BYTES && !items.is_empty() {
+                break;
+            }
+            items.push(i);
+        }
         Ok(ItemPage {
             items,
             total,
@@ -2608,7 +2618,8 @@ impl Broker {
     }
 
     /// Site icons for the list (first party; needs the browse window, since
-    /// the sites are names). `png` is base64.
+    /// the sites are names). `png` is base64. Icons past
+    /// [`MAX_LIST_BYTES`] are left out: the globe stands in for them.
     pub async fn list_favicons(&self, caller: &CallerIdentity) -> Result<Vec<SiteIcon>> {
         policy::require_first_party(caller, "listing site icons")?;
         let mut st = self.state.lock().await;
@@ -2617,14 +2628,20 @@ impl Broker {
         if !open {
             return Ok(Vec::new());
         }
-        Ok(meta
-            .favicons
-            .iter()
-            .map(|(site, png)| SiteIcon {
+        let mut bytes = 0;
+        let mut icons = Vec::new();
+        for (site, png) in &meta.favicons {
+            let icon = SiteIcon {
                 site: site.clone(),
                 png: png.clone(),
-            })
-            .collect())
+            };
+            let size = serde_json::to_vec(&icon)?.len() + 1;
+            if bytes + size <= MAX_LIST_BYTES {
+                bytes += size;
+                icons.push(icon);
+            }
+        }
+        Ok(icons)
     }
 
     /// Deletes items (first party) and wipes every live copy of them in
@@ -3093,6 +3110,9 @@ impl Broker {
         };
         let v = Self::vault_mut(&mut st)?;
         let epoch = v.update_meta(|m| {
+            // The daemon can stay unlocked for months, so the unlock alone
+            // does not keep this list short.
+            policy::prune(m, now);
             m.grants.push(grant.clone());
             Ok(m.epoch)
         })?;
@@ -3445,6 +3465,7 @@ impl Broker {
         // Saving the grant is the last step that can fail.
         let token = self.mint(&grant, v.meta()?.epoch)?;
         v.update_meta(|m| {
+            policy::prune(m, now);
             m.grants.push(grant.clone());
             Ok(())
         })?;
@@ -5008,4 +5029,139 @@ fn imports_for(
         }
     }
     by_app.into_values().collect()
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// One cookie to import, and Spaces that take whatever is sent.
+    struct OneCookie;
+
+    #[async_trait::async_trait]
+    impl Backend for OneCookie {
+        fn resolve_target(&self, name: &str) -> Result<String> {
+            Ok(format!("instance-of-{name}"))
+        }
+        fn inventory(&self, _app: &str, _profile: Option<&str>) -> Result<Inventory> {
+            Ok(Inventory::default())
+        }
+        fn capture(&self, _spec: &ImportSpec) -> Result<Vec<Captured>> {
+            let row = crate::record::cookie_record(&crate::record::CookieRecord {
+                creation_utc: None,
+                expires_utc: 0,
+                host_key: ".example.com".into(),
+                http_only: true,
+                last_update_utc: None,
+                name: "session".into(),
+                partition_key: None,
+                last_access_utc: None,
+                source_type: None,
+                has_cross_site_ancestor: None,
+                path: "/".into(),
+                priority: None,
+                same_site: -1,
+                secure: true,
+                source_port: None,
+                source_scheme: None,
+                value: b"v".to_vec(),
+            })?;
+            let (meta, payload) = row.into_item("chrome", "Chrome", "Default", "full");
+            Ok(vec![Captured { meta, payload }])
+        }
+        async fn deliver(
+            &self,
+            _target: &Target,
+            _provider_id: &str,
+            _scope: &str,
+            _entries: Vec<PayloadEntry>,
+            _expires_ms: u64,
+        ) -> Result<DeliveryOutcome> {
+            Ok(DeliveryOutcome::default())
+        }
+        async fn wipe(
+            &self,
+            _target: &str,
+            _target_id: Option<&str>,
+            _import_id: &str,
+        ) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// A broker with no vault yet, in `dir`.
+    pub(crate) fn broker(dir: &std::path::Path) -> Broker {
+        Broker::new(
+            BrokerConfig {
+                dir: dir.join("keyvault"),
+                keychain_path: None,
+                os_protector: false,
+            },
+            Arc::new(OneCookie),
+            Arc::new(FakePresence::new(true)),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_grant_drops_the_long_expired_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let b = broker(d.path());
+        let cua = CallerIdentity::for_tests("com.trycua.cua", true);
+        let agent = CallerIdentity::for_tests("com.example.agent", false);
+        b.init(
+            &cua,
+            InitRequest {
+                passphrase: Some("correct horse battery".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let whole = ImportSpec {
+            app: "chrome".into(),
+            whole_app: true,
+            ..Default::default()
+        };
+        b.import(&cua, whole).await.unwrap();
+        let id = b.list_items(&cua, 0, 1).await.unwrap().items[0].id.clone();
+        let ask = || AccessRequest {
+            selectors: vec![Selector::Item { id: id.clone() }],
+            targets: vec!["dev-1".into()],
+            ..Default::default()
+        };
+        // Every grant so far ended two days ago; the vault stays unlocked.
+        let expire = async || {
+            let mut st = b.state.lock().await;
+            Broker::vault_mut(&mut st)
+                .unwrap()
+                .update_meta(|m| {
+                    for g in &mut m.grants {
+                        g.not_after_ms = crate::now_ms() - 2 * 24 * 3600 * 1000;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+
+        // The user approves.
+        for _ in 0..2 {
+            expire().await;
+            let asked = b.request_access(&agent, ask()).await.unwrap();
+            b.approve(&cua, &asked.id, ApproveOptions::default())
+                .await
+                .unwrap();
+        }
+        assert_eq!(b.list_grants(&cua).await.unwrap().len(), 1);
+
+        // The item is unlocked, so nobody is asked.
+        b.set_locked(&cua, vec![id.clone()], false).await.unwrap();
+        for _ in 0..2 {
+            expire().await;
+            b.request_access(&agent, ask()).await.unwrap();
+        }
+        let grants = b.list_grants(&cua).await.unwrap();
+        assert_eq!(grants.len(), 1);
+        assert!(grants[0].unattended);
+    }
 }

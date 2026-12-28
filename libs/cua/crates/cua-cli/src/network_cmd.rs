@@ -456,6 +456,7 @@ pub(crate) fn reason_words(reason: &str) -> &'static str {
         "platform:daemon" => "Cua on this computer",
         "platform:other-tree" => "a Space in another tree",
         "tree:tcp-only" => "its tree over UDP (VM Spaces of a tree talk over TCP only)",
+        "platform:flow-limit" => "one connection too many (it has as many open as it may)",
         "platform:loopback" | "default:host-loopback" => "this computer's localhost",
         "default:host" | "default:host-address" => "this computer",
         "default:lan" => "your local network",

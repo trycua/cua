@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.46.21](https://github.com/trycua/cua/compare/cua-spaces-v0.46.20...cua-spaces-v0.46.21) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-agent-setup:** lock the setup state and swap skills in whole ([#10913](https://github.com/trycua/cua/issues/10913)) ([01484bd](https://github.com/trycua/cua/commit/01484bdc3d1867cdd111e6dbb2a245e368fa12f0))
+* **cua-keyvault:** bound Windows peer checks and keep no items from a refused approval ([#10914](https://github.com/trycua/cua/issues/10914)) ([995d280](https://github.com/trycua/cua/commit/995d2803d930ed0d51c02caa91412874411c0237))
+* **cua-netgw:** judge reverse DNS by the rules, follow the host's name servers and bound the event log ([#10917](https://github.com/trycua/cua/issues/10917)) ([d35b565](https://github.com/trycua/cua/commit/d35b56596d9d0320bb63ee40fef388bf8ff5662c))
+* **cua-teleport:** bound bundles and uploads, and clean up staged sessions ([#10915](https://github.com/trycua/cua/issues/10915)) ([518091e](https://github.com/trycua/cua/commit/518091ec2c45e8c48a0dad23ec66fe3e53d2d568))
+* **cua-vmm:** bound microVM output, publish images atomically and harden checkpoints ([#10908](https://github.com/trycua/cua/issues/10908)) ([e692855](https://github.com/trycua/cua/commit/e6928556a2dbec60e379673ec63e613c088ce608))
+* **cua-volume:** keep versions in the store, audit events visible and scanned copies exact ([#10916](https://github.com/trycua/cua/issues/10916)) ([b447726](https://github.com/trycua/cua/commit/b44772687115bdd9eccc94fa5eb24c56934d6e37))
+* **cua:** keep provider tokens from web pages and local forwards alive ([#10907](https://github.com/trycua/cua/issues/10907)) ([97534bb](https://github.com/trycua/cua/commit/97534bb166f0735be36334857a8d38ccf8729bc7))
+* **daemon:** scope env credentials, keep encoded paths and bound MCP sessions ([#10891](https://github.com/trycua/cua/issues/10891)) ([7f9460a](https://github.com/trycua/cua/commit/7f9460ae85f4dcef3ddd26571105baed6193a807))
+* **lume:** keep pulled images on NAT and verify manifest digests ([#10905](https://github.com/trycua/cua/issues/10905)) ([d1d0521](https://github.com/trycua/cua/commit/d1d0521bccab89d0bdac259425e5d37e733724b1))
+
 ## [0.46.20](https://github.com/trycua/cua/compare/cua-spaces-v0.46.19...cua-spaces-v0.46.20) (2026-12-28)
 
 

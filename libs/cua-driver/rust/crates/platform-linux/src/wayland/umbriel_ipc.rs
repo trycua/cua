@@ -13,13 +13,13 @@
 use super::capture::{exact_toplevel, screencopy_output};
 use super::compositor::{focus_in_tree, focused_pid, Focused, Listing, WaylandCompositor};
 use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
-use super::geometry::Rect;
+use super::geometry::{fit_window, Rect};
 use super::identity::windows as ids;
 use super::windows::{apply_pid_filter, window_info};
 use crate::input::Request;
 use crate::routes::{Backend, Outcome};
 use cua_driver_core::desktop_state::foreground::operation_deadline;
-use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use cua_driver_core::os::Monitor;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -395,6 +395,17 @@ fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
     Ok(())
 }
 
+fn fit_captured_window(frame: RgbaFrame, window: &Window) -> Result<RgbaFrame> {
+    if window.width == 0 || window.height == 0 {
+        return Ok(frame);
+    }
+    fit_window(
+        frame,
+        (window.width, window.height),
+        image::imageops::FilterType::Triangle,
+    )
+}
+
 /// Umbriel as a [`WaylandCompositor`]: exact ids, layout and focus over IPC,
 /// with pixels and pointer events through the wlroots protocols.
 pub(super) struct Adapter;
@@ -479,11 +490,16 @@ impl WaylandCompositor for Adapter {
                 return exact_toplevel(id, Err(error));
             }
         }
-        match window.map(|window| window.surface) {
-            Some(Surface::Umbriel { identifier }) => {
-                exact_toplevel(id, super::ext_screencopy::screenshot_toplevel(&identifier))
-            }
-            _ => Outcome::NotApplicable,
+        match window {
+            Some(window) => match window.surface {
+                Surface::Umbriel { ref identifier } => exact_toplevel(
+                    id,
+                    super::ext_screencopy::screenshot_toplevel(identifier)
+                        .and_then(|frame| fit_captured_window(frame, &window)),
+                ),
+                _ => Outcome::NotApplicable,
+            },
+            None => Outcome::NotApplicable,
         }
     }
 
@@ -717,5 +733,66 @@ mod tests {
         .expect("round trip");
         assert_eq!(val, json!([]));
         handle.join().expect("server thread");
+    }
+
+    #[test]
+    fn fits_hidpi_window_capture_to_logical_bounds() {
+        let windows = json!([
+            {
+                "id": "c40ed41387f0e7ced340116ce3340689",
+                "pid": 101,
+                "app_id": "electron",
+                "title": "App",
+                "x": 22, "y": 6, "w": 820, "h": 712,
+                "visible": true
+            }
+        ]);
+        let parsed = parse_windows_with_outputs(windows, None).expect("parse");
+        let window = &parsed[0];
+        let physical = RgbaFrame {
+            rgba: vec![0x44u8; 1230 * 1068 * 4],
+            width: 1230,
+            height: 1068,
+        };
+        let fitted = fit_captured_window(physical, window).expect("fit HiDPI capture");
+        assert_eq!((fitted.width, fitted.height), (820, 712));
+        assert_eq!(fitted.rgba.len(), 820 * 712 * 4);
+        assert_eq!(&fitted.rgba[..4], &[0x44, 0x44, 0x44, 0x44]);
+    }
+
+    #[test]
+    fn keeps_window_capture_when_already_logical_or_unsized() {
+        let windows = json!([
+            {
+                "id": "c40ed41387f0e7ced340116ce3340689",
+                "pid": 101,
+                "app_id": "electron",
+                "title": "App",
+                "x": 22, "y": 6, "w": 820, "h": 712,
+                "visible": true
+            }
+        ]);
+        let mut window = parse_windows_with_outputs(windows, None)
+            .expect("parse")
+            .pop()
+            .expect("window");
+
+        let exact = RgbaFrame {
+            rgba: vec![0x22u8; 820 * 712 * 4],
+            width: 820,
+            height: 712,
+        };
+        let unchanged = fit_captured_window(exact, &window).expect("already logical");
+        assert_eq!((unchanged.width, unchanged.height), (820, 712));
+        assert_eq!(&unchanged.rgba[..4], &[0x22, 0x22, 0x22, 0x22]);
+
+        window.width = 0;
+        let physical = RgbaFrame {
+            rgba: vec![0x33u8; 120 * 90 * 4],
+            width: 120,
+            height: 90,
+        };
+        let zero_sized = fit_captured_window(physical, &window).expect("zero logical width");
+        assert_eq!((zero_sized.width, zero_sized.height), (120, 90));
     }
 }

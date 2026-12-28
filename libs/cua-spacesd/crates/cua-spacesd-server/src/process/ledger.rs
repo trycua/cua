@@ -10,7 +10,9 @@
 //! output tail. A key whose last record is `started` when the ledger is
 //! loaded belonged to a previous server process, so its outcome is unknown:
 //! it is recorded as `lost`. Loading compacts the file to the newest record
-//! of the most recent [`MAX_KEYS`] keys.
+//! of the most recent [`MAX_KEYS`] keys, and so does growing well past that
+//! size while running. Records hold command output, so the file is readable by
+//! its owner only.
 //!
 //! The ledger lives on the Space's own disk, so a checkpoint of the Space
 //! captures it together with the files the commands changed: restoring a
@@ -23,7 +25,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -42,6 +44,9 @@ pub const MAX_REQUEST_ID: usize = 256;
 pub const LEDGER_FILE: &str = "exec-ledger.jsonl";
 /// Epoch file name in the data directory.
 pub const EPOCH_FILE: &str = "exec-epoch";
+/// The file may hold this many superseded bytes, besides as many as it holds
+/// live ones, before it is compacted.
+const COMPACT_SLACK: u64 = 4 * 1024 * 1024;
 /// SHA-256 of no bytes.
 pub const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -132,7 +137,7 @@ impl Record {
 }
 
 fn from_ms(ms: u64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ms)
+    crate::util::since_epoch(std::time::Duration::from_millis(ms))
 }
 
 /// Unix milliseconds of `at`.
@@ -203,11 +208,24 @@ pub fn tail_chunk(offset: u64, kind: super::ring::OutKind, data: &[u8]) -> TailC
     }
 }
 
+/// One key's newest record and the length of its line.
+struct Entry {
+    record: Record,
+    line_bytes: u64,
+}
+
 /// The loaded ledger and epoch.
 pub struct Ledger {
     dir: PathBuf,
-    file: Option<File>,
-    records: HashMap<String, Record>,
+    /// Written at `file_bytes`, never beyond a torn line.
+    file: File,
+    /// Length of the complete lines in `file`.
+    file_bytes: u64,
+    /// Length of the lines that a compaction keeps.
+    live_bytes: u64,
+    /// `file` may hold part of a line after `file_bytes`.
+    torn: bool,
+    records: HashMap<String, Entry>,
     order: VecDeque<String>,
     epoch: u64,
     cap: usize,
@@ -222,21 +240,28 @@ impl Ledger {
 
     fn open_with_cap(dir: &Path, cap: usize) -> std::io::Result<Self> {
         fs::create_dir_all(dir)?;
-        let path = dir.join(LEDGER_FILE);
         let mut records: HashMap<String, Record> = HashMap::new();
         let mut order: VecDeque<String> = VecDeque::new();
-        if let Ok(file) = File::open(&path) {
-            for line in BufReader::new(file).lines() {
-                let Ok(line) = line else { break };
-                // A torn last line (crash mid-append) is skipped.
-                let Ok(record) = serde_json::from_str::<Record>(&line) else {
-                    continue;
-                };
-                if !records.contains_key(&record.id) {
-                    order.push_back(record.id.clone());
+        match File::open(dir.join(LEDGER_FILE)) {
+            Ok(file) => {
+                let mut lines = BufReader::new(file);
+                let mut line = Vec::new();
+                // A read error fails the load: compacting what was read so
+                // far would drop the rest for good.
+                while lines.read_until(b'\n', &mut line)? > 0 {
+                    // A torn line (crash mid-append) is skipped, whatever
+                    // bytes it holds.
+                    if let Ok(record) = serde_json::from_slice::<Record>(&line) {
+                        if !records.contains_key(&record.id) {
+                            order.push_back(record.id.clone());
+                        }
+                        records.insert(record.id.clone(), record);
+                    }
+                    line.clear();
                 }
-                records.insert(record.id.clone(), record);
             }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         let now = ms(SystemTime::now());
         for record in records.values_mut() {
@@ -256,29 +281,27 @@ impl Ledger {
                 records.remove(&old);
             }
         }
-        // Compact: rewrite the newest record of each kept key.
-        let tmp = dir.join(format!("{LEDGER_FILE}.tmp"));
-        {
-            let mut out = File::create(&tmp)?;
-            for id in &order {
-                if let Some(record) = records.get(id) {
-                    serde_json::to_writer(&mut out, record)?;
-                    out.write_all(b"\n")?;
-                }
-            }
-            out.sync_all()?;
-        }
-        fs::rename(&tmp, &path)?;
+        let (file, lengths) = write_compacted(dir, order.iter().filter_map(|id| records.get(id)))?;
+        fs::rename(dir.join(compacted_name()), dir.join(LEDGER_FILE))?;
         sync_dir(dir);
-        let file = OpenOptions::new().append(true).open(&path)?;
+        let file_bytes = lengths.iter().sum();
+        let mut entries = HashMap::with_capacity(order.len());
+        for (id, line_bytes) in order.iter().zip(lengths) {
+            if let Some(record) = records.remove(id) {
+                entries.insert(id.clone(), Entry { record, line_bytes });
+            }
+        }
         let epoch = fs::read_to_string(dir.join(EPOCH_FILE))
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
         Ok(Self {
             dir: dir.to_path_buf(),
-            file: Some(file),
-            records,
+            file,
+            file_bytes,
+            live_bytes: file_bytes,
+            torn: false,
+            records: entries,
             order,
             epoch,
             cap,
@@ -301,7 +324,7 @@ impl Ledger {
         }
         let tmp = self.dir.join(format!("{EPOCH_FILE}.tmp"));
         {
-            let mut out = File::create(&tmp)?;
+            let mut out = create_private(&tmp)?;
             out.write_all(epoch.to_string().as_bytes())?;
             out.sync_all()?;
         }
@@ -313,31 +336,121 @@ impl Ledger {
 
     /// The newest record of `id`.
     pub fn get(&self, id: &str) -> Option<&Record> {
-        self.records.get(id)
+        self.records.get(id).map(|entry| &entry.record)
     }
 
     /// Appends `record` durably (written and synced before returning).
     pub fn put(&mut self, record: Record) -> std::io::Result<()> {
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("ledger closed"))?;
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
-        file.write_all(&line)?;
-        file.sync_data()?;
-        if !self.records.contains_key(&record.id) {
-            self.order.push_back(record.id.clone());
+        self.append(&line)?;
+        let line_bytes = line.len() as u64;
+        self.file_bytes += line_bytes;
+        self.live_bytes += line_bytes;
+        let id = record.id.clone();
+        match self
+            .records
+            .insert(id.clone(), Entry { record, line_bytes })
+        {
+            Some(old) => self.live_bytes -= old.line_bytes,
+            None => self.order.push_back(id),
         }
-        self.records.insert(record.id.clone(), record);
-        // The file is compacted on the next load; memory stays bounded now.
         while self.order.len() > self.cap {
             if let Some(old) = self.order.pop_front() {
-                self.records.remove(&old);
+                if let Some(old) = self.records.remove(&old) {
+                    self.live_bytes -= old.line_bytes;
+                }
+            }
+        }
+        if self.file_bytes
+            > self
+                .live_bytes
+                .saturating_mul(2)
+                .saturating_add(COMPACT_SLACK)
+        {
+            // The record is stored either way.
+            if let Err(error) = self.compact() {
+                tracing::warn!(%error, "exec ledger not compacted");
             }
         }
         Ok(())
     }
+
+    /// Writes and syncs one line. A failure (a full disk) leaves nothing of
+    /// it behind that the next line could be glued to.
+    fn append(&mut self, line: &[u8]) -> std::io::Result<()> {
+        self.cut_torn_line()?;
+        self.torn = true;
+        let written = self
+            .file
+            .seek(SeekFrom::Start(self.file_bytes))
+            .and_then(|_| self.file.write_all(line))
+            .and_then(|()| self.file.sync_data());
+        if written.is_err() {
+            // Retried before the next line if it fails now.
+            let _ = self.cut_torn_line();
+        } else {
+            self.torn = false;
+        }
+        written
+    }
+
+    fn cut_torn_line(&mut self) -> std::io::Result<()> {
+        if self.torn {
+            self.file.set_len(self.file_bytes)?;
+            self.torn = false;
+        }
+        Ok(())
+    }
+
+    /// Rewrites the file with the newest record of each kept key.
+    fn compact(&mut self) -> std::io::Result<()> {
+        let kept = self.order.iter().filter_map(|id| self.records.get(id));
+        let (file, lengths) = write_compacted(&self.dir, kept.map(|entry| &entry.record))?;
+        fs::rename(self.dir.join(compacted_name()), self.dir.join(LEDGER_FILE))?;
+        sync_dir(&self.dir);
+        self.file = file;
+        self.torn = false;
+        self.file_bytes = lengths.iter().sum();
+        self.live_bytes = self.file_bytes;
+        Ok(())
+    }
+}
+
+fn compacted_name() -> String {
+    format!("{LEDGER_FILE}.tmp")
+}
+
+/// Writes `records` to the file that is about to replace the ledger, one line
+/// each: the open file and the length of every line.
+fn write_compacted<'a>(
+    dir: &Path,
+    records: impl Iterator<Item = &'a Record>,
+) -> std::io::Result<(File, Vec<u64>)> {
+    let mut out = std::io::BufWriter::new(create_private(&dir.join(compacted_name()))?);
+    let mut lengths = Vec::new();
+    for record in records {
+        let mut line = serde_json::to_vec(record)?;
+        line.push(b'\n');
+        out.write_all(&line)?;
+        lengths.push(line.len() as u64);
+    }
+    let file = out.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    Ok((file, lengths))
+}
+
+/// Creates or empties a file only its owner can read.
+fn create_private(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(path)?;
+    // One left behind by an older version keeps its mode otherwise.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(file)
 }
 
 fn sync_dir(dir: &Path) {
@@ -446,5 +559,77 @@ mod tests {
         assert!(ledger.get("k4").is_some());
         let text = fs::read_to_string(dir.path().join(LEDGER_FILE)).unwrap();
         assert_eq!(text.lines().count(), 8);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stored_output_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |name: &str| {
+            let meta = fs::metadata(dir.path().join(name)).unwrap();
+            meta.permissions().mode() & 0o777
+        };
+        // Written by an older version.
+        let old = dir.path().join(LEDGER_FILE);
+        fs::write(&old, b"").unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        ledger.put(started("a")).unwrap();
+        ledger.advance(1).unwrap();
+        assert_eq!(mode(LEDGER_FILE), 0o600);
+        assert_eq!(mode(EPOCH_FILE), 0o600);
+    }
+
+    #[test]
+    fn records_after_a_line_that_is_not_text_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = b"\xff\xfe torn\n".to_vec();
+        serde_json::to_writer(&mut bytes, &started("a")).unwrap();
+        bytes.push(b'\n');
+        fs::write(dir.path().join(LEDGER_FILE), bytes).unwrap();
+        let ledger = Ledger::open(dir.path()).unwrap();
+        assert_eq!(ledger.get("a").unwrap().state, "lost");
+    }
+
+    #[test]
+    fn the_file_stays_bounded_while_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ledger = Ledger::open_with_cap(dir.path(), 4).unwrap();
+        let output = vec![b'x'; TAIL_BYTES as usize];
+        for i in 0..200 {
+            let mut r = started(&format!("k{i}"));
+            r.state = "exited".into();
+            r.tail = vec![tail_chunk(0, super::super::ring::OutKind::Stdout, &output)];
+            ledger.put(r).unwrap();
+        }
+        let size = fs::metadata(dir.path().join(LEDGER_FILE)).unwrap().len();
+        assert!(size < 8 * 1024 * 1024, "{size} bytes for 4 keys");
+        drop(ledger);
+        let ledger = Ledger::open_with_cap(dir.path(), 4).unwrap();
+        assert!(ledger.get("k195").is_none());
+        for key in ["k196", "k199"] {
+            assert_eq!(ledger.get(key).unwrap().tail.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_append_does_not_spoil_the_next_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LEDGER_FILE);
+        let mut ledger = Ledger::open(dir.path()).unwrap();
+        ledger.put(started("a")).unwrap();
+        // Every write fails, and part of a line got through.
+        ledger.file = File::open(&path).unwrap();
+        assert!(ledger.put(started("b")).is_err());
+        let mut torn = OpenOptions::new().append(true).open(&path).unwrap();
+        torn.write_all(b"{\"id\":\"b\",\"sta").unwrap();
+        ledger.file = OpenOptions::new().write(true).open(&path).unwrap();
+        ledger.put(started("c")).unwrap();
+        drop(ledger);
+        let ledger = Ledger::open(dir.path()).unwrap();
+        assert!(ledger.get("a").is_some());
+        assert!(ledger.get("b").is_none());
+        assert!(ledger.get("c").is_some());
     }
 }

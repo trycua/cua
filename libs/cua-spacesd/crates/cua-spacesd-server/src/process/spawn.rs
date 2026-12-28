@@ -359,6 +359,9 @@ pub fn spawn_pty(spec: &SpawnSpec) -> io::Result<Spawned> {
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
     set_cloexec(&master)?;
     set_cloexec(&slave)?;
+    // Before the child exists: failing after that would leave it running with
+    // nothing to manage or reap it.
+    let master = PtyMaster::new(master)?;
 
     let mut command = base_command(spec);
     command
@@ -376,7 +379,6 @@ pub fn spawn_pty(spec: &SpawnSpec) -> io::Result<Spawned> {
     // keeps the terminal open and the master sees EOF when the child exits.
     drop(command);
     let pid = child.id().unwrap_or(0);
-    let master = PtyMaster::new(master)?;
     Ok(Spawned {
         child,
         pid,

@@ -271,27 +271,132 @@ impl std::fmt::Debug for Captioner {
     }
 }
 
+/// Where the captioning key comes from. Never the command line itself: other
+/// users of the computer can read a running command's arguments, and the
+/// shell keeps them in its history.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct KeyArgs {
+    /// Read the captioning provider's API key from this file (default: the
+    /// `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` environment variable).
+    #[arg(long, value_name = "PATH", conflicts_with = "api_key_stdin")]
+    api_key_file: Option<PathBuf>,
+    /// Read the captioning provider's API key from the first line of stdin.
+    #[arg(long)]
+    api_key_stdin: bool,
+    /// Removed: refused with what to use instead.
+    #[arg(
+        short = 'k',
+        long,
+        hide = true,
+        num_args = 0..=1,
+        default_missing_value = "",
+        value_parser = |_: &str| Ok::<_, std::convert::Infallible>(ArgvKey)
+    )]
+    api_key: Option<ArgvKey>,
+}
+
+/// That a key was passed on the command line; the key itself is dropped, so
+/// nothing can print it.
+#[derive(Debug, Clone, Copy)]
+struct ArgvKey;
+
+fn key_env(provider: &str) -> &'static str {
+    if provider == "openai" {
+        "OPENAI_API_KEY"
+    } else {
+        "ANTHROPIC_API_KEY"
+    }
+}
+
+/// The largest key file read.
+const MAX_KEY_BYTES: u64 = 16 * 1024;
+
+impl KeyArgs {
+    /// Refuses the removed `--api-key <key>`.
+    pub fn refuse_argv(&self, provider: &str) -> Result<(), CuaError> {
+        match self.api_key {
+            None => Ok(()),
+            Some(ArgvKey) => Err(CuaError::InvalidArgument(format!(
+                "--api-key (-k) was removed: other users of this computer can read a command's \
+                 arguments. Set {}, or pass --api-key-file <PATH> or --api-key-stdin. Replace a \
+                 key you passed this way",
+                key_env(provider)
+            ))),
+        }
+    }
+
+    /// The key: the file or stdin when asked for, else the environment.
+    fn read(
+        &self,
+        provider: &str,
+        stdin: impl FnOnce() -> Result<String, CuaError>,
+        env: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<String, CuaError> {
+        self.refuse_argv(provider)?;
+        if let Some(path) = &self.api_key_file {
+            return only_key(&read_key_file(path)?, &path.display().to_string());
+        }
+        if self.api_key_stdin {
+            return only_key(&stdin()?, "stdin");
+        }
+        let var = key_env(provider);
+        env(var).filter(|k| !k.is_empty()).ok_or_else(|| {
+            CuaError::ProviderNotConfigured(format!(
+                "no {} API key; set {var}, or pass --api-key-file <PATH> or --api-key-stdin",
+                provider.to_uppercase()
+            ))
+        })
+    }
+}
+
+/// The text of key file `path`; warns when other users can read it.
+fn read_key_file(path: &Path) -> Result<String, CuaError> {
+    use std::io::Read as _;
+    let bad = |e: std::io::Error| {
+        CuaError::InvalidArgument(format!("--api-key-file {}: {e}", path.display()))
+    };
+    let file = std::fs::File::open(path).map_err(bad)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let meta = file.metadata().map_err(bad)?;
+        if meta.is_file() && meta.permissions().mode() & 0o044 != 0 {
+            eprintln!(
+                "warning: other users of this computer can read {}; chmod 600 it",
+                path.display()
+            );
+        }
+    }
+    let mut text = String::new();
+    file.take(MAX_KEY_BYTES)
+        .read_to_string(&mut text)
+        .map_err(bad)?;
+    Ok(text)
+}
+
+/// `text` as one key, without the whitespace around it. What is wrong never
+/// quotes the text.
+fn only_key(text: &str, source: &str) -> Result<String, CuaError> {
+    let key = text.trim();
+    if key.is_empty() {
+        return Err(CuaError::InvalidArgument(format!("no API key in {source}")));
+    }
+    if !key.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(CuaError::InvalidArgument(format!(
+            "{source} must hold only the API key"
+        )));
+    }
+    Ok(key.into())
+}
+
 impl Captioner {
     /// From flags and the environment.
-    pub fn resolve(
-        provider: &str,
-        model: Option<String>,
-        api_key: Option<String>,
-    ) -> Result<Self, CuaError> {
-        let env = if provider == "openai" {
-            "OPENAI_API_KEY"
-        } else {
-            "ANTHROPIC_API_KEY"
-        };
-        let api_key = api_key
-            .or_else(|| std::env::var(env).ok())
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| {
-                CuaError::ProviderNotConfigured(format!(
-                    "no {} API key; set {env} or pass --api-key",
-                    provider.to_uppercase()
-                ))
-            })?;
+    pub fn resolve(provider: &str, model: Option<String>, key: &KeyArgs) -> Result<Self, CuaError> {
+        let api_key = key.read(
+            provider,
+            || crate::providers::read_secret("Captioning API key: "),
+            |var| std::env::var(var).ok(),
+        )?;
         let model = model.unwrap_or_else(|| {
             if provider == "openai" {
                 "gpt-4o-mini".into()
@@ -749,12 +854,9 @@ fn recording_viewer_url(mut viewer: url::Url, auth: &RecorderAuth) -> url::Url {
 }
 
 /// `cua skills record`.
-#[allow(clippy::too_many_arguments)]
 pub async fn cmd_record(
     viewer_url: String,
-    provider: String,
-    model: Option<String>,
-    api_key: Option<String>,
+    cap: Captioner,
     name: Option<String>,
     description: Option<String>,
     out: &mut dyn Write,
@@ -778,7 +880,6 @@ pub async fn cmd_record(
                 .into(),
         ));
     }
-    let cap = Captioner::resolve(&provider, model, api_key)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(internal)?;
@@ -851,6 +952,71 @@ pub async fn cmd_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cua skills record <flags>` as the key it would use.
+    fn key(flags: &[&str], stdin: &str, env: Option<&str>) -> Result<String, CuaError> {
+        #[derive(clap::Parser)]
+        struct P {
+            #[command(flatten)]
+            key: KeyArgs,
+        }
+        <P as clap::Parser>::parse_from([&["record"], flags].concat())
+            .key
+            .read(
+                "anthropic",
+                || Ok(stdin.into()),
+                |var| {
+                    assert_eq!(var, "ANTHROPIC_API_KEY");
+                    env.map(str::to_string)
+                },
+            )
+    }
+
+    #[test]
+    fn the_captioning_key_comes_from_a_file_stdin_or_the_environment() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        let file = ["--api-key-file", path.to_str().unwrap()];
+        std::fs::write(&path, "  sk-file\r\n").unwrap();
+        assert_eq!(key(&file, "", Some("sk-env")).unwrap(), "sk-file");
+        assert_eq!(
+            key(&["--api-key-stdin"], "sk-stdin\n", Some("sk-env")).unwrap(),
+            "sk-stdin"
+        );
+        assert_eq!(key(&[], "sk-stdin", Some("sk-env")).unwrap(), "sk-env");
+        assert_eq!(key_env("openai"), "OPENAI_API_KEY");
+
+        // An explicit source never falls back to the environment.
+        for text in ["", " \n", "sk-one\nsk-two\n", "KEY = sk-one"] {
+            std::fs::write(&path, text).unwrap();
+            let e = key(&file, "", Some("sk-env")).unwrap_err().to_string();
+            assert!(!e.contains("sk-"), "{e}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(key(&file, "", Some("sk-env")).is_err());
+        assert!(key(&["--api-key-stdin"], "", Some("sk-env")).is_err());
+        for env in [None, Some("")] {
+            let e = key(&[], "sk-stdin", env).unwrap_err();
+            assert!(matches!(e, CuaError::ProviderNotConfigured(_)), "{e:?}");
+            assert!(e.to_string().contains("--api-key-file"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_captioning_key_on_the_command_line_is_refused_and_never_repeated() {
+        for flags in [
+            &["--api-key", "sk-argv"][..],
+            &["--api-key=sk-argv"],
+            &["-k", "sk-argv"],
+            &["-ksk-argv"],
+            &["--api-key"],
+        ] {
+            let e = key(flags, "sk-stdin", Some("sk-env")).unwrap_err();
+            assert!(matches!(e, CuaError::InvalidArgument(_)), "{e:?}");
+            let e = e.to_string();
+            assert!(e.contains("--api-key-file") && !e.contains("sk-"), "{e}");
+        }
+    }
 
     #[test]
     fn front_matter() {

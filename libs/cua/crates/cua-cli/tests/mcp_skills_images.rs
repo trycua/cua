@@ -431,6 +431,43 @@ async fn skills_list_read_replay_delete_clean() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skills_record_takes_the_key_from_a_file_or_stdin_never_the_arguments() {
+    use tokio::io::AsyncWriteExt;
+    let mut h = Home::new();
+    // Without ffmpeg a recording stops right after its key was accepted.
+    h.set("PATH", "");
+    let record = ["skills", "record", "--viewer-url", "https://viewer.test/"];
+    let accepted = "ffmpeg is required";
+    for argv in [&["--api-key", "sk-argv"][..], &["-k", "sk-argv"]] {
+        for target in [&record[..], &["skills", "record", "--sandbox", "dev"]] {
+            let o = h.run(&[target, argv].concat()).await;
+            assert_eq!(o.code, 2, "{o:?}");
+            assert!(o.stderr.contains("--api-key-stdin"), "{o:?}");
+            assert!(!format!("{o:?}").contains("sk-argv"), "{o:?}");
+        }
+    }
+    let o = h.run(&record).await;
+    assert!(o.stderr.contains("no ANTHROPIC API key"), "{o:?}");
+
+    let path = h.dir.path().join("key");
+    std::fs::write(&path, "sk-file\n").unwrap();
+    let file = ["--api-key-file", path.to_str().unwrap()];
+    let o = h.run(&[&record[..], &file].concat()).await;
+    assert!(o.stderr.contains(accepted), "{o:?}");
+
+    let mut child = h.spawn(&[&record[..], &["--api-key-stdin"]].concat());
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"sk-stdin\n").await.unwrap();
+    drop(stdin);
+    let o = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains(accepted), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skills_record_receives_captions_and_writes_a_skill() {
     use futures_util::SinkExt;
     let llm = FakeHttp::start(|r| {

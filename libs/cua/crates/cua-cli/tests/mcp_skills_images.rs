@@ -544,7 +544,7 @@ async fn skills_record_receives_captions_and_writes_a_skill() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn trajectory_view_serves_the_zip_with_cors_then_stops() {
+async fn trajectory_view_serves_the_zip_to_the_hosted_viewer_then_stops() {
     let h = Home::new();
     let ts = chrono::Local::now().format("%Y%m%d-%H%M%S").to_string();
     let s = h.cua_home().join(format!("trajectories/box/{ts}/turn_001"));
@@ -566,15 +566,25 @@ async fn trajectory_view_serves_the_zip_with_cors_then_stops() {
         .run(&["traj", "view", "box", "--port", &port.to_string()])
         .await;
     o.ok();
+    let viewer = o
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Viewer:  "))
+        .expect("a viewer URL");
+    let viewer = reqwest::Url::parse(viewer).unwrap();
     assert!(
-        o.stdout
-            .contains("https://cua.ai/trajectory-viewer?zip=http%3A%2F%2Flocalhost%3A"),
-        "{o:?}"
+        viewer
+            .as_str()
+            .starts_with("https://cua.ai/trajectory-viewer?")
     );
-    let url = format!("http://127.0.0.1:{port}/{ts}.zip");
+    let (_, url) = viewer.query_pairs().find(|(k, _)| k == "zip").unwrap();
+    let bare = format!("http://127.0.0.1:{port}/{ts}.zip");
+    assert!(url.starts_with(&format!("{bare}?token=")), "{url}");
+    let http = reqwest::Client::new();
+    let get = |url: &str, origin: &str| http.get(url).header("Origin", origin).send();
     let mut resp = None;
     for _ in 0..50 {
-        if let Ok(r) = reqwest::get(&url).await {
+        if let Ok(r) = get(&url, "https://cua.ai").await {
             resp = Some(r);
             break;
         }
@@ -582,18 +592,25 @@ async fn trajectory_view_serves_the_zip_with_cors_then_stops() {
     }
     let r = resp.expect("file server up");
     assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()["access-control-allow-origin"], "*");
+    assert_eq!(r.headers()["access-control-allow-origin"], "https://cua.ai");
     assert!(r.bytes().await.unwrap().starts_with(b"PK\x03\x04"));
-    let r = reqwest::get(format!("http://127.0.0.1:{port}/../../etc/passwd"))
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 404);
+    let r = get(&bare, "https://cua.ai").await.unwrap();
+    assert_eq!(r.status(), 401, "no token");
+    let r = get(&url, "https://evil.example").await.unwrap();
+    assert_eq!(r.status(), 403, "another site");
+    assert!(!r.headers().contains_key("access-control-allow-origin"));
+    // Nothing else in the directory is served, even with the token.
+    let other = url.replace(
+        &format!("{ts}.zip"),
+        &format!("{ts}/turn_001/turn_001_agent_response.json"),
+    );
+    assert_eq!(get(&other, "https://cua.ai").await.unwrap().status(), 404);
     let o = h.run(&["trajectory", "stop"]).await;
     o.ok();
     assert!(o.stderr.contains("Stopped file server"), "{o:?}");
     let mut down = false;
     for _ in 0..50 {
-        if reqwest::get(&url).await.is_err() {
+        if reqwest::get(&*url).await.is_err() {
             down = true;
             break;
         }

@@ -161,10 +161,10 @@ fn tailnet_login_with(candidates: &[&str]) -> Option<String> {
         ) else {
             continue;
         };
-        if out.status.success() {
-            if let Some(login) = self_login(&String::from_utf8_lossy(&out.stdout)) {
-                return Some(login);
-            }
+        if out.status.success()
+            && let Some(login) = self_login(&String::from_utf8_lossy(&out.stdout))
+        {
+            return Some(login);
         }
     }
     None

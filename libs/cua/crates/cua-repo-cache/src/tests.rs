@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use crate::{Config, EVICTION_GRACE, Outcome, Reason, RepoCache, RepoUrl, shim, store};
 
@@ -208,30 +209,96 @@ async fn the_cache_stays_within_its_cap_under_churn_and_drops_the_least_recently
     assert!(c.entries().len() < 8);
 }
 
+/// A clone is measured against the cap while it runs, and its finished size
+/// is measured again before it is kept. Polling every millisecond stops
+/// these test clones while they run; polling once an hour lets each finish
+/// first. Both must decide the same way, or the result depends on how fast
+/// git is.
+const POLLS: [Duration; 2] = [Duration::from_millis(1), Duration::from_secs(3600)];
+
+/// Marks every mirror as last used before the eviction grace period.
+fn age_all(c: &RepoCache, root: &Path) {
+    for mut e in c.entries() {
+        e.used_ms = store::now_ms() - EVICTION_GRACE.as_millis() as u64 * 2;
+        store::publish(root, &e, false).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn nothing_is_taken_in_while_the_cache_is_full_of_recently_used_mirrors() {
-    let (_t, src, root) = dirs();
-    let a = source(&src, "a", 2, 100);
-    let b = source(&src, "b", 2, 100);
-    let c = cache(&root, Some(300 * 1024));
-    assert!(matches!(c.ensure(&a).await, Outcome::Filled { .. }));
-    // `a` was just used: it is not evicted for `b`, and `b` is not taken.
-    assert_eq!(c.ensure(&b).await, Outcome::Skipped(Reason::CacheFull));
-    assert_eq!(c.entries().len(), 1);
-    assert!(std::fs::read_dir(store::tmp_dir(&root)).map_or(true, |mut d| d.next().is_none()));
+    for poll in POLLS {
+        let (_t, src, root) = dirs();
+        let a = source(&src, "a", 2, 100);
+        let b = source(&src, "b", 2, 100);
+        let c = cache(&root, Some(300 * 1024)).polling_every(poll);
+        assert!(matches!(c.ensure(&a).await, Outcome::Filled { .. }));
+        // `a` was just used: it is not evicted for `b`, and `b` is not taken.
+        assert_eq!(
+            c.ensure(&b).await,
+            Outcome::Skipped(Reason::CacheFull),
+            "poll {poll:?}"
+        );
+        assert_eq!(c.entries().len(), 1);
+        assert_eq!(c.entries()[0].key, a.key);
+        assert!(std::fs::read_dir(store::tmp_dir(&root)).map_or(true, |mut d| d.next().is_none()));
+    }
+}
+
+#[tokio::test]
+async fn an_idle_mirror_is_evicted_to_take_in_a_new_one_however_long_the_clone_runs() {
+    for poll in POLLS {
+        let (_t, src, root) = dirs();
+        let a = source(&src, "a", 2, 100);
+        let b = source(&src, "b", 2, 100);
+        let c = cache(&root, Some(300 * 1024)).polling_every(poll);
+        assert!(matches!(c.ensure(&a).await, Outcome::Filled { .. }));
+        // `a` and `b` do not fit together; `a` was last used long ago.
+        age_all(&c, &root);
+        let out = c.ensure(&b).await;
+        assert!(
+            matches!(out, Outcome::Filled { .. }),
+            "poll {poll:?}: {out:?}"
+        );
+        let held: Vec<String> = c.entries().into_iter().map(|e| e.key).collect();
+        assert_eq!(held, vec![b.key.clone()], "poll {poll:?}");
+        assert!(!store::mirror_dir(&root, &a.key).exists());
+    }
+}
+
+#[tokio::test]
+async fn an_idle_mirror_is_kept_when_the_new_repository_does_not_fit_anyway() {
+    for poll in POLLS {
+        let (_t, src, root) = dirs();
+        let a = source(&src, "a", 2, 16);
+        let b = source(&src, "b", 3, 200);
+        let c = cache(&root, Some(300 * 1024)).polling_every(poll);
+        assert!(matches!(c.ensure(&a).await, Outcome::Filled { .. }));
+        age_all(&c, &root);
+        // `b` is bigger than the whole cache: evicting `a` would not help.
+        assert_eq!(
+            c.ensure(&b).await,
+            Outcome::Skipped(Reason::TooBig),
+            "poll {poll:?}"
+        );
+        let held: Vec<String> = c.entries().into_iter().map(|e| e.key).collect();
+        assert_eq!(held, vec![a.key.clone()], "poll {poll:?}");
+    }
 }
 
 #[tokio::test]
 async fn a_repository_bigger_than_the_cache_is_not_cached() {
-    let (_t, src, root) = dirs();
-    let a = source(&src, "a", 3, 200);
-    let c = cache(&root, Some(100 * 1024));
-    assert!(matches!(
-        c.ensure(&a).await,
-        Outcome::Skipped(Reason::TooBig | Reason::CacheFull)
-    ));
-    assert!(c.entries().is_empty());
-    assert!(store::dir_size(&root.join("tmp")) == 0);
+    for poll in POLLS {
+        let (_t, src, root) = dirs();
+        let a = source(&src, "a", 3, 200);
+        let c = cache(&root, Some(100 * 1024)).polling_every(poll);
+        assert_eq!(
+            c.ensure(&a).await,
+            Outcome::Skipped(Reason::TooBig),
+            "poll {poll:?}"
+        );
+        assert!(c.entries().is_empty());
+        assert!(store::dir_size(&root.join("tmp")) == 0);
+    }
 }
 
 #[tokio::test]

@@ -177,11 +177,14 @@ pub struct RepoCache {
 pub(crate) struct Policy {
     pub allow: &'static str,
     pub check_host: bool,
+    /// How often a running clone or fetch is measured against the cap.
+    pub poll: Duration,
 }
 
 pub(crate) const STRICT: Policy = Policy {
     allow: "https",
     check_host: true,
+    poll: Duration::from_millis(400),
 };
 
 pub(crate) struct State {
@@ -218,7 +221,16 @@ impl RepoCache {
         self.policy = Policy {
             allow: "file,https",
             check_host: false,
+            ..self.policy
         };
+        self
+    }
+
+    /// Unit tests measure a running clone as often as they need to reach
+    /// either side of a race.
+    #[cfg(all(test, unix))]
+    pub(crate) fn polling_every(mut self, poll: Duration) -> Self {
+        self.policy.poll = poll;
         self
     }
 

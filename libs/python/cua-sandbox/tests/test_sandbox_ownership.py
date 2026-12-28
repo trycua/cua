@@ -318,6 +318,8 @@ async def test_tart_clones_to_a_temporary_name_and_deletes_an_ephemeral_vm(tart_
     runtime = TartRuntime()
     info = await runtime.start(IMAGE, "dev", ephemeral=True)
     assert (info.host, info.vnc_port, info.vnc_password) == ("192.168.64.2", 61777, "secret")
+    # The SSH host key is pinned next to the VM's record, and goes with the VM.
+    assert info.ssh_host_key_file == str(tart_host.vms / "dev" / tart.HOST_KEY_FILE)
     [[_, _, temp]] = tart_host.calls("clone")
     assert tart_host.calls("rename") == [["rename", temp, "dev"]]
     assert tart_host.calls("delete") == []

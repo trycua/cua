@@ -45,6 +45,8 @@ class RuntimeInfo:
     ssh_username: Optional[str] = None
     ssh_password: Optional[str] = None
     ssh_key_filename: Optional[str] = None
+    # Where this VM's SSH host key is pinned on the first connection.
+    ssh_host_key_file: Optional[str] = None
     vnc_host: Optional[str] = None  # VNC host (if different from host, e.g. localhost for Tart)
     vnc_password: Optional[str] = None
     grpc_port: Optional[int] = (

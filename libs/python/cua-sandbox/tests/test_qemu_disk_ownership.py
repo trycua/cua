@@ -89,6 +89,7 @@ def launches(monkeypatch, tmp_path):
     monkeypatch.setattr(build, "session_overlay_path", lambda name: tmp_path / "ovl" / f"{name}.q")
     monkeypatch.setattr(build, "user_image_path", lambda *a: tmp_path / "user.qcow2")
     (tmp_path / "user.qcow2").write_bytes(b"user layer")
+    (tmp_path / "user.json").write_text("{}")
     return calls
 
 

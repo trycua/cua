@@ -7,6 +7,10 @@ Follows the docker-android pattern:
   4. Waits for `sys.boot_completed == 1` via ADB
   5. Supports APK installation via ADB
 
+An AVD belongs to Cua only when its directory holds the ownership record that
+:meth:`AndroidEmulatorRuntime.start` writes. No other AVD is ever wiped or
+overwritten, nor is one that a saved or running sandbox still uses.
+
 On Apple Silicon Macs, uses ARM64 system images with HVF acceleration.
 On x86_64 hosts, uses x86_64 system images with KVM/HAXM.
 """
@@ -14,6 +18,7 @@ On x86_64 hosts, uses x86_64 system images with KVM/HAXM.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import platform as _plat
@@ -26,8 +31,15 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
 
-from cua_sandbox._emulator_discovery import EmulatorEndpoint, find_endpoint
-from cua_sandbox._paths import cua_home
+from cua_sandbox import sandbox_state
+from cua_sandbox._atomic import atomic_file
+from cua_sandbox._emulator_discovery import (
+    EmulatorEndpoint,
+    find_endpoint,
+    running_avds,
+)
+from cua_sandbox._names import validate_sandbox_name
+from cua_sandbox._paths import cua_home, home_tag
 from cua_sandbox.image import Image
 from cua_sandbox.runtime._twa_manifest import (
     BUBBLEWRAP_VERSION,
@@ -271,14 +283,85 @@ def _avd_on_console(adb: str, console_port: int) -> Optional[str]:
     return lines[0]
 
 
+#: The ownership record in the directory of each AVD this runtime creates.
+OWNER_FILE = ".cua-sandbox.json"
+
+
+def _avd_dir(name: str) -> Path:
+    return _AVD_HOME / f"{validate_sandbox_name(name)}.avd"
+
+
+def _same_path(a: str | Path, b: str | Path) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _owns_avd(name: str) -> bool:
+    """Whether this cua home created the AVD ``name``.
+
+    The emulator opens the directory that ``<name>.ini`` names, so that has to
+    be the one with the record.
+    """
+    directory = _avd_dir(name)
+    if directory.is_symlink():
+        return False
+    try:
+        record = json.loads((directory / OWNER_FILE).read_text())
+        ini = directory.with_suffix(".ini").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return False
+    paths = [line[5:].strip() for line in ini.splitlines() if line.startswith("path=")]
+    return (
+        isinstance(record, dict)
+        and (record.get("name"), record.get("home")) == (name, home_tag())
+        and len(paths) == 1
+        and _same_path(paths[0], directory)
+    )
+
+
+def _claim_avd(name: str) -> None:
+    """Record that this cua home has just created the AVD ``name``."""
+    with atomic_file(_avd_dir(name) / OWNER_FILE) as record:
+        record.write_text(json.dumps({"name": name, "home": home_tag()}))
+    if not _owns_avd(name):
+        raise RuntimeError(f"avdmanager did not create the AVD {name!r} in {_AVD_HOME}")
+
+
+def _reusable_avd(name: str, env: dict) -> bool:
+    """Whether there is an AVD ``name`` to wipe and use again; False when the
+    name is free.
+
+    Raises ``RuntimeError`` when the name is taken: by an AVD that cua did not
+    create, or by a sandbox that still exists.
+    """
+    directory = _avd_dir(name)
+    if sandbox_state._state_path(name).exists():
+        raise RuntimeError(
+            f"A sandbox named {name!r} already exists; delete it first with "
+            f"Sandbox.delete({name!r}), or use another name"
+        )
+    if not any(os.path.lexists(p) for p in (directory, directory.with_suffix(".ini"))):
+        return False
+    if not _owns_avd(name):
+        raise RuntimeError(
+            f"An Android virtual device named {name!r} already exists in {_AVD_HOME} and has no "
+            "record that cua created it (an older cua kept none), so it is not wiped; use another "
+            "name, or delete it yourself if you do not need it"
+        )
+    for console_port, running in running_avds(env).items():
+        if _same_path(running, directory) and _port_open("127.0.0.1", console_port):
+            raise RuntimeError(
+                f"The Android sandbox {name!r} is running (emulator-{console_port}); "
+                "stop it first, or use another name"
+            )
+    return True
+
+
 def _bubblewrap_bin(npm: str, env: dict) -> Path:
     """The pinned Bubblewrap CLI, installed under the cua home on first use.
 
     A ``bubblewrap`` found on PATH is not used: the manifest checks are written
     for the templates of one exact release.
     """
-    import json
-
     root = cua_home() / "bubblewrap" / BUBBLEWRAP_VERSION
     packages = root / "node_modules" / "@bubblewrap"
     ext = ".cmd" if _plat.system().lower() == "windows" else ""
@@ -350,6 +433,10 @@ class AndroidEmulatorRuntime(Runtime):
     docker-android pattern. Uses ADB for boot detection, APK install,
     and shell commands.
 
+    ``start()`` gives every sandbox an empty device. It wipes and reuses an AVD
+    that an earlier, deleted or ephemeral sandbox of the same name left behind,
+    and raises ``RuntimeError`` when the name is taken by anything else.
+
     The emulator's gRPC service listens on loopback only and requires the token
     it generates at launch. ``grpc_port`` asks for a fixed port; by default the
     emulator picks a free one from console port + 3000 up.
@@ -384,8 +471,8 @@ class AndroidEmulatorRuntime(Runtime):
         self._sdk: Optional[Path] = None
 
     async def start(self, image: Image, name: str, **opts) -> RuntimeInfo:
+        validate_sandbox_name(name)
         self._sdk = _ensure_sdk()
-        self._avd_name = name
 
         # Resolve port lazily so callers don't need to pick one
         if self.adb_port is None:
@@ -410,8 +497,8 @@ class AndroidEmulatorRuntime(Runtime):
         env["ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL"] = "10"
 
         # Create AVD if it doesn't exist
-        avd_dir = _AVD_HOME / f"{name}.avd"
-        reused_avd = avd_dir.exists()
+        reused_avd = _reusable_avd(name, env)
+        self._avd_name = name
         if not reused_avd:
             logger.info(f"Creating AVD '{name}' with {package} ...")
             result = subprocess.run(
@@ -419,7 +506,7 @@ class AndroidEmulatorRuntime(Runtime):
                     avdmanager,
                     "create",
                     "avd",
-                    "--force",
+                    # No --force: that would overwrite an AVD created meanwhile.
                     "--name",
                     name,
                     "--abi",
@@ -437,6 +524,7 @@ class AndroidEmulatorRuntime(Runtime):
             )
             if result.returncode != 0:
                 raise RuntimeError(f"AVD creation failed: {result.stderr}\n{result.stdout}")
+            _claim_avd(name)
             logger.info(f"AVD '{name}' created.")
 
         # Start ADB server
@@ -1016,8 +1104,6 @@ class AndroidEmulatorRuntime(Runtime):
         """List known Android emulator sandboxes from state files, checking if alive."""
         import subprocess
 
-        from cua_sandbox import sandbox_state
-
         states = [s for s in sandbox_state.list_all() if s.get("runtime_type") == "androidemulator"]
         result = []
         for s in states:
@@ -1054,8 +1140,7 @@ class AndroidEmulatorRuntime(Runtime):
         await asyncio.to_thread(self._stop, name)
 
     def _stop(self, name: str) -> None:
-        from cua_sandbox import sandbox_state
-
+        validate_sandbox_name(name)
         sdk = self._sdk
         if self._avd_name == name and self.adb_port is not None:
             console_port = self.adb_port - 1
@@ -1095,6 +1180,10 @@ class AndroidEmulatorRuntime(Runtime):
             return
         if running != name:
             logger.info(f"{serial} now runs AVD '{running}'; '{name}' has already stopped")
+            return
+        directory = running_avds().get(console_port)
+        if directory is not None and not _same_path(directory, _avd_dir(name)):
+            logger.info(f"{serial} runs {directory}, not the AVD of sandbox '{name}'")
             return
         result = subprocess.run(
             [adb, "-s", serial, "emu", "kill"], capture_output=True, text=True, timeout=10

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.11](https://github.com/trycua/cua/compare/lume-v0.11.10...lume-v0.11.11) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** install only complete images and lock the image cache ([#10853](https://github.com/trycua/cua/issues/10853)) ([de572b2](https://github.com/trycua/cua/commit/de572b23db8158ef8af919acc9b10ca41dae1c05))
+
 ## [0.11.10](https://github.com/trycua/cua/compare/lume-v0.11.9...lume-v0.11.10) (2026-12-28)
 
 

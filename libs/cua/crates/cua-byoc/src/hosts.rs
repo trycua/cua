@@ -339,9 +339,11 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
          # container's root filesystem on the host so it survives stop and start;\n\
          # --host-uds=create lets the Space create Unix sockets there (its\n\
          # supervisord's); --allow-suid lets the Space user sudo.\n\
-         ( curl -fsSL https://gvisor.dev/archive.key | gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg \\\n\
-           && echo \"deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main\" > /etc/apt/sources.list.d/gvisor.list \\\n\
-           && apt-get update -qq && apt-get install -y -qq runsc && runsc install -- {runsc_args} && systemctl reload docker ) \\\n\
+         # It is the release cua pins, checked against its SHA-512.\n\
+         cat > /run/cua-install-gvisor.sh <<'GVISOR'\n\
+         {gvisor}\
+         GVISOR\n\
+         ( sh /run/cua-install-gvisor.sh && runsc install -- {runsc_args} && systemctl reload docker ) \\\n\
            || {{ echo 'cua: gVisor could not be installed; refusing to run Spaces on runc (shared host)'; exit 1; }}\n\
          export CUA_REQUIRE_GVISOR=1\n\
          {install}\
@@ -356,6 +358,7 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
          {idle}\
          {prepull}\
          echo 'cua: host ready'\n",
+        gvisor = cua_vmm::container::gvisor::install_release_script(),
         runsc_args = RUNSC_ARGS,
         hostnet = if cua_vmm::network::Mode::from_env() == cua_vmm::network::Mode::Secure {
             crate::hostnet::install_snippet(&crate::hostnet::HostNet {
@@ -1461,6 +1464,23 @@ mod tests {
             "{ud}"
         );
         assert!(ud.contains("runsc install"), "gVisor for containers");
+        // The pinned, checked release, whole, before it is registered.
+        let gvisor = cua_vmm::container::gvisor::install_release_script();
+        let at = ud
+            .find(&format!("<<'GVISOR'\n{gvisor}GVISOR\n"))
+            .expect("the pinned gVisor install");
+        let run = ud
+            .find("( sh /run/cua-install-gvisor.sh && runsc install")
+            .unwrap();
+        assert!(at < run);
+        assert!(!ud.contains("gvisor.dev/archive.key") && !ud.contains("releases release main"));
+        // EC2 takes at most 16 KiB of user data, the network rules included.
+        let hostnet = crate::hostnet::install_snippet(&crate::hostnet::HostNet {
+            provider: "aws",
+            extra_cidrs: &[],
+        });
+        let most = ud.len() + hostnet.len();
+        assert!(most < 16 * 1024, "{most} bytes");
         // J-E6: the container root filesystem must outlive stop and start,
         // so runsc is not left on its (sandbox-lifetime) default overlay.
         assert!(

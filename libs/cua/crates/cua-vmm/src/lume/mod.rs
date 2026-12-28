@@ -192,10 +192,6 @@ fn macos_mount_shares(mounts: &[crate::Mount]) -> Result<Vec<SharedDir>> {
     Ok(out)
 }
 
-/// Official installer (same one the docs and the Python SDK point to).
-pub const INSTALL_URL: &str =
-    "https://raw.githubusercontent.com/trycua/cua/main/libs/lume/scripts/install.sh";
-
 /// Configuration for [`LumeRuntime`].
 #[derive(Clone, Debug)]
 pub struct LumeConfig {
@@ -210,8 +206,6 @@ pub struct LumeConfig {
     pub url: String,
     /// Start `lume serve` when the API is unreachable.
     pub spawn_serve: bool,
-    /// Run the official installer when the `lume` binary is missing.
-    pub allow_install: bool,
     /// State for Linux disk conversions and seeds (default `~/.cua/vmm/lume`).
     pub root: PathBuf,
     /// How long to wait for a booted VM to report an IP.
@@ -232,7 +226,6 @@ impl Default for LumeConfig {
                 std::env::var("LUME_API").ok().as_deref(),
             )),
             spawn_serve: true,
-            allow_install: false,
             root: default_root(),
             ip_timeout: Duration::from_secs(300),
             pull_timeout: Duration::from_secs(3600),
@@ -1326,45 +1319,12 @@ impl LumeRuntime {
             Some(b) => b,
             // Nothing to ask: the pinned, signed Lume, into cua's own dir.
             None if source.allows_builtin() => builtin::ensure().await?,
-            None if source == builtin::LumeSource::System && !self.cfg.allow_install => {
+            // `runtime.lume = system` downloads nothing.
+            None => {
                 return Err(VmmError::missing(
                     "Lume",
                     "macOS Spaces are set to use this Mac's own Lume, and it is not installed. \
                      Choose Built-in for macOS VMs in Settings (or `cua config set runtime.lume builtin`)",
-                ));
-            }
-            // The official installer is Stable's (`lume`, its LaunchAgent and
-            // port): Local never runs it over a Stable install.
-            None if self.cfg.allow_install && !self.cfg.channel.is_local() => {
-                install_lume().await?;
-                if self.client.reachable().await {
-                    return Ok(()); // installer's LaunchAgent started it
-                }
-                self.bin().ok_or_else(|| {
-                    VmmError::missing(
-                        self.cfg.channel.lume_bin_name(),
-                        format!(
-                            "installer finished but `{}` is not on PATH",
-                            self.cfg.channel.lume_bin_name()
-                        ),
-                    )
-                })?
-            }
-            None if self.cfg.channel.is_local() => {
-                return Err(VmmError::missing(
-                    self.cfg.channel.lume_bin_name(),
-                    format!(
-                        "install it with Lume's install-local.sh, or let cua use its built-in Lume (`cua config set runtime.lume builtin`); `{}` is not on PATH",
-                        self.cfg.channel.lume_bin_name()
-                    ),
-                ));
-            }
-            None => {
-                return Err(VmmError::missing(
-                    "lume",
-                    format!(
-                        "install it with `/bin/bash -c \"$(curl -fsSL {INSTALL_URL})\"` or enable allow_install to let cua do it"
-                    ),
                 ));
             }
         };
@@ -2994,39 +2954,6 @@ fn map_status(s: &str) -> Status {
     }
 }
 
-/// Run the official Lume installer (explicit opt-in only).
-pub async fn install_lume() -> Result<()> {
-    let curl = host::which("curl")
-        .ok_or_else(|| VmmError::missing("curl", "needed to download the Lume installer"))?;
-    let script = host::run(curl, &["-fsSL", INSTALL_URL]).await?;
-    tracing::info!("running the Lume installer");
-    let out = crate::exec::run_with_stdin(
-        "/bin/bash",
-        &["-s".into()],
-        Some(script.as_bytes()),
-        Some(Duration::from_secs(600)),
-    )
-    .await?;
-    out.check("lume installer")?;
-    // The installer's LaunchAgent logs to /tmp; record that cua installed
-    // it, so `cua cache prune` caps those logs (a user's own install is
-    // left alone).
-    let marker = lume_installed_marker();
-    if let Some(d) = marker.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    let _ = std::fs::write(&marker, host::now_secs().to_string());
-    Ok(())
-}
-
-/// Marker file: this cua home installed Lume ([`install_lume`]).
-pub fn lume_installed_marker() -> PathBuf {
-    host::cua_home()
-        .join("vmm")
-        .join("lume")
-        .join("installed-by-cua")
-}
-
 /// Logs the Lume installer's LaunchAgent writes (`lume serve` as a daemon).
 pub fn lume_daemon_logs() -> [PathBuf; 2] {
     let dir = host::home_dir().join("Library/Logs/lume");
@@ -4541,6 +4468,29 @@ mod tests {
     }
 
     use super::*;
+
+    /// The built-in Lume ([`builtin::ensure`]: pinned, checksum and signer
+    /// checked) is the only Lume cua installs: nothing here fetches a script
+    /// or feeds one to a shell.
+    #[test]
+    fn no_lume_install_runs_a_downloaded_script() {
+        for (name, src) in [
+            ("mod.rs", include_str!("mod.rs")),
+            ("builtin.rs", include_str!("builtin.rs")),
+        ] {
+            let code = src.split("\nmod tests {").next().unwrap();
+            for bad in [
+                "install.sh",
+                "raw.githubusercontent.com",
+                "\"/bin/bash\"",
+                "which(\"curl\")",
+            ] {
+                assert!(!code.contains(bad), "{name} has {bad}");
+            }
+        }
+        assert!(builtin::URL.contains(&format!("/lume-v{}/", builtin::VERSION)));
+        assert_eq!(builtin::SHA256.len(), 64);
+    }
 
     fn runtime_for(channel: CuaChannel, url: &str) -> LumeRuntime {
         LumeRuntime::new(LumeConfig {

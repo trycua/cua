@@ -22,6 +22,7 @@ Usage::
 from __future__ import annotations
 
 import logging
+import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -488,7 +489,11 @@ class Image:
         return self._add_layer({"type": "winget_install", "packages": list(packages)})
 
     def apk_install(self, *apk_paths: str) -> Image:
-        """Install APK files via adb (Android only)."""
+        """Install APK files via adb (Android only).
+
+        URLs must be https. ``CUA_ALLOW_LOCALHOST_HTTP_APK=1`` also allows http
+        from a server on this machine.
+        """
         self._check_os("apk_install")
         return self._add_layer({"type": "apk_install", "packages": list(apk_paths)})
 
@@ -512,11 +517,16 @@ class Image:
         * ``"bubblewrap"`` — generates a Chrome Trusted Web Activity (TWA) APK.
           Requires Chrome on the device and a matching
           ``/.well-known/assetlinks.json`` on the server.  Shows a mandatory
-          "Running in Chrome" privacy disclosure on every launch.
+          "Running in Chrome" privacy disclosure on every launch.  Only the
+          local Android emulator runtime can build it; :meth:`to_cloud_init`
+          raises ``ValueError``.
 
         Args:
             manifest_url: Full URL to the PWA's ``manifest.json`` or
-                          ``manifest.webmanifest``.
+                          ``manifest.webmanifest``.  Must be https; http is
+                          accepted for a local development server only
+                          (``localhost``, ``127.0.0.1``, ``10.0.2.2``,
+                          ``10.0.3.2``).
                           Example: ``"http://10.0.2.2:3000/manifest.json"``
             package_name: Android package ID.  Defaults to a reversed-hostname
                           derivation (e.g. ``"com.example.app"``).
@@ -535,6 +545,9 @@ class Image:
         if builder not in ("pwa2apk", "bubblewrap"):
             raise ValueError(f"builder must be 'pwa2apk' or 'bubblewrap', got {builder!r}")
         self._check_os("pwa_install")
+        from cua_sandbox.runtime._twa_manifest import validate_manifest_url
+
+        validate_manifest_url(manifest_url)
         layer: dict = {"type": "pwa_install", "manifest_url": manifest_url, "builder": builder}
         if package_name:
             layer["package_name"] = package_name
@@ -605,7 +618,11 @@ class Image:
         return d
 
     def to_cloud_init(self) -> str:
-        """Generate a cloud-init user-data script from the image layers."""
+        """Generate a cloud-init user-data script from the image layers.
+
+        Raises ``ValueError`` for a ``pwa_install`` layer with an unsafe manifest
+        URL or with ``builder="bubblewrap"``.
+        """
         lines = ["#!/bin/bash", "set -e"]
         for k, v in self._env:
             lines.append(f"export {k}={v!r}")
@@ -635,23 +652,25 @@ class Image:
                 for apk in layer["packages"]:
                     lines.append(f"adb install {apk}")
             elif lt == "pwa_install":
+                from cua_sandbox.runtime._twa_manifest import validate_manifest_url
+
+                # Layers can also come from a deserialized image, so check again.
                 manifest_url = layer["manifest_url"]
+                validate_manifest_url(manifest_url)
                 builder = layer.get("builder", "pwa2apk")
-                if builder == "pwa2apk":
-                    lines.append(
-                        f"# pwa2apk: WebView APK (no Chrome dependency)\n"
-                        f"if [ ! -d /tmp/pwa2apk ]; then git clone https://github.com/trycua/pwa2apk.git /tmp/pwa2apk; fi\n"
-                        f"node /tmp/pwa2apk/src/cli.js '{manifest_url}' --output /tmp/pwa.apk\n"
-                        f"adb install /tmp/pwa.apk"
+                if builder != "pwa2apk":
+                    raise ValueError(
+                        f"cloud-init cannot build a PWA with builder={builder!r}: `bubblewrap "
+                        "init` would render the website's manifest into Gradle code without "
+                        "checking it. Use the local AndroidEmulatorRuntime, which validates "
+                        "the manifest first, or builder='pwa2apk'."
                     )
-                else:
-                    lines.append(
-                        f"# bubblewrap: Chrome TWA APK\n"
-                        f"npm install -g @bubblewrap/cli 2>/dev/null || true\n"
-                        f"_BWW_DIR=$(mktemp -d)\n"
-                        f"(cd \"$_BWW_DIR\" && bubblewrap init --manifest '{manifest_url}' --directory . --skipPwaValidation && bubblewrap build --skipSigning)\n"
-                        f'adb install "$_BWW_DIR/app-release-unsigned.apk"'
-                    )
+                lines.append(
+                    "# pwa2apk: WebView APK (no Chrome dependency)\n"
+                    "if [ ! -d /tmp/pwa2apk ]; then git clone https://github.com/trycua/pwa2apk.git /tmp/pwa2apk; fi\n"
+                    f"node /tmp/pwa2apk/src/cli.js {shlex.quote(manifest_url)} --output /tmp/pwa.apk\n"
+                    "adb install /tmp/pwa.apk"
+                )
             elif lt == "run":
                 lines.append(layer["command"])
         return "\n".join(lines) + "\n"

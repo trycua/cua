@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.46.13](https://github.com/trycua/cua/compare/cua-spaces-v0.46.12...cua-spaces-v0.46.13) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-image:** run WSL Windows installer QMP over stdio pipes and harden staging scripts ([#10763](https://github.com/trycua/cua/issues/10763)) ([019aa0e](https://github.com/trycua/cua/commit/019aa0ec02cd45c7ebe867a84e866cbf5d24fe05))
+* **cua-keyvault:** bind deliveries, grants, and rules to immutable 128-bit Space instance IDs ([#10740](https://github.com/trycua/cua/issues/10740)) ([2dc0fce](https://github.com/trycua/cua/commit/2dc0fce99d7f397f5ac985114099d7005a1e1776))
+* **cua-spaces-ext:** fail closed on missing or truncated persistent home saves ([#10753](https://github.com/trycua/cua/issues/10753)) ([71e9272](https://github.com/trycua/cua/commit/71e9272fc74d34f68bf9c882e30850bfd59256d2))
+* **cua-spacesd:** length-prefix signed file links and harden volume mountpoint resolution ([#10768](https://github.com/trycua/cua/issues/10768)) ([974f309](https://github.com/trycua/cua/commit/974f3093ee459fcf6bba8e5da343809e1d3c1f04))
+* **cua-vmm:** verify container and Lume VM ownership before lifecycle and exec operations ([#10755](https://github.com/trycua/cua/issues/10755)) ([67a2845](https://github.com/trycua/cua/commit/67a2845da1b10b919562180d633f4289f46b93a7))
+* **cua-volume:** fail closed on damaged oplogs, harden replica elections, and prevent join divergence ([#10782](https://github.com/trycua/cua/issues/10782)) ([011dd2d](https://github.com/trycua/cua/commit/011dd2d0a59b0ed57ec6528e09b7a2d9a97962cb))
+* **cua:** fail closed in QEMU layer collection and harden rootfs layer unpacking ([#10769](https://github.com/trycua/cua/issues/10769)) ([23a6f09](https://github.com/trycua/cua/commit/23a6f09ae6ff6b4d1f56a4ab13895a224d8d50f0))
+* **cua:** fail closed on relay seal pins and enforce network rules on build and checkpoint forks ([#10772](https://github.com/trycua/cua/issues/10772)) ([76b5581](https://github.com/trycua/cua/commit/76b558151b8f44807b061edb757b538a6e67a539))
+* **spaces-macos:** bundle cua 0.36.5 in Cua Spaces ([#10773](https://github.com/trycua/cua/issues/10773)) ([c44e4b1](https://github.com/trycua/cua/commit/c44e4b1c7dcc37dfabf24f6d3fed260ce8633085))
+
 ## [0.46.12](https://github.com/trycua/cua/compare/cua-spaces-v0.46.11...cua-spaces-v0.46.12) (2026-12-27)
 
 

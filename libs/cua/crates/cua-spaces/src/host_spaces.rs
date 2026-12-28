@@ -167,6 +167,27 @@ impl HostCaller {
         self.role == "owner"
     }
 
+    /// The account this caller's jobs are kept under ([`cua_cluster::NodeJobs`]
+    /// names them `<account>/<job>`), or a refusal when it may run none here
+    /// or is no such name: one with a `/` could name another account's jobs,
+    /// and `local` is the owner's on the machine itself.
+    fn jobs_account(&self) -> Result<&str> {
+        if !self.may_create() {
+            return Err(denied(
+                "only the owner and the accounts this machine is shared with (as editors) can run jobs on it",
+            ));
+        }
+        let account = self.account.as_str();
+        if account.trim().is_empty()
+            || account.len() > 128
+            || account.contains(|c: char| c == '/' || c.is_control())
+            || (account == "local" && !self.is_owner())
+        {
+            return Err(denied("this account cannot run jobs on this machine"));
+        }
+        Ok(account)
+    }
+
     /// Owner or editor: may create Spaces on the host.
     pub fn may_create(&self) -> bool {
         matches!(self.role.as_str(), "owner" | "shared")
@@ -185,7 +206,7 @@ impl HostCaller {
     }
 }
 
-fn denied(message: impl Into<String>) -> Error {
+pub(crate) fn denied(message: impl Into<String>) -> Error {
     Error::Relay(cua_host::Error::PermissionDenied(message.into()))
 }
 
@@ -196,8 +217,8 @@ fn denied(message: impl Into<String>) -> Error {
 /// registry: never what is only on this host (a checkpoint or another image
 /// Cua made or builds here, a disk or any other file, a private registry, an
 /// image id). What it names is then read and pinned as the public would read
-/// it ([`HostSpacesServer::pin_public`]).
-fn authorize_image(caller: &HostCaller, image: &str) -> Result<(String, String)> {
+/// it ([`pin_public`]).
+pub(crate) fn authorize_image(caller: &HostCaller, image: &str) -> Result<(String, String)> {
     let word = image.trim();
     if caller.is_owner() {
         return Ok(resolve_image(word));
@@ -266,7 +287,7 @@ fn authorize_image(caller: &HostCaller, image: &str) -> Result<(String, String)>
 
 /// The backend whose variant of an image a create on `kind` and `runtime`
 /// runs.
-fn image_backend(kind: Kind, runtime: &Runtime, macos: bool) -> cua_image::Backend {
+pub(crate) fn image_backend(kind: Kind, runtime: &Runtime, macos: bool) -> cua_image::Backend {
     use cua_image::Backend;
     match (kind, runtime) {
         (_, Runtime::Lume) => Backend::Lume,
@@ -284,6 +305,47 @@ fn image_backend(kind: Kind, runtime: &Runtime, macos: bool) -> cua_image::Backe
         (Kind::Vm, _) => Backend::Vm,
         _ => Backend::Local,
     }
+}
+
+/// `image` by content, as the public reads it: its registry answers with
+/// nobody's login and names the digest, or it is not used. The create then
+/// pulls that digest, also with nobody's login
+/// ([`SpaceCreate::public_image`]), so an editor never gets an image only the
+/// owner's logins can read, nor one that only this computer has. `registry`:
+/// where to read it (`None`: the public registries).
+pub(crate) async fn pin_public(
+    registry: Option<&dyn cua_image::ManifestSource>,
+    image: &str,
+    backend: cua_image::Backend,
+) -> Result<String> {
+    use cua_image::{Backend, ImageError};
+    let arch = std::env::consts::ARCH;
+    let anonymous = cua_image::RegistryCredentials::anonymous();
+    let read = async |backend: Backend| match registry {
+        Some(src) => cua_image::resolve::resolve_with(src, image, backend, arch).await,
+        None => {
+            cua_image::resolve::resolve_with_credentials(image, backend, arch, Some(&anonymous))
+                .await
+        }
+    };
+    let found = match read(backend).await {
+        // Pinned as what it is: the placement says what it offers.
+        Err(ImageError::UnsupportedVariant { .. }) if backend != Backend::Local => {
+            read(Backend::Local).await
+        }
+        r => r,
+    };
+    found
+        .and_then(|found| cua_image::public::pinned_with_tag(&found))
+        .map_err(|e| {
+            Error::host(
+                "host spaces",
+                format!(
+                    "cannot use {image}: {e}. An editor of this computer creates Spaces from \
+                     images anyone can pull"
+                ),
+            )
+        })
 }
 
 /// What a create may start from ([`HostSpacesServer::authorize_source`]).
@@ -930,6 +992,7 @@ impl HostSpacesServer {
                 let exec = crate::host_jobs::SpacesExecutor::local(self.spaces.clone())
                     .await
                     .with_peer_router(router)
+                    .with_registry(self.registry.clone())
                     .with_machine(machine, crate::host_jobs::dedicated(self.host()));
                 let mut cfg = cua_cluster::NodeConfig::detect(self.host_dir().join("jobs"));
                 cfg.boot_id = self.boot_id.clone();
@@ -976,6 +1039,7 @@ impl HostSpacesServer {
     /// The job runner for `caller`: the host must provide Spaces, and the
     /// caller may create them.
     pub async fn jobs_for(&self, caller: &HostCaller) -> Result<Arc<cua_cluster::NodeJobs>> {
+        caller.jobs_account()?;
         let policy = self.policy()?;
         if !policy.provide_spaces {
             return Err(Error::host(
@@ -983,13 +1047,7 @@ impl HostSpacesServer {
                 "this machine does not provide Spaces, so it runs no jobs (on it: `cua host config --provide-spaces on`)",
             ));
         }
-        if !caller.may_create() {
-            return Err(Error::Relay(cua_host::Error::PermissionDenied(
-                "only the owner and the accounts this machine is shared with (as editors) can run jobs on it"
-                    .into(),
-            )));
-        }
-        self.jobs().await
+        self.jobs_of(caller).await
     }
 
     /// The job runner for `caller` to look up or cancel its own jobs: the
@@ -997,13 +1055,192 @@ impl HostSpacesServer {
     /// work now (turning provide Spaces off drains the host: jobs already
     /// on it finish and their results are collected).
     pub async fn jobs_of(&self, caller: &HostCaller) -> Result<Arc<cua_cluster::NodeJobs>> {
-        if !caller.may_create() {
-            return Err(Error::Relay(cua_host::Error::PermissionDenied(
-                "only the owner and the accounts this machine is shared with (as editors) can run jobs on it"
-                    .into(),
-            )));
-        }
+        caller.jobs_account()?;
         self.jobs().await
+    }
+
+    /// `RunHostJobs`: the owner's jobs as they are; another account's as
+    /// [`crate::host_jobs::authorize_job`] allows them, within the limits the
+    /// owner set for the Spaces of others.
+    pub async fn run_jobs(
+        &self,
+        caller: &HostCaller,
+        req: pb::RunHostJobsRequest,
+    ) -> Result<pb::RunHostJobsResponse> {
+        let jobs = self
+            .jobs_for(caller)
+            .await
+            .map_err(|e| self.refuse(caller, "", e))?;
+        let acks = if caller.is_owner() {
+            jobs.run_batch_for(&caller.account, req.jobs, &req.scheduler)
+                .await
+        } else {
+            self.run_shared_jobs(&jobs, caller, req).await?
+        };
+        Ok(pb::RunHostJobsResponse {
+            acks,
+            node: self.node_status_for(caller).await,
+        })
+    }
+
+    async fn run_shared_jobs(
+        &self,
+        jobs: &Arc<cua_cluster::NodeJobs>,
+        caller: &HostCaller,
+        req: pb::RunHostJobsRequest,
+    ) -> Result<Vec<pb::HostJobAck>> {
+        let settings = self.policy()?.spaces_settings();
+        let mut refused = None;
+        let mut allowed = Vec::new();
+        // In the order they came: `None` is the next one the runner answers.
+        let answers: Vec<Option<pb::HostJobAck>> = req
+            .jobs
+            .iter()
+            .take(cua_cluster::model::MAX_BATCH)
+            .map(|spec| {
+                match crate::host_jobs::authorize_job(caller, spec, settings.max_run_minutes) {
+                    Ok(spec) => {
+                        allowed.push(spec);
+                        None
+                    }
+                    Err(e) => {
+                        let why = e.to_string();
+                        refused.get_or_insert(e);
+                        Some(
+                            cua_cluster::node::Ack::Rejected(why).to_pb(&spec.job_id, spec.attempt),
+                        )
+                    }
+                }
+            })
+            .collect();
+        if let Some(e) = refused {
+            // One line for a batch.
+            let _ = self.refuse(caller, "", e);
+        }
+        let room = self.shared_room(&settings).await?;
+        let mut ran = jobs
+            .run_batch_shared(&caller.account, allowed, &req.scheduler, &room)
+            .await
+            .into_iter();
+        Ok(answers
+            .into_iter()
+            .filter_map(|a| a.or_else(|| ran.next()))
+            .collect())
+    }
+
+    /// What the owner's limits for the Spaces of others leave for the jobs of
+    /// others, next to the Spaces this host provides.
+    async fn shared_room(
+        &self,
+        settings: &cua_host::HostSpacesSettings,
+    ) -> Result<cua_cluster::SharedRoom> {
+        let provided = self.provided().await?;
+        let macos = self.macos_in_use(&provided, false);
+        let r = self.reserved.lock().expect("reserved");
+        let left = |max: u32, used: u32| (max > 0).then(|| max.saturating_sub(used));
+        let spaces = left(settings.max_spaces, provided.len() as u32 + r.spaces);
+        let disk = (settings.max_disk_gb > 0).then(|| {
+            let free = u64::from(settings.max_disk_gb)
+                .saturating_sub(provided_disk_gb(&provided) + r.disk_gb);
+            u32::try_from(free / admitted_disk_gb(0)).unwrap_or(u32::MAX)
+        });
+        Ok(cua_cluster::SharedRoom {
+            jobs: spaces.into_iter().chain(disk).min(),
+            memory_mb: (settings.max_memory_gb > 0).then(|| {
+                (u64::from(settings.max_memory_gb) * 1024)
+                    .saturating_sub(provided_memory_mb(&provided) + r.memory_mb)
+            }),
+            macos_vms: Some(settings.max_macos_vms.saturating_sub(macos + r.macos)),
+        })
+    }
+
+    /// What the jobs of other accounts than the owner's use now, as Spaces
+    /// this host provides them (count, MiB, GB of disk).
+    fn shared_jobs(&self) -> (u32, u64, u64) {
+        let used = self.jobs.get().map(|j| j.shared_use()).unwrap_or_default();
+        (
+            used.jobs,
+            used.memory_mb,
+            u64::from(used.jobs) * admitted_disk_gb(0),
+        )
+    }
+
+    /// `GetHostJob`: one of the caller's own, with its output from
+    /// `output_from`.
+    pub async fn get_job(
+        &self,
+        caller: &HostCaller,
+        req: &pb::GetHostJobRequest,
+    ) -> Result<pb::GetHostJobResponse> {
+        let jobs = self
+            .jobs_of(caller)
+            .await
+            .map_err(|e| self.refuse(caller, "", e))?;
+        let (owner, id) = (&caller.account, &req.job_id);
+        let job = jobs
+            .get_for(owner, id, true)
+            .ok_or_else(|| Error::NotFound(format!("no job {id} on this host")))?;
+        let (output_chunk, output_size) = req
+            .output_from
+            .and_then(|from| jobs.output_for(owner, id, from))
+            .unwrap_or_default();
+        Ok(pb::GetHostJobResponse {
+            job: Some(job),
+            node: self.node_status_for(caller).await,
+            output_chunk,
+            output_size,
+        })
+    }
+
+    /// `ListHostJobs`: the feed of the caller's own jobs.
+    pub async fn list_jobs(
+        &self,
+        caller: &HostCaller,
+        req: &pb::ListHostJobsRequest,
+    ) -> Result<pb::ListHostJobsResponse> {
+        let jobs = self
+            .jobs_of(caller)
+            .await
+            .map_err(|e| self.refuse(caller, "", e))?;
+        let mut out = jobs.feed(Some(&caller.account), req).await;
+        out.node = self.node_status_for(caller).await;
+        Ok(out)
+    }
+
+    /// `CancelHostJob`: one of the caller's own.
+    pub async fn cancel_job(
+        &self,
+        caller: &HostCaller,
+        req: &pb::CancelHostJobRequest,
+    ) -> Result<pb::HostJob> {
+        let jobs = self
+            .jobs_of(caller)
+            .await
+            .map_err(|e| self.refuse(caller, "", e))?;
+        // A job never seen here is recorded under the id.
+        if let Some(why) = cua_cluster::model::bad_id(&req.job_id) {
+            return Err(Error::invalid(why));
+        }
+        let owner = &caller.account;
+        if caller.is_owner() {
+            return Ok(jobs
+                .cancel_for(owner, &req.job_id, req.attempt, &req.reason)
+                .await);
+        }
+        jobs.cancel_shared(owner, &req.job_id, req.attempt, &req.reason)
+            .await
+            .map_err(Error::LimitExceeded)
+    }
+
+    /// [`Self::node_status`] as `caller` may see it: an editor sees only the
+    /// checkpoints it took.
+    async fn node_status_for(&self, caller: &HostCaller) -> Option<pb::HostNodeStatus> {
+        let mut node = self.node_status().await?;
+        if !caller.is_owner() {
+            let own = self.checkpoints_of(caller);
+            node.snapshots.retain(|name, _| own.contains(name));
+        }
+        Some(node)
     }
 
     /// The Spaces this host serves from.
@@ -1468,8 +1705,9 @@ impl HostSpacesServer {
     }
 
     /// macOS VMs running on this Mac now: the ones it provides, and the
-    /// owner's own local macOS Spaces (Apple's limit is per Mac).
-    fn macos_in_use(&self, provided: &[ProvidedSpace]) -> u32 {
+    /// owner's own local macOS Spaces (Apple's limit is per Mac), those of
+    /// jobs only with `jobs`.
+    fn macos_in_use(&self, provided: &[ProvidedSpace], jobs: bool) -> u32 {
         let mut ids: std::collections::BTreeSet<String> = provided
             .iter()
             .filter(|s| s.is_macos())
@@ -1478,7 +1716,10 @@ impl HostSpacesServer {
         if let Ok(records) = self.spaces.registry().list() {
             for r in records {
                 let local = matches!(SpaceId::parse(&r.id), Ok(SpaceId::Local { .. }));
-                if local && (r.os == "macos" || provided::is_macos_image(&r.image)) {
+                if local
+                    && (jobs || !crate::host_jobs::is_job_space(&r.id))
+                    && (r.os == "macos" || provided::is_macos_image(&r.image))
+                {
                     ids.insert(r.id.clone());
                 }
             }
@@ -1492,17 +1733,18 @@ impl HostSpacesServer {
         provided: &[ProvidedSpace],
     ) -> Vec<pb::HostSpacesCapacity> {
         let settings = policy.spaces_settings();
+        let (jobs, jobs_memory_mb, jobs_disk_gb) = self.shared_jobs();
         let r = self.reserved.lock().expect("reserved");
         let mut out = vec![pb::HostSpacesCapacity {
             resource: "spaces".into(),
-            used: provided.len() as u32 + r.spaces,
+            used: provided.len() as u32 + r.spaces + jobs,
             limit: settings.max_spaces,
             reason: "this host's limit (`cua host config --max-spaces`)".into(),
         }];
         if settings.max_memory_gb > 0 {
             out.push(pb::HostSpacesCapacity {
                 resource: "memory_gb".into(),
-                used: gb_up(provided_memory_mb(provided) + r.memory_mb),
+                used: gb_up(provided_memory_mb(provided) + r.memory_mb + jobs_memory_mb),
                 limit: settings.max_memory_gb,
                 reason: "this host's limit (`cua host config --max-memory`)".into(),
             });
@@ -1510,7 +1752,8 @@ impl HostSpacesServer {
         if settings.max_disk_gb > 0 {
             out.push(pb::HostSpacesCapacity {
                 resource: "disk_gb".into(),
-                used: (provided_disk_gb(provided) + r.disk_gb).min(u64::from(u32::MAX)) as u32,
+                used: (provided_disk_gb(provided) + r.disk_gb + jobs_disk_gb)
+                    .min(u64::from(u32::MAX)) as u32,
                 limit: settings.max_disk_gb,
                 reason: "this host's limit (`cua host config --max-disk`)".into(),
             });
@@ -1518,7 +1761,7 @@ impl HostSpacesServer {
         if cfg!(target_os = "macos") {
             out.push(pb::HostSpacesCapacity {
                 resource: "macos_vms".into(),
-                used: self.macos_in_use(provided) + r.macos,
+                used: self.macos_in_use(provided, true) + r.macos,
                 limit: settings.max_macos_vms,
                 reason: provided::MACOS_LIMIT_REASON.into(),
             });
@@ -1538,12 +1781,13 @@ impl HostSpacesServer {
     ) -> Result<Slot<'_>> {
         let settings = policy.spaces_settings();
         let macos_used = if macos {
-            self.macos_in_use(provided)
+            self.macos_in_use(provided, true)
         } else {
             0
         };
+        let (jobs, jobs_memory_mb, jobs_disk_gb) = self.shared_jobs();
         let mut r = self.reserved.lock().expect("reserved");
-        let used = provided.len() as u32 + r.spaces;
+        let used = provided.len() as u32 + r.spaces + jobs;
         if settings.max_spaces > 0 && used >= settings.max_spaces {
             return Err(Error::LimitExceeded(format!(
                 "{host_name} has no room for another Space: it allows {} from other machines and \
@@ -1552,7 +1796,7 @@ impl HostSpacesServer {
                 if used == 1 { "is" } else { "are" },
             )));
         }
-        let mem_used = provided_memory_mb(provided) + r.memory_mb;
+        let mem_used = provided_memory_mb(provided) + r.memory_mb + jobs_memory_mb;
         if settings.max_memory_gb > 0
             && mem_used + memory_mb > u64::from(settings.max_memory_gb) * 1024
         {
@@ -1565,7 +1809,7 @@ impl HostSpacesServer {
                 gb_up(memory_mb),
             )));
         }
-        let disk_used = provided_disk_gb(provided) + r.disk_gb;
+        let disk_used = provided_disk_gb(provided) + r.disk_gb + jobs_disk_gb;
         if settings.max_disk_gb > 0 && disk_used + disk_gb > u64::from(settings.max_disk_gb) {
             return Err(Error::LimitExceeded(format!(
                 "{host_name} has no room for another Space: it allows {} GB of disk for Spaces \
@@ -1727,13 +1971,7 @@ impl HostSpacesServer {
         if cfg!(target_os = "macos") {
             images.push("macos".into());
         }
-        let mut node = self.node_status().await;
-        if !caller.is_owner()
-            && let Some(node) = &mut node
-        {
-            let own = self.checkpoints_of(caller);
-            node.snapshots.retain(|name, _| own.contains(name));
-        }
+        let node = self.node_status_for(caller).await;
         Ok(pb::GetHostSpacesResponse {
             node,
             name: self.host_name(),
@@ -1902,42 +2140,6 @@ impl HostSpacesServer {
             )));
         }
         Ok(out)
-    }
-
-    /// `image` by content, as the public reads it: its registry answers
-    /// with nobody's login and names the digest, or it is not used. The
-    /// create then pulls that digest, also with nobody's login
-    /// ([`SpaceCreate::public_image`]), so an editor never gets an image only
-    /// the owner's logins can read, nor one that only this computer has.
-    async fn pin_public(&self, image: &str, backend: cua_image::Backend) -> Result<String> {
-        use cua_image::{Backend, ImageError};
-        let arch = std::env::consts::ARCH;
-        let anonymous = cua_image::RegistryCredentials::anonymous();
-        let read = async |backend: Backend| match &self.registry {
-            Some(src) => cua_image::resolve::resolve_with(src.as_ref(), image, backend, arch).await,
-            None => {
-                cua_image::resolve::resolve_with_credentials(image, backend, arch, Some(&anonymous))
-                    .await
-            }
-        };
-        let found = match read(backend).await {
-            // Pinned as what it is: the placement says what it offers.
-            Err(ImageError::UnsupportedVariant { .. }) if backend != Backend::Local => {
-                read(Backend::Local).await
-            }
-            r => r,
-        };
-        found
-            .and_then(|found| cua_image::public::pinned_with_tag(&found))
-            .map_err(|e| {
-                Error::host(
-                    "host spaces",
-                    format!(
-                        "cannot use {image}: {e}. An editor of this computer creates Spaces from \
-                         images anyone can pull"
-                    ),
-                )
-            })
     }
 
     /// The network tree a create joins (empty: its own), from the one it
@@ -2480,7 +2682,7 @@ impl HostSpacesServer {
         // An editor's image is what the public can pull, by its digest.
         let runs = if source.public_image && source.fork.is_empty() {
             let pinned = tokio::select! {
-                r = self.pin_public(&image, image_backend(kind, &runtime, macos)) => r,
+                r = pin_public(self.registry.as_deref(), &image, image_backend(kind, &runtime, macos)) => r,
                 () = held.cancel.cancelled() => Err(held.cancelled()),
             };
             pinned.map_err(|e| self.refuse(caller, &label, e))?

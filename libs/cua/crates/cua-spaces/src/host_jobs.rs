@@ -26,6 +26,12 @@
 //! it runs) named after the job and attempt (`cj-<hash>-<attempt>`), so a
 //! host that restarts mid-job finds and deletes it. It is isolated: it gets
 //! nothing a Space usually gets from this machine (no Cua Volume).
+//!
+//! A job of an account the host is shared with (an editor,
+//! [`JobSpec::shared_with`]) also gets nothing that is the owner's
+//! ([`authorize_job`]): a public image pulled with nobody's login, never the
+//! machine's own Space, its job services, its mesh, or a place in the tree
+//! of a Space here, and run data and caches of its account's own.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -36,6 +42,7 @@ use async_trait::async_trait;
 use cua_cluster::jobdir::{self, JobDirs};
 use cua_cluster::machine::MachineExecutor;
 use cua_cluster::member::{self, GuestPaths, MemberCommand};
+use cua_cluster::model::shared_refusal;
 use cua_cluster::model::{JobKind, KIND_MACHINE, KIND_PROCESS, process_refused};
 use cua_cluster::node::{ExecEnd, ExecOutcome, JobExecutor, Offers};
 use cua_cluster::peers::{GangPeers, MemberNet, PeerRouter, route_member};
@@ -43,7 +50,8 @@ use cua_cluster::{CancellationToken, JobSpec};
 use cua_sandbox_core::placement::{Kind, On, Runtime};
 use cua_spacesd_client::{Command, ProcessEvent, SpacesdClient};
 
-use crate::{SpaceCreate, Spaces};
+use crate::host_spaces::{HostCaller, authorize_image, image_backend, pin_public};
+use crate::{Result as SpacesResult, SpaceCreate, Spaces};
 
 /// The host's job runner (served by the daemon as `HostJobsService`).
 pub use cua_cluster::NodeJobs;
@@ -102,6 +110,31 @@ pub fn dedicated(host: cua_host::Host) -> impl Fn() -> bool + Send + Sync + 'sta
 
 type Flag = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// `spec` as this host runs it for `caller`, an account it is shared with,
+/// or why it does not: what the job may ask for ([`shared_refusal`]) and
+/// what it may name as its image ([`authorize_image`], as for a Space).
+/// `max_run_minutes` is the owner's limit (0: none).
+pub(crate) fn authorize_job(
+    caller: &HostCaller,
+    spec: &cua_proto::env::v1::HostJobSpec,
+    max_run_minutes: u32,
+) -> SpacesResult<cua_proto::env::v1::HostJobSpec> {
+    let mut job = JobSpec::from_pb(spec);
+    job.shared_with = caller.account.clone();
+    if let Some(why) = shared_refusal(&job) {
+        return Err(crate::host_spaces::denied(why));
+    }
+    let (image, os) = authorize_image(caller, &job_image(&job))?;
+    let mut spec = spec.clone();
+    spec.image = image;
+    // What its Space takes, so what the owner's limits count.
+    spec.memory_mb = member_size(&job, os == "macos").1;
+    if max_run_minutes > 0 {
+        spec.timeout_secs = job.timeout_secs.min(max_run_minutes.saturating_mul(60));
+    }
+    Ok(spec)
+}
+
 /// Runs cluster job members in Spaces.
 #[derive(Clone)]
 pub struct SpacesExecutor {
@@ -118,6 +151,9 @@ pub struct SpacesExecutor {
     running: Arc<Mutex<HashSet<String>>>,
     /// One download of a guest's `uv` at a time.
     tools: Arc<tokio::sync::Mutex<()>>,
+    /// Where another account's images are read (`None`: the public
+    /// registries).
+    registry: Option<Arc<dyn cua_image::ManifestSource>>,
 }
 
 impl std::fmt::Debug for SpacesExecutor {
@@ -148,6 +184,7 @@ impl SpacesExecutor {
             macos_others: Arc::default(),
             running: Arc::default(),
             tools: Arc::default(),
+            registry: None,
         };
         me.start_background();
         me
@@ -156,6 +193,13 @@ impl SpacesExecutor {
     /// Routes gang members' peers through `router` (the host's Cua mesh).
     pub fn with_peer_router(mut self, router: Arc<dyn PeerRouter>) -> Self {
         self.router = Some(router);
+        self
+    }
+
+    /// Reads the images other accounts' jobs name from `registry` instead of
+    /// the public registries (tests).
+    pub fn with_registry(mut self, registry: Option<Arc<dyn cua_image::ManifestSource>>) -> Self {
+        self.registry = registry;
         self
     }
 
@@ -285,6 +329,20 @@ impl SpacesExecutor {
         tokio::task::spawn_blocking(move || dirs.prepare(&j, !macos))
             .await
             .map_err(|e| e.to_string())??;
+        let shared = !job.shared_with.is_empty();
+        let image = if shared {
+            let runtime = Runtime::parse(&job.runtime).map_err(|e| e.to_string())?;
+            let kind = Kind::parse(&job.kind).map_err(|e| e.to_string())?;
+            let backend = image_backend(kind, &runtime, macos);
+            tokio::select! {
+                r = pin_public(self.registry.as_deref(), &image, backend) => {
+                    r.map_err(|e| e.to_string())?
+                }
+                () = cancel.cancelled() => return Ok(ExecEnd::Canceled),
+            }
+        } else {
+            image
+        };
         let tools = self.dirs.tools_dir(target);
         {
             let _one = self.tools.lock().await;
@@ -293,8 +351,8 @@ impl SpacesExecutor {
                 .map_err(|e| format!("uv for the member's Space: {e}"))?;
         }
         let work = self.dirs.work_dir(&job.job_id, job.attempt);
-        let data = self.dirs.run_data_dir(jobdir::run_of(job));
-        let cache = self.dirs.cache_dir();
+        let data = self.dirs.data_dir_of(job);
+        let cache = self.dirs.cache_dir_of(job);
         let host_dirs = [(work, false), (data, false), (cache, false), (tools, true)];
         let (mounts, guest, links) = if macos {
             let shares: Vec<String> = host_dirs
@@ -419,7 +477,12 @@ impl SpacesExecutor {
             },
             Some(_) => member_net(&client, space).await?,
         };
-        let routed = route_member(self.router.as_deref(), job, net).await?;
+        // The mesh is the owner's.
+        let router = self
+            .router
+            .as_deref()
+            .filter(|_| job.shared_with.is_empty());
+        let routed = route_member(router, job, net).await?;
         if let Some(r) = &routed {
             member::note_routes(&self.dirs, job, r);
         }
@@ -526,7 +589,6 @@ impl SpacesExecutor {
                     job.services.join(", ")
                 )
             })?;
-            let work = self.dirs.work_dir(&job.job_id, job.attempt);
             let mut keep: Vec<Box<dyn std::any::Any + Send + Sync>> = vec![];
             let mut ports = std::collections::BTreeSet::new();
             let mut files = vec![(
@@ -543,14 +605,8 @@ impl SpacesExecutor {
                 keep.push(grant.guard);
             }
             for (rel, data) in files {
-                if rel.split('/').any(|c| c == ".." || c.is_empty()) {
-                    return Err(format!("a job service wrote a bad path: {rel}"));
-                }
-                let p = work.join(&rel);
-                if let Some(dir) = p.parent() {
-                    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                }
-                std::fs::write(&p, data).map_err(|e| format!("{}: {e}", p.display()))?;
+                self.dirs
+                    .write_work_file(&job.job_id, job.attempt, &rel, &data)?;
             }
             let hotspot = sp
                 .start_hotspot(crate::hotspot::HotspotOptions {
@@ -574,6 +630,8 @@ impl SpacesExecutor {
     /// tree record (listed under it, deleted with it, its network no more
     /// open than the parent's); on another, the labels a child placed from
     /// another computer carries and the parent's network settings it sent.
+    /// Another account's job only gets those settings: the Space it names is
+    /// on that account's computer, and an id here is someone else's.
     fn bind_to_parent(&self, job: &JobSpec, opts: &mut SpaceCreate) {
         use cua_cluster::model::{
             ENV_PARENT_NETWORK, ENV_PARENT_SPACE, ENV_ROOT_SPACE, ENV_TREE_DEPTH,
@@ -597,22 +655,25 @@ impl SpacesExecutor {
                 opts.labels.insert(LABEL_JOB_RUN.into(), job.run_id.clone());
             }
         }
-        let Some(parent) = get(ENV_PARENT_SPACE) else {
-            return;
-        };
-        if self.spaces.registry().meta(parent).is_some() {
-            opts.parent = Some(parent.to_string());
+        let parent = get(ENV_PARENT_SPACE);
+        if parent.is_none() && get(ENV_PARENT_NETWORK).is_none() {
             return;
         }
-        opts.labels.insert("cua.parent".into(), parent.to_string());
-        opts.labels.insert(
-            "cua.root".into(),
-            get(ENV_ROOT_SPACE).unwrap_or(parent).to_string(),
-        );
-        opts.labels.insert(
-            "cua.depth".into(),
-            get(ENV_TREE_DEPTH).unwrap_or("1").to_string(),
-        );
+        if let Some(parent) = parent.filter(|_| job.shared_with.is_empty()) {
+            if self.spaces.registry().meta(parent).is_some() {
+                opts.parent = Some(parent.to_string());
+                return;
+            }
+            opts.labels.insert("cua.parent".into(), parent.to_string());
+            opts.labels.insert(
+                "cua.root".into(),
+                get(ENV_ROOT_SPACE).unwrap_or(parent).to_string(),
+            );
+            opts.labels.insert(
+                "cua.depth".into(),
+                get(ENV_TREE_DEPTH).unwrap_or("1").to_string(),
+            );
+        }
         // The parent's network, cut down from what this host would give
         // (a parent whose settings do not parse leaves the job with none).
         let asked = match get(ENV_PARENT_NETWORK) {
@@ -645,6 +706,10 @@ impl SpacesExecutor {
         }
         let mut opts = SpaceCreate {
             image: Some(image.to_string()),
+            // Another account's image is what anyone can pull, and its Space
+            // never one that is there already.
+            public_image: !job.shared_with.is_empty(),
+            create_new: !job.shared_with.is_empty(),
             on: Some(On::Local),
             kind,
             runtime,
@@ -818,12 +883,13 @@ fn confined(job: &JobSpec) -> bool {
 }
 
 /// What a job runs in here: its kind, or the host's pick. A job that must stay
-/// inside its parent's network rules is never given the host itself.
+/// inside its parent's network rules, or that is not the owner's, is never
+/// given the host itself.
 fn resolve_kind(spec: &JobSpec, dedicated: bool) -> String {
     if JobKind::parse(&spec.kind) != Ok(JobKind::Auto) {
         return cua_cluster::model::normalize_auto(&spec.kind);
     }
-    if dedicated && !confined(spec) {
+    if dedicated && !confined(spec) && spec.shared_with.is_empty() {
         return KIND_MACHINE.into();
     }
     if cua_host::provided::is_macos_image(&job_image(spec)) {
@@ -897,6 +963,10 @@ async fn macos_vms_running() -> u32 {
 #[async_trait]
 impl JobExecutor for SpacesExecutor {
     async fn run(&self, job: &JobSpec, space: &str, cancel: CancellationToken) -> ExecOutcome {
+        // Admission refuses these too; what runs checks for itself.
+        if let Some(why) = shared_refusal(job) {
+            return ExecOutcome::ended(ExecEnd::Error(why));
+        }
         if JobKind::parse(&job.kind) == Ok(JobKind::Machine) {
             if confined(job) {
                 return ExecOutcome::ended(ExecEnd::Error(CONFINED_REFUSED.into()));
@@ -930,7 +1000,11 @@ impl JobExecutor for SpacesExecutor {
         let t0 = Instant::now();
         out.end = match self.run_space(job, space, &cancel, &mut out).await {
             Ok(end) => end,
-            Err(e) => {
+            Err(mut e) => {
+                if !job.shared_with.is_empty() {
+                    // Where the owner's home is is not theirs to know.
+                    e = e.replace(&self.dirs.home().display().to_string(), "<cua home>");
+                }
                 jobdir::append(
                     &self.dirs.output_log(&job.job_id, job.attempt),
                     format!("cua: {e}\n").as_bytes(),
@@ -1307,10 +1381,13 @@ mod confined_kind_tests {
             vec![],
             vec![(ENV_PARENT_SPACE, "local:a"), (ENV_PARENT_NETWORK, &*open)],
         ] {
-            let j = job("", &env);
+            let mut j = job("", &env);
             assert!(!confined(&j), "{env:?}");
             assert_eq!(resolve_kind(&j, true), KIND_MACHINE);
             assert_eq!(resolve_kind(&j, false), "container");
+            // Nor does another account's.
+            j.shared_with = "bob".into();
+            assert_eq!(resolve_kind(&j, true), "container");
         }
     }
 

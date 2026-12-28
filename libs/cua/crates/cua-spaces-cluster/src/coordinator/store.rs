@@ -1270,7 +1270,7 @@ pub enum Op {
         /// When.
         now_ms: i64,
         /// What it is.
-        gang: super::gang::GangSpec,
+        gang: Box<super::gang::GangSpec>,
     },
     /// A queued gang is placed as `attempt`: its members' jobs start,
     /// dispatched to their hosts.
@@ -1580,13 +1580,13 @@ mod tests {
         Op::GangSubmit {
             run: run.into(),
             now_ms: 1,
-            gang: super::super::gang::GangSpec {
+            gang: Box::new(super::super::gang::GangSpec {
                 min: 1,
                 max: 1,
                 retries: 1,
                 spec: by_submitter(by),
                 policy: Default::default(),
-            },
+            }),
         }
     }
 
@@ -1781,7 +1781,7 @@ mod tests {
                     &Op::GangSubmit {
                         run: run.into(),
                         now_ms: 1,
-                        gang,
+                        gang: Box::new(gang),
                     },
                 )?;
                 jobs.push(place(c, run, 1, "h")?);

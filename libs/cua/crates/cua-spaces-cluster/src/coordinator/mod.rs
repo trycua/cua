@@ -3558,13 +3558,13 @@ mod tests {
                     &Op::GangSubmit {
                         run: "g".into(),
                         now_ms: 1,
-                        gang: gang::GangSpec {
+                        gang: Box::new(gang::GangSpec {
                             min: 1,
                             max: 1,
                             retries: 1,
                             spec: spec.clone(),
                             policy: Default::default(),
-                        },
+                        }),
                     },
                 )?;
                 store::apply_op(

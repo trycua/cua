@@ -440,6 +440,7 @@ fn template_of(s: &Submit) -> Result<JobSpec, CoordError> {
         accelerator: s.accelerator.clone(),
         retries: 0,
         services: s.services.clone(),
+        shared_with: String::new(),
     })
 }
 

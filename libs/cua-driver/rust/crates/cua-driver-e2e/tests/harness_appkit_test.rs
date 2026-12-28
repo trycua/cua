@@ -2607,7 +2607,12 @@ fn element_token_by_role_text(snapshot: &ToolResponse, role: &str, text: &str) -
 /// Press the fixture's Save… button and wait until the sheet's name field,
 /// holding `harness-untitled`, is in the window's tree. Returns that snapshot
 /// and the field's token.
-fn open_save_sheet(driver: &mut McpDriver, pid: u32, wid: u64) -> (ToolResponse, String) {
+fn open_save_sheet(
+    driver: &mut McpDriver,
+    pid: u32,
+    wid: u64,
+    delivery: Delivery,
+) -> (ToolResponse, String) {
     let snapshot = snapshot_elements(driver, pid, wid);
     // AppKit often answers this press with -25204 or -25205 while the panel
     // loads, after opening it; the sheet appearing below is the evidence.
@@ -2624,7 +2629,11 @@ fn open_save_sheet(driver: &mut McpDriver, pid: u32, wid: u64) -> (ToolResponse,
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let snapshot = snapshot_elements(driver, pid, wid);
-        let field = (!snapshot.is_error() && snapshot.structured()["degraded"] != true)
+        let ready = !snapshot.is_error()
+            && snapshot.structured()["degraded"] != true
+            && (delivery == Delivery::Background
+                || snapshot.tree_text().contains("save_sheet=key"));
+        let field = ready
             .then(|| element_token_by_role_text(&snapshot, "AXTextField", "harness-untitled"))
             .flatten();
         if let Some(field) = field {
@@ -2637,7 +2646,7 @@ fn open_save_sheet(driver: &mut McpDriver, pid: u32, wid: u64) -> (ToolResponse,
         }
         assert!(
             Instant::now() < deadline,
-            "the Save sheet's name field did not appear in its window's tree: {}",
+            "the Save sheet was not ready for {delivery:?} input: {}",
             snapshot.raw
         );
         std::thread::sleep(Duration::from_millis(100));
@@ -2730,7 +2739,7 @@ fn harness_appkit_save_sheet_controls_act_through_their_window() {
                     native_id: wid,
                 },
                 |driver| {
-                    let (_, name_field) = open_save_sheet(driver, pid, wid);
+                    let (_, name_field) = open_save_sheet(driver, pid, wid, Delivery::Background);
                     let named = driver.call(
                         "set_value",
                         serde_json::json!({
@@ -2825,11 +2834,11 @@ fn harness_appkit_foreground_key_reaches_an_attached_sheet() {
                     pressed.raw
                 );
             };
-            open_save_sheet(driver, pid, wid);
+            open_save_sheet(driver, pid, wid, Delivery::Foreground);
             press(driver, wid, "return");
             await_save_sheet_closed(driver, pid, wid, "save_sheet=saved name=harness-untitled");
 
-            open_save_sheet(driver, pid, wid);
+            open_save_sheet(driver, pid, wid, Delivery::Foreground);
             let sheet_id = save_sheet_window_id(driver, pid, wid);
             press(driver, sheet_id, "escape");
             await_save_sheet_closed(driver, pid, wid, "save_sheet=cancelled");
@@ -2862,7 +2871,7 @@ fn harness_appkit_background_menu_command_runs_under_a_sheet() {
                     native_id: wid,
                 },
                 |driver| {
-                    open_save_sheet(driver, pid, wid);
+                    open_save_sheet(driver, pid, wid, Delivery::Background);
                     let sheet_id = save_sheet_window_id(driver, pid, wid);
 
                     let refused = driver.call(
@@ -3066,7 +3075,9 @@ fn drag_slider(delivery: Delivery) {
                 );
             }
             pointer::wait(driver, pid, wid, |tree| {
-                tree.contains("slider_value=") && !tree.contains("slider_value=0")
+                pointer::slider_number(tree, "slider_value=")
+                    .is_some_and(|value| (80..=100).contains(&value))
+                    && pointer::slider_number(tree, "starts=") == Some(1)
             });
         },
     );

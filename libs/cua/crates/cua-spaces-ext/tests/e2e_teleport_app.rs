@@ -194,7 +194,11 @@ async fn e2e_teleport_a_fixture_app_with_files_into_the_space() {
     let PlanStep::Launch { files, .. } = plan.steps.last().unwrap() else {
         panic!("last step is launch")
     };
-    assert_eq!(files[0], format!("{dest}/teleport-fixture-project"));
+    assert_eq!(files, &options.files);
+    assert_eq!(
+        report.sent[0].dest,
+        format!("{dest}/teleport-fixture-project")
+    );
     // The editor process is up with the project (bounded wait).
     let mut running = String::new();
     for _ in 0..30 {

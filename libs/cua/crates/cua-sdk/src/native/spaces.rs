@@ -6112,6 +6112,7 @@ impl Space {
                         subdir,
                         respect_ignore_files: options.respect_ignore_files,
                         conflict,
+                        ..Default::default()
                     },
                 )
                 .await?,

@@ -58,6 +58,9 @@ pub struct SendFileOptions {
     pub respect_ignore_files: bool,
     /// Existing-file policy.
     pub conflict: Conflict,
+    /// Host paths left out of a folder's transfer, with everything beneath
+    /// them. Only paths strictly inside the sent folder have an effect.
+    pub exclude: Vec<PathBuf>,
 }
 
 impl Default for SendFileOptions {
@@ -66,6 +69,7 @@ impl Default for SendFileOptions {
             subdir: String::new(),
             respect_ignore_files: true,
             conflict: Conflict::default(),
+            exclude: vec![],
         }
     }
 }
@@ -287,6 +291,41 @@ async fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Drops the `exclude`d host paths, and everything beneath them, from the
+/// walk of `root`. Paths are compared resolved, so another spelling of the
+/// same file (a symlinked parent) is still left out.
+fn leave_out(root: &Path, exclude: &[PathBuf], walked: &mut walk::Walk) -> Result<()> {
+    if exclude.is_empty() {
+        return Ok(());
+    }
+    let root = std::fs::canonicalize(root)?;
+    let mut inside = vec![];
+    for x in exclude {
+        match std::fs::canonicalize(x) {
+            Ok(p) if p != root && p.starts_with(&root) => inside.push(p),
+            Ok(_) => {}
+            // Gone, so there is nothing to send.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::invalid(format!(
+                    "cannot leave out {}: {e}",
+                    x.display()
+                )));
+            }
+        }
+    }
+    let skipped = &mut walked.skipped;
+    walked.entries.retain(|e| {
+        let path = root.join(&e.rel);
+        let out = inside.iter().any(|x| path.starts_with(x));
+        if out {
+            skipped.push(e.rel.clone());
+        }
+        !out
+    });
+    Ok(())
+}
+
 fn file_name(path: &Path) -> Result<String> {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -378,9 +417,14 @@ impl Space {
         let (entries, skipped, kind) = if meta.is_dir() {
             let root = local.to_path_buf();
             let respect = options.respect_ignore_files;
-            let walked = tokio::task::spawn_blocking(move || walk::walk(&root, respect))
-                .await
-                .map_err(|e| Error::Transfer(e.to_string()))??;
+            let exclude = options.exclude.clone();
+            let walked = tokio::task::spawn_blocking(move || {
+                let mut walked = walk::walk(&root, respect)?;
+                leave_out(&root, &exclude, &mut walked)?;
+                Ok::<_, Error>(walked)
+            })
+            .await
+            .map_err(|e| Error::Transfer(e.to_string()))??;
             let mut entries = vec![WalkEntry {
                 path: local.to_path_buf(),
                 rel: name.clone(),
@@ -848,6 +892,38 @@ async fn create_new_dir(path: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excluded_paths_are_left_out_of_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(root.join("private/deep")).unwrap();
+        for f in ["keep.txt", "secret.txt", "secret.txt.bak", "private/deep/a"] {
+            std::fs::write(root.join(f), f).unwrap();
+        }
+        let left = |exclude: &[PathBuf]| {
+            let mut w = walk::walk(&root, true).unwrap();
+            leave_out(&root, exclude, &mut w).unwrap();
+            w.entries.into_iter().map(|e| e.rel).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            left(&[root.join("secret.txt"), root.join("private")]),
+            ["keep.txt", "secret.txt.bak"]
+        );
+        // The folder itself, one around it and a missing path change nothing.
+        let all = left(&[]);
+        assert_eq!(all.len(), 6);
+        assert_eq!(
+            left(&[root.clone(), dir.path().into(), root.join("gone")]),
+            all
+        );
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert!(!left(&[link.join("secret.txt")]).contains(&"secret.txt".to_string()));
+        }
+    }
 
     #[test]
     fn macos_privacy_folders_are_recognised() {

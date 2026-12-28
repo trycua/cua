@@ -7,7 +7,8 @@
 # ~/.lume and their launchd jobs and Keychain items have other names and are
 # never reached.
 #
-#   scripts/uninstall-local.sh [--yes] [--keep-permissions] [--with-lume-local] [--prefix DIR]
+#   scripts/uninstall-local.sh [--yes] [--keep-permissions] [--with-lume-local]
+#                              [--delete-volume-data] [--prefix DIR]
 #
 #   --yes, -y            do not ask first
 #   --keep-permissions   keep the permissions macOS granted the app (Screen
@@ -15,6 +16,9 @@
 #                        they are reset, before the app goes
 #   --with-lume-local    also remove lume-local (without it, it asks, and with
 #                        --yes it stays); its VMs in ~/.lume-local go with it
+#   --delete-volume-data also delete Cua Volume Local's files for good: every
+#                        file and its version history on this Mac, and the
+#                        changes not uploaded yet. Without it they stay
 #   --prefix DIR         where install-local.sh put the app and `cua-local`
 #                        (default $HOME); the state is always removed from $HOME
 #
@@ -32,8 +36,8 @@
 #     gone), unless --keep-permissions
 #   - ~/Applications/Cua Spaces Local.app
 #   - ~/.local/bin/cua-local
-#   - ~/.cua-local (the Local sign-in, host and Spaces state)
-#     and ~/Library/Application Support/com.trycua.spaces.local
+#   - ~/.cua-local (the Local sign-in, host and Spaces state) except the files
+#     of Cua Volume Local in it (below), and ~/Library/Application Support/com.trycua.spaces.local
 #   - what macOS keeps for the Local bundle id under ~/Library: its preferences,
 #     caches, web view data, cookies and saved window state
 #   - the same for the old Local bundle id (com.trycua.spaces.local, before the
@@ -41,8 +45,14 @@
 #     path and its ~/Library files
 #   - the Local Keychain items (ai.cua.session.local, ai.cua.session.local.staging)
 #   - optionally lume-local (libs/lume/scripts/uninstall-local.sh)
-# It keeps the Cua Volume Local folder (and, with --keep-permissions, the
-# permissions macOS granted the app). It refuses, changing nothing, when the app at the Local path is not a
+# It keeps Cua Volume Local's files, unless --delete-volume-data is given: they
+# are in ~/.cua-local/volume (and ~/.cua-local/envs/prod/volume when Local was
+# opted in to production), with their version history and the changes not
+# uploaded yet. ~/Cua Volume Local only shows them while Local runs: the
+# daemon is stopped first, which saves what is pending and unmounts that
+# folder. Installing Local again shows the same files. With --keep-permissions
+# it also keeps the permissions macOS granted the app.
+# It refuses, changing nothing, when the app at the Local path is not a
 # Cua Spaces Local bundle.
 set -euo pipefail
 
@@ -59,6 +69,7 @@ YES=0
 PREFIX=""
 WITH_LUME_LOCAL=0
 KEEP_PERMISSIONS=0
+DELETE_VOLUME=0
 
 usage() { sed -n '/^# Removes Cua Spaces Local/,/^# Cua Spaces Local bundle\./p' "$0" | sed 's/^# \{0,1\}//'; }
 
@@ -67,6 +78,7 @@ while [ "$#" -gt 0 ]; do
         --yes|-y) YES=1 ;;
         --with-lume-local) WITH_LUME_LOCAL=1 ;;
         --keep-permissions) KEEP_PERMISSIONS=1 ;;
+        --delete-volume-data) DELETE_VOLUME=1 ;;
         --prefix)
             [ "$#" -ge 2 ] || die "--prefix needs a directory"
             PREFIX="$2"
@@ -100,6 +112,7 @@ LOCAL_HOME="$HOME/$LOCAL_HOME_DIR_NAME"
 LOCAL_APP_SUPPORT="$HOME/Library/Application Support/$LOCAL_APP_SUPPORT_DIR_NAME"
 HOST_JOB_PLIST="$HOME/Library/LaunchAgents/$LOCAL_HOST_LABEL.plist"
 LUME_UNINSTALL="$REPO_ROOT/libs/lume/scripts/uninstall-local.sh"
+LOCAL_VOLUME_MOUNT="$HOME/$LOCAL_VOLUME_NAME"
 GUI_DOMAIN="gui/$(id -u)"
 
 # Every path this script removes has a Local name; these are the checks that
@@ -130,7 +143,14 @@ echo "This removes Cua Spaces Local. The released Cua Spaces, ~/.cua, ~/.local/b
 echo "  helper login item:  $LOCAL_HELPER_LABEL"
 echo "  app:                $APP_DEST"
 echo "  CLI:                $CLI_LINK"
-echo "  state:              $LOCAL_HOME and $LOCAL_APP_SUPPORT"
+if [ "$DELETE_VOLUME" = 1 ]; then
+    echo "  state:              $LOCAL_HOME and $LOCAL_APP_SUPPORT"
+    echo "  volume:             DELETED FOR GOOD (--delete-volume-data): every file in $LOCAL_VOLUME_NAME kept on this Mac,"
+    echo "                      its version history and the changes not uploaded yet"
+else
+    echo "  state:              $LOCAL_HOME (except the volume's files) and $LOCAL_APP_SUPPORT"
+    echo "  volume:             kept, with its version history and the changes not uploaded yet"
+fi
 echo "  macOS leftovers:    the $LOCAL_BUNDLE_ID preferences, caches, web view data and window state in ~/Library"
 echo "                      (and those of the old id $LOCAL_LEGACY_BUNDLE_ID, if any)"
 if [ "$KEEP_PERMISSIONS" = 1 ]; then
@@ -259,7 +279,9 @@ remove_agent_entries() {
 # For each environment Local has state for (staging, and prod when Local was
 # opted in to it): off the relay, then out of the coding agents. Nothing is
 # asked of the Local CLI when it is missing (a half-removed install) or when the
-# home leads into the released Cua Spaces' folders.
+# home leads into the released Cua Spaces' folders; the others are left in
+# ISOLATED_ENVS for stop_local_daemons (the check takes seconds).
+ISOLATED_ENVS=()
 unregister_local() {
     local cli="$APP_DEST/Contents/MacOS/cua" env home
     [ -f "$cli" ] && [ -x "$cli" ] && [ ! -L "$cli" ] || return 0
@@ -273,11 +295,59 @@ unregister_local() {
             warn "not taking this Mac off the $env relay or removing its coding agent entries: $home leads into the released Cua Spaces' folders."
             continue
         fi
+        ISOLATED_ENVS+=("$env")
         take_off_relay "$cli" "$env"
         remove_agent_entries "$cli" "$env"
     done
 }
 unregister_local
+
+# --- Cua Volume Local ---------------------------------------------------------------
+
+# Stops the daemon of each environment in ISOLATED_ENVS. A stopping daemon
+# saves the volume's pending writes and unmounts it. Stopping the app stopped
+# its own daemon already; this one also reaches a daemon started from a
+# terminal. "No daemon is running" is a success here.
+stop_local_daemons() {
+    local cli="$APP_DEST/Contents/MacOS/cua" env out
+    for env in ${ISOLATED_ENVS[@]+"${ISOLATED_ENVS[@]}"}; do
+        # A daemon takes up to 30 seconds to wind down.
+        out="$(CUA_UNINSTALL_CLI_SECS="${CUA_UNINSTALL_CLI_SECS:-60}" run_local_cli "$cli" "$env" daemon stop 2>&1)" && continue
+        case "$out" in
+            *"no cua daemon is running"*) ;;
+            *) warn "could not confirm that Local's $env daemon stopped; changes not uploaded yet stay in the volume's folder." ;;
+        esac
+    done
+}
+
+# Succeeds when Cua Volume Local is mounted at its folder: an NFS mount served
+# from this Mac, nothing else. Reads the mount table only, so a mount whose
+# daemon is gone cannot block it. Fails closed (returns 0, mounted) if `mount`
+# cannot be read so --delete-volume-data never deletes under an unknown state.
+local_volume_mounted() {
+    local parent table
+    parent="$(canonicalize_path "$HOME")" || return 0
+    table="$(mount 2>/dev/null)" || return 0
+    printf '%s\n' "$table" | grep -F "127.0.0.1:/ on $parent/$LOCAL_VOLUME_NAME (nfs" >/dev/null
+}
+
+# Unmounts a volume its daemon left mounted (it crashed, or was stopped the
+# hard way), and removes the empty folder it was mounted on, as the daemon does.
+unmount_local_volume() {
+    if local_volume_mounted; then
+        log "unmounting $LOCAL_VOLUME_MOUNT"
+        # Without its server a plain unmount can wait forever: 20 seconds, then force.
+        /usr/bin/perl -e 'alarm shift @ARGV; exec @ARGV or exit 127' 20 umount "$LOCAL_VOLUME_MOUNT" >/dev/null 2>&1 \
+            || umount -f "$LOCAL_VOLUME_MOUNT" >/dev/null 2>&1 || true
+        if local_volume_mounted; then
+            warn "$LOCAL_VOLUME_MOUNT is still mounted; restart this Mac to unmount it."
+            return 0
+        fi
+    fi
+    if [ -d "$LOCAL_VOLUME_MOUNT" ] && [ ! -L "$LOCAL_VOLUME_MOUNT" ]; then
+        rmdir "$LOCAL_VOLUME_MOUNT" 2>/dev/null || true
+    fi
+}
 
 # --- The helper login item and the host runner ------------------------------------
 
@@ -307,6 +377,10 @@ if [ -x "$APP_DEST/Contents/MacOS/CuaSpacesMac" ] \
 fi
 retire_local_app "$APP_DEST"
 launchctl bootout "gui/$(id -u)/$LOCAL_DRIVER_LABEL" >/dev/null 2>&1 || true
+# The volume, now that nothing can start the daemon again and while the CLI
+# that stops it is still here.
+stop_local_daemons
+unmount_local_volume
 # Permissions next, while the app is still installed: tccutil resolves the
 # bundle id through the app and fails once it is gone.
 if [ "$KEEP_PERMISSIONS" != 1 ]; then
@@ -350,9 +424,62 @@ fi
 
 # --- State -------------------------------------------------------------------------------
 
-if [ -d "$LOCAL_HOME" ] || [ -L "$LOCAL_HOME" ]; then
-    rm -rf "$LOCAL_HOME"
-    log "removed $LOCAL_HOME"
+# The volume's folders that were kept, for the closing lines.
+KEPT_VOLUMES=()
+
+# Removes everything in the cua home `home` except the volume's state, and
+# `home` itself once it is empty. The homes of other environments (envs/<env>)
+# are cleaned the same way. Links are removed, never followed.
+remove_local_home() {
+    local home="$1" entry name state
+    while IFS= read -r -d '' entry; do
+        name="${entry##*/}"
+        for state in "${LOCAL_VOLUME_STATE_NAMES[@]}"; do
+            [ "$name" = "$state" ] || continue
+            if [ "$DELETE_VOLUME" = 1 ]; then
+                rm -rf -- "$entry"
+                log "deleted the volume's files in $entry"
+            elif [ -L "$entry" ] || ! rmdir "$entry" 2>/dev/null; then
+                KEPT_VOLUMES+=("$entry")
+            fi
+            continue 2
+        done
+        if [ "$name" = envs ] && [ -d "$entry" ] && [ ! -L "$entry" ]; then
+            remove_local_envs "$entry"
+        else
+            rm -rf -- "$entry"
+        fi
+    done < <(find "$home" -mindepth 1 -maxdepth 1 -print0)
+    rmdir "$home" 2>/dev/null || true
+}
+
+remove_local_envs() {
+    local envs="$1" entry
+    while IFS= read -r -d '' entry; do
+        if [ -d "$entry" ] && [ ! -L "$entry" ]; then
+            remove_local_home "$entry"
+        else
+            rm -f -- "$entry"
+        fi
+    done < <(find "$envs" -mindepth 1 -maxdepth 1 -print0)
+    rmdir "$envs" 2>/dev/null || true
+}
+
+if [ "$DELETE_VOLUME" = 1 ] && local_volume_mounted; then
+    warn "keeping the volume's files although --delete-volume-data was given: the volume is still mounted. Rerun this after a restart."
+    DELETE_VOLUME=0
+fi
+if [ -L "$LOCAL_HOME" ]; then
+    LOCAL_HOME_TARGET="$(readlink "$LOCAL_HOME")"
+    rm -f "$LOCAL_HOME"
+    log "removed $LOCAL_HOME, a link; $LOCAL_HOME_TARGET, where it led, was left as it is"
+elif [ -d "$LOCAL_HOME" ]; then
+    remove_local_home "$LOCAL_HOME"
+    if [ -e "$LOCAL_HOME" ]; then
+        log "removed what was in $LOCAL_HOME, except the volume's files"
+    else
+        log "removed $LOCAL_HOME"
+    fi
 fi
 if [ -d "$LOCAL_APP_SUPPORT" ]; then
     rm -rf "$LOCAL_APP_SUPPORT"
@@ -415,8 +542,15 @@ fi
 
 echo ""
 ok "Cua Spaces Local was removed; the released Cua Spaces was left untouched."
+for kept in ${KEPT_VOLUMES[@]+"${KEPT_VOLUMES[@]}"}; do
+    echo "Kept: $kept ($LOCAL_VOLUME_NAME's files, their version history and the changes not uploaded yet)."
+done
+if local_volume_mounted || [ -L "$LOCAL_VOLUME_MOUNT" ] || [ -e "$LOCAL_VOLUME_MOUNT" ]; then
+    echo "Kept: $LOCAL_VOLUME_MOUNT"
+fi
+if [ "${#KEPT_VOLUMES[@]}" -gt 0 ]; then
+    echo "Install Cua Spaces Local again to open those files in ~/$LOCAL_VOLUME_NAME, or rerun this with --delete-volume-data to delete them for good."
+fi
 if [ "$KEEP_PERMISSIONS" = 1 ]; then
-    echo "Kept: ~/$LOCAL_VOLUME_NAME (your files) and the permissions macOS granted $LOCAL_BUNDLE_ID."
-else
-    echo "Kept: ~/$LOCAL_VOLUME_NAME (your files)."
+    echo "Kept: the permissions macOS granted $LOCAL_BUNDLE_ID."
 fi

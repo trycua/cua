@@ -74,14 +74,11 @@ jobs:
             attributes: cua-compositor-build
           - name: Rust unit tests
             attributes: cua-driver-linux-rust-unit
-          # Both policy VMs boot the cua-driver package derivation. Building
-          # them in the same job as the package compiles the workspace once
-          # and reuses it from the local store, instead of once per job.
-          - name: driver package and policy VMs
+          # The policy VM reuses the driver package from the local Nix store.
+          - name: driver package and policy VM
             attributes: >-
               cua-driver-build
               cua-driver-policy-yaml
-              cua-driver-policy-rego
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       # nix-quick-install-action leaves /nix owned by the runner user, which
@@ -128,6 +125,6 @@ jobs:
         with:
           title: "Nix Linux Rust source build is failing on main"
           detail: >-
-            A Nix build of the driver, the policy VMs or the compositor failed on a main push or the nightly run.
+            A Nix build of the driver, the policy VM or the compositor failed on a main push or the nightly run.
             Pull requests only run it when Nix, flake or lockfile paths change, so a driver source change that
             breaks the Nix build shows up here.

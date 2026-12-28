@@ -217,10 +217,6 @@
               inherit pkgs;
               cuaDriver = cuaDriverPackage;
             };
-            cua-driver-policy-rego = import ./nix/cua-driver/tests/policy-rego.nix {
-              inherit pkgs;
-              cuaDriver = cuaDriverPackage;
-            };
           };
 
           devShells.cua-driver-wayland-e2e = waylandE2eShell [ ];

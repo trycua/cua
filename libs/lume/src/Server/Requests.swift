@@ -162,6 +162,8 @@ struct PullRequest: Codable {
 
 struct PullCancelRequest: Codable {
     let name: String
+    /// Tells apart pulls into VMs that share a name.
+    let storage: String?
 }
 
 struct CreateVMRequest: Codable {
@@ -227,6 +229,13 @@ struct CloneRequest: Codable {
     let destLocation: String?
     /// Clone the source's saved machine state too (`POST /lume/vms/:name/suspend`).
     let withSavedState: Bool?
+}
+
+struct StopVMRequest: Codable {
+    var storage: String? = nil
+    var force: Bool? = nil
+    /// Seconds to wait for a graceful shutdown.
+    var timeout: Double? = nil
 }
 
 struct RenameVMRequest: Codable {

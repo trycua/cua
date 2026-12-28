@@ -45,6 +45,22 @@ func childPromiseIsCreatedAfterHandlerLookup() throws {
     #expect(!initializerCalled.withLockedValue { $0 })
 }
 
+@Test("An exit status the guest makes up is a failure, not a crash",
+      arguments: [0, 37, 255, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF])
+func guestChosenExitStatus(status: Int) throws {
+    let channel = EmbeddedChannel()
+    let promise = channel.eventLoop.makePromise(of: SSHResult.self)
+    let handler = CommandExecHandler(
+        command: "true", resultState: CommandResultState(promise: promise))
+    try channel.pipeline.syncOperations.addHandler(handler)
+    channel.pipeline.fireUserInboundEventTriggered(
+        SSHChannelRequestEvent.ExitStatus(exitStatus: status))
+    channel.pipeline.fireUserInboundEventTriggered(ChannelEvent.inputClosed)
+    let result = try promise.futureResult.wait()
+    #expect(UInt32(bitPattern: result.exitCode) == UInt32(status))
+    #expect((result.exitCode == 0) == (status == 0))
+}
+
 @Test("SSH command escaping preserves spaces, empty strings, and special characters")
 func sshCommandEscaping() {
     // Basic tokens that require no escaping

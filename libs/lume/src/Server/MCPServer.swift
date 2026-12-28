@@ -577,7 +577,7 @@ final class LumeMCPServer {
 
     // MARK: - Tool Call Handler
 
-    private func handleToolCall(_ params: CallTool.Parameters) async -> CallTool.Result {
+    func handleToolCall(_ params: CallTool.Parameters) async -> CallTool.Result {
         let startedAt = Date()
         let result: CallTool.Result
         do {
@@ -715,7 +715,7 @@ final class LumeMCPServer {
             sharedDirectories.append(SharedDirectory(hostPath: expandedPath, tag: "shared", readOnly: false))
         }
 
-        if controller.isGuestRunning(name: name) {
+        if controller.isGuestRunning(name: name, storage: storage) {
             return CallTool.Result(
                 content: [.text("Error: \(VMError.alreadyRunning(name).localizedDescription)")],
                 isError: true)
@@ -748,7 +748,7 @@ final class LumeMCPServer {
         }
 
         let start = try await Self.waitForStart(
-            of: run, isStarted: { controller.isGuestRunning(name: name) })
+            of: run, isStarted: { controller.isGuestRunning(name: name, storage: storage) })
         switch start {
         case .failed(let reason):
             return CallTool.Result(

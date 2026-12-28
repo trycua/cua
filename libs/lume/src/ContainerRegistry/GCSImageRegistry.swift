@@ -458,10 +458,9 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         request.httpMethod = "PUT"
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue("\(data.count)", forHTTPHeaderField: "Content-Length")
+        request.httpBody = data
 
-        let (_, response) = try await RegistryURL.withRedactedErrors {
-            try await urlSession.upload(for: request, from: data)
-        }
+        let (_, response) = try await send(request)
 
         guard let httpResponse = response as? HTTPURLResponse else {
             throw GCSRegistryError.invalidResponse
@@ -508,7 +507,7 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
     // MARK: - Private Helper Methods
 
     private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
-        try await RegistryURL.withRedactedErrors { try await urlSession.data(for: request) }
+        try await RegistryURL.withRedactedErrors { try await urlSession.boundedData(for: request) }
     }
 
     /// The API's error text, which may quote a signed URL.
@@ -526,30 +525,15 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
     }
 
     private func downloadFile(from url: URL, to destination: URL, expectedSize: Int64) async throws {
-        let (tempURL, response) = try await RegistryURL.withRedactedErrors {
-            try await urlSession.download(from: url)
-        }
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw GCSRegistryError.invalidResponse
-        }
-
-        guard httpResponse.statusCode == 200 else {
+        do {
+            _ = try await LayerDownload.run(
+                request: URLRequest(url: url), configuration: urlSession.configuration,
+                to: destination, expectedSize: expectedSize, onBytes: { _, _ in })
+        } catch LayerDownloadError.badStatus(let statusCode) {
             throw GCSRegistryError.downloadFailed(
-                url: RegistryURL.redacted(url.absoluteString), statusCode: httpResponse.statusCode)
-        }
-
-        // Move to destination
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
-        }
-        try FileManager.default.moveItem(at: tempURL, to: destination)
-
-        // Verify size
-        let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
-        let actualSize = attributes[.size] as! Int64
-        guard actualSize == expectedSize else {
-            throw GCSRegistryError.sizeMismatch(expected: expectedSize, actual: actualSize)
+                url: RegistryURL.redacted(url.absoluteString), statusCode: statusCode)
+        } catch LayerDownloadError.sizeMismatch(let expected, let actual) {
+            throw GCSRegistryError.sizeMismatch(expected: expected, actual: actual)
         }
     }
 

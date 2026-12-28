@@ -333,14 +333,6 @@ struct ImageMetadata: Codable {
     let timestamp: Date
 }
 
-actor TaskCounter {
-    private var count: Int = 0
-
-    func increment() { count += 1 }
-    func decrement() { count -= 1 }
-    func current() -> Int { count }
-}
-
 class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
     private let registry: String
     private let organization: String
@@ -831,18 +823,18 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                 "Using adaptive download configuration: Concurrency=\(maxConcurrentTasks), Memory-optimized=\(memoryConstrained)"
             )
 
-            let counter = TaskCounter()
             var lz4LayerCount = 0  // Count lz4 layers found
 
             try await withThrowingTaskGroup(of: Int64.self) { group in
+                var running = 0
                 for layer in manifest.layers {
                     if layer.mediaType == "application/vnd.oci.empty.v1+json" {
                         continue
                     }
 
-                    while await counter.current() >= maxConcurrentTasks {
+                    if running >= maxConcurrentTasks {
                         _ = try await group.next()
-                        await counter.decrement()
+                        running -= 1
                     }
 
                     // Identify disk parts by media type
@@ -866,8 +858,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                             continue
                         } else {
                             // Download/Copy Path (Task Group)
+                            running += 1
                             group.addTask { [self] in
-                                await counter.increment()
                                 if FileManager.default.fileExists(atPath: cachedLayer.path) {
                                     let tempPartURL = tempDownloadDir.appendingPathComponent(
                                         "disk.img.part.\(UUID().uuidString)")
@@ -889,7 +881,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                                             markDownloadStarted(digest)
                                             try await self.downloadLayer(
                                                 repository: "\(self.organization)/\(imageName)",
-                                                digest: digest, mediaType: layer.mediaType,
+                                                digest: digest, size: size, mediaType: layer.mediaType,
                                                 token: token,
                                                 to: tempPartURL, maxRetries: 5,
                                                 progress: downloadProgress, manifestId: manifestId
@@ -899,7 +891,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                                         markDownloadStarted(digest)
                                         try await self.downloadLayer(
                                             repository: "\(self.organization)/\(imageName)",
-                                            digest: digest, mediaType: layer.mediaType,
+                                            digest: digest, size: size, mediaType: layer.mediaType,
                                             token: token,
                                             to: tempPartURL, maxRetries: 5,
                                             progress: downloadProgress, manifestId: manifestId
@@ -907,7 +899,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                                     }
                                 }
                                 Logger.debug("Disk part \(currentPartNum) is ready")
-                                await counter.decrement()
                                 return Int64(size)
                             }
                         }
@@ -940,8 +931,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                         }
 
                         // Add task to download/copy the non-disk-part layer
+                        running += 1
                         group.addTask { [self] in
-                            await counter.increment()
                             let cachedLayer = getCachedLayerPath(
                                 manifestId: manifestId, digest: digest)
 
@@ -956,7 +947,6 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                                         try FileManager.default.copyItem(
                                             at: cachedLayer, to: outputURL)
                                         await downloadProgress.addProgress(Int64(size))
-                                        await counter.decrement()  // Decrement before returning
                                         return Int64(size)
                                     }
                                 }
@@ -964,13 +954,12 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                                 markDownloadStarted(digest)
                                 try await self.downloadLayer(
                                     repository: "\(self.organization)/\(imageName)",
-                                    digest: digest, mediaType: mediaType, token: token,
+                                    digest: digest, size: size, mediaType: mediaType, token: token,
                                     to: outputURL, maxRetries: 5,
                                     progress: downloadProgress, manifestId: manifestId
                                 )
                                 // Note: downloadLayer handles caching and marking download complete
                             }
-                            await counter.decrement()
                             return Int64(size)
                         }
                     }
@@ -1663,6 +1652,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
     /// Downloads one blob to `url`, reporting bytes to `progress` as they arrive.
     ///
+    /// The transfer stops once it exceeds `size`, what the manifest states: the
+    /// digest is known only at the end, and until then a registry could fill the disk.
     /// The blob is verified against its digest before it counts as done or is
     /// copied into the cache, so the cache only ever holds verified layers. A
     /// failed attempt drops its in-flight bytes before retrying. Task
@@ -1671,6 +1662,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
     func downloadLayer(
         repository: String,
         digest: String,
+        size: Int,
         mediaType: String,
         token: String,
         to url: URL,
@@ -1708,6 +1700,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                     request: request,
                     configuration: makeLayerSessionConfiguration(),
                     to: url,
+                    expectedSize: Int64(size),
                     onBytes: { bytes, _ in
                         onBytes?(bytes)
                         Task { await progress.updateTransfer(id: transferId, bytesWritten: bytes) }
@@ -3162,7 +3155,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             configuration: config, delegate: CredentialRedirectGuard(), delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let (_, response) = try await RegistryURL.withRedactedErrors {
-            try await session.data(for: request)
+            try await session.boundedData(for: request)
         }
 
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 201 else {
@@ -3207,7 +3200,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         let redirectGuard = CredentialRedirectGuard()
         guard let urlProtocolClasses else {
             return try await RegistryURL.withRedactedErrors {
-                try await URLSession.shared.data(for: request, delegate: redirectGuard)
+                try await URLSession.shared.boundedData(for: request, delegate: redirectGuard)
             }
         }
         let config = URLSessionConfiguration.ephemeral
@@ -3215,7 +3208,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         let session = URLSession(configuration: config)
         defer { session.finishTasksAndInvalidate() }
         return try await RegistryURL.withRedactedErrors {
-            try await session.data(for: request, delegate: redirectGuard)
+            try await session.boundedData(for: request, delegate: redirectGuard)
         }
     }
 
@@ -4001,6 +3994,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             try await downloadLayer(
                 repository: repository,
                 digest: chunk.digest,
+                size: chunk.size,
                 mediaType: chunk.mediaType,
                 token: token,
                 to: blobDest,
@@ -4036,6 +4030,11 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         let layout = try OCIDiskLayout(manifest)
         guard let configLayer = manifest.config else {
             throw PullError.incompleteImage("it has no VM configuration")
+        }
+        // It is read into memory whole.
+        guard configLayer.size <= URLSession.maxResponseBytes else {
+            throw PullError.incompleteImage(
+                "its VM configuration has \(configLayer.size) bytes, which is too large")
         }
         guard
             let nvramLayer = manifest.layers.first(where: {
@@ -4100,6 +4099,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                 try await downloadLayer(
                     repository: repository,
                     digest: configLayer.digest,
+                    size: configLayer.size,
                     mediaType: configLayer.mediaType,
                     token: token,
                     to: blobDest,
@@ -4132,6 +4132,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                 try await downloadLayer(
                     repository: repository,
                     digest: nvramLayer.digest,
+                    size: nvramLayer.size,
                     mediaType: nvramLayer.mediaType,
                     token: token,
                     to: blobDest,
@@ -4311,6 +4312,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                 try await downloadLayer(
                     repository: repository,
                     digest: singleDiskLayer.digest,
+                    size: singleDiskLayer.size,
                     mediaType: singleDiskLayer.mediaType,
                     token: token,
                     to: blobDest,

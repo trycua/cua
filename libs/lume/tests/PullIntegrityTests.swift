@@ -490,7 +490,8 @@ struct LayerChecksumTests {
     private func download(_ body: Data, as digest: String, in workspace: Workspace) async throws {
         ImageServer.serve("/v2/org/\(workspace.image)/blobs/\(digest)", body)
         try await workspace.registry().downloadLayer(
-            repository: "org/\(workspace.image)", digest: digest, mediaType: "x", token: "",
+            repository: "org/\(workspace.image)", digest: digest, size: body.count,
+            mediaType: "x", token: "",
             to: workspace.root.appendingPathComponent("layer"), maxRetries: 1,
             progress: ProgressTracker(), manifestId: "m")
     }

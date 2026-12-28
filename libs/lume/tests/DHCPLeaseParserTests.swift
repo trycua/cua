@@ -43,6 +43,24 @@ struct DHCPLeaseParserTests {
         #expect(Date().timeIntervalSince(startedAt) < 10)
     }
 
+    // MARK: - ARP table
+
+    @Test("a bridged VM is found by its MAC address, whose leading zeros arp drops", arguments: [
+        ("0a:0b:fd:9d:8b:08", "192.168.14.18"),
+        ("0A:0B:FD:9D:8B:08", "192.168.14.18"),
+        ("be:bd:fd:9d:8b:38", "192.168.14.19"),
+        ("1a:0b:fd:9d:8b:08", nil),
+        ("0a:0b:fd:9d:8b:80", nil),
+    ])
+    func arpAddress(mac: String, expected: String?) {
+        let output = """
+            ? (192.168.14.17) at (incomplete) on en0 ifscope [ethernet]
+            ? (192.168.14.18) at a:b:fd:9d:8b:8 on en0 ifscope [ethernet]
+            ? (192.168.14.19) at be:bd:fd:9d:8b:38 on en0 ifscope [ethernet]
+            """
+        #expect(DHCPLeaseParser.arpAddress(in: output, forMAC: mac) == expected)
+    }
+
     // MARK: - Leases
 
     private static let now = Date(timeIntervalSince1970: 0x6900_0000)

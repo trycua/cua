@@ -89,16 +89,22 @@ struct VMDirectory: Sendable {
     }
 
     /// The one path that names this VM, whichever storage name, symbolic link
-    /// or letter case led here. Two VMs that share a name differ in it.
+    /// or letter case led here. Two VMs that share a name differ in it. It stays
+    /// the same when the directory, or the storage it is in, is created later.
     var canonicalPath: String {
-        func resolved(_ url: URL) -> String? {
-            guard let path = realpath(url.path(percentEncoded: false), nil) else { return nil }
-            defer { free(path) }
-            return String(cString: path)
+        var existing = dir.url
+        var missing: [String] = []
+        while true {
+            if let path = realpath(existing.path(percentEncoded: false), nil) {
+                defer { free(path) }
+                let base = String(cString: path)
+                return ([base == "/" ? "" : base] + missing.reversed()).joined(separator: "/")
+            }
+            let parent = existing.deletingLastPathComponent()
+            guard parent.path != existing.path, existing.path != "/" else { return dir.path }
+            missing.append(existing.lastPathComponent)
+            existing = parent
         }
-        if let path = resolved(dir.url) { return path }
-        let parent = dir.url.deletingLastPathComponent()
-        return (resolved(parent) ?? Path(parent).path) + "/" + dir.name
     }
 }
 

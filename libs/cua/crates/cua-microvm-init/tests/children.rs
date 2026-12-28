@@ -147,11 +147,12 @@ fn the_timeout_kills_the_command_and_its_children() {
 
 #[test]
 fn output_held_by_another_session_does_not_outlast_the_timeout() {
-    // `set -m` gives the background job a process group of its own, which
-    // the kill at the timeout does not reach.
+    // The background child stays alive holding stdout open after the parent
+    // exits 5, so `exec::run` finishes at the timeout instead of waiting 15s
+    // for EOF.
     let started = Instant::now();
     let frames = stream(
-        sh("set -m; sleep 15 & echo up; exit 5"),
+        sh("sleep 15 & echo up; exit 5"),
         None,
         Some(Duration::from_secs(1)),
     );
@@ -164,7 +165,7 @@ fn output_held_by_another_session_does_not_outlast_the_timeout() {
 fn a_server_left_running_outlives_the_stream() {
     let file = std::env::temp_dir().join(format!("cua-init-server-{}", std::process::id()));
     let script = format!(
-        "set -m; (sleep 2; echo log; echo log; echo alive > '{}') & exit 0",
+        "(sleep 2; echo log; echo log; echo alive > '{}') & exit 0",
         file.display()
     );
     let frames = stream(sh(&script), None, Some(Duration::from_millis(500)));

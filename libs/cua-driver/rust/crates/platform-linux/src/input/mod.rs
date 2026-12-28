@@ -3464,11 +3464,11 @@ pub fn send_click_with_modifiers(
             })?;
         pressed.check()?;
         req.pause(click_gap());
+        // Also keeps the connection open until the server has the release.
         if let Some(released) = posted.release()? {
             released.check()?;
         }
     }
-    settle_synthetic_events(&conn);
     Ok(())
 }
 pub fn send_button_down(req: Request<'_>, xid: u64, x: i32, y: i32, button: u8) -> Result<()> {
@@ -4354,9 +4354,9 @@ fn send_key_to_target(
     // race closed; the guard then reinstates the original keysyms on drop.
     if remap_guard.is_some() || !remap_guards.is_empty() {
         sleep(DEFAULT_KEY_GAP);
+        drop(remap_guard);
+        settle_synthetic_events(&conn);
     }
-    drop(remap_guard);
-    settle_synthetic_events(&conn);
     Ok(())
 }
 

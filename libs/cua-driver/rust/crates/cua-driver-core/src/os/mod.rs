@@ -165,6 +165,21 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// [`Self::capture_window`].
     fn walk_tree(&self, window: &Self::Window, walk: &TreeWalk) -> RawTree<Self::Snapshot>;
     fn capture_window(&self, window: &Self::Window, request: ShotRequest) -> ShotRead;
+    /// Like [`Self::capture_window`], invoking `record` as each [`ShotAttempt`]
+    /// completes so recorded diagnostics survive if the outer capture wait
+    /// expires before this call returns.
+    fn capture_window_recording(
+        &self,
+        window: &Self::Window,
+        request: ShotRequest,
+        record: &mut dyn FnMut(ShotAttempt),
+    ) -> ShotRead {
+        let read = self.capture_window(window, request);
+        for attempt in &read.attempts {
+            record(attempt.clone());
+        }
+        read
+    }
     /// What the window system says of the window now, or why it no longer is
     /// the one that was read.
     fn window_facts(&self, window: &Self::Window) -> Result<WindowFacts, Refusal>;

@@ -1324,6 +1324,7 @@ pub(crate) fn invalidate_space_cache() {
     invalidate_primed_key_windows();
     crate::windows::invalidate_window_description_cache();
     crate::capture::invalidate_window_parent_cache();
+    crate::capture::invalidate_visible_frame_cache();
 }
 
 pub(crate) fn ensure_active_space_observer() -> bool {

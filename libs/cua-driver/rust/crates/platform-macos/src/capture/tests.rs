@@ -1467,3 +1467,38 @@ fn finalize_capture_handles_unplaced_shot_confirmation_and_preverified_shot() {
         fault.detail
     );
 }
+
+#[test]
+fn route_records_each_attempt_incrementally_and_shared_display_timeout_is_budget_skip() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    let mut streamed = Vec::new();
+    let (image, attempts) = route_recording(
+        false,
+        true,
+        deadline,
+        || start,
+        |backend, _| match backend {
+            Screencapturekit => Err(Miss::new(Error, "not listed")),
+            Skylight => Ok("sky"),
+            Screencapture => panic!("disabled screencapture must not be asked"),
+        },
+        |attempt| streamed.push((attempt.backend, attempt.outcome)),
+    );
+    assert_eq!(image, Some("sky"));
+    assert_eq!(
+        streamed,
+        vec![
+            ("screencapturekit", Error),
+            ("screencapture", Disabled),
+            ("skylight", Done),
+        ]
+    );
+    assert_eq!(attempts.len(), streamed.len());
+
+    let skip = shared_display::skip_attempt(shared_display::SkipReason::TimedOut, 12);
+    assert_eq!(skip.outcome, SkippedBudget);
+    assert_eq!(skip.detail.as_deref(), Some("timed_out"));
+    let refused = failure(7, false, &[skip], Duration::from_millis(12));
+    assert_eq!(refused.fault().unwrap().reason, Some("timed_out"));
+}

@@ -107,6 +107,9 @@ async def stop(name: str) -> None
 
 Stop and clean up a VM/container.
 
+This may delete it (an ephemeral one, for example). Code that needs the
+sandbox afterwards, such as `checkpoint`, must not call it.
+
 #### Runtime.is_ready
 
 ```python
@@ -172,6 +175,8 @@ async def checkpoint(name: str, checkpoint_name: str, **opts) -> CheckpointInfo
 ```
 
 Capture the current state of a running sandbox as a named checkpoint.
+
+Never deletes the sandbox, ephemeral or not.
 
 #### Runtime.list_checkpoints
 
@@ -542,8 +547,14 @@ async def checkpoint(name: str, checkpoint_name: str, **opts)
 
 Stop *name*, clone it into a checkpoint, then restart *name*.
 
-Stops, clones and restarts, so clones are always taken from a clean
-stopped state.
+Stops, clones and restarts, so clones are always taken from a stopped
+VM. *name* is never deleted, ephemeral or not. Raises `RuntimeError`
+without cloning when *name* does not exist or cannot be stopped.
+
+Local SDK-managed VMs are suspended and resumed through the SDK so they
+keep their setup share, published ports and network settings, unless
+`opts` passes non-default run options (anything other than
+`no_display=True` and an empty `shared_directories`).
 
 #### LumeRuntime.list_checkpoints
 

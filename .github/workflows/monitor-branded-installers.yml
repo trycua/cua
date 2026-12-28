@@ -8,6 +8,9 @@ name: Monitor branded installer endpoints
 #            and Windows, exactly as the documented one-liners do:
 #              /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
 #              & ([scriptblock]::Create((irm https://cua.ai/driver/install.ps1))) -NoAutoStart -NoPathUpdate
+#            The scripts are downloaded first and run only if they are byte for
+#            byte the ones recently on main, so a tampered endpoint fails the
+#            canary instead of running.
 #
 # A failure opens (or comments on) one deduplicated `bug` issue per canary so
 # a broken default install is noticed within hours, not when a user reports
@@ -138,6 +141,8 @@ jobs:
         os: [ubuntu-latest, macos-26, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    permissions:
+      contents: read
     env:
       # Pushes exercise the pushed installer and release state directly, so a
       # change is tested before the branded endpoints finish propagating it.
@@ -147,13 +152,19 @@ jobs:
       CUA_DRIVER_RS_TELEMETRY_ENABLED: "false"
       CUA_TELEMETRY_ENABLED: "false"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           sparse-checkout: |
             .github/actions/apt-install
             .github/release-state
+            .github/scripts
             libs/cua-driver/scripts
+
+      - name: Download the branded installers and match them to main
+        if: env.INSTALLER_SOURCE == 'cua.ai'
+        shell: bash
+        run: bash .github/scripts/fetch_branded_installers.sh branded-installers
 
       - name: Install Linux runtime libraries
         if: runner.os == 'Linux'
@@ -184,7 +195,7 @@ jobs:
           if [[ "$INSTALLER_SOURCE" == "checkout" ]]; then
             /bin/bash libs/cua-driver/scripts/install.sh 2>&1 | tee "$CANARY/install.log"
           else
-            /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)" 2>&1 | tee "$CANARY/install.log"
+            /bin/bash -c "$(cat branded-installers/install.sh)" 2>&1 | tee "$CANARY/install.log"
           fi
 
           INSTALLED="$CUA_DRIVER_RS_INSTALL_DIR/cua-driver"
@@ -281,7 +292,7 @@ jobs:
             & ./libs/cua-driver/scripts/install.ps1 -NoAutoStart -NoPathUpdate
           }
           else {
-            & ([scriptblock]::Create((Invoke-RestMethod https://cua.ai/driver/install.ps1))) -NoAutoStart -NoPathUpdate
+            & ([scriptblock]::Create((Get-Content -Raw -LiteralPath branded-installers/install.ps1))) -NoAutoStart -NoPathUpdate
           }
           $binary = Join-Path $env:CUA_DRIVER_RS_INSTALL_DIR "cua-driver.exe"
           if (-not (Test-Path -LiteralPath $binary)) {

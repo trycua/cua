@@ -3,8 +3,13 @@
 `dtolnay/rust-toolchain@stable` installs whatever stable is today. When Rust
 1.100.0 shipped, its rustfmt formatted `raw_client!` invocations differently,
 so `cargo fmt --check` failed on every PR (and on main) with no code change.
-Pin the compiler: `dtolnay/rust-toolchain@<x.y.z>`, or no install step at all
-so rustup reads the workspace's `rust-toolchain.toml`.
+Pin the compiler with the action's `toolchain: <x.y.z>` input, or use no install
+step at all so rustup reads the workspace's `rust-toolchain.toml`.
+
+The action itself is pinned to a commit in the history of its `master` branch,
+as its README requires: the commits its version branches (`@1.97.1`) point to
+are rewritten and later garbage-collected. A master commit has no default
+toolchain, so every step names one.
 """
 
 import re
@@ -18,8 +23,6 @@ import yaml
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = sorted((ROOT / ".github/workflows").glob("*.yml"))
 
-# `dtolnay/rust-toolchain` SHAs that are the moving `stable` branch.
-FLOATING_SHAS = {"6bed0761d98439e5a578e2877258200ad565ba87"}
 FLOATING_CHANNELS = {"stable", "beta", "nightly", "master"}
 LINTS = re.compile(r"\bcargo\s+(\+\S+\s+)?(fmt|clippy)\b|\brustfmt\b|\bcargo-clippy\b")
 FLOATING_RUN = re.compile(r"rustup\s+(default|update|toolchain\s+install)\s+(stable|beta|nightly)\b")
@@ -33,16 +36,18 @@ def _jobs():
                 yield path.name, name, job["steps"]
 
 
+def _channel(step):
+    return str((step.get("with") or {}).get("toolchain") or "")
+
+
 def _floating_installs(steps):
     found = []
     for step in steps:
         uses = step.get("uses") or ""
         if uses.startswith("dtolnay/rust-toolchain@"):
-            ref = uses.split("@", 1)[1]
-            with_ = step.get("with") or {}
-            channel = str(with_.get("toolchain") or ref)
-            if ref in FLOATING_SHAS or channel in FLOATING_CHANNELS:
-                found.append(uses + (f" (toolchain: {channel})" if channel != ref else ""))
+            channel = _channel(step)
+            if channel in FLOATING_CHANNELS:
+                found.append(f"{uses} (toolchain: {channel})")
         if FLOATING_RUN.search(step.get("run") or ""):
             found.append(step["run"].strip().splitlines()[0])
     return found
@@ -50,6 +55,18 @@ def _floating_installs(steps):
 
 def _lints(steps):
     return any(LINTS.search(step.get("run") or "") for step in steps)
+
+
+def test_every_install_step_names_its_toolchain():
+    offenders = []
+    steps_by_file = [(f"{wf}: job {job}", steps) for wf, job, steps in _jobs()]
+    for path in sorted((ROOT / ".github/actions").glob("*/action.yml")):
+        steps_by_file.append((path.parent.name, (yaml.safe_load(path.read_text()).get("runs") or {}).get("steps") or []))
+    for where, steps in steps_by_file:
+        for step in steps:
+            if (step.get("uses") or "").startswith("dtolnay/rust-toolchain@") and not _channel(step):
+                offenders.append(where)
+    assert not offenders, "Pass `toolchain:` to dtolnay/rust-toolchain:\n" + "\n".join(offenders)
 
 
 def test_no_rust_lint_job_uses_a_floating_toolchain():
@@ -61,8 +78,8 @@ def test_no_rust_lint_job_uses_a_floating_toolchain():
     ]
     assert not offenders, (
         "These jobs run rustfmt/clippy on a floating Rust toolchain, so a new Rust release can "
-        "break CI with no code change. Use dtolnay/rust-toolchain@<x.y.z> matching the workspace's "
-        "rust-toolchain.toml:\n" + "\n".join(offenders)
+        "break CI with no code change. Pass dtolnay/rust-toolchain a `toolchain:` matching the "
+        "workspace's rust-toolchain.toml:\n" + "\n".join(offenders)
     )
 
 
@@ -74,10 +91,10 @@ def test_pinned_install_steps_match_the_workspace_toolchain():
             continue
         for step in steps:
             uses = step.get("uses") or ""
-            if uses.startswith("dtolnay/rust-toolchain@") and not (step.get("with") or {}).get("toolchain"):
-                ref = uses.split("@", 1)[1]
-                if PINNED.match(ref) and ref != pinned and not ref.startswith("nightly"):
-                    mismatched.append(f"{wf}: job {job}: {uses}")
+            if uses.startswith("dtolnay/rust-toolchain@"):
+                channel = _channel(step)
+                if PINNED.match(channel) and channel != pinned and not channel.startswith("nightly"):
+                    mismatched.append(f"{wf}: job {job}: toolchain {channel}")
     assert not mismatched, f"Pin to {pinned} (libs/cua/rust-toolchain.toml):\n" + "\n".join(mismatched)
 
 
@@ -111,12 +128,12 @@ def _toolchain_dir(workdir: str) -> bool:
 def test_cross_targets_are_installed_for_the_pinned_toolchain():
     """Cargo uses the toolchain pinned by rust-toolchain.toml, not whatever the
     workflow installed first. A target added to another toolchain (for example
-    `dtolnay/rust-toolchain@stable` with `targets:`) leaves the pinned one
+    `toolchain: stable` with `targets:`) leaves the pinned one
     without that target's std: `error[E0463]: can't find crate for core`
     (cua-spacesd-v0.16.0 release run).
 
     So a step that adds targets must either install the pinned compiler
-    itself (`dtolnay/rust-toolchain@<x.y.z>` equal to libs/cua's pin), or run
+    itself (`toolchain: <x.y.z>` equal to libs/cua's pin), or run
     `rustup target add` from a directory governed by a rust-toolchain.toml
     (or name `--toolchain`).
     """
@@ -132,10 +149,7 @@ def test_cross_targets_are_installed_for_the_pinned_toolchain():
                 with_ = step.get("with") or {}
                 where = f"{path.relative_to(ROOT)}: {step.get('name') or uses or step.get('run', '')[:40]!r}"
                 if uses.startswith("dtolnay/rust-toolchain@") and with_.get("targets"):
-                    channel = str(with_.get("toolchain") or uses.split("@", 1)[1])
-                    sha = re.search(re.escape(uses) + r"\s+#\s*(\S+)", path.read_text())
-                    if re.fullmatch(r"[0-9a-f]{40}", channel) and sha:
-                        channel = sha.group(1)  # SHA pin: its trailing comment names the version
+                    channel = _channel(step)
                     if channel != pinned:
                         offenders.append(f"{where}: installs {channel!r}, pinned toolchain is {pinned}")
                 run = step.get("run") or ""

@@ -121,7 +121,9 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
@@ -222,7 +224,9 @@ jobs:
           path: ${{ runner.temp }}
           merge-multiple: "true"
       # Only Tauri still compiles a Rust fixture on the test runner.
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
         if: matrix.shard.name != 'electron' && inputs.harness_filter != 'electron'
       - uses: ./.github/actions/rust-cache
         if: matrix.shard.name != 'electron' && inputs.harness_filter != 'electron'

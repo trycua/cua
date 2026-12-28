@@ -141,7 +141,9 @@ jobs:
       - name: Start diagnostics sampler
         shell: pwsh
         run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Start
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       # Only the PR shared lane builds the fast driver alongside the tests.
       - uses: ./.github/actions/rust-cache
         if: github.event_name == 'pull_request' && env.CUA_E2E_DESKTOP == 'shared'
@@ -217,7 +219,9 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/windows-fast-driver
         if: matrix.part == 'driver' && github.event_name == 'pull_request'
         id: windows-driver
@@ -280,7 +284,9 @@ jobs:
       - name: Start diagnostics sampler
         shell: pwsh
         run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Start
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         if: env.CUA_E2E_DESKTOP == ''
         with:
@@ -351,7 +357,9 @@ jobs:
       - name: Start diagnostics sampler
         shell: pwsh
         run: .\scripts\ci\windows\e2e-diagnostics.ps1 -Action Start
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         if: env.CUA_E2E_DESKTOP == ''
         with:
@@ -410,7 +418,9 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       # The regression probe builds in debug. Only install-local builds
       # the release binary and UIA helper together.
       - uses: ./.github/actions/rust-cache

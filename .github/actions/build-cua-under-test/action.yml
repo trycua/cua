@@ -41,7 +41,9 @@ runs:
       with:
         install-deps: "false"
         free-more: "true"
-    - uses: dtolnay/rust-toolchain@1.97.1
+    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      with:
+        toolchain: 1.97.1
     # The doctor matrix seeds one entry per component. Preflight and the
     # nightly doctor build several on one runner: unpack those entries into
     # one content-addressed directory, but never save the combined contents.

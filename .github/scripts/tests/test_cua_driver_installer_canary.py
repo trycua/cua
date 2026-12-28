@@ -30,6 +30,8 @@ def test_canary_never_runs_untrusted_code_and_has_least_privilege(workflow: dict
     triggers = workflow[True]  # PyYAML parses `on` as True
     assert "pull_request" not in triggers and "pull_request_target" not in triggers
     assert workflow["permissions"] == {"contents": "read", "issues": "write"}
+    # Only the report job files issues; the job that runs the installers cannot.
+    assert workflow["jobs"]["canary"]["permissions"] == {"contents": "read"}
 
 
 def test_canary_uses_default_resolution_on_every_platform(workflow: dict) -> None:
@@ -39,7 +41,7 @@ def test_canary_uses_default_resolution_on_every_platform(workflow: dict) -> Non
     assert canary["env"]["CANARY_PIN"] == "${{ inputs.version }}"
 
     unix = step(canary, "Run the canonical macOS/Linux installer with default resolution")["run"]
-    assert '/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"' in unix
+    assert '/bin/bash -c "$(cat branded-installers/install.sh)"' in unix
     assert "unset CUA_DRIVER_RS_VERSION GH_TOKEN GITHUB_TOKEN" in unix
     assert unix.index("unset CUA_DRIVER_RS_VERSION") < unix.index('export CUA_DRIVER_RS_VERSION="$CANARY_PIN"')
     for isolation in ('export HOME="$CANARY/home"', 'export CUA_DRIVER_RS_HOME=', 'export CUA_DRIVER_RS_INSTALL_DIR="$CANARY/bin"'):
@@ -50,8 +52,63 @@ def test_canary_uses_default_resolution_on_every_platform(workflow: dict) -> Non
     assert unix.index('xcrun stapler validate "$APP"') < unix.index('spctl -a -vvv -t exec "$APP"')
 
     windows = step(canary, "Run the canonical Windows installer with default resolution")["run"]
-    assert "[scriptblock]::Create((Invoke-RestMethod https://cua.ai/driver/install.ps1))) -NoAutoStart -NoPathUpdate" in windows
+    assert "[scriptblock]::Create((Get-Content -Raw -LiteralPath branded-installers/install.ps1))) -NoAutoStart -NoPathUpdate" in windows
     assert "Get-AuthenticodeSignature" in windows
+
+
+def test_canary_checks_the_branded_installers_before_running_them(workflow: dict) -> None:
+    steps = workflow["jobs"]["canary"]["steps"]
+    names = [entry.get("name") for entry in steps]
+    fetch = step(workflow["jobs"]["canary"], "Download the branded installers and match them to main")
+    assert fetch["if"] == "env.INSTALLER_SOURCE == 'cua.ai'"
+    assert fetch["run"] == "bash .github/scripts/fetch_branded_installers.sh branded-installers"
+    for platform in ("macOS/Linux", "Windows"):
+        assert steps.index(fetch) < names.index(f"Run the canonical {platform} installer with default resolution")
+
+
+INSTALLER_FILES = ("install.sh", "install.ps1", "_install-rust.sh", "_install-common.sh", "_install-common.psm1")
+
+
+@pytest.mark.parametrize("served", ["current", "previous", "tampered"])
+def test_fetch_accepts_only_installers_that_were_on_main(tmp_path: Path, served: str) -> None:
+    def git(*args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+             "-c", "core.hooksPath=/dev/null", *args],
+            check=True, capture_output=True, cwd=upstream,
+        )
+
+    upstream = tmp_path / "upstream"
+    scripts = upstream / "libs/cua-driver/scripts"
+    scripts.mkdir(parents=True)
+    endpoint = tmp_path / "endpoint"
+    endpoint.mkdir()
+    git("init", "-q", "-b", "main")
+    for version in ("previous", "current"):
+        for name in INSTALLER_FILES:
+            (scripts / name).write_bytes(f"{version} {name}\r\n".encode())
+            if version == served or (served == "tampered" and version == "current"):
+                (endpoint / name).write_bytes(f"{version} {name}\r\n".encode())
+        git("add", ".")
+        git("commit", "-q", "-m", version)
+    if served == "tampered":
+        (endpoint / "_install-rust.sh").write_text("something else\n")
+
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "clone", "-q", "--depth=1", upstream.as_uri(), str(checkout)], check=True, capture_output=True)
+    result = subprocess.run(
+        ["bash", str(REPO_ROOT / ".github/scripts/fetch_branded_installers.sh"), "out"],
+        cwd=checkout, capture_output=True, text=True,
+        env={**os.environ, "CUA_BRANDED_BASE_URL": endpoint.as_uri()},
+    )
+    kept = {path.name for path in (checkout / "out").iterdir()}
+    if served == "tampered":
+        assert result.returncode != 0
+        assert "::error::" in result.stderr and "_install-rust.sh" in result.stderr
+        assert kept == set(INSTALLER_FILES) - {"_install-rust.sh"}
+    else:
+        assert result.returncode == 0, result.stderr
+        assert kept == set(INSTALLER_FILES)
 
 
 def test_failures_open_one_bug_issue_per_canary(workflow: dict) -> None:

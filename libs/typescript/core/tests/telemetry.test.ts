@@ -129,6 +129,74 @@ describe('Telemetry', () => {
     });
   });
 
+  describe('enable()', () => {
+    const writeMachineSetting = (value: string) => {
+      fs.mkdirSync(path.join(home, '.cua'));
+      fs.writeFileSync(
+        path.join(home, '.cua', 'config.toml'),
+        `[telemetry]\nenabled = "${value}"\n`
+      );
+    };
+
+    const expectStaysOff = ({ telemetry, client, factory }: ReturnType<typeof make>) => {
+      telemetry.enable();
+      telemetry.recordEvent('evt');
+      expect(telemetry.enabled).toBe(false);
+      expect(factory).not.toHaveBeenCalled();
+      expect(client.capture).not.toHaveBeenCalled();
+      expect(fs.existsSync(path.join(home, '.config'))).toBe(false);
+    };
+
+    it.each([
+      ['DO_NOT_TRACK', '1'],
+      ['CUA_TELEMETRY', '0'],
+      ['CUA_TELEMETRY_ENABLED', 'false'],
+      ['CUA_TELEMETRY_DISABLED', '1'],
+    ])('cannot override %s=%s', (name, value) => {
+      expectStaysOff(make({ [name]: value }));
+    });
+
+    it('cannot override the machine setting', () => {
+      writeMachineSetting('off');
+      expectStaysOff(make());
+    });
+
+    it('cannot override the machine setting under CUA_HOME', () => {
+      const custom = path.join(home, 'custom');
+      fs.mkdirSync(custom);
+      fs.writeFileSync(path.join(custom, 'config.toml'), 'telemetry.enabled = "off"\n');
+      expectStaysOff(make({ CUA_HOME: custom }));
+    });
+
+    it('reads opt-outs set in process.env after construction', async () => {
+      const { client, factory } = fakeFactory();
+      const telemetry = new Telemetry({ clientFactory: factory, homeDir: home });
+      await telemetry.disable();
+      process.env.DO_NOT_TRACK = '1';
+      telemetry.enable();
+      telemetry.recordEvent('evt');
+      expect(telemetry.enabled).toBe(false);
+      expect(client.capture).not.toHaveBeenCalled();
+    });
+
+    it('turns telemetry on in CI, where it is only off by default', () => {
+      const { telemetry, client } = make({ CI: 'true' });
+      expect(telemetry.enabled).toBe(false);
+      telemetry.enable();
+      telemetry.recordEvent('evt');
+      expect(telemetry.enabled).toBe(true);
+      expect(client.capture).toHaveBeenCalledTimes(1);
+    });
+
+    it('turns telemetry back on after disable()', async () => {
+      const { telemetry } = make();
+      await telemetry.disable();
+      expect(telemetry.enabled).toBe(false);
+      telemetry.enable();
+      expect(telemetry.enabled).toBe(true);
+    });
+  });
+
   describe('privacy', () => {
     it('does not create the id file or a client when disabled', () => {
       const { telemetry, client, factory } = make({ CUA_TELEMETRY: '0' });

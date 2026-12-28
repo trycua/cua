@@ -59,6 +59,14 @@ export function isCI(env: Env = process.env): boolean {
  * home directory for the client); without either no config file is read.
  */
 export function isTelemetryEnabledFromEnv(env: Env = process.env, homeDir?: string): boolean {
+  return telemetryChoice(env, homeDir) ?? !isCI(env);
+}
+
+/**
+ * What the user chose in the environment or the machine setting: false is an
+ * opt-out that nothing in the process may override, undefined is no choice.
+ */
+function telemetryChoice(env: Env, homeDir?: string): boolean | undefined {
   const dnt = norm(env.DO_NOT_TRACK);
   if (dnt !== '' && dnt !== '0') return false;
   const cua = norm(env.CUA_TELEMETRY);
@@ -66,10 +74,7 @@ export function isTelemetryEnabledFromEnv(env: Env = process.env, homeDir?: stri
   if (FALSY.has(norm(env.CUA_TELEMETRY_ENABLED))) return false;
   if (TRUTHY.has(norm(env.CUA_TELEMETRY_DISABLED))) return false;
   if (TRUTHY.has(cua)) return true;
-  const machine = machineTelemetrySetting(env, homeDir);
-  if (machine !== undefined) return machine;
-  if (isCI(env)) return false;
-  return true;
+  return machineTelemetrySetting(env, homeDir);
 }
 
 /**
@@ -159,12 +164,14 @@ export class PostHogTelemetryClient {
   private posthogClient?: PostHogLike;
   private counters: Record<string, number> = {};
   private readonly clientFactory: PostHogFactory;
+  private readonly env: Env;
   private readonly homeDir: string;
 
   private logger = pino({ name: 'core.telemetry' });
 
   constructor(options: TelemetryClientOptions = {}) {
     const env = options.env ?? process.env;
+    this.env = env;
     this.clientFactory = options.clientFactory ?? defaultFactory;
     this.homeDir = options.homeDir ?? os.homedir();
     this.config = {
@@ -337,19 +344,12 @@ export class PostHogTelemetryClient {
   }
 
   /**
-   * Enable telemetry collection for this process. Explicit opt-outs in the
-   * environment (DO_NOT_TRACK, CUA_TELEMETRY=0, ...) still win.
+   * Enable telemetry collection for this process, including in CI. The user's
+   * opt-outs still win: the environment (DO_NOT_TRACK, CUA_TELEMETRY=0, ...)
+   * and the machine setting (`cua telemetry off`).
    */
   enable(): void {
-    if (
-      !isTelemetryEnabledFromEnv(
-        {
-          ...process.env,
-          CUA_TELEMETRY: process.env.CUA_TELEMETRY || '1',
-        },
-        this.homeDir
-      )
-    ) {
+    if (telemetryChoice(this.env, this.homeDir) === false) {
       return;
     }
     this.config.enabled = true;

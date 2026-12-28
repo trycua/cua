@@ -1,0 +1,171 @@
+"""App installers and the Dockerfile verify what they download before using it."""
+
+import base64
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import zipfile
+from pathlib import Path
+
+import pytest
+from cua_bench.apps import _download, godot, unity
+from cua_bench.apps.registry import AppRegistry
+
+URL = "https://downloads.test/tool.zip"
+
+
+class Session:
+    """Records commands; ``run`` (optional) executes them."""
+
+    def __init__(self, os_type, run=None, arch=""):
+        self.os_type, self.run, self.arch, self.commands = os_type, run, arch, []
+
+    async def run_command(self, command, *, check=True, timeout=None):
+        self.commands.append(command)
+        if self.run:
+            return self.run(command)
+        return {"stdout": self.arch, "stderr": "", "return_code": 0, "exit_code": 0}
+
+
+def script(command):
+    """The sh or PowerShell source of an install command."""
+    if command.startswith("sh -c "):
+        return shlex.split(command)[2]
+    return base64.b64decode(command.split()[-1]).decode("utf-16-le")
+
+
+@pytest.fixture
+def machine(tmp_path):
+    """Run commands with a private HOME and TMPDIR and a ``curl`` serving one file."""
+    if os.name == "nt":
+        pytest.skip("needs sh")
+    served, home, tmp, tools = (tmp_path / n for n in ("served", "home", "tmp", "bin"))
+    for directory in (home, tmp, tools):
+        directory.mkdir()
+    curl = tools / "curl"
+    curl.write_text(
+        "#!/bin/sh\n"
+        'while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\n'
+        f'cat {shlex.quote(str(served))} > "$out"\n'
+    )
+    curl.chmod(0o755)
+    env = {"HOME": str(home), "TMPDIR": str(tmp), "PATH": f"{tools}:{os.environ['PATH']}"}
+
+    def run(command):
+        done = subprocess.run(["sh", "-c", command], env=env, capture_output=True, text=True)
+        # Non-strict sessions report return_code 0 whatever happened.
+        return {
+            "stdout": done.stdout,
+            "stderr": done.stderr,
+            "return_code": 0,
+            "exit_code": done.returncode,
+        }
+
+    run.served, run.home, run.tmp = served, home, tmp
+    return run
+
+
+def test_posix_install_runs_only_verified_files(machine):
+    machine.served.write_bytes(b"good")
+    good = hashlib.sha256(b"good").hexdigest()
+    command = _download.posix_install(URL, good, 'cp "$file" "$HOME/installed"')
+    assert machine(command)["exit_code"] == 0
+    assert (machine.home / "installed").read_bytes() == b"good"
+    assert list(machine.tmp.iterdir()) == []
+
+    (machine.home / "installed").unlink()
+    machine.served.write_bytes(b"tampered")
+    result = machine(command)
+    assert result["exit_code"] == 1
+    assert "sha256 mismatch" in result["stderr"]
+    assert list(machine.home.iterdir()) == []
+    assert list(machine.tmp.iterdir()) == []
+
+
+@pytest.mark.skipif(not shutil.which("unzip"), reason="needs unzip")
+async def test_godot_install_refuses_a_tampered_zip(machine):
+    name = "Godot_v9.9-stable_linux.x86_64"
+    with zipfile.ZipFile(machine.served, "w") as archive:
+        archive.writestr(name, "binary")
+    digest = hashlib.sha256(machine.served.read_bytes()).hexdigest()
+    session = Session("linux", machine)
+    await AppRegistry.install_app(session, "godot", version="9.9", sha256=digest)
+    assert os.access(machine.home / "Desktop" / "Godot", os.X_OK)
+
+    (machine.home / "Desktop" / name).unlink()
+    session.commands.clear()
+    with pytest.raises(RuntimeError, match="sha256 mismatch"):
+        await AppRegistry.install_app(session, "godot", version="9.9", sha256="0" * 64)
+    assert not (machine.home / "Desktop" / name).exists()
+    assert len(session.commands) == 1  # no shortcut either
+
+
+async def test_godot_refuses_an_unpinned_version():
+    session = Session("linux")
+    with pytest.raises(ValueError, match="no pinned SHA-256"):
+        await AppRegistry.install_app(session, "godot", version="4.3")
+    with pytest.raises(ValueError, match="invalid Godot version"):
+        await AppRegistry.install_app(session, "godot", version="4;id", sha256="0" * 64)
+    assert session.commands == []
+
+
+@pytest.mark.parametrize("mono", [False, True])
+@pytest.mark.parametrize("os_type", ["linux", "windows", "macos"])
+async def test_godot_default_version_is_pinned(os_type, mono):
+    session = Session(os_type)
+    await AppRegistry.install_app(session, "godot", mono=mono)
+    source = script(session.commands[0])
+    name = re.search(r"/(Godot_v4\.2\.1-stable_[\w.]+\.zip)", source)[1]
+    assert godot._SHA256[name] in source
+
+
+@pytest.mark.parametrize(
+    ("os_type", "arch", "expected"),
+    [
+        ("linux", "", (unity._APT_KEY_URL, unity._APT_KEY_SHA256)),
+        ("windows", "AMD64", unity._HUB_WINDOWS["x64"]),
+        ("windows", "ARM64", unity._HUB_WINDOWS["arm64"]),
+        ("macos", "x86_64", unity._HUB_MACOS["x64"]),
+        ("macos", "arm64", unity._HUB_MACOS["arm64"]),
+    ],
+)
+async def test_unity_download_is_pinned(os_type, arch, expected):
+    session = Session(os_type, arch=arch)
+    await AppRegistry.install_app(session, "unity", with_shortcut=False)
+    source = script(session.commands[-1])
+    assert all(value in source for value in expected)
+
+
+async def test_unity_install_failure_is_raised():
+    failed = {"stdout": "", "stderr": "E: no", "return_code": 0, "exit_code": 100}
+    with pytest.raises(RuntimeError, match="Unity Hub install failed: E: no"):
+        await AppRegistry.install_app(Session("linux", lambda command: failed), "unity")
+
+
+def test_windows_install_verifies_before_running():
+    source = script(_download.windows_install(URL, "a" * 64, "  RUN-IT"))
+    order = [source.index(s) for s in ("Invoke-WebRequest", "Get-FileHash", "throw", "RUN-IT")]
+    assert order == sorted(order)
+    assert "a" * 64 in source
+
+
+@pytest.mark.parametrize(
+    ("url", "sha256"),
+    [(URL, "abc"), ("http://downloads.test/tool.zip", "a" * 64), ("https://x.test/a;b", "a" * 64)],
+)
+def test_malformed_pins_are_rejected(url, sha256):
+    for build in (_download.posix_install, _download.windows_install):
+        with pytest.raises(ValueError):
+            build(url, sha256, ":")
+
+
+def test_dockerfile_pipes_no_download_into_a_shell():
+    dockerfile = Path(__file__).resolve().parents[2] / "Dockerfile"
+    source = dockerfile.read_text().replace("\\\n", " ")
+    assert not re.search(r"(curl|wget)[^\n;&]*\|\s*(sudo\s+)?(ba)?sh\b", source)
+    assert "npm install" not in source
+    assert source.count("curl -f") == source.count("sha256sum -c") == 1
+    assert len(re.findall(r"^ARG \w+_SHA256_\w+=[0-9a-f]{64}$", source, re.M)) == 4

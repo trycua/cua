@@ -42,9 +42,12 @@ import shutil
 import subprocess
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
+
+from cua_bench.sessions.manager import exclusive_lock
 
 BUNDLED_INDEX = Path(__file__).resolve().parent / "registry.json"
 GIT_TIMEOUT_S = 300
@@ -271,14 +274,28 @@ def _validate_tree(repo: Path, tree: Path) -> None:
 
 
 def fetch_pinned(git_url: str, commit: str, paths: list[str], dest: Path) -> Path:
-    """Shallow, sparse checkout of ``paths`` at ``commit`` into ``dest``."""
+    """Shallow, sparse checkout of ``paths`` at ``commit`` into ``dest``.
+
+    Concurrent callers for the same ``dest`` take turns: the first downloads,
+    the others use its result.
+    """
     git_url = _https_url(git_url, "git_url")
     commit = _pinned_commit(commit)
     paths = sorted({_repo_path(path) for path in paths})
     if (dest / ".cb-complete").exists():
         return dest
-    tmp = dest.with_name(dest.name + ".partial")
-    shutil.rmtree(tmp, ignore_errors=True)
+    with exclusive_lock(dest.with_name(f".{dest.name}.lock")):
+        if not (dest / ".cb-complete").exists():
+            # The lock is ours, so these are left over from killed downloads.
+            for stale in dest.parent.glob(f"{dest.name}.partial-*"):
+                shutil.rmtree(stale, ignore_errors=True)
+            _download_pinned(git_url, commit, paths, dest)
+    return dest
+
+
+def _download_pinned(git_url: str, commit: str, paths: list[str], dest: Path) -> None:
+    """Fetch into a directory of its own, then rename it to ``dest``."""
+    tmp = dest.with_name(f"{dest.name}.partial-{uuid.uuid4().hex}")
     tmp.mkdir(parents=True)
     try:
         _git(["init", "-q"], tmp)
@@ -298,7 +315,6 @@ def fetch_pinned(git_url: str, commit: str, paths: list[str], dest: Path) -> Pat
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
-    return dest
 
 
 def _safe(name: str) -> str:
@@ -364,9 +380,10 @@ def materialize(entry: DatasetEntry, root: Optional[Path] = None) -> Path:
             _validate_tree(repo, target)
             link = tasks_dir / _safe(task.name)
             if not link.exists():
-                if link.is_symlink():
-                    link.unlink()
-                link.symlink_to(os.path.relpath(target, tasks_dir), target_is_directory=True)
+                # Replaced atomically: another process may be linking it too.
+                tmp = base / f".link-{uuid.uuid4().hex}"
+                tmp.symlink_to(os.path.relpath(target, tasks_dir), target_is_directory=True)
+                os.replace(tmp, link)
     return tasks_dir
 
 

@@ -1,20 +1,31 @@
 """Run/session bookkeeping for ``cb run`` (``$XDG_STATE_HOME/cua-bench/runs.json``).
 
 Parallel variants and detached runs update the same file, so every
-read-modify-write holds an exclusive lock.
+read-modify-write holds an exclusive lock and replaces the file atomically.
+A file that cannot be read raises :class:`SessionStateError`; it is never
+treated as empty, because the next save would then erase every session.
 """
 
 import contextlib
+import errno
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, TypeVar
 
 try:
     import fcntl
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
+    import msvcrt
+
+T = TypeVar("T")
+
+
+class SessionStateError(RuntimeError):
+    """The session state file exists but cannot be read, or is damaged."""
 
 
 def _get_state_dir() -> Path:
@@ -27,38 +38,96 @@ def _get_state_dir() -> Path:
 RUNS_FILE = _get_state_dir() / "runs.json"
 
 
-def _load_runs() -> Dict[str, Any]:
-    """Load runs from the storage file."""
-    if not RUNS_FILE.exists():
-        return {}
+def _share_retry(action: Callable[[], T]) -> T:
+    """Run ``action``; on Windows, retry while another process has the file open."""
+    deadline = time.monotonic() + 2
+    while True:
+        try:
+            return action()
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
 
+
+def _load_runs() -> Dict[str, Any]:
+    """Load runs from the storage file; only a missing file means no runs."""
     try:
-        with open(RUNS_FILE, "r") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, IOError):
+        runs = json.loads(_share_retry(RUNS_FILE.read_bytes))
+    except FileNotFoundError:
         return {}
+    except OSError as error:
+        raise SessionStateError(f"cannot read the session state {RUNS_FILE}: {error}") from error
+    except ValueError as error:
+        raise SessionStateError(
+            f"the session state {RUNS_FILE} is damaged ({error}); "
+            "repair it, or move it away to start with no sessions"
+        ) from error
+    if not isinstance(runs, dict) or not all(isinstance(s, dict) for s in runs.values()):
+        raise SessionStateError(
+            f"the session state {RUNS_FILE} is damaged (not an object of sessions); "
+            "repair it, or move it away to start with no sessions"
+        )
+    return runs
 
 
 def _save_runs(runs: Dict[str, Any]) -> None:
-    """Save runs to the storage file (atomically)."""
+    """Save runs to the storage file: durable, atomic and readable by the owner only."""
     RUNS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = RUNS_FILE.with_suffix(f".{os.getpid()}.tmp")
-    with open(tmp, "w") as f:
-        json.dump(runs, f, indent=2)
-    os.replace(tmp, RUNS_FILE)
+    # mkstemp creates the file with mode 0600.
+    fd, tmp = tempfile.mkstemp(dir=RUNS_FILE.parent, prefix=f".{RUNS_FILE.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(runs, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        _share_retry(lambda: os.replace(tmp, RUNS_FILE))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _acquire(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+    while True:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EDEADLK):
+                raise
+            time.sleep(0.05)
+
+
+def _release(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
 @contextlib.contextmanager
-def _locked() -> Iterator[None]:
-    RUNS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(RUNS_FILE.with_suffix(".lock"), "a") as handle:
-        if fcntl is not None:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+def exclusive_lock(path: Path) -> Iterator[None]:
+    """Hold an exclusive lock on ``path`` (created if missing) across threads and processes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o666)
+    try:
+        _acquire(fd)
         try:
             yield
         finally:
-            if fcntl is not None:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+            _release(fd)
+    finally:
+        os.close(fd)
+
+
+def _locked() -> contextlib.AbstractContextManager[None]:
+    return exclusive_lock(RUNS_FILE.with_suffix(".lock"))
 
 
 def add_session(session_data: Dict[str, Any]) -> None:

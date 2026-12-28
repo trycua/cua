@@ -960,7 +960,14 @@ mod tests {
         } else {
             Operation::Kill
         };
-        let action = wire::decode(&os, op, args.clone(), Call::parse(&args)).unwrap();
+        let action = wire::decode(
+            &os,
+            op,
+            args.clone(),
+            Call::parse(&args),
+            &Default::default(),
+        )
+        .unwrap();
         Command {
             name: name.into(),
             target: Target::from_args(&args),

@@ -141,8 +141,7 @@ impl Native {
             .ok_or_else(|| bad_argument("a desktop scroll needs x and y"))?;
         // Pixels mean nothing before the session has seen the desktop.
         require_desktop_state("scroll", &input.call)?;
-        let scale = screen::main_screen_size().map_or(1.0, |(_, _, scale)| scale);
-        let (x, y) = screen::desktop_screenshot_point_for_scale(point.0, point.1, scale);
+        let (x, y) = screen::desktop_screenshot_point(&input.call, point.0, point.1);
         cover::check("scroll", &input.call, vec![(x, y)]).await?;
         let (delta_y, delta_x) = wheel_delta(&input.action);
         let (prompt, amount) = (input.call.prompt, input.action.amount);

@@ -23,6 +23,7 @@ type Log = Arc<Mutex<Vec<String>>>;
 /// What the fake desktop does with input.
 #[derive(Default)]
 pub(crate) struct Acts {
+    aimed: Mutex<Vec<(f64, f64)>>,
     log: Log,
     /// Accessibility does it by itself.
     a11y: bool,
@@ -253,7 +254,10 @@ impl<const OS: char> Fake<OS> {
         act::menu(self, menu, attempt, Self::menu_front, Self::fg_menu).await
     }
 
-    async fn aim<T>(&self, _: &Input<Self, T>) -> Result<(), Refusal> {
+    async fn aim<T>(&self, input: &Input<Self, T>) -> Result<(), Refusal> {
+        if let Some(p) = input.point {
+            self.0.acts.aimed.lock().unwrap().push(p)
+        }
         self.0.acts.say("aim");
         Ok(())
     }
@@ -289,7 +293,12 @@ impl<const OS: char> Fake<OS> {
     }
 
     fn drag_waypoints(&self, act: &Aimed<Self, Drag>) -> Vec<(f64, f64)> {
-        act.input.waypoints(2.0)
+        act.input
+            .waypoints(if act.input.call.pixels == crate::command::Pixels::Native {
+                1.
+            } else {
+                2.
+            })
     }
     async fn bg_drag(&self, _: Aimed<Self, Drag>, path: &DragPath) -> Sent {
         let points: Vec<_> = path.points().collect();
@@ -1087,4 +1096,145 @@ async fn invalid_holds_send_no_input_and_an_idle_end_releases() {
         Some(std::time::Duration::ZERO),
     );
     assert_eq!(steps(&desk), ["down right", "up right"]);
+}
+
+#[tokio::test]
+async fn cropped_window_and_desktop_map_clicks_and_every_drag_waypoint() {
+    for desktop in [false, true] {
+        let desk = TestOs::default();
+        let session = with_tools(
+            &desk,
+            &[
+                Operation::Window,
+                Operation::Desktop,
+                Operation::Click,
+                Operation::Drag,
+                Operation::Scroll,
+                Operation::Hover,
+                Operation::TypeText,
+                Operation::PressKey,
+            ],
+        )
+        .session(Default::default());
+        let mut read = json!({"region":{"x":2,"y":1,"width":4,"height":2},"max_image_dimension":2});
+        let mut action = json!({});
+        let tool = if desktop {
+            action["scope"] = json!("desktop");
+            "get_desktop_state"
+        } else {
+            for a in [&mut read, &mut action] {
+                a["pid"] = json!(4);
+                a["window_id"] = json!(9);
+            }
+            "get_window_state"
+        };
+        let capture = || async {
+            let r = call(&session, tool, read.clone()).await;
+            assert_ne!(r.is_error, Some(true), "{r:?}");
+            let fields = r.structured_content.unwrap();
+            assert_eq!(fields["screenshot_width"], 2);
+            assert_eq!(fields["screenshot_height"], 1);
+            assert_eq!(fields["screenshot_region"]["x"], 2.);
+            fields["capture_id"].as_str().unwrap().to_owned()
+        };
+        let id = capture().await;
+        let mut click = action.clone();
+        click["x"] = json!(1);
+        click["y"] = json!(0.5);
+        for named in [false, true] {
+            if named {
+                click["capture_id"] = json!(id);
+            }
+            let r = call(&session, "click", click.clone()).await;
+            assert_ne!(r.is_error, Some(true), "{r:?}");
+            assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((4., 2.)));
+        }
+        assert_eq!(call(&session, "click", click).await.is_error, Some(true));
+        let mut drag = action.clone();
+        drag["coordinate_space"] = json!({"width":4,"height":2});
+        drag["steps"] = json!(2);
+        let id = capture().await;
+        drag["capture_id"] = json!(id);
+        drag["path"] = json!([[0, 0], [4, 1], [3, 0]]);
+        assert_eq!(
+            call(&session, "drag", drag.clone()).await.is_error,
+            Some(true)
+        );
+        drag["path"] = json!([[0, 0], [1, 1], [3, 0]]);
+        for named in [true, false] {
+            if !named {
+                drag.as_object_mut().unwrap().remove("capture_id");
+            }
+            let r = call(&session, "drag", drag.clone()).await;
+            assert_ne!(r.is_error, Some(true), "{r:?}");
+            assert!(steps(&desk)
+                .iter()
+                .any(|x| x == "drag behind [(3.0, 2.0), (5.0, 1.0)]"));
+        }
+        if !desktop {
+            for (name, extra) in [
+                ("hover", json!({})),
+                ("scroll", json!({"direction":"down"})),
+                ("type_text", json!({"text":"hi"})),
+                ("press_key", json!({"key":"a"})),
+            ] {
+                let mut request = action.clone();
+                request
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                request["x"] = json!(1);
+                request["y"] = json!(0.5);
+                request["capture_id"] = json!(capture().await);
+                let r = call(&session, name, request).await;
+                assert_ne!(r.is_error, Some(true), "{r:?}");
+                assert_eq!(
+                    desk.0.acts.aimed.lock().unwrap().pop(),
+                    Some((4., 2.)),
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn nested_regions_compose_and_invalid_regions_never_publish() {
+    let session = with_tools(&TestOs::default(), &[Operation::Window, Operation::Click])
+        .session(Default::default());
+    let mut read = json!({"pid":4,"window_id":9,"region":{"x":2,"y":0,"width":6,"height":4},"max_image_dimension":3});
+    let fields = call(&session, "get_window_state", read.clone())
+        .await
+        .structured_content
+        .unwrap();
+    read["capture_id"] = fields["capture_id"].clone();
+    read["max_image_dimension"] = json!(0);
+    for bad in [
+        json!({"x":1,"y":0,"width":3,"height":1}),
+        json!({"x":-1,"y":0,"width":1,"height":1}),
+        json!({"x":0,"y":0,"width":0,"height":1}),
+        json!({"x":0,"y":0,"width":1,"height":null}),
+    ] {
+        read["region"] = bad;
+        let r = call(&session, "get_window_state", read.clone()).await;
+        assert_eq!(r.is_error, Some(true), "{r:?}");
+        assert_eq!(r.structured_content.unwrap()["code"], "invalid_arguments");
+    }
+    read["region"] = json!({"x":1,"y":0,"width":1,"height":1});
+    let fields = call(&session, "get_window_state", read.clone())
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(
+        fields["screenshot_region"],
+        json!({"x":4.0,"y":0.0,"width":2.0,"height":2.0})
+    );
+    read.as_object_mut().unwrap().remove("capture_id");
+    read["coordinate_space"] = json!({"width":2,"height":2});
+    let fields = call(&session, "get_window_state", read)
+        .await
+        .structured_content
+        .unwrap();
+    assert_eq!(fields["screenshot_region"]["x"], 5.);
+    assert_eq!(fields["screenshot_width"], 1);
 }

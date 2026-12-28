@@ -53,7 +53,7 @@ impl Native {
     async fn hover_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (x, y) = input.point.ok_or_else(no_point)?;
-        let (x, y) = desktop_screenshot_point(x, y);
+        let (x, y) = desktop_screenshot_point(&input.call, x, y);
         cover::check("hover", &input.call, vec![(x, y)]).await?;
         let moved = spawn_blocking(move || {
             input::mouse::move_cursor_desktop(x, y).map_err(failed)?;

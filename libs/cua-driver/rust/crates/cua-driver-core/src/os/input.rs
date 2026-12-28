@@ -250,3 +250,40 @@ impl<B: Os> Input<B, Click> {
         Some((x * scale, y * scale))
     }
 }
+
+impl<B: Os, T> Input<B, T> {
+    /// A named capture is independent of the latest frame in this session.
+    /// A click can instead supply its already-verified size at its native
+    /// hit-test and defer spending the id for an accessibility-only attempt.
+    pub async fn admit_pixels(
+        &self,
+        os: &B,
+        preview: bool,
+        path: &[(f64, f64)],
+    ) -> Result<crate::capture_runtime::CaptureActionAdmission, Refusal> {
+        let invalid = || {
+            Refusal::new(
+                super::RefusalCode::InvalidArguments,
+                "capture_id requires pixel coordinates and an exact window or desktop target.",
+            )
+        };
+        let point = self.point.ok_or_else(invalid)?;
+        if self.index().is_some() || !self.desktop && self.call.desktop_frame {
+            return Err(invalid());
+        }
+        let window = if self.desktop {
+            None
+        } else {
+            Some(super::WindowTarget::new(
+                self.pid,
+                self.window_id.ok_or_else(invalid)?,
+            ))
+        };
+        let service = os.captures().ok_or_else(invalid)?;
+        let native = os.clone();
+        let live = crate::desktop_state::spawn_blocking(move || native.action_size(window))
+            .await
+            .map_err(Refusal::task)??;
+        service.admit_pixels(&self.call, window, live, point, path, preview)
+    }
+}

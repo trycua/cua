@@ -33,9 +33,22 @@ pub(crate) fn decode<B: Os>(
     op: Operation,
     args: Value,
     call: Call,
+    frames: &crate::coordinate_space::Frames,
 ) -> Result<NativeCommand<B>, ToolResult> {
     use NativeCommand as N;
     use Operation::*;
+    if args.get("capture_id").is_some() && call.capture_id.is_none() {
+        return Err(crate::os::Refusal::new(
+            RefusalCode::InvalidArguments,
+            "capture_id must be a string",
+        )
+        .into());
+    }
+    let crop = if matches!(op, Window | Desktop) {
+        crop(op, &args, &call, frames, os.captures())?
+    } else {
+        None
+    };
     Ok(match op {
         Click => N::Click(Input::click(os, &args, call)?),
         Hover => N::Hover(Input::hover(os, &args, call)?),
@@ -55,10 +68,11 @@ pub(crate) fn decode<B: Os>(
         Permissions => N::Permissions(PermissionRequest::parse(&args)),
         SetCursor => N::Cursor(CursorCommand::set(args, call.session())?),
         CursorState => N::Cursor(CursorCommand::get(call.session())?),
-        Desktop => N::Desktop(DesktopRead::parse(args, call)?),
+        Desktop => N::Desktop(DesktopRead::parse(args, call, crop)?),
         Window => {
             let mut w = WindowRead::parse(&args, &os.capabilities(), B::WALK_LIMITS)?;
             w.call = call;
+            w.crop = crop;
             N::Window(Box::new(w))
         }
         Activate => {
@@ -101,7 +115,7 @@ impl<B: Os> TestOperation<B> {
     ) -> ToolResult {
         let id = args["session"].as_str();
         let call = crate::command::Call::decode(&args, id, None, prompt, pixels);
-        let action = match decode(&self.0, self.1, args, call) {
+        let action = match decode(&self.0, self.1, args, call, &Default::default()) {
             Ok(action) => action,
             Err(e) => return e,
         };
@@ -338,12 +352,22 @@ pub(crate) fn screenshot_encoding(
 }
 
 impl DesktopRead {
-    pub(crate) fn parse(args: Value, call: Call) -> Result<Self, ToolResult> {
+    pub(crate) fn parse(
+        mut args: Value,
+        call: Call,
+        crop: Option<crate::region::Crop>,
+    ) -> Result<Self, ToolResult> {
+        if let Some(fields) = args.as_object_mut() {
+            for name in ["region", "coordinate_space", "capture_id"] {
+                fields.remove(name);
+            }
+        }
         let display_only = args["display_only"] == true;
         let encoding = screenshot_encoding("get_desktop_state", &args);
         Ok(Self {
             display_only,
             encoding,
+            crop,
             input: desktop_state_input(args)?,
             call,
         })
@@ -412,6 +436,7 @@ impl WindowRead {
         Ok(Self {
             pid,
             window_id,
+            crop: None,
             call: Call::parse(args),
             timeout_ms: args
                 .get("timeout_ms")
@@ -430,4 +455,71 @@ impl WindowRead {
             },
         })
     }
+}
+
+pub(crate) fn region(args: &Value) -> Result<Option<crate::region::Region>, ToolResult> {
+    args.get("region")
+        .map(|value| {
+            let region: crate::region::Region =
+                serde_json::from_value(value.clone()).map_err(|_| crate::region::invalid())?;
+            Ok(region.check((f64::MAX, f64::MAX))?)
+        })
+        .transpose()
+}
+
+fn crop(
+    op: Operation,
+    args: &Value,
+    call: &Call,
+    frames: &crate::coordinate_space::Frames,
+    captures: Option<&crate::capture_runtime::CaptureService>,
+) -> Result<Option<crate::region::Crop>, ToolResult> {
+    use crate::{
+        capture_runtime::CaptureTarget,
+        coordinate_space::{named_frame, parse},
+        region::{invalid, Crop, Region},
+    };
+    let source = parse(op.name(), args)?;
+    let Some(region) = region(args)? else {
+        if source.is_some() || args.get("capture_id").is_some() {
+            return Err(invalid().into());
+        }
+        return Ok(None);
+    };
+    if args.get("metadata_only").is_some()
+        || args["include_screenshot"] == false && args["screenshot_out_file"].is_null()
+    {
+        return Err(invalid().into());
+    }
+    let desktop = op == Operation::Desktop;
+    let basis = if let Some(id) = args.get("capture_id") {
+        let target = if desktop {
+            CaptureTarget::PrimaryDesktop
+        } else {
+            CaptureTarget::Window {
+                pid: args.require_u32("pid")?,
+                window_id: args.require_u64("window_id")?,
+            }
+        };
+        named_frame(
+            captures.ok_or_else(invalid)?,
+            call.session(),
+            id.as_str().ok_or_else(invalid)?,
+            Some(&target),
+        )
+    } else if source.is_some() {
+        frames.frame(args, desktop)
+    } else {
+        return Ok(Some(Crop {
+            region,
+            native: None,
+        }));
+    }
+    .ok_or_else(invalid)?;
+    let grid = source.map_or(basis.size, |s| (s.width, s.height));
+    let full = basis.region.unwrap_or_else(|| Region::full(basis.native));
+    Ok(Some(Crop {
+        region: full.subregion(region, grid)?,
+        native: Some(basis.native),
+    }))
 }

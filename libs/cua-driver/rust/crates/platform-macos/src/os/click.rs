@@ -453,19 +453,17 @@ impl Native {
     async fn desktop_click(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let call = &input.call;
         let (shot_x, shot_y) = input.point.expect("desktop click requires a point");
+        let (x, y) = if call.capture_id.is_some() {
+            input.admit_pixels(self, false, &[]).await?.point()
+        } else {
+            screen::desktop_screenshot_point(call, shot_x, shot_y)
+        };
         let Click {
             button,
             count,
             modifiers,
             ..
         } = input.action;
-        let (x, y) = match call.capture_id.as_deref() {
-            Some(capture_id) => {
-                let bindings = &self.state.capture_bindings;
-                bindings.admit_desktop_click(capture_id, call, shot_x, shot_y)?
-            }
-            None => screen::desktop_screenshot_point(shot_x, shot_y),
-        };
         let windows = cover::check("click", call, vec![(x, y)]).await?;
         if Dispatch::draw_cursor() {
             let cursors = &self.state.cursor_registry;
@@ -581,16 +579,20 @@ impl Native {
                         );
                         snapshot.seed_window_description(hit.window);
                         snapshot.seed_focused_window(hit.focused_window, snap_before.epoch);
-                        if let Some(id) = capture_id {
-                            let bindings = &self.state.capture_bindings;
-                            (x, y) = bindings.admit_window_click(
-                                id,
-                                call,
-                                pid,
-                                wid,
-                                hit.frame.native_size,
-                                (x, y),
-                            )?;
+                        if capture_id.is_some() {
+                            let target = WindowTarget::new(pid as u32, wid.into());
+                            (x, y) = self
+                                .state
+                                .captures
+                                .admit_pixels(
+                                    call,
+                                    Some(target),
+                                    hit.frame.native_size,
+                                    (x, y),
+                                    &[],
+                                    false,
+                                )?
+                                .point();
                         }
                         let (screen, local) = hit.frame.to_screen(x, y);
                         px_frame::refuse_outside(wid, local, &hit.frame.bounds)?;
@@ -621,9 +623,13 @@ impl Native {
             (found, Some(early))
         };
         snapshot.seed_window_description(description);
-        if let Some(id) = capture_id {
-            let bindings = &self.state.capture_bindings;
-            (x, y) = bindings.admit_window_click(id, call, pid, wid, frame.native_size, (x, y))?;
+        if capture_id.is_some() {
+            let target = WindowTarget::new(pid as u32, wid.into());
+            (x, y) = self
+                .state
+                .captures
+                .admit_pixels(call, Some(target), frame.native_size, (x, y), &[], false)?
+                .point();
         }
         let (screen, local) = frame.to_screen(x, y);
         if early.is_some() {

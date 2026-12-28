@@ -89,6 +89,9 @@ impl Os for Headless {
     fn window_image_cap(&self, _: Option<&str>) -> u32 {
         0
     }
+    fn action_size(&self, _: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
+        unavailable()
+    }
     fn captures(&self) -> Option<&CaptureService> {
         None
     }

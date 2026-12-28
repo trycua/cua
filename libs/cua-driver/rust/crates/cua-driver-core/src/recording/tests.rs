@@ -2164,12 +2164,14 @@ async fn recorded_clicks_use_the_calling_sessions_snapshots_and_captures() {
             assert_eq!(crate::image_utils::png_dimensions(&png).unwrap(), (8, 4));
         }
     }
-    // The fake input never spends a capture, and neither may recording.
+    // Recording previewed the named image without spending it. Only the
+    // delivered click could spend it and a replay must now fail.
     let captures = &session.snapshots.captures;
     let binding = captures.current_binding(session.id()).unwrap();
-    captures
-        .read_for_perception(capture.parse().unwrap(), &binding)
-        .unwrap();
+    assert!(matches!(
+        captures.read_for_perception(capture.parse().unwrap(), &binding),
+        Err(crate::capture_registry::CaptureLookupError::Unknown)
+    ));
     session
         .driver
         .services

@@ -5,7 +5,6 @@ use super::{agent_display, cursor, foreground, frame, front, launch, observe, pr
 use super::{window_target, windows};
 use crate::{
     ax::snapshot::{RetainedElement, Snapshots},
-    capture_binding::MacCaptureBindings,
     cursor::CursorRegistry,
     permissions::report,
 };
@@ -39,7 +38,7 @@ pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 1366;
 pub(crate) struct State {
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
-    pub(crate) capture_bindings: Arc<MacCaptureBindings>,
+    pub(crate) captures: Arc<CaptureService>,
     /// Global, disk-persisted config — the base layer and the only one the
     /// anonymous session / CLI writes.
     pub config: Arc<std::sync::RwLock<DriverConfig>>,
@@ -90,7 +89,7 @@ impl State {
         Self {
             snapshots: Arc::new(Snapshots::new()),
             cursor_registry: Arc::new(CursorRegistry::new()),
-            capture_bindings: Arc::new(MacCaptureBindings::new(capture_service)),
+            captures: capture_service,
             // Load persisted config from ~/.cua-driver/config.json so that
             // `cua-driver config set` changes carry over into MCP sessions.
             config: Arc::new(std::sync::RwLock::new(DriverConfig::load(
@@ -179,7 +178,7 @@ impl Os for Native {
     fn bind(&self, rows: Arc<Snapshots>, captures: Arc<CaptureService>) -> Self {
         let mut state = (*self.state).clone();
         state.snapshots = rows;
-        state.capture_bindings = Arc::new(MacCaptureBindings::new(captures));
+        state.captures = captures;
         Self {
             state: Arc::new(state),
         }
@@ -277,7 +276,16 @@ impl Os for Native {
         self.desktop_image_cap(session)
     }
     fn captures(&self) -> Option<&CaptureService> {
-        Some(self.state.capture_bindings.service())
+        Some(&self.state.captures)
+    }
+    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
+        if let Some(target) = window {
+            self.verify_window(target)?;
+            Ok(super::px_frame::resolve_window_px_frame(target.window.0 as u32)?.native_size)
+        } else {
+            let screen = self.display()?;
+            Ok((screen.width as u32, screen.height as u32))
+        }
     }
     fn desktop_image_cap(&self, session: Option<&str>) -> u32 {
         let config = self.state.config.read().unwrap();

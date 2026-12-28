@@ -8,7 +8,6 @@ use super::{
     target::cursor_controls, windows,
 };
 use crate::{
-    capture_admission::WindowsCaptureBridge,
     focus::{Front, Fronted},
     uia::Snapshots,
 };
@@ -37,7 +36,7 @@ pub(crate) struct ToolState {
     pub(crate) snapshots: Arc<Snapshots>,
     pub(crate) cursor_registry: Arc<CursorRegistry>,
     pub(crate) config: Arc<RwLock<DriverConfig>>,
-    pub(crate) capture_bridge: Option<Arc<WindowsCaptureBridge>>,
+    pub(crate) captures: Option<Arc<CaptureService>>,
     /// Whether this runtime enabled the Windows cursor-overlay renderer.
     pub(crate) cursor_overlay_enabled: bool,
 }
@@ -56,7 +55,7 @@ impl ToolState {
             snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
             config: Arc::new(RwLock::new(config)),
-            capture_bridge: capture_service.map(WindowsCaptureBridge::new),
+            captures: capture_service,
             cursor_overlay_enabled,
         })
     }
@@ -91,7 +90,7 @@ impl Os for Native {
         let mut state = (*self.state).clone();
         rows.set_window_owner_resolver(Arc::new(crate::win32::window_owner));
         state.snapshots = rows;
-        state.capture_bridge = Some(WindowsCaptureBridge::new(captures));
+        state.captures = Some(captures);
         Self {
             state: Arc::new(state),
             host: self.host.clone(),
@@ -144,8 +143,19 @@ impl Os for Native {
         self.state.config.read().unwrap().max_image_dimension
     }
     fn captures(&self) -> Option<&CaptureService> {
-        let bridge = self.state.capture_bridge.as_ref()?;
-        Some(bridge.service())
+        self.state.captures.as_deref()
+    }
+    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
+        let png = if let Some(target) = window {
+            let hwnd = target.window.0;
+            if crate::win32::window_owner_pid(hwnd) != Some(target.pid.0) {
+                return Err(Refusal::failed("The captured window changed owners."));
+            }
+            crate::capture::screenshot_window_bytes(hwnd)?
+        } else {
+            crate::capture::screenshot_display_bytes()?
+        };
+        Ok(crate::capture::png_dimensions_pub(&png)?)
     }
     fn capture_display(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
         Ok(screen::capture_display()?)

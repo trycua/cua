@@ -129,7 +129,20 @@ impl ResponseParts<'_> {
             rows.observations = None;
         }
         let shown = image.as_ref().and_then(|image| match &image.extent {
-            Extent::At(frame) => Some((frame.sides(), image.size.delivered)),
+            Extent::At(frame) => {
+                let mut sides = frame.sides();
+                if let Some(r) = image.region {
+                    let (w, h) = image.size.original;
+                    let (sx, sy) = (sides[2] / f64::from(w), sides[3] / f64::from(h));
+                    sides = [
+                        sides[0] + r.x * sx,
+                        sides[1] + r.y * sy,
+                        r.width * sx,
+                        r.height * sy,
+                    ];
+                }
+                Some((sides, image.size.delivered))
+            }
             _ => None,
         });
         if place::rows(&mut rows, &mut markdown, &mut tree.source, shown, facts) {
@@ -205,6 +218,10 @@ impl WindowImage {
         structured["screenshot_frame_valid"] = json!(self.extent != Extent::Unmatched);
         structured["screenshot_mime_type"] = json!(self.encoding.mime_type());
         crate::element_frame::publish_frame_dimensions(structured, (w, h), original);
+        if let Some(region) = self.region {
+            structured["screenshot_region"] = json!(region);
+            structured["frame_scale"] = json!(f64::from(w) / region.width);
+        }
         if !view.observation_only {
             crate::element_frame::publish_coordinate_space(structured, w, h);
         }

@@ -115,6 +115,22 @@ impl Os for Native {
     fn window_image_cap(&self, _session: Option<&str>) -> u32 {
         self.state.config.read().unwrap().max_image_dimension
     }
+    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
+        match window {
+            Some(target) => {
+                let (pid, xid) = (target.pid.0, target.window.0);
+                self.verify_window(target)?;
+                Ok(crate::desktop::desktop()
+                    .capture_window_image_with_overlay_report(xid, Some(pid))?
+                    .0
+                    .dimensions()?)
+            }
+            None => {
+                let screen = self.display()?;
+                Ok((screen.width as u32, screen.height as u32))
+            }
+        }
+    }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.state.capture_service)
     }

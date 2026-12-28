@@ -8,7 +8,6 @@ use super::{
     blocking, dialog, on_desktop,
     target::{bitmap_to_screen, PixelTarget, Target},
 };
-use crate::capture_admission::{round_action_point, WindowsCaptureTarget};
 use crate::focus::{Front, Fronted, Purpose};
 use crate::input::{
     delivery::{self, Event},
@@ -65,8 +64,12 @@ impl Native {
 
     async fn click_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let (x, y) = input.point.unwrap_or_default();
-        let admitted = self.admit(&input, WindowsCaptureTarget::PrimaryDesktop)?;
-        let at = admitted.unwrap_or((x as i32, y as i32));
+        let at = if input.call.capture_id.is_some() {
+            let (x, y) = input.admit_pixels(self, false, &[]).await?.point();
+            round_action_point(x, y)?
+        } else {
+            (x as i32, y as i32)
+        };
 
         // Resolve the application window before moving the agent cursor.
         // WindowFromPoint can return a transparent layered overlay, and the
@@ -119,16 +122,16 @@ impl Native {
                 "background clicks carry no modifier keys",
             ));
         }
-        let admitted = if input.call.capture_id.is_none() {
-            None
-        } else if target.element.is_some() || input.point.is_none() || input.window_id.is_none() {
-            return Err(Refusal::capture(&anyhow::anyhow!(
-                "capture_id requires x, y, and an exact window_id; element actions are not \
-                 capture-bound"
-            )));
+        let admitted = if input.call.capture_id.is_some() {
+            if target.pid != input.pid || input.window_id != Some(hwnd) {
+                return Err(Refusal::capture(&anyhow::anyhow!(
+                    "The verified window differs from the captured target."
+                )));
+            }
+            let (x, y) = input.admit_pixels(self, false, &[]).await?.point();
+            Some(round_action_point(x, y)?)
         } else {
-            let (pid, window_id) = (target.pid, hwnd);
-            self.admit(input, WindowsCaptureTarget::Window { pid, window_id })?
+            None
         };
         // Arm this only after capture admission so stale or mismatched IDs have
         // no native side effect before the click is refused.
@@ -233,27 +236,24 @@ impl Native {
     }
 }
 
-impl Native {
-    /// The point in the frame of the live target, for a call that names the
-    /// capture it was read from.
-    fn admit(
-        &self,
-        input: &Input<Self, Click>,
-        target: WindowsCaptureTarget,
-    ) -> Result<Option<(i32, i32)>, Refusal> {
-        if input.call.capture_id.is_none() {
-            return Ok(None);
-        }
-        let (x, y) = input.point.unwrap_or_default();
-        let bridge = self.state.capture_bridge.as_ref();
-        bridge
-            .ok_or_else(|| anyhow::anyhow!("capture service is unavailable"))
-            .and_then(|bridge| bridge.admit_click(&input.call, target, x, y))
-            .and_then(|admitted| admitted.map(|(x, y)| round_action_point(x, y)).transpose())
-            .map_err(|error| Refusal::capture(&error))
+pub(crate) fn round_action_point(x: f64, y: f64) -> anyhow::Result<(i32, i32)> {
+    fn round(value: f64) -> anyhow::Result<i32> {
+        let rounded = value.round();
+        anyhow::ensure!(
+            rounded.is_finite() && rounded >= f64::from(i32::MIN) && rounded <= f64::from(i32::MAX),
+            "capture action coordinate is outside the Windows pixel range"
+        );
+        Ok(rounded as i32)
     }
+    Ok((round(x)?, round(y)?))
 }
-
+#[test]
+fn admitted_centers_round_once_at_native_dispatch_boundary() {
+    assert_eq!(round_action_point(10.49, -20.49).unwrap(), (10, -20));
+    assert_eq!(round_action_point(10.5, -20.5).unwrap(), (11, -21));
+    assert!(round_action_point(f64::NAN, 0.0).is_err());
+    assert!(round_action_point(f64::from(i32::MAX) + 1.0, 0.0).is_err());
+}
 fn plain(action: &Click) -> bool {
     action.modifiers.is_empty() && action.count == 1 && action.button == "left"
 }

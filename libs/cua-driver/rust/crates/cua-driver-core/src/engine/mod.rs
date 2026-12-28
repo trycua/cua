@@ -52,11 +52,26 @@ pub(crate) enum NativeCommand<B: Os> {
 pub(crate) async fn execute<B: Os>(
     os: &B,
     session: Option<&crate::Session<B>>,
-    action: NativeCommand<B>,
+    mut action: NativeCommand<B>,
     click: Option<Arc<DispatchClick>>,
     expected: Option<ProcessFingerprint>,
 ) -> Result<Outcome, ToolResult> {
     use NativeCommand as N;
+    match &mut action {
+        N::Drag(i) if i.call.capture_id.is_some() => {
+            let admitted = i.admit_pixels(os, false, i.action.path.waypoints()).await?;
+            i.action.path = i
+                .action
+                .path
+                .map_points(|(x, y)| admitted.transform.apply(x, y));
+            native_point(i, admitted.point());
+        }
+        N::Hover(i) => bind_point(os, i).await?,
+        N::Scroll(i) => bind_point(os, i).await?,
+        N::Key(i) => bind_point(os, i).await?,
+        N::Text(i) => bind_point(os, i).await?,
+        _ => {}
+    }
     macro_rules! act {
         ($name:ident,$input:ident) => {
             said(&$input).of(os.$name($input).await)?
@@ -156,4 +171,17 @@ impl Said {
             }
         }
     }
+}
+
+fn native_point<B: Os, T>(input: &mut Input<B, T>, point: (f64, f64)) {
+    input.point = Some(point);
+    input.call.capture_id = None;
+    input.call.pixels = crate::command::Pixels::Native;
+}
+async fn bind_point<B: Os, T>(os: &B, input: &mut Input<B, T>) -> Result<(), Refusal> {
+    if input.call.capture_id.is_some() {
+        let admitted = input.admit_pixels(os, false, &[]).await?;
+        native_point(input, admitted.point());
+    }
+    Ok(())
 }

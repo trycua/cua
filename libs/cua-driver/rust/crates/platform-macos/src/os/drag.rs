@@ -117,7 +117,7 @@ impl Native {
         let points: Vec<(f64, f64)> = input
             .waypoints(1.0)
             .into_iter()
-            .map(|(x, y)| desktop_screenshot_point(x, y))
+            .map(|(x, y)| desktop_screenshot_point(&input.call, x, y))
             .collect();
         let to = *points.last().expect("drag has at least two waypoints");
         cover::check("drag", &input.call, points.clone()).await?;

@@ -129,6 +129,7 @@ pub mod post_action_wait;
 pub mod process;
 pub mod protocol;
 pub mod recording;
+mod region;
 pub mod restrictions;
 pub mod screen_lock;
 pub mod security_prompt;

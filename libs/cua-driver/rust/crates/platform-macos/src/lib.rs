@@ -25,8 +25,6 @@ pub mod browser;
 #[cfg(target_os = "macos")]
 pub mod capture;
 #[cfg(target_os = "macos")]
-mod capture_binding;
-#[cfg(target_os = "macos")]
 pub mod capture_consent;
 #[cfg(target_os = "macos")]
 mod clipboard;

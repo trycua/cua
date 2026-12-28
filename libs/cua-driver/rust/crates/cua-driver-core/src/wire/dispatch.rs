@@ -201,7 +201,13 @@ impl<B: Os> Session<B> {
         )?;
         let decode = || {
             let body = if let Some(op) = operation {
-                Body::Native(super::decode(&self.os, op, args.clone(), call.clone())?)
+                Body::Native(super::decode(
+                    &self.os,
+                    op,
+                    args.clone(),
+                    call.clone(),
+                    &self.snapshots.frames,
+                )?)
             } else if d.host.contains_key(name) {
                 let browser = match name {
                     "browser_prepare"

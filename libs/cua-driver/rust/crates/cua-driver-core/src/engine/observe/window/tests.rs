@@ -217,6 +217,9 @@ impl<const OS: char> Os for Fake<OS> {
     fn window_image_cap(&self, _: Option<&str>) -> u32 {
         4
     }
+    fn action_size(&self, _: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
+        Ok((8, 4))
+    }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.2)
     }
@@ -254,7 +257,10 @@ impl<const OS: char> Os for Fake<OS> {
     async fn bring_forward(&self, _: &ActivateWindow) -> Result<Activation, Refusal> {
         unimplemented!()
     }
-    async fn click(&self, input: Input<Self, Click>) -> Sent {
+    async fn click(&self, mut input: Input<Self, Click>) -> Sent {
+        if input.call.capture_id.is_some() {
+            input.point = Some(input.admit_pixels(self, false, &[]).await?.point())
+        }
         self.send_click(input).await
     }
     async fn aim_button(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
@@ -313,7 +319,13 @@ impl<const OS: char> Os for Fake<OS> {
         unimplemented!()
     }
     fn capture_display(&self, _: u32) -> Result<RawDesktop, Refusal> {
-        unimplemented!()
+        Ok(RawDesktop {
+            capture: image().pixels,
+            screen: (8, 4),
+            scale: Some(1.),
+            overlay: AgentOverlayCapture::not_present(),
+            detail: DesktopDetail::Display,
+        })
     }
     fn display(&self) -> Result<Display, Refusal> {
         unimplemented!()

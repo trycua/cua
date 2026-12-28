@@ -47,6 +47,7 @@ const SHOT_GRACE: Duration = Duration::from_millis(250);
 const MODEL_PIXELS: u64 = 1_150_000;
 
 pub struct WindowRead {
+    pub(crate) crop: Option<crate::region::Crop>,
     pub call: Call,
     pub pid: u32,
     pub window_id: Option<u64>,
@@ -350,7 +351,11 @@ async fn shoot<B: Os>(seen: &Seen<B>, read: &WindowRead) -> Option<(ShotRead, Du
     let started = Instant::now();
     let limit = read.capture_timeout;
     let request = ShotRequest {
-        cap: read.image_cap(&seen.os),
+        cap: if read.crop.is_some() {
+            0
+        } else {
+            read.image_cap(&seen.os)
+        },
         deadline: started + limit,
         image_only: !read.view.options.tree_read,
     };
@@ -490,6 +495,7 @@ pub(crate) struct ImageSize {
 
 /// An encoded image, written to a file or held as a content part.
 pub(crate) struct WindowImage {
+    pub region: Option<crate::region::Region>,
     pub size: ImageSize,
     pub encoding: ScreenshotEncoding,
     pub content: Option<Content>,
@@ -530,13 +536,20 @@ fn deliver<B: Os>(
     shot: WindowShot,
 ) -> Result<WindowImage, Refusal> {
     let encoding = read.encoding;
+    let (image, region) = match read.crop {
+        Some(crop) => {
+            let (pixels, area) = crop.apply(shot.pixels.image, shot.pixels.native)?;
+            (pixels, Some(area))
+        }
+        None => (shot.pixels.image, None),
+    };
     let mut cap = read.image_cap(os);
     // A compositor preview is already smaller than its window: the caps apply
     // to its pixels, the scale to the window. The caller's own cap stands.
     if os.capabilities().previews && read.max_image_dimension.is_none() {
-        cap = long_edge(shot.pixels.image.dimensions()?, cap, MODEL_PIXELS);
+        cap = long_edge(image.dimensions()?, cap, MODEL_PIXELS);
     }
-    let (bytes, width, height) = shot.pixels.image.encode(cap, encoding)?;
+    let (bytes, width, height) = image.encode(cap, encoding)?;
     let size = ImageSize {
         delivered: (width, height),
         original: shot.pixels.native,
@@ -560,7 +573,17 @@ fn deliver<B: Os>(
     os.admit_capture()?;
     let (pid, window_id) = (window.pid.0, window.window.0);
     let target = CaptureTarget::Window { pid, window_id };
-    let register = |png| register(os, session, target, png, size.delivered, size.original);
+    let register = |png| {
+        register(
+            os,
+            session,
+            target,
+            png,
+            size.delivered,
+            size.original,
+            region,
+        )
+    };
     let capture_id = png.map(register).transpose()?.flatten();
     let file = match unsaved {
         Some((path, bytes)) => match std::fs::write(&path, bytes) {
@@ -574,6 +597,7 @@ fn deliver<B: Os>(
         None => None,
     };
     Ok(WindowImage {
+        region,
         size,
         encoding,
         content,
@@ -639,6 +663,9 @@ fn finish<B: Os>(
         None => (None, None),
         Some(shot) => match shot.and_then(|shot| deliver(os, &mut read, window, shot)) {
             Ok(image) => (Some(image), None),
+            Err(refusal) if read.crop.is_some() => {
+                return Err(refusal.target(window.pid.0, window.window.0))
+            }
             Err(refusal) => (None, Some(refusal.target(window.pid.0, window.window.0))),
         },
     };

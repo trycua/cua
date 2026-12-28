@@ -28,7 +28,6 @@ use crate::{
         input_may_have_landed, perform_action_at_point_in, perform_action_at_screen_point,
         TokenElement,
     },
-    capture_action_frame::{admit_desktop_click, admit_window_click, preview_window_click},
     input::{
         action::spawn_blocking_bounded,
         delivery::{BackgroundUnavailable, DeliveryMode},
@@ -200,8 +199,7 @@ impl Native {
         }
         let space = desktop_input_space().await?;
         let point = match call.capture_id.as_deref() {
-            Some(capture) => admit_desktop_click(&self.state.capture_service, call, capture, x, y)
-                .map_err(|error| Refusal::capture(&error))?,
+            Some(_) => input.admit_pixels(self, false, &[]).await?.point(),
             None => (x, y),
         };
         let at = rounded(point);
@@ -293,17 +291,12 @@ impl Native {
         }
         let local = if call.desktop_frame {
             local_point(xid, point).await?
-        } else if let Some(capture) = call.capture_id.as_deref() {
-            // A click that may still find no accessible control must not spend
-            // the one-shot capture: the foreground retry reuses it.
-            let admit = if accessible_only {
-                preview_window_click
-            } else {
-                admit_window_click
-            };
-            let service = &self.state.capture_service;
-            admit(service, call, capture, pid, xid, point.0, point.1)
-                .map_err(|error| Refusal::capture(&error))?
+        } else if call.capture_id.is_some() {
+            // A Chromium accessibility miss must leave the image for a foreground retry.
+            input
+                .admit_pixels(self, accessible_only, &[])
+                .await?
+                .point()
         } else {
             let scale = screenshot_scale(&self.state, call, pid, Some(xid))?;
             (point.0 * scale, point.1 * scale)
@@ -547,11 +540,8 @@ impl Native {
             Ok(Err(error)) => Err(element_refusal(None, error)),
             Err(lost) => Err(Refusal::task(lost)),
         };
-        if let Some(capture) = call.capture_id.as_deref().filter(|_| accessible_only) {
-            // Sent, or failed after it was sent: the capture is spent now.
-            let (x, y) = act.input.point.unwrap_or_default();
-            let service = &self.state.capture_service;
-            let _ = admit_window_click(service, call, capture, pid, xid, x, y);
+        if accessible_only && call.capture_id.is_some() {
+            let _ = act.input.admit_pixels(self, false, &[]).await;
         }
         Some(sent)
     }

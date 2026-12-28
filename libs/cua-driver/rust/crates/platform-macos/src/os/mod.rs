@@ -46,14 +46,4 @@ pub(crate) mod testing {
             .structured_content
             .unwrap_or_default()
     }
-
-    pub(crate) trait Published {
-        fn fields(self) -> serde_json::Value;
-    }
-
-    impl Published for Refusal {
-        fn fields(self) -> serde_json::Value {
-            published(self)
-        }
-    }
 }

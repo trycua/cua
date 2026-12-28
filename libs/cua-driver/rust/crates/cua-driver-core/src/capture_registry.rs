@@ -3,25 +3,10 @@
 
 //! Bounded, immutable screenshot storage for later coordinate-bound actions.
 //!
-//! This registry deliberately does not store accessibility elements or mirror
-//! the element cache. A later integration with the snapshot-owned transforms
-//! from #3630 should keep the snapshot as the authority for element tokens and
-//! screenshot freshness. At capture publication, compose the snapshot's
-//! delivered-image-to-native transform with any native-to-action transform and
-//! store that single screenshot-to-action transform here. Retire the capture
-//! when the owning snapshot, session, or runtime generation is retired.
-//!
-//! The registry grants no screenshot or action permission. Callers must pass
-//! already-authorized PNG bytes and must independently authorize every action.
-//! In particular, this foundation is not wired into platform adapters, action
-//! dispatch, session hooks, or permission checks. That P1 integration remains
-//! required before a capture ID can authorize or drive any production action.
-//! Target-specific bounds and coordinate semantics must be revalidated there.
-//!
-//! TTL cleanup is bounded and lazy: [`CaptureService::prune_expired`] scans at
-//! most `max_captures` entries and drops expired PNG references. An eventual
-//! runtime owner must call it from its maintenance/metrics path if no store or
-//! lookup traffic is occurring.
+//! A session's SnapshotRing owns its captures. The registry retains the exact
+//! delivered pixels and their mapping to one target. Authorization and live
+//! geometry checks precede the atomic admission of a complete action.
+//! Expired captures are pruned lazily on access and by `CaptureService::prune_expired`.
 
 use image::{ImageDecoder, Limits};
 use sha2::{Digest, Sha256};
@@ -477,6 +462,7 @@ pub struct CaptureActionRequest {
 
 #[derive(Debug)]
 pub struct CaptureActionAdmission {
+    pub(crate) transform: ScreenshotToActionTransform,
     pub capture_id: CaptureId,
     pub target: CaptureTarget,
     pub action_x: f64,
@@ -486,6 +472,9 @@ pub struct CaptureActionAdmission {
 }
 
 impl CaptureActionAdmission {
+    pub fn point(&self) -> (f64, f64) {
+        (self.action_x, self.action_y)
+    }
     pub fn digest(&self) -> ContentDigest {
         self.png.digest()
     }
@@ -665,6 +654,11 @@ impl PerceptionCapture {
         self.0.encoded_dimensions
     }
 
+    pub(crate) fn native_size(&self) -> (u32, u32) {
+        let size = self.0.native_action_dimensions;
+        (size.width, size.height)
+    }
+
     pub(crate) fn screenshot_to_action(&self) -> ScreenshotToActionTransform {
         self.0.screenshot_to_action
     }
@@ -831,7 +825,7 @@ impl CaptureRegistry {
         &self,
         request: CaptureActionRequest,
     ) -> Result<CaptureActionAdmission, CaptureActionError> {
-        self.admit_action_with(request, true)
+        self.admit_action_with(request, true, &[])
     }
 
     /// Admission without spending the capture: the same checks and mapping,
@@ -840,13 +834,14 @@ impl CaptureRegistry {
         &self,
         request: CaptureActionRequest,
     ) -> Result<CaptureActionAdmission, CaptureActionError> {
-        self.admit_action_with(request, false)
+        self.admit_action_with(request, false, &[])
     }
 
     fn admit_action_with(
         &self,
         request: CaptureActionRequest,
         consume: bool,
+        path: &[(f64, f64)],
     ) -> Result<CaptureActionAdmission, CaptureActionError> {
         let now = self.clock.now();
         let mut inner = self.lock_inner();
@@ -859,22 +854,22 @@ impl CaptureRegistry {
         }
         let max_x = f64::from(capture.encoded_dimensions.width);
         let max_y = f64::from(capture.encoded_dimensions.height);
-        if !request.screenshot_x.is_finite()
-            || !request.screenshot_y.is_finite()
-            || request.screenshot_x < 0.0
-            || request.screenshot_y < 0.0
-            || request.screenshot_x >= max_x
-            || request.screenshot_y >= max_y
-        {
-            return Err(CaptureActionError::InvalidScreenshotPoint);
+        // Validate the complete path under the same lock before consuming
+        // the id. A bad middle waypoint must not send a partial gesture.
+        let transform = capture.screenshot_to_action;
+        let point = (request.screenshot_x, request.screenshot_y);
+        for &(x, y) in std::iter::once(&point).chain(path) {
+            if !(0.0..max_x).contains(&x) || !(0.0..max_y).contains(&y) {
+                return Err(CaptureActionError::InvalidScreenshotPoint);
+            }
+            let (a, b) = transform.apply(x, y);
+            if !a.is_finite() || !b.is_finite() {
+                return Err(CaptureActionError::InvalidMappedPoint);
+            }
         }
-        let (action_x, action_y) = capture
-            .screenshot_to_action
-            .apply(request.screenshot_x, request.screenshot_y);
-        if !action_x.is_finite() || !action_y.is_finite() {
-            return Err(CaptureActionError::InvalidMappedPoint);
-        }
+        let (action_x, action_y) = transform.apply(point.0, point.1);
         let admission = CaptureActionAdmission {
+            transform,
             capture_id: capture.id,
             target: capture.target.clone(),
             action_x,
@@ -1165,27 +1160,75 @@ impl CaptureService {
         encoded: (u32, u32),
         native: (u32, u32),
     ) -> Result<String, CaptureStoreError> {
+        self.register_region(session, target, png, encoded, native, None)
+    }
+
+    pub(crate) fn register_region(
+        &self,
+        session: Option<&str>,
+        target: CaptureTarget,
+        png: Vec<u8>,
+        encoded: (u32, u32),
+        native: (u32, u32),
+        region: Option<crate::region::Region>,
+    ) -> Result<String, CaptureStoreError> {
+        let region = region.unwrap_or_else(|| crate::region::Region::full(native));
         let binding = self.session_binding(session)?;
         let encoded_dimensions = EncodedScreenshotDimensions::new(encoded.0, encoded.1)?;
         let native_action_dimensions = NativeActionDimensions::new(native.0, native.1)?;
-        let scale = |native: u32, encoded: u32| f64::from(native) / f64::from(encoded);
         let id = self.publish(CapturePublication {
             png_bytes: png,
             target,
             encoded_dimensions,
             native_action_dimensions,
             screenshot_to_action: ScreenshotToActionTransform::new(
-                scale(native.0, encoded.0),
-                0.0,
-                0.0,
-                scale(native.1, encoded.1),
-                0.0,
-                0.0,
+                region.width / f64::from(encoded.0),
+                0.,
+                0.,
+                region.height / f64::from(encoded.1),
+                region.x,
+                region.y,
             )?,
             session_id: binding.session_id().into(),
             session_generation: binding.session_generation(),
         })?;
         Ok(id.to_string())
+    }
+
+    /// Bind one input to the owning session generation and the live target.
+    /// A preview grants no additional authority and spends nothing.
+    pub fn admit_pixels(
+        &self,
+        call: &crate::command::Call,
+        window: Option<crate::os::WindowTarget>,
+        native: (u32, u32),
+        point: (f64, f64),
+        path: &[(f64, f64)],
+        preview: bool,
+    ) -> Result<CaptureActionAdmission, crate::os::Refusal> {
+        let admit = || -> anyhow::Result<_> {
+            let id = call
+                .capture_id
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("missing capture id"))?;
+            let target = match window {
+                Some(target) => CaptureTarget::Window {
+                    pid: target.pid.0,
+                    window_id: target.window.0,
+                },
+                None => CaptureTarget::PrimaryDesktop,
+            };
+            let request = CaptureActionRequest {
+                binding: self.session_binding(call.session())?,
+                capture_id: id.parse()?,
+                target,
+                current_native_action_dimensions: NativeActionDimensions::new(native.0, native.1)?,
+                screenshot_x: point.0,
+                screenshot_y: point.1,
+            };
+            Ok(self.registry.admit_action_with(request, !preview, path)?)
+        };
+        admit().map_err(|error| crate::os::Refusal::capture(&error))
     }
 
     pub fn parse_capture_id(&self, value: &str) -> Result<CaptureId, CaptureIdParseError> {

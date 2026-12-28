@@ -259,6 +259,8 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn window_image_cap(&self, session: Option<&str>) -> u32;
     /// Where images that actions may name are kept, if this session has it.
     fn captures(&self) -> Option<&CaptureService>;
+    /// The live action frame in window pixels or primary desktop units.
+    fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal>;
     /// Whether an image may leave the driver now: the screen can lock after
     /// it was taken.
     fn admit_capture(&self) -> anyhow::Result<()> {

@@ -25,7 +25,7 @@ pub(crate) fn desktop_image(observation: DesktopObservation) -> ToolResult {
     } = observation;
     let (w, h) = image.size;
     let (sw, sh) = image.screen;
-    let frame_scale = f64::from(sw) / f64::from(w.max(1));
+    let frame_scale = image.region.map_or(f64::from(sw), |r| r.width) / f64::from(w.max(1));
     let mut data = json!({
         "platform": platform,
         "display": "primary",
@@ -38,6 +38,12 @@ pub(crate) fn desktop_image(observation: DesktopObservation) -> ToolResult {
         "screenshot_mime_type": image.encoding.mime_type(),
         "agent_overlay_capture": image.overlay,
     });
+    if let Some(region) = image.region {
+        data["screenshot_region"] = json!(region);
+        if !observation_only {
+            crate::element_frame::publish_coordinate_space(&mut data, w, h);
+        }
+    }
     if observation_only {
         data["display_only"] = json!(true);
         data["frame_note"]=json!("Display-only preview; not registered for input actions. Obtain a normal get_desktop_state screenshot before acting.");
@@ -64,7 +70,13 @@ pub(crate) fn desktop_image(observation: DesktopObservation) -> ToolResult {
     } = &image.detail
     {
         data["windows"] = wire::window_records(windows);
-        listed = wire::desktop_windows(windows, frame_scale);
+        listed = wire::desktop_windows(
+            windows,
+            image
+                .region
+                .unwrap_or_else(|| crate::region::Region::full(image.screen)),
+            image.size,
+        );
         if let Some(distorted) = distorted {
             data["distorted_outputs"] = json!(distorted.outputs);
             summary.push_str(&format!(

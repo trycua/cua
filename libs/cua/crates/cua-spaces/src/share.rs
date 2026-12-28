@@ -865,8 +865,9 @@ impl Spaces {
             .unwrap_or_else(|| canonical.to_string())
     }
 
-    /// The consent prompt, run off the async runtime.
-    async fn confirm_share(&self, reason: String) -> Result<()> {
+    /// Asks the user to confirm `reason` ([`ShareConsent`]), off the async
+    /// runtime. Anything but a yes, nobody to ask included, is an error.
+    pub async fn confirm_share(&self, reason: String) -> Result<()> {
         let consent = self
             .inner
             .share_consent

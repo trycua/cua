@@ -151,7 +151,8 @@ pub(crate) mod real {
                 route: r.route.trim().to_ascii_lowercase(),
                 allow: (!r.allow.is_empty()).then(|| r.allow.clone()),
                 check_host: r.check_host,
-                consent: r.consent,
+                // Only the owner agrees to a share edge's cost.
+                consent: r.consent && origin.is_none(),
             }),
             origin,
         })
@@ -261,7 +262,10 @@ pub(crate) mod real {
         ) -> R<pb::SetShareSettingsResponse> {
             let hub = hub(self.rt()).map_err(st)?;
             let s = req.into_inner().settings.unwrap_or_default();
-            let saved = hub.set_settings(settings_from_pb(&s)).map_err(st)?;
+            let saved = hub
+                .change_settings(self.rt(), settings_from_pb(&s))
+                .await
+                .map_err(st)?;
             ok(pb::SetShareSettingsResponse {
                 settings: Some(settings_to_pb(&saved)),
             })
@@ -317,6 +321,9 @@ pub(crate) mod real {
                 consent: true,
                 ..Default::default()
             };
+            // An agent in a Space cannot agree to a cost for the owner.
+            let agent = create_from_pb(r.clone(), Some("local:mc".into())).unwrap();
+            assert!(!agent.tcp.unwrap().consent);
             let c = create_from_pb(r, None).unwrap();
             let t = c.tcp.unwrap();
             assert_eq!(t.service.as_deref(), Some("minecraft"));

@@ -23,7 +23,7 @@ pub const PENDING_TTL: Duration = Duration::from_secs(30 * 60);
 pub const EDGE_JOIN_WAIT: Duration = Duration::from_secs(4 * 60);
 
 /// A share waiting for its owner, with what was asked.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Pending {
     pub share: Share,
     pub req: CreateShare,
@@ -60,7 +60,8 @@ fn now_secs() -> u64 {
 
 /// Why a new public TCP share must wait for the owner, if it must: an agent
 /// asked (unless its Space is always allowed), or the route needs a share
-/// edge the owner has not agreed to (unless this request agrees).
+/// edge the owner has not agreed to (unless this request agrees, which an
+/// agent's cannot).
 pub fn waiting_for(
     origin: Option<&str>,
     port: u16,
@@ -92,7 +93,7 @@ pub fn waiting_for(
             route_line: plan.line(),
         });
     }
-    if plan.needs_consent && !consent {
+    if plan.needs_consent && !(consent && origin.is_none()) {
         return Some(Waiting {
             reason: "consent".into(),
             text: consent_line(),
@@ -120,6 +121,50 @@ pub fn budget(
         ));
     }
     Ok(cap - used)
+}
+
+/// How long a public TCP share lasts and who may connect (empty: anyone).
+fn tcp_terms(req: &CreateShare, settings: &ShareSettings) -> Result<(Duration, Vec<String>)> {
+    let ttl = match req.ttl {
+        Some(t) => check_ttl(t).map_err(|e| Error::InvalidArgument(e.to_string()))?,
+        None => TCP_TTL,
+    };
+    let allow = match req.tcp.as_ref().and_then(|t| t.allow.as_ref()) {
+        Some(a) if !a.is_empty() => {
+            if a.len() > 32 {
+                return Err(Error::InvalidArgument(
+                    "at most 32 allowlist entries".into(),
+                ));
+            }
+            ShareSettings::check_allow(a).map_err(Error::InvalidArgument)?
+        }
+        _ => settings.default_allow.clone(),
+    };
+    Ok((ttl, allow))
+}
+
+/// `s` with its allowlist checked and its lists in their stored form.
+fn normalized(mut s: ShareSettings) -> Result<ShareSettings> {
+    s.default_allow =
+        ShareSettings::check_allow(&s.default_allow).map_err(Error::InvalidArgument)?;
+    if s.default_allow.len() > 32 {
+        return Err(Error::InvalidArgument(
+            "at most 32 allowlist entries".into(),
+        ));
+    }
+    s.always_allow_spaces.sort();
+    s.always_allow_spaces.dedup();
+    s.edge_consent.sort();
+    s.edge_consent.dedup();
+    Ok(s)
+}
+
+/// The waiting share `id` names: by its id, else by its name. An id always
+/// wins, since an agent picks the names of its shares.
+fn position(all: &[Pending], id: &str) -> Option<usize> {
+    all.iter()
+        .position(|p| p.share.handle == id)
+        .or_else(|| all.iter().position(|p| p.share.name.as_deref() == Some(id)))
 }
 
 fn no_route(e: NoRoute) -> Error {
@@ -161,17 +206,41 @@ impl ShareHub {
     fn take_pending(&self, id: &str) -> Option<Pending> {
         let _g = self.side.lock().unwrap();
         let mut all = self.read_pending();
-        let i = all
-            .iter()
-            .position(|p| p.share.handle == id || p.share.name.as_deref() == Some(id))?;
+        let i = position(&all, id)?;
         let p = all.remove(i);
         let _ = self.write_pending(&all);
         Some(p)
     }
 
-    /// Removes a waiting share by its id (no audit).
+    /// Removes a waiting share by its id, never by a name (no audit).
     pub(super) fn take_pending_share(&self, handle: &str) -> Option<Share> {
-        self.take_pending(handle).map(|p| p.share)
+        let _g = self.side.lock().unwrap();
+        let mut all = self.read_pending();
+        let i = all.iter().position(|p| p.share.handle == handle)?;
+        let p = all.remove(i);
+        let _ = self.write_pending(&all);
+        Some(p.share)
+    }
+
+    /// Removes the waiting share the user just confirmed, found by its id
+    /// alone. If anything about it is not what the prompt named, it keeps
+    /// waiting.
+    fn take_confirmed(&self, asked: &Pending) -> Result<Pending> {
+        let handle = &asked.share.handle;
+        let _g = self.side.lock().unwrap();
+        let mut all = self.read_pending();
+        let i = all
+            .iter()
+            .position(|p| p.share.handle == *handle)
+            .ok_or_else(|| Error::NotFound(format!("no share {handle} is waiting")))?;
+        if all[i] != *asked {
+            return Err(Error::PermissionDenied(format!(
+                "not shared: {handle} changed while you were asked; approve it again"
+            )));
+        }
+        let p = all.remove(i);
+        self.write_pending(&all)?;
+        Ok(p)
     }
 
     fn usage_path(&self) -> PathBuf {
@@ -211,19 +280,36 @@ impl ShareHub {
         ShareSettings::load(&self.home)
     }
 
-    /// Saves new share settings (allowlist entries checked and normalized).
-    pub fn set_settings(&self, mut s: ShareSettings) -> Result<ShareSettings> {
-        s.default_allow =
-            ShareSettings::check_allow(&s.default_allow).map_err(Error::InvalidArgument)?;
-        if s.default_allow.len() > 32 {
-            return Err(Error::InvalidArgument(
-                "at most 32 allowlist entries".into(),
-            ));
+    /// Saves new share settings. Letting agents share publicly without
+    /// asking is the user's confirmation given ahead, so it needs one.
+    pub async fn change_settings(&self, rt: &Runtime, s: ShareSettings) -> Result<ShareSettings> {
+        let s = normalized(s)?;
+        let before = self.settings();
+        if let Some(reason) = confirm::settings_reason(&before, &s) {
+            confirm::ask(rt, reason).await?;
         }
-        s.always_allow_spaces.sort();
-        s.always_allow_spaces.dedup();
-        s.edge_consent.sort();
-        s.edge_consent.dedup();
+        self.edit_settings(|now| {
+            // The prompt named what changes from `before`; anything saved
+            // since, such as a tighter setting, must not be undone.
+            if *now != before {
+                return Err(Error::PermissionDenied(
+                    "not saved: the share settings changed meanwhile; change them again".into(),
+                ));
+            }
+            *now = s;
+            Ok(())
+        })
+    }
+
+    /// Changes the share settings as they are now, one change at a time.
+    fn edit_settings(
+        &self,
+        edit: impl FnOnce(&mut ShareSettings) -> Result<()>,
+    ) -> Result<ShareSettings> {
+        let _g = self.side.lock().unwrap();
+        let mut s = self.settings();
+        edit(&mut s)?;
+        let s = normalized(s)?;
         s.save(&self.home)?;
         use cua_share::AuditSink as _;
         self.audit.record(
@@ -253,8 +339,9 @@ impl ShareHub {
     }
 
     /// Shares a Space port as raw TCP at a public address, on the route the
-    /// request and settings allow. `approved`: the owner approved a share
-    /// that waited (its consent included); `handle`: the waiting share's id.
+    /// request and settings allow. `approved`: the user confirmed a share
+    /// that waited, in [`ShareHub::approve`] (its consent included);
+    /// `handle`: the waiting share's id.
     pub(super) async fn create_tcp(
         &self,
         rt: &Runtime,
@@ -264,10 +351,10 @@ impl ShareHub {
     ) -> Result<Share> {
         check_tcp_request(&req)?;
         let tcp = req.tcp.clone().unwrap_or_default();
-        let ttl = match req.ttl {
-            Some(t) => check_ttl(t).map_err(|e| Error::InvalidArgument(e.to_string()))?,
-            None => TCP_TTL,
-        };
+        // An agent cannot agree to a share edge's cost for the owner.
+        let consent = req.origin.is_none() && tcp.consent;
+        let mut settings = self.settings();
+        let (ttl, allow) = tcp_terms(&req, &settings)?;
         let target = self.validate_target(rt, req.target.clone()).await?;
         if let Some(origin) = &req.origin {
             self.check_origin(rt, origin, &target).await?;
@@ -275,18 +362,6 @@ impl ShareHub {
         self.check_tree_cap(rt, &target)?;
         let Target::SpacePort { space, port } = target.clone() else {
             unreachable!("check_tcp_request");
-        };
-        let mut settings = self.settings();
-        let allow = match &tcp.allow {
-            Some(a) if !a.is_empty() => {
-                if a.len() > 32 {
-                    return Err(Error::InvalidArgument(
-                        "at most 32 allowlist entries".into(),
-                    ));
-                }
-                ShareSettings::check_allow(a).map_err(Error::InvalidArgument)?
-            }
-            _ => settings.default_allow.clone(),
         };
         if tcp.check_host && tcp.service.as_deref() != Some("minecraft") {
             return Err(Error::InvalidArgument(
@@ -305,7 +380,7 @@ impl ShareHub {
         let now = cua_share::now_ms();
         if !approved
             && let Some(waiting) =
-                waiting_for(req.origin.as_deref(), port, &plan, &settings, tcp.consent)
+                waiting_for(req.origin.as_deref(), port, &plan, &settings, consent)
         {
             let share = Share {
                 handle: format!("share-{}", random_hex(6)),
@@ -346,15 +421,37 @@ impl ShareHub {
             self.audit_record(&who, "waiting", &share);
             return Ok(share);
         }
+        // An agent in a Space gets here only when the user lets that Space
+        // share without asking, which was itself confirmed
+        // ([`ShareHub::change_settings`]).
+        if !approved && req.origin.is_none() {
+            confirm::ask(rt, confirm::tcp_reason(&target, ttl, &allow, None)).await?;
+            // The prompt can stay open for minutes: check again what may
+            // have changed meanwhile.
+            self.check_tree_cap(rt, &target)?;
+            settings = self.settings();
+            if choose(&location, &clouds, &settings, asked).map_err(no_route)? != plan {
+                return Err(Error::InvalidArgument(
+                    "not shared: the share settings changed while you were asked; share it again"
+                        .into(),
+                ));
+            }
+        }
+        let now = cua_share::now_ms();
         // Consent given here (the card was shown, or the owner approved a
         // share that said so): remember it for this cloud.
         if plan.needs_consent
             && let Some(cloud) = &plan.cloud
         {
-            settings.edge_consent.push(cloud.clone());
-            settings.edge_consent.sort();
-            settings.edge_consent.dedup();
-            settings.save(&self.home)?;
+            if !approved && !consent {
+                return Err(Error::PermissionDenied(
+                    "not shared: the share edge needs the owner's consent".into(),
+                ));
+            }
+            settings = self.edit_settings(|s| {
+                s.edge_consent.push(cloud.clone());
+                Ok(())
+            })?;
         }
         let max_bytes = budget(&settings, &self.usage().today, &utc_day(now_secs()))
             .map_err(Error::HostCapacity)?;
@@ -897,17 +994,34 @@ impl ShareHub {
         None
     }
 
-    /// Lets a waiting share go live (the owner approved it; its consent is
-    /// included). `always`: the asking Space may share without asking from
-    /// now on.
+    /// Lets a waiting share go live once the user confirmed it here (its
+    /// consent is included); unconfirmed, it keeps waiting. `always`: the
+    /// asking Space may share without asking from now on.
     pub async fn approve(&self, rt: &Runtime, id: &str, always: bool) -> Result<Share> {
-        let p = self
-            .take_pending(id)
+        let waiting = self.pending();
+        let asked = position(&waiting, id)
+            .map(|i| waiting[i].clone())
             .ok_or_else(|| Error::NotFound(format!("no share {id} is waiting")))?;
+        check_tcp_request(&asked.req)?;
+        let (ttl, allow) = tcp_terms(&asked.req, &self.settings())?;
+        let from = asked.req.origin.as_deref().map(|o| (o, always));
+        confirm::ask(
+            rt,
+            confirm::tcp_reason(&asked.req.target, ttl, &allow, from),
+        )
+        .await?;
+        // It may have been withdrawn, turned down or replaced while the
+        // prompt was open.
+        let mut p = self.take_confirmed(&asked)?;
+        // What the prompt named, whatever the default allowlist is by now.
+        if let Some(tcp) = &mut p.req.tcp {
+            tcp.allow = Some(allow);
+        }
         if always && let Some(origin) = &p.req.origin {
-            let mut s = self.settings();
-            s.always_allow_spaces.push(origin.clone());
-            self.set_settings(s)?;
+            self.edit_settings(|s| {
+                s.always_allow_spaces.push(origin.clone());
+                Ok(())
+            })?;
         }
         self.create_tcp(rt, p.req, true, Some(p.share.handle)).await
     }
@@ -972,6 +1086,9 @@ mod route_tests {
             w.text
         );
         s.always_allow_spaces.push("local:mc".into());
+        // Nor when its Space may share without asking.
+        let w = waiting_for(Some("local:mc"), 25565, &plan(Route::Edge, true), &s, true).unwrap();
+        assert_eq!(w.reason, "consent");
         assert!(
             waiting_for(
                 Some("local:mc"),

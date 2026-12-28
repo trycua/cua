@@ -154,6 +154,24 @@ impl ShareSettings {
         self.approve_agent_shares && !self.always_allow_spaces.iter().any(|s| s == space)
     }
 
+    /// Whether agents of some Space may share without asking the owner.
+    pub fn agents_share_unasked(&self) -> bool {
+        !self.approve_agent_shares || !self.always_allow_spaces.is_empty()
+    }
+
+    /// Whether the default allowlist lets in addresses `old`'s did not. An
+    /// entry that no single old entry covers counts as new.
+    pub fn lets_more_connect(&self, old: &ShareSettings) -> bool {
+        if old.default_allow.is_empty() {
+            return false;
+        }
+        self.default_allow.is_empty()
+            || !self
+                .default_allow
+                .iter()
+                .all(|new| old.default_allow.iter().any(|o| covers(o, new)))
+    }
+
     /// Checks and normalizes the allowlist entries (`10.0.0.0/8`,
     /// `203.0.113.7`).
     pub fn check_allow(list: &[String]) -> Result<Vec<String>, String> {
@@ -185,6 +203,20 @@ pub fn allowed(cidrs: &[String], ip: std::net::IpAddr) -> bool {
         return true;
     }
     cidrs.iter().any(|c| in_cidr(c, ip))
+}
+
+/// Whether every address of `inner` is in `outer` (no when either is
+/// invalid).
+fn covers(outer: &str, inner: &str) -> bool {
+    let parse = |c: &str| -> Option<(std::net::IpAddr, u8)> {
+        let c = normalize_cidr(c)?;
+        let (ip, len) = c.split_once('/')?;
+        Some((ip.parse().ok()?, len.parse().ok()?))
+    };
+    let (Some((net, len)), Some((ip, inner_len))) = (parse(outer), parse(inner)) else {
+        return false;
+    };
+    len <= inner_len && in_cidr(&format!("{net}/{len}"), ip)
 }
 
 fn in_cidr(cidr: &str, ip: std::net::IpAddr) -> bool {
@@ -569,6 +601,27 @@ mod tests {
         assert!(ShareSettings::check_allow(&["example.com".into()]).is_err());
         let v6 = ShareSettings::check_allow(&["2001:db8::/32".into()]).unwrap();
         assert!(allowed(&v6, "2001:db8:1::5".parse().unwrap()));
+    }
+
+    #[test]
+    fn a_wider_allowlist_is_told_from_a_narrower_one() {
+        let s = |list: &[&str]| ShareSettings {
+            default_allow: list.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        for (old, new, wider) in [
+            (&[][..], &["10.0.0.0/8"][..], false),
+            (&["10.0.0.0/8"], &[], true),
+            (&["10.0.0.0/8"], &["10.0.0.0/8"], false),
+            (&["10.0.0.0/8"], &["10.2.0.0/16", "10.0.0.1"], false),
+            (&["10.0.0.0/8"], &["10.0.0.0/7"], true),
+            (&["10.0.0.0/8"], &["10.0.0.0/8", "192.0.2.1"], true),
+            (&["0.0.0.0/0"], &["2001:db8::/32"], true),
+            (&["2001:db8::/32"], &["2001:db8:1::/48"], false),
+            (&["10.0.0.0/8"], &["nonsense"], true),
+        ] {
+            assert_eq!(s(new).lets_more_connect(&s(old)), wider, "{old:?} {new:?}");
+        }
     }
 
     #[test]

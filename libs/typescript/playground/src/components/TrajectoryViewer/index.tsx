@@ -12,7 +12,32 @@ import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDarkMode } from '../../hooks/useDarkMode';
 import { getErrorMessage } from '../../utils/errors';
+import { fetchBounded } from '../../utils/boundedFetch';
 import { loadTrajectoryZip } from '../../utils/trajectoryZip';
+
+const MIB = 1024 * 1024;
+
+/** Turn folders are named turn_001, turn_002, ... */
+const turnNumber = (name: string) => Number.parseInt(name.match(/\d+/)?.[0] ?? '0');
+
+/** One set of trajectory props being shown. Ending it stops its work and frees its images. */
+class TrajectoryLoad {
+  private readonly controller = new AbortController();
+  private readonly urls: string[] = [];
+  readonly signal = this.controller.signal;
+
+  createUrl(blob: Blob): string {
+    const url = URL.createObjectURL(blob);
+    if (this.signal.aborted) URL.revokeObjectURL(url);
+    else this.urls.push(url);
+    return url;
+  }
+
+  end() {
+    this.controller.abort();
+    for (const url of this.urls.splice(0)) URL.revokeObjectURL(url);
+  }
+}
 
 interface FileEntry {
   name: string;
@@ -128,15 +153,9 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
   }>({ x: 0, y: 0 });
   const controlBarRef = useRef<HTMLDivElement>(null);
 
-  // Ref to track processed MP4/JSON URLs to prevent infinite loops
-  const processedUrlsRef = useRef<string>('');
-
-  // Ref to track the current ZIP URL to prevent infinite loops and stale results
-  const processedZipUrlRef = useRef<string>('');
-
   // Refs for lazy frame loading from MP4
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const videoUrlRef = useRef<string | null>(null);
+  const videoLoadRef = useRef<TrajectoryLoad | null>(null);
   const extractingFrameRef = useRef<boolean>(false);
 
   // Handle control bar dragging (mouse and touch)
@@ -386,7 +405,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
   );
 
   const processFiles = useCallback(
-    (files: File[]) => {
+    (files: File[], load: TrajectoryLoad) => {
       if (!files || files.length === 0) return;
 
       setIsLoading(true);
@@ -417,8 +436,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         // Sort folders by name (assuming they follow turn_001, turn_002 pattern)
         // using regex to extract the number
         const sortedFolders = Object.values(turnFolders).sort(
-          (a, b) =>
-            Number.parseInt(a.name.match(/\d+/)![0]) - Number.parseInt(b.name.match(/\d+/)![0])
+          (a, b) => turnNumber(a.name) - turnNumber(b.name)
         );
         setFolders(sortedFolders);
         if (sortedFolders.length > 0) {
@@ -473,13 +491,14 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
 
           // Create URL for the first screenshot found
           if (!turnFolders[turnFolder].screenshot) {
-            turnFolders[turnFolder].screenshot = URL.createObjectURL(file);
+            turnFolders[turnFolder].screenshot = load.createUrl(file);
           }
         } else if (fileName.endsWith('_agent_response.json')) {
           fileType = 'json';
 
           // Parse the JSON file
           parseAgentResponse(file).then((parsedData) => {
+            if (load.signal.aborted) return;
             turnFolders[turnFolder].agentResponse = parsedData;
             updateFolders();
           });
@@ -892,7 +911,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     return skeletons;
   };
 
-  // Clean up animations and video on unmount
+  // Clean up animations on unmount
   useEffect(() => {
     return () => {
       if (animationRef.current !== null) {
@@ -904,28 +923,21 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
       if (dragAnimationRef.current !== null) {
         cancelAnimationFrame(dragAnimationRef.current);
       }
-      // Clean up video element and object URL
-      if (videoUrlRef.current) {
-        URL.revokeObjectURL(videoUrlRef.current);
-      }
-      videoRef.current = null;
-      videoUrlRef.current = null;
     };
   }, []);
 
   // Function to fetch and process zip file from URL
   const processZipUrl = useCallback(
-    async (url: string) => {
+    async (url: string, load: TrajectoryLoad) => {
       setIsLoading(true);
       setLoadError(null);
       try {
-        const extractedFiles = await loadTrajectoryZip(url);
-        if (processedZipUrlRef.current !== url) return;
-        processFiles(extractedFiles);
+        const extractedFiles = await loadTrajectoryZip(url, undefined, load.signal);
+        if (load.signal.aborted) return;
+        processFiles(extractedFiles, load);
       } catch (error) {
+        if (load.signal.aborted) return;
         console.error('[Trajectory Viewer] Error processing zip URL:', error);
-        // A newer URL may have replaced this one while it was loading
-        if (processedZipUrlRef.current !== url) return;
         setLoadError(getErrorMessage(error));
         setIsLoading(false);
       }
@@ -936,7 +948,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
   // Extract a single frame from the video at the given frame index
   const extractFrame = useCallback(async (frameIndex: number): Promise<string | null> => {
     const video = videoRef.current;
-    if (!video || extractingFrameRef.current) return null;
+    const load = videoLoadRef.current;
+    if (!video || !load || extractingFrameRef.current) return null;
 
     extractingFrameRef.current = true;
 
@@ -964,7 +977,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
           }, 'image/png');
         });
 
-        return URL.createObjectURL(frameBlob);
+        return load.signal.aborted ? null : load.createUrl(frameBlob);
       }
     } catch (error) {
       console.error('[Trajectory Viewer] Error extracting frame:', error);
@@ -1019,24 +1032,23 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
 
   // Process MP4 and JSON files with lazy frame loading
   const processMP4Json = useCallback(
-    async (mp4Url: string, jsonUrl: string) => {
-      if (processedUrlsRef.current === `${mp4Url},${jsonUrl}`) {
-        return;
-      }
-
-      processedUrlsRef.current = `${mp4Url},${jsonUrl}`;
-
+    async (mp4Url: string, jsonUrl: string, load: TrajectoryLoad) => {
+      const { signal } = load;
       try {
         setIsLoading(true);
 
         // Fetch both files in parallel
-        const [mp4Response, jsonResponse] = await Promise.all([fetch(mp4Url), fetch(jsonUrl)]);
+        const [mp4, json] = await Promise.all([
+          fetchBounded(mp4Url, { maxBytes: 500 * MIB, signal }),
+          fetchBounded(jsonUrl, { maxBytes: 100 * MIB, signal }),
+        ]);
 
-        if (!mp4Response.ok || !jsonResponse.ok) {
+        if (!mp4.response.ok || !json.response.ok) {
           throw new Error('Failed to fetch MP4 or JSON file');
         }
 
-        const [mp4Blob, jsonText] = await Promise.all([mp4Response.blob(), jsonResponse.text()]);
+        const mp4Blob = mp4.body;
+        const jsonText = await json.body.text();
 
         // Parse JSON file
         const jsonData = JSON.parse(jsonText);
@@ -1096,8 +1108,8 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
 
         // Create video element and store in ref for lazy frame extraction
         const video = document.createElement('video');
-        const videoObjectUrl = URL.createObjectURL(mp4Blob);
-        video.src = videoObjectUrl;
+        if (signal.aborted) return;
+        video.src = load.createUrl(mp4Blob);
         video.muted = true;
         video.preload = 'metadata';
 
@@ -1106,9 +1118,10 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
           video.onerror = reject;
         });
 
+        if (signal.aborted) return;
         // Store video ref for lazy loading
         videoRef.current = video;
-        videoUrlRef.current = videoObjectUrl;
+        videoLoadRef.current = load;
 
         // Set original dimensions from video
         setOriginalDimensions({
@@ -1137,10 +1150,11 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
               canvas.toBlob((blob) => resolve(blob!), 'image/png');
             });
 
-            turnFolders[firstTurnName].screenshot = URL.createObjectURL(frameBlob);
+            turnFolders[firstTurnName].screenshot = load.createUrl(frameBlob);
           }
         }
 
+        if (signal.aborted) return;
         // Sort and set folders (filter out any entries with invalid names)
         const sortedFolders = Object.values(turnFolders)
           .filter((folder) => folder.name && typeof folder.name === 'string')
@@ -1164,6 +1178,7 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
           }
         }
       } catch (error) {
+        if (signal.aborted) return;
         console.error('[Trajectory Viewer] Error processing MP4 and JSON files:', error);
         setIsLoading(false);
       }
@@ -1171,12 +1186,21 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     [parseAgentResponse, getCursorPosition]
   );
 
+  // The processing functions change as folders load, which must not start the same load again
+  const processRef = useRef({ processFiles, processZipUrl, processMP4Json });
+  processRef.current = { processFiles, processZipUrl, processMP4Json };
+
   // Process MP4 and JSON files when URLs are provided
   useEffect(() => {
-    if (mp4Url && jsonUrl) {
-      processMP4Json(mp4Url, jsonUrl);
-    }
-  }, [mp4Url, jsonUrl, processMP4Json]);
+    if (!mp4Url || !jsonUrl) return;
+    const load = new TrajectoryLoad();
+    processRef.current.processMP4Json(mp4Url, jsonUrl, load);
+    return () => {
+      load.end();
+      videoRef.current = null;
+      videoLoadRef.current = null;
+    };
+  }, [mp4Url, jsonUrl]);
 
   // Lazy load frame when selected folder changes
   useEffect(() => {
@@ -1189,20 +1213,20 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
   }, [selectedFolder, lazyLoadFrame, preloadAhead]);
 
   // Process files when they're provided as props
-  // biome-ignore lint/correctness/useExhaustiveDependencies: don't re-render
   useEffect(() => {
-    if (files && files.length > 0) {
-      processFiles(files);
-    }
+    if (!files || files.length === 0) return;
+    const load = new TrajectoryLoad();
+    processRef.current.processFiles(files, load);
+    return () => load.end();
   }, [files]);
 
   // Process zip URL when provided
   useEffect(() => {
-    if (zipUrl && processedZipUrlRef.current !== zipUrl) {
-      processedZipUrlRef.current = zipUrl;
-      processZipUrl(zipUrl);
-    }
-  }, [zipUrl, processZipUrl]);
+    if (!zipUrl) return;
+    const load = new TrajectoryLoad();
+    processRef.current.processZipUrl(zipUrl, load);
+    return () => load.end();
+  }, [zipUrl]);
 
   return (
     <div className={'flex aspect-auto h-full flex-col overflow-hidden'}>

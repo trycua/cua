@@ -2,6 +2,7 @@
 // TODO(cua-sdk): run the agent loop through @trycua/cua (spacesd) instead.
 
 import type { AgentMessage, UserMessage } from '../types';
+import { readBounded } from './boundedFetch';
 import { requireSecureAgentUrl } from './endpointUrl';
 
 const CUA_VERSION_HEADERS: Record<string, string> = {
@@ -10,6 +11,8 @@ const CUA_VERSION_HEADERS: Record<string, string> = {
 
 const MAX_RETRIES = 3;
 const RETRY_BASE_DELAY_MS = 1000;
+// A step returns a few messages and at most a few screenshots
+const MAX_REPLY_BYTES = 100 * 1024 * 1024;
 
 export interface AgentRequestParams {
   model: string;
@@ -34,6 +37,24 @@ export interface AgentResponse {
 
 /** The server refused the request, so the agent did not act on it. */
 export class AgentRequestRejectedError extends Error {}
+
+/** Check the parts of a reply that the agent loop depends on. */
+function parseReply(text: string): AgentResponse {
+  const reply: unknown = JSON.parse(text);
+  const isObject = (value: unknown) => typeof value === 'object' && value !== null;
+  if (!isObject(reply)) throw new Error('The agent sent an invalid reply.');
+
+  const { error, output } = reply as { error?: unknown; output?: unknown };
+  if (output !== undefined && output !== null) {
+    if (!Array.isArray(output) || !output.every(isObject)) {
+      throw new Error('The agent sent an invalid reply.');
+    }
+  }
+  return {
+    ...(reply as AgentResponse),
+    ...(isObject(error) && { error: JSON.stringify(error) }),
+  };
+}
 
 function delay(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -86,8 +107,9 @@ export async function createAgentResponse(
       redirect: 'error',
     });
     if (response.ok) {
-      return await response.json();
+      return parseReply(await (await readBounded(response, MAX_REPLY_BYTES)).text());
     }
+    void response.body?.cancel().catch(() => {});
 
     const message = `Request failed: ${response.status}`;
     const declined = response.status === 429 || response.status === 503;

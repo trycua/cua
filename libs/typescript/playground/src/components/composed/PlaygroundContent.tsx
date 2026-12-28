@@ -116,7 +116,7 @@ export function PlaygroundContent({
   onToast,
   className,
 }: PlaygroundContentProps) {
-  const { state, dispatch, adapters } = usePlayground();
+  const { state, dispatch, adapters, agentRuns } = usePlayground();
   const activeChat = useActiveChat();
   const isActiveChatGenerating = useIsChatGenerating(activeChat?.id ?? null);
   const defaultModel = useFindDefaultModel();
@@ -229,7 +229,11 @@ export function PlaygroundContent({
       pendingFirstMessageRef.current.add(savedChat.id);
 
       // Persist the first message
-      adapters.persistence.saveMessages(savedChat.id, [userMessage]).catch(console.error);
+      agentRuns
+        .enqueueSave(savedChat.id, () =>
+          adapters.persistence.saveMessages(savedChat.id, [userMessage])
+        )
+        .catch(console.error);
     } catch (error) {
       console.error('Failed to create chat:', error);
       onToast?.('Failed to create chat', 'error');

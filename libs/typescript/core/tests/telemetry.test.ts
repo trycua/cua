@@ -32,6 +32,7 @@ function fakeFactory() {
     capture: vi.fn(),
     flush: vi.fn(async () => undefined),
     shutdown: vi.fn(async () => undefined),
+    enable: vi.fn(async () => undefined),
     disable: vi.fn(async () => undefined),
   } satisfies PostHogLike;
   const factory = vi.fn<PostHogFactory>(() => client);
@@ -106,6 +107,41 @@ describe('Telemetry', () => {
       expect(make({ CUA_HOME: custom }).telemetry.enabled).toBe(false);
       expect(make({ CUA_HOME: custom, CUA_TELEMETRY: '1' }).telemetry.enabled).toBe(true);
       expect(machineTelemetrySetting({ CUA_HOME: custom })).toBe(false);
+    });
+
+    it.each([
+      'telemetry = { enabled = "off" }',
+      'telemetry = { note = "a, b", "enabled" = false } # machine',
+      '["telemetry"]\nenabled = "off"',
+      "[ 'telemetry' ]\nenabled = 'off'",
+      '[telemetry]\n"enabled" = false',
+      'telemetry . enabled = "off"',
+      '"telemetry"."enabled" = 0',
+      '[telemetry]\nenabled = "off"# machine',
+    ])('honors the machine setting written as %j', (toml) => {
+      fs.mkdirSync(path.join(home, '.cua'));
+      fs.writeFileSync(path.join(home, '.cua', 'config.toml'), `${toml}\n`);
+      expect(make().telemetry.enabled).toBe(false);
+    });
+
+    it.each([
+      'telemetry = { enabled = "on" }',
+      'telemetry = { note = "enabled = false" }',
+      '[other]\ntelemetry.enabled = "off"',
+      '[telemetry]\n[[other]]\nenabled = "off"',
+      '[other]\ntelemetry = { enabled = "off" }',
+      '# telemetry.enabled = "off"',
+    ])('does not read an opt-out from %j', (toml) => {
+      fs.mkdirSync(path.join(home, '.cua'));
+      fs.writeFileSync(path.join(home, '.cua', 'config.toml'), `${toml}\n`);
+      expect(make().telemetry.enabled).toBe(true);
+    });
+
+    it('finds the machine setting when HOME is set but empty', () => {
+      fs.mkdirSync(path.join(home, '.cua'));
+      fs.writeFileSync(path.join(home, '.cua', 'config.toml'), '[telemetry]\nenabled = "off"\n');
+      expect(make({ HOME: '' }).telemetry.enabled).toBe(false);
+      expect(machineTelemetrySetting({ HOME: '', USERPROFILE: home })).toBe(false);
     });
 
     it('an unrelated or unreadable config keeps the default', () => {
@@ -195,9 +231,53 @@ describe('Telemetry', () => {
       telemetry.enable();
       expect(telemetry.enabled).toBe(true);
     });
+
+    it('opts the PostHog client back in, so events are sent again', async () => {
+      const { telemetry, client } = make();
+      await telemetry.disable();
+      telemetry.enable();
+      expect(client.disable).toHaveBeenCalledTimes(1);
+      expect(client.enable).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('shutdown()', () => {
+    it('does not fail the host program when PostHog cannot be reached', async () => {
+      const { telemetry, client } = make();
+      telemetry.recordEvent('evt');
+      client.shutdown.mockRejectedValue('Timeout while shutting down PostHog');
+      await expect(telemetry.shutdown()).resolves.toBeUndefined();
+    });
+
+    it('is bounded and does not wait for a separate flush first', async () => {
+      const { telemetry, client } = make();
+      telemetry.recordEvent('evt');
+      client.flush.mockReturnValue(new Promise(() => {}));
+      void telemetry.shutdown();
+      await vi.waitFor(() => expect(client.shutdown).toHaveBeenCalledWith(5000), { timeout: 200 });
+      expect(client.capture.mock.calls.map(([m]) => m.event)).toEqual([
+        'evt',
+        'telemetry_counters',
+      ]);
+    });
   });
 
   describe('privacy', () => {
+    it.each([
+      ['DO_NOT_TRACK', '1'],
+      ['CUA_TELEMETRY', '0'],
+    ])('stops as soon as %s=%s appears in the environment', async (name, value) => {
+      const env: Record<string, string> = {};
+      const { telemetry, client } = make(env);
+      telemetry.recordEvent('before');
+      env[name] = value;
+      telemetry.recordEvent('after');
+      expect(await telemetry.flush()).toBe(false);
+      await telemetry.shutdown();
+      expect(client.capture.mock.calls.map(([m]) => m.event)).toEqual(['before']);
+      expect(telemetry.enabled).toBe(false);
+    });
+
     it('does not create the id file or a client when disabled', () => {
       const { telemetry, client, factory } = make({ CUA_TELEMETRY: '0' });
       telemetry.recordEvent('evt', { a: 1 });

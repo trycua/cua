@@ -13,9 +13,7 @@ import {
   useLastRequestDuration,
   useRequestStartTime,
 } from '../../hooks/usePlayground';
-
-/** Request timeout in seconds */
-const REQUEST_TIMEOUT_SECONDS = 60;
+import { REQUEST_TIMEOUT_SECONDS } from '../../hooks/useAgentRequest';
 
 interface ChatAreaProps {
   onRetry: () => void;

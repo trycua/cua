@@ -116,20 +116,25 @@ export function ChatProvider({ chat, children, isGenerating = false }: ChatProvi
     waitingForResponse: isGenerating,
   }));
 
-  const { adapters, state: playgroundState, dispatch: playgroundDispatch } = usePlayground();
+  const {
+    adapters,
+    state: playgroundState,
+    dispatch: playgroundDispatch,
+    agentRuns,
+  } = usePlayground();
 
   // Persist chat metadata to storage
   const persistChat = useCallback(
     async (chatToSave: Chat) => {
       try {
-        await adapters.persistence.saveChat(chatToSave);
+        await agentRuns.enqueueSave(chatToSave.id, () => adapters.persistence.saveChat(chatToSave));
         playgroundDispatch({ type: 'SET_PERSISTENCE_ERROR', payload: null });
       } catch (error) {
         console.error('Failed to persist chat metadata:', error);
         playgroundDispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
       }
     },
-    [adapters.persistence, playgroundDispatch]
+    [adapters.persistence, agentRuns, playgroundDispatch]
   );
 
   // Reset state when chat changes (different chat selected)

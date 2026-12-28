@@ -40,33 +40,23 @@ const defaultSerializer = (obj: unknown): unknown => {
   return obj;
 };
 
+// The Date fields of the stored items. Other strings stay strings even if they look like a date:
+// a message or command output can be nothing but a timestamp.
+const DATE_KEYS = ['created', 'updated'];
+
 // Default deserializer for objects with Date properties
 const defaultDeserializer = (obj: unknown): unknown => {
-  if (!obj || typeof obj !== 'object') return obj;
+  if (!isRecord(obj)) return obj;
 
-  if (Array.isArray(obj)) {
-    return obj.map(defaultDeserializer);
-  }
-
-  if (isRecord(obj)) {
-    const deserialized: Record<string, unknown> = {};
-
-    for (const [key, value] of Object.entries(obj)) {
-      if (typeof value === 'string' && isISODateString(value)) {
-        // Try to parse as Date if it looks like an ISO string
-        const date = new Date(value);
-        deserialized[key] = Number.isNaN(date.getTime()) ? value : date;
-      } else if (value && typeof value === 'object') {
-        deserialized[key] = defaultDeserializer(value);
-      } else {
-        deserialized[key] = value;
-      }
+  const deserialized = { ...obj };
+  for (const key of DATE_KEYS) {
+    const value = deserialized[key];
+    if (typeof value === 'string' && isISODateString(value)) {
+      const date = new Date(value);
+      if (!Number.isNaN(date.getTime())) deserialized[key] = date;
     }
-
-    return deserialized;
   }
-
-  return obj;
+  return deserialized;
 };
 
 /** Stored data exists but cannot be read. It is left as it is and never overwritten. */

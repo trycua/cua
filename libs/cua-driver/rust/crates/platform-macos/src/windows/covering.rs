@@ -159,7 +159,6 @@ pub(crate) fn same_app_surface_over_targeted(
         target,
         x,
         y,
-        crate::session::has_graphic_access(),
         |below| crate::input::skylight::window_at_point_and_owner_below(x, y, below),
         cached_connection_pid,
         crate::cursor::overlay::is_overlay_window,
@@ -173,13 +172,12 @@ fn same_app_surface_over_targeted_with(
     target: u32,
     x: f64,
     y: f64,
-    has_graphic_access: bool,
     mut hit_below: impl FnMut(u32) -> Option<(u32, u32)>,
     mut owner_pid_for_connection: impl FnMut(u32) -> Option<i32>,
     is_overlay: impl Fn(u32) -> bool,
     mut describe: impl FnMut(u32) -> Option<WindowDescription>,
 ) -> TargetedPopupCheck {
-    if !has_graphic_access || !x.is_finite() || !y.is_finite() || target == kCGNullWindowID {
+    if !x.is_finite() || !y.is_finite() || target == kCGNullWindowID {
         return TargetedPopupCheck::FallbackRequired;
     }
     let mut seen = [kCGNullWindowID; MAX_POPUP_HIT_DEPTH];
@@ -311,10 +309,7 @@ fn resolve_hit_over(
     run_appkit: impl FnOnce() -> Option<Option<WindowDescription>>,
     mut skylight_hit_below: impl FnMut(u32) -> Option<u32>,
 ) -> Option<WindowDescription> {
-    if !probe.has_graphic_access {
-        return Some(fallback);
-    }
-    let hit = match run_appkit() {
+    let hit = match probe.has_graphic_access.then(run_appkit).flatten() {
         Some(result) => result,
         None => {
             mouse_hit_matching(windows, probe.target, matches, &mut skylight_hit_below).cloned()
@@ -759,20 +754,21 @@ mod tests {
             covered_by(&modal)
         );
 
-        // Fail closed when headless, when AppKit returns None, or when SkyLight is inconsistent.
         let headless = CoverProbe {
             has_graphic_access: false,
             ..probe
         };
+        let no_appkit = || panic!("AppKit must not run without graphic access");
         assert_eq!(
-            covering_in(
-                &with_own,
-                headless,
-                || panic!("AppKit must not run without graphic access"),
-                |_| panic!("SkyLight must not run without graphic access"),
-            ),
-            covered_by(&dimmer)
+            covering_in(&with_dimmer, headless, no_appkit, |_| Some(probe.target)),
+            Cover::Uncovered
         );
+        for hit in [None, Some(999)] {
+            assert_eq!(
+                covering_in(&with_dimmer, headless, no_appkit, |_| hit),
+                covered_by(&dimmer)
+            );
+        }
         assert_eq!(
             covering_in(
                 &with_dimmer,
@@ -948,13 +944,12 @@ mod tests {
             ..gui
         };
 
-        // Without graphic access, neither AppKit nor SkyLight runs; fail closed.
-        let res = resolve_surface_over(
-            &windows,
-            headless,
-            || panic!("AppKit must not run without graphic access"),
-            |_| panic!("SkyLight must not run without graphic access"),
+        let no_appkit = || panic!("AppKit must not run without graphic access");
+        assert_eq!(
+            resolve_surface_over(&windows, headless, no_appkit, |_| Some(10)),
+            None
         );
+        let res = resolve_surface_over(&windows, headless, no_appkit, |_| None);
         assert_eq!(res, Some(overlay.clone()));
 
         // No geometric popup candidate: neither backend runs.
@@ -1087,7 +1082,6 @@ mod tests {
                 10,
                 50.0,
                 50.0,
-                true,
                 |below| (below == 0).then_some((10, 0)),
                 |_| panic!("must not resolve owner for target hit"),
                 |_| false,
@@ -1104,7 +1098,6 @@ mod tests {
             10,
             50.0,
             50.0,
-            true,
             |below| match below {
                 0 => Some((20, 0)),
                 20 => panic!("must stop before target once popup is found"),
@@ -1128,7 +1121,6 @@ mod tests {
             10,
             50.0,
             50.0,
-            true,
             |below| match below {
                 0 => Some((90, 0)),
                 90 => Some((91, 0)),
@@ -1150,29 +1142,12 @@ mod tests {
         assert!(matches!(res, TargetedPopupCheck::Clear));
         assert_eq!(described, vec![91, 92]);
 
-        // Headless, non-finite coords, zero target, None hit, duplicate id,
-        // None describe, and depth overflow all return FallbackRequired.
-        assert!(matches!(
-            same_app_surface_over_targeted_with(
-                42,
-                10,
-                50.0,
-                50.0,
-                false,
-                |_| panic!("headless must not call hit_below"),
-                |_| None,
-                |_| false,
-                |_| None,
-            ),
-            TargetedPopupCheck::FallbackRequired
-        ));
         assert!(matches!(
             same_app_surface_over_targeted_with(
                 42,
                 0,
                 50.0,
                 50.0,
-                true,
                 |_| Some((0, 0)),
                 |_| None,
                 |_| false,
@@ -1186,7 +1161,6 @@ mod tests {
                 10,
                 f64::NAN,
                 50.0,
-                true,
                 |_| Some((10, 0)),
                 |_| None,
                 |_| false,
@@ -1200,7 +1174,6 @@ mod tests {
                 10,
                 50.0,
                 50.0,
-                true,
                 |_| None,
                 |_| None,
                 |_| false,
@@ -1214,7 +1187,6 @@ mod tests {
                 10,
                 50.0,
                 50.0,
-                true,
                 |below| match below {
                     0 => Some((50, 0)),
                     50 => Some((50, 0)),
@@ -1232,7 +1204,6 @@ mod tests {
                 10,
                 50.0,
                 50.0,
-                true,
                 |below| (below == 0).then_some((50, 0)),
                 |_| None,
                 |_| false,
@@ -1246,7 +1217,6 @@ mod tests {
                 999,
                 50.0,
                 50.0,
-                true,
                 |below| Some((below + 1, 0)),
                 |_| None,
                 |_| false,
@@ -1298,7 +1268,6 @@ mod tests {
             10,
             50.0,
             50.0,
-            true,
             |below| match below {
                 0 => Some((91, 500)),
                 91 => Some((92, 501)),
@@ -1341,7 +1310,6 @@ mod tests {
                 10,
                 50.0,
                 50.0,
-                true,
                 |_| Some((50, 500)),
                 |_| Some(99),
                 |_| false,
@@ -1355,7 +1323,6 @@ mod tests {
                 999,
                 50.0,
                 50.0,
-                true,
                 |below| Some((below + 1, 500)),
                 |_| Some(99),
                 |_| false,
@@ -1615,9 +1582,9 @@ mod tests {
                     false
                 },
                 || panic!("AppKit must not run without graphic access"),
-                |_| panic!("SkyLight must not run without graphic access"),
+                |_| Some(10),
             ),
-            Some(popup.clone())
+            None
         );
         assert_eq!(checked, 1);
 

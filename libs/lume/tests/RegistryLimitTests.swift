@@ -11,6 +11,7 @@ private final class StreamingServer: URLProtocol, @unchecked Sendable {
 
     struct Reply: Sendable {
         var status = 200
+        var headers: [String: String] = [:]
         var body = Data()
         /// Zeros sent after the body.
         var padding = 0
@@ -59,7 +60,7 @@ private final class StreamingServer: URLProtocol, @unchecked Sendable {
             self,
             didReceive: HTTPURLResponse(
                 url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1",
-                headerFields: nil)!,
+                headerFields: reply.headers)!,
             cacheStoragePolicy: .notAllowed)
         send(reply.body, padding: reply.padding, sent: 0, pause: reply.pause)
     }
@@ -175,6 +176,24 @@ struct RegistryLimitTests {
             Issue.record("the manifest was not read")
             return
         }
+    }
+
+    @Test("a blob above the limit that the registry already has is not uploaded again")
+    func existingLargeBlob() async throws {
+        let blob = Data("blob".utf8)
+        let digest = "sha256:" + blob.sha256String()
+        // The reply to HEAD announces the size of the blob, without a body.
+        StreamingServer.serve(
+            "/v2/org/\(image)/blobs/\(digest)", .init(headers: ["Content-Length": "\(1 << 30)"]))
+        let registry = ImageContainerRegistry(
+            registry: StreamingServer.host, organization: "org",
+            cacheDirectory: root.appendingPathComponent("cache"), cachingEnabled: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        registry.urlProtocolClasses = [StreamingServer.self]
+        let uploaded = try await registry.uploadBlobFromData(
+            repository: "org/\(image)", data: blob, token: "t")
+        #expect(uploaded == digest)
+        #expect(StreamingServer.sent("/v2/org/\(image)/blobs/uploads") == nil)
     }
 
     @Test("an archive or a reply of the GCS API that does not end is cut off",

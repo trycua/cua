@@ -562,14 +562,18 @@ impl WorkDir {
             ".cua-spacesd-verify.{:016x}",
             rand::random::<u64>()
         ));
-        let mut builder = std::fs::DirBuilder::new();
+        // Fails when it exists: never someone else's directory.
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
+            let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
+            builder.create(&dir)?;
         }
-        // Fails when it exists: never someone else's directory.
-        builder.create(&dir)?;
+        #[cfg(not(unix))]
+        {
+            std::fs::DirBuilder::new().create(&dir)?;
+        }
         Ok(Self(dir))
     }
 }

@@ -39,6 +39,14 @@ let document = ClaudeCodeParser().parse(frame: frame).jsonUIDocument()
 Terminal size is the caller's to supply, because the tail does not carry it and
 guessing it changes where every line wraps.
 
+## Untrusted input
+
+Recordings and terminal output are untrusted. A screen has at most 4096 columns
+or rows and 524288 cells: a recording that asks for more is a
+`TranscriptError`, and `RenderedFrame.render` clamps. After every 30 combining
+marks in a row the text gains an invisible U+034F (Unicode's Stream-Safe Text
+Format), because comparing strings with longer runs takes quadratic time.
+
 ## The honesty rule
 
 The rule is binding: **the SDK must never mint a structured element the agent

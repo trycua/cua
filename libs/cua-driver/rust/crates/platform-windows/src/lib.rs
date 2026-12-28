@@ -94,6 +94,11 @@ mod hybrid_chromium;
 #[cfg(any(target_os = "windows", test))]
 mod unfocused_text;
 
+// Pure foreground-shield and post-write focus decisions for `set_value`;
+// cfg-independent so its tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod value_focus;
+
 #[cfg(target_os = "windows")]
 pub mod win32;
 

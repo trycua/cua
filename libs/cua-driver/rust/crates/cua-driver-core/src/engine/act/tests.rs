@@ -29,6 +29,12 @@ pub(crate) struct Acts {
     behind: bool,
     /// The input itself fails.
     fails: bool,
+    /// `acquire_foreground` returns this refusal detail.
+    front_refused: Option<&'static str>,
+    /// Direct foreground writes ask core to focus the control afterwards.
+    focus_written: bool,
+    /// `control_focus` returns this refusal detail.
+    focus_refused: Option<&'static str>,
     field: Mutex<TextField>,
 }
 
@@ -45,6 +51,10 @@ struct TextField {
     written: bool,
     /// It accepts a written value and keeps its own.
     stubborn: bool,
+    /// Direct writes return `Written::Done` instead of `Written::Accepted`.
+    done: bool,
+    /// Preset `committed` verdict on a direct write.
+    committed: Option<cua_driver_contract::ActionCommit>,
 }
 
 pub(crate) struct Guard(Log);
@@ -72,6 +82,9 @@ impl Acts {
 
     pub fn acquire(&self, front: &str) -> Result<Guard, Refusal> {
         self.say(format!("take {front}"));
+        if let Some(detail) = self.front_refused {
+            return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
+        }
         Ok(Guard(self.log.clone()))
     }
 
@@ -215,8 +228,17 @@ impl<const OS: char> Values for Fake<OS> {
         if !field.stubborn {
             field.text = act.input.action.clone();
         }
+        let done = field.done;
+        let committed = field.committed;
         drop(field);
-        acts.send("a11y", Behind).map(Written::Accepted)
+        acts.send("a11y", Behind).map(|mut sent| {
+            sent.record.committed = committed;
+            if done {
+                Written::Done(sent)
+            } else {
+                Written::Accepted(sent)
+            }
+        })
     }
     type KeyHold = Guard;
     async fn hold_keys<J>(&self, act: Aimed<Self, String>, job: J) -> Sent
@@ -229,8 +251,14 @@ impl<const OS: char> Values for Fake<OS> {
     fn typed_by(&self, _: &Held<'_, Self>) -> ActionTransport {
         ActionTransport::LinuxXTest
     }
+    fn focus_written(&self, _: &Aimed<Self, String>) -> bool {
+        self.0.acts.focus_written
+    }
     fn control_focus(&self, _: &Held<'_, Self>, _: &Aimed<Self, String>) -> Result<(), Refusal> {
         self.0.acts.say("focus");
+        if let Some(detail) = self.0.acts.focus_refused {
+            return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
+        }
         Ok(())
     }
     fn control_read_value(&self, _: &Aimed<Self, String>) -> Option<String> {
@@ -543,4 +571,151 @@ async fn a_field_that_never_says_what_it_holds_takes_the_value_unseen() {
     let (sent, steps) = typed(silent, "secret", BEHIND).await;
     assert!(sent.unwrap().record.evidence.is_empty());
     assert_eq!(steps[2..5], ["select", "type secret", "commit"]);
+}
+
+#[tokio::test]
+async fn a_direct_foreground_write_focuses_the_control_when_requested() {
+    for (done, expected_effect) in [
+        (false, ActionEffect::Confirmed),
+        (true, ActionEffect::Unverifiable),
+    ] {
+        let desk = os(Acts {
+            a11y: true,
+            focus_written: true,
+            field: Mutex::new(TextField {
+                done,
+                ..TextField::default()
+            }),
+            ..Acts::default()
+        });
+        let sent = set_value(&desk, input("https://example.com".to_owned(), FRONT))
+            .await
+            .unwrap();
+        assert_eq!(
+            steps(&desk),
+            [
+                "aim",
+                "show",
+                "a11y",
+                "take window",
+                "focus",
+                "give back",
+                "look",
+            ],
+            "done={done}"
+        );
+        assert_eq!(sent.record.effect, expected_effect, "done={done}");
+        assert_eq!(sent.record.committed, None, "done={done}");
+        assert_eq!(sent.notes, ["A window opened."], "done={done}");
+    }
+}
+
+#[tokio::test]
+async fn a_direct_write_never_takes_focus_in_background_or_without_opt_in_or_on_noop() {
+    for (label, delivery, focus_written, behind, stubborn) in [
+        (
+            "background preferred",
+            DeliveryMode::BackgroundPreferred,
+            true,
+            false,
+            false,
+        ),
+        ("background strict", BEHIND, true, false, false),
+        ("foreground without opt-in", FRONT, false, false, false),
+        ("foreground without front target", FRONT, true, true, false),
+        ("foreground suspected noop", FRONT, true, false, true),
+    ] {
+        let desk = os(Acts {
+            a11y: true,
+            focus_written,
+            behind,
+            field: Mutex::new(TextField {
+                text: "before".into(),
+                stubborn,
+                ..TextField::default()
+            }),
+            ..Acts::default()
+        });
+        let sent = set_value(&desk, input("after".to_owned(), delivery))
+            .await
+            .unwrap();
+        assert_eq!(steps(&desk), ["aim", "show", "a11y"], "{label}");
+        assert_eq!(sent.record.committed, None, "{label}");
+        if stubborn {
+            assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop, "{label}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_post_write_focus_keeps_the_write_and_marks_commit_unproven() {
+    use cua_driver_contract::ActionCommit;
+
+    let unfocusable = os(Acts {
+        a11y: true,
+        focus_written: true,
+        focus_refused: Some("element [3] is not keyboard-focusable"),
+        field: Mutex::new(TextField {
+            done: true,
+            ..TextField::default()
+        }),
+        ..Acts::default()
+    });
+    let sent = set_value(&unfocusable, input("after".to_owned(), FRONT))
+        .await
+        .unwrap();
+    assert_eq!(
+        steps(&unfocusable),
+        [
+            "aim",
+            "show",
+            "a11y",
+            "take window",
+            "focus",
+            "give back",
+            "look",
+        ]
+    );
+    assert_eq!(sent.record.effect, ActionEffect::Unverifiable);
+    assert_eq!(sent.record.committed, Some(ActionCommit::Unproven));
+    assert_eq!(
+        sent.notes[0],
+        "The value was written, but keyboard focus could not be confirmed \
+         (element [3] is not keyboard-focusable); a following key may go elsewhere."
+    );
+    assert_eq!(sent.notes[1], "A window opened.");
+
+    let locked = os(Acts {
+        a11y: true,
+        focus_written: true,
+        front_refused: Some("Windows kept another window in front"),
+        ..Acts::default()
+    });
+    let sent = set_value(&locked, input("after".to_owned(), FRONT))
+        .await
+        .unwrap();
+    assert_eq!(steps(&locked), ["aim", "show", "a11y", "take window"]);
+    assert_eq!(sent.record.effect, ActionEffect::Confirmed);
+    assert_eq!(sent.record.committed, Some(ActionCommit::Unproven));
+    assert!(
+        sent.notes[0].contains("Windows kept another window in front"),
+        "{:?}",
+        sent.notes
+    );
+
+    let preserved = os(Acts {
+        a11y: true,
+        focus_written: true,
+        focus_refused: Some("provider refused"),
+        field: Mutex::new(TextField {
+            done: true,
+            committed: Some(ActionCommit::NotCommitted),
+            ..TextField::default()
+        }),
+        ..Acts::default()
+    });
+    let sent = set_value(&preserved, input("after".to_owned(), FRONT))
+        .await
+        .unwrap();
+    assert_eq!(sent.record.committed, Some(ActionCommit::NotCommitted));
 }

@@ -12,9 +12,9 @@ pub(crate) use value::set_value;
 use crate::{
     drag_path::DragPath,
     os_backend::{
-        with_foreground, Aimed, Attempt, Click, Clicks, DeliveryOutcome, Drag, Drags, FocusClick,
-        Foreground, Hover, Hovers, Input, Key, Keys, Menu, Menus, OsBackend, Perform, Refusal,
-        Scroll, Scrolls, Text, Types,
+        with_foreground, AfterRelease, Aimed, Attempt, Click, Clicks, DeliveryOutcome, Drag, Drags,
+        FocusClick, Foreground, Hover, Hovers, Input, Key, Keys, Menu, Menus, OsBackend, Perform,
+        Refusal, Scroll, Scrolls, Text, Types,
     },
 };
 
@@ -60,6 +60,23 @@ fn front<B: Perform<T>, T: Send + Sync + 'static>(os: &B, act: &Aimed<B, T>) -> 
     asked.then(|| os.front(act)).flatten()
 }
 
+/// Run `send` while a guard holds the foreground, returning its result and
+/// the post-release update once the guard has dropped.
+async fn with_front<B: OsBackend, T: Send + 'static>(
+    os: &B,
+    front: B::Front,
+    send: impl FnOnce(&B, &B::ForegroundGuard) -> Result<T, Refusal> + Send + 'static,
+) -> Result<(T, AfterRelease), Refusal> {
+    let native = os.clone();
+    os.in_turn(front, move |front| {
+        with_foreground(
+            || native.acquire_foreground(front),
+            |guard| Ok::<_, Refusal>((send(&native, guard)?, guard.after())),
+        )
+    })
+    .await?
+}
+
 /// Run `send` while a guard holds the foreground. What the guard saw is added
 /// once the foreground was given back.
 async fn held<B: OsBackend>(
@@ -67,15 +84,8 @@ async fn held<B: OsBackend>(
     front: B::Front,
     send: impl FnOnce(&B, &B::ForegroundGuard) -> Sent + Send + 'static,
 ) -> Sent {
-    let native = os.clone();
-    os.in_turn(front, move |front| {
-        let (sent, after) = with_foreground(
-            || native.acquire_foreground(front),
-            |guard| Ok::<_, Refusal>((send(&native, guard)?, guard.after())),
-        )?;
-        Ok(after(sent))
-    })
-    .await?
+    let (sent, after) = with_front(os, front, send).await?;
+    Ok(after(sent))
 }
 
 pub(crate) async fn click<B: Clicks>(os: &B, input: Input<B, Click>) -> Sent {

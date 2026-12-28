@@ -84,7 +84,8 @@ pub const ENV_PROTOCOL_VERSION: u32 = 1;
 /// `ReadFileRequest.bulk_slot`, `UploadChunkRequest.bulk_slot`);
 /// 14 = `AgentRunsService` (agent runs listed without starting a process);
 /// 15 = `DriverService.CallSealedTool` (a tool call sealed to the guest's own
-/// key; feature `driver.sealed_call`).
+/// key and guest id, `GetCapabilitiesResponse.machine_seal_guest_id`; feature
+/// `driver.sealed_call`).
 pub const ENV_PROTOCOL_REVISION: u32 = 15;
 
 /// The first [`ENV_PROTOCOL_REVISION`] of Cua 0.8, the release that added the

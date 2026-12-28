@@ -122,7 +122,8 @@ async fn new_machine_regenerates_the_seal_key_rotates_the_token_and_the_old_key_
     assert_eq!(old_key.len(), 32);
     assert!(d.seal_file.exists());
     let to_old = cua_machine_seal::seal(
-        cua_machine_seal::MachinePublicKey(old_key.clone().try_into().unwrap()),
+        cua_machine_seal::MachinePublicKey::from_bytes(old_key.clone().try_into().unwrap())
+            .unwrap(),
         "space-1",
         "test",
         b"sealed to the snapshot's machine",
@@ -172,13 +173,13 @@ async fn new_machine_regenerates_the_seal_key_rotates_the_token_and_the_old_key_
         cua_machine_seal::MachineKeypair::load_or_create(&d.seal_file)
             .unwrap()
             .public()
-            .0
+            .to_bytes()
             .to_vec(),
         new_key
     );
     assert!(!opens(&d.ctx, &to_old));
     let to_new = cua_machine_seal::seal(
-        cua_machine_seal::MachinePublicKey(new_key.try_into().unwrap()),
+        cua_machine_seal::MachinePublicKey::from_bytes(new_key.try_into().unwrap()).unwrap(),
         "space-1",
         "test",
         b"sealed to this machine",

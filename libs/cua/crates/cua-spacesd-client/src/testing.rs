@@ -69,8 +69,9 @@ pub enum MockDriverCall {
     Sealed(Vec<u8>),
 }
 
-/// A mock's driver: answers each call with its structured result (JSON).
-pub type MockDriver = Arc<dyn Fn(MockDriverCall) -> Result<String, Status> + Send + Sync>;
+/// A mock's driver: answers each call with its structured result (JSON), a
+/// sealed one with the sealed answer's bytes.
+pub type MockDriver = Arc<dyn Fn(MockDriverCall) -> Result<Vec<u8>, Status> + Send + Sync>;
 
 /// How the mock authenticates callers.
 #[derive(Clone, Default)]
@@ -373,6 +374,9 @@ pub struct MockState {
     /// older guest) unless a test sets one with
     /// [`MockState::set_machine_seal_public_key`].
     machine_seal_public_key: Mutex<Vec<u8>>,
+    /// `GetCapabilitiesResponse::machine_seal_guest_id`; empty unless a test
+    /// sets one with [`MockState::set_machine_seal_guest_id`].
+    machine_seal_guest_id: Mutex<String>,
     /// Answers `DriverService` calls ([`MockState::set_driver`]).
     driver: Mutex<Option<MockDriver>>,
     /// In-progress teleport imports by id.
@@ -829,6 +833,11 @@ impl MockState {
         *self.machine_seal_public_key.lock().unwrap() = key.to_vec();
     }
 
+    /// Report `id` as who this mock guest is for sealed calls.
+    pub fn set_machine_seal_guest_id(&self, id: &str) {
+        *self.machine_seal_guest_id.lock().unwrap() = id.to_string();
+    }
+
     /// Report no sealed-delivery key again (an older guest).
     pub fn clear_machine_seal_public_key(&self) {
         self.machine_seal_public_key.lock().unwrap().clear();
@@ -840,7 +849,7 @@ impl MockState {
         *self.driver.lock().unwrap() = Some(driver);
     }
 
-    fn drive(&self, call: MockDriverCall) -> Result<String, Status> {
+    fn drive(&self, call: MockDriverCall) -> Result<Vec<u8>, Status> {
         let driver = self.driver.lock().unwrap().clone();
         driver.ok_or_else(|| Status::unimplemented("mock has no driver"))?(call)
     }
@@ -1247,6 +1256,7 @@ impl SystemService for Svc {
                 default_scrollback_bytes: 1 << 20,
             }),
             machine_seal_public_key: self.0.machine_seal_public_key.lock().unwrap().clone(),
+            machine_seal_guest_id: self.0.machine_seal_guest_id.lock().unwrap().clone(),
             bulk: self.0.bulk_header().map(|h| pb::BulkLane {
                 id: h.id.to_vec(),
                 slots: h.slots,
@@ -3441,9 +3451,11 @@ impl DriverService for Svc {
         r: tonic::Request<pb::CallToolRequest>,
     ) -> Result<tonic::Response<pb::CallToolResponse>, Status> {
         let r = r.into_inner();
-        let structured_json = self
+        let structured = self
             .0
             .drive(MockDriverCall::Tool(r.name, r.arguments_json))?;
+        let structured_json =
+            String::from_utf8(structured).map_err(|e| Status::internal(e.to_string()))?;
         Ok(tonic::Response::new(pb::CallToolResponse {
             structured_json,
             ..Default::default()
@@ -3454,12 +3466,11 @@ impl DriverService for Svc {
         &self,
         r: tonic::Request<pb::CallSealedToolRequest>,
     ) -> Result<tonic::Response<pb::CallSealedToolResponse>, Status> {
-        let structured_json = self
+        let sealed_result = self
             .0
             .drive(MockDriverCall::Sealed(r.into_inner().sealed_call))?;
         Ok(tonic::Response::new(pb::CallSealedToolResponse {
-            structured_json,
-            is_error: false,
+            sealed_result,
         }))
     }
 }

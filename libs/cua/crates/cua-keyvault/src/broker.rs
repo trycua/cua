@@ -563,6 +563,9 @@ pub trait Backend: Send + Sync {
             "this Keyvault cannot sign in to sites in a Space".into(),
         ))
     }
+    /// The user removed or deleted `space` (its id; `instance` is the
+    /// instance id it had, if any): forgets the key it was recognised by.
+    fn space_removed(&self, _space: &str, _instance: Option<&str>) {}
 }
 
 /// Saved passwords to import from a browser profile.
@@ -4223,6 +4226,12 @@ impl Broker {
                 && (first || d.caller_fp == fp)
         })
         .await
+    }
+
+    /// The user removed or deleted a Space: see [`Backend::space_removed`].
+    /// Only the daemon calls this.
+    pub fn space_removed(&self, space: &str, instance: Option<&str>) {
+        self.backend.space_removed(space, instance);
     }
 
     /// Closes what is bound to a Space that ended: its grants and unattended

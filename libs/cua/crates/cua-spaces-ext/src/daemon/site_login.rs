@@ -9,18 +9,21 @@
 //! the same document, where the origin is checked again before writing.
 //!
 //! Credentials travel in one call, sealed to the Space's own key
-//! (`cua-machine-seal`) and to its instance id, whatever carries the
-//! connection. A Space that cannot open a sealed call is refused before
-//! anything happens in it, and nothing can ask for less: there is no
-//! unsealed way to send them. Never forward page content, exception text or
-//! transport diagnostics to the caller or the audit log.
+//! (`cua-machine-seal`) and to the guest that holds it, whatever carries the
+//! connection; the answer comes back sealed too. A Space that cannot open a
+//! sealed call is refused before anything happens in it, and nothing can ask
+//! for less: there is no unsealed way to send them. Never forward page
+//! content, exception text or transport diagnostics to the caller or the
+//! audit log.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use cua_keyvault::broker::{BrowserRef, LoginFill, LoginFilled, origin_of};
 use cua_keyvault::{Error as KvError, Result as KvResult};
-use cua_machine_seal::{MachinePublicKey, PinStore, SEALED_CALL_FEATURE, purpose};
+use cua_machine_seal::{
+    Error as SealError, MachinePublicKey, PinStore, SEALED_CALL_FEATURE, is_guest_id, purpose,
+};
 use cua_spacesd_client::{SpacesdClient, pb};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -47,17 +50,24 @@ pub trait Driver: Send + Sync {
     /// open a sealed call, or is not the one its key was pinned for.
     async fn recipient(&self) -> KvResult<Recipient>;
     /// Calls one driver tool with a sealed envelope, the only way
-    /// credentials reach a Space.
-    async fn call_sealed(&self, envelope: Vec<u8>) -> KvResult<DriverReply>;
+    /// credentials reach a Space. Returns the answer, still sealed.
+    async fn call_sealed(&self, envelope: Vec<u8>) -> KvResult<Vec<u8>>;
 }
 
 /// The one Space a login is sealed to.
 #[derive(Clone, Debug)]
 pub struct Recipient {
-    /// The Space's instance id: random, never another Space's.
-    pub instance: String,
+    /// The guest that holds the key: it opens only what names it.
+    pub guest_id: String,
     /// The Space's own key.
     pub key: MachinePublicKey,
+}
+
+/// What `CallSealedToolResponse.sealed_result` holds.
+#[derive(serde::Deserialize)]
+struct SealedResult {
+    is_error: bool,
+    structured: Value,
 }
 
 /// How long one driver call may take.
@@ -68,9 +78,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(90);
 pub struct SpaceDriver<'a> {
     /// The connected Space.
     pub space: &'a cua_spaces::Space,
-    /// The instance id the sign-in was authorized for.
-    pub instance: &'a str,
-    /// The key each instance had at its first sign-in.
+    /// What the Space's key is pinned under. It stays the same until the
+    /// user removes the Space, whatever a relay lists meanwhile.
+    pub pin: String,
+    /// The key and guest id each Space had at its first sign-in.
     pub pins: Arc<PinStore>,
 }
 
@@ -126,25 +137,27 @@ impl Driver for SpaceDriver<'_> {
                     .iter()
                     .any(|f| f.name == SEALED_CALL_FEATURE && f.supported)
             })
-            .map(MachinePublicKey)
             .ok_or_else(cannot_seal)?;
-        if self.pins.get(self.instance).is_some_and(|k| k != key) {
-            return Err(KvError::Forbidden(
-                "this Space's sealing key changed since its first sign-in; refusing to send a \
-                 password. If you replaced the computer, remove the Space and add it again"
-                    .into(),
-            ));
+        let guest_id = caps.machine_seal_guest_id;
+        if !is_guest_id(&guest_id) {
+            return Err(cannot_seal());
         }
+        let key = MachinePublicKey::from_bytes(key)
+            .map_err(|e| KvError::Forbidden(format!("this Space's sealing key: {e}")))?;
         self.pins
-            .pin(self.instance, key)
-            .map_err(|e| KvError::Backend(format!("pin the Space's sealing key: {e}")))?;
-        Ok(Recipient {
-            instance: self.instance.to_owned(),
-            key,
-        })
+            .pin_guest(&self.pin, key, &guest_id)
+            .map_err(|e| match e {
+                SealError::PinMismatch(_) => KvError::Forbidden(
+                    "this Space's sealing key changed since its first sign-in; refusing to send a \
+                     password. If you replaced the computer, remove the Space and add it again"
+                        .into(),
+                ),
+                e => KvError::Backend(format!("pin the Space's sealing key: {e}")),
+            })?;
+        Ok(Recipient { guest_id, key })
     }
 
-    async fn call_sealed(&self, envelope: Vec<u8>) -> KvResult<DriverReply> {
+    async fn call_sealed(&self, envelope: Vec<u8>) -> KvResult<Vec<u8>> {
         let r = self
             .env()?
             .driver()
@@ -155,7 +168,7 @@ impl Driver for SpaceDriver<'_> {
             .await
             .map_err(|_| driver_error("sealed call"))?
             .into_inner();
-        Ok(reply(r.is_error, &r.structured_json))
+        Ok(r.sealed_result)
     }
 }
 
@@ -220,7 +233,7 @@ async fn cdp(d: &dyn Driver, tab: &BrowserRef, method: &str, params: Value) -> K
 }
 
 /// [`cdp`] for the call that carries the credentials: the whole call, its tab
-/// included, is sealed to `to`.
+/// included, is sealed to `to`, and only an answer `to` sealed counts.
 async fn cdp_sealed(
     d: &dyn Driver,
     to: &Recipient,
@@ -230,17 +243,24 @@ async fn cdp_sealed(
 ) -> KvResult<Value> {
     let call = json!({"name": "browser_cdp", "arguments": cdp_args(tab, method, params)});
     let call = Zeroizing::new(call.to_string());
-    let envelope = cua_machine_seal::seal(
+    let (envelope, reply_key) = cua_machine_seal::seal_for_reply(
         to.key,
-        &to.instance,
+        &to.guest_id,
         purpose::KEYVAULT_SITE_LOGIN,
         call.as_bytes(),
     )
     .map_err(|_| KvError::Backend("could not seal the sign-in".into()))?;
-    let reply = d
+    let failed = || driver_error("browser_cdp");
+    let sealed = d
         .call_sealed(envelope.to_bytes())
         .await
-        .map_err(|_| driver_error("browser_cdp"))?;
+        .map_err(|_| failed())?;
+    let result = reply_key.open(&sealed).map_err(|_| failed())?;
+    let result: SealedResult = serde_json::from_slice(&result).map_err(|_| failed())?;
+    let reply = DriverReply {
+        is_error: result.is_error,
+        structured: result.structured,
+    };
     cdp_result(accepted("browser_cdp", reply)?)
 }
 
@@ -479,7 +499,7 @@ mod tests {
 
     const ORIGIN: &str = "https://login.example.test";
     const TEST_PASSWORD: &str = "synthetic-secret";
-    const INSTANCE: &str = "0123456789abcdef0123456789abcdef";
+    const GUEST: &str = "guest-1";
 
     struct FakeDriver {
         keypair: MachineKeypair,
@@ -488,6 +508,8 @@ mod tests {
         no_recipient: Option<fn() -> KvError>,
         /// The Space's key is not the one the login was sealed to.
         other_key: bool,
+        /// The answer is not one the Space sealed.
+        forged_answer: bool,
         calls: Mutex<Vec<String>>,
         frame: Option<Value>,
         outcome: Option<&'static str>,
@@ -501,6 +523,7 @@ mod tests {
                 replay: ReplayGuard::new(),
                 no_recipient: None,
                 other_key: false,
+                forged_answer: false,
                 calls: Mutex::default(),
                 frame: None,
                 outcome: None,
@@ -566,6 +589,9 @@ mod tests {
                             });
                         }
                         Some("error") => return Err(KvError::Backend(TEST_PASSWORD.into())),
+                        Some("exception") => {
+                            json!({"result":{"type":"object"}, "exceptionDetails":{"text":TEST_PASSWORD}})
+                        }
                         outcome => json!({"result":{"value": outcome.unwrap_or("submitted")}}),
                     }
                 }
@@ -602,13 +628,13 @@ mod tests {
                 self.keypair.public()
             };
             Ok(Recipient {
-                instance: INSTANCE.into(),
+                guest_id: GUEST.into(),
                 key,
             })
         }
 
         /// Opens the envelope the way cua-spacesd does.
-        async fn call_sealed(&self, wire: Vec<u8>) -> KvResult<DriverReply> {
+        async fn call_sealed(&self, wire: Vec<u8>) -> KvResult<Vec<u8>> {
             assert!(
                 !wire
                     .windows(TEST_PASSWORD.len())
@@ -616,9 +642,9 @@ mod tests {
             );
             assert!(!wire.windows(9).any(|w| w == b"test-user"));
             let envelope = SealedEnvelope::from_bytes(&wire).unwrap();
-            let call = cua_machine_seal::open(
+            let (call, reply) = cua_machine_seal::open_for_reply(
                 &self.keypair,
-                INSTANCE,
+                GUEST,
                 purpose::KEYVAULT_SITE_LOGIN,
                 &self.replay,
                 &envelope,
@@ -626,7 +652,14 @@ mod tests {
             .map_err(|e| KvError::Backend(e.to_string()))?;
             let mut call: Value = serde_json::from_slice(&call).unwrap();
             assert_eq!(call["name"], "browser_cdp");
-            self.run("browser_cdp", call["arguments"].take())
+            let r = self.run("browser_cdp", call["arguments"].take())?;
+            let result = json!({"is_error": r.is_error, "structured": r.structured});
+            if self.forged_answer {
+                return Ok(result.to_string().into_bytes());
+            }
+            reply
+                .seal(result.to_string().as_bytes())
+                .map_err(|e| KvError::Backend(e.to_string()))
         }
 
         async fn pause(&self, _: Duration) {}
@@ -719,7 +752,7 @@ mod tests {
 
     #[tokio::test]
     async fn never_retries_or_exposes_credentials_on_error_or_document_change() {
-        for outcome in ["refuse", "error", "stale"] {
+        for outcome in ["refuse", "error", "exception", "stale"] {
             let driver = FakeDriver {
                 outcome: Some(outcome),
                 ..Default::default()
@@ -767,6 +800,19 @@ mod tests {
                 "Runtime.releaseObject"
             ]
         );
+    }
+
+    /// Whatever carries the connection cannot report a sign-in of its own.
+    #[tokio::test]
+    async fn an_answer_the_space_did_not_seal_is_a_failure() {
+        let driver = FakeDriver {
+            forged_answer: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            fill_with_driver(&driver, &fill()).await,
+            Err(KvError::Backend(_))
+        ));
     }
 
     #[test]

@@ -64,7 +64,8 @@ async fn seal_for_relay(
         return Ok(None);
     }
     let plaintext = source.read_at(0, total as usize).await?;
-    let recipient = cua_machine_seal::MachinePublicKey(pub_key);
+    let recipient = cua_machine_seal::MachinePublicKey::from_bytes(pub_key)
+        .map_err(|e| Error::Env(cua_spacesd_client::Error::Protocol(e.to_string())))?;
     if let Some(pins) = open_relay_pin_store()
         && let Err(e) = pins.pin(&machine_id, recipient)
     {

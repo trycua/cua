@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use cua_keyvault::CallerIdentity;
 use cua_keyvault::broker::{FakePresence, InitRequest, PasswordImportSpec};
-use cua_machine_seal::{MachineKeypair, ReplayGuard, SealedEnvelope, purpose};
+use cua_machine_seal::{MachineKeypair, ReplayGuard, SealedEnvelope, guest_id, purpose};
 use cua_spaces::Spaces;
 use cua_spaces::mcp::McpServer;
 use cua_spaces_ext::daemon::keyvault::{DaemonBackend, Keyvault};
@@ -38,6 +38,8 @@ const SAFE_STORAGE: &str = "synthetic-safe-storage";
 const USER: &str = "ada@example.test";
 const ORIGIN: &str = "http://login.example.test:8000";
 const URL: &str = "http://login.example.test:8000/";
+/// What the mock guest's OS calls itself.
+const OS_IDENTITY: &str = "0e499f8038b24ee29a5185340af7be5e";
 
 /// A temp home holding a Chrome profile with one saved login for the test
 /// site, encrypted the way Chrome on this platform does, and a FakeHost that
@@ -97,32 +99,46 @@ async fn rig() -> Rig {
 /// (relay emulation; see `MockAuth::prefix`), so the Space's
 /// [`cua_spacesd_client::EndpointKind`] is `Relay` instead of `Direct`.
 async fn rig_with(relay_prefix: Option<&str>) -> Rig {
-    let mock = Arc::new(
-        MockServer::start(MockAuth {
-            token: Some("t".into()),
-            prefix: relay_prefix.map(str::to_owned),
-            ..Default::default()
-        })
-        .await,
-    );
+    let auth = MockAuth {
+        token: Some("t".into()),
+        prefix: relay_prefix.map(str::to_owned),
+        ..Default::default()
+    };
+    rig_for(auth, None).await
+}
+
+/// A Space added by address, or the only machine `relay` lists.
+async fn rig_for(auth: MockAuth, relay: Option<cua_spaces::RelayAccount>) -> Rig {
+    let relay_prefix = auth.prefix.clone();
+    let mock = Arc::new(MockServer::start(auth).await);
     // The tool needs the Space's cua-driver registry.
     mock.state.advertise(&["driver", "driver.sealed_call"]);
     let keypair = Arc::new(MachineKeypair::generate());
-    mock.state.set_machine_seal_public_key(keypair.public().0);
+    let guest = guest_id(keypair.public(), OS_IDENTITY);
+    mock.state
+        .set_machine_seal_public_key(keypair.public().to_bytes());
+    mock.state.set_machine_seal_guest_id(&guest);
     let reg = tempfile::tempdir().unwrap();
-    let spaces = Spaces::builder()
+    let builder = Spaces::builder()
         .home(reg.path())
         .operator_display(Arc::new(cua_spaces::operator::NoDisplay))
-        .probe_timeout(Duration::from_secs(20))
-        .build();
-    let url = match relay_prefix {
-        Some(p) => format!("{}{p}", mock.url()),
-        None => mock.url(),
+        .probe_timeout(Duration::from_secs(20));
+    let (spaces, space) = match relay {
+        Some(relay) => {
+            let spaces = builder.relay(relay).build();
+            let machine = spaces.relay_machines().await.unwrap().remove(0);
+            (spaces, format!("relay:{}", machine.id))
+        }
+        None => {
+            let spaces = builder.build();
+            let url = format!("{}{}", mock.url(), relay_prefix.unwrap_or_default());
+            let info = spaces
+                .add(&url, Some("t".into()), Some("work".into()))
+                .await
+                .unwrap();
+            (spaces, info.id)
+        }
     };
-    let info = spaces
-        .add(&url, Some("t".into()), Some("work".into()))
-        .await
-        .unwrap();
     let (home, host) = synthetic_chrome();
     let backend = Arc::new(
         DaemonBackend::new(spaces.clone(), Arc::new(AppSessions::builtin())).with_host(host),
@@ -136,6 +152,7 @@ async fn rig_with(relay_prefix: Option<&str>) -> Rig {
     )
     .unwrap();
     spaces.set_site_login_broker(Some(kv.site_login_broker()));
+    spaces.set_space_retirement(Some(kv.retirement()));
     let cua = CallerIdentity::for_tests("com.trycua.cua", true);
     kv.broker()
         .init(
@@ -158,7 +175,7 @@ async fn rig_with(relay_prefix: Option<&str>) -> Rig {
         kv,
         mcp: McpServer::new(spaces),
         cua,
-        space: info.id,
+        space,
     }
 }
 
@@ -306,23 +323,30 @@ impl Rig {
     /// Gives the Space a browser on the sign-in page whose cua-driver opens
     /// sealed calls with `self.keypair`.
     fn browser(&self) -> Calls {
+        self.browser_answering(json!({"result": {"value": "submitted"}}))
+    }
+
+    /// [`Self::browser`], whose page answers the login with `answer`.
+    fn browser_answering(&self, answer: Value) -> Calls {
         let calls = Calls::default();
         let (seen, keypair) = (calls.clone(), self.keypair.clone());
         let replay = ReplayGuard::new();
         self.mock.state.set_driver(Arc::new(move |call| {
             seen.lock().unwrap().push(call.clone());
+            let mut reply = None;
             let args: Value = match call {
                 MockDriverCall::Tool(_, args) => serde_json::from_str(&args).unwrap(),
                 MockDriverCall::Sealed(wire) => {
                     let envelope = SealedEnvelope::from_bytes(&wire).unwrap();
-                    let call = cua_machine_seal::open(
+                    let (call, key) = cua_machine_seal::open_for_reply(
                         &keypair,
-                        envelope.space_id(),
+                        &guest_id(keypair.public(), OS_IDENTITY),
                         purpose::KEYVAULT_SITE_LOGIN,
                         &replay,
                         &envelope,
                     )
                     .map_err(|e| tonic::Status::invalid_argument(e.to_string()))?;
+                    reply = Some(key);
                     let mut call: Value = serde_json::from_slice(&call).unwrap();
                     let values = &call["arguments"]["params"]["arguments"];
                     assert_eq!(values[1]["value"], USER);
@@ -335,10 +359,20 @@ impl Rig {
                     json!({"frameTree": {"frame": {"url": URL, "securityOrigin": ORIGIN}}})
                 }
                 "Runtime.evaluate" => json!({"result": {"subtype": "node", "objectId": "field"}}),
-                "Runtime.callFunctionOn" => json!({"result": {"value": "submitted"}}),
+                "Runtime.callFunctionOn" => answer.clone(),
                 _ => json!({}),
             };
-            Ok(json!({"status": "ok", "result": result}).to_string())
+            let result = json!({"status": "ok", "result": result});
+            Ok(match reply {
+                None => result.to_string().into_bytes(),
+                Some(key) => key
+                    .seal(
+                        json!({"is_error": false, "structured": result})
+                            .to_string()
+                            .as_bytes(),
+                    )
+                    .unwrap(),
+            })
         }));
         calls
     }
@@ -384,7 +418,7 @@ impl Rig {
 }
 
 /// Direct and relayed connections alike: the login crosses once, sealed to
-/// the Space's key and instance id, and nothing else on the connection, in
+/// the Space's key and guest id, and nothing else on the connection, in
 /// the answer or in the audit log holds it.
 #[tokio::test]
 async fn the_login_crosses_every_route_only_sealed_to_the_space() {
@@ -411,8 +445,10 @@ async fn the_login_crosses_every_route_only_sealed_to_the_space() {
             }
         }
         assert_eq!(sealed.len(), 1);
-        let id = cua_spaces::SpaceId::parse(&r.space).unwrap();
-        assert_eq!(sealed[0].space_id(), r.spaces.instance_id(&id).unwrap());
+        assert_eq!(
+            sealed[0].space_id(),
+            guest_id(r.keypair.public(), OS_IDENTITY)
+        );
         assert_eq!(sealed[0].purpose(), purpose::KEYVAULT_SITE_LOGIN);
         assert!(!r.audit().await.contains(USER));
     }
@@ -441,22 +477,128 @@ async fn a_space_that_cannot_open_a_sealed_login_is_refused() {
     }
 }
 
-/// The key a Space had at its first sign-in is the only one sealed to.
+/// A page can throw the password back. The tool's answer and the audit log
+/// say only that the sign-in failed.
 #[tokio::test]
-async fn a_space_whose_key_changed_is_refused() {
+async fn a_page_error_that_quotes_the_password_goes_nowhere() {
+    let r = rig_with(Some("/m/fake-machine")).await;
+    let calls = r.browser_answering(json!({
+        "result": {"type": "object"},
+        "exceptionDetails": {"text": format!("Uncaught {PASSWORD} for {USER}")},
+    }));
+    let args = r.approved().await;
+    let (err, v) = call(&r, args).await;
+    assert!(err, "{v}");
+    assert!(!v.to_string().contains(USER), "{v}");
+    assert!(!r.audit().await.contains(USER));
+    let sealed = |c: &&MockDriverCall| matches!(c, MockDriverCall::Sealed(_));
+    assert_eq!(calls.lock().unwrap().iter().filter(sealed).count(), 1);
+}
+
+impl Rig {
+    /// Another guest answers at the Space's address from now on.
+    fn replace_guest(&self, keypair: &MachineKeypair, os_identity: &str) {
+        let state = &self.mock.state;
+        state.set_machine_seal_public_key(keypair.public().to_bytes());
+        state.set_machine_seal_guest_id(&guest_id(keypair.public(), os_identity));
+    }
+
+    /// Asks again and expects the changed key to be noticed.
+    async fn refused_for_its_key(&self, calls: &Calls) {
+        calls.lock().unwrap().clear();
+        let args = self.approve_again().await;
+        let (err, v) = call(self, args).await;
+        assert!(err, "{v}");
+        assert!(v.to_string().contains("sealing key changed"), "{v}");
+        assert!(calls.lock().unwrap().is_empty());
+    }
+}
+
+/// The key a Space had at its first sign-in is the only one sealed to, and
+/// only as held by the same guest.
+#[tokio::test]
+async fn a_space_whose_key_or_guest_changed_is_refused() {
     let r = rig_with(Some("/m/fake-machine")).await;
     let calls = r.browser();
     let args = r.approved().await;
     assert!(!call(&r, args).await.0);
-    calls.lock().unwrap().clear();
-    r.mock
-        .state
-        .set_machine_seal_public_key(MachineKeypair::generate().public().0);
+    r.replace_guest(&MachineKeypair::generate(), OS_IDENTITY);
+    r.refused_for_its_key(&calls).await;
+    r.replace_guest(&r.keypair, "a clone of the first one");
+    r.refused_for_its_key(&calls).await;
+    // The first one again.
+    r.replace_guest(&r.keypair, OS_IDENTITY);
     let args = r.approve_again().await;
+    assert!(!call(&r, args).await.0);
+}
+
+/// A key everyone knows the secret of is not one, pinned or not.
+#[tokio::test]
+async fn a_space_with_a_low_order_key_is_refused() {
+    let r = rig_with(Some("/m/fake-machine")).await;
+    let calls = r.browser();
+    r.mock.state.set_machine_seal_public_key([0; 32]);
+    let args = r.approved().await;
     let (err, v) = call(&r, args).await;
     assert!(err, "{v}");
-    assert!(v.to_string().contains("sealing key changed"), "{v}");
+    assert!(v.to_string().contains("low order"), "{v}");
     assert!(calls.lock().unwrap().is_empty());
+    assert!(!r.spaces.home_dir().join("site-login-seal-pins").exists());
+}
+
+/// The relay's own list of machines decides nothing about a pinned key: a
+/// relay that drops a Space and lists it again, with a key of its own, is
+/// refused until the user removes the Space here.
+#[tokio::test]
+async fn a_relay_cannot_reset_the_pinned_key_by_unlisting_the_space() {
+    const MACHINE: &str = "0123abcd4567ef89";
+    let relay = cua_host::testing::FakeRelay::start().await;
+    relay.add_account("tok", "ada", None);
+    let client = cua_host::RelayClient::new(&relay.url).unwrap();
+    let list = async || {
+        let machine = cua_host::relay::RegisterRequest {
+            id: MACHINE.into(),
+            name: "studio".into(),
+            allow: vec![],
+            host: None,
+            meta: Default::default(),
+        };
+        client.register("tok", &machine).await.unwrap();
+        relay.set_online(MACHINE, true, "1.0.0");
+    };
+    list().await;
+    let account = cua_spaces::RelayAccount::new(
+        &relay.url,
+        Arc::new(cua_spaces::relay::StaticToken("tok".into())),
+    );
+    let r = rig_for(MockAuth::default(), Some(account)).await;
+    relay.tunnel(MACHINE, &r.mock.url());
+    let id = cua_spaces::SpaceId::parse(&r.space).unwrap();
+    assert_eq!(r.space, format!("relay:{MACHINE}"));
+    let calls = r.browser();
+    let args = r.approved().await;
+    let (err, v) = call(&r, args).await;
+    assert!(!err, "{v}");
+    let first = r.spaces.instance_id(&id).unwrap();
+
+    // Unlisted: the Space ends here, with its grants.
+    client.delete_machine("tok", MACHINE, false).await.unwrap();
+    r.spaces.relay_machines().await.unwrap();
+    assert!(r.spaces.instance_id(&id).is_err());
+    // Listed again, as another Space, by a relay that swapped the key.
+    list().await;
+    r.replace_guest(&MachineKeypair::generate(), "the relay's own machine");
+    r.spaces.relay_machines().await.unwrap();
+    assert_ne!(r.spaces.instance_id(&id).unwrap(), first);
+    r.refused_for_its_key(&calls).await;
+    // Adding it again without removing it changes nothing either.
+    r.spaces.add(&r.space, None, None).await.unwrap();
+    r.refused_for_its_key(&calls).await;
+
+    // The user removes it: what is added next is trusted anew.
+    r.spaces.remove(&r.space).await.unwrap();
+    let pins = r.spaces.home_dir().join("site-login-seal-pins");
+    assert_eq!(std::fs::read_to_string(pins).unwrap(), "");
 }
 
 /// Pins that cannot be read could hide a changed key, so nothing is sent.

@@ -770,19 +770,18 @@ Request for `DriverService.CallSealedTool`.
 
 | Field | # | Type | Description |
 | --- | --- | --- | --- |
-| `sealed_call` | 1 | `bytes` | A `cua-machine-seal` envelope with purpose `keyvault.site_login`, bound to the instance id of the Space the sender authorized. It holds the call as JSON text: `{"name": <tool>, "arguments": {...}}`. An envelope that is stale, replayed, altered or sealed to another key is refused. |
+| `sealed_call` | 1 | `bytes` | A `cua-machine-seal` envelope with purpose `keyvault.site_login`, bound to `GetCapabilitiesResponse.machine_seal_guest_id`. It holds the call as JSON text: `{"name": "browser_cdp", "arguments": {...}}`; no other tool runs. An envelope that is stale, replayed, altered or sealed to another key or guest is refused. |
 | `timeout` | 2 | `google.protobuf.Duration` | Abort the call after this long. Unset means the tool's own default. |
 
 ### CallSealedToolResponse
 
-Response for `DriverService.CallSealedTool`. It is not sealed, so it leaves
-out everything that could repeat an argument: a failure says only that the
-tool failed.
+Response for `DriverService.CallSealedTool`. A result can repeat an argument
+(a page's own error text, a refusal), so all of it is sealed; a call that
+could not be dispatched is a gRPC error with no text from the tool.
 
 | Field | # | Type | Description |
 | --- | --- | --- | --- |
-| `structured_json` | 1 | `string` | Structured result as JSON text. Empty when the tool failed. |
-| `is_error` | 2 | `bool` | True if the tool reported a failure. |
+| `sealed_result` | 1 | `bytes` | The result, sealed with a key only the sender of the call has (a `cua-machine-seal` answer). It holds JSON text: `{"is_error": <bool>, "structured": <structured result or null>}`. |
 
 ### ToolImage
 

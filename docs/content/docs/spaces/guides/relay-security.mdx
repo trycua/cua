@@ -217,14 +217,18 @@ every later delivery to it.
 
 **A site-login password is only ever sent sealed**, on every connection:
 relay, mesh, direct and local. The whole call that types it (the username, the
-password and the tab they go to) is one sealed envelope, bound to the random id
-of the Space you approved. The Keyvault refuses the sign-in, before it opens
-anything in the Space, when:
+password and the tab they go to) is one sealed envelope, bound to the guest it
+is for: a copy of that computer that holds the same key does not open it. The
+answer is sealed the same way, because a page's error text can repeat what was
+typed. The Keyvault refuses the sign-in, before it opens anything in the Space,
+when:
 
 - the Space reports no key, or its `cua-spacesd` is from before sealed sign-ins
   (update it, or create the Space again from a current image);
-- the Space's key is not the one it had at its first sign-in. If you replaced
-  the computer behind it, remove the Space and add it again.
+- the Space's key, or the computer that holds it, is not the one it had at its
+  first sign-in. This is remembered until you remove the Space, even if the
+  relay stops listing it and lists it again. If you replaced the computer behind
+  it, remove the Space and add it again.
 
 Nothing turns this off: `request_site_login` has no argument for it, and neither
 an agent nor your approval can send the password another way.

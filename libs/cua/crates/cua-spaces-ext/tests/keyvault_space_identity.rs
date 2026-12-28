@@ -499,6 +499,10 @@ impl SpaceRetirement for Noted {
         self.1.lock().unwrap().push((instance.to_string(), end));
         self.0.retire(space, instance, end).await;
     }
+
+    fn removed(&self, space: &str, instance: Option<&str>) {
+        self.0.removed(space, instance);
+    }
 }
 
 #[tokio::test]

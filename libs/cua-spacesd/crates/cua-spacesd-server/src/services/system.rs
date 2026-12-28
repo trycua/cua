@@ -702,6 +702,7 @@ impl SystemService for SystemServiceImpl {
                 default_scrollback_bytes: config.default_scrollback_bytes,
             }),
             machine_seal_public_key: self.ctx.machine_seal_public_key(),
+            machine_seal_guest_id: self.ctx.machine_seal_guest_id().unwrap_or_default(),
             bulk,
         }))
     }

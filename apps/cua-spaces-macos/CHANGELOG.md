@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.19](https://github.com/trycua/cua/compare/cua-spaces-v0.46.18...cua-spaces-v0.46.19) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-spaces,cua-daemon-core,cua-share:** tighten viewer proxy, exit, share and snapshot source checks ([#10879](https://github.com/trycua/cua/issues/10879)) ([f362b15](https://github.com/trycua/cua/commit/f362b15dcd58ad58f32fdbcc2970eefd7bdbb19d))
+
 ## [0.46.18](https://github.com/trycua/cua/compare/cua-spaces-v0.46.17...cua-spaces-v0.46.18) (2026-12-28)
 
 

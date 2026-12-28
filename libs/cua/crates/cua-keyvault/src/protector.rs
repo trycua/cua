@@ -228,7 +228,7 @@ const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 impl RecoveryKey {
     /// A fresh recovery key.
     pub fn generate() -> Result<Self> {
-        let key = crypto::random_bytes::<20>()?;
+        let key = Zeroizing::new(crypto::random_bytes::<20>()?);
         Ok(Self::from_raw(&key))
     }
 
@@ -282,8 +282,8 @@ impl RecoveryKey {
         if bytes.len() != 25 {
             return Err(Error::WrongCredential);
         }
-        let key: [u8; 20] = bytes[..20].try_into().expect("20 bytes");
-        if !crypto::ct_eq(&crypto::sha256(&key)[..5], &bytes[20..]) {
+        let key = Zeroizing::new(<[u8; 20]>::try_from(&bytes[..20]).expect("20 bytes"));
+        if !crypto::ct_eq(&crypto::sha256(&*key)[..5], &bytes[20..]) {
             return Err(Error::WrongCredential);
         }
         Ok(Self::from_raw(&key))

@@ -229,10 +229,14 @@ fn punycode_encode(input: &str) -> String {
 
 /// The ASCII (punycode) form of a single host label: non-ASCII labels become
 /// `xn--<punycode>`, ASCII labels are returned unchanged. This is what the DNS
-/// resolver sees, so it is the honest thing to show a user (red-team F18).
+/// resolver sees, so it is the honest thing to show a user (red-team F18). A
+/// label longer than DNS allows has no such form and is escaped instead.
 pub fn punycode_label(label: &str) -> String {
+    const MAX_LABEL: usize = 63;
     if label.is_ascii() {
         label.to_string()
+    } else if label.chars().count() > MAX_LABEL {
+        display_safe(label)
     } else {
         format!("xn--{}", punycode_encode(label))
     }
@@ -328,5 +332,13 @@ mod tests {
         let shown = display_site(spoof);
         assert!(shown.starts_with("xn--"), "{shown}");
         assert_ne!(shown, "github.com");
+    }
+
+    /// The encoder's arithmetic only holds for labels DNS allows.
+    #[test]
+    fn an_overlong_label_is_escaped_not_encoded() {
+        let long = "a".repeat(5000) + "\u{10FFFF}";
+        let shown = display_site(&long);
+        assert!(shown.is_ascii() && shown.ends_with("\\u{10FFFF}"));
     }
 }

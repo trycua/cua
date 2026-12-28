@@ -59,7 +59,7 @@ impl FileGenerationAnchor {
     }
 
     fn load(&self) -> Result<BTreeMap<String, u64>> {
-        match std::fs::read(&self.path) {
+        match crate::store::read_private(&self.path, crate::store::MAX_PLAIN_FILE_BYTES) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
                 Error::Corrupt(format!(
                     "the anti-rollback counter {} is not readable: {e}",

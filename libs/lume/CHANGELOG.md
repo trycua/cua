@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.12](https://github.com/trycua/cua/compare/lume-v0.11.11...lume-v0.11.12) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** keep pulled images on NAT and verify manifest digests ([#10905](https://github.com/trycua/cua/issues/10905)) ([d1d0521](https://github.com/trycua/cua/commit/d1d0521bccab89d0bdac259425e5d37e733724b1))
+
 ## [0.11.11](https://github.com/trycua/cua/compare/lume-v0.11.10...lume-v0.11.11) (2026-12-28)
 
 

@@ -27,7 +27,7 @@
 //! what it replaced. Wiping an older one leaves the live file alone and hands
 //! what it had replaced to the delivery above it.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,8 +36,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use cua_chromium_storage::LocalStorageItem;
+
 use crate::backups::{self, Backup, JournalLine, Vault};
 use crate::host::HostEffects;
+use crate::rows::{self, Cell, Cells};
 
 /// Current ledger file format.
 ///
@@ -119,10 +122,10 @@ pub struct KeychainRef {
 }
 
 /// One cookie row an import wrote into an existing (not ledger-owned)
-/// `Cookies` database, identified by Chromium's own uniqueness for a row
-/// (`host_key`, `name`, `path`): enough for `wipe` to `DELETE` exactly this
-/// row later without touching the database file itself or any other row in
-/// it, pre-existing or from another import.
+/// `Cookies` database, identified by the database's own uniqueness for a row:
+/// enough for `wipe` to take out exactly this row later, or put back what it
+/// replaced, without touching the database file itself or any other row in it,
+/// pre-existing or from another import.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CookieRowRef {
     /// Absolute path of the `Cookies` database.
@@ -133,11 +136,38 @@ pub struct CookieRowRef {
     pub name: String,
     /// `cookies.path`.
     pub path: String,
+    /// The other columns of the database's unique index (a partitioned
+    /// cookie has the same three above). Empty in older ledgers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key: Cells,
+    /// The row before the import; `None` when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Cells>,
+}
+
+impl CookieRowRef {
+    /// The columns of `host_key`, `name` and `path` in Chromium's `cookies`.
+    pub(crate) const COLUMNS: [&'static str; 3] = ["host_key", "name", "path"];
+    /// The same in Firefox's `moz_cookies`.
+    pub(crate) const FIREFOX_COLUMNS: [&'static str; 3] = ["host", "name", "path"];
+
+    fn cells(&self, columns: [&str; 3]) -> Cells {
+        full_key(columns, [&self.host_key, &self.name, &self.path], &self.key)
+    }
+}
+
+/// A row's whole key: the columns every ledger names, then the further ones.
+fn full_key(columns: [&str; 3], values: [&String; 3], further: &Cells) -> Cells {
+    let named = columns
+        .into_iter()
+        .zip(values)
+        .map(|(column, value)| (column.to_owned(), Cell::Text(value.clone())));
+    named.chain(further.iter().cloned()).collect()
 }
 
 /// One saved login an import wrote into an existing `Login Data` database,
-/// identified by what Chromium matches a login on, so `wipe` deletes exactly
-/// this row and nothing the browser already held.
+/// identified by the database's own uniqueness for a row, so `wipe` takes out
+/// exactly this row, or puts back what it replaced.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LoginRowRef {
     /// Absolute path of the `Login Data` database.
@@ -148,17 +178,62 @@ pub struct LoginRowRef {
     pub username_value: String,
     /// `logins.signon_realm`.
     pub signon_realm: String,
+    /// The other columns of the database's unique index (the form's fields).
+    /// Empty in older ledgers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key: Cells,
+    /// The row before the import; `None` when there was none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prior: Option<Cells>,
+}
+
+impl LoginRowRef {
+    /// The columns of `origin_url`, `username_value` and `signon_realm`.
+    pub(crate) const COLUMNS: [&'static str; 3] = ["origin_url", "username_value", "signon_realm"];
+
+    fn cells(&self) -> Cells {
+        full_key(
+            Self::COLUMNS,
+            [&self.origin_url, &self.username_value, &self.signon_realm],
+            &self.key,
+        )
+    }
+}
+
+/// A localStorage value from before an import. `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct KeptValue(String);
+
+impl KeptValue {
+    fn new(item: &LocalStorageItem) -> serde_json::Result<Self> {
+        serde_json::to_string(item).map(Self)
+    }
+
+    fn item(&self) -> serde_json::Result<LocalStorageItem> {
+        serde_json::from_str(&self.0)
+    }
+}
+
+impl std::fmt::Debug for KeptValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 /// The localStorage keys an import wrote into a Chromium `Local Storage`
 /// LevelDB, so `wipe` can delete exactly those (hex, as LevelDB keys are
-/// arbitrary bytes) and leave the browser's own values alone.
+/// arbitrary bytes), or put back what they held, and leave the browser's own
+/// values alone.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StorageKeysRef {
     /// Absolute path of the `Local Storage/leveldb` directory.
     pub db: PathBuf,
     /// Data keys and created `META:` keys, hex.
     pub keys: Vec<String>,
+    /// By key, the values that were there before the import.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub prior: BTreeMap<String, KeptValue>,
 }
 
 /// One saved login or localStorage value an import wrote into a Firefox
@@ -201,6 +276,98 @@ impl ItemRef {
             Self::Login(r) => r.db.clone(),
             Self::Storage(r) => r.db.clone(),
             Self::Firefox(r) => r.profile.join(&r.store),
+        }
+    }
+
+    /// What tells the item apart from every other one, whoever wrote it. None
+    /// for Firefox's: [`crate::firefox_items`] keeps its own stacks.
+    fn ids(&self) -> Vec<ItemId> {
+        match self {
+            Self::Cookie(r) => vec![(r.db.clone(), r.cells(CookieRowRef::COLUMNS))],
+            Self::Login(r) => vec![(r.db.clone(), r.cells())],
+            Self::Storage(r) => {
+                let keys = r.keys.iter();
+                keys.map(|key| (r.db.clone(), storage_id(key))).collect()
+            }
+            Self::Firefox(_) => Vec::new(),
+        }
+    }
+
+    /// The item as one item for each of its [`Self::ids`].
+    fn split(self) -> Vec<Self> {
+        let Self::Storage(mut r) = self else {
+            return vec![self];
+        };
+        let keys = std::mem::take(&mut r.keys).into_iter();
+        keys.map(|key| {
+            let prior = r.prior.remove_entry(&key).into_iter().collect();
+            Self::Storage(StorageKeysRef {
+                db: r.db.clone(),
+                keys: vec![key],
+                prior,
+            })
+        })
+        .collect()
+    }
+
+    /// What a [`Self::split`] item replaced.
+    fn prior(&self) -> Prior {
+        match self {
+            Self::Cookie(r) => Prior::Row(r.prior.clone()),
+            Self::Login(r) => Prior::Row(r.prior.clone()),
+            Self::Storage(r) => Prior::Value(r.prior.values().next().cloned()),
+            Self::Firefox(_) => Prior::Row(None),
+        }
+    }
+
+    /// Changes what the item, or the one named `id` in it, replaced.
+    fn set_prior(&mut self, id: &ItemId, prior: Prior) {
+        match (self, prior) {
+            (Self::Cookie(r), Prior::Row(row)) => r.prior = row,
+            (Self::Login(r), Prior::Row(row)) => r.prior = row,
+            (Self::Storage(r), Prior::Value(value)) => {
+                let key = r.keys.iter().find(|key| storage_id(key) == id.1);
+                match (key.cloned(), value) {
+                    (Some(key), Some(value)) => drop(r.prior.insert(key, value)),
+                    (Some(key), None) => drop(r.prior.remove(&key)),
+                    (None, _) => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// See [`ItemRef::ids`]: the store, and the item's key in it.
+type ItemId = (PathBuf, Cells);
+
+fn storage_id(key: &str) -> Cells {
+    vec![(String::new(), Cell::Text(key.to_owned()))]
+}
+
+/// What an item held before an import wrote it.
+#[derive(Clone)]
+enum Prior {
+    Row(Option<Cells>),
+    Value(Option<KeptValue>),
+}
+
+/// Puts `items` below what is in `beneath` already: they were written earlier,
+/// so what they replaced is what comes back in the end.
+fn lay_beneath(beneath: &mut Vec<ItemRef>, items: Vec<ItemRef>) {
+    let mut known: HashMap<ItemId, usize> = HashMap::new();
+    for (at, item) in beneath.iter().enumerate() {
+        known.extend(item.ids().into_iter().map(|id| (id, at)));
+    }
+    for item in items.into_iter().flat_map(ItemRef::split) {
+        let id = item.ids().pop();
+        match id.as_ref().and_then(|id| known.get(id).map(|at| (id, *at))) {
+            Some((id, at)) => beneath[at].set_prior(id, item.prior()),
+            None if id.is_none() && beneath.contains(&item) => {}
+            None => {
+                known.extend(id.map(|id| (id, beneath.len())));
+                beneath.push(item);
+            }
         }
     }
 }
@@ -429,33 +596,41 @@ impl ImportRecord {
         }
         // Not one by one through `add_item`: a browser has thousands of cookies.
         let mut known: HashSet<ItemRef> = self.clone().take_items().into_iter().collect();
-        for item in items {
-            if !known.insert(item.clone()) {
-                continue;
-            }
-            match item {
-                ItemRef::Cookie(r) => self.cookie_rows.push(r),
-                ItemRef::Login(r) => self.login_rows.push(r),
-                ItemRef::Firefox(r) => self.firefox_items.push(r),
-                storage @ ItemRef::Storage(_) => self.add_item(storage),
-            }
-        }
+        let mut items = items;
+        items.retain(|item| known.insert(item.clone()));
+        self.put_items(items);
         Ok(())
     }
 
     /// Records localStorage keys written into the LevelDB at `db`.
+    /// `before` is what the store held before `items` were written to it.
     pub fn local_storage_written(
         &mut self,
         db: &Path,
+        items: &[LocalStorageItem],
+        before: Vec<LocalStorageItem>,
         written: &cua_chromium_storage::Written,
     ) -> io::Result<()> {
+        type Key<'a> = (&'a str, &'a str, Option<&'a str>);
+        fn key(item: &LocalStorageItem) -> Key<'_> {
+            (&item.origin, &item.key, item.key_raw.as_deref())
+        }
+        let before: HashMap<Key<'_>, &LocalStorageItem> =
+            before.iter().map(|item| (key(item), item)).collect();
+        let mut prior = BTreeMap::new();
+        // One key was written for each item, in their order.
+        for (item, written) in items.iter().zip(&written.keys) {
+            if let Some(old) = before.get(&key(item)) {
+                prior.insert(hex::encode(written), KeptValue::new(old)?);
+            }
+        }
         let keys = written.keys.iter().chain(&written.meta_keys);
         let keys: Vec<String> = keys.map(hex::encode).collect();
         if keys.is_empty() {
             return Ok(());
         }
         let db = db.to_path_buf();
-        self.merging(vec![ItemRef::Storage(StorageKeysRef { db, keys })])
+        self.merging(vec![ItemRef::Storage(StorageKeysRef { db, keys, prior })])
     }
 
     /// Adds an item merged into a store, unless it is here already.
@@ -470,9 +645,30 @@ impl ImportRecord {
             ItemRef::Login(r) => add(&mut self.login_rows, r),
             ItemRef::Firefox(r) => add(&mut self.firefox_items, r),
             ItemRef::Storage(r) => match self.local_storage.iter_mut().find(|x| x.db == r.db) {
-                Some(x) => r.keys.into_iter().for_each(|k| add(&mut x.keys, k)),
+                Some(x) => {
+                    let mut prior = r.prior;
+                    for key in r.keys {
+                        if x.keys.contains(&key) {
+                            continue;
+                        }
+                        x.prior.extend(prior.remove_entry(&key));
+                        x.keys.push(key);
+                    }
+                }
                 None => self.local_storage.push(r),
             },
+        }
+    }
+
+    /// Puts back items that are known to be different ones.
+    fn put_items(&mut self, items: Vec<ItemRef>) {
+        for item in items {
+            match item {
+                ItemRef::Cookie(r) => self.cookie_rows.push(r),
+                ItemRef::Login(r) => self.login_rows.push(r),
+                ItemRef::Firefox(r) => self.firefox_items.push(r),
+                storage @ ItemRef::Storage(_) => self.add_item(storage),
+            }
         }
     }
 
@@ -631,6 +827,30 @@ impl Ledger {
             beneath: self.beneath.clone(),
             vault: None,
             notices: Vec::new(),
+        }
+    }
+
+    /// Every item merged into a store, to look at or change.
+    fn take_items(&mut self) -> Vec<ItemRef> {
+        let mut record = ImportRecord {
+            cookie_rows: std::mem::take(&mut self.cookie_rows),
+            login_rows: std::mem::take(&mut self.login_rows),
+            local_storage: std::mem::take(&mut self.local_storage),
+            firefox_items: std::mem::take(&mut self.firefox_items),
+            ..ImportRecord::default()
+        };
+        record.take_items()
+    }
+
+    /// Puts back what [`Self::take_items`] took.
+    fn put_items(&mut self, items: impl IntoIterator<Item = ItemRef>) {
+        for item in items {
+            match item {
+                ItemRef::Cookie(r) => self.cookie_rows.push(r),
+                ItemRef::Login(r) => self.login_rows.push(r),
+                ItemRef::Storage(r) => self.local_storage.push(r),
+                ItemRef::Firefox(r) => self.firefox_items.push(r),
+            }
         }
     }
 
@@ -929,7 +1149,7 @@ pub struct WipeReport {
     pub restored_paths: Vec<PathBuf>,
     /// Keychain items removed.
     pub keychain_items_removed: u32,
-    /// Cookie rows deleted from an existing `Cookies` database (the
+    /// Cookie rows deleted from an existing `Cookies` database, or put back (the
     /// database itself is never in `removed_paths`: it was not this
     /// import's file to remove).
     pub cookie_rows_removed: u32,
@@ -1083,42 +1303,50 @@ fn open_for_wipe(db: &Path) -> rusqlite::Result<rusqlite::Connection> {
     Ok(conn)
 }
 
-/// Deletes exactly one row from `db`'s `cookies` table, by the same
-/// (`host_key`, `name`, `path`) uniqueness [`crate::cookies::install_cookies`]
-/// inserts with. A row that is not there (already gone, or never written --
-/// a retried wipe) is not an error: the goal state is "this row is absent"
-/// either way.
-fn delete_cookie_row(db: &Path, host_key: &str, name: &str, path: &str) -> rusqlite::Result<usize> {
-    let conn = open_for_wipe(db)?;
+/// Takes exactly one row out of the database's cookies, or puts back what it
+/// replaced. A row that is not there (already gone, or never written -- a
+/// retried wipe) is not an error: it stays away.
+fn undo_cookie_row(row: &CookieRowRef) -> rusqlite::Result<usize> {
+    let conn = open_for_wipe(&row.db)?;
     // A Firefox `cookies.sqlite` names its table and columns differently.
-    let firefox: bool = conn
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'moz_cookies'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(|n| n > 0)
-        .unwrap_or(false);
-    if firefox {
-        return conn.execute(
-            "DELETE FROM moz_cookies WHERE host = ?1 AND name = ?2 AND path = ?3",
-            rusqlite::params![host_key, name, path],
-        );
-    }
-    conn.execute(
-        "DELETE FROM cookies WHERE host_key = ?1 AND name = ?2 AND path = ?3",
-        rusqlite::params![host_key, name, path],
-    )
+    let (table, columns) = if conn.table_exists(None, "moz_cookies").unwrap_or(false) {
+        ("moz_cookies", CookieRowRef::FIREFOX_COLUMNS)
+    } else {
+        ("cookies", CookieRowRef::COLUMNS)
+    };
+    rows::undo(&conn, table, &row.cells(columns), row.prior.as_ref())
 }
 
-/// Deletes exactly one saved login from a `Login Data` database. A row that
-/// is not there is not an error.
-fn delete_login_row(row: &LoginRowRef) -> rusqlite::Result<usize> {
+/// [`undo_cookie_row`] for a saved login in a `Login Data` database.
+fn undo_login_row(row: &LoginRowRef) -> rusqlite::Result<usize> {
     let conn = open_for_wipe(&row.db)?;
-    conn.execute(
-        "DELETE FROM logins WHERE origin_url = ?1 AND username_value = ?2 AND signon_realm = ?3",
-        rusqlite::params![row.origin_url, row.username_value, row.signon_realm],
-    )
+    rows::undo(&conn, "logins", &row.cells(), row.prior.as_ref())
+}
+
+/// Deletes the ledgered keys from a LevelDB, or puts back what they held. A
+/// value that is gone by now stays gone. Returns how many changed.
+fn undo_storage_keys(r: &StorageKeysRef) -> io::Result<usize> {
+    let error = |e: cua_chromium_storage::Error| io::Error::other(e.to_string());
+    let mut restore = Vec::new();
+    if !r.prior.is_empty() {
+        type Key = (String, String, Option<String>);
+        let key =
+            |i: &LocalStorageItem| -> Key { (i.origin.clone(), i.key.clone(), i.key_raw.clone()) };
+        let there = cua_chromium_storage::read(&r.db).map_err(error)?;
+        let there: HashSet<Key> = there.iter().map(key).collect();
+        for kept in r.prior.values() {
+            let item = kept.item()?;
+            if there.contains(&key(&item)) {
+                restore.push(item);
+            }
+        }
+        cua_chromium_storage::write(&r.db, &restore, crate::cookies::chrome_now_utc())
+            .map_err(error)?;
+    }
+    let new = r.keys.iter().filter(|key| !r.prior.contains_key(*key));
+    let new: Vec<Vec<u8>> = new.filter_map(|key| hex::decode(key).ok()).collect();
+    let deleted = cua_chromium_storage::delete(&r.db, &new).map_err(error)?;
+    Ok(restore.len() + deleted)
 }
 
 /// Takes the ledgered logins and localStorage values out of Firefox profiles,
@@ -1175,20 +1403,27 @@ struct Pool {
     changed: BTreeSet<usize>,
     /// Who wrote each path: delivery number, position in `ledgers`.
     writers: HashMap<PathBuf, Vec<(u64, usize)>>,
+    /// Who wrote each item merged into a store, likewise.
+    item_writers: HashMap<ItemId, Vec<(u64, usize)>>,
 }
 
 impl Pool {
     fn new(ledgers: Vec<Ledger>) -> Self {
         let mut writers: HashMap<PathBuf, Vec<(u64, usize)>> = HashMap::new();
+        let mut item_writers: HashMap<ItemId, Vec<(u64, usize)>> = HashMap::new();
         for (at, ledger) in ledgers.iter().enumerate() {
             for f in &ledger.files {
                 writers.entry(f.path.clone()).or_default().push((f.seq, at));
+            }
+            for id in ledger.record().take_items().iter().flat_map(ItemRef::ids) {
+                item_writers.entry(id).or_default().push((ledger.seq, at));
             }
         }
         Self {
             ledgers,
             changed: BTreeSet::new(),
             writers,
+            item_writers,
         }
     }
 
@@ -1212,7 +1447,7 @@ impl Pool {
     }
 
     /// The first delivery after `seq` that replaced the store at `store`.
-    fn over_store(&self, seq: u64, store: &Path) -> Option<usize> {
+    fn over_store(&self, seq: u64, store: &Path) -> Option<(u64, usize)> {
         let files = self
             .ledgers
             .iter()
@@ -1222,34 +1457,117 @@ impl Pool {
             .filter(|(s, _, path)| *s > seq && path.starts_with(store))
             .map(|(s, at, _)| (s, at))
             .min()
-            .map(|(_, at)| at)
+    }
+
+    /// The first delivery that wrote the item `id` after `seq` and, when the
+    /// store it is in was replaced since, before that.
+    fn over_item(&self, id: &ItemId, seq: u64, replaced: Option<u64>) -> Option<usize> {
+        let writers = self.item_writers.get(id)?.iter();
+        writers
+            .filter(|(s, _)| *s > seq && replaced.is_none_or(|r| *s < r))
+            .min()
+            .map(|(_, at)| *at)
+    }
+
+    /// Forgets the items that deliveries after `seq` merged into a store which
+    /// is no longer there: they went with it, and what they replaced belonged
+    /// to it. `in_store` says so of a store's path. Firefox's own items have
+    /// an undo log that knows better.
+    fn forget_items(&mut self, seq: u64, in_store: impl Fn(&Path) -> bool) {
+        for at in 0..self.ledgers.len() {
+            let ledger = &self.ledgers[at];
+            let gone =
+                |item: &ItemRef| !matches!(item, ItemRef::Firefox(_)) && in_store(&item.store());
+            if ledger.seq <= seq || !ledger.record().take_items().iter().any(gone) {
+                continue;
+            }
+            let ledger = self.edit(at);
+            let mut items = ledger.take_items();
+            items.retain(|item| !gone(item));
+            ledger.put_items(items);
+        }
+    }
+
+    /// A store of `record` that a newer delivery replaced comes back as it was
+    /// before `record`: items merged in between were only in the version that
+    /// is dropped.
+    fn forget_replaced_items(&mut self, record: &ImportRecord) {
+        for file in &record.files {
+            let Some((replaced, at)) = self.over(file).filter(|(seq, _)| *seq > file.seq) else {
+                continue;
+            };
+            let in_store = |store: &Path| holds_store(store, &file.path);
+            for other in 0..self.ledgers.len() {
+                let seq = self.ledgers[other].seq;
+                if other == at || seq <= file.seq || seq >= replaced {
+                    continue;
+                }
+                let mut items = self.ledgers[other].take_items();
+                let count = items.len();
+                items.retain(|i| matches!(i, ItemRef::Firefox(_)) || !in_store(&i.store()));
+                if items.len() < count {
+                    self.changed.insert(other);
+                }
+                self.ledgers[other].put_items(items);
+            }
+            let beneath = &self.ledgers[at].beneath;
+            if beneath.iter().any(|i| in_store(&i.store())) {
+                self.edit(at).beneath.retain(|i| !in_store(&i.store()));
+            }
+        }
     }
 
     /// Takes out of `record` what newer deliveries lie on, and gives it to
     /// them. What stays in `record` is live. Can be repeated.
     fn hand_over(&mut self, record: &mut ImportRecord) {
-        let mut above: HashMap<PathBuf, Option<usize>> = HashMap::new();
-        let own = record.take_items().into_iter().map(|i| (i, true));
-        let beneath = std::mem::take(&mut record.beneath);
-        let beneath = beneath.into_iter().map(|i| (i, false));
-        for (item, own) in own.chain(beneath) {
+        self.forget_replaced_items(record);
+        let mut above: HashMap<PathBuf, Option<(u64, usize)>> = HashMap::new();
+        let mut beneath: BTreeMap<usize, Vec<ItemRef>> = BTreeMap::new();
+        let mut priors: BTreeMap<usize, HashMap<ItemId, Prior>> = BTreeMap::new();
+        let own = record.take_items().into_iter().flat_map(ItemRef::split);
+        let own: Vec<_> = own.map(|i| (i, true)).collect();
+        let older = std::mem::take(&mut record.beneath);
+        let mut live = Vec::new();
+        for (item, own) in own.into_iter().chain(older.into_iter().map(|i| (i, false))) {
             let store = item.store();
             let at = *above
                 .entry(store.clone())
                 .or_insert_with(|| self.over_store(record.seq, &store));
+            // A newer delivery wrote the same item: it now replaces what this
+            // one did.
+            let id = item.ids().pop().filter(|_| own);
+            let over = id.and_then(|id| {
+                let over = self.over_item(&id, record.seq, at.map(|(seq, _)| seq));
+                over.map(|over| (id, over))
+            });
+            if let Some((id, over)) = over {
+                priors.entry(over).or_default().insert(id, item.prior());
+                continue;
+            }
             match at {
                 // It was in this delivery's own version of the store, which
                 // goes with the hand-over of that file below.
                 Some(_) if own && record.files.iter().any(|f| f.path.starts_with(&store)) => {}
-                Some(at) => {
-                    let ledger = self.edit(at);
-                    if !ledger.beneath.contains(&item) {
-                        ledger.beneath.push(item);
-                    }
-                }
-                None if own => record.add_item(item),
+                Some((_, at)) => beneath.entry(at).or_default().push(item),
+                None if own => live.push(item),
                 None => record.beneath.push(item),
             }
+        }
+        record.put_items(live);
+        for (at, items) in beneath {
+            lay_beneath(&mut self.edit(at).beneath, items);
+        }
+        for (at, priors) in priors {
+            let ledger = self.edit(at);
+            let mut items = ledger.take_items();
+            for item in &mut items {
+                for id in item.ids() {
+                    if let Some(prior) = priors.get(&id) {
+                        item.set_prior(&id, prior.clone());
+                    }
+                }
+            }
+            ledger.put_items(items);
         }
         let written: HashSet<PathBuf> = record.files.iter().map(|f| f.path.clone()).collect();
         let mut handed = HashSet::new();
@@ -1286,7 +1604,22 @@ impl Pool {
     /// Gives the stores `record` created, and others have merged items into
     /// since, to one of those. The items of `record` itself are taken out one
     /// by one.
-    fn hand_over_shared_stores(&mut self, record: &mut ImportRecord) {
+    ///
+    /// Likewise the Keychain items others still need: one a newer delivery has
+    /// installed over, and the key an app encrypts all its sessions with, which
+    /// only the delivery that made it names.
+    fn hand_over_shared_stores(&mut self, record: &mut ImportRecord, provider: &str) {
+        for item in std::mem::take(&mut record.keychain_items) {
+            let needs = |l: &Ledger| {
+                (l.seq > record.seq && l.keychain_items.contains(&item))
+                    || (l.provider == provider && item.service.ends_with(" Safe Storage"))
+            };
+            match self.ledgers.iter().position(needs) {
+                Some(at) if self.ledgers[at].keychain_items.contains(&item) => {}
+                Some(at) => self.edit(at).keychain_items.push(item),
+                None => record.keychain_items.push(item),
+            }
+        }
         let stores = |record: ImportRecord| {
             let mut record = record;
             let items = record.take_items();
@@ -1308,6 +1641,14 @@ impl Pool {
             }
         }
     }
+}
+
+/// True if the store at `store` goes when the file at `path` does: it is that
+/// database, or a LevelDB directory with that file.
+fn holds_store(store: &Path, path: &Path) -> bool {
+    path == store
+        || (path.parent() == Some(store)
+            && backups::anchor(path).is_some_and(|a| a.ends_with("CURRENT")))
 }
 
 /// Undoes one file entry.
@@ -1444,7 +1785,7 @@ fn wipe_items(ledger: &ImportRecord, dest_home: &Path, report: &mut WipeReport) 
         // A missing database has no row to delete.
         match access(report, &row.db, dest_home, false, "a Cookies database") {
             Access::Present => {
-                match delete_cookie_row(&row.db, &row.host_key, &row.name, &row.path) {
+                match undo_cookie_row(row) {
                     // Counts rows actually deleted: a second wipe removes nothing.
                     Ok(n) => report.cookie_rows_removed += n as u32,
                     Err(e) => {
@@ -1459,7 +1800,7 @@ fn wipe_items(ledger: &ImportRecord, dest_home: &Path, report: &mut WipeReport) 
     }
     for row in &ledger.login_rows {
         match access(report, &row.db, dest_home, false, "a Login Data database") {
-            Access::Present => match delete_login_row(row) {
+            Access::Present => match undo_login_row(row) {
                 Ok(n) => report.login_rows_removed += n as u32,
                 Err(e) => {
                     report.errors.push(format!("{}: {e}", row.db.display()));
@@ -1472,17 +1813,13 @@ fn wipe_items(ledger: &ImportRecord, dest_home: &Path, report: &mut WipeReport) 
     }
     for r in &ledger.local_storage {
         match access(report, &r.db, dest_home, true, "a LevelDB directory") {
-            Access::Present => {
-                let keys: Vec<Vec<u8>> =
-                    r.keys.iter().filter_map(|k| hex::decode(k).ok()).collect();
-                match cua_chromium_storage::delete(&r.db, &keys) {
-                    Ok(n) => report.local_storage_keys_removed += n as u32,
-                    Err(e) => {
-                        report.errors.push(format!("{}: {e}", r.db.display()));
-                        report.failed.local_storage.push(r.clone());
-                    }
+            Access::Present => match undo_storage_keys(r) {
+                Ok(n) => report.local_storage_keys_removed += n as u32,
+                Err(e) => {
+                    report.errors.push(format!("{}: {e}", r.db.display()));
+                    report.failed.local_storage.push(r.clone());
                 }
-            }
+            },
             Access::Failed => report.failed.local_storage.push(r.clone()),
             Access::Missing | Access::Refused => {}
         }
@@ -1727,13 +2064,16 @@ impl LedgerStore {
         let mut record = ledger.record();
         let mut pool = Pool::new(self.others(&ledger.import_id));
         pool.hand_over(&mut record);
-        pool.hand_over_shared_stores(&mut record);
+        pool.hand_over_shared_stores(&mut record, &ledger.provider);
         self.write_changed(&pool)?;
         let backups = self.backups();
         if !ledger.partly_wiped {
             record.files.extend(added_companions(&record, &backups));
         }
         let mut report = undo(&record, &backups, dest_home, host);
+        let gone = || report.removed_paths.iter().chain(&report.restored_paths);
+        pool.forget_items(ledger.seq, |store| gone().any(|p| holds_store(store, p)));
+        self.write_changed(&pool)?;
         if report.complete() {
             self.remove(&ledger.import_id)?;
         } else {
@@ -2221,6 +2561,8 @@ mod tests {
                 host_key: ".github.com".into(),
                 name: "user_session".into(),
                 path: "/".into(),
+                key: Vec::new(),
+                prior: None,
             })])
             .unwrap();
         let l = Ledger::new("x", "chrome", &record, 0, 1);

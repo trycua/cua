@@ -36,6 +36,7 @@ use cua_teleport_bundle::Platform;
 use crate::host::HostEffects;
 use crate::keychain::{install_generic_noted, read_secret, trusted_app_for};
 use crate::ledger::{ensure_private_db, CookieRowRef, ImportRecord, ItemRef};
+use crate::rows::Merger;
 use crate::{Result, TeleportError};
 
 /// The Keychain account name a Chromium-family browser's Safe Storage item
@@ -351,14 +352,7 @@ fn install_into_db(
     // profile's table somehow lacks `value` entirely, drop it rather than
     // failing, since it carries no information here.
     columns.retain(|c| *c != "value" || present.contains("value"));
-    let placeholders: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
-    let sql = format!(
-        "INSERT OR REPLACE INTO cookies ({}) VALUES ({})",
-        columns.join(", "),
-        placeholders.join(", ")
-    );
-    let mut stmt = conn
-        .prepare(&sql)
+    let mut merger = Merger::new(&conn, "cookies", columns.clone(), &CookieRowRef::COLUMNS)
         .map_err(|e| TeleportError::Provider(format!("preparing cookie insert failed: {e}")))?;
 
     let now = chrome_now_utc();
@@ -396,22 +390,26 @@ fn install_into_db(
                 other => unreachable!("column {other} was filtered out of KNOWN_COLUMNS above"),
             });
         }
-        stmt.execute(rusqlite::params_from_iter(args))
+        let merged = merger
+            .merge(args)
             .map_err(|e| TeleportError::Provider(format!("writing a cookie failed: {e}")))?;
+        let Some(merged) = merged else { continue };
         // `Cookies` is an existing database this import does not own (see
         // the module doc): never ledgered as a whole file, or `WipeImport`
         // would delete every cookie the destination's own browser already
-        // had. Instead, the exact row -- by Chromium's own uniqueness for
-        // one (`host_key`, `name`, `path`) -- so wipe can `DELETE` only
-        // this row later.
+        // had. Instead, the exact row -- by the database's own uniqueness for
+        // one -- and what was there before, so wipe can take out or put back
+        // only this row later.
         rows.push(ItemRef::Cookie(CookieRowRef {
             db: db.to_path_buf(),
             host_key: item.host_key.clone(),
             name: item.name.clone(),
             path: item.path.clone(),
+            key: merged.key,
+            prior: merged.prior,
         }));
     }
-    drop(stmt);
+    drop(merger);
     record.merging(rows)?;
     conn.commit()
         .map_err(|e| TeleportError::Provider(format!("saving the cookies failed: {e}")))?;

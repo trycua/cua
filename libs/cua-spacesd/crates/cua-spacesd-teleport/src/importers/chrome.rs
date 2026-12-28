@@ -147,6 +147,13 @@ pub(crate) fn write_local_storage(
     } else {
         record.create_dir_all(&store)?;
     }
+    // What is overwritten goes into the ledger, so a wipe puts it back.
+    let before = if existed {
+        cua_chromium_storage::read(&store)
+            .map_err(|e| crate::TeleportError::Provider(e.to_string()))?
+    } else {
+        Vec::new()
+    };
     let written = cua_chromium_storage::write(&store, items, crate::cookies::chrome_now_utc());
     if !existed {
         // Also after a failed write, so what it left is undone.
@@ -155,7 +162,7 @@ pub(crate) fn write_local_storage(
         }
     }
     let written = written.map_err(|e| crate::TeleportError::Provider(e.to_string()))?;
-    Ok(record.local_storage_written(&store, &written)?)
+    Ok(record.local_storage_written(&store, items, before, &written)?)
 }
 
 /// Records "a signed-in browser is available: chromium, profile Default" in

@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 pub use cua_hotspot::{frame, peer, Frame};
 use cua_hotspot::{CHANNEL_DEPTH, READ_CHUNK};
@@ -37,9 +37,9 @@ const MAX_CONNECTIONS: usize = 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a target may take to be connected, directly or by the peer.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
-/// How long the peer's messages wait for one client that does not read
-/// before that client's connection is closed. All connections share the
-/// peer's channel, so they wait too.
+/// How long a client may take over one message while the peer's messages wait
+/// for it, before its connection is closed. All connections share the peer's
+/// channel, so they wait too.
 const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a relayed connection whose client is done sending still takes
 /// what the peer had sent.
@@ -61,8 +61,9 @@ pub enum Route {
 }
 
 /// Routing policy for SOCKS requests. An address comes in its canonical form
-/// (an IPv4-mapped IPv6 address as its IPv4 address) and a name without its
-/// trailing dot, so neither spelling gets around a rule.
+/// (an IPv4-mapped IPv6 address as its IPv4 address, and so do `127.1` and
+/// `0x7f000001`) and a name in lower case without its trailing dot, so no
+/// spelling gets around a rule.
 pub type Policy = Arc<dyn Fn(&str, u16) -> Route + Send + Sync>;
 
 /// Policy sending everything through the peer.
@@ -88,9 +89,66 @@ enum StreamMsg {
     Close,
 }
 
+/// When a client was given the message it is taking now, or took its last one.
+#[derive(Clone)]
+struct Progress(Arc<Mutex<Instant>>);
+
+impl Progress {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    fn made(&self) {
+        *self.0.lock().expect("progress") = Instant::now();
+    }
+
+    fn deadline(&self) -> Instant {
+        *self.0.lock().expect("progress") + STALL_TIMEOUT
+    }
+}
+
+/// Where the peer's messages for one stream go.
+#[derive(Clone)]
+struct Inbox {
+    messages: mpsc::Sender<StreamMsg>,
+    progress: Progress,
+}
+
+impl Inbox {
+    /// Queues `msg`, waiting for room. False once the client has taken
+    /// [`STALL_TIMEOUT`] over one message.
+    async fn queue(&self, msg: StreamMsg) -> bool {
+        // Nothing is queued: the client is not behind.
+        if self.messages.capacity() == self.messages.max_capacity() {
+            self.progress.made();
+        }
+        let queued = self.messages.send(msg);
+        tokio::pin!(queued);
+        // The clock runs from the message the client is on, not from this
+        // call: clients that stall together are found out together.
+        loop {
+            let deadline = self.progress.deadline();
+            if timeout_at(deadline, &mut queued).await.is_ok() {
+                return true;
+            }
+            if self.progress.deadline() == deadline {
+                return false;
+            }
+        }
+    }
+}
+
+/// A new stream, as its connection sees it.
+struct Registered {
+    id: u32,
+    messages: mpsc::Receiver<StreamMsg>,
+    progress: Progress,
+    reset: oneshot::Receiver<()>,
+}
+
 /// The hub's end of one stream.
 struct StreamEntry {
-    messages: mpsc::Sender<StreamMsg>,
+    inbox: Inbox,
     /// Ends the stream at once, whatever it still holds.
     reset: oneshot::Sender<()>,
 }
@@ -103,10 +161,14 @@ struct Tunnel {
 }
 
 impl Tunnel {
-    /// Adds a stream: its id, its messages and its reset. After the peer is
-    /// detached its receivers are closed.
-    fn register(&self) -> (u32, mpsc::Receiver<StreamMsg>, oneshot::Receiver<()>) {
+    /// Adds a stream. After the peer is detached its receivers are closed.
+    fn register(&self) -> Registered {
         let (messages, rx) = mpsc::channel(CHANNEL_DEPTH);
+        let progress = Progress::new();
+        let inbox = Inbox {
+            messages,
+            progress: progress.clone(),
+        };
         let (reset, on_reset) = oneshot::channel();
         let mut streams = self.streams.lock().expect("streams");
         let mut id = self.next_stream.fetch_add(1, Ordering::Relaxed);
@@ -115,22 +177,27 @@ impl Tunnel {
             while streams.contains_key(&id) {
                 id = self.next_stream.fetch_add(1, Ordering::Relaxed);
             }
-            streams.insert(id, StreamEntry { messages, reset });
+            streams.insert(id, StreamEntry { inbox, reset });
         }
-        (id, rx, on_reset)
+        Registered {
+            id,
+            messages: rx,
+            progress,
+            reset: on_reset,
+        }
     }
 
     fn remove(&self, id: u32) -> Option<StreamEntry> {
         self.streams.lock().expect("streams").as_mut()?.remove(&id)
     }
 
-    fn sender(&self, id: u32) -> Option<mpsc::Sender<StreamMsg>> {
+    fn inbox(&self, id: u32) -> Option<Inbox> {
         self.streams
             .lock()
             .expect("streams")
             .as_ref()?
             .get(&id)
-            .map(|entry| entry.messages.clone())
+            .map(|entry| entry.inbox.clone())
     }
 }
 
@@ -280,12 +347,12 @@ impl Hub {
                     Frame::Close { stream } => (stream, StreamMsg::Close),
                     Frame::Open { .. } => continue,
                 };
-                let Some(sender) = tunnel.sender(stream) else {
+                let Some(inbox) = tunnel.inbox(stream) else {
                     continue;
                 };
                 // Backpressure instead of dropping data for a slow client,
                 // but one that takes nothing must not hold all the others.
-                if timeout(STALL_TIMEOUT, sender.send(msg)).await.is_err() {
+                if !inbox.queue(msg).await {
                     if let Some(entry) = tunnel.remove(stream) {
                         tracing::debug!(stream, "closing a connection whose client does not read");
                         let _ = entry.reset.send(());
@@ -393,7 +460,8 @@ async fn handle_socks(mut client: TcpStream, hub: Hub, policy: Policy) -> std::i
     let Some((host, port)) = timeout(HANDSHAKE_TIMEOUT, read_request(&mut client)).await?? else {
         return Ok(());
     };
-    match policy(host.strip_suffix('.').unwrap_or(&host), port) {
+    let name = host.strip_suffix('.').unwrap_or(&host).to_ascii_lowercase();
+    match policy(&name, port) {
         Route::Reject => write_socks_reply(&mut client, 0x02).await,
         Route::Direct => fulfill_direct(client, connect(&host, port)).await,
         Route::Peer => match hub.tunnel() {
@@ -465,15 +533,53 @@ async fn read_request(client: &mut TcpStream) -> std::io::Result<Option<(String,
 /// not answer an `OPEN` without a host.
 fn host_name(name: Vec<u8>) -> Option<String> {
     let name = String::from_utf8(name).ok()?;
-    if name.trim_end_matches('.').is_empty()
-        || name.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    // An address may be written like a name, with its trailing dot.
+    let bare = name.strip_suffix('.').unwrap_or(&name);
+    let unbracketed = bare.strip_prefix('[').and_then(|n| n.strip_suffix(']'));
+    if let Some(ip) = parse_ip(unbracketed.unwrap_or(bare)) {
+        return Some(ip.to_canonical().to_string());
+    }
+    // A resolver takes `::1%lo` for an address too, which no rule about
+    // addresses would see.
+    let malformed = |c: char| c.is_control() || c.is_whitespace() || "%:[]".contains(c);
+    if bare.is_empty() || bare.ends_with('.') || bare.contains(malformed) {
         return None;
     }
-    Some(match name.parse::<IpAddr>() {
-        Ok(ip) => ip.to_canonical().to_string(),
-        Err(_) => name,
-    })
+    Some(name)
+}
+
+/// An IP address in any spelling a resolver takes for one.
+fn parse_ip(text: &str) -> Option<IpAddr> {
+    text.parse()
+        .ok()
+        .or_else(|| parse_inet_aton(text).map(IpAddr::V4))
+}
+
+/// An IPv4 address the way `inet_aton`, and so `getaddrinfo`, reads it: one to
+/// four numbers, decimal, octal (`0`) or hexadecimal (`0x`), of which the last
+/// fills all bytes that are left.
+fn parse_inet_aton(text: &str) -> Option<Ipv4Addr> {
+    let number = |part: &str| {
+        let (digits, radix) = match part.strip_prefix("0x").or(part.strip_prefix("0X")) {
+            Some(hex) => (hex, 16),
+            None if part.len() > 1 && part.starts_with('0') => (&part[1..], 8),
+            None => (part, 10),
+        };
+        // `from_str_radix` takes a sign.
+        let plain = digits.bytes().all(|b| b.is_ascii_hexdigit());
+        plain.then(|| u32::from_str_radix(digits, radix).ok())?
+    };
+    let parts: Vec<u32> = text.split('.').map(number).collect::<Option<_>>()?;
+    let (last, first) = parts.split_last()?;
+    if first.len() > 3 || first.iter().any(|n| *n > 0xff) {
+        return None;
+    }
+    let left = 32 - 8 * first.len() as u32;
+    if u64::from(*last) >= 1 << left {
+        return None;
+    }
+    let high = first.iter().fold(0u64, |all, n| all << 8 | u64::from(*n));
+    Some(Ipv4Addr::from((high << left) as u32 | last))
 }
 
 async fn fulfill_direct(
@@ -625,7 +731,12 @@ async fn relay<C>(
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
-    let (id, mut from_peer, mut reset) = tunnel.register();
+    let Registered {
+        id,
+        messages: mut from_peer,
+        progress,
+        mut reset,
+    } = tunnel.register();
     let mut stream = OpenStream {
         tunnel: tunnel.clone(),
         id,
@@ -678,12 +789,14 @@ where
     };
     let down = async {
         while let Some(msg) = from_peer.recv().await {
+            progress.made();
             match msg {
                 StreamMsg::Data(bytes) => {
                     stats
                         .bytes_in
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     writer.write_all(&bytes).await?;
+                    progress.made();
                 }
                 StreamMsg::Close => break,
                 StreamMsg::OpenOk | StreamMsg::OpenErr => {}
@@ -831,8 +944,12 @@ mod tests {
         let mut run = Box::pin(hub.run_peer(source, to_peer_tx));
         assert!(futures_util::poll!(&mut run).is_pending());
         let tunnel = hub.tunnel().expect("attached");
-        let (stalled, mut unread, _) = tunnel.register();
-        let (_, mut idle, _) = tunnel.register();
+        let Registered {
+            id: stalled,
+            messages: mut unread,
+            ..
+        } = tunnel.register();
+        let mut idle = tunnel.register().messages;
         // One frame more than the stream holds: the loop waits in its send.
         for _ in 0..=CHANNEL_DEPTH {
             let frame = Frame::Data {
@@ -845,7 +962,7 @@ mod tests {
             assert!(futures_util::poll!(&mut run).is_pending());
             tokio::task::yield_now().await;
         }
-        assert_eq!(tunnel.sender(stalled).unwrap().capacity(), 0);
+        assert_eq!(tunnel.inbox(stalled).unwrap().messages.capacity(), 0);
         drop(run);
         assert!(!hub.is_connected());
         assert!(tunnel.streams.lock().unwrap().is_none());
@@ -857,7 +974,7 @@ mod tests {
             }
             assert!(unread.recv().await.is_none());
             // A connection that got the peer just before ends too.
-            assert!(tunnel.register().1.recv().await.is_none());
+            assert!(tunnel.register().messages.recv().await.is_none());
             // The writer let go of the peer's sink.
             assert!(to_peer_rx.next().await.is_none());
         })
@@ -926,10 +1043,10 @@ mod tests {
         assert!(futures_util::poll!(&mut run).is_pending());
         let tunnel = hub.tunnel().unwrap();
         tunnel.next_stream.store(u32::MAX, Ordering::Relaxed);
-        let ids: Vec<_> = (0..3).map(|_| tunnel.register().0).collect();
+        let ids: Vec<_> = (0..3).map(|_| tunnel.register().id).collect();
         assert_eq!(ids, [u32::MAX, 0, 1]);
         tunnel.next_stream.store(u32::MAX, Ordering::Relaxed);
-        assert_eq!(tunnel.register().0, 2);
+        assert_eq!(tunnel.register().id, 2);
     }
 
     #[tokio::test]
@@ -948,12 +1065,16 @@ mod tests {
             .unwrap();
         let (proxy, _) = listener.accept().await.unwrap();
         tokio::time::pause();
-        tokio::spawn(fulfill_direct(proxy, std::future::pending()));
+        // Not around the read: the paused clock can jump past a socket's event.
+        timeout(
+            OPEN_TIMEOUT * 2,
+            fulfill_direct(proxy, std::future::pending()),
+        )
+        .await
+        .expect("gives up")
+        .unwrap();
         let mut reply = [0u8; 10];
-        timeout(OPEN_TIMEOUT * 2, client.read_exact(&mut reply))
-            .await
-            .expect("a reply")
-            .unwrap();
+        client.read_exact(&mut reply).await.unwrap();
         assert_eq!(reply[1], 0x04);
     }
 

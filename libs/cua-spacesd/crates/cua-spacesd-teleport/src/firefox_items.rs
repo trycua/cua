@@ -33,10 +33,13 @@ use crate::ledger::{
     ensure_private_db, probe, write_private_atomic, CookieRowRef, FirefoxItemRef, ImportRecord,
     ItemRef,
 };
+use crate::rows::Merger;
 use crate::{Result, TeleportError};
 
 const CHROME_EPOCH_OFFSET_MICROS: i64 = 11_644_473_600_000_000;
 const COOKIES_SCHEMA_VERSION: i64 = 16;
+/// The first schema with `expiry` in milliseconds; it was in seconds.
+const MILLISECONDS_SCHEMA_VERSION: i64 = 16;
 
 fn perr(m: impl std::fmt::Display) -> TeleportError {
     TeleportError::Provider(m.to_string())
@@ -215,6 +218,41 @@ fn origin_attributes(partition: Option<&str>) -> String {
     }
 }
 
+/// The columns of `moz_cookies` an import fills, in the order of its rows.
+const COOKIE_COLUMNS: [&str; 13] = [
+    "originAttributes",
+    "name",
+    "value",
+    "host",
+    "path",
+    "expiry",
+    "lastAccessed",
+    "creationTime",
+    "isSecure",
+    "isHttpOnly",
+    "sameSite",
+    "schemeMap",
+    "isPartitionedAttributeSet",
+];
+
+/// Creates `moz_cookies` when there is none. Returns the database's schema
+/// version. That of a table Firefox made stays: Firefox migrates the rows by
+/// it, and with a wrong one takes every expiry the user has in the wrong unit.
+fn cookies_schema(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    if conn.table_exists(None, "moz_cookies")? {
+        return conn.query_row("PRAGMA user_version", [], |r| r.get(0));
+    }
+    conn.execute_batch(&format!(
+        "PRAGMA user_version = {COOKIES_SCHEMA_VERSION};
+         CREATE TABLE moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '',
+          name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER,
+          creationTime INTEGER, isSecure INTEGER, isHttpOnly INTEGER, inBrowserElement INTEGER DEFAULT 0,
+          sameSite INTEGER DEFAULT 0, schemeMap INTEGER DEFAULT 0, isPartitionedAttributeSet INTEGER DEFAULT 0,
+          CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes));"
+    ))?;
+    Ok(COOKIES_SCHEMA_VERSION)
+}
+
 /// Cookies into `profile/cookies.sqlite` (created at schema 16 when missing).
 pub fn install_cookies(
     profile: &Path,
@@ -237,26 +275,29 @@ pub fn install_cookies(
     let conn = conn
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| perr(format!("opening cookies.sqlite: {e}")))?;
-    conn.execute_batch(&format!(
-        "PRAGMA user_version = {COOKIES_SCHEMA_VERSION};
-         CREATE TABLE IF NOT EXISTS moz_cookies (id INTEGER PRIMARY KEY, originAttributes TEXT NOT NULL DEFAULT '',
-          name TEXT, value TEXT, host TEXT, path TEXT, expiry INTEGER, lastAccessed INTEGER,
-          creationTime INTEGER, isSecure INTEGER, isHttpOnly INTEGER, inBrowserElement INTEGER DEFAULT 0,
-          sameSite INTEGER DEFAULT 0, schemeMap INTEGER DEFAULT 0, isPartitionedAttributeSet INTEGER DEFAULT 0,
-          CONSTRAINT moz_uniqueid UNIQUE (name, host, path, originAttributes));"
-    ))
-    .map_err(|e| perr(format!("creating moz_cookies: {e}")))?;
+    let version = cookies_schema(&conn).map_err(|e| perr(format!("creating moz_cookies: {e}")))?;
     let now_us = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_micros() as i64)
         .unwrap_or(0);
-    let mut stmt = conn
-        .prepare(
-            "INSERT OR REPLACE INTO moz_cookies (originAttributes, name, value, host, path, expiry,
-             lastAccessed, creationTime, isSecure, isHttpOnly, sameSite, schemeMap, isPartitionedAttributeSet)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-        )
+    // An older Firefox has not all of them.
+    let present: Vec<String> = conn
+        .prepare("SELECT name FROM pragma_table_info('moz_cookies')")
+        .and_then(|mut names| names.query_map([], |r| r.get(0))?.collect())
         .map_err(perr)?;
+    let is_present = |column: &str| present.iter().any(|c| c == column);
+    let columns: Vec<&str> = COOKIE_COLUMNS
+        .iter()
+        .copied()
+        .filter(|c| is_present(c))
+        .collect();
+    let mut merger = Merger::new(
+        &conn,
+        "moz_cookies",
+        columns,
+        &CookieRowRef::FIREFOX_COLUMNS,
+    )
+    .map_err(perr)?;
     let mut rows = Vec::with_capacity(items.len());
     for c in items {
         let attrs = origin_attributes(c.extra.partition_key.as_deref());
@@ -266,37 +307,53 @@ pub fn install_cookies(
                 .map(|v| v - CHROME_EPOCH_OFFSET_MICROS)
                 .unwrap_or(now_us)
         };
-        // Chromium's microseconds since 1601 to Firefox's milliseconds since
-        // 1970; a session cookie (0) stays 0 and Firefox treats it as one.
-        let expiry_ms = if c.expires_utc > CHROME_EPOCH_OFFSET_MICROS {
-            (c.expires_utc - CHROME_EPOCH_OFFSET_MICROS) / 1000
+        // Chromium's microseconds since 1601 to Firefox's milliseconds (before
+        // schema 16, seconds) since 1970; a session cookie (0) stays 0 and
+        // Firefox treats it as one.
+        let unit = if version < MILLISECONDS_SCHEMA_VERSION {
+            1_000_000
         } else {
-            0
+            1000
         };
-        stmt.execute(rusqlite::params![
-            attrs,
-            c.name,
-            String::from_utf8_lossy(&c.value),
-            c.host_key,
-            c.path,
-            expiry_ms,
-            micros(c.extra.last_access_utc),
-            micros(c.extra.creation_utc),
-            c.is_secure as i64,
-            c.is_httponly as i64,
-            c.samesite.clamp(0, 2),
-            if c.is_secure { 2 } else { 1 },
-            (!attrs.is_empty()) as i64,
-        ])
-        .map_err(|e| perr(format!("writing a cookie: {e}")))?;
+        let expiry = c
+            .expires_utc
+            .saturating_sub(CHROME_EPOCH_OFFSET_MICROS)
+            .max(0)
+            / unit;
+        let partitioned = !attrs.is_empty();
+        let row: [(&str, rusqlite::types::Value); 13] = [
+            ("originAttributes", attrs.into()),
+            ("name", c.name.clone().into()),
+            (
+                "value",
+                String::from_utf8_lossy(&c.value).into_owned().into(),
+            ),
+            ("host", c.host_key.clone().into()),
+            ("path", c.path.clone().into()),
+            ("expiry", expiry.into()),
+            ("lastAccessed", micros(c.extra.last_access_utc).into()),
+            ("creationTime", micros(c.extra.creation_utc).into()),
+            ("isSecure", (c.is_secure as i64).into()),
+            ("isHttpOnly", (c.is_httponly as i64).into()),
+            ("sameSite", c.samesite.clamp(0, 2).into()),
+            ("schemeMap", if c.is_secure { 2i64 } else { 1 }.into()),
+            ("isPartitionedAttributeSet", (partitioned as i64).into()),
+        ];
+        let row = row.into_iter().filter(|(c, _)| is_present(c));
+        let merged = merger
+            .merge(row.map(|(_, value)| value).collect())
+            .map_err(|e| perr(format!("writing a cookie: {e}")))?;
+        let Some(merged) = merged else { continue };
         rows.push(ItemRef::Cookie(CookieRowRef {
             db: db.clone(),
             host_key: c.host_key.clone(),
             name: c.name.clone(),
             path: c.path.clone(),
+            key: merged.key,
+            prior: merged.prior,
         }));
     }
-    drop(stmt);
+    drop(merger);
     record.merging(rows)?;
     conn.commit()
         .map_err(|e| perr(format!("saving the cookies: {e}")))?;

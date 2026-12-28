@@ -1,7 +1,7 @@
 // Main Playground component
 // Composition of all playground pieces with slots for customization
 
-import { useState, type ReactNode, useMemo } from 'react';
+import { useRef, useState, type ReactNode, useMemo } from 'react';
 import { PlaygroundProvider } from '../context/PlaygroundProvider';
 import { ChatProvider } from '../context/ChatProvider';
 import { usePlayground, useIsChatGenerating, useFindDefaultModel } from '../hooks/usePlayground';
@@ -67,6 +67,8 @@ function PlaygroundContentInternal({
   const { state, dispatch, adapters } = usePlayground();
   const [showCustomComputerModal, setShowCustomComputerModal] = useState(false);
   const defaultModel = useFindDefaultModel();
+  // Chats created with a first message that has not been sent to the agent yet
+  const pendingFirstMessageRef = useRef<Set<string>>(new Set());
 
   const activeChat = state.activeChatId
     ? state.chats.find((c) => c.id === state.activeChatId)
@@ -119,7 +121,7 @@ function PlaygroundContentInternal({
     const newChat: Chat = {
       id: crypto.randomUUID(),
       name: message.slice(0, 50) || 'New Chat',
-      messages: [],
+      messages: [{ type: 'message', role: 'user', content: message }],
       model,
       computer,
       created: new Date(),
@@ -130,12 +132,10 @@ function PlaygroundContentInternal({
       // Save to adapter first to get the server-assigned ID
       const savedChat = await adapters.persistence.saveChat(newChat);
 
+      // ChatPanel sends the message once the chat is active
+      pendingFirstMessageRef.current.add(savedChat.id);
       dispatch({ type: 'ADD_CHAT', payload: savedChat });
       dispatch({ type: 'SET_ACTIVE_CHAT_ID', payload: savedChat.id });
-
-      // The message will be sent by ChatPanel once it's active
-      // Store the initial message to be sent
-      // Note: This is handled by the ChatPanel/ChatProvider
     } catch (error) {
       console.error('Failed to create chat:', error);
       dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
@@ -214,7 +214,10 @@ function PlaygroundContentInternal({
           <div className={cn('flex-1', showVNCViewer && 'max-w-[50%]')}>
             {activeChat ? (
               <ChatProvider chat={activeChat} isGenerating={isGenerating}>
-                <ChatPanel />
+                <ChatPanel
+                  shouldAutoSendFirstMessage={pendingFirstMessageRef.current.has(activeChat.id)}
+                  onAutoSendComplete={() => pendingFirstMessageRef.current.delete(activeChat.id)}
+                />
               </ChatProvider>
             ) : (
               <EmptyStateWithInput

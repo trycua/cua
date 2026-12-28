@@ -19,7 +19,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import React, { useState } from 'react';
-import Markdown from 'react-markdown';
+import Markdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { ThinkingCompleteAnimation } from './ThinkingCompleteAnimation';
 import { cn } from '../../utils/cn';
@@ -36,6 +36,33 @@ import type {
   ReasoningMessage,
   UserMessage,
 } from '../../types';
+
+// What the agent writes can be steered by the pages it looks at. An image would load without a click,
+// and its URL could carry data from the chat to another server, so show images as links.
+const MARKDOWN_COMPONENTS: Components = {
+  a: ({ href, title, children }) => (
+    <a href={href} title={title} target="_blank" rel="noopener noreferrer">
+      {children}
+    </a>
+  ),
+  img: ({ src, alt }) =>
+    src ? (
+      <a href={src} target="_blank" rel="noopener noreferrer">
+        {alt || src}
+      </a>
+    ) : (
+      <>{alt}</>
+    ),
+};
+
+/** Indent JSON tool arguments. A model can produce arguments that are not valid JSON. */
+function formatArguments(args: string): string {
+  try {
+    return JSON.stringify(JSON.parse(args), null, 2);
+  } catch {
+    return args;
+  }
+}
 
 interface MessageChatProps {
   message: AgentMessage;
@@ -275,7 +302,9 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
       return (
         <div key={index} className="flex flex-col items-start gap-2">
           <div className="prose prose-neutral dark:prose-invert prose-headings:my-3 prose-li:my-1 prose-p:my-2 prose-ul:my-2 max-w-4xl text-left">
-            <Markdown remarkPlugins={[remarkGfm]}>{renderContent(message.content)}</Markdown>
+            <Markdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+              {renderContent(message.content)}
+            </Markdown>
           </div>
 
           {/* Tool calls section - 2-row layout */}
@@ -346,7 +375,7 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
                           <div className="space-y-2">
                             {/* Arguments as JSON */}
                             <pre className="overflow-x-auto rounded-md border bg-neutral-100 p-3 font-mono text-neutral-700 text-xs dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200">
-                              {JSON.stringify(JSON.parse(functionCall.arguments), null, 2)}
+                              {formatArguments(functionCall.arguments)}
                             </pre>
 
                             {/* Function output/result */}
@@ -538,7 +567,7 @@ export const ChatMessage: React.FC<MessageChatProps> = React.memo(
                   className="overflow-hidden"
                 >
                   <pre className="overflow-x-auto rounded-md border bg-neutral-50 p-3 text-neutral-700 text-xs dark:bg-neutral-900 dark:text-neutral-300">
-                    {JSON.stringify(JSON.parse(message.arguments), null, 2)}
+                    {formatArguments(message.arguments)}
                   </pre>
                 </motion.div>
               )}

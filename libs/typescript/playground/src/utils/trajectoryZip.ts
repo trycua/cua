@@ -1,3 +1,5 @@
+import { fetchBounded, ResponseTooLargeError } from './boundedFetch';
+
 // Bounded download and extraction of trajectory zip archives.
 // A small archive can expand to gigabytes, so every dimension is capped before it is buffered.
 
@@ -44,31 +46,22 @@ function mimeType(filename: string): string {
 }
 
 /** Download an archive, stopping as soon as it passes the size limit. */
-async function downloadZip(url: string, limits: TrajectoryZipLimits): Promise<Blob> {
-  const response = await fetch(url);
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(`Failed to fetch zip: ${response.status} ${response.statusText}`);
-  }
-  if (Number(response.headers.get('content-length')) > limits.maxCompressedBytes) {
-    await response.body?.cancel();
-    throw compressedLimitError(limits);
-  }
-  if (!response.body) return new Blob([]);
-
-  // Content-Length can be absent or wrong, so count what actually arrives.
-  const reader = response.body.getReader();
-  const chunks: Uint8Array<ArrayBuffer>[] = [];
-  let received = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return new Blob(chunks);
-    received += value.byteLength;
-    if (received > limits.maxCompressedBytes) {
-      await reader.cancel();
-      throw compressedLimitError(limits);
+async function downloadZip(
+  url: string,
+  limits: TrajectoryZipLimits,
+  signal?: AbortSignal
+): Promise<Blob> {
+  try {
+    const { response, body } = await fetchBounded(url, {
+      maxBytes: limits.maxCompressedBytes,
+      signal,
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to fetch zip: ${response.status} ${response.statusText}`);
     }
-    chunks.push(value);
+    return body;
+  } catch (error) {
+    throw error instanceof ResponseTooLargeError ? compressedLimitError(limits) : error;
   }
 }
 
@@ -145,7 +138,8 @@ export async function extractTrajectoryZip(
 /** Download and extract a trajectory archive within the given limits. */
 export async function loadTrajectoryZip(
   url: string,
-  limits: TrajectoryZipLimits = TRAJECTORY_ZIP_LIMITS
+  limits: TrajectoryZipLimits = TRAJECTORY_ZIP_LIMITS,
+  signal?: AbortSignal
 ): Promise<File[]> {
-  return extractTrajectoryZip(await downloadZip(url, limits), limits);
+  return extractTrajectoryZip(await downloadZip(url, limits, signal), limits);
 }

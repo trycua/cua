@@ -33,13 +33,19 @@ const STORAGE_KEYS = {
 // Local Persistence Adapter
 // =============================================================================
 
+// Each change reads and writes storage without awaiting in between, so changes made at the same time
+// cannot overwrite each other with an older copy.
 class LocalPersistenceAdapter implements PersistenceAdapter {
-  async loadChats(): Promise<Chat[]> {
+  private readChats(): Chat[] {
     return loadItemsFromLocalStorage<Chat>({ storageKey: STORAGE_KEYS.CHATS });
   }
 
+  async loadChats(): Promise<Chat[]> {
+    return this.readChats();
+  }
+
   async saveChat(chat: Chat): Promise<Chat> {
-    const chats = await this.loadChats();
+    const chats = this.readChats();
     const index = chats.findIndex((c) => c.id === chat.id);
     if (index >= 0) {
       chats[index] = chat;
@@ -51,7 +57,7 @@ class LocalPersistenceAdapter implements PersistenceAdapter {
   }
 
   async deleteChat(chatId: string): Promise<void> {
-    const chats = await this.loadChats();
+    const chats = this.readChats();
     saveItemsToLocalStorage(
       chats.filter((c) => c.id !== chatId),
       { storageKey: STORAGE_KEYS.CHATS }
@@ -59,11 +65,11 @@ class LocalPersistenceAdapter implements PersistenceAdapter {
   }
 
   async saveMessages(chatId: string, messages: AgentMessage[]): Promise<void> {
-    const chats = await this.loadChats();
+    const chats = this.readChats();
     const chat = chats.find((c) => c.id === chatId);
     if (chat) {
       chat.messages = messages;
-      await this.saveChat(chat);
+      saveItemsToLocalStorage(chats, { storageKey: STORAGE_KEYS.CHATS });
     }
   }
 

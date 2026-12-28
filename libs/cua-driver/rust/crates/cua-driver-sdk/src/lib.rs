@@ -369,6 +369,7 @@ impl Drop for DaemonBackend {
             session_id: Some(self.transport_session.clone()),
             observation_origin: Some(ToolObservationOrigin::Direct),
             client_kind: Some(DaemonClientKind::Unknown),
+            display_frame_path: None,
         };
         let _ = send_request(&self.socket_path, &request);
     }
@@ -1420,6 +1421,7 @@ impl CuaDriver {
                     session_id: Some(daemon.transport_session.clone()),
                     observation_origin: Some(ToolObservationOrigin::Direct),
                     client_kind: Some(self.client_kind),
+                    display_frame_path: None,
                 };
                 let response =
                     tokio::task::spawn_blocking(move || send_request(&request_path, &request))
@@ -1468,6 +1470,7 @@ impl CuaDriver {
                     session_id: None,
                     observation_origin: Some(ToolObservationOrigin::Direct),
                     client_kind: Some(self.client_kind),
+                    display_frame_path: None,
                 };
                 let response =
                     tokio::task::spawn_blocking(move || send_request(&request_path, &request))
@@ -1754,6 +1757,7 @@ impl CuaDriver {
                     session_id: Some(daemon.transport_session.clone()),
                     observation_origin: Some(ToolObservationOrigin::Direct),
                     client_kind: Some(self.client_kind),
+                    display_frame_path: None,
                 };
                 let response =
                     tokio::task::spawn_blocking(move || send_request(&request_path, &request))

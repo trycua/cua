@@ -69,6 +69,16 @@ fn list(all: bool) -> anyhow::Result<Arc<Listed>> {
 
 pub(super) const GIVEN_UP: &str = "ScreenCaptureKit: the capture was given up";
 
+/// The `SCShareableContent` enumeration scopes tried on a cache miss.
+/// When `all` is already `true`, avoids enumerating every window twice.
+fn list_modes(all: bool) -> &'static [bool] {
+    if all {
+        &[true]
+    } else {
+        &[false, true]
+    }
+}
+
 /// Run `read` on the list that is held, then on a new one, and then on a list
 /// of every window. `read` answers `None` for what the list does not have.
 fn on_list<T>(
@@ -80,9 +90,9 @@ fn on_list<T>(
     if let Some(Ok(Some(found))) = held(all).map(look) {
         return Ok(found);
     }
-    for all in [all, true] {
+    for &include_all in list_modes(all) {
         anyhow::ensure!(!gave_up.load(Ordering::Acquire), GIVEN_UP);
-        if let Some(found) = look(list(all)?)? {
+        if let Some(found) = look(list(include_all)?)? {
             return Ok(found);
         }
     }
@@ -148,7 +158,7 @@ fn bounds(rect: CGRect) -> WindowBounds {
 
 /// Whether two looks at a window saw one surface in one place. A changed one
 /// is another image: moved, resized, hidden, or a reused window id.
-fn same(a: &WindowDescription, b: &WindowDescription) -> bool {
+pub(super) fn same(a: &WindowDescription, b: &WindowDescription) -> bool {
     let place = |w: &WindowDescription| (w.pid, w.layer, w.is_on_screen);
     place(a) == place(b) && a.bounds == b.bounds
 }
@@ -339,7 +349,10 @@ pub(super) fn probe() -> bool {
         SCScreenshotManager::capture_image(&filter, &output((16, 16)))?;
         Ok(Some(()))
     };
-    on_list(false, &AtomicBool::new(false), tiny).is_ok()
+    // Populate the cached shareable-content handle with all windows so later
+    // callers asking for either visible-only or full window lists can reuse it
+    // without a second enumeration.
+    on_list(true, &AtomicBool::new(false), tiny).is_ok()
 }
 
 /// The filter of a stream of one window.
@@ -385,5 +398,11 @@ mod tests {
         let config = output((640, 480));
         assert_eq!((config.width(), config.height()), (640, 480));
         assert!(!config.shows_cursor());
+    }
+
+    #[test]
+    fn list_modes_does_not_repeat_full_enumeration() {
+        assert_eq!(list_modes(false), &[false, true]);
+        assert_eq!(list_modes(true), &[true]);
     }
 }

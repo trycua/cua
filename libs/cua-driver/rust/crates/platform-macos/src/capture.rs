@@ -16,6 +16,7 @@ mod frame_status;
 pub mod live;
 mod pixels;
 mod sck;
+mod shared_display;
 mod tool;
 
 pub use cua_driver_core::image_utils::CapturedImage;
@@ -278,6 +279,32 @@ pub(crate) fn window_with_description(
             },
             None,
         );
+    }
+    if let Some((root, path)) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
+        let attempt_started = Instant::now();
+        if let Some((pixels, now)) = shared_display::try_crop_window(seen, off_space, &root, &path)
+        {
+            let b = now.bounds.clone();
+            let ms = u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return (
+                ShotRead {
+                    shot: Ok(WindowShot {
+                        pixels,
+                        extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
+                        composited: true,
+                        overlay: None,
+                    }),
+                    attempts: vec![ShotAttempt {
+                        backend: "shared_display",
+                        ms,
+                        outcome: AttemptOutcome::Ok,
+                        retake: false,
+                        detail: None,
+                    }],
+                },
+                Some(now),
+            );
+        }
     }
     let id = seen.window_id;
     let unplaced = |image: CapturedImage| {

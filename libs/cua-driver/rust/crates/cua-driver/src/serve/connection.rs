@@ -24,6 +24,8 @@ pub(super) struct Service {
     shutdown: Arc<Mutex<Option<oneshot::Sender<()>>>>,
     resumable: TrustedResumeRegistry,
     pub(super) grants: GrantCoordinator,
+    #[cfg(target_os = "macos")]
+    display_frame_root: Option<std::path::PathBuf>,
 }
 
 impl Service {
@@ -35,8 +37,18 @@ impl Service {
             shutdown: Arc::new(Mutex::new(Some(shutdown))),
             resumable: TrustedResumeRegistry::default(),
             grants: GrantCoordinator::new(),
+            #[cfg(target_os = "macos")]
+            display_frame_root: None,
         };
         (service, requested)
+    }
+
+    /// Enable verified, pre-captured display-frame handoff beneath `root` for
+    /// custom-socket macOS daemons.
+    #[cfg(target_os = "macos")]
+    pub(super) fn with_display_frame_root(mut self, root: Option<std::path::PathBuf>) -> Self {
+        self.display_frame_root = root;
+        self
     }
 
     /// Serve one authenticated client until it disconnects.
@@ -148,10 +160,14 @@ impl Connection {
             .ok_or_else(|| DaemonResponse::err("invalid daemon protocol or grant", 65))
     }
 
-    async fn answer(&mut self, request: DaemonRequest) -> DaemonResponse {
+    async fn answer(&mut self, mut request: DaemonRequest) -> DaemonResponse {
         let sdk = &self.service.sdk;
         match request.method.as_str() {
-            "metadata" => daemon_metadata_response(sdk),
+            "metadata" => daemon_metadata_response(
+                sdk,
+                #[cfg(target_os = "macos")]
+                self.service.display_frame_root.is_some(),
+            ),
             "list" => DaemonResponse::ok(sdk.daemon_tools_list().await),
             "describe" => {
                 let name = request.name.as_deref().unwrap_or("");
@@ -183,7 +199,23 @@ impl Connection {
                 let args = request.args.unwrap_or_default();
                 respond(grants::revoke(sdk, &args).await, 64)
             }
-            "call" => cua_driver_live::invoke_daemon_tool(sdk, request).await,
+            "call" => {
+                #[cfg(target_os = "macos")]
+                if request.name.as_deref() == Some("get_window_state") {
+                    if let (Some(root), Some(path)) = (
+                        self.service.display_frame_root.clone(),
+                        request.display_frame_path.take(),
+                    ) {
+                        return cua_driver_core::desktop_state::Dispatch::with_display_frame(
+                            root,
+                            std::path::PathBuf::from(path),
+                            cua_driver_live::invoke_daemon_tool(sdk, request),
+                        )
+                        .await;
+                    }
+                }
+                cua_driver_live::invoke_daemon_tool(sdk, request).await
+            }
             "trusted_session_begin" | "trusted_session_resume" => {
                 self.begin_trusted_session(request).await
             }
@@ -324,7 +356,10 @@ fn check_shutdown(request: &DaemonRequest) -> Result<(), DaemonResponse> {
     Ok(())
 }
 
-fn daemon_metadata_response(sdk: &SdkAdapter) -> DaemonResponse {
+fn daemon_metadata_response(
+    sdk: &SdkAdapter,
+    #[cfg(target_os = "macos")] display_frame_handoff: bool,
+) -> DaemonResponse {
     let mut metadata = cua_driver_core::daemon::current_daemon_metadata();
     metadata.permissions_pending = sdk.permissions_pending_result().is_some();
     #[cfg(target_os = "macos")]
@@ -333,6 +368,9 @@ fn daemon_metadata_response(sdk: &SdkAdapter) -> DaemonResponse {
         metadata.capture_ready = Some(readiness.ready);
         metadata.capture_ready_reason = readiness.reason;
         metadata.capture_warmup_ms = readiness.warmup_ms;
+        if display_frame_handoff {
+            metadata.display_frame_handoff = Some(true);
+        }
     }
     DaemonResponse::ok(serde_json::to_value(metadata).expect("daemon metadata is serializable"))
 }
@@ -912,6 +950,36 @@ mod trusted_resume_tests {
             .await
             .expect_err("consumed credential must not replay");
         assert!(replay.contains("unavailable or already used"));
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod display_frame_metadata_tests {
+    use super::{daemon_metadata_response, Service};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metadata_advertises_display_frame_handoff_only_when_enabled() {
+        let _guard = crate::test_runtime_lock().lock().await;
+        let (_driver, sdk, _calls) = crate::probe_sdk().await;
+        let (default_service, _) = Service::new(Arc::clone(&sdk));
+        assert!(default_service.display_frame_root.is_none());
+        let without = daemon_metadata_response(&sdk, false);
+        assert!(without.ok);
+        assert!(without
+            .result
+            .unwrap()
+            .get("display_frame_handoff")
+            .is_none());
+
+        let (custom_service, _) = Service::new(Arc::clone(&sdk));
+        let custom_service =
+            custom_service.with_display_frame_root(Some(PathBuf::from("/var/tmp/sockdir")));
+        assert!(custom_service.display_frame_root.is_some());
+        let with = daemon_metadata_response(&sdk, true);
+        assert!(with.ok);
+        assert_eq!(with.result.unwrap()["display_frame_handoff"], true);
     }
 }
 

@@ -158,6 +158,17 @@ async fn serve_claimed_socket(
     }
 
     let (service, shutdown_requested) = connection::Service::new(sdk.clone());
+    #[cfg(target_os = "macos")]
+    let service = service.with_display_frame_root(
+        (!listener.is_default_endpoint())
+            .then(|| {
+                std::path::Path::new(socket_path)
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf)
+            })
+            .flatten(),
+    );
     let shutdown_reason = async {
         tokio::select! {
             _ = shutdown_requested => "Cua Driver daemon shutting down.",

@@ -96,6 +96,7 @@ fn handle_screen_lock_invalidation_on(cache: &EventCache<()>) {
     cache.invalidate();
     crate::input::skylight::invalidate_primed_key_windows();
     crate::windows::invalidate_window_description_cache();
+    crate::capture::invalidate_visible_frame_cache();
 }
 
 /// Invalidate the shared screen-lock cache entry, primed key windows, and the

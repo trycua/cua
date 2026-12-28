@@ -28,6 +28,7 @@ unsafe extern "C" fn displays_changed(
 ) {
     CHANGES.fetch_add(1, Ordering::AcqRel);
     crate::capture::invalidate_active_display_cache();
+    crate::capture::invalidate_visible_frame_cache();
     crate::input::skylight::invalidate_space_cache();
     crate::windows::invalidate_window_description_cache();
     crate::events::note_displays();
@@ -60,6 +61,7 @@ pub(crate) fn watch_displays() -> bool {
             false
         } else {
             crate::capture::invalidate_active_display_cache();
+            crate::capture::invalidate_visible_frame_cache();
             true
         }
     })

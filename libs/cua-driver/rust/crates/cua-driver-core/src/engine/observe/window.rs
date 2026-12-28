@@ -15,8 +15,8 @@ use crate::{
     observations::{FrameUpdate, Rows, SnapshotUpdate, WindowGeometry},
     os::{
         backing_scale, Effect, Extent, Os, OsCapabilities, PidWindow, RawTree, Refusal,
-        RefusalCode, ShotRead, ShotRequest, TreeSource, TreeWalk, WindowFacts, WindowShot,
-        WindowTarget, FRAME_MISMATCH,
+        RefusalCode, ShotAttempt, ShotRead, ShotRequest, TreeSource, TreeWalk, WindowFacts,
+        WindowShot, WindowTarget, FRAME_MISMATCH,
     },
     protocol::Content,
     tool_schema,
@@ -322,16 +322,35 @@ fn matched(points: bool, shot: WindowShot) -> Result<WindowShot, Refusal> {
 
 /// Capture the window, and once more when it changed size meanwhile. Any
 /// other failure would only repeat itself.
-fn take<B: Os>(os: &B, window: &B::Window, request: ShotRequest) -> ShotRead {
+fn take<B: Os>(
+    os: &B,
+    window: &B::Window,
+    request: ShotRequest,
+    recorded: &std::sync::Mutex<Vec<ShotAttempt>>,
+) -> ShotRead {
     let points = os.capabilities().points;
-    let capture = || {
-        let read = os.capture_window(window, request);
+    let capture = |retake: bool| {
+        let mut record = |mut attempt: ShotAttempt| {
+            if retake {
+                attempt.retake = true;
+            }
+            recorded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(attempt);
+        };
+        let mut read = os.capture_window_recording(window, request, &mut record);
+        if retake {
+            read.attempts
+                .iter_mut()
+                .for_each(|attempt| attempt.retake = true);
+        }
         ShotRead {
             shot: read.shot.and_then(|shot| matched(points, shot)),
             attempts: read.attempts,
         }
     };
-    let first = capture();
+    let first = capture(false);
     let resized = |refusal: &Refusal| {
         let fault = refusal.fault();
         fault.is_some_and(|fault| fault.reason == Some(FRAME_MISMATCH))
@@ -339,9 +358,7 @@ fn take<B: Os>(os: &B, window: &B::Window, request: ShotRequest) -> ShotRead {
     if !first.shot.as_ref().is_err_and(resized) || Instant::now() >= request.deadline {
         return first;
     }
-    let mut again = capture();
-    let retakes = again.attempts.iter_mut();
-    retakes.for_each(|attempt| attempt.retake = true);
+    let mut again = capture(true);
     again.attempts.splice(0..0, first.attempts);
     again
 }
@@ -361,17 +378,25 @@ async fn shoot<B: Os>(seen: &Seen<B>, read: &WindowRead) -> Option<(ShotRead, Du
         deadline: started + limit,
         image_only: !read.view.options.tree_read,
     };
+    let attempts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&attempts);
     let taken = seen.ask(limit + SHOT_GRACE, move |os, window| {
-        take(os, window, request)
+        take(os, window, request, &recorded)
     });
     let shot = match taken.await {
         Ok(Some(shot)) => shot,
         Ok(None) => {
             let detail = format!("the capture did not end within {} ms", limit.as_millis());
             let refusal = Refusal::new(RefusalCode::CaptureUnavailable, detail);
-            Err(refusal.reason(wire::TIMED_OUT)).into()
+            ShotRead {
+                shot: Err(refusal.reason(wire::TIMED_OUT)),
+                attempts: attempts.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            }
         }
-        Err(refusal) => Err(refusal).into(),
+        Err(refusal) => ShotRead {
+            shot: Err(refusal),
+            attempts: attempts.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        },
     };
     Some((shot, started.elapsed()))
 }

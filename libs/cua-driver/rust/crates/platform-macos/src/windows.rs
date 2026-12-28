@@ -498,11 +498,30 @@ struct OnScreenFlight<K, T> {
     done: Condvar,
 }
 
+#[cfg(test)]
 fn run_on_screen_single_flight<K, T>(
     slot: &OnScreenFlightSlot<K, T>,
+    current_fence: impl FnMut() -> K,
+    fetch: impl FnMut() -> T,
+) -> T
+where
+    K: Copy + Eq,
+    T: Clone,
+{
+    match run_on_screen_single_flight_within(slot, None, current_fence, fetch) {
+        crate::event_cache::Bounded::Ready(value) => value,
+        crate::event_cache::Bounded::TimedOut => {
+            unreachable!("unbounded on-screen single-flight cannot time out")
+        }
+    }
+}
+
+fn run_on_screen_single_flight_within<K, T>(
+    slot: &OnScreenFlightSlot<K, T>,
+    deadline: Option<Instant>,
     mut current_fence: impl FnMut() -> K,
     mut fetch: impl FnMut() -> T,
-) -> T
+) -> crate::event_cache::Bounded<T>
 where
     K: Copy + Eq,
     T: Clone,
@@ -535,12 +554,18 @@ where
     }
 
     loop {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return crate::event_cache::Bounded::TimedOut;
+        }
         let fence_key = current_fence();
         let (flight, is_leader) = {
             let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.as_ref().filter(|f| f.fence_key == fence_key) {
                 (Arc::clone(existing), false)
             } else {
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return crate::event_cache::Bounded::TimedOut;
+                }
                 let created = Arc::new(OnScreenFlight {
                     fence_key,
                     result: Mutex::new(None),
@@ -569,14 +594,34 @@ where
             }
             cleanup.completed = true;
             flight.done.notify_all();
-            return value;
+            return crate::event_cache::Bounded::Ready(value);
         }
         let mut res = flight.result.lock().unwrap_or_else(|e| e.into_inner());
         while res.is_none() {
-            res = flight.done.wait(res).unwrap_or_else(|e| e.into_inner());
+            match deadline {
+                Some(d) => {
+                    let Some(remaining) = d.checked_duration_since(Instant::now()) else {
+                        return crate::event_cache::Bounded::TimedOut;
+                    };
+                    if remaining.is_zero() {
+                        return crate::event_cache::Bounded::TimedOut;
+                    }
+                    let (next, timeout) = flight
+                        .done
+                        .wait_timeout(res, remaining)
+                        .unwrap_or_else(|e| e.into_inner());
+                    res = next;
+                    if res.is_none() && timeout.timed_out() {
+                        return crate::event_cache::Bounded::TimedOut;
+                    }
+                }
+                None => {
+                    res = flight.done.wait(res).unwrap_or_else(|e| e.into_inner());
+                }
+            }
         }
         if let Some(Some(value)) = res.as_ref() {
-            return value.clone();
+            return crate::event_cache::Bounded::Ready(value.clone());
         }
     }
 }
@@ -667,8 +712,22 @@ pub(crate) fn cached_on_screen_for_observed_pid(pid: u32) -> Option<OnScreenWind
 }
 
 fn on_screen_descriptions_shared_inner() -> OnScreenSnapshot {
+    match on_screen_descriptions_shared_inner_within(None) {
+        crate::event_cache::Bounded::Ready(snapshot) => snapshot,
+        crate::event_cache::Bounded::TimedOut => {
+            unreachable!("unbounded on-screen scan cannot time out")
+        }
+    }
+}
+
+fn on_screen_descriptions_shared_inner_within(
+    deadline: Option<Instant>,
+) -> crate::event_cache::Bounded<OnScreenSnapshot> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return crate::event_cache::Bounded::TimedOut;
+    }
     let _ = cache::ensure_window_description_observers();
-    run_on_screen_single_flight(&ON_SCREEN_FLIGHT, on_screen_fence_key, || {
+    run_on_screen_single_flight_within(&ON_SCREEN_FLIGHT, deadline, on_screen_fence_key, || {
         let observers_ok = cache::ensure_window_description_observers();
         let clear_seq = lock_on_screen_cache().clear_seq;
         let snap = desktop().snapshot();
@@ -712,6 +771,20 @@ fn on_screen_descriptions_shared_inner() -> OnScreenSnapshot {
 /// matches on completion.
 pub(crate) fn on_screen_descriptions_shared() -> Arc<[WindowDescription]> {
     on_screen_descriptions_shared_inner().descriptions
+}
+
+/// Like [`on_screen_descriptions_shared`], returning [`Bounded::TimedOut`] when
+/// `deadline` is reached before starting a scan or while waiting on an
+/// in-flight leader.
+pub(crate) fn on_screen_descriptions_shared_within(
+    deadline: Option<Instant>,
+) -> crate::event_cache::Bounded<Arc<[WindowDescription]>> {
+    match on_screen_descriptions_shared_inner_within(deadline) {
+        crate::event_cache::Bounded::Ready(snapshot) => {
+            crate::event_cache::Bounded::Ready(snapshot.descriptions)
+        }
+        crate::event_cache::Bounded::TimedOut => crate::event_cache::Bounded::TimedOut,
+    }
 }
 
 /// Every on-screen window, front to back.
@@ -2250,5 +2323,56 @@ mod tests {
             newer_t,
         );
         assert!(local.lock().unwrap().entry.is_none());
+    }
+
+    #[test]
+    fn on_screen_single_flight_within_honors_expired_and_follower_deadlines() {
+        use crate::event_cache::Bounded;
+        use std::sync::mpsc;
+
+        let slot: Arc<OnScreenFlightSlot<u64, u32>> = Arc::new(Mutex::new(None));
+        // Expired deadline returns TimedOut without invoking fence or fetch.
+        assert_eq!(
+            run_on_screen_single_flight_within(
+                &slot,
+                Some(Instant::now() - Duration::from_millis(1)),
+                || panic!("expired caller must not read fence"),
+                || panic!("expired caller must not start scan"),
+            ),
+            Bounded::TimedOut
+        );
+        assert_eq!(
+            on_screen_descriptions_shared_within(Some(Instant::now() - Duration::from_millis(1))),
+            Bounded::TimedOut
+        );
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let leader_slot = Arc::clone(&slot);
+        let leader = std::thread::spawn(move || {
+            let _ = run_on_screen_single_flight_within(
+                &leader_slot,
+                None,
+                || 7,
+                || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    99
+                },
+            );
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        let timed_out = run_on_screen_single_flight_within(
+            &slot,
+            Some(Instant::now() + Duration::from_millis(20)),
+            || 7,
+            || panic!("coalesced follower must not start scan on timeout"),
+        );
+        assert_eq!(timed_out, Bounded::TimedOut);
+
+        release_tx.send(()).unwrap();
+        leader.join().unwrap();
+        assert!(slot.lock().unwrap().is_none());
     }
 }

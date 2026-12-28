@@ -37,6 +37,7 @@ const WINDOW: WindowTarget = WindowTarget {
 const SESSION: &str = "reader";
 
 type Shot = Result<WindowShot, Refusal>;
+type CaptureRecordingHook = Arc<dyn Fn(&mut dyn FnMut(ShotAttempt)) -> ShotRead + Send + Sync>;
 
 pub(crate) struct Desktop {
     pub generation: std::sync::atomic::AtomicU64,
@@ -44,6 +45,9 @@ pub(crate) struct Desktop {
     verified: bool,
     /// What captures give in turn. The last one repeats.
     shots: Vec<fn() -> Shot>,
+    /// Optional custom hook for `capture_window_recording` (used to emit
+    /// incremental attempts before blocking past the outer timeout).
+    capture_recording: Option<CaptureRecordingHook>,
     taken: Mutex<usize>,
     /// The timeout of each walk.
     walks: Mutex<Vec<u64>>,
@@ -63,6 +67,7 @@ impl Default for Desktop {
             locked: false,
             verified: true,
             shots: vec![|| Ok(image())],
+            capture_recording: None,
             taken: Mutex::default(),
             walks: Mutex::default(),
             walk_time: Duration::ZERO,
@@ -189,6 +194,21 @@ impl<const OS: char> Os for Fake<OS> {
             shot,
             attempts: vec![attempt],
         }
+    }
+    fn capture_window_recording(
+        &self,
+        window: &WindowTarget,
+        request: ShotRequest,
+        record: &mut dyn FnMut(ShotAttempt),
+    ) -> ShotRead {
+        if let Some(hook) = &self.0.capture_recording {
+            return hook(record);
+        }
+        let read = self.capture_window(window, request);
+        for attempt in &read.attempts {
+            record(attempt.clone());
+        }
+        read
     }
     fn window_facts(&self, _: &WindowTarget) -> Result<WindowFacts, Refusal> {
         Ok(WindowFacts {
@@ -1077,4 +1097,113 @@ fn a_window_read_refuses_options_that_do_not_go_together() {
         args["capture_timeout_ms"] = json!(500);
         assert!(WindowRead::parse(&args, &OsCapabilities::of(platform), limits).is_err());
     }
+}
+
+#[test]
+fn shoot_preserves_recorded_attempts_on_timeout_and_retake_timeout() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let make_read = || {
+        let mut read = WindowRead::parse(
+            &json!({"pid": 4, "window_id": 9, "session": SESSION}),
+            &OsCapabilities::MACOS,
+            Fake::<MACOS>::WALK_LIMITS,
+        )
+        .unwrap();
+        read.capture_timeout = Duration::from_millis(20);
+        read
+    };
+
+    // Initial capture records an attempt and then hangs past `capture_timeout + SHOT_GRACE`.
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let rx = Mutex::new(release_rx);
+    let os = Fake::<MACOS>::on(Desktop {
+        capture_recording: Some(Arc::new(move |record| {
+            record(ShotAttempt {
+                backend: "shared_display",
+                ms: 4,
+                outcome: AttemptOutcome::Skipped,
+                retake: false,
+                detail: Some("occluded: dock_visible_frame_unavailable".to_owned()),
+            });
+            let _ = rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            failed().into()
+        })),
+        ..Desktop::default()
+    });
+    let seen = Seen {
+        target: WINDOW,
+        os,
+        window: Arc::new(WINDOW),
+    };
+    let read = make_read();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (shot, _) = runtime.block_on(shoot(&seen, &read)).expect("captured");
+    let _ = release_tx.send(());
+    let err = shot.shot.err().expect("must time out");
+    assert_eq!(err.fault().and_then(|f| f.reason), Some(wire::TIMED_OUT));
+    assert_eq!(shot.attempts.len(), 1);
+    assert_eq!(shot.attempts[0].backend, "shared_display");
+    assert_eq!(shot.attempts[0].outcome, AttemptOutcome::Skipped);
+    assert!(!shot.attempts[0].retake);
+    assert_eq!(
+        shot.attempts[0].detail.as_deref(),
+        Some("occluded: dock_visible_frame_unavailable")
+    );
+
+    // First capture triggers a retake via FRAME_MISMATCH; retake records an attempt and hangs.
+    let (release_tx2, release_rx2) = mpsc::channel::<()>();
+    let rx2 = Mutex::new(release_rx2);
+    let calls = AtomicUsize::new(0);
+    let os2 = Fake::<MACOS>::on(Desktop {
+        capture_recording: Some(Arc::new(move |record| {
+            if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let first = ShotAttempt {
+                    backend: "shared_display",
+                    ms: 2,
+                    outcome: AttemptOutcome::Ok,
+                    retake: false,
+                    detail: None,
+                };
+                record(first.clone());
+                return ShotRead {
+                    shot: Ok(WindowShot {
+                        extent: Extent::At(Frame::Points([0., 0., 5., 4.])),
+                        ..image()
+                    }),
+                    attempts: vec![first],
+                };
+            }
+            record(ShotAttempt {
+                backend: "screencapturekit",
+                ms: 15,
+                outcome: AttemptOutcome::Error,
+                retake: false,
+                detail: Some("busy".to_owned()),
+            });
+            let _ = rx2.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            failed().into()
+        })),
+        ..Desktop::default()
+    });
+    let seen2 = Seen {
+        target: WINDOW,
+        os: os2,
+        window: Arc::new(WINDOW),
+    };
+    let read2 = make_read();
+    let (shot2, _) = runtime.block_on(shoot(&seen2, &read2)).expect("captured");
+    let _ = release_tx2.send(());
+    runtime.shutdown_background();
+    let err2 = shot2.shot.err().expect("retake must time out");
+    assert_eq!(err2.fault().and_then(|f| f.reason), Some(wire::TIMED_OUT));
+    assert_eq!(shot2.attempts.len(), 2);
+    assert_eq!(shot2.attempts[0].backend, "shared_display");
+    assert!(!shot2.attempts[0].retake);
+    assert_eq!(shot2.attempts[1].backend, "screencapturekit");
+    assert!(shot2.attempts[1].retake);
+    assert_eq!(shot2.attempts[1].outcome, AttemptOutcome::Error);
 }

@@ -190,10 +190,14 @@ async fn serve_claimed_socket(
 
     let (service, shutdown_requested) = connection::Service::new(sdk.clone());
     #[cfg(target_os = "macos")]
-    let service = service.with_display_frame_root(display_frame_root_for_socket(
-        socket_path,
-        listener.is_default_endpoint(),
-    ));
+    let service = {
+        let display_frame_root =
+            display_frame_root_for_socket(socket_path, listener.is_default_endpoint());
+        if display_frame_root.is_some() {
+            platform_macos::capture::prewarm_visible_frame();
+        }
+        service.with_display_frame_root(display_frame_root)
+    };
     let shutdown_reason = async {
         tokio::select! {
             _ = shutdown_requested => "Cua Driver daemon shutting down.",

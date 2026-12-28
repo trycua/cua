@@ -1051,6 +1051,7 @@ pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
     if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {
         crate::windows::invalidate_window_description_cache();
         crate::capture::invalidate_window_parent_cache();
+        crate::capture::invalidate_visible_frame_cache();
     }
 }
 

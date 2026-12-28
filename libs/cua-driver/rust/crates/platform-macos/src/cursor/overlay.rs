@@ -182,7 +182,7 @@ unsafe fn run_appkit() {
     crate::os::screen::watch_displays();
     OVERLAY.start(AppKitSurface::open);
     observe_desktop();
-    let _main_loop = crate::ax::main_thread::enter_main_loop();
+    let _main_loop = crate::ax::main_thread::enter_appkit_main_loop();
     let _: () = msg_send![app, run];
 }
 

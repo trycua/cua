@@ -114,14 +114,15 @@ public struct AgentRun: Sendable, Identifiable {
                      until satisfied: @Sendable (RunSnapshot) -> Bool) async throws -> RunSnapshot {
         let deadline = ContinuousClock.now + limit
         var last: RunSnapshot?
-        while !Task.isCancelled {
+        while true {
+            try Task.checkCancellation()
             if let snapshot = try? await status(tail: tail) {
                 last = snapshot
                 if satisfied(snapshot) { return snapshot }
             }
             let remaining = deadline - ContinuousClock.now
             guard remaining > .zero else { break }
-            try? await Task.sleep(for: min(interval, remaining))
+            try await Task.sleep(for: min(interval, remaining))
         }
         if let last, satisfied(last) { return last }
         throw SpacesError.timedOut(waitingFor: .runState(id, description: "in the requested state"),
@@ -229,8 +230,12 @@ public struct AgentRun: Sendable, Identifiable {
     ///
     /// `FRICTION.md` §8 — one call, and it says what it could not remove
     /// instead of reporting success it did not verify.
+    ///
+    /// - Throws: `SpacesError.runNotFound` for an id no harness mints, before
+    ///   anything is stopped or removed.
     @discardableResult
     public func delete() async throws -> RunCleanup {
+        guard id.isWellFormed else { throw SpacesError.runNotFound(id) }
         var residue: [String] = []
 
         var stopped = false

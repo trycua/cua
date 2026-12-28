@@ -108,6 +108,8 @@ public final class WebUIWindowController: NSWindowController, NSWindowDelegate, 
     var onEmit: ((_ event: String, _ payload: Any?) -> Void)?
     private var shown = false
     private var loadedOnce = false
+    /// When the page's process ended lately (`crashWindow`).
+    private var crashes: [TimeInterval] = []
 
     init(model: AppModel, route: String? = nil) {
         let dev = Self.devURL
@@ -136,6 +138,7 @@ public final class WebUIWindowController: NSWindowController, NSWindowDelegate, 
         webView.isInspectable = true
         #endif
         if let surfaces = WebUIVideoSurfaces.make(webView: webView, model: model) {
+            surfaces.accepts = { [weak bridge] in bridge?.accepts($0) ?? false }
             content.add(surfaces, contentWorld: .page, name: WebUIVideoSurfaces.name)
             videoSurfaces = surfaces
         } else {
@@ -184,7 +187,14 @@ public final class WebUIWindowController: NSWindowController, NSWindowDelegate, 
         bridge.pageListening = false
         webView.load(URLRequest(url: startURL))
         // A page that never finishes (a hung dev server) still gets a window.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.present() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in self?.presentFirst() }
+    }
+
+    /// The window's first showing. A page that loads again (its process
+    /// crashed) stays where it is: it must not come forward over what the
+    /// person is doing, or reopen a minimized window.
+    private func presentFirst() {
+        if !shown { present() }
     }
 
     func present() {
@@ -206,7 +216,7 @@ public final class WebUIWindowController: NSWindowController, NSWindowDelegate, 
             if let dir = Self.captureDirectory { Task { await captureRoutes(into: dir) } }
         }
         applyInset()
-        present()
+        presentFirst()
     }
 
     public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!,
@@ -227,8 +237,21 @@ public final class WebUIWindowController: NSWindowController, NSWindowDelegate, 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         videoSurfaces?.removeAll()
         bridge.pageListening = false
+        // A page that crashes each time it loads would reload forever, at
+        // full CPU: after a few it says so instead.
+        let now = ProcessInfo.processInfo.systemUptime
+        crashes = crashes.filter { now - $0 < Self.crashWindow } + [now]
+        guard crashes.count <= Self.crashReloads else {
+            return showLoadError(NSError(domain: "WebUI", code: 0, userInfo: [
+                NSLocalizedDescriptionKey: "The page stopped \(crashes.count) times in a row.",
+            ]))
+        }
         webView.load(URLRequest(url: startURL))
     }
+
+    /// Reloads after this many crashes within `crashWindow` seconds.
+    static let crashReloads = 3
+    static let crashWindow: TimeInterval = 60
 
     private func showLoadError(_ error: Error) {
         let ns = error as NSError
@@ -236,7 +259,7 @@ public final class WebUIWindowController: NSWindowController, NSWindowDelegate, 
         let where_ = startURL.absoluteString
         let hint = startURL.scheme == "http"
             ? "Start the web dev server (<code>apps/cua-spaces-web</code>, port 5174), then reopen this window."
-            : "This build's web UI did not load."
+            : "Close this window and open it again to retry."
         let html = """
         <!doctype html><meta charset="utf-8"><style>:root{color-scheme:light dark;font:13px -apple-system,system-ui}
         body{margin:0;height:100vh;display:grid;place-items:center}main{max-width:460px;padding:24px;line-height:1.5}

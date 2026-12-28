@@ -260,8 +260,8 @@ import Testing
         XCTAssertEqual(events.nextSeq, 1)
         try await connection.drive.resolveConflict("public/a.md")        // volume_sync_resolve
         _ = try await connection.drive.cacheStats()                      // volume_cache_stats
-        let capped = try await connection.drive.setCacheCapacity(1 << 30) // volume_cache_set
-        XCTAssertEqual(capped.capacityBytes, 1 << 30)
+        let cache = try await connection.drive.setCacheCapacity(1 << 30) // volume_cache_set
+        XCTAssertEqual(cache.capacityBytes, 1 << 30)
         _ = try await connection.drive.clearCache()                      // volume_cache_clear
 
         let reached = Set(await backend.calls)

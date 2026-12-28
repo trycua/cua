@@ -252,6 +252,7 @@ public final class HostModel {
     /// When relay sharing last followed the sign-in.
     private var accountCheckedAt: Date?
     private var reconciling = false
+    private var reconcileAgain = false
     /// Signs in to Cua (opens the browser and waits): true once signed in.
     /// "Set up for access" runs it inline when relay setup has no account,
     /// then carries on by itself.
@@ -547,10 +548,23 @@ public final class HostModel {
     /// nothing. Run at launch, after a sign-in or sign-out, and every
     /// `interval` from the app's refresh.
     public func reconcileAccount(ifOlderThan interval: TimeInterval = 0) async {
-        guard let host, accountToken != nil, !reconciling else { return }
+        guard let host, accountToken != nil else { return }
+        guard !reconciling else {
+            // A sign-in or sign-out during a running check: that one may have
+            // read the account from before it, so it runs once more.
+            if interval == 0 { reconcileAgain = true }
+            return
+        }
         if interval > 0, let at = accountCheckedAt, Date().timeIntervalSince(at) < interval { return }
         reconciling = true
         defer { reconciling = false }
+        repeat {
+            reconcileAgain = false
+            await followAccount(host)
+        } while reconcileAgain
+    }
+
+    private func followAccount(_ host: HostRunning) async {
         let signedIn: AppHostAccount?
         do {
             signedIn = try await readToken(forceRefresh: false) == nil ? nil

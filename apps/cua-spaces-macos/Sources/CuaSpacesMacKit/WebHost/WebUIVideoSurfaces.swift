@@ -160,7 +160,12 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
 
     // MARK: - Messages
 
+    /// Which messages count: the bridge's rule (`WebUIBridge.accepts`), so a
+    /// frame inside the page cannot open a Space's stream or take the keyboard.
+    var accepts: (WKScriptMessage) -> Bool = { _ in false }
+
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard accepts(message) else { return }
         handle(message.body)
     }
 
@@ -199,6 +204,7 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
     /// `prewarmGrace` if no slot takes it; a stream that fails to open is
     /// forgotten when its slot comes, which opens it again.
     func prewarm(spaceId: String) {
+        resumeIfVisible(webView?.window)
         guard !paused else { return }
         let key = StreamKey(spaceId: spaceId, tier: .full)
         guard streams[key] == nil else { return }
@@ -682,6 +688,7 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
     private func watchWindow(_ window: NSWindow?) {
         guard let window, observedWindow !== window else { return }
         unwatchWindow()
+        resumeIfVisible(window)
         observedWindow = window
         responderObservation = window.observe(\.firstResponder, options: [.new]) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.responderChanged() }
@@ -707,6 +714,13 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
         if let occlusionObserver { NotificationCenter.default.removeObserver(occlusionObserver) }
         occlusionObserver = nil
         observedWindow = nil
+    }
+
+    /// Nothing watches the window while it has no surface, so it may have been
+    /// shown again since it paused: without this, every stream opened after
+    /// that stayed on "Connecting…".
+    private func resumeIfVisible(_ window: NSWindow?) {
+        if paused, window?.occlusionState.contains(.visible) == true { setPaused(false) }
     }
 
     /// Stops every session while the window can't be seen; opens them again when it can.

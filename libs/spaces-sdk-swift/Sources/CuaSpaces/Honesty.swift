@@ -175,6 +175,8 @@ public actor Scheduler {
         tick = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.fireDue()
+                // Released without `stop()`: nothing is left to fire.
+                guard self != nil else { return }
                 try? await Task.sleep(for: interval)
             }
         }
@@ -187,18 +189,36 @@ public actor Scheduler {
 
     private func fireDue() async {
         let now = Date()
-        for (index, schedule) in schedules.enumerated() where Scheduler.isDue(schedule, at: now) {
+        var changed = false
+        for id in schedules.map(\.id) {
+            // Looked up by id on each side of the await: this actor takes an
+            // `add` or `remove` while a run starts, so a position (or the due
+            // answer) from before it is not true after it.
+            guard let index = schedules.firstIndex(where: { $0.id == id }),
+                  Scheduler.isDue(schedules[index], at: now) else { continue }
+            let schedule = schedules[index]
+            // Taken before the run starts, so an overlapping pass skips it.
+            schedules[index].lastFired = now
             // `.collapseToOneFiring`: one firing however many slots elapsed.
             guard let run = try? await space.startAgent(
                 prompt: schedule.prompt,
                 agent: schedule.agent.rawValue,
                 metadata: schedule.metadata.merging(["cua.schedule": schedule.id.rawValue]) { a, _ in a })
-            else { continue }
-            schedules[index].lastFired = now
-            schedules[index].lastRun = run.id
-            firings.append((schedule.id, run.id))
+            else {
+                // Still due, unless it was replaced meanwhile.
+                if let index = schedules.firstIndex(where: { $0.id == id }), schedules[index].lastFired == now {
+                    schedules[index].lastFired = schedule.lastFired
+                }
+                continue
+            }
+            firings.append((id, run.id))
+            changed = true
+            if let index = schedules.firstIndex(where: { $0.id == id }) {
+                schedules[index].lastFired = now
+                schedules[index].lastRun = run.id
+            }
         }
-        try? await store.save(schedules)
+        if changed { try? await store.save(schedules) }
     }
 
     static func isDue(_ schedule: ScheduledAgent, at now: Date,

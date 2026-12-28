@@ -94,6 +94,9 @@ public final class TeleportModel {
     let space: CuaSDK.Space?
     private var sdkEntries: [String: TeleportCatalogEntry] = [:]
     private var sdkPlan: TeleportPlan?
+    /// Counts the plans asked for: only the latest one's answer is used, so
+    /// what runs is always the plan the review shows.
+    @ObservationIgnored private var planTurn = 0
     /// A run started (true) or ended (false): the notch shows a transfer.
     /// An app was teleported (the getting-started checklist).
     public var onTeleported: (() -> Void)?
@@ -361,15 +364,20 @@ public final class TeleportModel {
         guard canPlan, let teleport, let space, let entry = state.entry,
               let sdk = sdkEntries[entry.id], let move = state.moves else { return }
         send(.plan)
+        planTurn += 1
+        let turn = planTurn
+        sdkPlan = nil
         do {
             let plan = try await teleport.plan(app: sdk, space: space, options: TeleportPlanOptions(
                 moves: move.sdk, files: state.files, stateItems: nil,
                 sensitiveGroups: appPickerPlanSensitive(state: state).map(appSensitiveGroupSdk(group:)),
                 scope: nil, launch: nil))
+            guard turn == planTurn, state.step == .planning else { return }
             sdkPlan = plan
             send(.planned(plan: appTeleportPlan(plan: plan)))
             await loadChoices()
         } catch {
+            guard turn == planTurn, state.step == .planning else { return }
             fail(error)
         }
     }
@@ -401,8 +409,10 @@ public final class TeleportModel {
     /// Touch ID to show names).
     public func loadChoices() async {
         guard let provider = providerId, let review else { return }
+        let turn = planTurn
         if let keyvault {
             await keyvault.refresh()
+            guard turn == planTurn else { return }
             let source = kvVaultSource(overview: keyvault.overview, providerId: provider)
             reviewVault = KvVaultState(query: "", selected: source.ids, expanded: [provider], app: provider)
             send(.vaultItems(count: source.count, newestMs: source.newestMs,
@@ -413,12 +423,14 @@ public final class TeleportModel {
         guard review.needsDomains else { return }
         guard let client = keyvault?.client else { send(.domainsFailed); return }
         readingSites = true
-        defer { readingSites = false }
+        defer { if turn == planTurn { readingSites = false } }
         do {
             let inventory = try await client.inventory(app: provider, profile: nil)
+            guard turn == planTurn else { return }
             let remembered = rememberKey.flatMap { appReviewRemembered(choices: rememberedChoices, key: $0) }
             send(.domainsLoaded(inventory: inventory, remembered: remembered))
         } catch {
+            guard turn == planTurn else { return }
             send(.domainsFailed)
         }
     }

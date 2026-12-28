@@ -151,6 +151,9 @@ public final class AppModel {
     var comeForward: @MainActor () -> Void = { if NSApp != nil { PermissionGuide.bringAppForward() } }
     /// Tells one sign-in from the next (a timeout of an old one is ignored).
     private var signInAttempt = 0
+    /// Bumped by every sign-in and sign-out: what was asked for one account
+    /// is dropped when its answer comes in for another, or for none.
+    private var accountGeneration = 0
     /// The attempt in progress asked for a code instead of the browser's way back.
     private var signInByCode = false
     public private(set) var telemetryInput: AppTelemetryInput?
@@ -1896,7 +1899,8 @@ public final class AppModel {
     /// Runs attempt `current`: every way it ends is shown (`signIn`), never
     /// a silent stop.
     func runSignIn(_ current: Int) async {
-        guard let account else { return }
+        guard let account, signInAttempt == current else { return }
+        let generation = accountGeneration
         do {
             let attempt = signInByCode ? try await account.beginSignIn(code: true) : try await account.beginSignIn()
             // Cancelled, retried or signed in while it started.
@@ -1914,6 +1918,13 @@ public final class AppModel {
             // take it, even when a retry or Cancel superseded this one (an
             // earlier tab confirmed after all). Only a sign-out since then
             // leaves it.
+            guard accountGeneration == generation else {
+                // Signed out (or in, another way) since. The browser stored
+                // this session all the same: signed out must stay signed out
+                // at the next launch too.
+                if identity == nil, signIn == .idle { try? await account.signOut() }
+                return
+            }
             // Only a sign-in still waiting on screen brings the app forward;
             // one a retry, Cancel or the timeout ended must not pull the
             // person out of what they went on to do.
@@ -1921,10 +1932,18 @@ public final class AppModel {
             let shown = signInAttempt == current && waiting
             guard signInAttempt == current || identity == nil else { return }
             signInAttempt += 1
+            accountGeneration += 1
+            let mine = accountGeneration
             let previous = identity
             identity = who ?? account.identity()
             host.identity = identity
             devices.signedIn = identity != nil
+            if identity != previous {
+                // Nothing of the last account shows as this one's.
+                devices.forgetAccount()
+                teamsState = .loading
+                shareRemovalNote = nil
+            }
             // Activation funnel: the first run's page records `signed_in` on
             // its own (the core's flow); a sign-in once it is done (from
             // Settings, the machines page) records it here, for a new account.
@@ -1937,6 +1956,8 @@ public final class AppModel {
             // Relay sharing paused while signed out comes back for its
             // owner (another account is asked to set it up again).
             await host.reconcileAccount()
+            // Signed out again meanwhile: this computer is not added.
+            guard accountGeneration == mine else { return }
             // Signing in adds this computer (a computer set up before keeps its settings).
             await host.addAfterSignIn()
             await reloadTeams()
@@ -1986,15 +2007,37 @@ public final class AppModel {
     }
 
     public func signOut() async {
-        try? await account?.signOut()
+        // A sign-in still in the browser is over, and reads of this account
+        // still out are dropped, from now on.
+        accountGeneration += 1
+        signInAttempt += 1
+        let generation = accountGeneration
+        signIn = .idle
+        signInURL = nil
+        do {
+            try await account?.signOut()
+        } catch {
+            // Still signed in as far as this Mac knows: say so, rather than
+            // show signed out over a session that works.
+            if let who = account?.identity() {
+                guard accountGeneration == generation else { return }
+                identity = who
+                show(error: "Could not sign out: \(LiveSpacesBackend.words(error))")
+                // A read of Teams this dropped starts over.
+                if teamsState == .loading { await reloadTeams() }
+                return
+            }
+        }
+        // Signed in again while it signed out.
+        guard accountGeneration == generation else { return }
         identity = nil
         host.identity = nil
         devices.signedIn = false
         teamsState = .signedOut
+        shareRemovalNote = nil
         // Signed out: relay sharing stops (the setup stays to resume).
         await host.reconcileAccount()
         await devices.refresh()
-        signIn = .idle
     }
 
     // MARK: - Settings page
@@ -2100,7 +2143,9 @@ public final class AppModel {
             shareRemovalNote = nil
             return
         }
+        let generation = accountGeneration
         let removals = (try? await teamsReader.shareRemovals()) ?? []
+        guard accountGeneration == generation else { return }
         shareRemovalNote = appShareRemovalNote(removals: removals)
     }
 
@@ -2119,11 +2164,13 @@ public final class AppModel {
             return
         }
         if case .ready = teamsState {} else { teamsState = .loading }
+        let generation = accountGeneration
         do {
             let input = try await teamsReader.teams()
-            guard identity != nil else { return }
+            guard accountGeneration == generation else { return }
             teamsState = input.state
         } catch {
+            guard accountGeneration == generation else { return }
             teamsState = .failed(message: LiveSpacesBackend.words(error))
         }
     }

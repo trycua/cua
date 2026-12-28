@@ -227,6 +227,20 @@ async fn shutdown_stops_maintenance() {
     );
 }
 
+#[tokio::test]
+async fn shutdown_finalizes_a_recording_no_session_owns() {
+    let runtime = surface();
+    let output = tempfile::tempdir().unwrap();
+    let recording = &runtime.registry.recording;
+    recording
+        .start(output.path().to_str().unwrap(), false, None)
+        .unwrap();
+
+    runtime.shutdown().await;
+
+    assert!(!recording.current_state().enabled);
+}
+
 async fn assert_idle_eviction_runs_async_cleanup(public: &str, create_outside_runtime: bool) {
     let runtime = if create_outside_runtime {
         std::thread::spawn(surface).join().unwrap()

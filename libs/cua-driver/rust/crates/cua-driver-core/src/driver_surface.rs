@@ -217,7 +217,9 @@ impl DriverSurface {
         if let Some(generation) = &self.generation {
             generation.retire(None);
             let recording = self.registry.recording.clone();
-            let _ = tokio::task::spawn_blocking(move || recording.stop(StopBy::Anyone)).await;
+            if recording.is_armed() {
+                let _ = tokio::task::spawn_blocking(move || recording.stop(StopBy::Anyone)).await;
+            }
             self.registry.run_runtime_cleanups();
         }
     }

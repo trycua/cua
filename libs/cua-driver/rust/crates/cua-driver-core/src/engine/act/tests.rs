@@ -176,8 +176,8 @@ impl<const OS: char> Hovers for Fake<OS> {
 
 #[async_trait]
 impl<const OS: char> Drags for Fake<OS> {
-    fn drag_ends(&self, act: &Aimed<Self, Drag>) -> [(f64, f64); 2] {
-        act.input.ends(2.0)
+    fn drag_waypoints(&self, act: &Aimed<Self, Drag>) -> Vec<(f64, f64)> {
+        act.input.waypoints(2.0)
     }
     async fn bg_drag(&self, _: Aimed<Self, Drag>, path: &DragPath) -> Sent {
         let points: Vec<_> = path.points().collect();
@@ -431,7 +431,7 @@ async fn both_kinds_of_drag_take_the_same_path() {
     for (delivery, step) in [(FRONT, "drag in front"), (BEHIND, "drag behind")] {
         let desk = os(Acts::default());
         let drag_to = Drag {
-            to: (5.0, 0.0),
+            waypoints: vec![(1.0, 0.0), (5.0, 0.0)],
             button: "left".into(),
             modifiers: Vec::new(),
             duration_ms: 0,
@@ -442,6 +442,78 @@ async fn both_kinds_of_drag_take_the_same_path() {
         drag(&desk, call).await.unwrap();
         let sent = format!("{step} [(6.0, 0.0), (10.0, 0.0)]");
         assert!(steps(&desk).contains(&sent));
+    }
+}
+
+#[tokio::test]
+async fn a_multipoint_drag_routes_all_waypoints_through_both_delivery_modes() {
+    use crate::tool::Tool;
+    for (delivery, mode, step) in [
+        ("foreground", FRONT, "drag in front"),
+        ("background", BEHIND, "drag behind"),
+    ] {
+        let desk = os(Acts::default());
+        let drag_to = Drag {
+            waypoints: vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)],
+            button: "left".into(),
+            modifiers: Vec::new(),
+            duration_ms: 0,
+            steps: 4,
+        };
+        let mut call = input(drag_to, mode);
+        call.point = Some((0.0, 0.0));
+        drag(&desk, call).await.unwrap();
+        let sent = format!("{step} [(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (20.0, 20.0)]");
+        assert!(steps(&desk).contains(&sent));
+
+        // Exercise JSON tool parsing + full dispatch with `path`.
+        let tool = DesktopTool::new(desk.clone(), Operation::Drag);
+        let result = tool
+            .invoke(json!({
+                "pid": 1,
+                "window_id": 2,
+                "path": [[0, 0], [10, 0], [10, 10]],
+                "steps": 4,
+                "duration_ms": 0,
+                "delivery_mode": delivery,
+            }))
+            .await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(steps(&desk).contains(&sent));
+    }
+}
+
+#[tokio::test]
+async fn drag_rejects_malformed_or_ambiguous_paths_before_dispatch() {
+    use crate::tool::Tool;
+    let desk = os(Acts::default());
+    let tool = DesktopTool::new(desk.clone(), Operation::Drag);
+    let too_long: Vec<serde_json::Value> =
+        (0..=MAX_DRAG_WAYPOINTS).map(|i| json!([i, i])).collect();
+    for bad in [
+        json!({"pid": 1, "window_id": 2, "path": [[0, 0]]}),
+        json!({"pid": 1, "window_id": 2, "path": []}),
+        json!({"pid": 1, "window_id": 2, "path": [[0, 0], [1]]}),
+        json!({"pid": 1, "window_id": 2, "path": [[0, 0], ["x", 1]]}),
+        json!({"pid": 1, "window_id": 2, "path": too_long}),
+        json!({"pid": 1, "window_id": 2, "path": [[0, 0], [5, 5]], "from_x": 0}),
+        json!({"pid": 1, "window_id": 2, "path": [[0, 0], [5, 5]], "to_y": 5}),
+        json!({"scope": "desktop", "path": [[0, 0], [5, 5]], "from_x": 0, "from_y": 0, "to_x": 5, "to_y": 5}),
+        json!({"scope": "desktop", "path": [[0, 0]]}),
+        json!({"pid": 1, "window_id": 2}),
+    ] {
+        let result = tool.invoke(bad.clone()).await;
+        assert_eq!(result.is_error, Some(true), "expected refusal for {bad}");
+        let code = result
+            .structured_content
+            .as_ref()
+            .and_then(|s| s["code"].as_str());
+        assert_eq!(
+            code,
+            Some("invalid_arguments"),
+            "bad code for {bad}: {result:?}"
+        );
+        assert!(steps(&desk).is_empty(), "refused drag must not touch OS");
     }
 }
 

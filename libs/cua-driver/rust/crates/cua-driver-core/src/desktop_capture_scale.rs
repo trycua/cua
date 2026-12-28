@@ -62,10 +62,21 @@ fn is_native_pixels(args: &Value) -> bool {
 }
 
 fn has_desktop_coords(args: &Value) -> bool {
-    X_KEYS
+    let has_scalar = X_KEYS
         .iter()
         .chain(Y_KEYS.iter())
-        .any(|key| args.get(*key).is_some_and(Value::is_number))
+        .any(|key| args.get(*key).is_some_and(Value::is_number));
+    let has_path = args
+        .get("path")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.as_array()
+                    .filter(|pair| pair.len() == 2)
+                    .is_some_and(|pair| pair[0].is_number() && pair[1].is_number())
+            })
+        });
+    has_scalar || has_path
 }
 
 fn is_observation_only(args: &Value, structured: Option<&Value>) -> bool {
@@ -197,6 +208,16 @@ pub(crate) fn map_desktop_args(args: &mut Value) -> Option<DesktopRead> {
             for coord_key in keys {
                 if let Some(value) = args.get(coord_key).and_then(Value::as_f64) {
                     args[coord_key] = json!(value * factor);
+                }
+            }
+        }
+        if let Some(path) = args.get_mut("path").and_then(Value::as_array_mut) {
+            for point in path.iter_mut() {
+                let Some(pair) = point.as_array().filter(|pair| pair.len() == 2) else {
+                    continue;
+                };
+                if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                    *point = json!([x * fx, y * fy]);
                 }
             }
         }
@@ -503,6 +524,14 @@ mod tests {
             "from_x": 10, "from_y": 20, "to_x": 30, "to_y": 40});
         let _ = map_desktop_args(&mut drag);
         assert_eq!(drag["to_y"].as_f64(), Some(80.0));
+
+        let mut drag_path = json!({"_session_id": "cap-test-a", "scope": "desktop",
+            "path": [[10, 20], [15, 25], [30, 40]]});
+        assert_eq!(map_desktop_args(&mut drag_path), Some(DesktopRead::Mapped));
+        assert_eq!(
+            drag_path["path"],
+            json!([[20.0, 40.0], [30.0, 50.0], [60.0, 80.0]])
+        );
 
         // Window pixels, capture-bound pixels, and other sessions are untouched.
         let mut window = json!({"_session_id": "cap-test-a", "x": 100, "y": 50});

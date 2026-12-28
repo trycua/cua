@@ -214,14 +214,36 @@ pub fn invalid_pointer_arguments(tool: &str, detail: &str) -> ToolResult {
     }))
 }
 
-/// A press at the input's point, held until `to`.
+/// Maximum number of waypoints accepted by `drag.path`.
+pub const MAX_DRAG_WAYPOINTS: usize = 400;
+
+/// A press at the first waypoint, held continuously through every waypoint to
+/// the last. `waypoints` always holds at least two finite points.
 #[derive(Clone)]
 pub struct Drag {
-    pub to: (f64, f64),
+    pub waypoints: Vec<(f64, f64)>,
     pub button: String,
     pub modifiers: Vec<String>,
     pub duration_ms: u64,
     pub steps: usize,
+}
+
+impl Drag {
+    pub fn start(&self) -> (f64, f64) {
+        self.waypoints.first().copied().unwrap_or_default()
+    }
+
+    pub fn end(&self) -> (f64, f64) {
+        self.waypoints.last().copied().unwrap_or_default()
+    }
+
+    /// Motion count actually dispatched along the path (at least one step per
+    /// segment so multi-point paths visit every waypoint).
+    pub fn effective_steps(&self) -> usize {
+        self.steps
+            .max(self.waypoints.len().saturating_sub(1))
+            .max(1)
+    }
 }
 
 /// The button a window-target press uses. Backends treat an unknown name as
@@ -255,10 +277,71 @@ fn drag_steps(args: &Value) -> usize {
     args.u64_or("steps", 20).clamp(1, 200) as usize
 }
 
+fn parse_drag_path(args: &Value) -> Result<Option<Vec<(f64, f64)>>, ToolResult> {
+    let Some(raw) = args.get("path").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let has_endpoints = ["from_x", "from_y", "to_x", "to_y"]
+        .into_iter()
+        .any(|key| args.get(key).is_some_and(|value| !value.is_null()));
+    if has_endpoints {
+        return Err(invalid_pointer_arguments(
+            "drag",
+            "pass either path or from_x/from_y/to_x/to_y, not both",
+        ));
+    }
+    let Some(items) = raw.as_array() else {
+        return Err(invalid_pointer_arguments(
+            "drag",
+            "path must be an array of [x, y] waypoint pairs",
+        ));
+    };
+    if items.len() < 2 {
+        return Err(invalid_pointer_arguments(
+            "drag",
+            "path requires at least 2 [x, y] waypoints",
+        ));
+    }
+    if items.len() > MAX_DRAG_WAYPOINTS {
+        return Err(invalid_pointer_arguments(
+            "drag",
+            &format!("path accepts at most {MAX_DRAG_WAYPOINTS} waypoints"),
+        ));
+    }
+    let mut points = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(pair) = item.as_array().filter(|pair| pair.len() == 2) else {
+            return Err(invalid_pointer_arguments(
+                "drag",
+                &format!("path[{idx}] must be a 2-element [x, y] array"),
+            ));
+        };
+        let x = pair[0].as_f64().filter(|value| value.is_finite());
+        let y = pair[1].as_f64().filter(|value| value.is_finite());
+        let Some((x, y)) = x.zip(y) else {
+            return Err(invalid_pointer_arguments(
+                "drag",
+                &format!("path[{idx}] coordinates must be finite numbers"),
+            ));
+        };
+        points.push((x, y));
+    }
+    Ok(Some(points))
+}
+
 impl<B: OsBackend> Input<B, Drag> {
     /// Both ends, scaled from the caller's pixels.
     pub fn ends(&self, ratio: f64) -> [(f64, f64); 2] {
-        scale_points([self.point.unwrap_or_default(), self.action.to], ratio)
+        scale_points([self.action.start(), self.action.end()], ratio)
+    }
+
+    /// All ordered waypoints, scaled from the caller's pixels.
+    pub fn waypoints(&self, ratio: f64) -> Vec<(f64, f64)> {
+        self.action
+            .waypoints
+            .iter()
+            .map(|&(x, y)| (x * ratio, y * ratio))
+            .collect()
     }
 
     pub(super) fn drag(os: &B, args: &Value) -> Result<Self, ToolResult> {
@@ -268,38 +351,74 @@ impl<B: OsBackend> Input<B, Drag> {
         let window_id = args.opt_u64("window_id");
         let steps = drag_steps(args);
         let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
-        let (pid, from, action) = if desktop {
-            let drag = parse_typed_projection::<DragInput>("drag", args)?;
-            let action = Drag {
-                to: (drag.to_x, drag.to_y),
-                button: drag.button.unwrap_or(ClickButton::Left).as_str().to_owned(),
-                modifiers: drag.modifier.unwrap_or_default(),
-                duration_ms,
-                steps,
-            };
-            (0, (drag.from_x, drag.from_y), action)
+        let path_points = parse_drag_path(args)?;
+        let (pid, waypoints, button, modifiers) = if desktop {
+            if let Some(waypoints) = path_points {
+                if let Some(mods) = args.get("modifier").filter(|value| !value.is_null()) {
+                    let valid = mods
+                        .as_array()
+                        .is_some_and(|list| list.iter().all(Value::is_string));
+                    if !valid {
+                        return Err(invalid_pointer_arguments(
+                            "drag",
+                            "modifier must be an array of strings",
+                        ));
+                    }
+                }
+                (
+                    0,
+                    waypoints,
+                    mouse_button("drag", args)?,
+                    args.str_array("modifier"),
+                )
+            } else {
+                let drag = parse_typed_projection::<DragInput>("drag", args)?;
+                (
+                    0,
+                    vec![(drag.from_x, drag.from_y), (drag.to_x, drag.to_y)],
+                    drag.button.unwrap_or(ClickButton::Left).as_str().to_owned(),
+                    drag.modifier.unwrap_or_default(),
+                )
+            }
         } else {
             let pid = target_pid(os, args, &call)?;
             if os.capabilities().drag_needs_window && window_id.is_none() {
                 return Err(ToolResult::error("drag requires window_id."));
             }
-            let coordinate = |name: &str| {
-                args.opt_f64(name).ok_or_else(|| {
-                    invalid_pointer_arguments(
-                        "drag",
-                        &format!("{name} is missing (from_x/from_y/to_x/to_y are all required)"),
-                    )
-                })
+            let waypoints = match path_points {
+                Some(waypoints) => waypoints,
+                None => {
+                    let coordinate = |name: &str| {
+                        args.opt_f64(name)
+                            .filter(|value| value.is_finite())
+                            .ok_or_else(|| {
+                                invalid_pointer_arguments(
+                                    "drag",
+                                    &format!(
+                                        "{name} is missing (from_x/from_y/to_x/to_y are all required, or pass path)"
+                                    ),
+                                )
+                            })
+                    };
+                    let from = (coordinate("from_x")?, coordinate("from_y")?);
+                    let to = (coordinate("to_x")?, coordinate("to_y")?);
+                    vec![from, to]
+                }
             };
-            let from = (coordinate("from_x")?, coordinate("from_y")?);
-            let action = Drag {
-                to: (coordinate("to_x")?, coordinate("to_y")?),
-                button: mouse_button("drag", args)?,
-                modifiers: args.str_array("modifier"),
-                duration_ms,
-                steps,
-            };
-            (pid, from, action)
+            (
+                pid,
+                waypoints,
+                mouse_button("drag", args)?,
+                args.str_array("modifier"),
+            )
+        };
+        let from = waypoints[0];
+        let action = Drag {
+            waypoints,
+            button,
+            modifiers,
+            duration_ms,
+            steps,
         };
         Ok(Self {
             call,

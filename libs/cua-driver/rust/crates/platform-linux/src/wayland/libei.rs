@@ -101,8 +101,7 @@ pub(super) enum Input {
     },
     Keys(Vec<KeyTransition>),
     Drag {
-        from: (f64, f64),
-        to: (f64, f64),
+        path: Vec<(f64, f64)>,
         steps: u32,
         duration_ms: u64,
         button: Button,
@@ -998,25 +997,30 @@ impl EisState {
                 device.frame(serial, self.event_time_us());
             }
             Input::Drag {
-                from: (from_x, from_y),
-                to: (to_x, to_y),
+                path: waypoints,
                 steps,
                 duration_ms,
                 button,
-                ..
             } => {
-                let (device, ptr_abs) = self.absolute_pointer(*from_x, *from_y)?;
+                anyhow::ensure!(
+                    waypoints.len() >= 2,
+                    "libei drag requires at least 2 waypoints"
+                );
+                let (from_x, from_y) = waypoints[0];
+                let (device, ptr_abs) = self.absolute_pointer(from_x, from_y)?;
                 let serial = self.last_serial;
                 let btn = require_device_interface::<reis::ei::Button>(&self.devices, &device)?;
-                // A single EIS emulation session can't span devices: the end
-                // must lie in a region of the device the start resolved to.
+                // A single EIS emulation session can't span devices: every
+                // waypoint must lie in a region of the device the start resolved to.
                 let regions = self
                     .devices
                     .get(&device)
                     .map(|d| d.regions.as_slice())
                     .unwrap_or_default();
-                route_absolute([((), regions)], *to_x, *to_y)?;
-                let (from_rx, from_ry) = (*from_x as f32, *from_y as f32);
+                for &(wx, wy) in &waypoints[1..] {
+                    route_absolute([((), regions)], wx, wy)?;
+                }
+                let (from_rx, from_ry) = (from_x as f32, from_y as f32);
 
                 req.admit(|| {
                     ptr_abs.motion_absolute(from_rx, from_ry);
@@ -1029,7 +1033,7 @@ impl EisState {
                 // the worker loop, so a huge step count would block EIS event
                 // processing (incl. Ping) and balloon the unflushed request queue.
                 let steps = (*steps).clamp(1, 500) as usize;
-                let path = DragPath::new((*from_x, *from_y), (*to_x, *to_y), steps);
+                let path = DragPath::through(waypoints.clone(), steps);
                 let delay = path.pause(Duration::from_millis((*duration_ms).min(10_000)));
                 let moving = path.points().try_for_each(|(x, y)| {
                     req.admit(|| {
@@ -2172,8 +2176,7 @@ mod tests {
     fn drag_across_regions_of_one_device_holds_button_over_unchanged_endpoints() {
         let (result, events) = record(|| {
             Input::Drag {
-                from: (0.0, 0.0),
-                to: (6237.0, 1014.0),
+                path: vec![(0.0, 0.0), (6237.0, 1014.0)],
                 steps: 4,
                 duration_ms: 0,
                 button: Button::Left,
@@ -2189,11 +2192,34 @@ mod tests {
     }
 
     #[test]
+    fn multipoint_drag_visits_interior_waypoints_with_single_press_and_release() {
+        let (result, events) = record(|| {
+            Input::Drag {
+                path: vec![(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)],
+                steps: 2,
+                duration_ms: 0,
+                button: Button::Left,
+            }
+            .send(Request::default())
+        });
+        result.unwrap();
+        assert_eq!(
+            events,
+            vec![
+                motion("wide", 0.0, 0.0),
+                Emitted::Button(LEFT, true),
+                motion("wide", 100.0, 0.0),
+                motion("wide", 100.0, 100.0),
+                Emitted::Button(LEFT, false),
+            ]
+        );
+    }
+
+    #[test]
     fn drag_endpoint_outside_selected_device_fails_before_any_event() {
         let (result, events) = record(|| {
             Input::Drag {
-                from: (100.0, 100.0),
-                to: (11_000.0, 100.0),
+                path: vec![(100.0, 100.0), (11_000.0, 100.0)],
                 steps: 4,
                 duration_ms: 0,
                 button: Button::Left,
@@ -2214,8 +2240,7 @@ mod tests {
                 click(8000.0, 100.0, Button::Left),
                 move_absolute(8000.0, 100.0),
                 Input::Drag {
-                    from: (8000.0, 100.0),
-                    to: (100.0, 100.0),
+                    path: vec![(8000.0, 100.0), (100.0, 100.0)],
                     steps: 4,
                     duration_ms: 0,
                     button: Button::Left,

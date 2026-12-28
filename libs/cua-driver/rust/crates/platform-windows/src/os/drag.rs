@@ -24,8 +24,8 @@ use std::future::Future;
 
 pub(crate) struct Aim {
     target: Target,
-    /// Both ends on the screen.
-    ends: [(i32, i32); 2],
+    /// Ordered waypoints on the screen (always at least 2).
+    waypoints: Vec<(i32, i32)>,
     /// Whether the window reads a posted stroke.
     posted: bool,
 }
@@ -35,11 +35,21 @@ impl Perform<Drag> for Native {
     type Aim = Aim;
 
     async fn on_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
-        let [from, to] = input.ends(1.0).map(|(x, y)| (x as i32, y as i32));
+        let waypoints: Vec<(i32, i32)> = input
+            .waypoints(1.0)
+            .into_iter()
+            .map(|(x, y)| (x as i32, y as i32))
+            .collect();
+        let from = waypoints[0];
         let hwnd = mouse::window_root_at_point(from.0, from.1)?;
-        let [start, end] = [from, to].map(|(x, y)| (f64::from(x), f64::from(y)));
-        let path = DragPath::new(start, end, input.action.steps);
-        let follow = self.trail(&input, [from, to]);
+        let path = DragPath::through(
+            waypoints
+                .iter()
+                .map(|&(x, y)| (f64::from(x), f64::from(y)))
+                .collect(),
+            input.action.steps,
+        );
+        let follow = self.trail(&input, &path);
         let drag = input.action;
         let stroke = blocking(move || mouse::drag_desktop(hwnd, &path, &drag));
         tokio::join!(stroke, follow).0??;
@@ -56,12 +66,14 @@ impl Perform<Drag> for Native {
         let ratio = self.screenshot_scale(input, input.window_id)?;
         let target = Target::of(input).await?;
         let hwnd = target.hwnd;
-        let ends = input
-            .ends(ratio)
-            .map(|(x, y)| bitmap_to_screen(hwnd, x as i32, y as i32));
+        let waypoints: Vec<(i32, i32)> = input
+            .waypoints(ratio)
+            .into_iter()
+            .map(|(x, y)| bitmap_to_screen(hwnd, x as i32, y as i32))
+            .collect();
         let mut aim = Aim {
             target,
-            ends,
+            waypoints,
             posted: true,
         };
         if !background {
@@ -81,7 +93,7 @@ impl Perform<Drag> for Native {
         // A caption/border drag is handled by the OS's interactive move/resize
         // modal loop, which only real pointer input can drive: the posted
         // WM_MOUSEMOVE stream would be discarded.
-        let (x, y) = ends[0];
+        let (x, y) = aim.waypoints[0];
         let hit = spawn_blocking(move || mouse::non_client_move_resize_hit(hwnd, x, y));
         if let Some(region) = hit.await.ok().flatten() {
             return Err(Refusal::background(format!(
@@ -95,7 +107,7 @@ impl Perform<Drag> for Native {
     async fn show(&self, act: &Aimed<Self, Drag>) {
         self.pin(&act.input.call, act.aim.target.hwnd);
         if act.input.call.delivery.is_background() {
-            self.glide(&act.input.call, act.aim.ends[0]);
+            self.glide(&act.input.call, act.aim.waypoints[0]);
         }
     }
 
@@ -106,16 +118,20 @@ impl Perform<Drag> for Native {
 
 #[async_trait]
 impl Drags for Native {
-    fn drag_ends(&self, act: &Aimed<Self, Drag>) -> [(f64, f64); 2] {
-        act.aim.ends.map(|(x, y)| (x.into(), y.into()))
+    fn drag_waypoints(&self, act: &Aimed<Self, Drag>) -> Vec<(f64, f64)> {
+        act.aim
+            .waypoints
+            .iter()
+            .map(|&(x, y)| (x.into(), y.into()))
+            .collect()
     }
 
     fn follow(
         &self,
         act: &Aimed<Self, Drag>,
-        _path: DragPath,
+        path: DragPath,
     ) -> impl Future<Output = ()> + Send + 'static {
-        self.trail(&act.input, act.aim.ends)
+        self.trail(&act.input, &path)
     }
 
     async fn bg_drag(
@@ -125,10 +141,10 @@ impl Drags for Native {
     ) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
         aim.target.refuse_blocked()?;
-        self.pulse(&input.call, aim.ends[0]);
-        let follow = self.trail(&input, aim.ends);
+        self.pulse(&input.call, aim.waypoints[0]);
+        let follow = self.trail(&input, path);
         let (hwnd, posted) = (aim.target.hwnd, aim.posted);
-        let (drag, path) = (input.action, *path);
+        let (drag, path) = (input.action, path.clone());
         let stroke = blocking(move || {
             if posted {
                 return mouse::post_drag(hwnd, &path, &drag);
@@ -144,7 +160,7 @@ impl Drags for Native {
             sent.map_err(delivery::undelivered)?;
         }
         let route = ActionTransport::WindowsTargetedInjection;
-        let (x, y) = aim.ends[0];
+        let (x, y) = aim.waypoints[0];
         Ok(DeliveryOutcome::sent(route, ActualDelivery::Unknown).at(x.into(), y.into()))
     }
 
@@ -157,7 +173,7 @@ impl Drags for Native {
         path: &DragPath,
     ) -> Result<DeliveryOutcome, Refusal> {
         mouse::drag(front, path, &act.input.action)?;
-        let (x, y) = act.aim.ends[0];
+        let (x, y) = act.aim.waypoints[0];
         Ok(in_front().at(x.into(), y.into()))
     }
 }
@@ -167,13 +183,13 @@ impl Native {
     fn trail(
         &self,
         input: &Input<Self, Drag>,
-        ends: [(i32, i32); 2],
+        path: &DragPath,
     ) -> impl Future<Output = ()> + Send + 'static {
         let cursors = self.state.cursor_registry.clone();
         let cursor = cursor_key(&input.call);
-        let [from, to] = ends.map(|(x, y)| (x.into(), y.into()));
-        let (ms, steps) = (input.action.duration_ms, input.action.steps);
-        async move { cursors.drag(&cursor, from, to, ms, steps).await }
+        let path = path.clone();
+        let ms = input.action.duration_ms;
+        async move { cursors.drag_path(&cursor, &path, ms).await }
     }
 }
 

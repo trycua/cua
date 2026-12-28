@@ -2709,9 +2709,13 @@ pub fn send_virtual_pointer_drag(
         let probe = probe_after_sync(display)?;
         let retargeted_to = check_point(&probe, drag.target_window, start.0, start.1)?;
         let (ids, device) = pool.pointer_for(req, display, cursor_id)?;
-        let path = Polyline::new(&drag.path)?;
-        let steps = drag.steps.max(1);
-        let step_delay = Duration::from_millis(drag.duration_ms / steps as u64);
+        let exact: Vec<(f64, f64)> = drag
+            .path
+            .iter()
+            .map(|&(x, y)| (f64::from(x), f64::from(y)))
+            .collect();
+        let path = DragPath::through(exact, drag.steps);
+        let step_delay = path.pause(Duration::from_millis(drag.duration_ms));
         thaw_device(display, ids.pointer_id);
         warp_master_pointer(req, display, ids, start.0, start.1)?;
         let before = PointerObservation::read(display, &probe, Some(drag.target_window), end);
@@ -2721,9 +2725,8 @@ pub fn send_virtual_pointer_drag(
             // before the first motion.
             req.pause(Duration::from_millis(40));
             let (mut last_x, mut last_y) = start;
-            for step in 1..=steps {
-                let t = step as f64 / steps as f64;
-                let (ix, iy) = path.pixel(t);
+            for (x, y) in path.points() {
+                let (ix, iy) = (x.round() as i32, y.round() as i32);
                 let (dx, dy) = (ix - last_x, iy - last_y);
                 if dx != 0 || dy != 0 {
                     emit_relative_motion(req, device, dx, dy)?;
@@ -2737,7 +2740,9 @@ pub fn send_virtual_pointer_drag(
                 }
                 last_x = ix;
                 last_y = iy;
-                req.pause(step_delay);
+                if !step_delay.is_zero() {
+                    req.pause(step_delay);
+                }
             }
             // Relative motion accumulates libinput rounding; pin the release
             // to the exact end point before letting go.
@@ -4219,9 +4224,21 @@ pub fn send_drag_xtest_desktop_with_modifiers(
     steps: usize,
     modifiers: &[&str],
 ) -> Result<()> {
-    use x11rb::protocol::xtest::ConnectionExt as _;
     let end = (f64::from(to_x), f64::from(to_y));
     let path = DragPath::new((f64::from(from_x), f64::from(from_y)), end, steps);
+    send_drag_path_xtest_desktop_with_modifiers(req, &path, button, duration_ms, modifiers)
+}
+
+pub fn send_drag_path_xtest_desktop_with_modifiers(
+    req: Request<'_>,
+    path: &DragPath,
+    button: u8,
+    duration_ms: u64,
+    modifiers: &[&str],
+) -> Result<()> {
+    use x11rb::protocol::xtest::ConnectionExt as _;
+    let (from_x, from_y) = (path.start().0.round() as i32, path.start().1.round() as i32);
+    let (to_x, to_y) = (path.end().0.round() as i32, path.end().1.round() as i32);
     let delay = path.pause(Duration::from_millis(duration_ms));
     xtest_gesture(req, modifiers, (from_x, from_y), |delivered, root| {
         let conn = delivered.conn;

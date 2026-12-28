@@ -815,29 +815,29 @@ fn move_cursor_absolute_vptr(
 }
 
 /// Press-drag-release on a native Wayland toplevel. Emits one button press at
-/// `(from_x, from_y)`, then `steps` interpolated motion events along the
-/// straight segment to `(to_x, to_y)`, then a release. Coordinates are
-/// output-relative; window-local coords need the nested cua-compositor
-/// injection socket (`CUA_INJECT_SOCKET`).
+/// `points[0]`, then interpolated motion events through every waypoint to the
+/// last point, then a release. Coordinates are output-relative; window-local
+/// coords need the nested cua-compositor injection socket (`CUA_INJECT_SOCKET`).
 pub fn drag(
     req: Request<'_>,
     window_id: u64,
-    from: AimedPoint,
-    to: AimedPoint,
+    points: &[AimedPoint],
     steps: u32,
     duration_ms: u64,
     button: u8,
 ) -> anyhow::Result<()> {
     #[cfg(not(feature = "portal-input"))]
     let _ = duration_ms;
+    anyhow::ensure!(points.len() >= 2, "drag requires at least 2 waypoints");
     gate::bound(req, Some(window_id), |req| {
         with_libei_fallback(
-            || drag_vptr(req, Some(window_id), from, to, steps, button, None),
+            || drag_vptr(req, Some(window_id), points, steps, button, None),
             #[cfg(feature = "portal-input")]
             || {
                 libei::wait_pointer_ready()?;
                 activate_window_for_input(req, window_id)?;
-                libei_drag(req, from.point, to.point, steps, duration_ms, button)
+                let coords: Vec<(i32, i32)> = points.iter().map(|p| p.point).collect();
+                libei_drag(req, &coords, steps, duration_ms, button)
             },
         )
     })
@@ -847,20 +847,20 @@ pub fn drag(
 /// tools advertise.
 pub(super) const MAX_DRAG_STEPS: u32 = 200;
 
-/// A drag's motions after its press: up to [`MAX_DRAG_STEPS`] points, each
-/// aimed through `aim`, then the end again.
+/// A drag's motions after its press: points along `waypoints`, each aimed
+/// through `aim`, then the end again.
 fn drag_motions(
-    from: (i32, i32),
-    to: (i32, i32),
+    waypoints: &[(i32, i32)],
     steps: u32,
     aim: impl Fn(i32, i32) -> (u32, u32),
 ) -> Vec<(u32, u32)> {
     let exact = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
     let steps = steps.clamp(1, MAX_DRAG_STEPS) as usize;
-    let points = DragPath::new(exact(from), exact(to), steps).points();
-    points
+    let path = DragPath::through(waypoints.iter().copied().map(exact).collect(), steps);
+    let end = (path.end().0.round() as i32, path.end().1.round() as i32);
+    path.points()
         .map(|(x, y)| aim(x.round() as i32, y.round() as i32))
-        .chain([aim(to.0, to.1)])
+        .chain([aim(end.0, end.1)])
         .collect()
 }
 
@@ -868,27 +868,29 @@ fn drag_motions(
 fn drag_vptr(
     req: Request<'_>,
     window_id: Option<u64>,
-    from: AimedPoint,
-    to: AimedPoint,
+    points: &[AimedPoint],
     steps: u32,
     button: u8,
     desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(points.len() >= 2, "drag requires at least 2 waypoints");
     let mut sess = open_vptr_session_in(req, window_id, desktop)?;
     req.pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let btn = evdev_pointer_button(button);
     let (origin_x, origin_y) = (sess.origin_x, sess.origin_y);
     let clamp_xy = |x: i32, y: i32| pointer_abs(origin_x, origin_y, w, h, x, y);
-    let ((from_x, from_y), (to_x, to_y)) = (from.point, to.point);
+    let coords: Vec<(i32, i32)> = points.iter().map(|p| p.point).collect();
+    let (from_x, from_y) = coords[0];
+    let (to_x, to_y) = *coords.last().expect("at least 2 waypoints");
     let (fx, fy) = clamp_xy(from_x, from_y);
     let (tx, ty) = clamp_xy(to_x, to_y);
-    let gate = pointer_gate(req, window_id, desktop, &sess, &[from, to])?;
+    let gate = pointer_gate(req, window_id, desktop, &sess, points)?;
     sess.motion(req, fx, fy)?;
     req.pause(std::time::Duration::from_millis(15));
     gate::holds(gate.as_deref(), req)?;
     sess.press(req, btn)?;
-    let path = drag_motions((from_x, from_y), (to_x, to_y), steps, clamp_xy);
+    let path = drag_motions(&coords, steps, clamp_xy);
     held_motions(
         &mut sess,
         path.into_iter(),
@@ -991,8 +993,7 @@ impl DesktopPointerRoute {
         drag: DesktopDrag<'_>,
     ) -> Outcome<()> {
         let DesktopDrag {
-            from,
-            to,
+            path,
             steps,
             duration_ms,
             button,
@@ -1000,37 +1001,41 @@ impl DesktopPointerRoute {
         } = drag;
         let motions = steps as u32;
         let layout = || {
-            let from = space.input_layout(from.0, from.1)?;
-            anyhow::Ok((from, space.input_layout(to.0, to.1)?))
+            path.iter()
+                .map(|&(x, y)| space.input_layout(x, y))
+                .collect::<anyhow::Result<Vec<_>>>()
         };
         match self {
             DesktopPointerRoute::Injected => Outcome::when(is_inject_mode(), || {
                 let btn = evdev_pointer_button(button);
-                inject_drag_desktop(req, from, to, motions, duration_ms, btn)
+                inject_drag_desktop(req, path, motions, duration_ms, btn)
             }),
-            DesktopPointerRoute::VirtualPointer => at_layout(layout(), |(from, to)| {
-                let (from, to) = (from.into(), to.into());
-                drag_vptr(req, None, from, to, motions, button, Some(space))
+            DesktopPointerRoute::VirtualPointer => at_layout(layout(), |points| {
+                let aimed: Vec<AimedPoint> = points.into_iter().map(Into::into).collect();
+                drag_vptr(req, None, &aimed, motions, button, Some(space))
             }),
             #[cfg(feature = "portal-input")]
             DesktopPointerRoute::Libei => layout()
-                .and_then(|(from, to)| {
+                .and_then(|points| {
                     libei::wait_pointer_ready()?;
-                    libei_drag(req, from, to, motions, duration_ms, button)
+                    libei_drag(req, &points, motions, duration_ms, button)
                 })
                 .into(),
-            DesktopPointerRoute::X11 => crate::input::send_drag_xtest_desktop_with_modifiers(
-                req,
-                from.0,
-                from.1,
-                to.0,
-                to.1,
-                button,
-                duration_ms,
-                steps,
-                modifiers,
-            )
-            .into(),
+            DesktopPointerRoute::X11 => {
+                let exact: Vec<(f64, f64)> = path
+                    .iter()
+                    .map(|&(x, y)| (f64::from(x), f64::from(y)))
+                    .collect();
+                let drag_path = DragPath::through(exact, steps);
+                crate::input::send_drag_path_xtest_desktop_with_modifiers(
+                    req,
+                    &drag_path,
+                    button,
+                    duration_ms,
+                    modifiers,
+                )
+                .into()
+            }
         }
     }
 
@@ -1189,12 +1194,17 @@ pub(super) mod tests {
     fn a_drag_sends_at_most_the_advertised_steps_and_ends_on_its_endpoint() {
         // `steps` comes from the caller, after the button is already down.
         let aim = |x, y| (x as u32, y as u32);
-        let path = drag_motions((0, 0), (100, 50), u32::MAX, aim);
+        let path = drag_motions(&[(0, 0), (100, 50)], u32::MAX, aim);
         assert_eq!(path.len(), 201);
         assert_eq!(path[99], (50, 25));
         assert_eq!(path.last(), Some(&(100, 50)));
-        let path = drag_motions((0, 0), (10, 0), 0, aim);
+        let path = drag_motions(&[(0, 0), (10, 0)], 0, aim);
         assert_eq!(path, [(10, 0), (10, 0)]);
+        let corner = drag_motions(&[(0, 0), (100, 0), (100, 100)], 4, aim);
+        assert_eq!(
+            corner,
+            [(50, 0), (100, 0), (100, 50), (100, 100), (100, 100)]
+        );
     }
 
     #[test]

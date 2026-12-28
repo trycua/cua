@@ -389,7 +389,26 @@ pub fn map_args(
             Some((xk, yk, x, y))
         })
         .collect();
-    if present.is_empty() {
+    let path_points: Vec<(usize, f64, f64)> = if tool == "drag" {
+        args.get("path")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, item)| {
+                        let pair = item.as_array().filter(|pair| pair.len() == 2)?;
+                        let x = pair[0].as_f64()?;
+                        let y = pair[1].as_f64()?;
+                        Some((idx, x, y))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if present.is_empty() && path_points.is_empty() {
         // Element-token actions (no pixel coordinates) and calls missing one
         // axis leave coordinate validation to the tool itself.
         return Ok(());
@@ -418,14 +437,13 @@ pub fn map_args(
         ));
     }
 
-    let mut mapped = Vec::with_capacity(present.len());
-    for (xk, yk, x, y) in present {
+    let map_point = |label: &str, x: f64, y: f64| -> Result<(f64, f64), ToolResult> {
         let mut nx = x * scale_x;
         let mut ny = y * scale_y;
         if !nx.is_finite() || !ny.is_finite() {
             return Err(invalid_arguments(
                 tool,
-                format!("mapped coordinate ({xk}, {yk}) is not finite"),
+                format!("mapped coordinate {label} is not finite"),
             ));
         }
         // `CaptureService::admit_action` requires strict `< encoded_dimensions`.
@@ -440,12 +458,28 @@ pub fn map_args(
                 ny = target_h.next_down();
             }
         }
+        Ok((nx, ny))
+    };
+
+    let mut mapped = Vec::with_capacity(present.len());
+    for (xk, yk, x, y) in present {
+        let (nx, ny) = map_point(&format!("({xk}, {yk})"), x, y)?;
         mapped.push((xk, yk, nx, ny));
+    }
+    let mut mapped_path = Vec::with_capacity(path_points.len());
+    for (idx, x, y) in path_points {
+        let (nx, ny) = map_point(&format!("path[{idx}]"), x, y)?;
+        mapped_path.push((idx, nx, ny));
     }
 
     for (xk, yk, nx, ny) in mapped {
         args[xk] = json!(nx);
         args[yk] = json!(ny);
+    }
+    if let Some(path) = args.get_mut("path").and_then(Value::as_array_mut) {
+        for (idx, nx, ny) in mapped_path {
+            path[idx] = json!([nx, ny]);
+        }
     }
     Ok(())
 }
@@ -1284,6 +1318,29 @@ mod tests {
         approx(drag["from_y"].as_f64().unwrap(), 60.0);
         approx(drag["to_x"].as_f64().unwrap(), 400.0);
         approx(drag["to_y"].as_f64().unwrap(), 300.0);
+
+        // drag with a multi-point path scales every waypoint.
+        let mut drag_path = json!({
+            "_session_id": sid, "pid": 11, "window_id": 22,
+            "path": [[50.0, 30.0], [100.0, 90.0], [200.0, 150.0]],
+        });
+        map_args(
+            "drag",
+            &mut drag_path,
+            &captures,
+            CoordinateSpace {
+                width: 500.0,
+                height: 300.0,
+            },
+        )
+        .unwrap();
+        let pts = drag_path["path"].as_array().unwrap();
+        approx(pts[0][0].as_f64().unwrap(), 100.0);
+        approx(pts[0][1].as_f64().unwrap(), 60.0);
+        approx(pts[1][0].as_f64().unwrap(), 200.0);
+        approx(pts[1][1].as_f64().unwrap(), 180.0);
+        approx(pts[2][0].as_f64().unwrap(), 400.0);
+        approx(pts[2][1].as_f64().unwrap(), 300.0);
 
         // Element-token call with coordinate_space strips it and succeeds.
         let mut token_click = json!({

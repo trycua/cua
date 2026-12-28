@@ -14,6 +14,7 @@ import {
   canConfirm,
   requiresCuaApp,
   classifyBrowserDrop,
+  defineTeleportElements,
   entryFromCore,
   idleWindowDrop,
   initialState,
@@ -322,6 +323,134 @@ test("the rendered picker escapes names and disables unsupported apps", () => {
   assert.match(html, /&lt;img onerror=1&gt;/)
   assert.match(html, /Teleport an app to A&amp;B/)
   assert.match(html, /data-id="x"[^>]*disabled/)
+})
+
+// -- <cua-teleport-picker> ---------------------------------------------------
+
+/** Just enough DOM to run the element: its shadow root records the markup and
+ * delivers events to the listeners the element registered. */
+class FakeElement extends EventTarget {
+  isConnected = false
+  shadowRoot = null
+  attributes = {}
+  getAttribute(name) {
+    return this.attributes[name] ?? null
+  }
+  attachShadow() {
+    const listeners = {}
+    this.shadowRoot = {
+      innerHTML: "",
+      activeElement: null,
+      querySelector: () => null,
+      addEventListener: (type, fn) => (listeners[type] = fn),
+      fire: (type, target) => listeners[type]({ target }),
+    }
+    return this.shadowRoot
+  }
+}
+
+/** The control rendered with this `data-act`, as { checked, disabled }, or null. */
+function control(el, act) {
+  const tag = el.shadowRoot.innerHTML.match(new RegExp(`<(?:input|button)[^>]*data-act="${act}"[^>]*>`))?.[0]
+  return tag ? { checked: / checked/.test(tag), disabled: / disabled/.test(tag) } : null
+}
+
+/** Uses a rendered, enabled control the way a person would. */
+function press(el, act, checked) {
+  const found = control(el, act)
+  assert.ok(found, `${act} is rendered`)
+  if (found.disabled) return
+  const target = { dataset: { act }, checked, closest: (sel) => (sel === "[data-act]" ? target : null) }
+  el.shadowRoot.fire(checked === undefined ? "click" : "change", target)
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+/** The picker element, opened on the consent screen for `plan`. */
+async function pickerAtConsent(t, plan, spaceName = "Dev") {
+  const before = globalThis.HTMLElement
+  globalThis.HTMLElement = FakeElement
+  t.after(() => {
+    if (before === undefined) delete globalThis.HTMLElement
+    else globalThis.HTMLElement = before
+  })
+  const defined = new Map()
+  defineTeleportElements({ get: (name) => defined.get(name), define: (name, cls) => defined.set(name, cls) })
+  const runs = []
+  const el = new (defined.get("cua-teleport-picker"))()
+  el.attributes["space-name"] = spaceName
+  el.preselect = { entry: vscode }
+  el.host = {
+    catalog: async () => catalog,
+    plan: async () => planFromCore({ ...corePlan, ...plan }),
+    run: async (_plan, consent) => {
+      runs.push(consent)
+      return { appId: "vscode", installed: ["vscode"], sent: [], imported: [], skipped: [], launched: true }
+    },
+  }
+  el.isConnected = true
+  el.connectedCallback()
+  await settle()
+  press(el, "plan")
+  await settle()
+  assert.equal(el.controller.state.step, "consent")
+  return { el, runs }
+}
+
+test("the picker element asks before sending through a relay that is not end-to-end encrypted", async (t) => {
+  const { el, runs } = await pickerAtConsent(t, { relay_unsealed: true }, "<b>Old</b>")
+  assert.match(el.shadowRoot.innerHTML, /&lt;b&gt;Old&lt;\/b&gt; is too old for end-to-end encryption/)
+  assert.ok(!el.shadowRoot.innerHTML.includes("<b>Old"))
+  assert.deepEqual(control(el, "ack-relay"), { checked: false, disabled: false })
+  assert.equal(control(el, "ack"), null)
+
+  // Unchecked: the button is disabled, and confirming anyway sends nothing.
+  assert.equal(control(el, "confirm").disabled, true)
+  await el.controller.confirm()
+  assert.equal(el.controller.state.step, "consent")
+  assert.deepEqual(runs, [])
+
+  // Unchecking takes the consent back.
+  press(el, "ack-relay", true)
+  assert.equal(control(el, "ack-relay").checked, true)
+  assert.equal(control(el, "confirm").disabled, false)
+  press(el, "ack-relay", false)
+  assert.equal(control(el, "ack-relay").checked, false)
+  assert.equal(control(el, "confirm").disabled, true)
+
+  press(el, "ack-relay", true)
+  press(el, "confirm")
+  await settle()
+  assert.equal(el.controller.state.step, "done")
+  assert.deepEqual(runs, [
+    { approved: true, acknowledgeSensitive: false, saveToKeyvault: false, acknowledgeRelayPlaintext: true },
+  ])
+})
+
+test("the picker element needs each acknowledgement on its own when a plan has both", async (t) => {
+  const { el, runs } = await pickerAtConsent(t, { relay_unsealed: true, sensitive: true })
+  press(el, "ack", true)
+  assert.equal(control(el, "ack-relay").checked, false)
+  assert.equal(control(el, "confirm").disabled, true)
+  press(el, "ack-relay", true)
+  press(el, "ack", false)
+  assert.equal(control(el, "confirm").disabled, true)
+  press(el, "ack", true)
+  press(el, "confirm")
+  await settle()
+  assert.equal(el.controller.state.step, "done")
+  assert.equal(runs[0].acknowledgeSensitive, true)
+  assert.equal(runs[0].acknowledgeRelayPlaintext, true)
+})
+
+test("the picker element shows no relay warning for a sealed connection", async (t) => {
+  const { el, runs } = await pickerAtConsent(t, { relay_unsealed: false })
+  assert.equal(control(el, "ack-relay"), null)
+  assert.doesNotMatch(el.shadowRoot.innerHTML, /end-to-end encryption/)
+  press(el, "confirm")
+  await settle()
+  assert.equal(el.controller.state.step, "done")
+  assert.equal(runs[0].acknowledgeRelayPlaintext, false)
 })
 
 // -- the one drop zone -------------------------------------------------------

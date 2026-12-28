@@ -540,15 +540,15 @@ impl Spaces {
             None | Some("") => None,
             Some(p) => {
                 let id = self.resolve(p)?.to_string();
-                if self.inner.registry.get(&id)?.is_none()
-                    && self.inner.registry.meta(&id).is_none()
-                {
+                // An unreadable record is an error: taken for a parent with no
+                // rules, it would give the child open internet.
+                let meta = self.inner.registry.try_meta(&id)?;
+                if meta.is_none() && self.inner.registry.get(&id)?.is_none() {
                     return Err(Error::NotFound(format!("parent {p}")));
                 }
-                let meta = self.inner.registry.meta(&id);
                 // Not deeper than its tree allows.
                 let root_meta = match meta.as_ref().and_then(|m| m.root.clone()) {
-                    Some(r) => self.inner.registry.meta(&r),
+                    Some(r) => self.inner.registry.try_meta(&r)?,
                     None => meta.clone(),
                 };
                 crate::tree::child_depth(
@@ -570,7 +570,7 @@ impl Spaces {
                 let exit_root = self
                     .inner
                     .registry
-                    .meta(&exit)
+                    .try_meta(&exit)?
                     .and_then(|m| m.root)
                     .unwrap_or_else(|| exit.clone());
                 if exit_root != root {
@@ -856,6 +856,49 @@ impl Spaces {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_child_of_a_parent_with_unreadable_rules_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = Spaces::builder().home(home.path()).build();
+        let registry = spaces.registry();
+        registry
+            .update_meta("local:parent", |m| {
+                m.network = Some(NetworkSettings::none())
+            })
+            .unwrap();
+        let child = || crate::SpaceCreate {
+            parent: Some("local:parent".into()),
+            on: Some(cua_sandbox_core::placement::On::Local),
+            name: Some("child".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            spaces.create_network(&child()).unwrap().settings.preset,
+            NetworkPreset::None
+        );
+        // Registered too, so only its rules are in doubt.
+        registry
+            .upsert(
+                cua_proto::daemon::v1::Space {
+                    id: "local:parent".into(),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap();
+        for raw in ["", "{\"local:parent\": {\"netw"] {
+            std::fs::write(registry.meta_path(), raw).unwrap();
+            for e in [
+                spaces.create_network(&child()).err(),
+                spaces.create(child()).await.err(),
+            ] {
+                let e = e.expect("refused").to_string();
+                assert!(e.contains("is not a list of Space records"), "{raw:?}: {e}");
+            }
+            assert!(registry.get("local:child").unwrap().is_none());
+        }
+    }
 
     #[test]
     fn one_word_networks() {

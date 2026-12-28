@@ -55,15 +55,22 @@ Example:
     replay_batch = dataloader.sample_from_buffer(batch_size=32)
 """
 
+import logging
 import multiprocessing as mp
+import queue
 import random
+import re
+from collections import deque
 
 import numpy as np
 import torch
 
+logger = logging.getLogger(__name__)
 
-def print_debug(msg):
-    print(msg)
+# How often a blocking wait checks that the worker processes are still alive (seconds).
+WORKER_POLL_INTERVAL = 5.0
+
+DEFAULT_REPLAY_MAX_BYTES = 2 * 1024**3
 
 
 def collate_fn(data_list: list[dict]) -> dict:
@@ -180,51 +187,161 @@ def replace_vision_tags(input_string):
     return result, extracted_strings
 
 
+class _PackedText:
+    """An observation split into text and screenshots, sharing the screenshots."""
+
+    __slots__ = ("segments",)
+
+    def __init__(self, segments: tuple[str, ...]):
+        self.segments = segments
+
+    def unpack(self) -> str:
+        return "".join(self.segments)
+
+
+class _ScreenshotStore:
+    """Keeps one copy of each distinct screenshot and counts who uses it."""
+
+    _pattern = re.compile(r"(<\|vision_start\|>.*?<\|vision_end\|>)", flags=re.DOTALL)
+
+    def __init__(self):
+        self._images: dict[str, list] = {}  # screenshot -> [shared copy, use count]
+        self.bytes = 0  # text and distinct screenshots (all ASCII but some of the text)
+
+    def pack(self, text: str) -> _PackedText:
+        # With one capture group, split() puts the screenshots at the odd positions.
+        segments = self._pattern.split(text)
+        for i, segment in enumerate(segments):
+            if i % 2 == 0:
+                self.bytes += len(segment)
+                continue
+            entry = self._images.get(segment)
+            if entry is None:
+                entry = self._images[segment] = [segment, 0]
+                self.bytes += len(segment)
+            entry[1] += 1
+            segments[i] = entry[0]
+        return _PackedText(tuple(segments))
+
+    def release(self, packed: _PackedText) -> None:
+        for i, segment in enumerate(packed.segments):
+            if i % 2 == 0:
+                self.bytes -= len(segment)
+                continue
+            entry = self._images[segment]
+            entry[1] -= 1
+            if entry[1] == 0:
+                del self._images[segment]
+                self.bytes -= len(segment)
+
+
 class ReplayBuffer:
 
-    def __init__(self, capacity=10000, gamma=1.0, only_keep_outcome=False, balance_thres=0.1):
+    def __init__(
+        self,
+        capacity=10000,
+        gamma=1.0,
+        only_keep_outcome=False,
+        balance_thres=0.1,
+        max_bytes=DEFAULT_REPLAY_MAX_BYTES,
+    ):
         """
         Initialize the replay buffer with improved episode handling
 
+        Consecutive steps show mostly the same screenshots, and each step carries them
+        twice (before and after the action). The buffer keeps each screenshot once.
+
         Args:
-            capacity (int): Maximum capacity of the replay buffer
+            capacity (int): Maximum number of experiences ready to sample
             gamma (float): Discount factor for reward calculation
             only_keep_outcome (bool): Whether to only keep the final step of episodes
+            max_bytes (int): Maximum size of the stored observations. The oldest
+                experiences are dropped first, then the oldest steps of the longest
+                ongoing episode.
         """
+        if capacity < 1 or max_bytes < 1:
+            raise ValueError("capacity and max_bytes must be at least 1")
         self.capacity = capacity
         self.gamma = gamma
         self.only_keep_outcome = only_keep_outcome
         self.balance_thres = balance_thres
+        self.max_bytes = max_bytes
 
-        # Main buffer for ready-to-sample experiences
-        self.ready_buffer = [None] * capacity
-        self.ready_position = 0
-        self.ready_count = 0
+        # Experiences ready to sample, oldest first. Observations are packed: read
+        # them through sample().
+        self.ready_buffer = deque()
 
         # Temporary storage for ongoing episodes
         self.episode_buffer = {}  # uid -> list of episode steps
 
+        self._store = _ScreenshotStore()
+        self._warned_full = False
+
+    @property
+    def stored_bytes(self) -> int:
+        """Size of the stored observations."""
+        return self._store.bytes
+
     def add(self, data):
         """
         Add data to the replay buffer
+
+        A step with an ``error`` ends its episode without a valid reward: the whole
+        episode is dropped.
 
         Args:
             data (tuple): A tuple of (worker_id, env_ret, meta_info)
         """
         worker_id, env_ret, meta_info = data
         uid = meta_info["uid"]
-        done = env_ret["done"]
 
-        # If this is the first step of an episode, initialize the episode buffer
-        if uid not in self.episode_buffer:
-            self.episode_buffer[uid] = []
+        if env_ret.get("error") is not None:
+            self.discard_episode(uid)
+            return
 
-        # Add the current step to the episode buffer
-        self.episode_buffer[uid].append(data)
+        env_ret = {
+            key: self._store.pack(val) if key in ("obs", "prev_obs") else val
+            for key, val in env_ret.items()
+        }
+        self.episode_buffer.setdefault(uid, []).append((worker_id, env_ret, meta_info))
+        self._enforce_max_bytes()
 
         # If episode is done, process it and add to ready buffer
-        if done:
+        if env_ret["done"]:
             self._process_episode(uid)
+
+    def discard_episode(self, uid):
+        """Drop the steps of an ongoing episode."""
+        for data in self.episode_buffer.pop(uid, []):
+            self._release(data)
+
+    def discard_unfinished(self, worker_id):
+        """Drop the ongoing episodes of a worker that has started a new one."""
+        for uid, episode in list(self.episode_buffer.items()):
+            if episode and episode[0][0] == worker_id:
+                self.discard_episode(uid)
+
+    def _release(self, data):
+        for val in data[1].values():
+            if isinstance(val, _PackedText):
+                self._store.release(val)
+
+    def _enforce_max_bytes(self):
+        while self._store.bytes > self.max_bytes:
+            if self.ready_buffer:
+                self._release(self.ready_buffer.popleft())
+                continue
+            # Returns are computed from the end of an episode, so the steps that
+            # remain still get the right reward.
+            episode = max(self.episode_buffer.values(), key=len)
+            self._release(episode.pop(0))
+            if not self._warned_full:
+                self._warned_full = True
+                logger.warning(
+                    "Replay buffer full: dropping steps of ongoing episodes. Raise max_bytes "
+                    "(%d) or lower max_hist",
+                    self.max_bytes,
+                )
 
     def _process_episode(self, uid):
         """
@@ -234,65 +351,30 @@ class ReplayBuffer:
         Args:
             uid (str): Unique ID of the episode
         """
-        episode = self.episode_buffer[uid]
-        below, above = self.get_balance_stats()
-
-        # Calculate discounted returns for each step (G = r + gamma * G_next)
-        # First, get the immediate rewards for each step
-        rewards = [step[1]["reward"] for step in episode]
-
-        # Calculate discounted returns (working backwards)
-        discounted_returns = [0] * len(rewards)
-        discounted_returns[-1] = rewards[-1]  # Last step return is just its reward
-
-        # Calculate returns for all previous steps
-        for i in range(len(rewards) - 2, -1, -1):
-            discounted_returns[i] = rewards[i] + self.gamma * discounted_returns[i + 1]
+        episode = self.episode_buffer.pop(uid)
 
         # If only keeping outcome, just store the final step
         if self.only_keep_outcome:
-            # Only add the final step
-            self._add_to_ready_buffer(episode[-1])
-        else:
-            # Add all steps with properly calculated returns
-            for i in range(len(episode)):
-                # Copy the data to avoid modifying the original
-                worker_id, env_ret, meta_info = episode[i]
-                env_ret = env_ret.copy()  # Shallow copy is sufficient
+            for data in episode[:-1]:
+                self._release(data)
+            episode = episode[-1:]
 
-                # Set the discounted return
-                env_ret["reward"] = discounted_returns[i]
+        # Calculate discounted returns working backwards (G = r + gamma * G_next)
+        discounted_return = 0
+        for _, env_ret, _ in reversed(episode):
+            discounted_return = env_ret["reward"] + self.gamma * discounted_return
+            env_ret["reward"] = discounted_return
 
-                # Add to ready buffer
-                self._add_to_ready_buffer((worker_id, env_ret, meta_info))
-
-        # Clear the episode from temporary storage
-        del self.episode_buffer[uid]
-
-    def _add_to_ready_buffer(self, data):
-        """
-        Add a processed experience to the ready buffer
-
-        Args:
-            data (tuple): Processed experience data
-        """
-        # Replace the oldest item if buffer is full
-        self.ready_buffer[self.ready_position] = data
-
-        # Update position
-        self.ready_position = (self.ready_position + 1) % self.capacity
-
-        # Update count
-        self.ready_count = min(self.ready_count + 1, self.capacity)
+        for data in episode:
+            if len(self.ready_buffer) == self.capacity:
+                self._release(self.ready_buffer.popleft())
+            self.ready_buffer.append(data)
 
     def get_balance_stats(self):
         thres = self.balance_thres
         below = 0
         above = 0
-        for data in self.ready_buffer:
-            if data is None:
-                continue
-            _, env_ret, _ = data
+        for _, env_ret, _ in self.ready_buffer:
             env_ret = env_ret["reward"]
             if env_ret < thres:
                 below += 1
@@ -327,32 +409,32 @@ class ReplayBuffer:
         Returns:
             list: List of sampled experiences
         """
-        if self.ready_count == 0:
-            return []
-
-        valid_indices = [i for i in range(self.ready_count) if self.ready_buffer[i] is not None]
-
-        if len(valid_indices) < batch_size:
-            sampled_indices = random.sample(valid_indices, len(valid_indices))
-        else:
-            sampled_indices = random.sample(valid_indices, batch_size)
-
-        return [self.ready_buffer[i] for i in sampled_indices]
+        sampled = random.sample(self.ready_buffer, min(batch_size, len(self.ready_buffer)))
+        return [
+            (
+                worker_id,
+                {
+                    key: val.unpack() if isinstance(val, _PackedText) else val
+                    for key, val in env_ret.items()
+                },
+                meta_info,
+            )
+            for worker_id, env_ret, meta_info in sampled
+        ]
 
     def clear(self):
         """
         Clear both ready buffer and episode buffer
         """
-        self.ready_buffer = [None] * self.capacity
-        self.ready_position = 0
-        self.ready_count = 0
+        self.ready_buffer.clear()
         self.episode_buffer = {}
+        self._store = _ScreenshotStore()
 
     def __len__(self):
         """
         Return the number of valid experiences in the ready buffer
         """
-        return sum(1 for item in self.ready_buffer if item is not None)
+        return len(self.ready_buffer)
 
 
 def env_worker_process(
@@ -371,7 +453,17 @@ def env_worker_process(
         send_queue: Queue to send results to main process
         worker_id: ID of this worker
         env_class: Environment client class (e.g., CBEnvWorkerClient)
+
+    If the client raises, the process reports the error to the main process and ends.
     """
+    try:
+        _run_env_worker(env_config, recv_queue, send_queue, worker_id, env_class)
+    except Exception as e:
+        logger.exception("Env worker %s failed", worker_id)
+        send_queue.put((worker_id, {"worker_error": f"{type(e).__name__}: {e}"}, None))
+
+
+def _run_env_worker(env_config, recv_queue, send_queue, worker_id, env_class):
     # Create environment client with env_config dict
     env = env_class(env_config)
 
@@ -413,6 +505,7 @@ class MultiTurnDataloader:
         max_prompt_length=1024,
         max_response_length=1024,
         only_keep_outcome_in_replay=False,
+        replay_max_bytes=DEFAULT_REPLAY_MAX_BYTES,
     ):
         self.num_envs = len(env_configs)
         self._tokenizer = tokenizer
@@ -423,7 +516,10 @@ class MultiTurnDataloader:
             self.batch_size <= self.num_envs
         ), "Each env cannot run more than one step in a data batch."
         self.replay = ReplayBuffer(
-            replay_capacity, replay_reward_discount, only_keep_outcome_in_replay
+            replay_capacity,
+            replay_reward_discount,
+            only_keep_outcome_in_replay,
+            max_bytes=replay_max_bytes,
         )
         self._only_keep_outcome_in_replay = only_keep_outcome_in_replay
 
@@ -460,12 +556,10 @@ class MultiTurnDataloader:
     def __next__(self):
         self._gather_env_ret(first_block=False)
         ready_envs = [len(self._env_states[i]) > 0 for i in range(self.num_envs)]
-        print_debug(f"[DataLoader] Number of ready envs: {sum(ready_envs)}")
         while sum(ready_envs) < self.batch_size:
-            print_debug("[DataLoader] No ready envs, waiting for envs to return data...")
+            logger.debug("%d envs ready, waiting for more", sum(ready_envs))
             self._gather_env_ret()
             ready_envs = [len(self._env_states[i]) > 0 for i in range(self.num_envs)]
-            print_debug(f"[DataLoader] Number of ready envs: {sum(ready_envs)}")
         ids = self._make_indices(ready_envs, self.batch_size)
         batch = [self._env_states[i].pop(0) for i in ids]
         batch = self._preprocess_batch(batch, include_response=False, use_prev_obs=False)
@@ -610,23 +704,38 @@ class MultiTurnDataloader:
         return indices
 
     def _gather_env_ret(self, first_block=True):
+        """Take in all waiting env results, first waiting for one if ``first_block``."""
         if first_block:
-            item = self._env_ret_queue.get(block=True)
-            self._env_states[item[0]].append(item)
-            if not item[1]["is_init"]:
-                self.replay.add(item)
-            if item[1]["done"]:
-                self._running_reward = 0.99 * self._running_reward + 0.01 * item[1]["reward"]
+            self._handle_env_ret(self._wait_for_env_ret())
         while True:
             try:
                 item = self._env_ret_queue.get(block=False)
-                self._env_states[item[0]].append(item)
-                if not item[1]["is_init"]:
-                    self.replay.add(item)
-                if item[1]["done"]:
-                    self._running_reward = 0.99 * self._running_reward + 0.01 * item[1]["reward"]
-            except Exception:
+            except queue.Empty:
                 break
+            self._handle_env_ret(item)
+
+    def _wait_for_env_ret(self):
+        while True:
+            # Checked before the wait: what a dead worker sent last is still read.
+            dead = [wid for wid, worker in enumerate(self._workers) if not worker.is_alive()]
+            try:
+                return self._env_ret_queue.get(timeout=WORKER_POLL_INTERVAL)
+            except queue.Empty:
+                if dead:
+                    raise RuntimeError(f"Env worker processes {dead} died") from None
+
+    def _handle_env_ret(self, item):
+        wid, env_ret, _ = item
+        if "worker_error" in env_ret:
+            raise RuntimeError(f"Env worker {wid} failed: {env_ret['worker_error']}")
+        self._env_states[wid].append(item)
+        if env_ret["is_init"]:
+            # After a lost env the client starts a new episode without finishing the old.
+            self.replay.discard_unfinished(wid)
+            return
+        self.replay.add(item)
+        if env_ret["done"] and env_ret.get("error") is None:
+            self._running_reward = 0.99 * self._running_reward + 0.01 * env_ret["reward"]
 
     def async_step(self, batch_return):
         actions, meta_infos = self._process_batch_return(batch_return)
@@ -657,8 +766,6 @@ class MultiTurnDataloader:
     def calculate_outcome_reward(self):
         rwds = []
         for item in self.replay.ready_buffer:
-            if item is None:
-                continue
             wid, data, meta_info = item
             if data["done"]:
                 rwds.append(data["reward"])
@@ -675,8 +782,6 @@ class MultiTurnDataloader:
     def print_stats_in_replay_buffer(self):
         uid_counts = {}
         for item in self.replay.ready_buffer:
-            if item is None:
-                continue
             uid = item[2]["uid"]  # meta_info is the third element, access 'uid'
             if uid in uid_counts:
                 uid_counts[uid] += 1

@@ -8877,7 +8877,7 @@ pub fn element_bounds_ref(
             "niri element bounds need the window's frame size check; re-walk"
         ));
     }
-    let offset = window_to_screen_offset(pid, xid, None);
+    let (offset, x11_gtk) = window_to_screen_offset_with_x11_gtk(pid, xid, None);
     let on_gnome = exact_wayland_origin_required(xid);
     require_exact_origin(offset, xid, on_gnome)?;
     let coord = if offset.is_some() {
@@ -8933,6 +8933,19 @@ pub fn element_bounds_ref(
                     return Ok(bounds);
                 }
             }
+            let offset = if let Some(gtk) = x11_gtk {
+                match toplevel_of(conn, &acc).await {
+                    Some(toplevel) => {
+                        resolve_x11_frame_offset(&toplevel, gtk.geometry, gtk.extents, display)
+                            .await
+                            .map(|resolved| resolved.origin)
+                            .or(offset)
+                    }
+                    None => offset,
+                }
+            } else {
+                offset
+            };
             project_screen_extents(extents, offset.unwrap_or((0, 0)), None)
                 .ok_or_else(|| anyhow!("cached element reports no on-screen extents"))
         },
@@ -11893,7 +11906,7 @@ fn element_bounds_by_walk(
 ) -> Result<(i32, i32, u32, u32)> {
     // Synchronous X11 lookups stay on the caller's blocking thread, outside
     // the AT-SPI runtime.
-    let offset = window_to_screen_offset(pid, xid, None);
+    let (offset, x11_gtk) = window_to_screen_offset_with_x11_gtk(pid, xid, None);
     require_exact_origin(offset, xid, exact_wayland_origin_required(xid))?;
     let display = (!crate::wayland::is_wayland())
         .then(x11_display_size)
@@ -11916,6 +11929,22 @@ fn element_bounds_by_walk(
                 .unwrap_or((0, 0));
             let target = element.require(&visited)?;
             gnome_window_bound_element_async(pid, xid, target.frame_ordinal, scoped_frame).await?;
+            let offset = if let Some(gtk) = x11_gtk {
+                match unambiguous_top_level_frame(
+                    &visited,
+                    scoped_frame.or(Some(target.frame_ordinal)),
+                ) {
+                    Some(frame) => {
+                        resolve_x11_frame_offset(&frame.acc, gtk.geometry, gtk.extents, display)
+                            .await
+                            .map(|resolved| resolved.origin)
+                            .or(offset)
+                    }
+                    None => offset,
+                }
+            } else {
+                offset
+            };
             if !target.has_component {
                 return Err(anyhow!("the element exposes no Component interface"));
             }
@@ -12047,25 +12076,7 @@ fn x11_display_size() -> Option<(u32, u32)> {
     ))
 }
 
-/// Whether a `CoordType::Screen` answer can be used as is. GTK 4.6 (Ubuntu
-/// 22.04) reports correct Screen extents while its `CoordType::Window`
-/// extents are relative to the *outer* X11 window (shadow included), so the
-/// `_GTK_FRAME_EXTENTS` reconstruction lands (left, top) px too far; newer
-/// GTK4 instead collapses Screen extents to (0,0). Trust a Screen answer when
-/// it is neither that sentinel nor off the display.
-pub(crate) fn screen_extents_trusted(
-    raw: (i32, i32, i32, i32),
-    display: Option<(u32, u32)>,
-) -> bool {
-    let (x, y, w, h) = raw;
-    if !crate::snapshot_queries::plausible_raw_extents(raw) || (x == 0 && y == 0) {
-        return false;
-    }
-    match display {
-        Some((dw, dh)) => x < dw as i32 && y < dh as i32 && x + w > 0 && y + h > 0,
-        None => true,
-    }
-}
+pub(crate) use crate::atspi_bounds::screen_extents_trusted;
 
 /// Whether a `CoordType::Screen` answer may override the Window-relative
 /// reconstruction. GTK3 on native Wayland reports window-local values as
@@ -12109,12 +12120,12 @@ pub(crate) fn x11_window_origin(xid: u64) -> Option<(i32, i32)> {
     x11_window_geometry(xid).map(|(x, y, _, _)| (x, y))
 }
 
-pub(crate) fn x11_window_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
-    use x11rb::protocol::xproto::*;
-    use x11rb::rust_connection::RustConnection;
+fn query_x11_window_geometry(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+) -> Option<(i32, i32, i32, i32)> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
 
-    let window = u32::try_from(xid).ok()?;
-    let (conn, _) = RustConnection::connect(None).ok()?;
     let geom = conn.get_geometry(window).ok()?.reply().ok()?;
     let trans = conn
         .translate_coordinates(window, geom.root, 0, 0)
@@ -12122,11 +12133,17 @@ pub(crate) fn x11_window_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
         .reply()
         .ok()?;
     Some((
-        trans.dst_x as i32,
-        trans.dst_y as i32,
+        i32::from(trans.dst_x),
+        i32::from(trans.dst_y),
         i32::from(geom.width),
         i32::from(geom.height),
     ))
+}
+
+pub(crate) fn x11_window_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
+    let window = u32::try_from(xid).ok()?;
+    let (conn, _) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
+    query_x11_window_geometry(&conn, window)
 }
 
 fn x11_top_level_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
@@ -12151,21 +12168,25 @@ fn x11_top_level_geometry(xid: u64) -> Option<(i32, i32, i32, i32)> {
     ))
 }
 
-/// Read the GTK4 client-side-decoration shadow inset from the X11
-/// `_GTK_FRAME_EXTENTS` property (`CARDINAL[4]` = left, right, top, bottom).
-///
-/// A GTK4 window is an outer X11 window whose *visible content* starts `left`
-/// px in and `top` px down — the rest is the invisible CSD shadow. AT-SPI
-/// `CoordType::Window` coordinates are relative to that content origin, so
-/// reconstructing true screen coords needs this inset added to the X11 window
-/// origin. Returns `None` (treated as no inset, i.e. `(0,0)`) for non-GTK /
-/// server-side-decorated windows that don't set the property — which is also
-/// how we tell GTK4-CSD apart from everyone else.
-fn gtk_frame_extents(xid: u64) -> Option<(i32, i32)> {
-    use x11rb::protocol::xproto::*;
-    use x11rb::rust_connection::RustConnection;
+#[derive(Clone, Copy, Debug)]
+struct X11GtkWindow {
+    geometry: (i32, i32, i32, i32),
+    extents: GtkFrameExtents,
+}
 
-    let (conn, _) = RustConnection::connect(None).ok()?;
+/// Read the X11 `_GTK_FRAME_EXTENTS` property (`CARDINAL[4]` = left, right,
+/// top, bottom) for `window` over an existing X11 connection.
+///
+/// Chromium, Electron, Firefox, GTK3, and GTK4 all set this property when
+/// drawing client-side-decoration shadows; server-side-decorated and Qt
+/// windows generally omit it. Returns `None` when the atom or property is
+/// absent or malformed.
+fn read_gtk_frame_extents(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+) -> Option<GtkFrameExtents> {
+    use x11rb::protocol::xproto::*;
+
     // only_if_exists=true → atom is 0 when no client ever set the property.
     let atom = conn
         .intern_atom(true, b"_GTK_FRAME_EXTENTS")
@@ -12177,31 +12198,42 @@ fn gtk_frame_extents(xid: u64) -> Option<(i32, i32)> {
         return None;
     }
     let reply = conn
-        .get_property(
-            false,
-            u32::try_from(xid).ok()?,
-            atom,
-            AtomEnum::CARDINAL,
-            0,
-            4,
-        )
+        .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 4)
         .ok()?
         .reply()
         .ok()?;
     let vals: Vec<u32> = reply.value32()?.collect();
-    parse_gtk_frame_extents(&vals)
+    GtkFrameExtents::from_cardinals(&vals)
 }
 
-/// Parse a `_GTK_FRAME_EXTENTS` `CARDINAL[4]` (`[left, right, top, bottom]`) into
-/// the `(left, top)` shadow inset. `None` when fewer than 4 values (property
-/// absent or malformed). Split out from [`gtk_frame_extents`] so the index
-/// mapping (left = `[0]`, top = `[2]`, *not* `[1]`/`[3]`) is unit-tested without
-/// an X server.
+/// Read the outer X11 window geometry and `_GTK_FRAME_EXTENTS` in one X11
+/// connection, returning `None` immediately when `_GTK_FRAME_EXTENTS` is
+/// absent or malformed so non-CSD windows stay on the `CoordType::Screen` path
+/// without extra round trips.
+fn x11_window_with_gtk_extents(xid: u64) -> Option<X11GtkWindow> {
+    let window = u32::try_from(xid).ok()?;
+    let (conn, _) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
+    let extents = read_gtk_frame_extents(&conn, window)?;
+    let geometry = query_x11_window_geometry(&conn, window)?;
+    Some(X11GtkWindow { geometry, extents })
+}
+
+/// Read the outer X11 window geometry together with optional `_GTK_FRAME_EXTENTS`
+/// over a single X11 connection (for callers that still need the client origin
+/// when the property is absent).
+fn x11_window_geometry_and_gtk_extents(
+    xid: u64,
+) -> Option<((i32, i32, i32, i32), Option<GtkFrameExtents>)> {
+    let window = u32::try_from(xid).ok()?;
+    let (conn, _) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
+    let geometry = query_x11_window_geometry(&conn, window)?;
+    let extents = read_gtk_frame_extents(&conn, window);
+    Some((geometry, extents))
+}
+
+#[cfg(test)]
 fn parse_gtk_frame_extents(vals: &[u32]) -> Option<(i32, i32)> {
-    if vals.len() < 4 {
-        return None;
-    }
-    Some((vals[0] as i32, vals[2] as i32))
+    GtkFrameExtents::from_cardinals(vals).map(|extents| (extents.left, extents.top))
 }
 
 /// Additive screen-coordinate offset that turns an element's
@@ -12217,13 +12249,15 @@ fn parse_gtk_frame_extents(vals: &[u32]) -> Option<(i32, i32)> {
 /// #1564 / #1739) — `CoordType::Window` returns the distinct per-widget offsets
 /// instead.
 ///
-/// **Gated on `_GTK_FRAME_EXTENTS` presence**: only GTK toolkits set that
-/// property (for CSD), and only GTK's Screen extents are unreliable. Non-GTK
-/// toolkits (Qt, etc.) have no such property *and* report correct Screen
-/// extents, so we return `None` for them — callers keep the unchanged Screen
-/// path and the WINDOW reconstruction can never regress a toolkit that was
-/// already correct. Also returns `None` on native Wayland (clients may not
-/// query screen origins, by design) or when no X11 window resolves.
+/// **Gated on `_GTK_FRAME_EXTENTS` presence**: toolkits without this property
+/// (Qt, server-side-decorated windows) report correct Screen extents, so we
+/// return `None` for them and callers keep the unchanged Screen path. Note that
+/// Chromium, Firefox, GTK3, and GTK 4.6 also set `_GTK_FRAME_EXTENTS` while
+/// rooting `CoordType::Window` outside the shadow inset; callers with access to
+/// the top-level accessible frame use [`window_to_screen_offset_with_x11_gtk`]
+/// and [`resolve_x11_gtk_window_offset`] to avoid double-counting the shadow.
+/// Also returns `None` on native Wayland (when no compositor origin resolves)
+/// or when no X11 window resolves.
 fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i32, i32)> {
     if crate::wayland::is_wayland() {
         if crate::wayland::hyprland::is_session() {
@@ -12267,11 +12301,33 @@ fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i
         );
     }
     let win_xid = x11_bounds_window(pid, xid)?;
-    // `?` here is the GTK gate: no _GTK_FRAME_EXTENTS → non-GTK toolkit → keep
-    // the legacy Screen path (which those toolkits report correctly).
-    let (fl, ft) = gtk_frame_extents(win_xid)?;
-    let (ox, oy) = x11_window_origin(win_xid)?;
-    Some((ox + fl, oy + ft))
+    // `?` here is the CSD gate: no _GTK_FRAME_EXTENTS → keep the legacy Screen
+    // path (which non-CSD toolkits report correctly).
+    let gtk = x11_window_with_gtk_extents(win_xid)?;
+    gtk.extents.content_origin(gtk.geometry)
+}
+
+/// Blocking pre-flight offset lookup paired with X11 window geometry and
+/// `_GTK_FRAME_EXTENTS` when present. Async callers pass the paired
+/// [`X11GtkWindow`] to [`resolve_x11_gtk_window_offset`] so Chromium, Firefox,
+/// GTK3, and GTK 4.6 do not double-count `_GTK_FRAME_EXTENTS`, without opening
+/// a second X11 connection. Returns `None` for the paired metadata on Wayland,
+/// when `_GTK_FRAME_EXTENTS` is absent, or when `content_origin` overflows.
+fn window_to_screen_offset_with_x11_gtk(
+    pid: u32,
+    xid: u64,
+    title: Option<&str>,
+) -> (Option<(i32, i32)>, Option<X11GtkWindow>) {
+    if crate::wayland::is_wayland() {
+        return (window_to_screen_offset(pid, xid, title), None);
+    }
+    let Some(gtk) = x11_bounds_window(pid, xid).and_then(x11_window_with_gtk_extents) else {
+        return (None, None);
+    };
+    match gtk.extents.content_origin(gtk.geometry) {
+        Some(origin) => (Some(origin), Some(gtk)),
+        None => (None, None),
+    }
 }
 
 /// Resolve a native Wayland window origin from compositor-owned metadata.
@@ -12510,7 +12566,8 @@ fn screen_extent_rebase(
 
 use crate::atspi_bounds::{
     collapsed_x11_window_origin, is_collapsed_screen_origin, rebase_renderer_window_offset,
-    resolve_collapsed_x11_screen_extents, X11WindowFallback,
+    resolve_collapsed_x11_screen_extents, resolve_x11_gtk_window_offset,
+    resolve_x11_hit_window_coords, GtkFrameExtents, X11WindowFallback, X11WindowOffset,
 };
 
 fn top_level_component_node<'a, 'b>(
@@ -12525,6 +12582,43 @@ fn top_level_component_node<'a, 'b>(
                 "frame" | "window" | "dialog" | "alert" | "file chooser"
             )
     })
+}
+
+/// Top-level accessible frame that unambiguously belongs to `scoped_frame` (or
+/// the sole top-level frame when unscoped). Avoids reading a sibling window's
+/// `Screen`/`Window` extents in a multi-window process when scope is unknown.
+fn unambiguous_top_level_frame<'a, 'b>(
+    visited: &'a [Visited<'b>],
+    scoped_frame: Option<usize>,
+) -> Option<&'a Visited<'b>> {
+    if let Some(scope) = scoped_frame {
+        return scoped_toplevel(visited, Some(scope))
+            .or_else(|| top_level_component_node(visited, Some(scope)));
+    }
+    let mut frames = visited.iter().filter(|node| {
+        node.depth == 0
+            && node.has_component
+            && matches!(
+                node.role.to_ascii_lowercase().as_str(),
+                "frame" | "window" | "dialog" | "alert" | "file chooser"
+            )
+    });
+    let first = frames.next()?;
+    frames.next().is_none().then_some(first)
+}
+
+/// Query a top-level accessible frame's `Screen` and `Window` extents
+/// concurrently and resolve its X11 `CoordType::Window -> CoordType::Screen`
+/// offset via [`resolve_x11_gtk_window_offset`].
+async fn resolve_x11_frame_offset(
+    frame: &AccessibleProxy<'_>,
+    x11_window: (i32, i32, i32, i32),
+    extents: GtkFrameExtents,
+    display: Option<(u32, u32)>,
+) -> Option<X11WindowOffset> {
+    let (frame_screen, frame_window) =
+        tokio::join!(extents_in(frame, CoordType::Screen), window_extents(frame));
+    resolve_x11_gtk_window_offset(x11_window, extents, frame_screen, frame_window, display)
 }
 
 fn x11_bounds_window(pid: u32, xid: u64) -> Option<u64> {
@@ -13367,10 +13461,11 @@ async fn element_and_display_bounds(
     // un-timed blocking round-trip; still route both through `bounded_blocking`
     // so this single call site can't stall the walk past its budget (#42).
     let window_title_owned = window_title.map(str::to_owned);
-    let offset =
-        bounded_blocking(move || window_to_screen_offset(pid, xid, window_title_owned.as_deref()))
-            .await
-            .flatten();
+    let (offset, x11_gtk) = bounded_blocking(move || {
+        window_to_screen_offset_with_x11_gtk(pid, xid, window_title_owned.as_deref())
+    })
+    .await
+    .unwrap_or((None, None));
     let (kwin_surface, screen_client, client_scale) =
         match kwin_origin(visited, pid, xid, scoped_frame).await {
             Some(KwinOrigin::Surface { origin, scale }) => (Some(origin), false, scale),
@@ -13471,6 +13566,35 @@ async fn element_and_display_bounds(
         None => window_frame_extents,
     };
     let window_frame_origin = window_frame_extents.map(|(x, y, _, _)| (x, y));
+    // Refine the X11 `_GTK_FRAME_EXTENTS` offset against the top-level frame's
+    // own Screen/Window extents so Chromium, Firefox, GTK3, and GTK 4.6 do not
+    // double-count their CSD shadow inset. Reuses `window_frame_extents` when
+    // targeting the same node (on X11 `client_scale` is always `None`).
+    let x11_resolved = if let Some(gtk) = x11_gtk {
+        let (frame_screen, frame_window) = match unambiguous_top_level_frame(visited, scoped_frame)
+        {
+            Some(frame) if top_level_frame.is_some_and(|top| std::ptr::eq(top, frame)) => (
+                extents_in(&frame.acc, CoordType::Screen).await,
+                window_frame_extents,
+            ),
+            Some(frame) => {
+                tokio::join!(
+                    extents_in(&frame.acc, CoordType::Screen),
+                    window_extents(&frame.acc),
+                )
+            }
+            None => (None, None),
+        };
+        resolve_x11_gtk_window_offset(
+            gtk.geometry,
+            gtk.extents,
+            frame_screen,
+            frame_window,
+            display,
+        )
+    } else {
+        None
+    };
     // GTK4 on X11 without `_GTK_FRAME_EXTENTS` (for example under Openbox, which
     // does not advertise that hint) stays on `CoordType::Screen` even though
     // `GetExtents(Screen)` returns `(0, 0, w, h)` for every widget. Recover
@@ -13536,11 +13660,21 @@ async fn element_and_display_bounds(
     } else {
         None
     };
-    let (offset_x, offset_y) = rebase_renderer_window_offset(
-        offset.or(screen_rebase).unwrap_or((0, 0)),
-        window_frame_origin,
-    );
-    if let Some((ox, oy)) = offset {
+    let (offset_x, offset_y) = match x11_resolved {
+        Some(resolved) => resolved.origin,
+        None => rebase_renderer_window_offset(
+            offset.or(screen_rebase).unwrap_or((0, 0)),
+            window_frame_origin,
+        ),
+    };
+    if let Some(resolved) = x11_resolved {
+        dlog!(
+            "element bounds: WINDOW coords + X11 offset ({},{}) ({:?})",
+            resolved.origin.0,
+            resolved.origin.1,
+            resolved.source
+        );
+    } else if let Some((ox, oy)) = offset {
         dlog!("element bounds: WINDOW coords + screen offset ({ox},{oy})");
     } else if let Some((ox, oy)) = screen_rebase {
         dlog!("element bounds: SCREEN coords + X11 frame rebase ({ox},{oy})");

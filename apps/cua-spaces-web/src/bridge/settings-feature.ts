@@ -62,6 +62,7 @@ import {
   storageReduce,
   storageSection,
 } from "./settings-derive";
+import { accountStore } from "../lib/account-storage";
 
 export type FeatureName = "about" | "update" | "experiments" | "loginItem" | "devices" | "storage" | "notifications";
 
@@ -152,19 +153,13 @@ const ENROLL_POLL_MS = 3_000;
 const ENROLL_POLL_LIMIT = 200;
 const SIGN_IN_TIMEOUT_MS = 5 * 60_000;
 const SEEN_KEY = "cua-spaces:notifications-seen";
-/** This app's own entries (a Space ready, a create failed): the daemon's
- * feed only carries agents' notes, so these are kept here, newest last. */
-const LOCAL_KEY = "cua-spaces:notifications-local";
 const LOCAL_LIMIT = 50;
 
-function readLocalNotes(storage: FeatureOptions["storage"]): NotificationInput[] {
-  try {
-    const parsed: unknown = JSON.parse(storage?.getItem(LOCAL_KEY) ?? "[]");
-    return Array.isArray(parsed) ? (parsed as NotificationInput[]).filter((n) => n && typeof n.id === "string" && typeof n.atMs === "number") : [];
-  } catch {
-    return [];
-  }
-}
+/** This app's own entries (a Space ready, a create failed): the daemon's
+ * feed only carries agents' notes, so these are kept here, newest last. */
+const localNotes = accountStore<NotificationInput[]>("cua-spaces:notifications-local", (stored) =>
+  Array.isArray(stored) ? (stored as NotificationInput[]).filter((n) => n && typeof n.id === "string" && typeof n.atMs === "number") : [],
+);
 
 const idle = <T>(): FeatureResource<T> => ({ data: undefined, isLoading: false, error: null, unsupported: false });
 const toError = (e: unknown) => (e instanceof Error ? e : new Error(String(e)));
@@ -196,6 +191,7 @@ export class SettingsFeature {
   private postListeners = new Set<(note: SystemNote) => void>();
   private timers = new Map<string, ReturnType<typeof setInterval>>();
   private unsubscribe: () => void;
+  private offLocal: () => void;
   private disposed = false;
 
   private about: AboutInput | undefined;
@@ -216,7 +212,6 @@ export class SettingsFeature {
   private storageState: StorageState;
   private feed: NotificationInput[] = [];
   private feedNow: number | undefined;
-  private local: NotificationInput[];
   private seenMs: number;
 
   constructor(adapter: DataAdapter, core: CoreClient, options: FeatureOptions) {
@@ -225,7 +220,9 @@ export class SettingsFeature {
     this.options = options;
     this.storageState = storageInitial(core) ?? EMPTY_STORAGE_STATE;
     this.seenMs = Number(options.storage?.getItem(SEEN_KEY) ?? 0) || 0;
-    this.local = readLocalNotes(options.storage);
+    this.offLocal = localNotes.subscribe(() => {
+      if (!this.disposed && this.resources.notifications.data !== undefined) this.publish("notifications");
+    });
     this.unsubscribe = adapter.subscribe((e) => this.onEvent(e));
   }
 
@@ -389,7 +386,7 @@ export class SettingsFeature {
         }
         break;
       case "notifications": {
-        const feed = this.pinned.has("notifications") ? this.feed : [...this.feed, ...this.local];
+        const feed = this.pinned.has("notifications") ? this.feed : [...this.feed, ...localNotes.get()];
         const view = notificationsView(this.core, feed, this.feedNow ?? this.options.now());
         done({ feed, view, unread: view?.unread ?? feed.filter((n) => !n.read).length } satisfies NotificationsData);
         break;
@@ -777,10 +774,7 @@ export class SettingsFeature {
   }
 
   async markAllRead(): Promise<void> {
-    if (this.local.some((n) => !n.read)) {
-      this.local = this.local.map((n) => ({ ...n, read: true }));
-      this.saveLocal();
-    }
+    if (localNotes.get().some((n) => !n.read)) localNotes.update((all) => all.map((n) => ({ ...n, read: true })));
     await this.adapter.call("notifications.markAllRead", {});
     await this.refresh("notifications");
   }
@@ -788,10 +782,8 @@ export class SettingsFeature {
   /** Marks one entry read (it was opened): this app's own entries here,
    * the daemon's through `notifications.markRead`. Shown read at once. */
   async markRead(id: string): Promise<void> {
-    if (this.local.some((n) => n.id === id && !n.read)) {
-      this.local = this.local.map((n) => (n.id === id ? { ...n, read: true } : n));
-      this.saveLocal();
-      this.publish("notifications");
+    if (localNotes.get().some((n) => n.id === id && !n.read)) {
+      localNotes.update((all) => all.map((n) => (n.id === id ? { ...n, read: true } : n)));
       return;
     }
     if (!this.feed.some((n) => n.id === id && !n.read)) return;
@@ -808,11 +800,8 @@ export class SettingsFeature {
    * `notifications.delete`). Gone from the list and the unread count at once. */
   async deleteNotifications(ids: string[]): Promise<void> {
     const gone = new Set(ids);
-    const mine = this.local.some((n) => gone.has(n.id));
-    if (mine) {
-      this.local = this.local.filter((n) => !gone.has(n.id));
-      this.saveLocal();
-    }
+    const mine = localNotes.get().some((n) => gone.has(n.id));
+    if (mine) localNotes.update((all) => all.filter((n) => !gone.has(n.id)));
     const theirs = this.feed.filter((n) => gone.has(n.id)).map((n) => n.id);
     if (theirs.length) this.feed = this.feed.filter((n) => !gone.has(n.id));
     if (mine || theirs.length) this.publish("notifications");
@@ -825,9 +814,8 @@ export class SettingsFeature {
 
   /** Deletes every entry, this app's own and the daemon's. */
   async deleteAllNotifications(): Promise<void> {
-    const had = this.local.length > 0 || this.feed.length > 0;
-    this.local = [];
-    this.saveLocal();
+    const had = localNotes.get().length > 0 || this.feed.length > 0;
+    localNotes.update(() => []);
     this.feed = [];
     if (had) this.publish("notifications");
     if (this.pinned.has("notifications")) return;
@@ -843,17 +831,7 @@ export class SettingsFeature {
     const id = `app:${atMs}:${Math.random().toString(36).slice(2, 8)}`;
     const entry: NotificationInput = { id, atMs, agent: null, kind: note.kind, title: note.title, body: note.body ?? "", read: false };
     if (note.space) entry.space = note.space;
-    this.local = [...this.local, entry].slice(-LOCAL_LIMIT);
-    this.saveLocal();
-    if (this.resources.notifications.data !== undefined) this.publish("notifications");
-  }
-
-  private saveLocal(): void {
-    try {
-      this.options.storage?.setItem(LOCAL_KEY, JSON.stringify(this.local));
-    } catch {
-      // Storage full or unavailable: the list still holds them until reload.
-    }
+    localNotes.update((all) => [...all, entry].slice(-LOCAL_LIMIT));
   }
 
   /* ---- parity harness (parity.ts) ---- */
@@ -944,6 +922,7 @@ export class SettingsFeature {
   dispose(): void {
     this.disposed = true;
     this.unsubscribe();
+    this.offLocal();
     for (const t of this.timers.values()) clearInterval(t);
     this.timers.clear();
     this.listeners.clear();

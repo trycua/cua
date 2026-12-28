@@ -9,6 +9,7 @@
  * `state/cloud.tsx` does. Hooks read it with `useSyncExternalStore`.
  */
 
+import { accountOf, setStorageAccount, signOutStorage } from "../lib/account-storage";
 import { getDriver, hiddenSpaceIdsNow, onHiddenSpacesChange } from "../lib/prepare/store";
 import { cloudsInput, cloudsView } from "./clouds";
 import { spokenName } from "./space-names";
@@ -300,6 +301,8 @@ export class BridgeStore {
   /** Counts `session.signIn` answers: a session read started before the
    * latest one says nothing about it (an earlier attempt's failure). */
   private signInEpoch = 0;
+  /** Counts sign-outs: a session read started before one is out of date. */
+  private signOuts = 0;
   private readonly signInTimeoutMs: number;
   private overview: KeyvaultOverview | undefined;
   private vaultState: VaultState = INITIAL_VAULT_STATE;
@@ -534,9 +537,19 @@ export class BridgeStore {
           break;
         }
         case "session": {
-          const epoch = this.signInEpoch;
-          this.sessionSnap = await this.adapter.call("session.get", {});
-          this.followHostSignIn(this.sessionSnap.hostSignIn, epoch === this.signInEpoch ? this.sessionSnap.hostSignInFailure : null);
+          let epoch: number;
+          let signOuts: number;
+          let snap: SessionSnapshot;
+          do {
+            epoch = this.signInEpoch;
+            signOuts = this.signOuts;
+            snap = await this.adapter.call("session.get", {});
+            // An answer from before a sign-out would bring the account back: ask again.
+          } while (signOuts !== this.signOuts && !this.disposed);
+          if (this.disposed) break;
+          this.sessionSnap = snap;
+          setStorageAccount(accountOf(snap.account));
+          this.followHostSignIn(snap.hostSignIn, epoch === this.signInEpoch ? snap.hostSignInFailure : null);
           this.publishSession();
           if (this.settingsSnap) this.publishSettings();
           break;
@@ -1243,8 +1256,15 @@ export class BridgeStore {
 
   async signOut(): Promise<void> {
     await this.adapter.call("session.signOut", {});
+    this.forgetAccount();
     this.setSignIn({ kind: "idle" });
     await this.refresh("session");
+  }
+
+  /** Signed out: what this device kept for the account goes (its tasks, transcripts and approvals). */
+  private forgetAccount(): void {
+    this.signOuts++;
+    signOutStorage();
   }
 
   async completeOnboarding(mode: OnboardingMode, launchAtLogin?: boolean): Promise<void> {
@@ -1662,6 +1682,8 @@ export class BridgeStore {
         this.signInFailed(signInFailedFromError(this.core, new Error(e.reason)));
         break;
       case "session.signedOut":
+        // Another window, or the host's own menu, signed out.
+        this.forgetAccount();
         this.signInPhase = { kind: "idle" };
         reload("session");
         break;

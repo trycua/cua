@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Space } from "@/bridge";
 import type { HostWindow } from "@/bridge/detect";
 
+import { accountKey, setStorageAccount } from "./account-storage";
 import {
   withoutStaleTasks,
   addAskTask,
@@ -38,6 +39,7 @@ import {
 
 beforeEach(() => {
   localStorage.clear();
+  setStorageAccount("ada@example.com");
   resetAskTasks();
 });
 
@@ -171,7 +173,7 @@ describe("where a task runs", () => {
     expect(thisMacConfirmed()).toBe(false);
     setThisMacConfirmed(true);
     expect(thisMacConfirmed()).toBe(true);
-    expect(localStorage.getItem("cua.askFirst.thisMacOk")).toBe("1");
+    expect(localStorage.getItem(accountKey("cua.askFirst.thisMacOk", "ada@example.com"))).toBe("true");
     setThisMacConfirmed(false);
     expect(thisMacConfirmed()).toBe(false);
   });

@@ -16,8 +16,7 @@
 
 import { Link } from "@tanstack/react-router";
 import { CheckIcon, EyeIcon, Loader2Icon, PlugIcon, TriangleAlertIcon } from "lucide-react";
-import { useCallback, useMemo, type ReactNode } from "react";
-import { create } from "zustand";
+import { useCallback, useMemo, useSyncExternalStore, type ReactNode } from "react";
 
 import {
   summonCandidates,
@@ -34,6 +33,7 @@ import {
 import type { CoreClient } from "@/bridge/core";
 import { Button } from "@/components/ui/button";
 import { useConnectors, type Connectors } from "@/hooks/use-connectors";
+import { accountStore } from "@/lib/account-storage";
 import type { MentionCandidate } from "@/lib/mentions";
 
 import type { Roster } from "./roster";
@@ -50,49 +50,35 @@ export interface WakeNote {
   atMs?: number;
 }
 
-/** Kept on this device only (never posted or synced), so a run that couldn't start is still listed after a reload. */
-const NOTES_KEY = "cua.thread.wakeNotes";
-const loadNotes = (): Record<string, WakeNote[]> => {
-  try {
-    const raw = globalThis.localStorage?.getItem(NOTES_KEY);
-    return raw ? (JSON.parse(raw) as Record<string, WakeNote[]>) : {};
-  } catch {
-    return {};
-  }
-};
-const useNotes = create<{ bySpace: Record<string, WakeNote[]> }>(() => ({ bySpace: loadNotes() }));
-useNotes.subscribe((s) => {
-  try {
-    globalThis.localStorage?.setItem(NOTES_KEY, JSON.stringify(s.bySpace));
-  } catch {
-    // Not kept past this session.
-  }
-});
+type NotesBySpace = Record<string, WakeNote[]>;
 
-const put = (spaceId: string, note: WakeNote) =>
-  useNotes.setState((s) => ({ bySpace: { ...s.bySpace, [spaceId]: [...(s.bySpace[spaceId] ?? []).filter((n) => n.id !== note.id), note] } }));
-const patch = (spaceId: string, id: string, p: Partial<WakeNote>) =>
-  useNotes.setState((s) => ({ bySpace: { ...s.bySpace, [spaceId]: (s.bySpace[spaceId] ?? []).map((n) => (n.id === id ? { ...n, ...p } : n)) } }));
+/** Kept on this device only (never posted or synced), so a run that couldn't start is still listed after a reload. */
+const notes = accountStore<NotesBySpace>("cua.thread.wakeNotes", (stored) =>
+  stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as NotesBySpace) : {},
+);
+const change = (spaceId: string, f: (now: WakeNote[]) => WakeNote[]) => notes.update((all) => ({ ...all, [spaceId]: f(all[spaceId] ?? []) }));
+
+const put = (spaceId: string, note: WakeNote) => change(spaceId, (now) => [...now.filter((n) => n.id !== note.id), note]);
+const patch = (spaceId: string, id: string, p: Partial<WakeNote>) => change(spaceId, (now) => now.map((n) => (n.id === id ? { ...n, ...p } : n)));
 
 /** Dismiss: the note goes from this device (it was never anywhere else). */
-export const dismissWakeNote = (spaceId: string, id: string) =>
-  useNotes.setState((s) => ({ bySpace: { ...s.bySpace, [spaceId]: (s.bySpace[spaceId] ?? []).filter((n) => n.id !== id) } }));
+export const dismissWakeNote = (spaceId: string, id: string) => change(spaceId, (now) => now.filter((n) => n.id !== id));
 
 /** Tests start clean. */
 export function resetWakeNotes(): void {
-  useNotes.setState({ bySpace: {} });
+  notes.update(() => ({}));
 }
 
 /** Every Space's notes (the Agents list's runs that couldn't start). */
-export const useAllWakeNotes = () => useNotes((s) => s.bySpace);
+export const useAllWakeNotes = () => useSyncExternalStore(notes.subscribe, notes.get);
 
 /** A note's move to the Space id its create became. */
 export function moveWakeNotes(from: string, to: string): void {
-  useNotes.setState((s) => {
-    const moved = s.bySpace[from];
-    if (!moved?.length) return s;
-    const { [from]: _gone, ...rest } = s.bySpace;
-    return { bySpace: { ...rest, [to]: [...(rest[to] ?? []), ...moved] } };
+  notes.update((all) => {
+    const moved = all[from];
+    if (!moved?.length) return all;
+    const { [from]: _gone, ...rest } = all;
+    return { ...rest, [to]: [...(rest[to] ?? []), ...moved] };
   });
 }
 
@@ -141,7 +127,7 @@ async function sendAgain(
 }
 
 /** The notes under `spaceId`'s messages. */
-export const useWakeNotes = (spaceId: string) => useNotes((s) => s.bySpace[spaceId]);
+export const useWakeNotes = (spaceId: string) => useSyncExternalStore(notes.subscribe, () => notes.get()[spaceId]);
 
 /**
  * Sends `text` to `spaceId`: adds each @mentioned agent the plan says to,

@@ -16,6 +16,7 @@
  *   answers approvals.
  */
 
+import { accountStore, useStorageAccount } from "../lib/account-storage";
 import { useHiddenSpaceIds } from "../lib/prepare/store";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
@@ -202,8 +203,6 @@ export const CHATS_SLOT_MS = 4_000;
 const MISS_TTL_MS = 60_000;
 /** The newest messages read first in each Space; older ones come on request. */
 export const DM_FIRST_PAGE = 40;
-/** The list as of the last visit, drawn at once on the next one. */
-const CACHE_KEY = "cua.agents.lastKnown.v1";
 /** Answers the page redraws on at most this often while a pass fills in. */
 const FLUSH_MS = 60;
 
@@ -227,23 +226,10 @@ export interface SpaceRead {
   me: string | null;
 }
 
-function loadLastKnown(): Record<string, SpaceRead> {
-  try {
-    const raw = typeof localStorage === "undefined" ? null : localStorage.getItem(CACHE_KEY);
-    const v = raw ? (JSON.parse(raw) as unknown) : null;
-    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, SpaceRead>) : {};
-  } catch {
-    return {};
-  }
-}
-
-function saveLastKnown(reads: ReadonlyMap<string, SpaceRead>): void {
-  try {
-    localStorage.setItem(CACHE_KEY, JSON.stringify(Object.fromEntries(reads)));
-  } catch {
-    // No storage (a private window, a full disk): the list just draws after its first answers.
-  }
-}
+/** The list as of the last visit, drawn at once on the next one. */
+const lastKnown = accountStore<Record<string, SpaceRead>>("cua.agents.lastKnown.v1", (stored) =>
+  stored && typeof stored === "object" && !Array.isArray(stored) ? (stored as Record<string, SpaceRead>) : {},
+);
 
 /** Every agent in every Space you can see, as the Agents tab's list. */
 export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats {
@@ -251,8 +237,14 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
   const { data: spaces } = useSpaces();
   // What each Space last said: the last visit's answers first, then each Space's own as it comes. A Space
   // that does not answer keeps its last answer (a machine that is off still lists its agents).
+  // Another account starts from its own last visit.
+  const account = useStorageAccount();
   const reads = useRef<Map<string, SpaceRead> | null>(null);
-  reads.current ??= new Map(Object.entries(loadLastKnown()));
+  const readsOf = useRef(account);
+  if (!reads.current || readsOf.current !== account) {
+    readsOf.current = account;
+    reads.current = new Map(Object.entries(lastKnown.get()));
+  }
   const [version, setVersion] = useState(0);
   const [settled, setSettled] = useState(false);
   const [pending, setPending] = useState(0);
@@ -281,7 +273,8 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
       flushTimer = setTimeout(() => {
         flushTimer = undefined;
         if (!alive) return;
-        saveLastKnown(reads.current!);
+        const known = Object.fromEntries(reads.current!);
+        if (account !== undefined) lastKnown.update(() => known);
         setVersion((v) => v + 1);
         if (settleNext) setSettled(true);
       }, FLUSH_MS);
@@ -294,6 +287,7 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
           data.call("thread.members", { spaceId: space.id, overview: true }),
           data.call("thread.read", { spaceId: space.id, limit: 1 }),
         ]);
+        if (readsOf.current !== account) return;
         reads.current!.set(space.id, { role: page.role, members, me: page.me });
       } catch (e) {
         // No thread there (an old daemon): not in the list, and not asked again for a while.
@@ -343,7 +337,7 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
     };
     // `list` follows `ids`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, ids, round, spaces === undefined]);
+  }, [data, ids, round, spaces === undefined, account]);
   // One list, with this device's unfinished runs (the core's order and words), made again only when an
   // answer, the Spaces or the runs change.
   const stable = useRef<{ json: string; chats: AgentChat[] } | null>(null);
@@ -361,7 +355,7 @@ export function useAgentChats(attempts: readonly ChatAttempt[] = []): AgentChats
     return { perSpace, chats: next };
     // `list` follows `spaces`; `reads` is read when `version` says it changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [version, spaces, attempts, core]);
+  }, [version, spaces, attempts, core, account]);
   const chats = merged.chats.length === 0 && !settled ? null : merged.chats;
   const withThread = useMemo(() => merged.perSpace.map((p) => p.space), [merged]);
   const me = useMemo(() => [...reads.current!.values()].find((r) => r.me)?.me ?? null, [merged]);

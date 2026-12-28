@@ -25,13 +25,21 @@ export interface SourceBlock {
 }
 
 const FENCE = /^ {0,3}(`{3,}|~{3,})\s*([\w+-]*)/;
-const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+const HEADING = /^ {0,3}(#{1,6})(?=\s)/;
 const RULE = /^ {0,3}([-*_])(\s*\1){2,}\s*$/;
 const BULLET = /^ {0,3}[-*+]\s+(.*)$/;
 const ORDERED = /^ {0,3}(\d{1,9})[.)]\s+(.*)$/;
 const QUOTE = /^ {0,3}>\s?(.*)$/;
 
 const startsBlock = (line: string) => FENCE.test(line) || HEADING.test(line) || RULE.test(line) || BULLET.test(line) || ORDERED.test(line) || QUOTE.test(line);
+
+/** A heading's words: the rest of the line without its closing `#`s. A single pass, so a line of spaces or `#`s stays cheap. */
+function headingText(rest: string): string {
+  const line = rest.trim();
+  let end = line.length;
+  while (end > 0 && line[end - 1] === "#") end--;
+  return line.slice(0, end).trimEnd();
+}
 
 export function parseBlocks(markdown: string): SourceBlock[] {
   const lines = markdown.replace(/\r\n?/g, "\n").split("\n");
@@ -66,7 +74,7 @@ export function parseBlocks(markdown: string): SourceBlock[] {
     const heading = HEADING.exec(line);
     if (heading) {
       i++;
-      out.push({ source: line, block: { type: "heading", level: heading[1]!.length, text: heading[2]! } });
+      out.push({ source: line, block: { type: "heading", level: heading[1]!.length, text: headingText(line.slice(heading[0].length)) } });
       continue;
     }
     if (RULE.test(line)) {
@@ -128,6 +136,42 @@ export type Inline =
   | { type: "break" };
 
 const SAFE_URL = /^(https?:|mailto:)/i;
+/** Enough of a link's target for `SAFE_URL`. */
+const SCHEME_LENGTH = 7;
+
+/**
+ * Finds the first match of `pattern` (global) at or after a position. Positions only grow, so a match (or that there
+ * is none) is kept until it is passed: every search of one text together reads it once.
+ */
+function forwardSearch(text: string, pattern: RegExp): (from: number) => number {
+  let at = -1;
+  return (from) => {
+    if (at < from) {
+      pattern.lastIndex = from;
+      at = pattern.exec(text)?.index ?? Infinity;
+    }
+    return at;
+  };
+}
+
+/**
+ * Finds the backticks that close a code span: from the run of backticks at a position, the next run at least as long.
+ * Each run knows the longest one after it, so a run nothing closes is dismissed at once. Positions only grow.
+ */
+function codeSpans(text: string): (from: number) => { length: number; close: number } {
+  const runs = [...text.matchAll(/`+/g)].map((m) => ({ start: m.index, length: m[0].length, longestAfter: 0 }));
+  for (let r = runs.length - 2; r >= 0; r--) runs[r]!.longestAfter = Math.max(runs[r + 1]!.length, runs[r + 1]!.longestAfter);
+  let r = 0;
+  return (from) => {
+    while (runs[r]!.start + runs[r]!.length <= from) r++;
+    const run = runs[r]!;
+    const length = run.start + run.length - from;
+    if (run.longestAfter < length) return { length, close: -1 };
+    let c = r + 1;
+    while (runs[c]!.length < length) c++;
+    return { length, close: runs[c]!.start };
+  };
+}
 
 /** Inline marks. Unclosed marks stay as text, so a half-streamed `**` reads as typed. */
 export function parseInline(text: string): Inline[] {
@@ -137,10 +181,12 @@ export function parseInline(text: string): Inline[] {
     if (buf) out.push({ type: "text", text: buf });
     buf = "";
   };
+  const nextBracket = forwardSearch(text, /\]/g);
+  const nextUrlEnd = forwardSearch(text, /[)\s]/g);
+  let codeSpan: ReturnType<typeof codeSpans> | undefined;
   let i = 0;
   while (i < text.length) {
     const c = text[i]!;
-    const rest = text.slice(i);
     if (c === "\\" && i + 1 < text.length && /[\\`*_[\]()#+\-.!>]/.test(text[i + 1]!)) {
       buf += text[i + 1];
       i += 2;
@@ -153,12 +199,12 @@ export function parseInline(text: string): Inline[] {
       continue;
     }
     if (c === "`") {
-      const run = /^`+/.exec(rest)![0];
-      const end = text.indexOf(run, i + run.length);
-      if (end > i) {
+      codeSpan ??= codeSpans(text);
+      const { length, close } = codeSpan(i);
+      if (close > i) {
         flush();
-        out.push({ type: "code", text: text.slice(i + run.length, end).replace(/^ (.*) $/, "$1") });
-        i = end + run.length;
+        out.push({ type: "code", text: text.slice(i + length, close).replace(/^ (.*) $/, "$1") });
+        i = close + length;
         continue;
       }
     }
@@ -183,16 +229,21 @@ export function parseInline(text: string): Inline[] {
       }
     }
     if (c === "[") {
-      const m = /^\[([^\]]+)\]\(([^)\s]+)\)/.exec(rest);
-      if (m && SAFE_URL.test(m[2]!)) {
-        flush();
-        out.push({ type: "link", href: m[2]!, children: parseInline(m[1]!) });
-        i += m[0].length;
-        continue;
+      // `[words](target)`: the first `]` ends the words, and the target runs to a `)` with no space before it.
+      const close = nextBracket(i + 1);
+      const target = close + 2;
+      if (close > i + 1 && text[close + 1] === "(" && SAFE_URL.test(text.slice(target, target + SCHEME_LENGTH))) {
+        const end = nextUrlEnd(target);
+        if (text[end] === ")") {
+          flush();
+          out.push({ type: "link", href: text.slice(target, end), children: parseInline(text.slice(i + 1, close)) });
+          i = end + 1;
+          continue;
+        }
       }
     }
-    if (c === "h" && /^https?:\/\//.test(rest) && (i === 0 || /[\s(]/.test(text[i - 1]!))) {
-      const m = /^https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/.exec(rest);
+    if (c === "h" && text.startsWith("http", i) && (i === 0 || /[\s(]/.test(text[i - 1]!))) {
+      const m = /^https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/.exec(text.slice(i));
       if (m) {
         flush();
         out.push({ type: "link", href: m[0], children: [{ type: "text", text: m[0] }] });

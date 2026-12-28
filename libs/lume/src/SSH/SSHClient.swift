@@ -472,7 +472,8 @@ final class CommandExecHandler: ChannelDuplexHandler, @unchecked Sendable {
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         switch event {
         case let status as SSHChannelRequestEvent.ExitStatus:
-            exitStatus = Int32(status.exitStatus)
+            // The guest picks this 32-bit value; one above Int32.max must not trap.
+            exitStatus = Int32(truncatingIfNeeded: status.exitStatus)
             checkCompletion(context: context)
 
         case let channelEvent as ChannelEvent where channelEvent == .inputClosed:

@@ -402,8 +402,9 @@ final class RegistryRequestCredentialTests {
         network.set("GET storage.example.com/blob", FakeReply(body: blob))
         let target = directory.appendingPathComponent("layer")
         try await client("ghcr.io").downloadLayer(
-            repository: "org/img", digest: digest, mediaType: "application/octet-stream",
-            token: "registry-token", to: target, maxRetries: 1, progress: ProgressTracker())
+            repository: "org/img", digest: digest, size: blob.count,
+            mediaType: "application/octet-stream", token: "registry-token", to: target,
+            maxRetries: 1, progress: ProgressTracker())
         #expect(try Data(contentsOf: target) == blob)
         #expect(
             try authorization("GET ghcr.io/v2/org/img/blobs/\(digest)") == "Bearer registry-token")

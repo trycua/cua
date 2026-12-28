@@ -265,6 +265,35 @@ struct HTTPQueryTests {
         #expect(try await send("GET", "/lume/log?s").statusCode == .notFound)
     }
 
+    @Test("A VM name in the path is decoded once")
+    func encodedName() async throws {
+        let id = UUID().uuidString
+        for (path, name) in [("my%20vm-", "my vm-"), ("caf%C3%A9-", "caf\u{e9}-"), ("50%25-", "50%-")] {
+            let response = try await send("POST", "/lume/vms/\(path)\(id)/stop")
+            #expect(response.statusCode == .badRequest)
+            #expect(text(response).contains(name + id), "\(text(response))")
+        }
+    }
+
+    @Test("A path that hides a separator, a parent or a broken escape is refused",
+          arguments: ["..%2F..%2Fx", "%2e%2e", "a%2Fb", "a%00b", "a%0Ab", "%zz", "%"])
+    func hostileName(name: String) async throws {
+        for method in ["GET", "DELETE"] {
+            let response = try await send(method, "/lume/vms/\(name)")
+            #expect(response.statusCode == .badRequest)
+            #expect(!text(response).contains("not found"), "\(text(response))")
+        }
+    }
+
+    @Test("A stop request whose fields have the wrong type stops nothing", arguments: [
+        #"{"storage":5}"#, #"{"force":"yes"}"#, #"{"timeout":"10"}"#, "[]", "{",
+    ])
+    func mistypedStop(body: String) async throws {
+        let response = try await send("POST", "/lume/vms/none-\(UUID().uuidString)/stop", body: body)
+        #expect(response.statusCode == .badRequest)
+        #expect(text(response).contains("Invalid request body"), "\(text(response))")
+    }
+
     @Test("Log line counts that are not one are a 400")
     func logLines() async throws {
         for lines in ["-1", "-9223372036854775808", "many", "", "99999999999999999999"] {

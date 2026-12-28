@@ -84,8 +84,8 @@ final class SharedVM {
 /// Every pull is known by the token `begin` returns, so overlapping pulls keep
 /// their own progress, outcome and cancel handle. A caller asks by VM name and,
 /// to tell apart VMs that share one, by `target`: the VM directory the pull
-/// ends up in (`LumeController.pullTarget`). Without a target the newest pull
-/// of the name answers.
+/// ends up in (`LumeController.pullTarget`). Without a target on either side
+/// the name alone decides, and the newest pull of the name answers.
 ///
 /// A VM that is there and can be read is never hidden: neither a pull that
 /// failed nor one that began when the VM already existed answers for its name.
@@ -113,7 +113,8 @@ actor PullProgressTracker {
         let target: String?
 
         func matches(_ name: String, _ target: String?) -> Bool {
-            self.name == name && (target == nil || self.target == target)
+            self.name == name
+                && (target == nil || self.target == nil || self.target == target)
         }
     }
 
@@ -161,6 +162,13 @@ actor PullProgressTracker {
             hasExistingVM: isReadable(name, subject.target), progress: .zero)
         failures.removeValue(forKey: subject)
         return token
+    }
+
+    /// Starts tracking a cancellable pull, or returns nil when one for the same
+    /// VM already runs. One step, so of two starts at the same time only one pulls.
+    func beginUnlessPulling(name: String, target: VMDirectory) -> UUID? {
+        guard activeCancellableToken(for: name, target: target) == nil else { return nil }
+        return begin(name: name, target: target, cancellable: true)
     }
 
     /// The newest pull that `condition` holds for.
@@ -1927,7 +1935,7 @@ final class LumeController {
     // MARK: - Private Helper Methods
 
     /// Normalizes a VM name by replacing colons with underscores
-    private func normalizeVMName(name: String) -> String {
+    func normalizeVMName(name: String) -> String {
         let components = name.split(separator: ":")
         return components.count == 2 ? "\(components[0])_\(components[1])" : name
     }

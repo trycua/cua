@@ -113,19 +113,21 @@ enum DHCPLeaseParser {
             return nil
         }
 
-        // ARP output format: ? (192.168.14.18) at be:bd:fd:9d:8b:38 on en0 ifscope [ethernet]
-        let lowercaseMAC = macAddress.lowercased()
-        for line in output.components(separatedBy: "\n") {
-            if line.lowercased().contains(lowercaseMAC) {
-                // Extract IP from parentheses: ? (192.168.14.18) at ...
-                if let openParen = line.firstIndex(of: "("),
-                   let closeParen = line.firstIndex(of: ")") {
-                    let ip = String(line[line.index(after: openParen)..<closeParen])
-                    return ip
-                }
-            }
-        }
+        return arpAddress(in: output, forMAC: macAddress)
+    }
 
+    /// The address `arp -an` output gives for `macAddress`, from lines such as
+    /// `? (192.168.14.18) at be:bd:fd:9d:8b:8 on en0 ifscope [ethernet]`.
+    /// Like the lease file, `arp` drops leading zeros.
+    static func arpAddress(in output: String, forMAC macAddress: String) -> String? {
+        let mac = normalizedMAC(macAddress)
+        for line in output.split(separator: "\n") {
+            let fields = line.split(separator: " ")
+            guard fields.count >= 4, fields[2] == "at", normalizedMAC(String(fields[3])) == mac,
+                fields[1].hasPrefix("("), fields[1].hasSuffix(")")
+            else { continue }
+            return String(fields[1].dropFirst().dropLast())
+        }
         return nil
     }
 

@@ -187,6 +187,26 @@ struct VMLifecycleTests {
         #expect(service.state == .stopped)
     }
 
+    @Test("a start over MCP looks at the VM in the storage it names")
+    func mcpStartNamesStorage() async throws {
+        let vm = try fixture.makeVM(name, in: fixture.first, mac: mac)
+        let run = try await start(vm, in: fixture.first)
+        let server = LumeMCPServer(controller: controller)
+        func text(storage: String) async -> String {
+            let result = await server.handleToolCall(
+                .init(
+                    name: "lume_run_vm",
+                    arguments: ["name": .string(name), "storage": .string(storage)]))
+            return "\(result.content)"
+        }
+        let running = VMError.alreadyRunning(name).localizedDescription
+        #expect(await text(storage: fixture.first).contains(running))
+        // The second storage has no such VM, whatever runs in the first.
+        #expect(await text(storage: fixture.second).contains("did not start"))
+        try await controller.stopVM(name: name, storage: fixture.first)
+        try await finish(run)
+    }
+
     @Test("VMs that share a name in two storage locations are run and stopped apart")
     func sameNameInTwoLocations() async throws {
         let one = try fixture.makeVM(name, in: fixture.first, mac: mac)

@@ -101,6 +101,22 @@ struct VMStorageTests {
         #expect(try fixture.directory(name).name == name)
     }
 
+    @Test("a VM keeps its canonical path when its storage is created")
+    func canonicalPathBeforeCreation() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("lume-canonical-\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: root) }
+        let real = root.appendingPathComponent("real")
+        let link = root.appendingPathComponent("link")
+        try fm.createDirectory(at: real, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: link, withDestinationURL: real)
+        let vm = VMDirectory(Path(link.appendingPathComponent("new/storage/vm").path))
+        let before = vm.canonicalPath
+        #expect(before.hasSuffix("/real/new/storage/vm"))
+        try fm.createDirectory(at: vm.dir.url, withIntermediateDirectories: true)
+        #expect(vm.canonicalPath == before)
+    }
+
     @Test("a symbolic link or a file in a VM's place is refused")
     func linkInPlace() throws {
         try fixture.link("linked")

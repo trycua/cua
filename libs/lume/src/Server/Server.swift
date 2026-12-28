@@ -41,19 +41,6 @@ final class Server: @unchecked Sendable {
 
             return true
         }
-
-        func extractParams(_ request: HTTPRequest) -> [String: String] {
-            var params: [String: String] = [:]
-            let routeParts = path.split(separator: "/")
-            let requestParts = request.pathWithoutQuery.split(separator: "/")
-
-            for (routePart, requestPart) in zip(routeParts, requestParts) {
-                if routePart.hasPrefix(":") {
-                    params[String(routePart.dropFirst())] = String(requestPart)
-                }
-            }
-            return params
-        }
     }
 
     // MARK: - Properties
@@ -170,28 +157,17 @@ final class Server: @unchecked Sendable {
                     Logger.info(
                         "Processing stop VM request",
                         metadata: Self.logMetadata(for: request))
-                    var storage: String? = nil
-                    var force = false
-                    var timeout = VM.defaultStopTimeout
-                    if let bodyData = request.body, !bodyData.isEmpty {
+                    var options = StopVMRequest()
+                    if let body = request.body, !body.isEmpty {
                         // Without its storage, the request would stop the VM of
                         // that name in the default one.
-                        guard
-                            let json = try? JSONSerialization.jsonObject(with: bodyData)
-                                as? [String: Any]
+                        guard let decoded = try? JSONDecoder().decode(StopVMRequest.self, from: body)
                         else { return .badRequest(message: "Invalid request body") }
-                        if let bodyStorage = json["storage"] as? String {
-                            storage = bodyStorage
-                        }
-                        if let bodyForce = json["force"] as? Bool {
-                            force = bodyForce
-                        }
-                        if let bodyTimeout = json["timeout"] as? NSNumber {
-                            timeout = max(bodyTimeout.doubleValue, 0)
-                        }
+                        options = decoded
                     }
                     return try await self.handleStopVM(
-                        name: name, storage: storage, force: force, timeout: timeout)
+                        name: name, storage: options.storage, force: options.force ?? false,
+                        timeout: max(options.timeout ?? VM.defaultStopTimeout, 0))
                 }),
             Route(
                 method: "POST", path: "/lume/vms/:name/suspend",
@@ -339,7 +315,7 @@ final class Server: @unchecked Sendable {
 
     // MARK: - Helpers
 
-    private func extractQueryParam(request: HTTPRequest, name: String) -> String? {
+    func extractQueryParam(request: HTTPRequest, name: String) -> String? {
         let parts = request.path.split(separator: "?", maxSplits: 1)
         guard parts.count > 1 else { return nil }
         let queryString = String(parts[1])
@@ -353,13 +329,16 @@ final class Server: @unchecked Sendable {
         return nil
     }
 
+    /// The decoded path parameters. One with a malformed escape is left out, so
+    /// the route answers 400. Decoding comes after splitting: an encoded slash
+    /// stays inside its parameter, where name validation refuses it.
     private func extractPathParams(pattern: String, from request: HTTPRequest) -> [String: String] {
         var params: [String: String] = [:]
         let routeParts = pattern.split(separator: "/")
         let requestParts = request.pathWithoutQuery.split(separator: "/")
         for (routePart, requestPart) in zip(routeParts, requestParts) {
             if routePart.hasPrefix(":") {
-                params[String(routePart.dropFirst())] = String(requestPart)
+                params[String(routePart.dropFirst())] = requestPart.removingPercentEncoding
             }
         }
         return params

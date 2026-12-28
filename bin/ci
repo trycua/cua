@@ -919,6 +919,10 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
         add(Check("gh-scripts-tests", ".github/scripts tests",
                   "cd .github/scripts && uv run --no-project -q --with pytest --with cryptography --with jsonschema --with pyyaml --with toml pytest tests/ -q",
                   tools=("uv",), tier="build", ci=(("ci-test-scripts.yml", "pytest tests/ -v"),)))
+    if changes.touches(r"^\.github/scripts/(fetch_static_spacesd|retry|tests/fetch_static_spacesd_test)\.sh$"):
+        add(Check("fetch-static-spacesd-tests", "static cua-spacesd signature checks",
+                  ".github/scripts/tests/fetch_static_spacesd_test.sh",
+                  ci=(("ci-test-scripts.yml", ".github/scripts/tests/fetch_static_spacesd_test.sh"),)))
     return checks
 
 

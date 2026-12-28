@@ -36,7 +36,12 @@ name: "CD: cua-spacesd"
 #
 # A manual dispatch is a dry run by default (artifacts only). With
 # dry_run=false it rebuilds an existing `cua-spacesd-v<version>` tag and
-# uploads to its release (recovery for a failed tag run).
+# uploads to its release (recovery for a failed tag run). It must then run AT
+# that tag, because the ref is part of the Sigstore identity consumers pin
+# (.github/scripts/fetch_static_spacesd.sh):
+#
+#   gh workflow run cd-cua-spacesd.yml --ref cua-spacesd-v<version> \
+#     -f version=<version> -f dry_run=false
 
 on:
   push:
@@ -48,7 +53,7 @@ on:
         description: "Version to build (without the cua-spacesd-v prefix)"
         required: true
       dry_run:
-        description: "Build only; set false to rebuild the existing tag and upload to its release"
+        description: "Build only; set false, running at the version's tag, to rebuild it and upload to its release"
         type: boolean
         default: true
 
@@ -106,6 +111,12 @@ jobs:
           fi
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "invalid version $VERSION" >&2; exit 1
+          fi
+          # Assets signed from a branch, or from another version's tag, would
+          # carry a Sigstore identity that no consumer accepts.
+          if [[ "$PUBLISH" == true && "$GITHUB_REF" != "refs/tags/cua-spacesd-v$VERSION" ]]; then
+            echo "::error::publishing cua-spacesd $VERSION must run at its tag, not $GITHUB_REF: gh workflow run cd-cua-spacesd.yml --ref cua-spacesd-v$VERSION -f version=$VERSION -f dry_run=false"
+            exit 1
           fi
           PRERELEASE=false
           # Off trycua/cua every release is a prerelease (never "latest").

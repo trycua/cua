@@ -205,6 +205,9 @@ jobs:
           cd .github/scripts
           pytest tests/ -v
 
+      - name: Test the static cua-spacesd signature checks
+        run: .github/scripts/tests/fetch_static_spacesd_test.sh
+
       # bin/ci mirrors workflow commands; this fails when a workflow stops
       # running one of them, so local and hosted checks cannot drift apart.
       - name: Test bin/ci and its sync with the workflows

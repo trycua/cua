@@ -282,6 +282,43 @@ def test_spacesd_releases_never_become_latest() -> None:
     assert "FLAGS=(--draft=false --latest=false)" in publish
 
 
+@pytest.mark.parametrize(
+    ("ref", "version", "dry_run", "ok"),
+    [
+        ("refs/tags/cua-spacesd-v1.2.3", "", "", True),
+        ("refs/tags/cua-spacesd-v1.2.3", "1.2.3", "false", True),
+        ("refs/heads/main", "1.2.3", "true", True),
+        ("refs/heads/main", "1.2.3", "false", False),
+    ],
+)
+def test_spacesd_publishes_only_at_its_tag(
+    tmp_path: Path, ref: str, version: str, dry_run: str, ok: bool
+) -> None:
+    # fetch_static_spacesd.sh pins the Sigstore identity to the release tag;
+    # assets signed by a run on a branch would be refused by every consumer.
+    output = tmp_path / "output"
+    result = subprocess.run(
+        ["bash", "-c", workflow("cd-cua-spacesd.yml")["jobs"]["version"]["steps"][0]["run"]],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "GITHUB_REF": ref,
+            "GITHUB_SHA": "0" * 40,
+            "GITHUB_OUTPUT": str(output),
+            "INPUT_VERSION": version,
+            "INPUT_DRY_RUN": dry_run,
+            "CANONICAL": "true",
+        },
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) is ok, result.stdout + result.stderr
+    if ok:
+        publish = "false" if dry_run == "true" else "true"
+        assert f"publish={publish}" in output.read_text()
+    else:
+        assert "must run at its tag" in result.stdout
+
+
 def test_sdk_publish_sparse_checkout_does_not_wipe_the_workspace():
     # A sparse re-checkout into the workspace removed scripts/install and the
     # downloaded release-artifacts.json, so "Update the rolling installer

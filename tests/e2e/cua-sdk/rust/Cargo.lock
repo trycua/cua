@@ -1762,6 +1762,7 @@ name = "cua-share"
 version = "0.36.8"
 dependencies = [
  "bytes",
+ "cua-home",
  "cua-sandbox-core",
  "futures-util",
  "hex",

@@ -44,6 +44,14 @@ struct Phase {
 }
 
 impl Phase {
+    /// Hold the fenced sockets for a new press, unless the caller stopped
+    /// waiting. A refusal leaves alone the hold of an earlier press, whose
+    /// release the server may not have read.
+    fn hold(&mut self) -> bool {
+        self.holding |= !self.abandoned;
+        !self.abandoned
+    }
+
     fn shut_abandoned(&mut self) {
         if self.abandoned && !self.holding {
             self.fenced.drain(..).for_each(|socket| shut_down(&socket));
@@ -89,11 +97,8 @@ impl Action {
     /// what it leaves queued could go out after the caller stopped waiting.
     pub(super) fn admit_hold<T>(&self, send: impl FnOnce() -> T) -> Result<T> {
         self.admit(|| {
-            let mut phase = lock(&self.phase);
-            phase.holding = !phase.abandoned;
-            let holding = phase.holding;
-            drop(phase);
-            holding.then(send)
+            let held = lock(&self.phase).hold();
+            held.then(send)
         })?
         .ok_or_else(out_of_time)
     }
@@ -503,6 +508,15 @@ mod tests {
         let mut sent = String::new();
         peer.read_to_string(&mut sent).unwrap();
         assert_eq!(sent, "press release");
+    }
+
+    #[test]
+    fn a_press_refused_after_abandon_keeps_the_earlier_hold() {
+        let mut phase = Phase::default();
+        assert!(phase.hold());
+        phase.abandoned = true;
+        assert!(!phase.hold());
+        assert!(phase.holding, "the earlier release still needs the socket");
     }
 
     #[test]

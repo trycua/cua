@@ -3302,6 +3302,18 @@ impl<'a> Posted<'a> {
         }
         Ok(last)
     }
+
+    /// The server took every release: nothing is left for the drop to settle.
+    fn confirmed(mut self) {
+        self.held = false;
+        self.end_hold();
+    }
+
+    fn end_hold(&self) {
+        if let Some(action) = self.req.action {
+            action.end_hold();
+        }
+    }
 }
 
 impl Drop for Posted<'_> {
@@ -3325,18 +3337,15 @@ impl Drop for Posted<'_> {
                     tracing::warn!("releasing the input of an abandoned call failed: {error:#}");
                 }
             }
-            None if !self.owed.is_empty() || self.req.abandoned().is_some() => {
+            None => {
                 if let Err(error) = self.release() {
                     tracing::warn!("releasing the input of a failed call failed: {error:#}");
                 }
                 // Shutting the connection discards what the server has not read.
                 settle_synthetic_events(self.conn);
             }
-            None => {}
         }
-        if let Some(action) = self.req.action {
-            action.end_hold();
-        }
+        self.end_hold();
     }
 }
 
@@ -3464,11 +3473,11 @@ pub fn send_click_with_modifiers(
             })?;
         pressed.check()?;
         req.pause(click_gap());
-        // Also keeps the connection open until the server has the release.
         if let Some(released) = posted.release()? {
             released.check()?;
         }
     }
+    posted.confirmed();
     Ok(())
 }
 pub fn send_button_down(req: Request<'_>, xid: u64, x: i32, y: i32, button: u8) -> Result<()> {
@@ -3746,6 +3755,7 @@ fn type_text_on(
     drop(delivery);
     // The server must process the final release before this connection closes.
     conn.get_input_focus()?.reply()?;
+    posted.confirmed();
     Ok(())
 }
 
@@ -4357,6 +4367,7 @@ fn send_key_to_target(
         drop(remap_guard);
         settle_synthetic_events(&conn);
     }
+    posted.confirmed();
     Ok(())
 }
 
@@ -4934,6 +4945,54 @@ mod admission_tests {
         posted.press([], failed).unwrap_err();
         drop(posted);
         assert!(!action.is_holding());
+    }
+
+    #[test]
+    fn a_background_release_unread_when_its_call_fails_still_arrives() {
+        let (_server, display) = private_display();
+        let _display = crate::test_env::x11_display(&display);
+        let (observer, window) =
+            observed_window(&display, EventMask::KEY_PRESS | EventMask::KEY_RELEASE);
+        let root = observer.setup().roots[0].root;
+        let target = EventTarget {
+            window,
+            ..Default::default()
+        };
+        let key = |kind| target.key(root, kind, 38, KeyButMask::default());
+
+        let action = action::Action::new(Duration::from_secs(60));
+        let req = Request::new(&action);
+        let (conn, _) = connect_x11_for_input(req).unwrap();
+        let mut posted = Posted::new(req, &conn);
+        let release = key(KEY_RELEASE_EVENT).into();
+        posted
+            .press([(window, EventMask::KEY_RELEASE, release)], || {
+                conn.send_event(false, window, EventMask::KEY_PRESS, key(KEY_PRESS_EVENT))?;
+                conn.flush()
+            })
+            .unwrap();
+        observer.wait_for_event().unwrap();
+
+        // The call fails with its release written, then its caller leaves,
+        // all before the server reads the release.
+        observer.grab_server().unwrap().check().unwrap();
+        posted.release().unwrap();
+        conn.flush().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                sleep(Duration::from_millis(50));
+                action.abandon();
+                sleep(Duration::from_millis(50));
+                observer.ungrab_server().unwrap().check().unwrap();
+            });
+            drop(posted);
+        });
+        sleep(Duration::from_millis(50));
+        observer.get_input_focus().unwrap().reply().unwrap();
+        assert!(matches!(
+            observer.poll_for_event().unwrap(),
+            Some(x11rb::protocol::Event::KeyRelease(_))
+        ));
     }
 
     #[test]

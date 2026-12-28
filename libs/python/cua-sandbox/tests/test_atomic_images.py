@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import urllib.error
@@ -65,7 +66,7 @@ def test_an_interrupted_download_is_not_cached(tmp_path, monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlretrieve", retrieve)
     with pytest.raises(urllib.error.ContentTooShortError):
-        windows_unattend.download_file("https://example.com/w.iso", dest)
+        windows_unattend.download_file("https://example.com/w.iso", dest, sha256="0" * 64)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -114,6 +115,58 @@ def test_download_file_verifies_existing_sha256_and_redownloads_atomically(tmp_p
     with pytest.raises(RuntimeError, match="pinned release"):
         windows_unattend.download_file("https://example.com/a", dest, sha256=digest)
     assert list(tmp_path.iterdir()) == [dest]
+
+
+def test_every_windows_iso_is_pinned_to_one_build():
+    assert set(windows_unattend.WINDOWS_ISOS) == {
+        "11",
+        "10",
+        "server-2025",
+        "server-2022",
+        "server-2019",
+    }
+    digests = [sha256 for _, sha256 in windows_unattend.WINDOWS_ISOS.values()]
+    assert all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in digests)
+    assert len(set(digests)) == len(digests)
+    assert all(path.endswith("_en-us.iso") for path, _ in windows_unattend.WINDOWS_ISOS.values())
+
+
+@pytest.mark.parametrize("version", ["server-2022", "2022"])
+def test_a_windows_iso_is_checked_before_it_is_used(tmp_path, monkeypatch, version):
+    pin = ("dbazure/w.iso", hashlib.sha256(b"windows").hexdigest())
+    monkeypatch.setitem(windows_unattend.WINDOWS_ISOS, "server-2022", pin)
+    iso = tmp_path / "windows-server-2022.iso"
+    content = [b"tampered"]
+    urls = []
+
+    def retrieve(url, path):
+        urls.append(url)
+        Path(path).write_bytes(content[0])
+
+    monkeypatch.setattr(urllib.request, "urlretrieve", retrieve)
+    with pytest.raises(RuntimeError, match="pinned release"):
+        windows_unattend.download_windows_iso(version, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+    # One that an earlier version cached without a check is no exception.
+    iso.write_bytes(b"unchecked")
+    content[0] = b"windows"
+    assert windows_unattend.download_windows_iso(version, tmp_path) == iso
+    assert iso.read_bytes() == b"windows"
+    assert set(urls) == {"https://software-static.download.prss.microsoft.com/dbazure/w.iso"}
+
+    # The checked one is used again, without the network.
+    assert windows_unattend.download_windows_iso(version, tmp_path) == iso
+    assert len(urls) == 2
+
+
+def test_an_unpinned_windows_is_not_downloaded(tmp_path, monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlretrieve", lambda *a: pytest.fail("downloaded"))
+    with pytest.raises(ValueError, match="Cannot auto-download Windows 7"):
+        windows_unattend.download_windows_iso("7", tmp_path)
+    own = tmp_path / "own.iso"
+    own.write_bytes(b"mine")
+    assert windows_unattend.download_windows_iso("7", iso_path=str(own)) == own
 
 
 # -- base image ----------------------------------------------------------------

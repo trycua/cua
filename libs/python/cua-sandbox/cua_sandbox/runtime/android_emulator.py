@@ -18,17 +18,20 @@ On x86_64 hosts, uses x86_64 system images with KVM/HAXM.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import platform as _plat
 import shutil
 import socket
+import stat
 import subprocess
 import time
 import urllib.request
+import zipfile
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -41,6 +44,7 @@ from cua_sandbox._emulator_discovery import (
 )
 from cua_sandbox._names import validate_sandbox_name
 from cua_sandbox._paths import cua_home, home_tag
+from cua_sandbox.builder.windows_unattend import download_file
 from cua_sandbox.image import Image
 from cua_sandbox.runtime._twa_manifest import (
     BUBBLEWRAP_VERSION,
@@ -60,7 +64,26 @@ _KEYSTORE_PASSWORD_ENV = "CUA_PWA_KEYSTORE_PASSWORD"
 
 _SDK_ROOT = cua_home() / "android-sdk"
 _AVD_HOME = cua_home() / "android-avd"
-_CMDLINE_TOOLS_VERSION = "11076708"  # Latest as of 2024
+
+#: Android command-line tools 12.0, and the file name part and SHA-256 of
+#: ``commandlinetools-<part>-<version>_latest.zip`` for each host system. The
+#: digests are of the files whose SHA-1 and size Google lists in
+#: https://dl.google.com/android/repository/repository2-3.xml. Update them with
+#: the version.
+_CMDLINE_TOOLS_VERSION = "11076708"
+_CMDLINE_TOOLS = {
+    "darwin": ("mac", "7bc5c72ba0275c80a8f19684fb92793b83a6b5c94d4d179fc5988930282d7e64"),
+    "linux": ("linux", "2d2d50857e4eb553af5a6dc3ad507a17adf43d115264b1afc116f95c92e5e258"),
+    "windows": ("win", "4d6931209eebb1bfb7c7e8b240a6a3cb3ab24479ea294f3539429574b1eec862"),
+}
+
+#: ``package.json`` and ``package-lock.json`` of the pinned Bubblewrap. The lock
+#: has the SHA-512 of every package. Update it with ``BUBBLEWRAP_VERSION``.
+_BUBBLEWRAP_LOCK_DIR = Path(__file__).parent / "bubblewrap"
+#: The Gradle that Bubblewrap's project template downloads to build the APK, as published at
+#: https://services.gradle.org/distributions/gradle-8.11.1-bin.zip.sha256
+_BUBBLEWRAP_GRADLE = "gradle-8.11.1-bin.zip"
+_BUBBLEWRAP_GRADLE_SHA256 = "f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6"
 
 #: Seconds an APK download may stall before it fails.
 _APK_DOWNLOAD_TIMEOUT = 60
@@ -110,6 +133,74 @@ def _sdk_path() -> Path:
     return _SDK_ROOT
 
 
+def _extract_zip(archive: Path, dest: Path) -> None:
+    """Unpack ``archive`` into ``dest``. Refuses the whole archive when one of
+    its members is a link or could land outside ``dest``."""
+    with zipfile.ZipFile(archive) as zf:
+        for member in zf.infolist():
+            # Checked as it is in the archive: zipfile cleans up `filename`.
+            name = member.orig_filename
+            windows = PureWindowsPath(name)
+            if (
+                not name
+                or "\0" in name
+                or "\\" in name
+                or PurePosixPath(name).is_absolute()
+                or windows.drive
+                or ".." in windows.parts
+                or stat.S_ISLNK(member.external_attr >> 16)
+            ):
+                raise RuntimeError(f"Refusing to unpack {archive.name}: unsafe member {name!r}")
+        zf.extractall(dest)
+
+
+def _publish_dir(staged: Path, dest: Path, marker: Path) -> None:
+    """Give the finished directory ``staged`` the name ``dest``.
+
+    ``marker`` is a relative path that every complete directory has. A ``dest``
+    without it is an unfinished install and is replaced; one with it was put
+    there by another process meanwhile and is kept.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if (dest / marker).exists():
+            return
+        if os.path.lexists(dest):
+            dest.rename(staged.with_name(f"{staged.name}.replaced"))
+        staged.rename(dest)
+    except OSError:
+        if not (dest / marker).exists():
+            raise
+
+
+def _install_cmdline_tools(sdk: Path, sdkmanager: str) -> None:
+    """Install the pinned command-line tools as ``cmdline-tools/latest``.
+
+    They run on this machine, so nothing is unpacked before its SHA-256 matched,
+    and the final name only appears once everything is in place.
+    """
+    system = _plat.system().lower()
+    if system not in _CMDLINE_TOOLS:
+        raise RuntimeError(f"Android SDK auto-install not supported on {system}.")
+    part, sha256 = _CMDLINE_TOOLS[system]
+    name = f"commandlinetools-{part}-{_CMDLINE_TOOLS_VERSION}_latest.zip"
+    marker = Path("bin") / sdkmanager
+    with staging_dir(sdk, ".cmdline-tools-") as staging:
+        archive = download_file(
+            f"https://dl.google.com/android/repository/{name}",
+            staging / name,
+            "Android command-line tools",
+            sha256=sha256,
+        )
+        _extract_zip(archive, staging / "unpacked")
+        tools = staging / "unpacked" / "cmdline-tools"
+        if not (tools / marker).is_file():
+            raise RuntimeError(f"{sdkmanager} not found in {name}")
+        for script in (tools / "bin").iterdir():  # zipfile drops the file modes
+            script.chmod(0o755)
+        _publish_dir(tools, sdk / "cmdline-tools" / "latest", marker)
+
+
 def _ensure_sdk() -> Path:
     """Ensure Android SDK command-line tools, emulator, and platform-tools are installed."""
     sdk = _sdk_path()
@@ -125,40 +216,8 @@ def _ensure_sdk() -> Path:
         return sdk
 
     logger.info(f"Android SDK not found. Installing to {sdk} ...")
-    sdk.mkdir(parents=True, exist_ok=True)
-
-    # Download command-line tools
     if not sdkmanager_bin.exists():
-        system = _plat.system().lower()
-        if system == "darwin":
-            tools_url = f"https://dl.google.com/android/repository/commandlinetools-mac-{_CMDLINE_TOOLS_VERSION}_latest.zip"
-        elif system == "linux":
-            tools_url = f"https://dl.google.com/android/repository/commandlinetools-linux-{_CMDLINE_TOOLS_VERSION}_latest.zip"
-        elif system == "windows":
-            tools_url = f"https://dl.google.com/android/repository/commandlinetools-win-{_CMDLINE_TOOLS_VERSION}_latest.zip"
-        else:
-            raise RuntimeError(f"Android SDK auto-install not supported on {system}.")
-
-        import zipfile
-
-        zip_path = sdk / "cmdline-tools.zip"
-        logger.info("Downloading Android command-line tools ...")
-        urllib.request.urlretrieve(tools_url, str(zip_path))
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(sdk / "cmdline-tools")
-        # Move to expected path
-        extracted = sdk / "cmdline-tools" / "cmdline-tools"
-        dest = sdk / "cmdline-tools" / "latest"
-        if extracted.exists() and not dest.exists():
-            extracted.rename(dest)
-        zip_path.unlink()
-        # Ensure scripts are executable
-        for f in (sdk / "cmdline-tools" / "latest" / "bin").iterdir():
-            f.chmod(0o755)
-
-    sdkmanager_bin = sdk / "cmdline-tools" / "latest" / "bin" / f"sdkmanager{_bat}"
-    if not sdkmanager_bin.exists():
-        raise RuntimeError(f"sdkmanager not found at {sdkmanager_bin}")
+        _install_cmdline_tools(sdk, sdkmanager_bin.name)
 
     env = _java_env()
 
@@ -379,46 +438,60 @@ def _reusable_avd(name: str, env: dict) -> bool:
     return True
 
 
+def _pin_gradle(core: Path) -> None:
+    """Make every project of the Bubblewrap at ``core`` check the Gradle it downloads."""
+    properties = core / "template_project" / "gradle" / "wrapper" / "gradle-wrapper.properties"
+    text = properties.read_text(encoding="utf-8")
+    url = f"distributionUrl=https\\://services.gradle.org/distributions/{_BUBBLEWRAP_GRADLE}"
+    if url not in text.splitlines() or "distributionSha256Sum" in text:
+        raise RuntimeError(f"bubblewrap does not use the pinned {_BUBBLEWRAP_GRADLE}")
+    properties.write_text(
+        f"{text.rstrip()}\ndistributionSha256Sum={_BUBBLEWRAP_GRADLE_SHA256}\n", encoding="utf-8"
+    )
+
+
 def _bubblewrap_bin(npm: str, env: dict) -> Path:
     """The pinned Bubblewrap CLI, installed under the cua home on first use.
 
     A ``bubblewrap`` found on PATH is not used: the manifest checks are written
-    for the templates of one exact release.
+    for the templates of one exact release. ``npm ci`` installs exactly the
+    packages of the lockfile next to this module and checks each one against its
+    digest there. The directory is named after those pins and gets that name only once
+    complete, so an install made from other pins is never used.
     """
-    root = cua_home() / "bubblewrap" / BUBBLEWRAP_VERSION
-    packages = root / "node_modules" / "@bubblewrap"
+    lock = [(_BUBBLEWRAP_LOCK_DIR / n).read_bytes() for n in ("package.json", "package-lock.json")]
+    pins = hashlib.sha256(b"\0".join([*lock, _BUBBLEWRAP_GRADLE_SHA256.encode()])).hexdigest()
+    root = cua_home() / "bubblewrap" / f"{BUBBLEWRAP_VERSION}-{pins[:16]}"
     ext = ".cmd" if _plat.system().lower() == "windows" else ""
-    binary = root / "node_modules" / ".bin" / f"bubblewrap{ext}"
+    binary = Path("node_modules") / ".bin" / f"bubblewrap{ext}"
+    if (root / binary).exists():
+        return root / binary
 
-    def installed(package: str) -> bool:
-        try:
-            meta = json.loads((packages / package / "package.json").read_text())
-        except (OSError, ValueError):
-            return False
-        return meta.get("version") == BUBBLEWRAP_VERSION
-
-    if not (installed("cli") and installed("core") and binary.exists()):
-        root.mkdir(parents=True, exist_ok=True)
-        logger.info(f"Installing @bubblewrap/cli@{BUBBLEWRAP_VERSION} ...")
-        subprocess.run(
-            [
-                npm,
-                "install",
-                "--prefix",
-                str(root),
-                "--save-exact",
-                "--ignore-scripts",
-                f"@bubblewrap/cli@{BUBBLEWRAP_VERSION}",
-                f"@bubblewrap/core@{BUBBLEWRAP_VERSION}",
-            ],
-            check=True,
-            capture_output=True,
+    logger.info(f"Installing @bubblewrap/cli@{BUBBLEWRAP_VERSION} ...")
+    with staging_dir(root.parent, "install-") as staging:
+        install = staging / "bubblewrap"
+        install.mkdir()
+        (install / "package.json").write_bytes(lock[0])
+        (install / "package-lock.json").write_bytes(lock[1])
+        _run_step(
+            "Installing bubblewrap (npm ci)",
+            [npm, "ci", "--prefix", str(install), "--ignore-scripts", "--no-audit", "--no-fund"],
             env=env,
             timeout=300,
         )
-        if not (installed("cli") and installed("core") and binary.exists()):
-            raise RuntimeError(f"bubblewrap {BUBBLEWRAP_VERSION} not found in {root} after install")
-    return binary
+        packages = install / "node_modules" / "@bubblewrap"
+        for package in ("cli", "core"):
+            meta = json.loads((packages / package / "package.json").read_text(encoding="utf-8"))
+            if meta.get("version") != BUBBLEWRAP_VERSION:
+                raise RuntimeError(
+                    f"npm installed @bubblewrap/{package} {meta.get('version')}, "
+                    f"expected {BUBBLEWRAP_VERSION}"
+                )
+        if not (install / binary).exists():
+            raise RuntimeError(f"bubblewrap {BUBBLEWRAP_VERSION} has no {binary}")
+        _pin_gradle(packages / "core")
+        _publish_dir(install, root, binary)
+    return root / binary
 
 
 def _run_step(what: str, cmd: list[str], *, env: dict, timeout: float) -> str:
@@ -779,7 +852,6 @@ class AndroidEmulatorRuntime(Runtime):
         is the colon-separated hex digest of the signing certificate — ready to
         embed in the server's ``/.well-known/assetlinks.json``.
         """
-        import hashlib
         import json as _json
         from urllib.parse import urlparse
 
@@ -1068,7 +1140,6 @@ class AndroidEmulatorRuntime(Runtime):
         if not apk_path.lower().startswith(("http://", "https://")):
             return Path(apk_path)
 
-        import hashlib
         import re
         import tempfile
 

@@ -473,10 +473,15 @@ def build(tmp_path, monkeypatch):
             content = Path(argv[argv.index("-keystore") + 1]).read_bytes()
             stdout = f"SHA256: {hashlib.sha256(content).hexdigest()}\n"
             passwords.append(kwargs["env"][argv[argv.index("-storepass:env") + 1]])
-        elif argv[1:2] == ["install"]:
+        elif argv[1:2] == ["ci"]:
             modules = Path(argv[argv.index("--prefix") + 1]) / "node_modules"
+            wrapper = modules / "@bubblewrap/core/template_project/gradle/wrapper"
+            wrapper.mkdir(parents=True)
+            (wrapper / "gradle-wrapper.properties").write_text(
+                "distributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip\n"
+            )
             for package in ("cli", "core"):
-                (modules / "@bubblewrap" / package).mkdir(parents=True)
+                (modules / "@bubblewrap" / package).mkdir(exist_ok=True)
                 (modules / "@bubblewrap" / package / "package.json").write_text(
                     json.dumps({"version": BUBBLEWRAP_VERSION})
                 )
@@ -501,9 +506,8 @@ def build(tmp_path, monkeypatch):
 async def test_build_uses_the_pinned_bubblewrap(build):
     commands = build.commands
     await android.AndroidEmulatorRuntime._build_pwa_apk(URL, "com.example.app")
-    install = next(c for c in commands if "install" in c)
-    assert install[-2:] == ["@bubblewrap/cli@1.28.1", "@bubblewrap/core@1.28.1"]
-    assert "-g" not in install
+    (install,) = [c for c in commands if c[0] == "npm"]
+    assert install[1] == "ci" and "--ignore-scripts" in install
     assert [c[1] for c in commands if c[0].endswith(".bin/bubblewrap")] == ["update", "build"]
 
 

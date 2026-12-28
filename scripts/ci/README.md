@@ -231,8 +231,8 @@ cannot establish AX/UIA, capture, permission, video, fixture, or browser behavio
 The canonical runner's strict environment preflight still proves those before
 any behavioral rows.
 If `CUA_E2E_SOURCE_SHA` is set, the lightweight check fails when it differs
-from the checked-out SHA. For a hosted Linux X11 lane, enter its `xvfb-run` and
-`dbus-run-session` environment before running this check.
+from the checked-out SHA. For a hosted Linux X11 lane, run this check through
+`scripts/ci/linux/x11-session.sh`, which starts the same desktop.
 
 For desktop behavior, use a diagnostic lane only to narrow a failure. The
 complete Linux, Windows, and macOS runs at the stable exact candidate SHA

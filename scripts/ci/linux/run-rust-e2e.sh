@@ -17,7 +17,7 @@ usage() {
 Usage: run-rust-e2e.sh [--no-build]
 
 The caller must provide a real or virtual Linux desktop session. For a
-headless session, wrap this command in xvfb-run and dbus-run-session.
+headless X11 session, run this command through x11-session.sh.
 The contributor-facing command always runs the complete matrix.
 EOF
 }

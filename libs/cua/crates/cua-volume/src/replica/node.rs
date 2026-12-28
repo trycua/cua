@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, watch};
 
-use super::copymark::CopyMark;
+use super::copymark::{CopyMark, position_word};
 use super::detector::{Detector, Health, Timing};
 use super::era::{EraRec, Eras, Pos};
 use super::link::{Counters, Handler, Link, Stream};
@@ -275,6 +275,9 @@ pub(super) struct Inner {
     pub closed: AtomicBool,
     pub frozen: watch::Sender<bool>,
     pub is_client: AtomicBool,
+    /// Whether reads are answered from this machine's own copy: it keeps one,
+    /// and it is whole (see [`Inner::refresh_holds`]).
+    pub holds: AtomicBool,
     pub started: AtomicBool,
     pub hashes: Mutex<HashMap<String, Arc<Vec<String>>>>,
     pub seq_ack_counter: AtomicU64,
@@ -307,7 +310,9 @@ fn is_refusal(e: &Error) -> bool {
 
 fn load_eras(dir: &Path) -> Result<Option<Eras>> {
     match std::fs::read(dir.join("era.json")) {
-        Ok(b) => Ok(serde_json::from_slice(&b).ok()),
+        Ok(b) => Ok(serde_json::from_slice(&b)
+            .ok()
+            .filter(|e: &Eras| !e.recs.is_empty())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -315,15 +320,40 @@ fn load_eras(dir: &Path) -> Result<Option<Eras>> {
 
 /// Replaces `path` whole, on the disk before it returns.
 pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file(path, bytes)?;
+    sync_parent(path)
+}
+
+/// Replaces `path` whole. A power cut may still bring the old file back until
+/// [`sync_parent`].
+pub(super) fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
-    cua_home::guard_write(path)?;
     let tmp = path.with_extension("tmp");
+    cua_home::guard_write(path)?;
+    cua_home::guard_write(&tmp)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    // A link in its place is not followed to some other file.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Makes the rename that put `path` in place last through a power cut.
+pub(super) fn sync_parent(path: &Path) -> Result<()> {
+    // Windows has no such call for a directory.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -339,16 +369,22 @@ fn open_copy(dir: &Path, me: &str, eras: &Eras, known: bool, log: &mut OpLog) ->
         .clone()
         .unwrap_or_else(|| CopyMark::incomplete(&eras.lineage));
     let owner = eras.owner() == me;
-    if known && log.found() != Found::Whole {
+    if mark.stale_log {
+        log.reset_to(Pos::ZERO)?;
+        mark.stale_log = false;
+    }
+    let cut_short = known && log.found() != Found::Whole;
+    if cut_short {
         tracing::warn!(found = ?log.found(), "replica: the log lost its end");
         mark.lost_log = owner;
     }
     // An owner has the volume by definition. Any other machine needs a copy
-    // that ended well (an older build left no word of it), and a log that
-    // still reaches back to it.
+    // that ended well (an older build left no word of it), and a log that is
+    // whole and still reaches back to it: what a cut log lost may be in the
+    // files already, and no record tells.
     if owner {
         mark.complete = mark.complete.or(Some(log.tail()));
-    } else if mark.complete.is_some_and(|p| p > log.tail()) {
+    } else if cut_short || mark.complete.is_some_and(|p| p > log.tail()) {
         mark.complete = None;
     }
     // The mark first: a crash after the repair would hide the loss.
@@ -462,6 +498,7 @@ impl ReplicaNode {
             closed: AtomicBool::new(false),
             frozen,
             is_client: AtomicBool::new(false),
+            holds: AtomicBool::new(false),
             started: AtomicBool::new(false),
             hashes: Mutex::new(HashMap::new()),
             seq_ack_counter: AtomicU64::new(0),
@@ -613,7 +650,7 @@ impl ReplicaNode {
                     alive: !self.inner.self_away.load(Ordering::SeqCst),
                     down: false,
                     stable: true,
-                    replica: layout.role_of(id) == Role::Replica && self.inner.copy_complete(&st),
+                    replica: layout.role_of(id) == Role::Replica && self.inner.holds_all(&st),
                     facts,
                 });
                 continue;
@@ -637,7 +674,9 @@ impl ReplicaNode {
                 }),
                 stable,
                 replica: layout.role_of(id) == Role::Replica
-                    && p.is_some_and(|p| p.copy_complete == Some(true)),
+                    && p.is_some_and(|p| {
+                        p.copy_complete == Some(true) && (p.pending == 0 || id == st.eras.owner())
+                    }),
                 facts,
             });
         }
@@ -737,6 +776,21 @@ impl Inner {
         let l = self.layout_locked(st);
         self.is_client
             .store(l.role_of(&self.me) == Role::Client, Ordering::SeqCst);
+        self.refresh_holds(st);
+    }
+
+    /// Notes for the readers, who do not take the state lock, whether this
+    /// machine's own copy may answer them (state lock held).
+    pub(super) fn refresh_holds(&self, st: &State) {
+        let holds = !self.is_client.load(Ordering::SeqCst) && self.copy_complete(st);
+        self.holds.store(holds, Ordering::SeqCst);
+    }
+
+    /// Whether this machine holds everything it can be asked for: a whole
+    /// copy, and no change of its own that the owner has not taken. (The
+    /// owner orders its own next.)
+    pub(super) fn holds_all(&self, st: &State) -> bool {
+        self.copy_complete(st) && (st.outbox.is_empty() || st.eras.owner() == self.me)
     }
 
     pub(super) fn member_facts(&self, st: &State, id: &str) -> Facts {
@@ -803,8 +857,8 @@ impl Inner {
             } else {
                 Some("this machine cannot store more of the volume".into())
             },
-            applied: st.log.tail(),
-            tail: st.log.tail(),
+            applied: self.applied(st),
+            tail: self.applied(st),
             facts: self.my_facts(),
             pending: st.outbox.len() as u64,
             copy_complete: Some(self.copy_complete(st)),
@@ -818,8 +872,8 @@ impl Inner {
             chan,
             lineage: st.eras.lineage.clone(),
             eras: st.eras.recs.iter().rev().take(8).rev().cloned().collect(),
-            applied: st.log.tail(),
-            tail: st.log.tail(),
+            applied: self.applied(st),
+            tail: self.applied(st),
             facts: self.my_facts(),
             v: wire::VERSION,
             copy_complete: Some(self.copy_complete(st)),
@@ -1112,6 +1166,7 @@ impl Inner {
     /// afterwards.
     pub(super) async fn peer_up(self: &Arc<Self>, h: Hello) {
         let now = Instant::now();
+        let applied = position_word(h.applied, h.copy_complete);
         let mut reconcile = false;
         let mut join = false;
         {
@@ -1134,23 +1189,23 @@ impl Inner {
                     let _ = save_eras(&self.dir, &st.eras);
                     reconcile = true;
                 }
-                self.check_history(&mut st, h.applied);
+                self.check_history(&mut st, applied);
             }
             let other_lineage = h.lineage != st.eras.lineage;
-            let divergence = st.eras.divergence(h.applied);
+            let divergence = st.eras.divergence(applied);
             let p = self.peer_state(&mut st, &h.machine);
             p.det.arrival(now);
             p.facts = h.facts.clone();
             p.heard_ms = self.wall_ms();
             p.lineage = h.lineage.clone();
-            p.applied = h.applied;
+            p.applied = applied;
             p.tail = h.tail;
             // What a machine of another volume has applied says nothing
             // about this one.
             p.acked = if other_lineage {
                 Pos::ZERO
             } else {
-                divergence.unwrap_or(h.applied)
+                divergence.unwrap_or(applied)
             };
             p.copy_complete = if other_lineage {
                 None
@@ -1257,6 +1312,7 @@ impl Inner {
 
     pub(super) async fn on_beat(self: &Arc<Self>, peer: &str, b: Beat) {
         let now = Instant::now();
+        let applied = position_word(b.applied, b.copy_complete);
         let mut reconcile = false;
         let mut join: Option<Hello> = None;
         let joined_us;
@@ -1291,7 +1347,7 @@ impl Inner {
                     reconcile = true;
                 }
                 if !b.lineage.is_empty() {
-                    self.check_history(&mut st, b.applied);
+                    self.check_history(&mut st, applied);
                 }
             }
             if let Some(m) = st.members.get_mut(peer) {
@@ -1299,7 +1355,7 @@ impl Inner {
             }
             let wall = self.wall_ms();
             let mine = st.eras.lineage.clone();
-            let divergence = st.eras.divergence(b.applied);
+            let divergence = st.eras.divergence(applied);
             let p = self.peer_state(&mut st, peer);
             let was_other_lineage = p.other_lineage(&mine);
             if !b.lineage.is_empty() {
@@ -1309,7 +1365,7 @@ impl Inner {
             joined_us = was_other_lineage && !other_lineage;
             p.det.arrival(now);
             p.facts = b.facts;
-            p.applied = b.applied;
+            p.applied = applied;
             p.tail = b.tail;
             p.pending = b.pending;
             p.problem = b.problem;
@@ -1323,7 +1379,7 @@ impl Inner {
                 p.acked = Pos::ZERO;
                 p.copy_complete = None;
             } else {
-                let applied = divergence.unwrap_or(b.applied);
+                let applied = divergence.unwrap_or(applied);
                 p.answer(applied);
                 p.acked = applied;
                 p.copy_complete = copy_word(b.copy_complete, divergence);
@@ -1613,7 +1669,7 @@ impl Inner {
         let st = self.st.lock().await;
         let layout = self.layout_locked(&st);
         let owner = st.eras.owner().to_string();
-        let tail = st.log.tail();
+        let tail = self.applied(&st);
         let name_of = |id: &str| {
             st.members
                 .get(id)
@@ -1627,10 +1683,9 @@ impl Inner {
         } else {
             st.peers.get(&owner).map_or(tail, |p| p.tail)
         };
-        let mine = self.copy_complete(&st);
+        let mine = self.holds_all(&st);
         let i_hold = owner == self.me
             || (mine
-                && st.outbox.is_empty()
                 && layout.role_of(&self.me) == Role::Replica
                 && tail >= owner_tail
                 && st.eras.divergence(tail).is_none());
@@ -1775,5 +1830,31 @@ impl Inner {
             this_sleeps: facts.sleep_prone,
             sleep_blocked: facts.sleep_prevented,
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A link where the temporary file goes would send the bytes elsewhere.
+    #[test]
+    fn a_link_in_place_of_the_temporary_file_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, other) = (dir.path().join("era.json"), dir.path().join("other"));
+        write_synced(&path, b"one").unwrap();
+        std::fs::write(&other, b"mine").unwrap();
+        std::os::unix::fs::symlink(&other, dir.path().join("era.tmp")).unwrap();
+        write_synced(&path, b"two").unwrap_err();
+        assert_eq!(std::fs::read(&other).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&path).unwrap(), b"one");
+    }
+
+    #[test]
+    fn a_history_without_eras_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = br#"{"lineage":"x","recs":[]}"#;
+        std::fs::write(dir.path().join("era.json"), empty).unwrap();
+        assert_eq!(load_eras(dir.path()).unwrap(), None);
     }
 }

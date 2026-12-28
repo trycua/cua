@@ -281,7 +281,7 @@ impl Inner {
 
     pub(super) async fn handle_snapshot(self: &Arc<Self>, link: &Arc<Link>, at: Pos) -> Msg {
         let _g = self.gate.lock().await;
-        {
+        let epoch = {
             let mut st = self.st.lock().await;
             if link.peer != st.eras.owner() {
                 st.fenced_writes += 1;
@@ -289,9 +289,29 @@ impl Inner {
                     eras: st.eras.recs.clone(),
                 };
             }
-        }
+            if at.epoch > st.eras.epoch() {
+                // The era comes first: only its base tells which records of
+                // this machine the owner never saw. The copy would replace
+                // what they did, and the log that says so.
+                return Msg::Behind {
+                    applied: self.applied(&st),
+                };
+            }
+            st.eras.epoch()
+        };
         let r = match self.settle_past().await {
-            Ok(()) => self.pull_snapshot(link, at).await,
+            Ok(()) => {
+                {
+                    // A whole copy is never taken back to an earlier position:
+                    // the owner's news of why it is there has yet to come.
+                    let st = self.st.lock().await;
+                    let tail = st.log.tail();
+                    if self.copy_complete(&st) && at < tail && st.eras.divergence(tail).is_none() {
+                        return Msg::Behind { applied: tail };
+                    }
+                }
+                self.pull_snapshot(link, at, epoch).await
+            }
             Err(e) => Err(e),
         };
         match r {
@@ -306,8 +326,10 @@ impl Inner {
     /// Compares every file with the owner's and takes the owner's version of
     /// each that differs (gate held). A version of this machine that the
     /// owner has never seen goes to the owner as a change, so that it ends up
-    /// in the volume (as a conflict copy when both have the file).
-    async fn pull_snapshot(self: &Arc<Self>, link: &Arc<Link>, at: Pos) -> Result<()> {
+    /// in the volume (as a conflict copy when both have the file). `epoch` is
+    /// the era this machine had settled its own records in: one that begins
+    /// meanwhile may leave more of them behind.
+    async fn pull_snapshot(self: &Arc<Self>, link: &Arc<Link>, at: Pos, epoch: u64) -> Result<()> {
         let peer = link.peer.clone();
         // From here on the files are a mix, whatever interrupts this.
         let lineage = {
@@ -371,7 +393,7 @@ impl Inner {
             }
         }
         let mut st = self.st.lock().await;
-        if st.eras.lineage != lineage || st.eras.owner() != peer {
+        if st.eras.lineage != lineage || st.eras.owner() != peer || st.eras.epoch() != epoch {
             return Err(Error::Backend(
                 "the volume moved during a full copy; it starts again".into(),
             ));
@@ -519,6 +541,7 @@ impl Inner {
     /// log or replaces it calls this first: a record past the divergent tail
     /// would hide it for good.
     pub(super) async fn settle_past(&self) -> Result<()> {
+        self.drop_stale_log(&mut *self.st.lock().await)?;
         self.recover_intent_gated().await?;
         self.reconcile_locked().await
     }
@@ -629,6 +652,11 @@ impl Inner {
     /// owner as changes against nothing (identical files merge, different
     /// ones become conflict copies).
     pub(super) async fn join_lineage(self: &Arc<Self>, h: Hello) {
+        if h.lineage.is_empty() || h.eras.is_empty() {
+            // Nothing says who owns it.
+            tracing::warn!(other = %h.machine, "replica: the other machine's volume has no history; not joining it");
+            return;
+        }
         let _g = self.gate.lock().await;
         // The log starts over below.
         if let Err(e) = self.recover_intent_gated().await {
@@ -675,7 +703,10 @@ impl Inner {
             lineage: h.lineage.clone(),
             recs: h.eras.clone(),
         };
-        let mark = CopyMark::incomplete(&eras.lineage);
+        let mark = CopyMark {
+            stale_log: true,
+            ..CopyMark::incomplete(&eras.lineage)
+        };
         let saved = mark
             .save(&self.dir)
             .and_then(|()| save_eras(&self.dir, &eras));
@@ -685,8 +716,8 @@ impl Inner {
         }
         st.copy = mark;
         st.eras = eras;
-        if let Err(e) = st.log.reset_to(Pos::ZERO) {
-            tracing::warn!(error = %e, "replica: the log of the volume left behind stays until the full copy");
+        if let Err(e) = self.drop_stale_log(&mut st) {
+            tracing::warn!(error = %e, "replica: the log of the volume left behind stays until it can be replaced");
         }
         self.applied_tx.send_replace(Pos::ZERO);
         for p in st.peers.values_mut() {
@@ -694,7 +725,10 @@ impl Inner {
             p.answered = Pos::ZERO;
             p.missed_acks = 0;
             p.ack_rtt_ms = None;
+            // Said of the volume left behind.
+            p.copy_complete = None;
         }
+        self.refresh_roles(&mut st);
     }
 
     #[allow(dead_code)]

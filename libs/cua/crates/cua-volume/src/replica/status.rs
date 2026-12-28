@@ -63,7 +63,8 @@ pub struct ReplicaStatus {
     pub epoch: u64,
     pub applied: Pos,
     pub tail: Pos,
-    /// This machine holds a whole copy of the volume.
+    /// This machine holds a whole copy of the volume, and no change of its
+    /// own still waits for the owner.
     #[serde(default)]
     pub copy_complete: bool,
     pub peers: Vec<PeerView>,

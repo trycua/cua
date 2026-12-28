@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::era::Pos;
+use super::node::{replace_file, sync_parent};
 use crate::backend::ObjectMeta;
 use crate::{Error, Result};
 
@@ -79,6 +80,12 @@ pub enum Found {
     Missing,
 }
 
+/// Whether a record at `next` can come right after `prev`: in the same era
+/// nothing is missing between them.
+fn follows(prev: Pos, next: Pos) -> bool {
+    next > prev && (next.epoch != prev.epoch || next.seq == prev.seq + 1)
+}
+
 /// The log on disk plus the records kept in memory.
 #[derive(Debug)]
 pub struct OpLog {
@@ -94,12 +101,18 @@ pub struct OpLog {
     /// The file may hold more than `good_len` (part of a line). Nothing is
     /// written after it until it is cut off.
     dirty: bool,
+    /// The file was replaced, and may not stay so through a power cut. What
+    /// it holds is not relied on until it is written again.
+    unsettled: bool,
     /// Tests: the next append fails after this many bytes.
     #[cfg(test)]
     fail_append_after: Option<usize>,
     /// Tests: cutting off a partial line fails.
     #[cfg(test)]
     fail_repair: bool,
+    /// Tests: the next replaced file cannot be made to last.
+    #[cfg(test)]
+    fail_settle: bool,
 }
 
 impl OpLog {
@@ -141,8 +154,8 @@ impl OpLog {
             }
             let r: Record = serde_json::from_slice(line).map_err(|e| damaged(n, e.to_string()))?;
             let prev = recs.last().map_or(floor, |r| r.pos);
-            if r.pos <= prev {
-                return Err(damaged(n, format!("{} is not after {prev}", r.pos)));
+            if !follows(prev, r.pos) {
+                return Err(damaged(n, format!("{} does not follow {prev}", r.pos)));
             }
             recs.push(r);
         }
@@ -161,10 +174,13 @@ impl OpLog {
             found,
             good_len: good_len as u64,
             dirty: found == Found::Torn,
+            unsettled: false,
             #[cfg(test)]
             fail_append_after: None,
             #[cfg(test)]
             fail_repair: false,
+            #[cfg(test)]
+            fail_settle: false,
         })
     }
 
@@ -176,7 +192,7 @@ impl OpLog {
     /// Makes the file hold exactly the whole records: creates it, or cuts
     /// off what a failed or interrupted append left.
     pub fn repair(&mut self) -> Result<()> {
-        if self.good_len == 0 {
+        if self.good_len == 0 || self.unsettled {
             return self.rewrite();
         }
         if !self.dirty {
@@ -202,16 +218,19 @@ impl OpLog {
             serde_json::to_writer(&mut out, r)?;
             out.push(b'\n');
         }
-        cua_home::guard_write(&self.path)?;
-        let tmp = self.path.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&out)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &self.path)?;
+        replace_file(&self.path, &out)?;
+        // From here on the file is the new one. If that cannot be made to
+        // last, the caller goes back to the records it had, and they are
+        // written again before anything else is.
         self.good_len = out.len() as u64;
         self.dirty = false;
+        self.unsettled = true;
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_settle) {
+            return Err(Error::Backend("the test does not let it last".into()));
+        }
+        sync_parent(&self.path)?;
+        self.unsettled = false;
         Ok(())
     }
 
@@ -241,7 +260,7 @@ impl OpLog {
             return Err(std::io::Error::other("No space left on device"));
         }
         f.write_all(bytes)?;
-        f.sync_data()
+        f.sync_all()
     }
 
     /// Forgets the oldest records of a log that grew past twice `keep`. The
@@ -319,9 +338,9 @@ impl OpLog {
         let mut prev = self.tail();
         let mut bytes = Vec::new();
         for r in &recs {
-            if r.pos <= prev {
+            if !follows(prev, r.pos) {
                 return Err(Error::Backend(format!(
-                    "oplog: {} is not after {prev}",
+                    "oplog: {} does not follow {prev}",
                     r.pos
                 )));
             }
@@ -463,7 +482,7 @@ mod tests {
             let text = std::fs::read_to_string(d.path().join("oplog.jsonl")).unwrap();
             (d, text)
         };
-        let damages: [fn(&str) -> String; 4] = [
+        let damages: [fn(&str) -> String; 5] = [
             // What a failed append followed by a good one used to leave.
             |t| {
                 t.replacen(
@@ -473,6 +492,11 @@ mod tests {
                 )
             },
             |t| t.replacen("\"seq\":3", "\"seq\":1", 1),
+            // A whole line is gone from the middle.
+            |t| {
+                let lines = t.split_inclusive('\n');
+                lines.filter(|l| !l.contains("\"seq\":2")).collect()
+            },
             |t| t.replacen("\"floor\"", "\"flo", 1),
             |t| format!("{t}not a record\n"),
         ];
@@ -580,5 +604,37 @@ mod tests {
         std::fs::remove_dir(&in_the_way).unwrap();
         l.append(put(1, 7, "k")).unwrap();
         assert_eq!((l.len(), l.floor()), (2, at(5)));
+    }
+
+    /// A replaced file that may not last is written again, with what the
+    /// memory holds, before anything is added to it.
+    #[test]
+    fn a_replaced_log_that_may_not_last_is_written_again() {
+        let d = tempfile::tempdir().unwrap();
+        let mut l = OpLog::open(d.path(), 100).unwrap();
+        for s in 1..=3 {
+            l.append(put(1, s, "k")).unwrap();
+        }
+        l.fail_settle = true;
+        l.reset_to(at(9)).unwrap_err();
+        assert_eq!((l.len(), l.tail()), (3, at(3)));
+        l.append(put(1, 4, "k")).unwrap();
+        l.fail_settle = true;
+        l.cut_after(at(1)).unwrap_err();
+        l.append(put(1, 5, "k")).unwrap();
+        let l = OpLog::open(d.path(), 100).unwrap();
+        assert_eq!((l.len(), l.tail(), l.floor()), (5, at(5), Pos::ZERO));
+    }
+
+    #[test]
+    fn a_record_that_leaves_a_gap_is_not_added() {
+        let d = tempfile::tempdir().unwrap();
+        let mut l = OpLog::open(d.path(), 100).unwrap();
+        l.append(put(1, 1, "k")).unwrap();
+        l.append(put(1, 3, "k")).unwrap_err();
+        l.append_batch(vec![put(1, 2, "k"), put(1, 4, "k")])
+            .unwrap_err();
+        l.append(put(2, 1, "k")).unwrap();
+        assert_eq!(l.len(), 2);
     }
 }

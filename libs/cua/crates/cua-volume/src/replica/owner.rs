@@ -11,7 +11,6 @@
 //! The order is `gate`, then `st`; nothing takes `gate` while holding `st`.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -20,7 +19,7 @@ use std::time::{Duration, Instant};
 use super::era::Pos;
 use super::link::{CallError, Link};
 use super::merge::{self, Resolution};
-use super::node::{Inner, State};
+use super::node::{Inner, State, write_synced};
 use super::oplog::{Op, Record};
 use super::status::Durability;
 use super::wire::{Chan, Cond, Msg, Outcome, Pending, Rep, Req, Src};
@@ -102,16 +101,7 @@ impl Inner {
             epoch: turn.epoch,
             ..i
         };
-        let p = self.intent_path();
-        cua_home::guard_write(&p)?;
-        let tmp = p.with_extension("tmp");
-        {
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&serde_json::to_vec(&i)?)?;
-            f.sync_all()?;
-        }
-        std::fs::rename(&tmp, &p)?;
-        Ok(())
+        write_synced(&self.intent_path(), &serde_json::to_vec(&i)?)
     }
 
     fn clear_intent(&self) {
@@ -119,9 +109,11 @@ impl Inner {
     }
 
     /// Whether this machine orders writes now, with nothing in its log that
-    /// a later era left behind.
+    /// a later era left behind, and no log still to be started over.
     fn orders_writes(&self, st: &State) -> bool {
-        st.eras.owner() == self.me && st.eras.divergence(st.log.tail()).is_none()
+        st.eras.owner() == self.me
+            && st.eras.divergence(st.log.tail()).is_none()
+            && !self.restart_pending(st)
     }
 
     /// Whether `turn` may still log what it wrote: this machine orders
@@ -147,7 +139,8 @@ impl Inner {
         // A machine that lost the volume and took it back may still hold a
         // tail another owner did not see. New records must not cover it.
         self.settle_past().await?;
-        let st = self.st.lock().await;
+        let mut st = self.st.lock().await;
+        self.finish_restart(&mut st)?;
         Ok(self.orders_writes(&st).then(|| Turn {
             _gate: gate,
             epoch: st.eras.epoch(),
@@ -493,7 +486,8 @@ impl Inner {
                 if self.peer_holds(st, p, p.acked, pos) {
                     copies += 1;
                     possible += 1;
-                } else if p.settled()
+                } else if !st.copy.lost_log
+                    && p.settled()
                     && p.missed_acks < 2
                     && p.ack_rtt_ms
                         .is_none_or(|ms| ms * 2.0 < self.cfg.ack_wait.as_millis() as f64)
@@ -1465,7 +1459,9 @@ impl Inner {
         }
     }
 
-    /// Hands the outbox to the owner once this machine is caught up with it.
+    /// Hands the outbox to the owner once this machine is caught up with it:
+    /// a full copy still under way may yet find that the owner has the change,
+    /// or what it follows.
     pub(super) async fn submit_outbox(self: &Arc<Self>) {
         self.forget_lost_changes().await;
         if self.drain_own_outbox().await {
@@ -1487,7 +1483,7 @@ impl Inner {
                     .take(200)
                     .cloned()
                     .collect::<Vec<_>>(),
-                client || st.log.tail() >= owner_tail,
+                client || (self.copy_complete(&st) && st.log.tail() >= owner_tail),
             )
         };
         if !caught_up {
@@ -1807,14 +1803,20 @@ mod tests {
     /// A link to a laptop that answers every request with `heads`. The
     /// second value is the laptop's end.
     fn laptop_link(chan: Chan, heads: Vec<ObjectMeta>) -> (Arc<Link>, Arc<Link>) {
-        let answer: Handler = Arc::new(move |link, frame, _| {
-            let items = heads.clone();
-            Box::pin(async move {
-                let at = Pos { epoch: 2, seq: 1 };
-                let done = true;
-                link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[]);
-            })
-        });
+        laptop_link_with(
+            chan,
+            Arc::new(move |link, frame, _| {
+                let items = heads.clone();
+                Box::pin(async move {
+                    let at = Pos { epoch: 2, seq: 1 };
+                    let done = true;
+                    link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[]);
+                })
+            }),
+        )
+    }
+
+    fn laptop_link_with(chan: Chan, answer: Handler) -> (Arc<Link>, Arc<Link>) {
         let (a, b) = tokio::io::duplex(1 << 16);
         let end = |stream, peer: &str, initiated| {
             Link::spawn(
@@ -2286,5 +2288,108 @@ mod tests {
                 assert_eq!(tail(&node).await, Pos { epoch: 1, seq: 1 });
             }
         }
+    }
+
+    fn use_for_data(node: &ReplicaNode, link: &Arc<Link>) {
+        let data = PeerLinks {
+            ctl: None,
+            data: Some(link.clone()),
+        };
+        let mut links = node.inner.links.lock().unwrap();
+        links.insert("laptop".into(), data);
+    }
+
+    /// The laptop owns the volume and deletes `a` in era 2, as this machine's
+    /// log says. Returns the version that was deleted.
+    async fn deleted_by_laptop(node: &ReplicaNode) -> ObjectMeta {
+        // Empty: a full copy has no bytes to ask for.
+        let a = put(node, "a", b"").await;
+        laptop_takes_over(node).await;
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        let rec = RecordW {
+            pos: Pos { epoch: 2, seq: 1 },
+            op: Op::Delete {
+                key: "a".into(),
+                version: FsBackend::new_version(),
+                prev: Some(a.clone()),
+            },
+            at_ms: crate::now_ms(),
+            body: None,
+        };
+        let applied = rec.pos;
+        let m = node.inner.handle_append(&link, 2, vec![rec], vec![]).await;
+        assert_eq!(m, Msg::Ack { applied });
+        a
+    }
+
+    /// The laptop starts era 3 without the delete, and its full copy arrives
+    /// before word of the era: the copy waits, and the delete is handed over.
+    #[tokio::test]
+    async fn a_snapshot_waits_for_the_era_it_belongs_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let a = deleted_by_laptop(&node).await;
+        let (link, _laptop) = laptop_link(Chan::Data, vec![a.clone()]);
+        use_for_data(&node, &link);
+        let had = Pos { epoch: 2, seq: 1 };
+        let at = Pos { epoch: 3, seq: 0 };
+        let m = node.inner.handle_snapshot(&link, at).await;
+        assert_eq!(m, Msg::Behind { applied: had });
+        // Nor one from before the delete, which says nothing of an era.
+        let m = node.inner.handle_snapshot(&link, Pos { epoch: 1, seq: 1 });
+        assert_eq!(m.await, Msg::Behind { applied: had });
+        {
+            let st = node.inner.st.lock().await;
+            assert!(st.log.has(had) && node.inner.copy_complete(&st));
+        }
+        assert_eq!(node.inner.store.head("a").await.unwrap(), None);
+
+        takes_over_at(&node, "laptop", Pos { epoch: 1, seq: 1 }).await;
+        let m = node.inner.handle_snapshot(&link, at).await;
+        assert_eq!(m, Msg::Ack { applied: at });
+        let st = node.inner.st.lock().await;
+        let [p] = st.outbox.items() else {
+            panic!("one change waits: {:?}", st.outbox.items());
+        };
+        assert_eq!((p.key.as_str(), &p.meta), ("a", &None));
+        assert_eq!(p.base, Some(a.version));
+        assert_eq!(st.log.tail(), at);
+    }
+
+    /// Era 3 begins while the files are being compared: the records it leaves
+    /// behind are still in the log to be handed over.
+    #[tokio::test]
+    async fn a_snapshot_does_not_outlive_the_era_it_began_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let a = deleted_by_laptop(&node).await;
+        let (n, heads) = (node.clone(), vec![a.clone()]);
+        let (link, _laptop) = laptop_link_with(
+            Chan::Data,
+            Arc::new(move |link, frame, _| {
+                let (node, items) = (n.clone(), heads.clone());
+                Box::pin(async move {
+                    takes_over_at(&node, "laptop", Pos { epoch: 1, seq: 1 }).await;
+                    let at = Pos { epoch: 3, seq: 0 };
+                    let done = true;
+                    link.reply(frame.id, Msg::Rep(Rep::Heads { items, done, at }), &[]);
+                })
+            }),
+        );
+        use_for_data(&node, &link);
+        let had = Pos { epoch: 2, seq: 1 };
+        let m = node.inner.handle_snapshot(&link, had).await;
+        assert!(matches!(m, Msg::Error { .. }), "{m:?}");
+        {
+            let st = node.inner.st.lock().await;
+            assert!(st.log.has(had) && !node.inner.copy_complete(&st));
+        }
+        node.inner.reconcile_eras().await;
+        let st = node.inner.st.lock().await;
+        let [p] = st.outbox.items() else {
+            panic!("one change waits: {:?}", st.outbox.items());
+        };
+        assert_eq!((p.key.as_str(), &p.meta), ("a", &None));
+        assert_eq!(p.base, Some(a.version));
     }
 }

@@ -177,6 +177,11 @@ impl Inner {
                     // It would take this volume's files for its own.
                     return;
                 }
+                if st.copy.lost_log {
+                    // The positions in this log may be used twice: nothing
+                    // leaves until it has started over.
+                    return;
+                }
                 let acked = p.map_or(super::era::Pos::ZERO, |p| p.acked);
                 let partial = p.is_some_and(|p| p.copy_complete == Some(false));
                 (
@@ -298,6 +303,7 @@ impl Inner {
                     {
                         let mut st = self.st.lock().await;
                         if !same_lineage(&st, peer, &lineage)
+                            || self.beyond_partial_copy(&st, peer, applied)
                             || self.check_history(&mut st, applied)
                         {
                             return;
@@ -321,6 +327,7 @@ impl Inner {
                         let a = st.eras.adopt_from(&eras);
                         if a {
                             let _ = save_eras(&self.dir, &st.eras);
+                            self.refresh_roles(&mut st);
                         }
                         a
                     };
@@ -353,7 +360,10 @@ impl Inner {
     ) -> bool {
         {
             let mut st = self.st.lock().await;
-            if !same_lineage(&st, peer, lineage) || self.check_history(&mut st, applied) {
+            if !same_lineage(&st, peer, lineage)
+                || self.beyond_partial_copy(&st, peer, applied)
+                || self.check_history(&mut st, applied)
+            {
                 return false;
             }
             if let Some(p) = st.peers.get_mut(peer) {
@@ -1420,6 +1430,9 @@ mod tests {
         for _ in 0..5 {
             beat(&node, None, at(5)).await;
             assert_eq!(node.status().await.copies_now, 1);
+            // Not even one that says it is where the old log ends.
+            beat(&node, None, at(3)).await;
+            assert_eq!(node.status().await.copies_now, 1);
         }
         assert_eq!(node.inner.st.lock().await.eras.epoch(), 2);
         std::fs::remove_dir(&in_the_way).unwrap();
@@ -1458,5 +1471,93 @@ mod tests {
             .await;
             assert!(r.unwrap_err().to_string().contains("replication log"));
         }
+    }
+
+    /// While the log cannot start over, nothing is written in the new era and
+    /// nothing is shipped from the old log, also after a restart. A write
+    /// finishes it, without waiting for another machine.
+    #[tokio::test(start_paused = true)]
+    async fn an_owner_whose_log_has_yet_to_start_over_takes_no_writes() {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let net = SimNet::new();
+            let (_laptop, mut dialed) = net.join("laptop");
+            let mut node = studio_on(&net, dir.path()).await;
+            write_up_to(&node, 3).await;
+            let in_the_way = node.inner.dir.join("oplog.tmp");
+            std::fs::create_dir(&in_the_way).unwrap();
+            let h = hello(&node, None, at(5)).await;
+            let (_link, mut requests) = connect(&node, &mut dialed, h).await;
+            if restart {
+                drop(node);
+                node = studio(dir.path()).await;
+            } else {
+                // The old log has two records the laptop says it lacks.
+                beat(&node, None, at(1)).await;
+                let inner = node.inner.clone();
+                tokio::spawn(async move { inner.ship_until_idle("laptop").await });
+                assert_quiet(&mut requests).await;
+            }
+            let write = async || {
+                let b = node.backend();
+                b.put("a", b"a".to_vec(), Condition::None).await
+            };
+            for _ in 0..2 {
+                write().await.unwrap_err();
+                let st = node.inner.st.lock().await;
+                assert_eq!((st.eras.epoch(), st.log.tail()), (2, at(3)));
+                assert!(st.copy.lost_log);
+            }
+            std::fs::remove_dir(&in_the_way).unwrap();
+            write().await.unwrap();
+            let st = node.inner.st.lock().await;
+            assert_eq!(st.eras.epoch(), 2);
+            assert_eq!(st.log.tail(), Pos { epoch: 2, seq: 1 });
+            assert_eq!(st.log.floor(), Pos { epoch: 2, seq: 0 });
+            assert!(!st.copy.lost_log);
+        }
+    }
+
+    /// The studio took the volume in era 2 and its log lost every record of
+    /// it. The laptop may hold one: era 2 is not used again.
+    #[tokio::test(start_paused = true)]
+    async fn an_era_that_may_have_had_records_is_not_used_to_start_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = studio(dir.path()).await;
+        write_up_to(&node, 3).await;
+        {
+            let mut st = node.inner.st.lock().await;
+            st.eras.adopt(EraRec {
+                epoch: 2,
+                owner: "studio".into(),
+                base: at(3),
+                at_ms: 0,
+            });
+            st.copy.lost_log = true;
+        }
+        beat(&node, None, at(3)).await;
+        assert_eq!(node.inner.st.lock().await.eras.epoch(), 3);
+    }
+
+    /// A machine that is still copying may say where the log of the volume it
+    /// left had got to. That is no news of records lost here.
+    #[tokio::test(start_paused = true)]
+    async fn the_position_of_a_copy_that_is_not_whole_starts_no_era() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = studio(dir.path()).await;
+        write_up_to(&node, 3).await;
+        let far = Pos { epoch: 7, seq: 100 };
+        let mut h = hello(&node, None, far).await;
+        h.copy_complete = Some(false);
+        node.inner.peer_up(h).await;
+        assert!(!ack(&node, far).await);
+        {
+            let st = node.inner.st.lock().await;
+            assert_eq!((st.eras.epoch(), st.log.tail()), (1, at(3)));
+        }
+        assert_eq!(standing(&node).await, (Pos::ZERO, Pos::ZERO, 0));
+        // Later answers are not hidden by it.
+        assert!(ack(&node, at(3)).await);
+        assert_eq!(standing(&node).await.1, at(3));
     }
 }

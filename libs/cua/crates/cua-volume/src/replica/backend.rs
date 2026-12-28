@@ -3,8 +3,9 @@
 
 //! The `Backend` the drive sees: one volume across your machines.
 //!
-//! Machines that hold a copy answer reads from it; a machine that does not
-//! (a client) asks one that does, and the block cache sits in front of it.
+//! Machines that hold a whole copy answer reads from it; a machine that does
+//! not (a client, or one still copying) asks one that does, and the block
+//! cache sits in front of it.
 //! Writes go to the owner, which orders them, logs them and ships them;
 //! unconditional writes made while the owner is away are saved and sent
 //! when it is back.
@@ -95,8 +96,10 @@ impl ReplicatedBackend {
         Err(last)
     }
 
+    /// Whether this machine answers reads itself. One that is still copying
+    /// would say that a file it lacks does not exist.
     fn holds_copy(&self) -> bool {
-        !self.inner.is_client.load(Ordering::SeqCst)
+        self.inner.holds.load(Ordering::SeqCst)
     }
 }
 

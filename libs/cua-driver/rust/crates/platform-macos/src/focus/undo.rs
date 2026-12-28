@@ -192,6 +192,9 @@ struct Order {
     raises: bool,
     /// Ordinary windows above `target` when the order began, front to back.
     covering: Vec<StackedWindow>,
+    /// The last restore could not raise one of `covering`, so the order on
+    /// screen may be wrong with the target below all of them.
+    unfinished: bool,
     /// The latest action's right to undo the target's changes.
     undo: UndoWatch,
     /// The end of the tail after the last action.
@@ -237,10 +240,10 @@ impl Rights {
     ) -> Option<(Vec<StackedWindow>, UndoWatch)> {
         let now = Instant::now();
         let kept = |o: &Order| o.is_kept(front, now);
-        let disturbed =
-            |o: &Order| stack.raised(o.target, front) || stack.displaced(o.target, &o.covering);
+        let displaced = |o: &Order| o.unfinished || stack.displaced(o.target, &o.covering);
+        let disturbed = |o: &Order| stack.raised(o.target, front) || displaced(o);
         if let Some(order) = self.order(target).filter(|o| kept(o)) {
-            if stack.displaced(target, &order.covering) {
+            if displaced(order) {
                 order.actions += 1;
                 return Some((order.covering.clone(), order.undo.clone()));
             }
@@ -254,10 +257,14 @@ impl Rights {
         None
     }
 
-    /// The windows that [`Self::displaced`] gave for `target` are back.
-    pub(super) fn restored(&mut self, target: i32) {
+    /// The restore that [`Self::displaced`] asked for ended, with every window
+    /// raised if `complete`. A new tail begins: an action may have read the
+    /// window order while it ran.
+    pub(super) fn restored(&mut self, target: i32, complete: bool, now: Instant) {
         if let Some(order) = self.order(target) {
             order.actions -= 1;
+            order.unfinished = !complete;
+            order.until = order.until.max(now + ORDER_TAIL);
         }
     }
 
@@ -305,6 +312,7 @@ impl Rights {
             front,
             raises,
             covering,
+            unfinished: false,
             undo,
             until: now + ORDER_TAIL,
             actions: 1,
@@ -823,6 +831,33 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_did_not_rise_is_tried_again_though_the_target_is_below() {
+        const OTHER: i32 = -73;
+        let (fake, guard) = desk();
+        let resting = stack(&[
+            win(USER, true, 5),
+            win(OTHER, true, 4),
+            win(OTHER, true, 8),
+            win(TARGET, true, 3),
+        ]);
+        ordered(guard, &resting);
+        // Over the lowest window alone.
+        fake.desk().stack = stack(&[
+            win(USER, true, 5),
+            win(OTHER, true, 4),
+            win(TARGET, true, 3),
+            win(OTHER, true, 8),
+        ]);
+        fake.desk().deny_window = Some((OTHER, 4));
+        assert!(guard.restore_order(TARGET, USER, None));
+        assert_ne!(fake.desk().stack, resting);
+        fake.desk().deny_window = None;
+        assert!(guard.restore_order(TARGET, USER, None));
+        assert_eq!(fake.desk().stack, resting);
+        assert!(!guard.restore_order(TARGET, USER, None));
+    }
+
+    #[test]
     fn a_raise_restores_the_prefix_above_a_multi_window_target() {
         let (fake, guard) = desk();
         let original = stack(&[
@@ -1035,7 +1070,6 @@ mod tests {
             order.until = Instant::now() + Duration::from_millis(50);
         }
         assert!(guard.restore_order(TARGET, USER, None));
-        assert!(!guard.state().lock().rights.guards(Some(TARGET)), "over");
         assert_eq!(fake.desk().stack, resting);
     }
 
@@ -1062,14 +1096,19 @@ mod tests {
             order.actions -= 1;
             order.until = Instant::now();
         }
+        // The other action reads the order now, and begins once that is over.
+        guard
+            .state()
+            .lock()
+            .rights
+            .restored(TARGET, true, Instant::now());
         let _watch = guard.guard_order(OTHER, USER, armed(guard.desktop()), Some(&partly));
         let rights = &mut guard.state().lock().rights;
         assert_eq!(
             rights.order(OTHER).unwrap().covering,
             resting.covering(OTHER)
         );
-        rights.restored(TARGET);
-        assert!(!rights.guards(Some(TARGET)), "over");
+        assert_eq!(rights.order(TARGET).unwrap().actions, 0);
     }
 
     #[test]

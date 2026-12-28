@@ -496,7 +496,10 @@ impl KeyFocus {
         if (!restored || top(&stack.0) != top(&covering)) && owned() {
             self.native.raise(front);
         }
-        self.state().lock().rights.restored(target);
+        self.state()
+            .lock()
+            .rights
+            .restored(target, restored, Instant::now());
         self.native.reordered();
         if !fronted {
             self.with_keys(|keys| keys.undone.raises += 1);

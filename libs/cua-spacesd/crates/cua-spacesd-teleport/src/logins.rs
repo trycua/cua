@@ -27,7 +27,7 @@ use cua_teleport_bundle::Platform;
 
 use crate::cookies::chrome_now_utc;
 use crate::host::HostEffects;
-use crate::ledger::ImportRecord;
+use crate::ledger::{ImportRecord, ItemRef, LoginRowRef};
 use crate::{Result, TeleportError};
 
 /// The columns this module fills when the table has them.
@@ -99,7 +99,11 @@ pub fn install_logins_with(
     }
     let key =
         crate::cookies::destination_cipher(host, local_state, service, platform, dpapi, record)?;
-    let conn = rusqlite::Connection::open(&db)
+    let mut conn = rusqlite::Connection::open(&db)
+        .map_err(|e| TeleportError::Provider(format!("opening Login Data failed: {e}")))?;
+    // All rows or none: a failure must not leave logins that nothing names.
+    let conn = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| TeleportError::Provider(format!("opening Login Data failed: {e}")))?;
     let present = columns(&conn)
         .map_err(|e| TeleportError::Provider(format!("reading Login Data schema failed: {e}")))?;
@@ -131,7 +135,7 @@ pub fn install_logins_with(
         .prepare(&sql)
         .map_err(|e| TeleportError::Provider(format!("preparing login insert failed: {e}")))?;
     let now = chrome_now_utc();
-    let mut written = 0;
+    let mut rows = Vec::with_capacity(items.len());
     for item in items {
         let encrypted = key.encrypt(&item.password);
         let args: Vec<rusqlite::types::Value> = cols
@@ -154,10 +158,18 @@ pub fn install_logins_with(
             .collect();
         stmt.execute(rusqlite::params_from_iter(args))
             .map_err(|e| TeleportError::Provider(format!("writing a saved login failed: {e}")))?;
-        record.login_row_written(&db, &item.origin, &item.username, &item.signon_realm);
-        written += 1;
+        rows.push(ItemRef::Login(LoginRowRef {
+            db: db.clone(),
+            origin_url: item.origin.clone(),
+            username_value: item.username.clone(),
+            signon_realm: item.signon_realm.clone(),
+        }));
     }
-    Ok(written)
+    drop(stmt);
+    record.merging(rows)?;
+    conn.commit()
+        .map_err(|e| TeleportError::Provider(format!("saving the logins failed: {e}")))?;
+    Ok(items.len())
 }
 
 fn columns(conn: &rusqlite::Connection) -> rusqlite::Result<std::collections::HashSet<String>> {

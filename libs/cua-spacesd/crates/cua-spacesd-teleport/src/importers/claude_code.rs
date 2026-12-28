@@ -2,15 +2,13 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Claude Code import: credentials, config and transcripts land in the guest
-//! home (credentials always 0600) and a terminal running `claude` opens.
+//! home (always 0600: the config can hold keys too) and a terminal running `claude` opens.
 
 use std::io::Read;
 use std::path::Path;
 
 use cua_teleport_bundle::bundle::{BundleReader, DEFAULT_MAX_TOTAL_BYTES};
-use cua_teleport_bundle::layout::claude_code::{
-    is_credentials, launch_terminal_spec, remap, DISPLAY, ID,
-};
+use cua_teleport_bundle::layout::claude_code::{launch_terminal_spec, remap, DISPLAY, ID};
 use cua_teleport_bundle::{LaunchSpec, Platform};
 
 use super::write_entry;
@@ -58,12 +56,7 @@ impl ImportProvider for ClaudeCodeImporter {
             let Some(rel) = remap(&entry.rel_path) else {
                 continue;
             };
-            write_entry(
-                &dest_home.join(rel),
-                &entry,
-                is_credentials(&entry.rel_path),
-                record,
-            )?;
+            write_entry(&dest_home.join(rel), &entry, record)?;
         }
         Ok(launch_terminal_spec())
     }
@@ -117,7 +110,8 @@ mod tests {
             };
             // Tightened even though the bundle said 0644.
             assert_eq!(mode(".claude/.credentials.json"), 0o600);
-            assert_eq!(mode(".claude.json"), 0o644);
+            assert_eq!(mode(".claude.json"), 0o600);
+            assert_eq!(mode(".claude"), 0o700);
         }
         assert_eq!(spec.program, "bash");
         assert!(spec.args.iter().any(|a| a.contains("xfce4-terminal")));

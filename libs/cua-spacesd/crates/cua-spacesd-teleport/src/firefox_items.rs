@@ -29,7 +29,10 @@ use cua_teleport_bundle::cookies::CookieItem;
 use cua_teleport_bundle::local_storage::LocalStorageItem;
 use cua_teleport_bundle::logins::LoginItem;
 
-use crate::ledger::{probe, write_private_atomic, FirefoxItemRef, ImportRecord};
+use crate::ledger::{
+    ensure_private_db, probe, write_private_atomic, CookieRowRef, FirefoxItemRef, ImportRecord,
+    ItemRef,
+};
 use crate::{Result, TeleportError};
 
 const CHROME_EPOCH_OFFSET_MICROS: i64 = 11_644_473_600_000_000;
@@ -226,8 +229,13 @@ pub fn install_cookies(
     record.create_dir_all(profile)?;
     if !db.try_exists()? {
         record.file_created(&db)?;
+        ensure_private_db(&db)?;
     }
-    let conn = rusqlite::Connection::open(&db)
+    let mut conn = rusqlite::Connection::open(&db)
+        .map_err(|e| perr(format!("opening cookies.sqlite: {e}")))?;
+    // All rows or none: a failure must not leave cookies that nothing names.
+    let conn = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| perr(format!("opening cookies.sqlite: {e}")))?;
     conn.execute_batch(&format!(
         "PRAGMA user_version = {COOKIES_SCHEMA_VERSION};
@@ -249,7 +257,7 @@ pub fn install_cookies(
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         )
         .map_err(perr)?;
-    let mut n = 0;
+    let mut rows = Vec::with_capacity(items.len());
     for c in items {
         let attrs = origin_attributes(c.extra.partition_key.as_deref());
         let micros = |chrome: Option<i64>| {
@@ -281,10 +289,18 @@ pub fn install_cookies(
             (!attrs.is_empty()) as i64,
         ])
         .map_err(|e| perr(format!("writing a cookie: {e}")))?;
-        record.cookie_row_written(&db, &c.host_key, &c.name, &c.path);
-        n += 1;
+        rows.push(ItemRef::Cookie(CookieRowRef {
+            db: db.clone(),
+            host_key: c.host_key.clone(),
+            name: c.name.clone(),
+            path: c.path.clone(),
+        }));
     }
-    Ok(n)
+    drop(stmt);
+    record.merging(rows)?;
+    conn.commit()
+        .map_err(|e| perr(format!("saving the cookies: {e}")))?;
+    Ok(items.len())
 }
 
 /// `https://a.example:8443` as Firefox's `storage/default` directory name:
@@ -410,6 +426,9 @@ pub fn install_local_storage(
         log.store(&store).created |= !existed;
         let mut logged = false;
         let mut merge = || -> Result<()> {
+            if !existed {
+                ensure_private_db(&db)?;
+            }
             let mut conn = rusqlite::Connection::open(&db)
                 .map_err(|e| perr(format!("opening data.sqlite: {e}")))?;
             let tx = conn
@@ -449,7 +468,7 @@ pub fn install_local_storage(
             // which here could be the user's own.
             log.save(profile)?;
             logged = true;
-            record.firefox_items.extend(writes.iter().cloned());
+            record.merging(writes.iter().cloned().map(ItemRef::Firefox).collect())?;
             tx.commit().map_err(perr)
         };
         let merged = merge();
@@ -574,7 +593,7 @@ pub fn install_logins(
     // The undo log first: a login is never in the profile, or ledgered,
     // without it.
     log.save(profile)?;
-    record.firefox_items.extend(writes);
+    record.merging(writes.into_iter().map(ItemRef::Firefox).collect())?;
     write_private_atomic(&path, &serde_json::to_vec(&doc).map_err(perr)?)?;
     Ok(items.len())
 }

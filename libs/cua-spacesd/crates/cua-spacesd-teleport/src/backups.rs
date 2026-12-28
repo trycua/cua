@@ -8,9 +8,10 @@
 //! (0700, files 0600). The ledger names that copy, so a wipe restores the file
 //! instead of deleting it. No path is ever reached through a symlink.
 //!
-//! The same directory holds the delivery's journal: one line per file, on disk
-//! before the file changes. It goes once the ledger is written. A journal that
-//! is still there belongs to an import that was cut off, and is undone.
+//! The same directory holds the delivery's journal: one line per file and per
+//! item merged into a store, on disk before the file or the store changes. It
+//! goes once the ledger is written. A journal that is still there belongs to an
+//! import that was cut off, and is undone.
 //!
 //! Some files only make sense together: a SQLite database with its `-wal`,
 //! `-shm` and `-journal`, and all files of a LevelDB directory. Mixing two
@@ -26,7 +27,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ledger::{
-    create_new_private, create_private_dir_all, probe, replace_with, sync_dir, FileRef, Probe,
+    create_new_private, create_private_dir_all, probe, replace_with, sync_dir, FileRef, ItemRef,
+    KeychainRef, Probe,
 };
 
 const JOURNAL: &str = "journal";
@@ -194,6 +196,9 @@ pub(crate) enum JournalLine {
     },
     File(FileRef),
     Directory(PathBuf),
+    /// Merged into a store that is not the import's own.
+    Item(ItemRef),
+    Keychain(KeychainRef),
 }
 
 /// Where one running delivery keeps what it replaces.
@@ -253,8 +258,8 @@ impl Vault {
         })
     }
 
-    /// Adds `line` to the journal; `durable` waits until it is on disk.
-    pub(crate) fn journal(&self, line: &JournalLine, durable: bool) -> io::Result<()> {
+    /// Adds `lines` to the journal; `durable` waits until they are on disk.
+    pub(crate) fn journal(&self, lines: &[JournalLine], durable: bool) -> io::Result<()> {
         let dir = self.dir();
         let path = dir.join(JOURNAL);
         let mut bytes = Vec::new();
@@ -274,8 +279,10 @@ impl Vault {
             }
             Err(e) => return Err(e),
         };
-        serde_json::to_writer(&mut bytes, line)?;
-        bytes.push(b'\n');
+        for line in lines {
+            serde_json::to_writer(&mut bytes, line)?;
+            bytes.push(b'\n');
+        }
         file.write_all(&bytes)?;
         if durable {
             file.sync_all()?;

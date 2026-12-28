@@ -162,7 +162,8 @@ fn a_wipe_restores_content_permissions_and_time_and_deletes_new_files() {
         ),
     );
     assert_eq!(s.text(CONFIG).unwrap(), "theirs");
-    assert_eq!(mode(&path), 0o604);
+    // Never as open as the bundle asks for.
+    assert_eq!(mode(&path), 0o600);
     // The original is kept in private directories.
     let kept = s.kept();
     assert_eq!(kept.len(), 1, "{kept:?}");

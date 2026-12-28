@@ -395,8 +395,10 @@ pub fn validate_relative_path(relative: &str) -> Result<PathBuf, String> {
 }
 
 /// `name (1).ext`, `name (2).ext`, ... — the first path that does not exist.
+/// A symlink that leads nowhere is there too: writing to it creates its target.
 pub fn conflict_free_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+    let taken = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if !taken(path) {
         return path.to_path_buf();
     }
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -410,7 +412,7 @@ pub fn conflict_free_path(path: &Path) -> PathBuf {
         .unwrap_or_default();
     for n in 1..10_000 {
         let candidate = parent.join(format!("{stem} ({n}){ext}"));
-        if !candidate.exists() {
+        if !taken(&candidate) {
             return candidate;
         }
     }
@@ -607,6 +609,15 @@ mod tests {
         assert_eq!(conflict_free_path(&path), dir.path().join("report (1).pdf"));
         std::fs::write(dir.path().join("report (1).pdf"), b"x").unwrap();
         assert_eq!(conflict_free_path(&path), dir.path().join("report (2).pdf"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_a_conflict_not_a_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.pdf");
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), &path).unwrap();
+        assert_eq!(conflict_free_path(&path), dir.path().join("report (1).pdf"));
     }
 
     #[test]

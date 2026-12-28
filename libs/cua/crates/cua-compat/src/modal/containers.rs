@@ -312,8 +312,9 @@ impl Modal {
         if self.cfg.dry_run_builds || self.cfg.skip_runtime_layer {
             return Ok(base.clone());
         }
+        // The script is part of what the layer contains.
         let hash = hex::encode(sha2::Sha256::digest(
-            format!("fnrt:{}:{image_hash}", crate::modal::CLIENT_VERSION).as_bytes(),
+            format!("fnrt:{INSTALL_RUNTIME}:{image_hash}").as_bytes(),
         ));
         let cp = format!("modal-fnrt-{}", &hash[..20]);
         let who = self.identity_of_key(key_id).await;
@@ -335,10 +336,9 @@ impl Modal {
         let sp = self
             .open_build_space(key_id, &format!("fnrt-{}", &hash[..16]), source)
             .await?;
-        let script = runtime_install_script(crate::modal::CLIENT_VERSION);
         let r = sp
             .run(
-                &["/bin/sh".into(), "-c".into(), script],
+                &["/bin/sh".into(), "-c".into(), INSTALL_RUNTIME.into()],
                 &BTreeMap::new(),
                 "/",
                 "root",
@@ -363,10 +363,13 @@ impl Modal {
     }
 }
 
-/// Makes `python` exist and installs the `modal` client into it.
-pub fn runtime_install_script(version: &str) -> String {
-    format!(
-        r#"set -e
+/// Makes `python` exist and installs the `modal` client into it, from
+/// `runtime.txt`: every wheel is downloaded and checked against its hash
+/// first, then pip installs from those files alone. In that second step pip
+/// keeps the image's own packages where they satisfy the client; installing
+/// the lock file itself would replace them with the pinned versions.
+const INSTALL_RUNTIME: &str = concat!(
+    r#"set -e
 if ! command -v python >/dev/null 2>&1; then
   if command -v python3 >/dev/null 2>&1; then ln -sf "$(command -v python3)" /usr/local/bin/python
   else echo "this image has no Python: use Image.debian_slim(), a python:* base or add_python=" >&2; exit 1; fi
@@ -374,11 +377,23 @@ fi
 if ! python -m pip --version >/dev/null 2>&1; then
   python -m ensurepip --upgrade >/dev/null 2>&1 || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-pip >/dev/null)
 fi
-python -m pip install --quiet --disable-pip-version-check --break-system-packages "modal=={version}" 2>&1 || python -m pip install --quiet --disable-pip-version-check "modal=={version}"
+dir="$(mktemp -d "${TMPDIR:-/tmp}/cua-modal.XXXXXX")"
+trap 'rm -rf "${dir:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+cat >"$dir/runtime.txt" <<'CUA_MODAL_LOCK'
+"#,
+    include_str!("runtime.txt"),
+    r#"CUA_MODAL_LOCK
+# The image's pip settings may name an index; its constraints are not for these pins.
+PIP_CONSTRAINT= python -m pip download --quiet --disable-pip-version-check --no-input --no-deps \
+  --require-hashes --only-binary :all: --dest "$dir/wheels" -r "$dir/runtime.txt"
+case "$(python -m pip install --help)" in *--break-system-packages*) system=--break-system-packages ;; *) system= ;; esac
+# No pip settings here: they could add a source of unchecked packages.
+PIP_CONFIG_FILE=/dev/null python -m pip --isolated install --quiet --disable-pip-version-check --no-input $system \
+  --no-index --find-links "$dir/wheels" --only-binary :all: "$(sed -n 's/^\(modal==[^ ]*\).*/\1/p' "$dir/runtime.txt")"
 python -c "import modal; print('modal', modal.__version__)"
 "#
-    )
-}
+);
 
 // ---- the autoscaler ---------------------------------------------------------
 
@@ -998,5 +1013,67 @@ impl ContainerRuntime for LocalRuntime {
             child: tokio::sync::Mutex::new(child),
             dir,
         }))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod runtime_tests {
+    use super::INSTALL_RUNTIME;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Every package is at one exact version with a hash, dependencies too.
+    #[test]
+    fn the_runtime_is_locked() {
+        let lock = include_str!("runtime.txt").replace("\\\n", " ");
+        let reqs: Vec<&str> = lock.lines().filter(|l| !l.starts_with('#')).collect();
+        let client = format!("modal=={} ", crate::modal::CLIENT_VERSION);
+        assert_eq!(reqs.iter().filter(|r| r.starts_with(&client)).count(), 1);
+        for r in &reqs {
+            assert!(r.contains("==") && r.contains("--hash=sha256:"), "{r}");
+        }
+        // Linux takes no longer argument (MAX_ARG_STRLEN).
+        assert!(INSTALL_RUNTIME.len() < 128 * 1024);
+    }
+
+    /// Runs the script with a `python` that logs its arguments and whose
+    /// `pip download` ends with `download`: the log, and whether it passed.
+    fn install(download: i32) -> (bool, Vec<String>) {
+        let d = tempfile::tempdir().unwrap();
+        let (python, tmp) = (d.path().join("python"), d.path().join("tmp"));
+        std::fs::create_dir(&tmp).unwrap();
+        std::fs::write(
+            &python,
+            format!("#!/bin/sh\necho \"$*\" >>\"$LOG\"\ncase \"$*\" in *\" download \"*) exit {download} ;; esac\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = d.path().join("log");
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", INSTALL_RUNTIME])
+            .env("PATH", format!("{}:/usr/bin:/bin", d.path().display()))
+            .env("TMPDIR", &tmp)
+            .env("LOG", &log)
+            .output()
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+        let log = std::fs::read_to_string(&log).unwrap();
+        (o.status.success(), log.lines().map(String::from).collect())
+    }
+
+    #[test]
+    fn only_checked_wheels_are_installed() {
+        let (ok, log) = install(0);
+        assert!(ok);
+        let at = |what: &str| log.iter().position(|l| l.contains(what)).unwrap();
+        let (download, last) = (at(" download "), at(" install --quiet"));
+        assert!(download < last);
+        assert!(log[download].contains("--require-hashes --only-binary :all:"));
+        assert!(log[last].contains("--no-index --find-links"));
+        assert!(log[last].ends_with(&format!("modal=={}", crate::modal::CLIENT_VERSION)));
+
+        // A hash that does not match ends it there.
+        let (ok, log) = install(1);
+        assert!(!ok);
+        assert!(log.last().unwrap().contains(" download "), "{log:?}");
     }
 }

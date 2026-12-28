@@ -457,6 +457,67 @@ async fn execute(
     }
 }
 
+const TSX_MANIFEST: &str = include_str!("tsx/package.json");
+const TSX_LOCK: &str = include_str!("tsx/package-lock.json");
+
+/// Runs `tsx "$@"`: the project's or the user's own when there is one, as
+/// `npx` picks it, else the one pinned in `tsx/`. That one is installed on
+/// first use into a directory of its own, so no package of the user's
+/// changes, and with every package checked against its hash. `$0` is the
+/// link that makes it available ([`tsx_link`]): it appears last, so a failed
+/// install leaves none.
+const RUN_TSX: &str = concat!(
+    r#"at="$PWD"
+while :; do
+  [ -x "${at%/}/node_modules/.bin/tsx" ] && exec "${at%/}/node_modules/.bin/tsx" "$@"
+  case "$at" in */*[!/]*) at="${at%/*}" ;; *) break ;; esac
+done
+command -v tsx >/dev/null 2>&1 && exec tsx "$@"
+global="$(npm prefix -g 2>/dev/null)/bin/tsx"
+[ -x "$global" ] && exec "$global" "$@"
+base="$HOME/.local/share/cua-tsx"
+if ! [ -x "$base/$0" ]; then
+# Not `( ... ) || exit`: `set -e` has no effect there.
+(
+set -e
+mkdir -p "$base"
+dir="$(mktemp -d "$base/install.XXXXXX")"
+trap 'rm -rf "${dir:?}"' EXIT
+trap 'exit 1' HUP INT TERM
+cat >"$dir/package.json" <<'CUA_TSX_LOCK'
+"#,
+    include_str!("tsx/package.json"),
+    r#"CUA_TSX_LOCK
+cat >"$dir/package-lock.json" <<'CUA_TSX_LOCK'
+"#,
+    include_str!("tsx/package-lock.json"),
+    r#"CUA_TSX_LOCK
+cd "$dir"
+npm ci --ignore-scripts --no-audit --no-fund --include=optional >npm.log 2>&1 || { cat npm.log >&2; exit 1; }
+node_modules/.bin/tsx -e 0 >npm.log 2>&1 || { cat npm.log >&2; exit 1; }
+# Only one of several first runs makes the link; the others drop their copy.
+target="${dir##*/}/node_modules/.bin/tsx"
+if ! ln -s "$target" "$base/$0" 2>/dev/null; then
+  [ -x "$base/$0" ] && exit 0
+  ln -s "$target" link
+  mv -f link "$base/$0"
+fi
+trap - EXIT
+)
+[ $? -eq 0 ] || exit 1
+fi
+exec "$base/$0" "$@"
+"#
+);
+
+/// The name [`RUN_TSX`] gives its `tsx`: another lock file is another name,
+/// so a sandbox that has an older one installs the new one.
+fn tsx_link() -> String {
+    use sha2::Digest;
+    let lock = sha2::Sha256::digest([TSX_MANIFEST, TSX_LOCK].concat());
+    format!("tsx-{}", &hex::encode(lock)[..16])
+}
+
 /// `POST /process/code-run` `{code, language?, argv?, envs?, timeout?}`.
 async fn code_run(
     State(d): State<Arc<Daytona>>,
@@ -489,9 +550,10 @@ async fn code_run(
         "python" => vec!["python3".into(), "-c".into(), super::charts::wrap(code)],
         "javascript" => vec!["node".into(), "-e".into(), code.into()],
         "typescript" => vec![
-            "npx".into(),
-            "--yes".into(),
-            "tsx".into(),
+            "/bin/sh".into(),
+            "-c".into(),
+            RUN_TSX.into(),
+            tsx_link(),
             "-e".into(),
             code.into(),
         ],
@@ -2749,5 +2811,106 @@ mod find_tests {
         assert_eq!(v[1]["permissions"], "0640");
         assert_eq!(v[1]["mode"], "-rw-r-----");
         assert!(parse_find("garbage\0").is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tsx_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn tool(at: &Path, script: &str) {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Runs `code` the way `code_run` does, with `home` as home and cwd.
+    fn run(home: &Path, code: &str) -> (bool, String) {
+        let o = std::process::Command::new("/bin/sh")
+            .args(["-c", RUN_TSX, &tsx_link(), "-e", code, "an arg"])
+            .env("HOME", home)
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", home.join("bin").display()),
+            )
+            .current_dir(home)
+            .output()
+            .unwrap();
+        let text = [o.stdout, o.stderr].concat();
+        (o.status.success(), String::from_utf8(text).unwrap())
+    }
+
+    /// An `npm` whose `ci` writes a `tsx` that prints `pinned` and its arguments.
+    const NPM: &str = r#"case "$*" in
+"prefix -g") echo "$HOME/global" ;;
+"ci --ignore-scripts --no-audit --no-fund "*)
+  echo installed >>"$HOME/installs"
+  mkdir -p node_modules/.bin
+  printf '#!/bin/sh\necho pinned "$@"\n' >node_modules/.bin/tsx
+  chmod +x node_modules/.bin/tsx ;;
+*) exit 2 ;;
+esac"#;
+
+    #[test]
+    fn tsx_is_locked() {
+        let manifest: Value = serde_json::from_str(TSX_MANIFEST).unwrap();
+        let lock: Value = serde_json::from_str(TSX_LOCK).unwrap();
+        let packages = lock["packages"].as_object().unwrap();
+        assert_eq!(packages[""]["dependencies"], manifest["dependencies"]);
+        assert_eq!(
+            packages["node_modules/tsx"]["version"],
+            manifest["dependencies"]["tsx"]
+        );
+        for (at, p) in packages.iter().filter(|(at, _)| !at.is_empty()) {
+            assert!(
+                p["integrity"].as_str().unwrap().starts_with("sha512-"),
+                "{at}"
+            );
+            let from = p["resolved"].as_str().unwrap();
+            assert!(from.starts_with("https://registry.npmjs.org/"), "{at}");
+        }
+    }
+
+    #[test]
+    fn tsx_is_installed_once_and_after_the_users_own() {
+        let d = tempfile::tempdir().unwrap();
+        let home = d.path();
+        tool(&home.join("bin/npm"), NPM);
+        for _ in 0..2 {
+            let r = run(home, "let a = '$b'");
+            assert_eq!(r, (true, "pinned -e let a = '$b' an arg\n".into()));
+        }
+        let installs = std::fs::read_to_string(home.join("installs")).unwrap();
+        assert_eq!(installs, "installed\n");
+        // Each of these comes before the ones above it.
+        for own in ["global/bin/tsx", "bin/tsx", "node_modules/.bin/tsx"] {
+            tool(&home.join(own), &format!("echo {own} \"$@\""));
+            assert_eq!(run(home, "1"), (true, format!("{own} -e 1 an arg\n")));
+        }
+    }
+
+    /// Without a directory of its own, `npm ci` would run in the user's.
+    #[test]
+    fn no_install_directory_means_no_install() {
+        let d = tempfile::tempdir().unwrap();
+        tool(&d.path().join("bin/npm"), NPM);
+        std::fs::write(d.path().join(".local"), "").unwrap();
+        assert!(!run(d.path(), "1").0);
+        assert!(!d.path().join("installs").exists());
+        assert!(!d.path().join("node_modules").exists());
+    }
+
+    #[test]
+    fn a_refused_tsx_install_leaves_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        tool(
+            &d.path().join("bin/npm"),
+            "[ \"$1\" = ci ] && mkdir node_modules && echo EINTEGRITY >&2; exit 1",
+        );
+        assert_eq!(run(d.path(), "1"), (false, "EINTEGRITY\n".into()));
+        let base = d.path().join(".local/share/cua-tsx");
+        assert_eq!(std::fs::read_dir(base).unwrap().count(), 0);
     }
 }

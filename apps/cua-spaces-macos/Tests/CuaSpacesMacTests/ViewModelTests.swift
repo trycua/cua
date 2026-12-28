@@ -273,6 +273,7 @@ struct ViewModelTests {
         m.send(.planned(plan: try appTeleportPlanFromJson(json: json(flow["plan"]))))
         m.send(.acknowledge(value: true))
         m.send(.acknowledgeRelayPlaintext(value: true))
+        m.send(.domainsFailed)
         m.send(.confirm)
         #expect(m.state.step == .running)
         #expect(m.status == nil, "no step yet")

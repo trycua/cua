@@ -280,30 +280,36 @@ pub(crate) fn window_with_description(
             None,
         );
     }
+    let mut shared_display_skip = None;
     if let Some((root, path)) = cua_driver_core::desktop_state::Dispatch::take_display_frame() {
         let attempt_started = Instant::now();
-        if let Some((pixels, now)) = shared_display::try_crop_window(seen, off_space, &root, &path)
-        {
-            let b = now.bounds.clone();
-            let ms = u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-            return (
-                ShotRead {
-                    shot: Ok(WindowShot {
-                        pixels,
-                        extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
-                        composited: true,
-                        overlay: None,
-                    }),
-                    attempts: vec![ShotAttempt {
-                        backend: "shared_display",
-                        ms,
-                        outcome: AttemptOutcome::Ok,
-                        retake: false,
-                        detail: None,
-                    }],
-                },
-                Some(now),
-            );
+        let elapsed_ms =
+            || u64::try_from(attempt_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match shared_display::try_crop_window(seen, off_space, &root, &path) {
+            Ok((pixels, now)) => {
+                let b = now.bounds.clone();
+                return (
+                    ShotRead {
+                        shot: Ok(WindowShot {
+                            pixels,
+                            extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
+                            composited: true,
+                            overlay: None,
+                        }),
+                        attempts: vec![ShotAttempt {
+                            backend: shared_display::BACKEND_NAME,
+                            ms: elapsed_ms(),
+                            outcome: AttemptOutcome::Ok,
+                            retake: false,
+                            detail: None,
+                        }],
+                    },
+                    Some(now),
+                );
+            }
+            Err(reason) => {
+                shared_display_skip = Some(shared_display::skip_attempt(reason, elapsed_ms()));
+            }
         }
     }
     let id = seen.window_id;
@@ -338,7 +344,10 @@ pub(crate) fn window_with_description(
             ))
         }
     };
-    let (taken, attempts) = route(off_space, tool::disabled(), deadline, Instant::now, ask);
+    let (taken, mut attempts) = route(off_space, tool::disabled(), deadline, Instant::now, ask);
+    if let Some(skip) = shared_display_skip {
+        attempts.insert(0, skip);
+    }
     let confirmed = |now: Option<WindowDescription>| now.or_else(|| windows::describe_window(id));
     let gone = || Err(windows::gone(id));
     let mut verified = None;

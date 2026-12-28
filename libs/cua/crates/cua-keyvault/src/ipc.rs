@@ -916,19 +916,20 @@ pub async fn serve(listener: tokio::net::UnixListener, broker: Arc<Broker>, poli
 }
 
 /// Maximum total time allowed to acquire a verification slot and complete
-/// kernel/bundle peer identification on Unix sockets. Generous enough to hash
-/// a ~230 MiB Linux AppImage bundle on a slow disk while preventing indefinite
-/// hangs from a stalling same-UID FUSE server.
-#[cfg(unix)]
+/// peer identification (kernel and bundle checks on Unix, the Authenticode
+/// check on Windows). Generous enough to hash a ~230 MiB Linux AppImage bundle
+/// on a slow disk while preventing indefinite hangs from an executable on a
+/// file system that stalls (a same-UID FUSE server, a dead network share).
+#[cfg(any(unix, windows))]
 const PEER_VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Maximum number of concurrent blocking Unix peer verifications. Keeping the
+/// Maximum number of concurrent blocking peer verifications. Keeping the
 /// semaphore permit inside `spawn_blocking` until the syscall returns ensures
-/// a stalling FUSE server can never exhaust Tokio's blocking thread pool.
-#[cfg(unix)]
+/// a stalling file system can never exhaust Tokio's blocking thread pool.
+#[cfg(any(unix, windows))]
 const MAX_CONCURRENT_PEER_VERIFICATIONS: usize = 4;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn peer_verify_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     SEM.get_or_init(|| {
@@ -938,7 +939,7 @@ fn peer_verify_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 async fn run_peer_verify<F>(
     sem: Arc<tokio::sync::Semaphore>,
     verify_timeout: Duration,
@@ -1054,18 +1055,37 @@ pub async fn serve_pipe(mut listener: PipeListener, broker: Arc<Broker>, policy:
     }
 }
 
+/// [`crate::winpeer::identify_pipe_peer`], bounded like the Unix check: it
+/// opens and hashes the peer's executable, which may take arbitrarily long.
+#[cfg(windows)]
+async fn identify_pipe_peer_async(
+    pipe: &impl std::os::windows::io::AsHandle,
+    policy: TrustPolicy,
+    side: crate::winpeer::PipeSide,
+) -> std::result::Result<CallerIdentity, crate::caller::PeerError> {
+    use std::os::windows::io::AsRawHandle;
+    // Duplicate the pipe handle so that even if the check times out and the
+    // caller drops `pipe`, the blocking thread cannot inspect a closed or
+    // reused handle.
+    let owned = pipe
+        .as_handle()
+        .try_clone_to_owned()
+        .map_err(|e| crate::caller::PeerError::Unavailable(e.to_string()))?;
+    run_peer_verify(
+        peer_verify_semaphore().clone(),
+        PEER_VERIFY_TIMEOUT,
+        move || crate::winpeer::identify_pipe_peer(owned.as_raw_handle(), &policy, side),
+    )
+    .await
+}
+
 #[cfg(windows)]
 async fn handle_pipe(
     mut pipe: tokio::net::windows::named_pipe::NamedPipeServer,
     broker: Arc<Broker>,
     policy: &TrustPolicy,
 ) {
-    use std::os::windows::io::AsRawHandle;
-    match crate::winpeer::identify_pipe_peer(
-        pipe.as_raw_handle(),
-        policy,
-        crate::winpeer::PipeSide::Client,
-    ) {
+    match identify_pipe_peer_async(&pipe, policy.clone(), crate::winpeer::PipeSide::Client).await {
         Ok(caller) => serve_connection(pipe, caller, broker).await,
         Err(e) => refuse(&mut pipe, &broker, e).await,
     }
@@ -1341,7 +1361,6 @@ impl KeyvaultClient {
         path: &Path,
         check: ServerCheck,
     ) -> std::result::Result<Self, ConnectError> {
-        use std::os::windows::io::AsRawHandle;
         let stream = crate::winpipe::open_client(&crate::winpipe::pipe_name(path))
             .await
             .map_err(|e| {
@@ -1354,12 +1373,10 @@ impl KeyvaultClient {
         let server = match check {
             ServerCheck::Unverified => None,
             ServerCheck::Require(policy) => {
-                let id = crate::winpeer::identify_pipe_peer(
-                    stream.as_raw_handle(),
-                    &policy,
-                    crate::winpeer::PipeSide::Server,
-                )
-                .map_err(|e| ConnectError::Other(e.to_string()))?;
+                let id =
+                    identify_pipe_peer_async(&stream, policy, crate::winpeer::PipeSide::Server)
+                        .await
+                        .map_err(|e| ConnectError::Other(e.to_string()))?;
                 if !id.first_party {
                     return Err(ConnectError::Impostor {
                         path: path.to_path_buf(),
@@ -1709,6 +1726,120 @@ pub fn wire_to_error(e: WireError) -> Error {
     }
 }
 
+#[cfg(all(test, any(unix, windows)))]
+mod peer_verify_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn peer_verify_bounds_concurrency_and_times_out_stalled_checks() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        // A stalled blocking call (e.g. hostile FUSE) times out without hanging
+        // the caller, and keeps holding its semaphore permit until it exits so
+        // concurrent callers cannot exhaust the blocking thread pool.
+        let err = run_peer_verify(sem.clone(), Duration::from_millis(40), move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            Ok(CallerIdentity::for_tests("stalled", false))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::caller::PeerError::Unavailable(_)));
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(sem.available_permits(), 0);
+
+        // While the stalled thread holds the only slot, another check fails
+        // closed on contention without invoking the closure.
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_clone = ran.clone();
+        let contended = run_peer_verify(sem.clone(), Duration::from_millis(40), move || {
+            ran_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(CallerIdentity::for_tests("second", false))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            contended,
+            crate::caller::PeerError::Unavailable(_)
+        ));
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Once the stalled thread exits, its permit is returned and a new check
+        // succeeds.
+        drop(release_tx);
+        let ok = run_peer_verify(sem, Duration::from_secs(1), || {
+            Ok(CallerIdentity::for_tests("recovered", true))
+        })
+        .await
+        .unwrap();
+        assert!(ok.first_party);
+    }
+
+    #[tokio::test]
+    async fn peer_verify_never_runs_more_checks_than_the_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let sem = Arc::new(tokio::sync::Semaphore::new(
+            MAX_CONCURRENT_PEER_VERIFICATIONS,
+        ));
+        let running = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut checks = tokio::task::JoinSet::new();
+        for _ in 0..MAX_CONCURRENT_PEER_VERIFICATIONS * 4 {
+            let (sem, running, peak) = (sem.clone(), running.clone(), peak.clone());
+            checks.spawn(run_peer_verify(sem, PEER_VERIFY_TIMEOUT, move || {
+                peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                running.fetch_sub(1, Ordering::SeqCst);
+                Ok(CallerIdentity::for_tests("peer", false))
+            }));
+        }
+        while let Some(done) = checks.join_next().await {
+            done.unwrap().unwrap();
+        }
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            MAX_CONCURRENT_PEER_VERIFICATIONS
+        );
+    }
+
+    /// Both ends of a pipe are identified off the async worker, through the
+    /// same slots and deadline as on Unix.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn pipe_peers_are_verified_within_the_shared_bounds() {
+        use crate::winpeer::PipeSide;
+        let name = crate::winpipe::pipe_name(Path::new(&format!(
+            r"C:\cua-test-verify-{}\keyvault.sock",
+            std::process::id()
+        )));
+        let server = crate::winpipe::create_server(&name, true).unwrap();
+        let client = crate::winpipe::open_client(&name).await.unwrap();
+        server.connect().await.unwrap();
+        let policy = TrustPolicy::production();
+        let me = std::process::id() as i32;
+        let peer = identify_pipe_peer_async(&server, policy.clone(), PipeSide::Client).await;
+        assert_eq!(peer.unwrap().pid, me);
+        let peer = identify_pipe_peer_async(&client, policy.clone(), PipeSide::Server).await;
+        assert_eq!(peer.unwrap().pid, me);
+
+        // With every slot taken the check gives up at the deadline.
+        let _slots = peer_verify_semaphore()
+            .acquire_many(MAX_CONCURRENT_PEER_VERIFICATIONS as u32)
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let refused = identify_pipe_peer_async(&server, policy, PipeSide::Client).await;
+        assert!(matches!(
+            refused,
+            Err(crate::caller::PeerError::Unavailable(_))
+        ));
+        assert!(start.elapsed() >= PEER_VERIFY_TIMEOUT);
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -2041,53 +2172,6 @@ mod tests {
                 ..
             }
         ));
-    }
-
-    #[tokio::test]
-    async fn peer_verify_bounds_concurrency_and_times_out_stalled_checks() {
-        let sem = Arc::new(tokio::sync::Semaphore::new(1));
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-
-        // A stalled blocking call (e.g. hostile FUSE) times out without hanging
-        // the caller, and keeps holding its semaphore permit until it exits so
-        // concurrent callers cannot exhaust the blocking thread pool.
-        let err = run_peer_verify(sem.clone(), Duration::from_millis(40), move || {
-            let _ = started_tx.send(());
-            let _ = release_rx.recv();
-            Ok(CallerIdentity::for_tests("stalled", false))
-        })
-        .await
-        .unwrap_err();
-        assert!(matches!(err, crate::caller::PeerError::Unavailable(_)));
-        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert_eq!(sem.available_permits(), 0);
-
-        // While the stalled thread holds the only slot, another check fails
-        // closed on contention without invoking the closure.
-        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let ran_clone = ran.clone();
-        let contended = run_peer_verify(sem.clone(), Duration::from_millis(40), move || {
-            ran_clone.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(CallerIdentity::for_tests("second", false))
-        })
-        .await
-        .unwrap_err();
-        assert!(matches!(
-            contended,
-            crate::caller::PeerError::Unavailable(_)
-        ));
-        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
-
-        // Once the stalled thread exits, its permit is returned and a new check
-        // succeeds.
-        drop(release_tx);
-        let ok = run_peer_verify(sem, Duration::from_secs(1), || {
-            Ok(CallerIdentity::for_tests("recovered", true))
-        })
-        .await
-        .unwrap();
-        assert!(ok.first_party);
     }
 
     #[test]

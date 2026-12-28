@@ -30,6 +30,15 @@ pub(crate) enum TargetedPopupCheck {
 
 const MAX_POPUP_HIT_DEPTH: usize = 16;
 
+/// `kCGDockWindowLevel`: the WindowServer layer of macOS's Dock backing window.
+pub(crate) const DOCK_WINDOW_LAYER: i32 = 20;
+
+/// True when WindowServer reports `window` on screen with strictly positive
+/// alpha (`NaN` fails closed to `false`).
+pub(crate) fn is_visible_window(window: &WindowDescription) -> bool {
+    window.is_on_screen && window.alpha > 0.0
+}
+
 /// Check whether an interactive same-app popup or menu sits above `target` at
 /// `(x, y)` using `SLSFindWindowAndOwner` and targeted `describe_window` only
 /// for intervening windows above `target`. Returns
@@ -302,8 +311,7 @@ fn surface_over_in(
 fn popup_candidate_at(window: &WindowDescription, pid: i32, x: f64, y: f64) -> bool {
     let b = &window.bounds;
     window.pid == pid
-        && window.is_on_screen
-        && window.alpha > 0.0
+        && is_visible_window(window)
         && (window.layer != 0 || window.title.trim().is_empty())
         && b.width >= 2.0
         && b.height >= 2.0
@@ -347,7 +355,7 @@ fn bounds_contain_point(bounds: &WindowBounds, x: f64, y: f64) -> bool {
 }
 
 fn is_visible_other_window(window: &WindowDescription, own_pid: i32) -> bool {
-    window.pid != own_pid && window.is_on_screen && window.alpha > 0.0
+    window.pid != own_pid && is_visible_window(window)
 }
 
 /// The frontmost visible window of another process at a point, from a

@@ -169,6 +169,32 @@ fn a_failure_names_every_backend_unless_the_time_ran_out() {
     assert_eq!(late.fault().unwrap().reason, Some("timed_out"));
 }
 
+#[test]
+fn a_skipped_shared_display_attempt_is_reported_without_marking_timeout() {
+    let attempts = vec![
+        shared_display::skip_attempt(
+            shared_display::SkipReason::Occluded(shared_display::OcclusionReason::Window {
+                layer: 0,
+            }),
+            1,
+        ),
+        ShotAttempt {
+            backend: Screencapturekit.name(),
+            ms: 20,
+            outcome: Error,
+            retake: false,
+            detail: Some("not listed".to_owned()),
+        },
+    ];
+    let failed = failure(7, false, &attempts, Duration::from_millis(21));
+    let failed = failed.fault().unwrap();
+    assert_eq!(failed.reason, None);
+    assert_eq!(
+        failed.detail,
+        "window 7 capture failed: shared_display: occluded: layer 0; screencapturekit: not listed"
+    );
+}
+
 /// The bounds of a window that hangs over the edge of its display don't tell
 /// how large a capture is, but the screenshot the caller aims by does.
 #[test]

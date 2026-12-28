@@ -11,106 +11,330 @@
 //!
 //! Any mismatch, occlusion, non-main display placement, off-space window,
 //! parent/panel attachment, unsafe path/ownership, decode error, or concurrent
-//! window change returns `None` so the caller falls through cleanly to the
-//! standard native capture route.
+//! window change returns `Err(SkipReason)` so the caller records a skipped
+//! `ShotAttempt` and falls through cleanly to the standard native capture route.
 
 use super::{displays, sck};
-use crate::windows::{
-    describe_window, is_open_save_panel, on_screen_descriptions, WindowBounds, WindowDescription,
+use crate::{
+    permissions::dock::Screen,
+    windows::{
+        describe_window, is_open_save_panel, is_visible_window, on_screen_descriptions,
+        WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
+    },
 };
 use cua_driver_core::{
     image_utils::{CapturedImage, RgbaFrame},
-    os::{backing_scale, RawCapture},
+    os::{backing_scale, AttemptOutcome, RawCapture, ShotAttempt},
 };
 use image::ImageFormat;
 use std::{
     ffi::CString,
+    fmt,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
     path::{Component, Path},
+    time::Duration,
 };
+
+/// Published backend name reported in [`ShotAttempt::backend`].
+pub(super) const BACKEND_NAME: &str = "shared_display";
 
 /// Upper bound on accepted staged display-frame PNG files (32 MiB).
 const MAX_DISPLAY_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Required owner UID for a staged display-frame file and its intermediate
 /// directories beneath the daemon socket directory.
 const REQUIRED_OWNER_UID: u32 = 0;
+/// Bundle identifier of macOS's Dock process.
+const DOCK_BUNDLE_ID: &str = "com.apple.dock";
+/// `kCGWindowOwnerName` and `kCGWindowName` of macOS's full-display Dock
+/// backing window.
+const DOCK_WINDOW_NAME: &str = "Dock";
+/// Maximum wait when reading the main screen's `visibleFrame` on thread 0.
+const VISIBLE_FRAME_TIMEOUT: Duration = Duration::from_millis(100);
+/// Coordinate tolerance (points) when matching the full-display Dock backing
+/// window or `NSScreen.frame` against `CGDisplayBounds`.
+const FRAME_MATCH_EPSILON: f64 = 0.5;
+
+/// Why the staged display-frame fast path declined a capture request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SkipReason {
+    OffSpace,
+    NonNormalLayer,
+    OffScreen,
+    Transparent,
+    NotContainedInDisplay,
+    NotMainDisplay,
+    HasParent,
+    OpenSavePanel,
+    Occluded(OcclusionReason),
+    InvalidFrame,
+    ScaleMismatch,
+    Stale,
+}
+
+/// What prevented proving the target window visually unoccluded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OcclusionReason {
+    /// Another visible window at `layer >= 0` intersected the target bounds.
+    Window { layer: i32 },
+    /// Target extended outside the main display's visible frame while the Dock's
+    /// full-display backing window was on screen (so the Dock bar may overlap it).
+    DockStrip,
+    /// The Dock's full-display backing window was on screen and the main
+    /// display's visible frame could not be read to prove clearance.
+    DockVisibleFrameUnavailable,
+}
+
+impl fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OffSpace => f.write_str("off_space"),
+            Self::NonNormalLayer => f.write_str("non_normal_layer"),
+            Self::OffScreen => f.write_str("off_screen"),
+            Self::Transparent => f.write_str("transparent"),
+            Self::NotContainedInDisplay => f.write_str("not_contained_in_display"),
+            Self::NotMainDisplay => f.write_str("not_main_display"),
+            Self::HasParent => f.write_str("has_parent"),
+            Self::OpenSavePanel => f.write_str("open_save_panel"),
+            Self::Occluded(OcclusionReason::Window { layer }) => {
+                write!(f, "occluded: layer {layer}")
+            }
+            Self::Occluded(OcclusionReason::DockStrip) => f.write_str("occluded: dock"),
+            Self::Occluded(OcclusionReason::DockVisibleFrameUnavailable) => {
+                f.write_str("occluded: dock_visible_frame_unavailable")
+            }
+            Self::InvalidFrame => f.write_str("invalid_frame"),
+            Self::ScaleMismatch => f.write_str("scale_mismatch"),
+            Self::Stale => f.write_str("stale"),
+        }
+    }
+}
+
+/// Build the diagnostic [`ShotAttempt`] recorded when [`try_crop_window`]
+/// declines a staged display frame.
+pub(super) fn skip_attempt(reason: SkipReason, ms: u64) -> ShotAttempt {
+    ShotAttempt {
+        backend: BACKEND_NAME,
+        ms,
+        outcome: AttemptOutcome::Skipped,
+        retake: false,
+        detail: Some(reason.to_string()),
+    }
+}
 
 /// Attempt to satisfy a window capture by cropping `seen` out of a verified
 /// pre-captured main-display PNG at `path` under `root`.
 ///
-/// Returns `None` whenever the window is not strictly eligible or the file
-/// cannot be verified, so callers fall back to native capture.
+/// Returns `Err(SkipReason)` whenever the window is not strictly eligible or
+/// the file cannot be verified, so callers record the skip and fall back to
+/// native capture.
 pub(super) fn try_crop_window(
     seen: &WindowDescription,
     off_space: bool,
     root: &Path,
     path: &Path,
-) -> Option<(RawCapture, WindowDescription)> {
-    if !is_crop_candidate(seen, off_space) {
-        return None;
-    }
+) -> Result<(RawCapture, WindowDescription), SkipReason> {
+    check_crop_candidate(seen, off_space)?;
     let displays = displays::active();
-    let (display, local) = displays::holding(seen, &displays)?;
+    let (display, local) =
+        displays::holding(seen, &displays).ok_or(SkipReason::NotContainedInDisplay)?;
     if !display.main {
-        return None;
+        return Err(SkipReason::NotMainDisplay);
     }
     if crate::input::skylight::query_window_parent(seen.window_id) != Some(None) {
-        return None;
+        return Err(SkipReason::HasParent);
     }
     if is_open_save_panel(seen) {
-        return None;
+        return Err(SkipReason::OpenSavePanel);
     }
-    if !is_unoccluded(seen, &on_screen_descriptions()) {
-        return None;
-    }
-    let png = read_verified_png(root, path, REQUIRED_OWNER_UID)?;
+    check_unoccluded(seen, &display.frame, &on_screen_descriptions())?;
+    let png = read_verified_png(root, path, REQUIRED_OWNER_UID).ok_or(SkipReason::InvalidFrame)?;
     let raw = crop_window_from_png(&png, &display.frame, display.scale, &local)?;
-    let now = describe_window(seen.window_id)?;
-    if !sck::same(seen, &now) {
-        return None;
-    }
-    Some((raw, now))
+    let now = verify_unchanged(seen, describe_window(seen.window_id))?;
+    Ok((raw, now))
 }
 
-fn is_crop_candidate(seen: &WindowDescription, off_space: bool) -> bool {
-    !off_space && seen.layer == 0 && seen.is_on_screen && seen.alpha > 0.0
+fn check_crop_candidate(seen: &WindowDescription, off_space: bool) -> Result<(), SkipReason> {
+    if off_space {
+        Err(SkipReason::OffSpace)
+    } else if seen.layer != 0 {
+        Err(SkipReason::NonNormalLayer)
+    } else if !seen.is_on_screen {
+        Err(SkipReason::OffScreen)
+    } else if !seen.alpha.is_finite() || seen.alpha <= 0.0 {
+        Err(SkipReason::Transparent)
+    } else {
+        Ok(())
+    }
+}
+
+fn verify_unchanged(
+    seen: &WindowDescription,
+    now: Option<WindowDescription>,
+) -> Result<WindowDescription, SkipReason> {
+    match now {
+        Some(now) if sck::same(seen, &now) => Ok(now),
+        _ => Err(SkipReason::Stale),
+    }
+}
+
+fn rect_edges(rect: &WindowBounds) -> Option<[f64; 4]> {
+    let edges = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
+    let [left, top, right, bottom] = edges;
+    (edges.iter().all(|v| v.is_finite()) && left < right && top < bottom).then_some(edges)
 }
 
 fn rects_intersect(a: &WindowBounds, b: &WindowBounds) -> bool {
-    a.width.is_finite()
-        && a.height.is_finite()
-        && b.width.is_finite()
-        && b.height.is_finite()
-        && a.width > 0.0
-        && a.height > 0.0
-        && b.width > 0.0
-        && b.height > 0.0
-        && a.x < b.x + b.width
-        && a.x + a.width > b.x
-        && a.y < b.y + b.height
-        && a.y + a.height > b.y
+    let (Some(a), Some(b)) = (rect_edges(a), rect_edges(b)) else {
+        return false;
+    };
+    a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1]
 }
 
-/// True when `target` appears on screen in `front_to_back` with matching owner
-/// PID and no visible, non-desktop-layer window in front of it intersects its
-/// bounds. Fails closed when `target` is absent.
-fn is_unoccluded(target: &WindowDescription, front_to_back: &[WindowDescription]) -> bool {
+fn rect_contains(outer: &WindowBounds, inner: &WindowBounds) -> bool {
+    let (Some(o), Some(i)) = (rect_edges(outer), rect_edges(inner)) else {
+        return false;
+    };
+    i[0] >= o[0] && i[1] >= o[1] && i[2] <= o[2] && i[3] <= o[3]
+}
+
+fn rects_match(a: &WindowBounds, b: &WindowBounds) -> bool {
+    rect_edges(a).is_some()
+        && rect_edges(b).is_some()
+        && (a.x - b.x).abs() <= FRAME_MATCH_EPSILON
+        && (a.y - b.y).abs() <= FRAME_MATCH_EPSILON
+        && (a.width - b.width).abs() <= FRAME_MATCH_EPSILON
+        && (a.height - b.height).abs() <= FRAME_MATCH_EPSILON
+}
+
+/// True when `window` matches macOS's single full-display `Dock` backing window
+/// at `kCGDockWindowLevel` (layer 20). macOS paints the Dock bar itself inside
+/// this transparent full-display surface and exposes no separate window for the
+/// bar, so callers must also confirm the PID is `com.apple.dock` and `target`
+/// remains wholly inside the display's usable `visibleFrame`.
+fn is_dock_backing_window(window: &WindowDescription, display_frame: &WindowBounds) -> bool {
+    window.layer == DOCK_WINDOW_LAYER
+        && window.app_name == DOCK_WINDOW_NAME
+        && window.title == DOCK_WINDOW_NAME
+        && rects_match(&window.bounds, display_frame)
+}
+
+fn is_dock_process(pid: i32) -> bool {
+    crate::apps::bundle_id_for_pid(pid).as_deref() == Some(DOCK_BUNDLE_ID)
+}
+
+/// Convert the primary `NSScreen`'s AppKit `visibleFrame` (bottom-left origin,
+/// y up) into CoreGraphics top-left coordinates when `screen.frame` matches
+/// `display_frame`.
+fn visible_frame_in_cg_coords(
+    screen: Screen,
+    display_frame: &WindowBounds,
+) -> Option<WindowBounds> {
+    let frame = WindowBounds {
+        x: screen.frame.x,
+        y: screen.frame.y,
+        width: screen.frame.width,
+        height: screen.frame.height,
+    };
+    if !rects_match(&frame, display_frame) {
+        return None;
+    }
+    let visible = WindowBounds {
+        x: display_frame.x + (screen.visible.x - screen.frame.x),
+        y: display_frame.y
+            + (screen.frame.height - (screen.visible.y - screen.frame.y) - screen.visible.height),
+        width: screen.visible.width,
+        height: screen.visible.height,
+    };
+    rect_contains(display_frame, &visible).then_some(visible)
+}
+
+fn main_display_visible_frame(display_frame: &WindowBounds) -> Option<WindowBounds> {
+    if !crate::session::has_graphic_access() {
+        return None;
+    }
+    let read = || {
+        objc2::rc::autoreleasepool(|_| {
+            crate::permissions::settings_window::screens()
+                .into_iter()
+                .next()
+        })
+    };
+    let primary = if objc2_foundation::MainThreadMarker::new().is_some() {
+        read()
+    } else {
+        crate::ax::main_thread::run_on_main_queue(
+            VISIBLE_FRAME_TIMEOUT,
+            crate::ax::main_thread::main_queue_pumped(),
+            read,
+        )
+        .ok()
+        .flatten()
+    }?;
+    visible_frame_in_cg_coords(primary, display_frame)
+}
+
+/// `Ok(())` when `target` appears on screen in `front_to_back` with matching
+/// owner PID and no visible, non-desktop-layer window in front of it may
+/// visually overlap its bounds.
+///
+/// Unlike click-routing hit-tests in `windows::covering`, visual occlusion must
+/// keep failing closed on click-through overlays (such as translucent dimmers).
+/// The sole exception is macOS's verified full-display `Dock` backing window,
+/// and only when `target` sits wholly inside the display's `visibleFrame`.
+fn check_unoccluded(
+    target: &WindowDescription,
+    display_frame: &WindowBounds,
+    front_to_back: &[WindowDescription],
+) -> Result<(), SkipReason> {
+    check_unoccluded_with(
+        target,
+        display_frame,
+        front_to_back,
+        is_dock_process,
+        || main_display_visible_frame(display_frame),
+    )
+}
+
+fn check_unoccluded_with(
+    target: &WindowDescription,
+    display_frame: &WindowBounds,
+    front_to_back: &[WindowDescription],
+    mut is_dock_pid: impl FnMut(i32) -> bool,
+    mut visible_frame: impl FnMut() -> Option<WindowBounds>,
+) -> Result<(), SkipReason> {
+    let mut cached_visible: Option<Option<WindowBounds>> = None;
     for window in front_to_back {
         if window.window_id == target.window_id {
-            return window.pid == target.pid && window.is_on_screen;
+            return if window.pid == target.pid && window.is_on_screen {
+                Ok(())
+            } else {
+                Err(SkipReason::Stale)
+            };
         }
-        if window.is_on_screen
-            && window.alpha > 0.0
-            && window.layer >= 0
-            && rects_intersect(&window.bounds, &target.bounds)
+        if !is_visible_window(window)
+            || window.layer < 0
+            || !rects_intersect(&window.bounds, &target.bounds)
         {
-            return false;
+            continue;
         }
+        if is_dock_backing_window(window, display_frame) && is_dock_pid(window.pid) {
+            let usable = cached_visible.get_or_insert_with(&mut visible_frame);
+            return match usable.as_ref() {
+                Some(usable) if rect_contains(usable, &target.bounds) => continue,
+                Some(_) => Err(SkipReason::Occluded(OcclusionReason::DockStrip)),
+                None => Err(SkipReason::Occluded(
+                    OcclusionReason::DockVisibleFrameUnavailable,
+                )),
+            };
+        }
+        return Err(SkipReason::Occluded(OcclusionReason::Window {
+            layer: window.layer,
+        }));
     }
-    false
+    Err(SkipReason::Stale)
 }
 
 /// Open and read `path` strictly below `root` without following any symlink at
@@ -244,43 +468,63 @@ fn crop_window_from_png(
     display_frame: &WindowBounds,
     display_scale: Option<f64>,
     local: &WindowBounds,
-) -> Option<RawCapture> {
+) -> Result<RawCapture, SkipReason> {
     let decoded = image::load_from_memory_with_format(png_bytes, ImageFormat::Png)
-        .ok()?
+        .map_err(|_| SkipReason::InvalidFrame)?
         .to_rgba8();
     let (img_w, img_h) = decoded.dimensions();
-    let scale = backing_scale((display_frame.width, display_frame.height), (img_w, img_h)).ok()?;
+    let scale = backing_scale((display_frame.width, display_frame.height), (img_w, img_h))
+        .map_err(|_| SkipReason::ScaleMismatch)?;
     if let Some(expected) = display_scale {
         if !expected.is_finite() || (scale - expected).abs() > 0.01 {
-            return None;
+            return Err(SkipReason::ScaleMismatch);
         }
     }
-    let px = round_u32(local.x * scale)?;
-    let py = round_u32(local.y * scale)?;
-    let pw = round_u32(local.width * scale)?;
-    let ph = round_u32(local.height * scale)?;
+    let px = round_u32(local.x * scale).ok_or(SkipReason::InvalidFrame)?;
+    let py = round_u32(local.y * scale).ok_or(SkipReason::InvalidFrame)?;
+    let pw = round_u32(local.width * scale).ok_or(SkipReason::InvalidFrame)?;
+    let ph = round_u32(local.height * scale).ok_or(SkipReason::InvalidFrame)?;
     if pw == 0 || ph == 0 {
-        return None;
+        return Err(SkipReason::InvalidFrame);
     }
-    if px.checked_add(pw)? > img_w || py.checked_add(ph)? > img_h {
-        return None;
+    if px.checked_add(pw).is_none_or(|end| end > img_w)
+        || py.checked_add(ph).is_none_or(|end| end > img_h)
+    {
+        return Err(SkipReason::InvalidFrame);
     }
-    backing_scale((local.width, local.height), (pw, ph)).ok()?;
+    backing_scale((local.width, local.height), (pw, ph)).map_err(|_| SkipReason::ScaleMismatch)?;
 
     let src = decoded.as_raw();
-    let src_stride = usize::try_from(img_w).ok()?.checked_mul(4)?;
-    let dst_stride = usize::try_from(pw).ok()?.checked_mul(4)?;
-    let x_off = usize::try_from(px).ok()?.checked_mul(4)?;
-    let total = dst_stride.checked_mul(usize::try_from(ph).ok()?)?;
+    let src_stride = usize::try_from(img_w)
+        .ok()
+        .and_then(|w| w.checked_mul(4))
+        .ok_or(SkipReason::InvalidFrame)?;
+    let dst_stride = usize::try_from(pw)
+        .ok()
+        .and_then(|w| w.checked_mul(4))
+        .ok_or(SkipReason::InvalidFrame)?;
+    let x_off = usize::try_from(px)
+        .ok()
+        .and_then(|x| x.checked_mul(4))
+        .ok_or(SkipReason::InvalidFrame)?;
+    let ph_usize = usize::try_from(ph).map_err(|_| SkipReason::InvalidFrame)?;
+    let py_usize = usize::try_from(py).map_err(|_| SkipReason::InvalidFrame)?;
+    let total = dst_stride
+        .checked_mul(ph_usize)
+        .ok_or(SkipReason::InvalidFrame)?;
     let mut rgba = Vec::with_capacity(total);
-    for row in 0..usize::try_from(ph).ok()? {
-        let start = (usize::try_from(py).ok()? + row)
-            .checked_mul(src_stride)?
-            .checked_add(x_off)?;
-        let end = start.checked_add(dst_stride)?;
-        rgba.extend_from_slice(src.get(start..end)?);
+    for row in 0..ph_usize {
+        let start = py_usize
+            .checked_add(row)
+            .and_then(|y| y.checked_mul(src_stride))
+            .and_then(|y| y.checked_add(x_off))
+            .ok_or(SkipReason::InvalidFrame)?;
+        let end = start
+            .checked_add(dst_stride)
+            .ok_or(SkipReason::InvalidFrame)?;
+        rgba.extend_from_slice(src.get(start..end).ok_or(SkipReason::InvalidFrame)?);
     }
-    Some(RawCapture {
+    Ok(RawCapture {
         image: CapturedImage::Rgba(RgbaFrame {
             width: pw,
             height: ph,
@@ -341,42 +585,344 @@ mod tests {
         out
     }
 
+    fn bounds(x: f64, y: f64, width: f64, height: f64) -> WindowBounds {
+        WindowBounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn named_win(
+        id: u32,
+        pid: i32,
+        app_name: &str,
+        title: &str,
+        rect: (f64, f64, f64, f64),
+        layer: i32,
+    ) -> WindowDescription {
+        WindowDescription {
+            app_name: app_name.to_owned(),
+            title: title.to_owned(),
+            ..win(id, pid, rect, layer, true, 1.0)
+        }
+    }
+
     #[test]
     fn crop_candidate_rejects_non_positive_and_nan_alpha() {
         let visible = win(1, 100, (0.0, 0.0, 200.0, 150.0), 0, true, 1.0);
-        assert!(is_crop_candidate(&visible, false));
-        assert!(!is_crop_candidate(&visible, true));
+        assert_eq!(check_crop_candidate(&visible, false), Ok(()));
+        assert_eq!(
+            check_crop_candidate(&visible, true),
+            Err(SkipReason::OffSpace)
+        );
+        let floating = WindowDescription {
+            layer: 3,
+            ..visible.clone()
+        };
+        assert_eq!(
+            check_crop_candidate(&floating, false),
+            Err(SkipReason::NonNormalLayer)
+        );
+        let off_screen = WindowDescription {
+            is_on_screen: false,
+            ..visible
+        };
+        assert_eq!(
+            check_crop_candidate(&off_screen, false),
+            Err(SkipReason::OffScreen)
+        );
         for alpha in [0.0, -0.0, -0.5, f64::NAN] {
             let candidate = win(1, 100, (0.0, 0.0, 200.0, 150.0), 0, true, alpha);
-            assert!(!is_crop_candidate(&candidate, false), "alpha={alpha:?}");
+            assert_eq!(
+                check_crop_candidate(&candidate, false),
+                Err(SkipReason::Transparent),
+                "alpha={alpha:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn occlusion_check_allows_fullscreen_dock_backing_within_visible_frame_only() {
+        const DOCK_PID: i32 = 501;
+        let display = bounds(0.0, 0.0, 1600.0, 1200.0);
+        let usable = bounds(0.0, 30.0, 1600.0, 1080.0); // bottom y = 1110
+        let dock = named_win(
+            7,
+            DOCK_PID,
+            "Dock",
+            "Dock",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+        let target = win(10, 100, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        let check =
+            |target: &WindowDescription, list: &[WindowDescription], vf: Option<WindowBounds>| {
+                check_unoccluded_with(target, &display, list, |pid| pid == DOCK_PID, || vf.clone())
+            };
+
+        // Full-screen Dock backing window does not occlude a window inside visibleFrame.
+        assert_eq!(
+            check(
+                &target,
+                &[dock.clone(), target.clone()],
+                Some(usable.clone())
+            ),
+            Ok(())
+        );
+        // Exact visibleFrame fit (maximized window) is also unoccluded.
+        let maximized = win(10, 100, (0.0, 30.0, 1600.0, 1080.0), 0, true, 1.0);
+        assert_eq!(
+            check(
+                &maximized,
+                &[dock.clone(), maximized.clone()],
+                Some(usable.clone())
+            ),
+            Ok(())
+        );
+
+        // Extending into the Dock's occupied strip (bottom, left, or right) fails closed.
+        let over_bottom = win(10, 100, (400.0, 500.0, 800.0, 680.0), 0, true, 1.0);
+        assert_eq!(
+            check(
+                &over_bottom,
+                &[dock.clone(), over_bottom.clone()],
+                Some(usable.clone())
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::DockStrip))
+        );
+        let over_left = win(10, 100, (20.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        assert_eq!(
+            check(
+                &over_left,
+                &[dock.clone(), over_left.clone()],
+                Some(bounds(80.0, 30.0, 1520.0, 1170.0))
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::DockStrip))
+        );
+        let over_right = win(10, 100, (1200.0, 100.0, 350.0, 300.0), 0, true, 1.0);
+        assert_eq!(
+            check(
+                &over_right,
+                &[dock.clone(), over_right.clone()],
+                Some(bounds(0.0, 30.0, 1520.0, 1170.0))
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::DockStrip))
+        );
+
+        // Unavailable visibleFrame fails closed when the Dock backing window is present.
+        assert_eq!(
+            check(&target, &[dock.clone(), target.clone()], None),
+            Err(SkipReason::Occluded(
+                OcclusionReason::DockVisibleFrameUnavailable
+            ))
+        );
+
+        // Spoofed owner PID, different title, smaller Dock surface, or wrong layer fail closed.
+        let spoofed = named_win(
+            8,
+            999,
+            "Dock",
+            "Dock",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+        let mission_control = named_win(
+            9,
+            DOCK_PID,
+            "Dock",
+            "Mission Control",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+        let partial_dock = named_win(
+            11,
+            DOCK_PID,
+            "Dock",
+            "Dock",
+            (50.0, 50.0, 500.0, 400.0),
+            DOCK_WINDOW_LAYER,
+        );
+        let wrong_layer = named_win(12, DOCK_PID, "Dock", "Dock", (0.0, 0.0, 1600.0, 1200.0), 21);
+        for (other, expected_layer) in [
+            (spoofed, 20),
+            (mission_control, 20),
+            (partial_dock, 20),
+            (wrong_layer, 21),
+        ] {
+            let mut vf_calls = 0usize;
+            let res = check_unoccluded_with(
+                &target,
+                &display,
+                &[other, target.clone()],
+                |pid| pid == DOCK_PID,
+                || {
+                    vf_calls += 1;
+                    Some(usable.clone())
+                },
+            );
+            assert_eq!(
+                res,
+                Err(SkipReason::Occluded(OcclusionReason::Window {
+                    layer: expected_layer
+                }))
+            );
+            assert_eq!(
+                vf_calls, 0,
+                "visibleFrame must not be read for non-Dock match"
+            );
         }
     }
 
     #[test]
     fn occlusion_check_fails_closed_on_missing_or_covered_window() {
+        let display = bounds(0.0, 0.0, 1600.0, 1200.0);
         let target = win(10, 100, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
-        let menubar = win(1, 20, (0.0, 0.0, 1600.0, 25.0), 24, true, 1.0);
+        let menubar = named_win(
+            1,
+            20,
+            "Window Server",
+            "Menubar",
+            (0.0, 0.0, 1600.0, 25.0),
+            24,
+        );
         let hidden_overlay = win(2, 30, (100.0, 100.0, 400.0, 300.0), 0, true, 0.0);
         let wallpaper = win(3, 20, (0.0, 0.0, 1600.0, 1200.0), -20, true, 1.0);
         let off_screen = win(4, 30, (100.0, 100.0, 400.0, 300.0), 0, false, 1.0);
-        let cover = win(5, 40, (450.0, 350.0, 200.0, 200.0), 0, true, 1.0);
-        let behind = win(6, 50, (120.0, 120.0, 200.0, 200.0), 0, true, 1.0);
+        let non_overlapping = named_win(
+            5,
+            40,
+            "Calculator",
+            "Calculator",
+            (600.0, 100.0, 200.0, 200.0),
+            0,
+        );
+        let overlapping_app = named_win(
+            6,
+            40,
+            "Calculator",
+            "Calculator",
+            (450.0, 350.0, 200.0, 200.0),
+            0,
+        );
+        let behind = win(7, 50, (120.0, 120.0, 200.0, 200.0), 0, true, 1.0);
+        let check = |list: &[WindowDescription]| {
+            check_unoccluded_with(
+                &target,
+                &display,
+                list,
+                |_| false,
+                || panic!("visibleFrame must not be read without a Dock backing window"),
+            )
+        };
 
-        assert!(is_unoccluded(
-            &target,
-            &[
+        assert_eq!(
+            check(&[
                 menubar.clone(),
                 hidden_overlay,
                 wallpaper,
                 off_screen,
+                non_overlapping,
                 target.clone(),
                 behind,
-            ]
-        ));
-        assert!(!is_unoccluded(&target, &[menubar, cover, target.clone()]));
-        assert!(!is_unoccluded(&target, &[]));
+            ]),
+            Ok(())
+        );
+        assert_eq!(
+            check(&[menubar.clone(), overlapping_app, target.clone()]),
+            Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+        );
+        for layer in [3, 8, 24, 101] {
+            let floating = named_win(8, 60, "Panel", "", (150.0, 150.0, 100.0, 100.0), layer);
+            assert_eq!(
+                check(&[floating, target.clone()]),
+                Err(SkipReason::Occluded(OcclusionReason::Window { layer }))
+            );
+        }
+        assert_eq!(check(&[]), Err(SkipReason::Stale));
         let wrong_pid = win(10, 999, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
-        assert!(!is_unoccluded(&target, &[wrong_pid]));
+        assert_eq!(check(&[wrong_pid]), Err(SkipReason::Stale));
+    }
+
+    #[test]
+    fn visible_frame_converts_appkit_to_cg_and_rejects_mismatched_frames() {
+        use crate::permissions::dock::Rect;
+        let display = bounds(0.0, 0.0, 1920.0, 1080.0);
+        let bottom_dock = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, 89.0, 1920.0, 961.0),
+        };
+        assert_eq!(
+            visible_frame_in_cg_coords(bottom_dock, &display),
+            Some(bounds(0.0, 30.0, 1920.0, 961.0))
+        );
+        let left_dock = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(70.0, 0.0, 1850.0, 1055.0),
+        };
+        assert_eq!(
+            visible_frame_in_cg_coords(left_dock, &display),
+            Some(bounds(70.0, 25.0, 1850.0, 1055.0))
+        );
+        let wrong_size = Screen {
+            frame: Rect::new(0.0, 0.0, 1440.0, 900.0),
+            visible: Rect::new(0.0, 70.0, 1440.0, 805.0),
+        };
+        assert_eq!(visible_frame_in_cg_coords(wrong_size, &display), None);
+        let overflowing = Screen {
+            frame: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            visible: Rect::new(0.0, -10.0, 1920.0, 1090.0),
+        };
+        assert_eq!(visible_frame_in_cg_coords(overflowing, &display), None);
+    }
+
+    #[test]
+    fn verify_unchanged_and_skip_attempt_report_clear_reasons() {
+        let seen = win(10, 100, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        assert_eq!(
+            verify_unchanged(&seen, Some(seen.clone())),
+            Ok(seen.clone())
+        );
+        assert_eq!(verify_unchanged(&seen, None), Err(SkipReason::Stale));
+        let moved = win(10, 100, (120.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        assert_eq!(verify_unchanged(&seen, Some(moved)), Err(SkipReason::Stale));
+
+        let declined = try_crop_window(
+            &seen,
+            true,
+            Path::new("/var/tmp/sockdir"),
+            Path::new("/var/tmp/sockdir/stage/frame.png"),
+        )
+        .err()
+        .expect("off-space candidate must be skipped");
+        assert_eq!(declined, SkipReason::OffSpace);
+
+        for (reason, expected) in [
+            (
+                SkipReason::Occluded(OcclusionReason::Window { layer: 0 }),
+                "occluded: layer 0",
+            ),
+            (
+                SkipReason::Occluded(OcclusionReason::DockStrip),
+                "occluded: dock",
+            ),
+            (
+                SkipReason::Occluded(OcclusionReason::DockVisibleFrameUnavailable),
+                "occluded: dock_visible_frame_unavailable",
+            ),
+            (SkipReason::InvalidFrame, "invalid_frame"),
+            (SkipReason::ScaleMismatch, "scale_mismatch"),
+            (SkipReason::Stale, "stale"),
+            (declined, "off_space"),
+        ] {
+            let attempt = skip_attempt(reason, 2);
+            assert_eq!(attempt.backend, "shared_display");
+            assert_eq!(attempt.ms, 2);
+            assert_eq!(attempt.outcome, AttemptOutcome::Skipped);
+            assert!(!attempt.retake);
+            assert_eq!(attempt.detail.as_deref(), Some(expected));
+        }
     }
 
     #[test]
@@ -412,22 +958,34 @@ mod tests {
         };
         assert_eq!(&frame_2x.rgba[0..4], &[20, 40, 99, 255]);
 
-        assert!(crop_window_from_png(&png_1x, &display, Some(2.0), &local).is_none());
+        assert_eq!(
+            crop_window_from_png(&png_1x, &display, Some(2.0), &local).err(),
+            Some(SkipReason::ScaleMismatch)
+        );
         let oob = WindowBounds {
             x: 80.0,
             y: 0.0,
             width: 30.0,
             height: 20.0,
         };
-        assert!(crop_window_from_png(&png_1x, &display, Some(1.0), &oob).is_none());
-        assert!(crop_window_from_png(b"not a png", &display, Some(1.0), &local).is_none());
+        assert_eq!(
+            crop_window_from_png(&png_1x, &display, Some(1.0), &oob).err(),
+            Some(SkipReason::InvalidFrame)
+        );
+        assert_eq!(
+            crop_window_from_png(b"not a png", &display, Some(1.0), &local).err(),
+            Some(SkipReason::InvalidFrame)
+        );
         let wrong_display = WindowBounds {
             x: 0.0,
             y: 0.0,
             width: 120.0,
             height: 80.0,
         };
-        assert!(crop_window_from_png(&png_1x, &wrong_display, Some(1.0), &local).is_none());
+        assert_eq!(
+            crop_window_from_png(&png_1x, &wrong_display, Some(1.0), &local).err(),
+            Some(SkipReason::ScaleMismatch)
+        );
     }
 
     #[test]

@@ -28,7 +28,7 @@ use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::ByteStream;
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{Backend, Condition, ObjectMeta, VersionInfo};
+use crate::backend::{Backend, Condition, ObjectMeta, VersionInfo, has_version_id};
 use crate::{Error, Result, now_ms};
 
 /// Objects listed at most by one `list` (a guard against runaway listings).
@@ -529,27 +529,41 @@ impl Backend for S3Backend {
         Ok(out)
     }
 
-    async fn copy(&self, from: &str, to: &str) -> Result<ObjectMeta> {
-        let src = self
-            .head(from)
-            .await?
-            .ok_or_else(|| Error::NotFound(from.to_string()))?;
-        let source = self.copy_source(&src);
+    async fn copy_version(
+        &self,
+        src: &ObjectMeta,
+        to: &str,
+        cond: Condition,
+    ) -> Result<ObjectMeta> {
+        if cond != Condition::None {
+            if src.size <= MULTIPART_THRESHOLD {
+                return crate::backend::copy_through(self, src, to, cond).await;
+            }
+            // Too large to pass through here, and stores that predate a
+            // precondition on CopyObject ignore it. Copied by parts instead,
+            // the object appears whole, and only if the precondition holds
+            // when the copy completes: the one [`S3Backend::put_file`] relies
+            // on for a file of this size. A store without it keeps only the
+            // check below, which a name taken during the copy gets past.
+            if cond == Condition::IfNoneMatch && self.head(to).await?.is_some() {
+                return Err(Error::Precondition(format!("{to} already exists")));
+            }
+            return self.multipart_copy(src, to, cond).await;
+        }
         if src.size > COPY_LIMIT {
             // One CopyObject reaches 5 GiB; larger objects go part by part.
-            return self
-                .multipart_copy(&source, to, src.size, Condition::None)
-                .await;
+            return self.multipart_copy(src, to, cond).await;
         }
         let out = self
             .client
             .copy_object()
             .bucket(&self.config.bucket)
             .key(self.full(to))
-            .copy_source(source)
+            .copy_source(self.copy_source(src))
+            .set_copy_source_if_match(copy_source_if_match(src))
             .send()
             .await
-            .map_err(|e| map_err("copy", from, e))?;
+            .map_err(|e| map_err("copy", &src.key, e))?;
         Ok(ObjectMeta {
             key: to.to_string(),
             size: src.size,
@@ -561,33 +575,6 @@ impl Backend for S3Backend {
             version: out.version_id().unwrap_or_default().to_string(),
             modified_ms: now_ms(),
         })
-    }
-
-    async fn copy_new(&self, from: &str, to: &str) -> Result<ObjectMeta> {
-        let src = self
-            .head(from)
-            .await?
-            .ok_or_else(|| Error::NotFound(from.to_string()))?;
-        if src.size <= MULTIPART_THRESHOLD {
-            let (bytes, _) = self.get(from, None).await?;
-            return self.put(to, bytes, Condition::IfNoneMatch).await;
-        }
-        // Too large to pass through here, and stores that predate a
-        // precondition on CopyObject ignore it. Copied by parts instead, the
-        // object appears whole, and only if the name is still free when the
-        // copy completes: the precondition [`S3Backend::put_file`] relies on
-        // for a file of this size. A store without it keeps only the check
-        // below, which a name taken during the copy gets past.
-        if self.head(to).await?.is_some() {
-            return Err(Error::Precondition(format!("{to} already exists")));
-        }
-        self.multipart_copy(
-            &self.copy_source(&src),
-            to,
-            src.size,
-            Condition::IfNoneMatch,
-        )
-        .await
     }
 
     fn remote(&self) -> bool {
@@ -722,12 +709,18 @@ fn urlencode_key(k: &str) -> String {
     out
 }
 
+/// What holds a copy to the content of `src` where no version id does.
+fn copy_source_if_match(src: &ObjectMeta) -> Option<String> {
+    (!has_version_id(&src.version) && !src.etag.is_empty()).then(|| src.etag.clone())
+}
+
 impl S3Backend {
     /// The version `src` names, as a copy request does.
     fn copy_source(&self, src: &ObjectMeta) -> String {
-        let version = match src.version.as_str() {
-            "" | "null" => String::new(),
-            v => format!("?versionId={v}"),
+        let version = if has_version_id(&src.version) {
+            format!("?versionId={}", src.version)
+        } else {
+            String::new()
         };
         let key = urlencode_key(&self.full(&src.key));
         format!("{}/{key}{version}", self.config.bucket)
@@ -868,12 +861,12 @@ impl S3Backend {
     /// completion, as in [`S3Backend::multipart`].
     async fn multipart_copy(
         &self,
-        source: &str,
+        src: &ObjectMeta,
         to: &str,
-        size: u64,
         cond: Condition,
     ) -> Result<ObjectMeta> {
         use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+        let (source, size) = (self.copy_source(src), src.size);
         let full = self.full(to);
         let created = self
             .client
@@ -897,7 +890,8 @@ impl S3Backend {
                     .key(&full)
                     .upload_id(&upload_id)
                     .part_number((i + 1) as i32)
-                    .copy_source(source)
+                    .copy_source(&source)
+                    .set_copy_source_if_match(copy_source_if_match(src))
                     .copy_source_range(format!("bytes={start}-{end}"))
                     .send()
                     .await

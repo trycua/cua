@@ -20,6 +20,7 @@ use cua_keyvault::model::{
 use cua_keyvault::protector::ProtectorKind;
 use cua_keyvault::record::{self, CookieRecord};
 use cua_keyvault::{CallerIdentity, Error, Signing};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 #[derive(Default)]
 #[allow(clippy::type_complexity)]
@@ -36,6 +37,9 @@ struct FakeBackend {
     /// The `launch` flag of every launching delivery.
     launches: Mutex<Vec<bool>>,
     captures: Mutex<Vec<ImportSpec>>,
+    /// Makes the next Firefox capture say it started, then wait until the
+    /// other sender is dropped.
+    hold: Mutex<Option<(UnboundedSender<()>, std::sync::mpsc::Receiver<()>)>>,
     /// The browser's cookies have another value since.
     rotated: Mutex<bool>,
     /// Makes every wipe fail like a removed Space or an expired import.
@@ -137,6 +141,13 @@ impl Backend for FakeBackend {
 
     fn capture(&self, spec: &ImportSpec) -> cua_keyvault::Result<Vec<Captured>> {
         self.captures.lock().unwrap().push(spec.clone());
+        if spec.app == "firefox" {
+            let hold = self.hold.lock().unwrap().take();
+            if let Some((started, release)) = hold {
+                started.send(()).unwrap();
+                let _ = release.recv();
+            }
+        }
         let mut out = Vec::new();
         for s in &spec.sites {
             let value: &[u8] = if *self.rotated.lock().unwrap() {
@@ -1284,6 +1295,124 @@ async fn approval_imports_missing_sites_and_can_narrow() {
             .all(|c| c.sites.iter().all(|s| !s.include_passwords))
     );
     assert_eq!(all_items(&r).await.len(), 2);
+}
+
+/// Asks for sites of two apps, `github.com` in Chrome and `bank.example` in
+/// Firefox, for the Space `dev-1`.
+async fn request_two_apps(r: &Rig) -> String {
+    let site = |app: &str, site: &str| Selector::Site {
+        app: app.into(),
+        site: site.into(),
+    };
+    let req = AccessRequest {
+        selectors: vec![
+            site("chrome", "github.com"),
+            site("firefox", "bank.example"),
+        ],
+        targets: vec!["dev-1".into()],
+        ..Default::default()
+    };
+    r.broker.request_access(&r.koala, req).await.unwrap().id
+}
+
+/// Holds the Firefox capture, the second import of [`request_two_apps`].
+fn hold_firefox(r: &Rig) -> (UnboundedReceiver<()>, std::sync::mpsc::Sender<()>) {
+    let (started_tx, started) = unbounded_channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    *r.backend.hold.lock().unwrap() = Some((started_tx, release_rx));
+    (started, release)
+}
+
+/// The vault holds exactly `ids`, in its index and on disk.
+async fn assert_holds_only(r: &Rig, ids: &[&str]) {
+    let mut held: Vec<String> = all_items(r).await.into_iter().map(|i| i.id).collect();
+    held.sort();
+    let mut ids = ids.to_vec();
+    ids.sort();
+    assert_eq!(held, ids);
+    let records = std::fs::read_dir(r._dir.path().join("keyvault").join("items"))
+        .map(|d| d.count())
+        .unwrap_or(0);
+    assert_eq!(records, ids.len());
+}
+
+#[tokio::test]
+async fn a_request_denied_while_importing_leaves_no_items() {
+    let r = rig().await;
+    let kept = import_sites(&r, &["example.com"]).await.remove(0);
+    let id = request_two_apps(&r).await;
+    let (mut started, release) = hold_firefox(&r);
+    let (approved, ()) = tokio::join!(
+        r.broker.approve(&r.cua, &id, ApproveOptions::default()),
+        async {
+            started.recv().await.unwrap();
+            r.broker.deny(&r.cua, &id).await.unwrap();
+            drop(release);
+        }
+    );
+    assert!(matches!(approved, Err(Error::NotFound(_))), "{approved:?}");
+    assert_eq!(r.backend.captures.lock().unwrap().len(), 3);
+    assert_holds_only(&r, &[&kept.id]).await;
+    assert!(r.broker.list_grants(&r.cua).await.unwrap().is_empty());
+    let decision = r
+        .broker
+        .await_decision(&r.koala, &id, Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(matches!(decision, Decision::Denied { .. }), "{decision:?}");
+}
+
+#[tokio::test]
+async fn an_approval_dropped_while_importing_leaves_no_items() {
+    let r = rig().await;
+    let id = request_two_apps(&r).await;
+    let (mut started, release) = hold_firefox(&r);
+    tokio::select! {
+        r = r.broker.approve(&r.cua, &id, ApproveOptions::default()) => panic!("{r:?}"),
+        s = started.recv() => s.unwrap(),
+    }
+    drop(release);
+    assert_holds_only(&r, &[]).await;
+    // Nothing was answered: the request can still be approved.
+    r.broker
+        .approve(&r.cua, &id, ApproveOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(all_items(&r).await.len(), 2);
+}
+
+#[tokio::test]
+async fn an_approval_that_fails_after_importing_rolls_the_items_back() {
+    let r = rig().await;
+    let kept = import_sites(&r, &["github.com"]).await.remove(0);
+    let id = request_two_apps(&r).await;
+
+    // Narrowed to nothing.
+    let none = ApproveOptions {
+        items: Some(vec!["other".into()]),
+        ..Default::default()
+    };
+    let e = r.broker.approve(&r.cua, &id, none).await.unwrap_err();
+    assert!(matches!(e, Error::Invalid(_)), "{e}");
+    assert_holds_only(&r, &[&kept.id]).await;
+
+    // Refused by the policy of an item the vault already held.
+    unlock_items(&r, &[&kept.id], &["dev-2"]).await;
+    let e = r
+        .broker
+        .approve(&r.cua, &id, ApproveOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, Error::Forbidden(_)), "{e}");
+    assert_holds_only(&r, &[&kept.id]).await;
+    assert!(r.broker.list_grants(&r.cua).await.unwrap().is_empty());
+
+    let undone = r.broker.audit_tail(&r.cua, 100).await.unwrap();
+    let undone = undone
+        .iter()
+        .filter(|e| e.event.detail.contains("imports rolled back count=1"))
+        .count();
+    assert_eq!(undone, 2);
 }
 
 #[tokio::test]

@@ -1739,3 +1739,61 @@ fn what_cua_writes_does_not_make_an_agent_installed() {
     t.write(".claude.json", "{\"numStartups\": 3}");
     assert!(claude(&t.setup()).installed);
 }
+
+#[test]
+fn runs_at_the_same_time_keep_each_others_records() {
+    let t = T::new();
+    let agents: Vec<&str> = AGENTS
+        .iter()
+        .filter(|a| a.mcp.is_some())
+        .map(|a| a.id)
+        .collect();
+    // Each run is one agent, with a setup of its own as separate processes
+    // have; one more keeps removing and adding a skill.
+    std::thread::scope(|s| {
+        for id in &agents {
+            let setup = t.setup();
+            s.spawn(move || {
+                for command in ["/x/cua", "/y/cua"] {
+                    let out = setup
+                        .configure_mcp(&ids(&[id]), &McpServer::new(command))
+                        .unwrap();
+                    assert!(out.iter().all(|o| !o.failed()), "{out:?}");
+                }
+            });
+        }
+        let setup = t.setup();
+        s.spawn(move || {
+            for _ in 0..3 {
+                let out = setup
+                    .install_skills(&ids(&["claude-code"]), &ids(&["cua-spaces"]), false)
+                    .unwrap();
+                assert_eq!(out[0].change, Change::Created, "{out:?}");
+                let skills = Parts {
+                    skills: true,
+                    mcp: false,
+                };
+                let out = setup.remove(&ids(&["claude-code"]), skills).unwrap();
+                assert_eq!(out[0].change, Change::Removed, "{out:?}");
+            }
+        });
+    });
+    let state: Value =
+        serde_json::from_str(&t.read(t.setup().state_path())).expect("a whole state file");
+    for id in &agents {
+        assert!(
+            state["connections"][id].is_object(),
+            "{id} was lost: {state}"
+        );
+    }
+    let written: Vec<&Value> = state["mcp"].as_object().unwrap().values().collect();
+    let recorded: Vec<&str> = written
+        .iter()
+        .flat_map(|r| r["agents"].as_array().unwrap())
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    for id in &agents {
+        assert!(recorded.contains(id), "{id} was lost: {recorded:?}");
+    }
+    assert!(state["skills"].as_object().unwrap().is_empty());
+}

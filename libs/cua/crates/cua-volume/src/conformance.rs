@@ -161,6 +161,30 @@ pub async fn run(b: &dyn Backend, prefix: &str) -> Result<(), String> {
     b.copy_new(&k("a/b.txt"), &k("copy2"))
         .await
         .map_err(|e| format!("copy_new: {e}"))?;
+    // A copy of one version takes that one, not what replaced it.
+    let old = b
+        .put(&k("pinned"), b"old".to_vec(), Condition::None)
+        .await
+        .map_err(|e| format!("put pinned: {e}"))?;
+    b.put(&k("pinned"), b"new".to_vec(), Condition::None)
+        .await
+        .map_err(|e| format!("replace pinned: {e}"))?;
+    if crate::backend::has_version_id(&old.version) {
+        b.copy_version(&old, &k("pinned-copy"), Condition::None)
+            .await
+            .map_err(|e| format!("copy_version: {e}"))?;
+        let (bytes, _) = b
+            .get(&k("pinned-copy"), None)
+            .await
+            .map_err(|e| format!("get pinned-copy: {e}"))?;
+        check!(bytes == b"old", "copy_version: {bytes:?}");
+        b.delete(&k("pinned-copy"), Condition::None)
+            .await
+            .map_err(|e| format!("delete pinned-copy: {e}"))?;
+    }
+    b.delete(&k("pinned"), Condition::None)
+        .await
+        .map_err(|e| format!("delete pinned: {e}"))?;
     let missing = b.copy_new(&k("missing"), &k("copy3")).await.map_err(tag);
     check!(
         missing == Err("not_found".into()),

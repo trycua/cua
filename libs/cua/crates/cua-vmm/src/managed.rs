@@ -777,30 +777,113 @@ fn dedicated_size(host_cpus: u32, host_mem: Option<u32>) -> (u32, u32) {
 /// Gives the runtime VM most of this machine, for a spare machine that
 /// provides Spaces (`cua host setup --profile spare`): writes
 /// `[runtime] linux_cpus` and `linux_memory_gib` to `config` unless the
-/// owner already set either. Returns the size written, if any. It applies
-/// when the VM next starts.
+/// owner already set either, to whatever value. Returns the size written, if
+/// any. It applies when the VM next starts.
+///
+/// Everything else in `config` is kept. One that cannot be read or edited
+/// (not TOML, no permission, `runtime` is not a table) is an error and stays
+/// as it is.
 pub fn dedicate_to_spaces(config: &Path) -> Result<Option<(u32, u32)>> {
-    if size_from_config(config) != (None, None) {
+    let file = config_target(config)?;
+    let mut doc = read_config(&file)?;
+    let runtime = doc
+        .entry("runtime")
+        .or_insert_with(toml_edit::table)
+        .as_table_like_mut()
+        .ok_or_else(|| {
+            VmmError::Invalid(format!("{}: `runtime` is not a table", config.display()))
+        })?;
+    if runtime.contains_key("linux_cpus") || runtime.contains_key("linux_memory_gib") {
         return Ok(None);
     }
     let host_cpus = std::thread::available_parallelism()
         .map(|n| n.get() as u32)
         .unwrap_or(DEFAULT_CPUS);
     let (cpus, mem) = dedicated_size(host_cpus, host_memory_gib());
-    let mut doc = std::fs::read_to_string(config)
-        .ok()
-        .and_then(|t| t.parse::<toml_edit::DocumentMut>().ok())
-        .unwrap_or_default();
-    if !doc.contains_table("runtime") {
-        doc["runtime"] = toml_edit::table();
-    }
-    doc["runtime"]["linux_cpus"] = toml_edit::value(i64::from(cpus));
-    doc["runtime"]["linux_memory_gib"] = toml_edit::value(i64::from(mem));
-    if let Some(dir) = config.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(config, doc.to_string())?;
+    runtime.insert("linux_cpus", toml_edit::value(i64::from(cpus)));
+    runtime.insert("linux_memory_gib", toml_edit::value(i64::from(mem)));
+    replace_config(&file, doc.to_string().as_bytes()).map_err(|e| config_error(&file, e))?;
     Ok(Some((cpus, mem)))
+}
+
+/// `e` with the config file it is about.
+fn config_error(path: &Path, e: std::io::Error) -> VmmError {
+    std::io::Error::new(e.kind(), format!("{}: {e}", path.display())).into()
+}
+
+/// The file `config` names: where it points when it is a symlink (a config
+/// kept in a dotfiles directory), so replacing the file keeps the link. A
+/// link to nothing is an error, not an empty config.
+fn config_target(config: &Path) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(config) {
+        Ok(m) if m.is_symlink() => {
+            std::fs::canonicalize(config).map_err(|e| config_error(config, e))
+        }
+        Ok(_) => Ok(config.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(config.to_path_buf()),
+        Err(e) => Err(config_error(config, e)),
+    }
+}
+
+/// The config file at `path` for editing. Only a missing file is an empty
+/// one: writing back a config that could not be read would erase it.
+fn read_config(path: &Path) -> Result<toml_edit::DocumentMut> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(config_error(path, e)),
+    };
+    text.parse()
+        .map_err(|e| VmmError::Invalid(format!("{}: {e}", path.display())))
+}
+
+/// Replaces the config file at `path` with `data` in one step: a synced
+/// temporary file beside it is renamed over it, so a reader, a crash or a
+/// full disk finds the old contents or the new ones, never a cut-off file.
+/// An existing file keeps its mode and owner, and a read-only one is refused;
+/// a new one is the owner's alone.
+fn replace_config(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(dir)?;
+    // Created exclusively under a random name (a planted file or link is
+    // never followed), and removed on drop unless it is renamed.
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".config.toml.")
+        .suffix(".tmp")
+        .tempfile_in(dir)?;
+    tmp.write_all(data)?;
+    match std::fs::metadata(path) {
+        Ok(old) if old.permissions().readonly() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the file is read-only",
+            ));
+        }
+        Ok(old) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let new = tmp.as_file().metadata()?;
+                if (old.uid(), old.gid()) != (new.uid(), new.gid()) {
+                    std::os::unix::fs::fchown(tmp.as_file(), Some(old.uid()), Some(old.gid()))?;
+                }
+            }
+            tmp.as_file().set_permissions(old.permissions())?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    // Makes the rename itself durable. The new config is already in place, so
+    // a file system that cannot sync a directory is no failure.
+    #[cfg(unix)]
+    let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    Ok(())
 }
 
 /// This Mac's memory in GiB (`hw.memsize`).
@@ -2526,6 +2609,155 @@ mod tests {
         std::fs::write(&p, "[runtime]\nlinux_memory_gib = 8\n").unwrap();
         assert_eq!(dedicate_to_spaces(&p).unwrap(), None);
         assert_eq!(size_from_config(&p), (None, Some(8)));
+    }
+
+    /// The names in `dir`, sorted: a write leaves no temporary file behind.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn dedicating_never_replaces_a_config_it_cannot_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        for bytes in [
+            // One typo in a file full of settings.
+            &b"[default]\non = \"local\"\n\n[relay]\nspaces = tru\n"[..],
+            b"[default]\non = \"\xff\"\n",
+            b"runtime = \"builtin\"\n",
+            b"[[runtime]]\nlinux = \"builtin\"\n",
+        ] {
+            std::fs::write(&p, bytes).unwrap();
+            let e = dedicate_to_spaces(&p).unwrap_err().to_string();
+            assert!(e.contains("config.toml"), "{e}");
+            assert_eq!(std::fs::read(&p).unwrap(), bytes, "{e}");
+        }
+        assert_eq!(names_in(dir.path()), ["config.toml"]);
+    }
+
+    #[test]
+    fn dedicating_keeps_every_other_setting_and_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        for (text, kept) in [
+            (
+                "# mine\n[default]\non = \"local\" # here\n\n[runtime]\nlinux = \"builtin\"\n",
+                &["# mine", "on = \"local\" # here", "linux = \"builtin\""][..],
+            ),
+            (
+                "runtime = { linux = \"builtin\", lume = \"system\" }\n",
+                &["linux = \"builtin\"", "lume = \"system\""],
+            ),
+            ("runtime.linux = \"builtin\"\n", &["linux = \"builtin\""]),
+            (
+                "[runtime.extra]\nkey = 1\n",
+                &["[runtime.extra]", "key = 1"],
+            ),
+        ] {
+            std::fs::write(&p, text).unwrap();
+            let (cpus, mem) = dedicate_to_spaces(&p).unwrap().expect("written");
+            let after = std::fs::read_to_string(&p).unwrap();
+            for k in kept {
+                assert!(after.contains(k), "{k} is gone from:\n{after}");
+            }
+            assert_eq!(size_from_config(&p), (Some(cpus), Some(mem)), "{after}");
+        }
+        assert_eq!(names_in(dir.path()), ["config.toml"]);
+    }
+
+    #[test]
+    fn dedicating_keeps_a_size_the_owner_set_even_an_unusable_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        for text in [
+            "[runtime]\nlinux_cpus = \"many\"\n",
+            "[runtime]\nlinux_memory_gib = 0\n",
+            "runtime = { linux_cpus = 2 }\n",
+        ] {
+            std::fs::write(&p, text).unwrap();
+            assert_eq!(dedicate_to_spaces(&p).unwrap(), None);
+            assert_eq!(std::fs::read_to_string(&p).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn dedicating_creates_a_missing_config_and_its_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("home/.cua/config.toml");
+        let (cpus, mem) = dedicate_to_spaces(&p).unwrap().expect("written");
+        assert_eq!(size_from_config(&p), (Some(cpus), Some(mem)));
+        assert_eq!(names_in(p.parent().unwrap()), ["config.toml"]);
+    }
+
+    #[test]
+    fn a_failed_config_write_changes_nothing_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory in the way: the rename over it fails.
+        let p = dir.path().join("config.toml");
+        std::fs::create_dir(&p).unwrap();
+        std::fs::write(p.join("inside"), "kept").unwrap();
+        assert!(replace_config(&p, b"new").is_err());
+        assert_eq!(std::fs::read_to_string(p.join("inside")).unwrap(), "kept");
+        assert_eq!(names_in(dir.path()), ["config.toml"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_config_write_replaces_the_file_whole_and_keeps_its_mode() {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let old = "[default]\non = \"local\"\n";
+        for mode in [0o600, 0o640, 0o644] {
+            std::fs::write(&p, old).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            // A reader that opened the old file still reads all of it: it was
+            // replaced, not truncated and rewritten.
+            let mut reader = std::fs::File::open(&p).unwrap();
+            dedicate_to_spaces(&p).unwrap().expect("written");
+            let mut seen = String::new();
+            reader.read_to_string(&mut seen).unwrap();
+            assert_eq!(seen, old);
+            let now = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(now, mode, "{now:o}");
+        }
+        // Read-only: refused, although a rename could replace it.
+        std::fs::write(&p, old).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(dedicate_to_spaces(&p).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), old);
+        assert_eq!(names_in(dir.path()), ["config.toml"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_config_is_edited_where_it_points() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (home, dotfiles) = (dir.path().join("home"), dir.path().join("dotfiles"));
+        std::fs::create_dir(&home).unwrap();
+        std::fs::create_dir(&dotfiles).unwrap();
+        let (link, real) = (home.join("config.toml"), dotfiles.join("cua.toml"));
+        symlink("../dotfiles/cua.toml", &link).unwrap();
+
+        // A link to nothing (an unmounted disk) is not an empty config.
+        assert!(dedicate_to_spaces(&link).is_err());
+        assert!(names_in(&dotfiles).is_empty());
+
+        std::fs::write(&real, "[default]\non = \"local\"\n").unwrap();
+        let (cpus, mem) = dedicate_to_spaces(&link).unwrap().expect("written");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        let text = std::fs::read_to_string(&real).unwrap();
+        assert!(text.contains("on = \"local\""), "{text}");
+        assert_eq!(size_from_config(&real), (Some(cpus), Some(mem)));
+        assert_eq!(names_in(&home), ["config.toml"]);
+        assert_eq!(names_in(&dotfiles), ["cua.toml"]);
     }
 
     #[test]

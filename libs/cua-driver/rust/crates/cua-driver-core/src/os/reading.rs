@@ -297,6 +297,9 @@ pub enum AttemptOutcome {
     Busy,
     Stalled,
     Disabled,
+    /// Declined or ineligible before completing a capture, without consuming
+    /// or exhausting the capture deadline (unlike [`Self::SkippedBudget`]).
+    Skipped,
     SkippedBudget,
 }
 
@@ -378,5 +381,25 @@ mod tests {
             let wrong = backing_scale(window, image).unwrap_err();
             assert_eq!(wrong.fault().unwrap().reason, Some(FRAME_MISMATCH));
         }
+    }
+
+    #[test]
+    fn skipped_attempt_outcome_serializes_distinctly_from_budget_skip() {
+        let attempt = ShotAttempt {
+            backend: "shared_display",
+            ms: 1,
+            outcome: AttemptOutcome::Skipped,
+            retake: false,
+            detail: Some("occluded: dock".to_owned()),
+        };
+        let encoded = serde_json::to_value(&attempt).unwrap();
+        assert_eq!(encoded["backend"], "shared_display");
+        assert_eq!(encoded["outcome"], "skipped");
+        assert_eq!(encoded["detail"], "occluded: dock");
+        assert!(encoded.get("retake").is_none());
+        assert_eq!(
+            serde_json::to_value(AttemptOutcome::SkippedBudget).unwrap(),
+            "skipped_budget"
+        );
     }
 }

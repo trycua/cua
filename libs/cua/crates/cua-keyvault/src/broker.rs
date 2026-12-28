@@ -1203,6 +1203,12 @@ pub struct SiteIcon {
 /// The most items one save, delete or lock call takes.
 pub const MAX_ITEMS_PER_SAVE: usize = 100_000;
 
+/// A checked capture, ready to be saved.
+struct Prepared {
+    batch: Vec<(ItemMeta, ItemPayload)>,
+    icons: Vec<(String, String)>,
+}
+
 /// What storing a capture did.
 struct Stored {
     items: Vec<ItemMeta>,
@@ -1277,6 +1283,16 @@ pub struct BrokerConfig {
     pub keychain_path: Option<PathBuf>,
     /// Whether this platform has an OS protector the broker may use.
     pub os_protector: bool,
+}
+
+/// What the approver settled on, before anything is saved.
+struct Approval {
+    targets: Vec<String>,
+    target_ids: BTreeMap<String, String>,
+    secs: u64,
+    uses: Option<u32>,
+    /// Grant only these items ([`ApproveOptions::items`]).
+    keep: Option<Vec<String>>,
 }
 
 struct Pending {
@@ -2185,17 +2201,8 @@ impl Broker {
         Ok(self.store_captured(caller, captured).await?.report)
     }
 
-    async fn import_confirmed(
-        &self,
-        caller: &CallerIdentity,
-        spec: ImportSpec,
-    ) -> Result<Vec<ItemMeta>> {
-        let captured = self.capture_confirmed(spec).await?;
-        Ok(self.store_captured(caller, captured).await?.items)
-    }
-
-    /// The capture half of [`Self::import_confirmed`] (after presence):
-    /// checks the selection, then reads it on a blocking thread.
+    /// The capture half of an import (after presence): checks the selection,
+    /// then reads it on a blocking thread. Saves nothing.
     async fn capture_confirmed(&self, spec: ImportSpec) -> Result<Vec<Captured>> {
         if spec.sites.iter().any(|s| s.include_passwords) && !spec.confirm_passwords {
             return Err(Error::Invalid(
@@ -2431,6 +2438,14 @@ impl Broker {
         caller: &CallerIdentity,
         captured: Vec<Captured>,
     ) -> Result<Stored> {
+        let prepared = self.prepare_captured(captured).await?;
+        let mut st = self.state.lock().await;
+        Self::store_prepared(&mut st, caller, prepared)
+    }
+
+    /// The half of saving a capture that may wait: checks the items and reads
+    /// their site icons. Saves nothing.
+    async fn prepare_captured(&self, captured: Vec<Captured>) -> Result<Prepared> {
         if captured.len() > MAX_ITEMS_PER_SAVE {
             return Err(Error::Invalid(format!(
                 "{} items in one save; the limit is {MAX_ITEMS_PER_SAVE}",
@@ -2464,8 +2479,17 @@ impl Broker {
         }
         // Site icons, from the browser's own local store (never the network).
         let icons = self.capture_favicons(&batch).await;
-        let mut st = self.state.lock().await;
-        let v = Self::vault_mut(&mut st)?;
+        Ok(Prepared { batch, icons })
+    }
+
+    /// The half that saves, without waiting, so a caller can make it one step
+    /// with what the items are for.
+    fn store_prepared(
+        st: &mut State,
+        caller: &CallerIdentity,
+        Prepared { batch, icons }: Prepared,
+    ) -> Result<Stored> {
+        let v = Self::vault_mut(st)?;
         // Saving the same app again upserts by key: same item, same lock.
         let saved = v.upsert_items(batch)?;
         if let Err(e) = v.set_favicons(icons) {
@@ -2487,7 +2511,7 @@ impl Broker {
             count(UpsertOutcome::Updated),
             count(UpsertOutcome::Unchanged)
         );
-        Self::audit(&mut st, e);
+        Self::audit(st, e);
         let report = ImportReport {
             saved: saved.len(),
             created: created.len(),
@@ -3248,29 +3272,83 @@ impl Broker {
         };
         self.confirm(reason).await?;
 
-        // Import what the request named but the vault does not hold yet.
-        let mut item_ids: Vec<String> = view.items.iter().map(|i| i.id.clone()).collect();
+        // Read what the request named but the vault does not hold yet. Reading
+        // can take long and the request can be denied meanwhile, so nothing is
+        // saved until the request is known to be still open, under the lock
+        // that also grants it.
+        let mut imports = Vec::new();
         for spec in imports_for(&view.needs_import, &opts, view.request.paths.as_deref()) {
-            for it in self.import_confirmed(caller, spec).await? {
+            let captured = self.capture_confirmed(spec).await?;
+            imports.push(self.prepare_captured(captured).await?);
+        }
+        let mut st = self.state.lock().await;
+        if !st.pending.contains_key(request_id) {
+            return Err(Error::NotFound(format!(
+                "request {request_id} (already answered)"
+            )));
+        }
+        let before: BTreeSet<String> = Self::vault_mut(&mut st)?
+            .meta()?
+            .items
+            .keys()
+            .cloned()
+            .collect();
+        let approval = Approval {
+            targets,
+            target_ids,
+            secs,
+            uses,
+            keep: opts.items,
+        };
+        match self.store_and_grant(&mut st, caller, &view, imports, approval) {
+            Ok(grant) => {
+                drop(st);
+                self.decided.notify_waiters();
+                Ok(grant)
+            }
+            Err(e) => {
+                Self::roll_back_imports(&mut st, caller, &before, request_id);
+                Err(e)
+            }
+        }
+    }
+
+    /// Saves what an approval imports and grants it. Never waits, so nothing
+    /// can answer the request between the two; on an error the caller rolls
+    /// the saved items back.
+    fn store_and_grant(
+        &self,
+        st: &mut State,
+        caller: &CallerIdentity,
+        view: &PendingView,
+        imports: Vec<Prepared>,
+        approval: Approval,
+    ) -> Result<Grant> {
+        let Approval {
+            targets,
+            target_ids,
+            secs,
+            uses,
+            keep,
+        } = approval;
+        let request_id = view.id.as_str();
+        let mut item_ids: Vec<String> = view.items.iter().map(|i| i.id.clone()).collect();
+        for prepared in imports {
+            for it in Self::store_prepared(st, caller, prepared)?.items {
                 if !item_ids.contains(&it.id) {
                     item_ids.push(it.id);
                 }
             }
         }
-        if let Some(keep) = &opts.items {
+        if let Some(keep) = &keep {
             item_ids.retain(|i| keep.contains(i));
         }
         if item_ids.is_empty() {
             return Err(Error::Invalid("no items left to grant".into()));
         }
         let now = crate::now_ms();
-        let mut st = self.state.lock().await;
-        if st.pending.remove(request_id).is_none() {
-            return Err(Error::NotFound(format!(
-                "request {request_id} (already answered)"
-            )));
-        }
-        let v = Self::vault_mut(&mut st)?;
+        st.pending.remove(request_id);
+        let v = Self::vault_mut(st)?;
         {
             let meta = v.meta()?;
             for i in &item_ids {
@@ -3295,7 +3373,7 @@ impl Broker {
             caller_display: view.caller_display.clone(),
             items: item_ids.clone(),
             targets: targets.clone(),
-            target_ids: target_ids.clone(),
+            target_ids,
             actions: view.request.actions.clone(),
             created_ms: now,
             not_after_ms: now + secs * 1000,
@@ -3304,11 +3382,12 @@ impl Broker {
             agent: view.request.agent.clone(),
             unattended: false,
         };
-        let epoch = v.update_meta(|m| {
+        // Saving the grant is the last step that can fail.
+        let token = self.mint(&grant, v.meta()?.epoch)?;
+        v.update_meta(|m| {
             m.grants.push(grant.clone());
-            Ok(m.epoch)
+            Ok(())
         })?;
-        let token = self.mint(&grant, epoch)?;
         st.decided.insert(
             request_id.into(),
             (
@@ -3327,10 +3406,47 @@ impl Broker {
             "request={request_id} grant={} requester={} secs={secs}",
             grant.id, view.caller_fp
         );
-        Self::audit(&mut st, e);
-        drop(st);
-        self.decided.notify_waiters();
+        Self::audit(st, e);
         Ok(grant)
+    }
+
+    /// Shreds the items a failed approval saved: every item that is not in
+    /// `before`. That also covers a save that failed after it was committed.
+    fn roll_back_imports(
+        st: &mut State,
+        caller: &CallerIdentity,
+        before: &BTreeSet<String>,
+        request_id: &str,
+    ) {
+        let undone = Self::vault_mut(st).and_then(|v| {
+            let new: Vec<String> = v
+                .meta()?
+                .items
+                .keys()
+                .filter(|id| !before.contains(*id))
+                .cloned()
+                .collect();
+            if !new.is_empty() {
+                v.delete_items(&new)?;
+            }
+            Ok(new.len())
+        });
+        let mut e = match undone {
+            Ok(0) => return,
+            Ok(n) => {
+                let mut e = ev("item.delete", caller, "ok");
+                e.detail = format!("approval failed; imports rolled back count={n}");
+                e
+            }
+            Err(error) => {
+                tracing::warn!(%error, "keyvault: could not roll back a failed approval's imports");
+                let mut e = ev("item.delete", caller, "error");
+                e.detail = "approval failed; its imports could not be rolled back".into();
+                e
+            }
+        };
+        e.detail.push_str(&format!(" request={request_id}"));
+        Self::audit(st, e);
     }
 
     fn mint(&self, grant: &Grant, epoch: u64) -> Result<Capability> {

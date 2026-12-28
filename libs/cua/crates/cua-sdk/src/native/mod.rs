@@ -15,6 +15,7 @@ mod config;
 mod cua;
 #[cfg(feature = "spaces")]
 mod elastic;
+mod env_access;
 #[cfg(feature = "host")]
 mod host;
 mod image;

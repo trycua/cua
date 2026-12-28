@@ -21,7 +21,7 @@
 use crate::{
     AgentSetup, HostEnv, McpServer, edit, is_cua_command, read_text, registry,
     signin::{self, SignedIn},
-    state::State,
+    state::{State, StateTx},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -966,14 +966,14 @@ impl AgentSetup {
         let saved = vault
             .save(copy)
             .map_err(|e| signin::CopyRefusal::Failed(format!("Couldn't save the sign-in: {e}")))?;
-        if let Ok(mut state) = State::load(&self.state_path) {
+        if let Ok(mut state) = StateTx::begin(&self.state_path) {
             let r = state.connections.entry(agent.to_string()).or_default();
             r.sign_in = Some(crate::state::SignInRecord {
                 env: saved.env.clone(),
                 label: saved.label.clone(),
                 copied_at: crate::state::now(),
             });
-            let _ = state.save(&self.state_path);
+            let _ = state.save();
         }
         invalidate();
         Ok(saved)
@@ -1030,11 +1030,11 @@ impl AgentSetup {
     ) -> crate::Result<Vec<String>> {
         let a = registry::find(agent).ok_or_else(|| signin::unknown(agent))?;
         let removed = vault.remove(a.id).map_err(crate::Error::Internal)?;
-        if let Ok(mut state) = State::load(&self.state_path)
+        if let Ok(mut state) = StateTx::begin(&self.state_path)
             && let Some(r) = state.connections.get_mut(a.id)
         {
             r.sign_in = None;
-            let _ = state.save(&self.state_path);
+            let _ = state.save();
         }
         invalidate();
         Ok(removed)

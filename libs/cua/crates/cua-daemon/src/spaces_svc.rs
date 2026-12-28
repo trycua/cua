@@ -1249,10 +1249,7 @@ pub(crate) mod imp {
                 "stream.open"
             );
             let id = space.id().to_string();
-            let (base, token) = {
-                let info = self.0.info.lock().unwrap();
-                (info.loopback_url.clone(), info.loopback_token.clone())
-            };
+            let base = self.0.info.lock().unwrap().loopback_url.clone();
             if base.is_empty() {
                 return Err(st(Error::Unsupported(
                     "the Space env passthrough needs the daemon's loopback listener".into(),
@@ -1273,13 +1270,16 @@ pub(crate) mod imp {
                     }
                 })
                 .collect();
+            let (env_url, token) = if space.has_spacesd() {
+                let mount = format!("/v1/spaces/{key}/env");
+                let token = self.rt().grant_service(&mount, &id);
+                (format!("{base}{mount}"), token)
+            } else {
+                Default::default()
+            };
             ok(pb::ConnectSpaceResponse {
                 space: Some(record(self.spaces(), &id).await.map_err(st)?),
-                env_url: if space.has_spacesd() {
-                    format!("{base}/v1/spaces/{key}/env")
-                } else {
-                    String::new()
-                },
+                env_url,
                 token,
                 capabilities: space.capabilities().encode_to_vec(),
                 services,

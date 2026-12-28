@@ -123,6 +123,26 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
+/// `n` bytes from the operating system's cryptographic generator (`getrandom`,
+/// `ProcessPrng` on Windows): for tokens, keys and guest entropy. An error, never
+/// a weaker source, when the system has none to give.
+pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
+    use rand::TryRngCore as _;
+    let mut b = vec![0u8; n];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut b)
+        .map_err(|e| VmmError::other(format!("no randomness from the operating system: {e}")))?;
+    Ok(b)
+}
+
+/// `n` [`random_bytes`] as lowercase hex (`2 * n` characters).
+pub fn random_hex(n: usize) -> Result<String> {
+    Ok(random_bytes(n)?
+        .iter()
+        .map(|x| format!("{x:02x}"))
+        .collect())
+}
+
 /// A per-call unique ASCII suffix (`<pid>.<seq>.<nanos>`) safe for file names.
 pub(crate) fn unique_suffix() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -943,5 +963,29 @@ mod tests {
         signal(0, "KILL");
         signal(1, "KILL");
         signal(u32::MAX, "KILL");
+    }
+
+    /// Tokens, keys and guest entropy come from the OS's generator on every
+    /// host: long reads do not repeat, use every byte value and differ.
+    #[test]
+    fn random_bytes_are_unique_and_spread() {
+        let long = random_bytes(1 << 16).unwrap();
+        assert_eq!(long.len(), 1 << 16);
+        let mut counts = [0u32; 256];
+        for b in &long {
+            counts[usize::from(*b)] += 1;
+        }
+        // 256 expected of each; 16 standard deviations of 16 on either side.
+        assert!(counts.iter().all(|c| (1..512).contains(c)), "{counts:?}");
+        let blocks: std::collections::HashSet<&[u8]> = long.chunks(32).collect();
+        assert_eq!(blocks.len(), long.len() / 32, "a block repeats");
+
+        let tokens: std::collections::HashSet<String> =
+            (0..4096).map(|_| random_hex(16).unwrap()).collect();
+        assert_eq!(tokens.len(), 4096);
+        assert!(tokens.iter().all(|t| {
+            t.len() == 32 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        }));
+        assert!(random_bytes(0).unwrap().is_empty());
     }
 }

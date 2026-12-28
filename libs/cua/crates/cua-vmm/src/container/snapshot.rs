@@ -364,34 +364,6 @@ pub fn golden_key(
     h.iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 
-/// `n` random bytes from the OS.
-pub fn random_bytes(n: usize) -> Vec<u8> {
-    use std::io::Read;
-    let mut b = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(&mut b).is_ok()
-    {
-        return b;
-    }
-    // No /dev/urandom (Windows): hash the clock and a counter.
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-        let c = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        out.extend_from_slice(&Sha256::digest(format!("{t}:{c}:{}", std::process::id())));
-    }
-    out.truncate(n);
-    out
-}
-
-pub fn random_hex(n: usize) -> String {
-    random_bytes(n).iter().map(|x| format!("{x:02x}")).collect()
-}
-
 /// The helper image: empty directories that Docker/runc mount into (so the
 /// engine's `/etc`, `/proc`, `/sys`, `/dev`, `/tmp` and `/run` stay untouched),
 /// plus relative symlinks exposing the engine host's standard binary and
@@ -848,7 +820,7 @@ pub async fn give_identity(
     let script = "h=$(cat /etc/hostname 2>/dev/null) && [ -n \"$h\" ] && hostname \"$h\" 2>/dev/null; \
                   for f in /etc/machine-id /var/lib/dbus/machine-id; do \
                   [ -f \"$f\" ] && [ ! -L \"$f\" ] && printf '%s\\n' \"$1\" > \"$f\"; done; true";
-    let machine_id = random_hex(16);
+    let machine_id = host::random_hex(16)?;
     let exec = super::DockerExec {
         docker: docker.clone(),
         container: id.to_string(),
@@ -877,7 +849,7 @@ pub async fn give_identity(
             nanos: now.subsec_nanos() as i32,
         }),
         new_machine: true,
-        entropy: random_bytes(32),
+        entropy: host::random_bytes(32)?,
         labels: [("sandbox".to_string(), name.to_string())].into(),
         ..Default::default()
     };
@@ -1072,6 +1044,7 @@ impl super::ContainerRuntime {
         name: &str,
         rec: &SnapRecord,
         labels: std::collections::HashMap<String, String>,
+        kept: Option<super::egress::Kept>,
     ) -> Result<()> {
         let mut spec = rec.start_spec(name);
         spec.container_runtime = Some("runsc".into());
@@ -1083,7 +1056,7 @@ impl super::ContainerRuntime {
                 labels,
                 None,
                 Some(&rec.dir),
-                super::CreateEgress::Existing { resolv_key: None },
+                super::CreateEgress::Planned(kept),
             )
             .await?;
         Ok(())
@@ -1279,7 +1252,7 @@ impl GoldenJob {
     async fn create(&self, name: &str) -> Result<String> {
         // The golden container's token: random, used by nothing but the
         // restore that rotates it away at once.
-        let secret = random_hex(24);
+        let secret = host::random_hex(24)?;
         let mut spec = self.spec.clone();
         spec.name = name.to_string();
         spec.ports.clear();

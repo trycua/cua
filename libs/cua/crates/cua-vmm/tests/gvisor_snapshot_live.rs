@@ -24,7 +24,7 @@ use cua_vmm::exec::ExecRequest;
 use cua_vmm::{ImageSource, Runtime, StartSpec};
 
 fn token() -> String {
-    snapshot::random_hex(16)
+    cua_vmm::host::random_hex(16).expect("OS randomness")
 }
 
 fn spec(name: &str, image: ImageSource, token: &str) -> StartSpec {

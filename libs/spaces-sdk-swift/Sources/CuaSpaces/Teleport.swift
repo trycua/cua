@@ -192,11 +192,17 @@ public struct TeleportManifest: Sendable, Hashable {
     /// convenient, because this call moves live credentials onto a machine an
     /// autonomous agent is driving. A caller cannot ship cookies by leaving a
     /// parameter at its default: if any approved item is sensitive and
-    /// `acknowledgingSensitiveItems` is `false`, this throws.
+    /// `acknowledgingSensitiveItems` is `false`, this throws. It throws for an
+    /// empty selection too: on the wire nothing selected means "the server's
+    /// default set", which holds the logged-in session, so approving nothing
+    /// would send it. `approvingServerDefault(into:)` asks for that by name.
     public func approving(_ items: [TeleportItem],
                           into space: Space,
                           acknowledgingSensitiveItems: Bool = false) throws -> Approval {
-        try approve(items, into: space,
+        guard !items.isEmpty else {
+            throw SpacesError.teleportRefused("nothing was selected to teleport")
+        }
+        return try approve(items, into: space,
                     acknowledgingSensitiveItems: acknowledgingSensitiveItems,
                     includes: items.map(\.relativePath))
     }
@@ -313,7 +319,7 @@ public struct SessionTeleport: Sendable {
         let manifest = TeleportManifest(app: app, scope: scope, raw: raw)
         guard !manifest.items.isEmpty else {
             throw SpacesError.malformedResponse(
-                tool: "teleport_manifest", detail: "no items for \(app.id) in \(raw)")
+                tool: "teleport_manifest", detail: "no items for \(app.id) in \(raw.shape)")
         }
         return manifest
     }
@@ -343,7 +349,7 @@ public struct SessionTeleport: Sendable {
         ]
         // A `nil` include is the point, not an omission: it hands the choice
         // back to the server, whose default set leaves the expensive items out.
-        if let includes = approval.includes, !includes.isEmpty {
+        if let includes = approval.includes {
             args["include"] = .array(includes.map(JSONValue.string))
         }
         if approval.acknowledgedSensitive {
@@ -373,7 +379,7 @@ public struct SessionTeleport: Sendable {
             }
             guard object["consent_required"]?.boolValue == true else {
                 throw SpacesError.malformedResponse(
-                    tool: "teleport_app", detail: raw.stringValue ?? raw.description)
+                    tool: "teleport_app", detail: "no outcome in \(raw.shape)")
             }
             guard let request = object["request_id"]?.stringValue else {
                 // No Keyvault behind this runtime to file the request with.

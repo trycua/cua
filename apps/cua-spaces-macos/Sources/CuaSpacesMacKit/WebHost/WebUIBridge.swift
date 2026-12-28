@@ -241,13 +241,19 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
         static func unsupported(_ message: String) -> Failure { Failure(code: "unsupported", message: message) }
     }
 
+    /// Whether `message` comes from the page itself: its main frame, at an
+    /// allowed origin. Every message handler of the window asks this.
+    func accepts(_ message: WKScriptMessage) -> Bool {
+        let origin = message.frameInfo.securityOrigin
+        let originKey = "\(origin.protocol)://\(origin.host)\(origin.port == 0 ? "" : ":\(origin.port)")"
+        return message.frameInfo.isMainFrame && allowedOrigins.contains(originKey)
+    }
+
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
         let request = message.body as? [String: Any] ?? [:]
         let id = request["id"] as? String ?? (request["id"].map { "\($0)" } ?? "")
-        let origin = message.frameInfo.securityOrigin
-        let originKey = "\(origin.protocol)://\(origin.host)\(origin.port == 0 ? "" : ":\(origin.port)")"
-        guard message.frameInfo.isMainFrame, allowedOrigins.contains(originKey) else {
+        guard accepts(message) else {
             replyHandler(Self.reply(id: id, error: Failure(code: "forbidden", message: "origin not allowed")), nil)
             return
         }

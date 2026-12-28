@@ -28,7 +28,9 @@ public enum JSONValue: Sendable, Hashable {
     }
 
     public var intValue: Int? {
-        if case let .number(n) = self { return Int(n) }
+        // Out of range or not finite is not an Int: `Int(_:)` traps on it, and
+        // the number came from another machine.
+        if case let .number(n) = self { return Int(exactly: n.rounded(.towardZero)) }
         return nil
     }
 
@@ -48,6 +50,20 @@ public enum JSONValue: Sendable, Hashable {
     }
 
     public var isNull: Bool { self == .null }
+
+    /// What kind of value this is, and an object's keys, for an error about an
+    /// unexpected answer. Never a value: answers carry stream tickets, tokens
+    /// and session paths, and errors reach logs and screens.
+    var shape: String {
+        switch self {
+        case .null: "null"
+        case .bool: "a boolean"
+        case .number: "a number"
+        case .string: "text"
+        case let .array(a): "an array of \(a.count)"
+        case let .object(o): o.isEmpty ? "an empty object" : "an object with \(o.keys.sorted().joined(separator: ", "))"
+        }
+    }
 
     public subscript(key: String) -> JSONValue? { objectValue?[key] }
 

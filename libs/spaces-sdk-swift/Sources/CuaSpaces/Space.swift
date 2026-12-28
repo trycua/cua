@@ -87,7 +87,7 @@ public struct Space: Sendable, Identifiable {
         }
         let d = try await connection.object("agent_start", args(payload))
         guard let raw = d["run_id"]?.stringValue, !raw.isEmpty else {
-            throw SpacesError.malformedResponse(tool: "agent_start", detail: "no run_id in \(d)")
+            throw SpacesError.malformedResponse(tool: "agent_start", detail: "no run_id in \(JSONValue.object(d).shape)")
         }
         await connection.noteStarted(RunID(raw))
         // The first turn's boundary is the moment the run started.
@@ -227,6 +227,7 @@ public struct Space: Sendable, Identifiable {
     }
 
     private func runProcessID(_ run: RunID) async throws -> Int? {
+        guard run.isWellFormed else { throw SpacesError.runNotFound(run) }
         let text = try await bash("cat \(run.directory)/pid 2>/dev/null || true")
         return Int(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
@@ -297,11 +298,11 @@ public struct Space: Sendable, Identifiable {
         case let .exactPath(path):
             return path
         case let .clobbering(directory):
-            let dir = directory.isEmpty ? provider.defaultUploadDirectory : directory
+            let dir = guestPath(directory.isEmpty ? provider.defaultUploadDirectory : directory)
             _ = try await bash("mkdir -p '\(escaped(dir))'")
             return "\(dir)/\(name)"
         case let .collisionSafe(directory):
-            let dir = directory.isEmpty ? provider.defaultUploadDirectory : directory
+            let dir = guestPath(directory.isEmpty ? provider.defaultUploadDirectory : directory)
             // A unique *directory*, not a mangled filename: two drops of
             // notes.txt stay two files, and the agent still sees `notes.txt`.
             let slot = "\(dir)/\(UUID().uuidString.prefix(8).lowercased())"
@@ -423,7 +424,7 @@ public struct Space: Sendable, Identifiable {
         guard let ws = d["ws_url"]?.stringValue, let parsed = URLComponents(string: ws),
               let host = parsed.host else {
             throw SpacesError.malformedResponse(
-                tool: "stream_endpoint", detail: "no usable ws_url in \(d)")
+                tool: "stream_endpoint", detail: "no usable ws_url in \(JSONValue.object(d).shape)")
         }
         let ticket = d["ticket"]?.stringValue
             ?? parsed.queryItems?.first { $0.name == "ticket" }?.value ?? ""

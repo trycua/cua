@@ -269,16 +269,7 @@ public enum HelperService {
     /// The running service's pid, from `launchctl print` (`nil`: not loaded
     /// or not running).
     static func runningPid(target: String) -> pid_t? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["print", target]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return parsePid(String(decoding: data, as: UTF8.self))
+        parsePid(BoundedProcess.run("/bin/launchctl", ["print", target], timeout: LaunchAgentRegistration.launchctlTimeout).stdout)
     }
 
     /// The `pid = N` line of `launchctl print`.
@@ -308,11 +299,7 @@ public enum HelperService {
             guard stale || holdsEntry else { return }
             NSLog("cua-spaces: restarting the host service (pid %d): %@", pid,
                   stale ? "it is from before this build" : "it holds the app's LaunchServices entry")
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-            p.arguments = ["kickstart", "-k", target]
-            try? p.run()
-            p.waitUntilExit()
+            kickstart(restart: true)
         }
     }
 
@@ -321,14 +308,8 @@ public enum HelperService {
     /// thread. False when launchctl failed (the service isn't loaded).
     @discardableResult
     public static func kickstart(restart: Bool) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["kickstart"] + (restart ? ["-k"] : []) + ["gui/\(getuid())/\(label)"]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        BoundedProcess.run("/bin/launchctl", ["kickstart"] + (restart ? ["-k"] : []) + ["gui/\(getuid())/\(label)"],
+                           timeout: LaunchAgentRegistration.launchctlTimeout).status == 0
     }
 
     private static func stamped(_ info: [String: Any]?, _ key: String) -> String? {

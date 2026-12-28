@@ -334,6 +334,16 @@ public struct StreamEndpoint: Sendable, Hashable {
     }
 }
 
+/// Printed or dumped, an endpoint leaves its ticket out: whoever holds it can
+/// watch and drive the Space.
+extension StreamEndpoint: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
+    public var description: String { "StreamEndpoint(\(host):\(port), \(codec))" }
+    public var debugDescription: String { description }
+    public var customMirror: Mirror {
+        Mirror(self, children: ["host": host, "port": port, "codec": codec], displayStyle: .struct)
+    }
+}
+
 // MARK: - Creating a Space: where, what kind, which engine
 
 /// Where a new Space runs. There is no default in this SDK on purpose: where

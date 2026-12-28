@@ -293,16 +293,7 @@ public enum PermissionGuide {
         // one macOS answers for, and there is no app to start a copy of.
         guard Bundle.main.bundleURL.pathExtension == "app" else { return parseStates(preflightReport()) }
         guard let exe = Bundle.main.executableURL else { return [:] }
-        let p = Process()
-        p.executableURL = exe
-        p.arguments = ["preflight-permissions"]
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return [:] }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return parseStates(String(decoding: data, as: UTF8.self))
+        return parseStates(BoundedProcess.run(exe.path, ["preflight-permissions"], timeout: 10).stdout)
     }
 
     /// What `preflight-permissions` prints: `screen-recording=on

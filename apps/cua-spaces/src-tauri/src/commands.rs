@@ -15,8 +15,8 @@ use tauri::{AppHandle, Emitter, State};
 use crate::agents::SpaceAgentRun;
 use crate::core::{
     AccountStatus, AppCore, CmdResult, DaemonStatus, DefaultLocation, HotspotStatus, LocalStatus,
-    RemoteWindow, SentFile, SpaceCreateConfig, SpaceRow, StreamOpts, StreamTargetArg,
-    StreamTicketInfo, TeleportResult, TransferManifest,
+    RemoteWindow, SentFile, SignInOutcome, SpaceCreateConfig, SpaceRow, StreamOpts,
+    StreamTargetArg, StreamTicketInfo, TeleportResult, TransferManifest,
 };
 use crate::viewer_windows::{LastPush, LastPushState, TransferMap, TransferState};
 
@@ -75,12 +75,14 @@ struct SignInFailedPayload {
 
 /// "Sign in to Cua" through the SDK (`cua-auth`): browser sign-in with a
 /// loopback redirect, else a device code. Opens the URL and finishes in the
-/// background; emits `auth:signed-in` or `auth:sign-in-failed`. The session
-/// lands in the store the cua CLI and daemon share.
+/// background; emits `auth:signed-in` or `auth:sign-in-failed`, once for the
+/// latest attempt: starting another stops the one before. The session lands
+/// in the store the cua CLI and daemon share.
 #[tauri::command]
 pub async fn begin_sign_in(app: AppHandle, state: State<'_, AppState>) -> CmdResult<SignInStart> {
     let core = state.0.clone();
-    let pending = core.session().begin_login().await?;
+    let started = core.begin_sign_in().await?;
+    let pending = &started.pending;
     if let Err(error) = crate::open_web_url(&pending.url) {
         eprintln!("[cua-spaces] could not open sign-in URL: {error}");
     }
@@ -93,32 +95,32 @@ pub async fn begin_sign_in(app: AppHandle, state: State<'_, AppState>) -> CmdRes
         verification_uri: pending.url.clone(),
     };
     tauri::async_runtime::spawn(async move {
-        match pending.complete().await {
-            Ok(creds) => match core.install_user_session(creds).await {
-                Ok(identity) => {
-                    let _ = app.emit("auth:signed-in", SignedInPayload { identity });
-                    changed(&app);
-                }
-                Err(reason) => {
-                    let _ = app.emit("auth:sign-in-failed", SignInFailedPayload { reason });
-                }
-            },
-            Err(e) => {
-                let _ = app.emit(
-                    "auth:sign-in-failed",
-                    SignInFailedPayload {
-                        reason: e.to_string(),
-                    },
-                );
+        match core.finish_sign_in(started).await {
+            SignInOutcome::SignedIn(identity) => {
+                let _ = app.emit("auth:signed-in", SignedInPayload { identity });
+                changed(&app);
+            }
+            SignInOutcome::Superseded => {}
+            SignInOutcome::Failed(reason) => {
+                let _ = app.emit("auth:sign-in-failed", SignInFailedPayload { reason });
             }
         }
     });
     Ok(start)
 }
 
+/// Signs out. When the session could not be removed the user is still signed
+/// in: the pages are told so again, and the call fails with the reason.
 #[tauri::command]
 pub async fn sign_out(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
-    state.0.sign_out().await;
+    if let Err(reason) = state.0.sign_out().await {
+        let status = state.0.account_status().await;
+        if status.configured {
+            let identity = status.identity;
+            let _ = app.emit("auth:signed-in", SignedInPayload { identity });
+        }
+        return Err(reason);
+    }
     let _ = app.emit("auth:signed-out", ());
     changed(&app);
     Ok(())
@@ -282,6 +284,9 @@ pub async fn delete_space(
     // The user confirmed: nothing streams from it while it is deleted.
     crate::viewer_windows::close_space_windows(&app, &space_id);
     let r = state.0.delete_space(&space_id).await;
+    if r.is_ok() {
+        crate::viewer_windows::forget_space(&app, &space_id);
+    }
     crate::telemetry::feature("space_delete");
     changed(&app);
     r
@@ -324,6 +329,11 @@ pub async fn remove_space(
     space_id: String,
 ) -> CmdResult<()> {
     let r = state.0.remove_space(&space_id).await;
+    if r.is_ok() {
+        // The app no longer has this Space: nothing shows or controls it.
+        crate::viewer_windows::close_space_windows(&app, &space_id);
+        crate::viewer_windows::forget_space(&app, &space_id);
+    }
     changed(&app);
     r
 }
@@ -509,50 +519,36 @@ pub async fn teleport_push(
     include: Option<Vec<String>>,
     acknowledge_sensitive: Option<bool>,
 ) -> CmdResult<TeleportResult> {
-    let include = include.unwrap_or_default();
-    let ack = acknowledge_sensitive.unwrap_or(false);
-    let app_name = transfers
-        .0
+    let push = LastPush {
+        app_id,
+        scope,
+        include: include.unwrap_or_default(),
+        acknowledge_sensitive: acknowledge_sensitive.unwrap_or(false),
+    };
+    last.0
         .lock()
-        .ok()
-        .and_then(|map| {
-            map.get(&crate::viewer_windows::space_window_label(&space_id))
-                .map(|o| o.app_name.clone())
-        })
-        .unwrap_or_default();
-    if let Ok(mut map) = last.0.lock() {
-        map.insert(
-            space_id.clone(),
-            LastPush {
-                app_id: app_id.clone(),
-                scope: scope.clone(),
-                include: include.clone(),
-                app_name,
-                acknowledge_sensitive: ack,
-            },
-        );
-    }
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(space_id.clone(), push.clone());
+    // The overlay keeps the name `begin_space_transfer` gave it.
+    let transfer = crate::viewer_windows::emit_transfer_start(&app, &transfers.0, &space_id, "");
     run_push(
         app,
         state.0.clone(),
         transfers.0.clone(),
-        LastPush {
-            app_id,
-            scope,
-            include,
-            app_name: String::new(),
-            acknowledge_sensitive: ack,
-        },
+        transfer,
+        push,
         space_id,
     )
     .await
 }
 
-/// The push shared by `teleport_push` and the overlay's Retry.
+/// The push shared by `teleport_push` and the overlay's Retry; `transfer` is
+/// its overlay's id.
 pub(crate) async fn run_push(
     app: AppHandle,
     core: Arc<AppCore>,
     transfers: Arc<TransferMap>,
+    transfer: u64,
     push: LastPush,
     space_id: String,
 ) -> CmdResult<TeleportResult> {
@@ -576,18 +572,13 @@ pub(crate) async fn run_push(
             let _ = window.set_focus();
         }
     }
-    match &outcome {
-        Ok(_) => {
-            crate::viewer_windows::emit_transfer_terminal(&app, &transfers, &space_id, "done", None)
-        }
-        Err(m) => crate::viewer_windows::emit_transfer_terminal(
-            &app,
-            &transfers,
-            &space_id,
-            "error",
-            Some(m.clone()),
-        ),
-    }
+    crate::viewer_windows::emit_transfer_terminal(
+        &app,
+        &transfers,
+        &space_id,
+        Some(transfer),
+        outcome.as_ref().err().cloned(),
+    );
     crate::telemetry::teleport(&push.app_id, "full", "app_with_state", started, &outcome, 0);
     outcome
 }
@@ -664,17 +655,22 @@ pub async fn teleport_plan(
 /// Runs a plan the user approved. Progress goes to `on_event` (the picker)
 /// and to the Space window's transfer overlay.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn teleport_run(
     app: AppHandle,
     state: State<'_, AppState>,
     transfers: State<'_, TransferState>,
+    last: State<'_, LastPushState>,
     space_id: String,
     plan: cua_teleport::ux::TeleportPlan,
     consent: cua_teleport::ux::Consent,
     on_event: tauri::ipc::Channel<cua_teleport::ux::RunEvent>,
 ) -> CmdResult<cua_teleport::ux::RunReport> {
     let transfers = transfers.0.clone();
-    crate::viewer_windows::emit_transfer_start(&app, &transfers, &space_id, &plan.app.name);
+    // Retry repeats a push; this plan's failure must not repeat an older one.
+    last.forget(&space_id);
+    let transfer =
+        crate::viewer_windows::emit_transfer_start(&app, &transfers, &space_id, &plan.app.name);
     // Telemetry: the public catalog id (else `other`), capability and move.
     let started = std::time::Instant::now();
     let (tele_app, tele_cap, tele_move) = (
@@ -692,6 +688,7 @@ pub async fn teleport_run(
                     &app2,
                     &t2,
                     &sid,
+                    transfer,
                     e.done_bytes,
                     e.total_bytes,
                 );
@@ -699,18 +696,13 @@ pub async fn teleport_run(
             let _ = on_event.send(e);
         })
         .await;
-    match &outcome {
-        Ok(_) => {
-            crate::viewer_windows::emit_transfer_terminal(&app, &transfers, &space_id, "done", None)
-        }
-        Err(m) => crate::viewer_windows::emit_transfer_terminal(
-            &app,
-            &transfers,
-            &space_id,
-            "error",
-            Some(m.clone()),
-        ),
-    }
+    crate::viewer_windows::emit_transfer_terminal(
+        &app,
+        &transfers,
+        &space_id,
+        Some(transfer),
+        outcome.as_ref().err().cloned(),
+    );
     crate::telemetry::teleport(
         &tele_app,
         tele_cap,

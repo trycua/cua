@@ -648,7 +648,7 @@ mod tests {
         let mut cfg = crate::core::CoreConfig::hermetic(f.home.path());
         cfg.usage = Some(usage);
         let core = crate::core::AppCore::new(cfg);
-        core.sign_out().await;
+        core.sign_out().await.unwrap();
         assert!(!f.offered());
         assert!(!f.send().contains(&ACCT.to_string()));
         // Signed out: nothing is asked for.

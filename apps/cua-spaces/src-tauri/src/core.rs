@@ -43,7 +43,7 @@ use cua_spaces_ext::teleport_app::{SpaceAppTeleport as _, SpaceAppTeleportFacts 
 use cua_spacesd_client::pb;
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{Credentials, SessionHandle, Store};
+use crate::auth::{PendingLogin, SessionHandle, Store};
 use crate::hotspot::HotspotTracker;
 use crate::telemetry::UsageLink;
 
@@ -764,11 +764,40 @@ pub struct HotspotStatus {
 
 // ------------------------------------------------------------------ core
 
+/// A sign-in the user has yet to finish ([`AppCore::begin_sign_in`]).
+pub struct StartedSignIn {
+    /// What to show and open.
+    pub pending: PendingLogin,
+    seq: u64,
+}
+
+/// How a started sign-in ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignInOutcome {
+    /// Signed in, as this identity when the session names one.
+    SignedIn(Option<String>),
+    /// A later attempt replaced it; that one reports the result.
+    Superseded,
+    /// It failed or was stopped: the user-facing reason.
+    Failed(String),
+}
+
+/// The sign-in being waited for. There is at most one: a tab left open from
+/// an earlier attempt must not sign in, or switch accounts, later on.
+#[derive(Default)]
+struct SignIns {
+    seq: u64,
+    waiting: Option<cua_auth::LoginCanceller>,
+}
+
 /// The app's SDK state. Cheap to share (`Arc<AppCore>`).
 pub struct AppCore {
     home: PathBuf,
     session: Arc<SessionHandle>,
     signed_in: Arc<AtomicBool>,
+    /// The subject `spaces` was built for (`None` also when signed out).
+    bound_subject: Mutex<Option<String>>,
+    sign_ins: Mutex<SignIns>,
     spaces: RwLock<Spaces>,
     app_sessions: Arc<AppSessions>,
     teleport_app_roots: Option<Vec<PathBuf>>,
@@ -810,6 +839,9 @@ impl AppCore {
         let device_keys = cfg.token_store.clone();
         let (session, restored) = SessionHandle::new(cfg.token_store);
         let signed_in = Arc::new(AtomicBool::new(restored));
+        let subject = restored
+            .then(|| session.profile().and_then(|p| p.subject))
+            .flatten();
         let rebuild = SpacesParts {
             local_runtime: cfg.local_runtime,
             state_dir: cfg.state_dir,
@@ -825,6 +857,8 @@ impl AppCore {
             home: cfg.home,
             session,
             signed_in,
+            bound_subject: Mutex::new(subject),
+            sign_ins: Mutex::default(),
             app_sessions: cfg.app_sessions,
             teleport_app_roots: cfg.teleport_app_roots,
             teleport_recents: cfg.teleport_recents,
@@ -947,9 +981,11 @@ impl AppCore {
         &self.home
     }
 
-    /// Rebuilds the Spaces handle after the signed-in identity changed (the
-    /// relay account follows it). Hotspots stop.
-    async fn identity_changed(&self) {
+    /// Rebuilds the Spaces handle after the signed-in identity changed to
+    /// `subject` (the relay account follows it). Hotspots stop. Call with
+    /// `identity_turn` held.
+    async fn identity_changed(&self, subject: Option<String>) {
+        *self.bound_subject.lock().unwrap_or_else(|p| p.into_inner()) = subject;
         let _hotspot = self.hotspot_turn.lock().await;
         let _ = self.end_hotspot(&self.spaces()).await;
         // A new identity gets a fresh device session.
@@ -960,9 +996,45 @@ impl AppCore {
 
     // --------------------------------------------------------- account
 
+    /// Whether `stored` is the account this core runs as.
+    fn is_bound_to(&self, stored: Option<&cua_auth::Identity>) -> bool {
+        let bound = self.bound_subject.lock().unwrap_or_else(|p| p.into_inner());
+        self.signed_in.load(Ordering::Relaxed) == stored.is_some()
+            && *bound == stored.and_then(|i| i.subject.clone())
+    }
+
+    /// Follows a sign-in or sign-out the CLI or the daemon made in the shared
+    /// store, and a session that could not be read before (a keychain locked
+    /// at launch). A store that cannot be read changes nothing.
+    async fn follow_store(&self) {
+        match self.session.stored().await {
+            Ok(stored) if !self.is_bound_to(stored.as_ref()) => {}
+            _ => return,
+        }
+        let _turn = self.identity_turn.lock().await;
+        // Again: our own sign-in or sign-out may have been under way.
+        let Ok(stored) = self.session.stored().await else {
+            return;
+        };
+        if self.is_bound_to(stored.as_ref()) {
+            return;
+        }
+        let was_signed_in = self.signed_in.load(Ordering::Relaxed);
+        if let Some(usage) = &self.usage {
+            if stored.is_some() {
+                usage.signed_in(was_signed_in);
+            } else {
+                drop(usage.sign_out());
+            }
+        }
+        self.signed_in.store(stored.is_some(), Ordering::Relaxed);
+        self.identity_changed(stored.and_then(|i| i.subject)).await;
+    }
+
     /// `account_status`: who is signed in. Reads the local session; no
     /// network call.
     pub async fn account_status(&self) -> AccountStatus {
+        self.follow_store().await;
         let signed_in = self.signed_in.load(Ordering::Relaxed);
         let identity = if signed_in {
             self.session.identity().await
@@ -985,23 +1057,76 @@ impl AppCore {
         self.session.clone()
     }
 
-    /// Installs a freshly approved user session.
-    pub async fn install_user_session(&self, c: Credentials) -> CmdResult<Option<String>> {
-        let identity = {
-            let _turn = self.identity_turn.lock().await;
-            let before = self.subject();
-            let identity = self.session.install(c).await?;
-            if let Some(usage) = &self.usage {
-                usage.signed_in(before.is_some() && before != self.subject());
+    fn sign_ins(&self) -> std::sync::MutexGuard<'_, SignIns> {
+        self.sign_ins.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Starts a sign-in and stops the one still waiting, if any. Finish it
+    /// with [`Self::finish_sign_in`].
+    pub async fn begin_sign_in(&self) -> CmdResult<StartedSignIn> {
+        let pending = self.session.begin_login().await?;
+        let mut sign_ins = self.sign_ins();
+        if let Some(earlier) = sign_ins.waiting.replace(pending.canceller()) {
+            earlier.cancel();
+        }
+        sign_ins.seq += 1;
+        Ok(StartedSignIn {
+            pending,
+            seq: sign_ins.seq,
+        })
+    }
+
+    /// Waits for the user to approve `started`, then installs the session.
+    /// It is stored before the browser's page is answered, so the page never
+    /// says "signed in" for a session the store refused.
+    pub async fn finish_sign_in(&self, started: StartedSignIn) -> SignInOutcome {
+        let StartedSignIn { pending, seq } = started;
+        let canceller = pending.canceller();
+        // The turn taken to store the session, kept until it is in use.
+        let mut turn = None;
+        let mut before = None;
+        let finished = pending
+            .complete_with(|c| async {
+                let held = self.identity_turn.lock().await;
+                // Approved, but stopped before its turn came: a sign-out or a
+                // later attempt wins.
+                if canceller.is_cancelled() {
+                    return Err(cua_auth::Error::Timeout(format!(
+                        "{}; start it again",
+                        cua_auth::LOGIN_STOPPED
+                    )));
+                }
+                before = self.subject();
+                self.session.install(c).await?;
+                turn = Some(held);
+                Ok(())
+            })
+            .await;
+        let outcome = match finished {
+            Ok(c) => {
+                let identity = c.identity();
+                let shown = identity.display();
+                if let Some(usage) = &self.usage {
+                    usage.signed_in(before.is_some() && before != identity.subject);
+                }
+                self.signed_in.store(true, Ordering::Relaxed);
+                self.identity_changed(identity.subject).await;
+                drop(turn);
+                // Outside the turn: a sign-out never waits for this request,
+                // and its answer is dropped when one runs meanwhile.
+                self.sync_usage_link().await;
+                SignInOutcome::SignedIn(shown)
             }
-            self.signed_in.store(true, Ordering::Relaxed);
-            self.identity_changed().await;
-            identity
+            Err(_) if canceller.is_cancelled() && self.sign_ins().seq != seq => {
+                SignInOutcome::Superseded
+            }
+            Err(e) => SignInOutcome::Failed(e.to_string()),
         };
-        // Outside the turn: a sign-out never waits for this request, and
-        // its answer is dropped when one runs meanwhile.
-        self.sync_usage_link().await;
-        Ok(identity)
+        let mut sign_ins = self.sign_ins();
+        if sign_ins.seq == seq {
+            sign_ins.waiting = None;
+        }
+        outcome
     }
 
     /// Links usage data to the signed-in account when the Spaces API offers
@@ -1020,15 +1145,23 @@ impl AppCore {
         self.session.profile().and_then(|p| p.subject)
     }
 
-    /// Signs out.
-    pub async fn sign_out(&self) {
+    /// Signs out, and stops a sign-in still waiting for approval. On an error
+    /// the session may still be stored, so the user stays signed in.
+    pub async fn sign_out(&self) -> CmdResult<()> {
+        if let Some(waiting) = self.sign_ins().waiting.take() {
+            waiting.cancel();
+        }
         let _turn = self.identity_turn.lock().await;
         // Usage data goes back to a new anonymous install id now, and no
         // account is linked until the sign-out is over.
         let _unlinked = self.usage.as_ref().map(|usage| usage.sign_out());
-        self.session.clear().await;
+        self.session
+            .clear()
+            .await
+            .map_err(|e| format!("could not sign out: {e}"))?;
         self.signed_in.store(false, Ordering::Relaxed);
-        self.identity_changed().await;
+        self.identity_changed(None).await;
+        Ok(())
     }
 
     // ---------------------------------------------------------- daemon
@@ -2110,10 +2243,10 @@ fn ticket_info(
         media_session_id: raw.media_session_id.clone(),
         ws_url,
         ticket,
-        ticket_expires_at: raw.ticket_expires_at.as_ref().map(|t| {
-            let at = std::time::UNIX_EPOCH + Duration::from_secs(t.seconds.max(0) as u64);
-            format_rfc3339(at)
-        }),
+        ticket_expires_at: raw
+            .ticket_expires_at
+            .as_ref()
+            .and_then(|t| format_rfc3339(t.seconds)),
         codec: codec_name(raw.codec),
         wire_version: raw.wire_version,
         frame_size: size,
@@ -2122,21 +2255,25 @@ fn ticket_info(
     }
 }
 
-fn format_rfc3339(at: std::time::SystemTime) -> String {
-    // Seconds precision, UTC, without a date crate.
-    let secs = at
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
+/// The last second RFC 3339 can write (year 9999).
+const RFC3339_MAX: i64 = 253_402_300_799;
+
+/// `secs` since the epoch at seconds precision, UTC, without a date crate.
+/// The Space sends the number, so any value may come: `None` when it is no
+/// date RFC 3339 can write (`SystemTime` arithmetic panics on some).
+fn format_rfc3339(secs: i64) -> Option<String> {
+    if !(0..=RFC3339_MAX).contains(&secs) {
+        return None;
+    }
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
-    format!(
+    Some(format!(
         "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
         rem / 3600,
         (rem % 3600) / 60,
         rem % 60
-    )
+    ))
 }
 
 /// Howard Hinnant's days-to-civil.
@@ -2169,14 +2306,21 @@ mod tests {
 
     #[test]
     fn rfc3339_matches_known_instants() {
-        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_758_300_000);
-        assert_eq!(format_rfc3339(at), "2025-09-19T16:40:00Z");
-        assert_eq!(
-            format_rfc3339(std::time::UNIX_EPOCH),
-            "1970-01-01T00:00:00Z"
-        );
-        let leap = std::time::UNIX_EPOCH + Duration::from_secs(951_782_400); // 2000-02-29
-        assert_eq!(format_rfc3339(leap), "2000-02-29T00:00:00Z");
+        for (secs, text) in [
+            (1_758_300_000, "2025-09-19T16:40:00Z"),
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (RFC3339_MAX, "9999-12-31T23:59:59Z"),
+        ] {
+            assert_eq!(format_rfc3339(secs).as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn a_ticket_expiry_that_is_no_date_is_left_out() {
+        for secs in [i64::MIN, -1, RFC3339_MAX + 1, i64::MAX] {
+            assert_eq!(format_rfc3339(secs), None, "{secs}");
+        }
     }
 
     #[test]
@@ -2325,7 +2469,7 @@ mod hotspot_tests {
         let mut changes = core.hotspot_changes();
         core.hotspot.track(id);
         assert!(changes.borrow_and_update().active);
-        core.sign_out().await;
+        core.sign_out().await.unwrap();
         assert!(changes.has_changed().unwrap());
         assert!(!changes.borrow_and_update().active);
     }
@@ -2346,5 +2490,287 @@ mod display_name_tests {
             display_name("direct:10.0.0.5:3211", "69af41d9344c"),
             "69af41d9344c"
         );
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use crate::auth::Credentials;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+
+    /// Credentials whose access token names `sub`.
+    fn credentials(sub: &str) -> serde_json::Value {
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({ "sub": sub, "email": format!("{sub}@b.c") }).to_string());
+        serde_json::json!({ "access_token": format!("h.{claims}.s"), "expires_in": 3600 })
+    }
+
+    /// Reads one request's head and body; `None` when the peer hung up.
+    async fn request(stream: &mut TcpStream) -> Option<(String, String)> {
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0u8; 4096];
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            let text = String::from_utf8_lossy(&buf).into_owned();
+            let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                continue;
+            };
+            let length = head
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                .and_then(|(_, v)| v.trim().parse().ok())
+                .unwrap_or(0);
+            if body.len() >= length {
+                return Some((head.to_string(), body.to_string()));
+            }
+        }
+    }
+
+    /// An identity provider that offers browser sign-in and answers the code
+    /// `<sub>` with a session for `<sub>`. Returns its issuer.
+    async fn identity_provider() -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let issuer = format!("http://{}", listener.local_addr().unwrap());
+        let base = issuer.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let base = base.clone();
+                tokio::spawn(async move {
+                    let Some((head, body)) = request(&mut stream).await else {
+                        return;
+                    };
+                    let answer = if head.contains("openid-configuration") {
+                        serde_json::json!({
+                            "token_endpoint": format!("{base}/token"),
+                            "authorization_endpoint": format!("{base}/auth"),
+                        })
+                    } else if head.starts_with("POST /token") {
+                        let code = body
+                            .split('&')
+                            .find_map(|kv| kv.strip_prefix("code="))
+                            .unwrap_or_default();
+                        credentials(code)
+                    } else {
+                        serde_json::json!({})
+                    }
+                    .to_string();
+                    let _ = stream
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                                answer.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        issuer
+    }
+
+    fn store(home: &Path) -> Store {
+        Store::File(home.join("session").join("credentials.json"))
+    }
+
+    /// A core on `store(home)` that signs in at `issuer`.
+    fn core_at(home: &Path, issuer: &str) -> Arc<AppCore> {
+        let mut config = CoreConfig::hermetic(home);
+        config.token_store = store(home);
+        let mut core = AppCore::new(config);
+        let (session, _) =
+            SessionHandle::with_oidc(cua_auth::Oidc::new(issuer, "cua-cli"), store(home));
+        Arc::get_mut(&mut core).unwrap().session = session;
+        core
+    }
+
+    /// The browser coming back from the provider with `code`: the page it is
+    /// shown, or `None` when nothing listens any more.
+    async fn approve(url: &str, code: &str) -> Option<String> {
+        let param = |name: &str| {
+            let (_, rest) = url.split_once(&format!("{name}=")).unwrap();
+            rest.split('&').next().unwrap().to_string()
+        };
+        let redirect = param("redirect_uri")
+            .replace("%3A", ":")
+            .replace("%2F", "/");
+        let address = redirect
+            .strip_prefix("http://")
+            .and_then(|r| r.strip_suffix("/callback"))
+            .unwrap()
+            .to_string();
+        let mut stream = TcpStream::connect(&address).await.ok()?;
+        let state = param("state");
+        stream
+            .write_all(
+                format!(
+                    "GET /callback?code={code}&state={state} HTTP/1.1\r\nHost: {address}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .ok()?;
+        let mut page = String::new();
+        stream.read_to_string(&mut page).await.ok()?;
+        (!page.is_empty()).then_some(page)
+    }
+
+    /// Runs a sign-in to its end, which must come soon.
+    fn finish(
+        core: &Arc<AppCore>,
+        started: StartedSignIn,
+    ) -> impl std::future::Future<Output = SignInOutcome> {
+        let core = core.clone();
+        let task = tokio::spawn(async move { core.finish_sign_in(started).await });
+        async move {
+            tokio::time::timeout(Duration::from_secs(20), task)
+                .await
+                .expect("the sign-in ends")
+                .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_sign_in_cannot_replace_the_one_that_followed() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core_at(home.path(), &identity_provider().await);
+        let first = core.begin_sign_in().await.unwrap();
+        let first_url = first.pending.url.clone();
+        let first = finish(&core, first);
+        let second = core.begin_sign_in().await.unwrap();
+        let second_url = second.pending.url.clone();
+        let second = finish(&core, second);
+
+        assert_eq!(first.await, SignInOutcome::Superseded);
+        assert!(approve(&second_url, "bob").await.is_some());
+        assert_eq!(
+            second.await,
+            SignInOutcome::SignedIn(Some("bob@b.c".into()))
+        );
+        // The tab left open from the first attempt signs nobody in.
+        assert_eq!(approve(&first_url, "alice").await, None);
+        assert_eq!(
+            core.account_status().await.identity.as_deref(),
+            Some("bob@b.c")
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_out_stops_a_sign_in_still_waiting() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core_at(home.path(), &identity_provider().await);
+        let started = core.begin_sign_in().await.unwrap();
+        let url = started.pending.url.clone();
+        let ended = finish(&core, started);
+        core.sign_out().await.unwrap();
+        let outcome = ended.await;
+        assert!(
+            matches!(&outcome, SignInOutcome::Failed(why) if why.starts_with(cua_auth::LOGIN_STOPPED)),
+            "{outcome:?}"
+        );
+        assert_eq!(approve(&url, "alice").await, None);
+        assert!(!core.account_status().await.configured);
+        assert!(store(home.path()).load().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn an_approval_waiting_for_a_sign_out_is_dropped() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core_at(home.path(), &identity_provider().await);
+        let started = core.begin_sign_in().await.unwrap();
+        let url = started.pending.url.clone();
+        let ended = finish(&core, started);
+        // Another change of account is under way when the approval arrives.
+        let turn = core.identity_turn.lock().await;
+        let page = tokio::spawn(async move { approve(&url, "alice").await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let signing_out = core.clone();
+        let signing_out = tokio::spawn(async move { signing_out.sign_out().await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(turn);
+        signing_out.await.unwrap().unwrap();
+        assert!(matches!(ended.await, SignInOutcome::Failed(_)));
+        assert!(!page.await.unwrap().unwrap().starts_with("HTTP/1.1 200"));
+        assert!(store(home.path()).load().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_browser_is_not_told_of_a_sign_in_that_was_not_stored() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core_at(home.path(), &identity_provider().await);
+        let started = core.begin_sign_in().await.unwrap();
+        let url = started.pending.url.clone();
+        let ended = finish(&core, started);
+        // The store's directory is a file: nothing can be saved there.
+        let _ = std::fs::remove_dir_all(home.path().join("session"));
+        std::fs::write(home.path().join("session"), "").unwrap();
+        let page = approve(&url, "alice").await.unwrap();
+        assert!(page.starts_with("HTTP/1.1 500"), "{page}");
+        assert!(matches!(ended.await, SignInOutcome::Failed(_)));
+        assert!(!core.signed_in.load(Ordering::Relaxed));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_sign_out_is_reported_and_leaves_the_user_signed_in() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let session = Credentials::from_token_response(&credentials("alice")).unwrap();
+        store(home.path()).save(&session).unwrap();
+        let core = core_at(home.path(), "http://127.0.0.1:9");
+        let dir = home.path().join("session");
+        let mode = |mode| {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        let refused = core.sign_out().await;
+        let status = core.account_status().await;
+        mode(0o700);
+        assert!(refused.is_err(), "the session is still stored");
+        assert!(status.configured);
+        assert_eq!(status.identity.as_deref(), Some("alice@b.c"));
+        core.sign_out().await.unwrap();
+        assert!(!core.account_status().await.configured);
+    }
+
+    #[tokio::test]
+    async fn the_account_follows_the_cli_through_the_shared_store() {
+        let home = tempfile::tempdir().unwrap();
+        let core = core_at(home.path(), "http://127.0.0.1:9");
+        assert!(!core.account_status().await.configured);
+        assert!(core.devices().is_err());
+        let cli = store(home.path());
+        for who in ["alice", "bob"] {
+            let session = Credentials::from_token_response(&credentials(who)).unwrap();
+            cli.save(&session).unwrap();
+            let status = core.account_status().await;
+            assert!(status.configured, "{who}");
+            assert_eq!(status.identity, Some(format!("{who}@b.c")));
+            assert_eq!(core.bound_subject.lock().unwrap().as_deref(), Some(who));
+            assert!(core.devices().is_ok());
+        }
+        cli.clear().unwrap();
+        assert!(!core.account_status().await.configured);
+        assert!(core.devices().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_be_read_is_not_a_sign_out() {
+        let home = tempfile::tempdir().unwrap();
+        let session = Credentials::from_token_response(&credentials("alice")).unwrap();
+        store(home.path()).save(&session).unwrap();
+        let core = core_at(home.path(), "http://127.0.0.1:9");
+        let file = home.path().join("session").join("credentials.json");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(core.account_status().await.configured);
     }
 }

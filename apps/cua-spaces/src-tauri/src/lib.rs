@@ -792,7 +792,7 @@ pub fn run() {
                             files,
                         };
                         let state = handle.state::<viewer_windows::TeleportPickerState>();
-                        let _ = viewer_windows::open_teleport_picker(handle.clone(), state, request);
+                        let _ = viewer_windows::open_teleport_picker(handle.clone(), state, request).await;
                     });
                 }
                 // Captures: `switcher` expands the notch panel without the

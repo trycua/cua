@@ -33,22 +33,10 @@ pub fn parse(raw: &str) -> Result<RepoUrl, Unsupported> {
         return Err(Unsupported);
     }
     let u = url::Url::parse(raw).map_err(|_| Unsupported)?;
-    if u.scheme() != "https"
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-        || u.port().is_some_and(|p| p != 443)
-    {
+    if u.query().is_some() || u.fragment().is_some() {
         return Err(Unsupported);
     }
-    let host = match u.host() {
-        Some(url::Host::Domain(d)) => d.to_ascii_lowercase(),
-        _ => return Err(Unsupported),
-    };
-    if !host.contains('.') || host == "localhost" || host.ends_with(".local") {
-        return Err(Unsupported);
-    }
+    let host = plain_https_host(&u).ok_or(Unsupported)?;
     let mut path = u.path().trim_end_matches('/').to_string();
     if let Some(p) = path.strip_suffix(".git") {
         path = p.trim_end_matches('/').to_string();
@@ -67,6 +55,32 @@ pub fn parse(raw: &str) -> Result<RepoUrl, Unsupported> {
     let url = format!("https://{host}{path}");
     let key = hex::encode(&Sha256::digest(url.as_bytes())[..8]);
     Ok(RepoUrl { url, key, host })
+}
+
+/// The host of `u` when it is `https` on the default port, with no
+/// credentials in it and a host name that can be a public one.
+fn plain_https_host(u: &url::Url) -> Option<String> {
+    if u.scheme() != "https"
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.port().is_some_and(|p| p != 443)
+    {
+        return None;
+    }
+    let Some(url::Host::Domain(host)) = u.host() else {
+        return None;
+    };
+    let host = host.to_ascii_lowercase();
+    let named = host.contains('.') && host != "localhost" && !host.ends_with(".local");
+    named.then_some(host)
+}
+
+/// The URL to use for a redirect to `target`, when a repository may come
+/// from there: the rules for the host are those of the URL a clone names.
+pub async fn public_redirect(target: &str) -> Option<String> {
+    let u = url::Url::parse(target).ok()?;
+    let host = plain_https_host(&u)?;
+    host_is_public(&host).await.then(|| u.to_string())
 }
 
 /// The repositories a command line clones: every `https://` word of a text

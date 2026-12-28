@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::git::{self, GitError};
 use crate::store::{self, Entry, Pack, now_ms};
 use crate::url::{self, RepoUrl};
-use crate::{EVICTION_GRACE, RepoCache, shim, state};
+use crate::{EVICTION_GRACE, Policy, RepoCache, shim, state};
 
 const LS_REMOTE_LIMIT: Duration = Duration::from_secs(25);
 const FILL_LIMIT: Duration = Duration::from_secs(20 * 60);
@@ -73,6 +73,13 @@ impl Reason {
     }
 }
 
+/// What a remote has, and the URL to download it from: another than was asked
+/// when the remote moved.
+struct Remote {
+    refs: Refs,
+    from: String,
+}
+
 /// The refs of a remote, as `ls-remote` lists them.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Refs {
@@ -88,6 +95,8 @@ fn parse_ls_remote(out: &str) -> Refs {
         if let Some(rest) = l.strip_prefix("ref: ") {
             if let Some((target, name)) = rest.split_once('\t')
                 && name == "HEAD"
+                // The remote's word, given to git as an argument later.
+                && target.starts_with("refs/heads/")
             {
                 r.head = Some(target.to_string());
             }
@@ -152,7 +161,7 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
         return skip(c, Reason::HostNotPublic);
     }
     let home = store::home_dir(&c.root);
-    let remote = match ls_remote(&bin, &home, c.policy.allow, repo).await {
+    let remote = match ls_remote(&bin, &home, c.policy, repo).await {
         Ok(r) => r,
         Err(reason) => {
             let for_ = if reason == Reason::Private {
@@ -171,20 +180,34 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
             return skip(c, reason);
         }
     };
-    if remote.refs.is_empty() {
+    if remote.refs.refs.is_empty() {
         // An empty repository: nothing to mirror.
         return skip(c, Reason::FillFailed);
     }
 
     match store::entry(&c.root, &repo.key) {
         Some(e) => refresh(c, &bin, repo, e, &remote).await,
-        None => fill(c, &bin, repo, &remote, cap).await,
+        None => fill(c, &bin, repo, &remote.from, cap).await,
     }
 }
 
-async fn ls_remote(bin: &Path, home: &Path, allow: &str, repo: &RepoUrl) -> Result<Refs, Reason> {
-    let mut cmd = git::command(bin, home, allow);
-    cmd.args([
+/// Where git said a redirect led it.
+fn redirected_to(stderr: &str) -> Option<&str> {
+    stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("warning: redirecting to "))
+        .next_back()
+        .map(str::trim)
+}
+
+async fn ls_remote(
+    bin: &Path,
+    home: &Path,
+    policy: Policy,
+    repo: &RepoUrl,
+) -> Result<Remote, Reason> {
+    let mut cmd = git::command(bin, home, policy.allow);
+    cmd.args(git::FIRST_REDIRECT).args([
         "ls-remote",
         "--symref",
         "--",
@@ -194,7 +217,21 @@ async fn ls_remote(bin: &Path, home: &Path, allow: &str, repo: &RepoUrl) -> Resu
         "refs/tags/*",
     ]);
     match git::run(cmd, LS_REMOTE_LIMIT).await {
-        Ok(r) if r.ok => Ok(parse_ls_remote(&r.stdout)),
+        Ok(r) if r.ok => {
+            // A public host can send git to one that is not. The download
+            // follows no redirect, so it only ever comes from `from`.
+            let from = match redirected_to(&r.stderr) {
+                None => repo.url.clone(),
+                Some(to) if !policy.check_host => to.to_string(),
+                Some(to) => url::public_redirect(to)
+                    .await
+                    .ok_or(Reason::HostNotPublic)?,
+            };
+            Ok(Remote {
+                refs: parse_ls_remote(&r.stdout),
+                from,
+            })
+        }
         Ok(r) => {
             let e = r.stderr.to_ascii_lowercase();
             let needs_credentials = [
@@ -218,7 +255,7 @@ async fn ls_remote(bin: &Path, home: &Path, allow: &str, repo: &RepoUrl) -> Resu
             tracing::debug!(%why, "repo cache: git could not be started");
             Err(Reason::Unreachable)
         }
-        Err(GitError::TimedOut) => Err(Reason::Unreachable),
+        Err(GitError::TimedOut | GitError::TooMuchOutput) => Err(Reason::Unreachable),
     }
 }
 
@@ -248,7 +285,7 @@ async fn local_refs(bin: &Path, home: &Path, allow: &str, dir: &Path) -> Option<
     Some(Refs { refs, head: None })
 }
 
-async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, remote: &Refs, cap: u64) -> Outcome {
+async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, from: &str, cap: u64) -> Outcome {
     let home = store::home_dir(&c.root);
     if store::free_bytes(&c.root).is_some_and(|f| f < KEEP_FREE_BYTES) {
         return skip(c, Reason::DiskFull);
@@ -267,8 +304,8 @@ async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, remote: &Refs, cap: u64
     // Packs only: a Space copies packs, never loose objects.
     cmd.args(["-c", "transfer.unpackLimit=1", "-c", "fetch.unpackLimit=1"])
         // No template: a mirror has no hooks.
-        .args(["clone", "--bare", "--quiet", "--template=", "--"])
-        .arg(&repo.url)
+        .args(["clone", "--bare", "--progress", "--template=", "--"])
+        .arg(from)
         .arg(tmp);
     // The cache's cap is the most one repository may take.
     let budget = cap.saturating_sub(held_by_others(c, &repo.key));
@@ -297,7 +334,6 @@ async fn fill(c: &RepoCache, bin: &Path, repo: &RepoUrl, remote: &Refs, cap: u64
         return skip(c, Reason::DiskFull);
     }
     let _ = work.keep();
-    let _ = remote;
     let now = now_ms();
     let entry = Entry {
         url: repo.url.clone(),
@@ -328,6 +364,9 @@ fn held_by_others(c: &RepoCache, key: &str) -> u64 {
 
 /// Runs `cmd` (which writes `dir`) until it ends, stopping it when `dir`
 /// grows past `budget` or `limit` passes. `Ok(true)`: it succeeded.
+///
+/// `cmd` reports its progress, which is read and dropped: with no reader left
+/// git ends by itself, so a download does not go on after this process.
 async fn run_bounded(
     mut cmd: tokio::process::Command,
     dir: &Path,
@@ -335,32 +374,42 @@ async fn run_bounded(
     limit: Duration,
 ) -> Result<bool, Reason> {
     use std::process::Stdio;
-    cmd.stdout(Stdio::null()).stderr(Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| {
+    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut git = git::Running::spawn(&mut cmd).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             Reason::NoGit
         } else {
             Reason::FillFailed
         }
     })?;
+    let (_, progress) = git.output();
     let deadline = Instant::now() + limit;
-    loop {
-        tokio::select! {
-            status = child.wait() => {
-                return Ok(status.is_ok_and(|s| s.success()));
+    let stopped_for = {
+        let ended = async {
+            if let Some(mut progress) = progress {
+                let _ = tokio::io::copy(&mut progress, &mut tokio::io::sink()).await;
             }
-            () = tokio::time::sleep(Duration::from_millis(400)) => {
-                if store::dir_size(dir) > budget {
-                    let _ = child.kill().await;
-                    return Err(Reason::TooBig);
+            git.wait().await
+        };
+        tokio::pin!(ended);
+        loop {
+            tokio::select! {
+                status = &mut ended => {
+                    return Ok(status.is_ok_and(|s| s.success()));
                 }
-                if Instant::now() > deadline {
-                    let _ = child.kill().await;
-                    return Err(Reason::FillFailed);
+                () = tokio::time::sleep(Duration::from_millis(400)) => {
+                    if store::dir_size(dir) > budget {
+                        break Reason::TooBig;
+                    }
+                    if Instant::now() > deadline {
+                        break Reason::FillFailed;
+                    }
                 }
             }
         }
-    }
+    };
+    git.stop().await;
+    Err(stopped_for)
 }
 
 /// Frees what `needed` bytes more (for `key`) take beyond `cap` by dropping
@@ -404,8 +453,9 @@ async fn refresh(
     bin: &Path,
     repo: &RepoUrl,
     mut entry: Entry,
-    remote: &Refs,
+    remote: &Remote,
 ) -> Outcome {
+    let Remote { refs: remote, from } = remote;
     let home = store::home_dir(&c.root);
     let dir = store::mirror_dir(&c.root, &repo.key);
     let local = local_refs(bin, &home, c.policy.allow, &dir).await;
@@ -433,13 +483,13 @@ async fn refresh(
         "-c",
         "fetch.unpackLimit=1",
         "fetch",
-        "--quiet",
+        "--progress",
         "--prune",
         "--no-write-fetch-head",
         "--force",
         "--no-auto-gc",
         "--",
-        &repo.url,
+        from,
         "+refs/heads/*:refs/heads/*",
         "+refs/tags/*:refs/tags/*",
     ]);
@@ -633,5 +683,36 @@ mod tests {
                 ("refs/tags/v1".to_string(), oid('b')),
             ]
         );
+    }
+
+    #[test]
+    fn a_remote_cannot_name_an_option_as_its_head() {
+        for target in ["--delete", "-d", "refs/tags/v1", "HEAD", ""] {
+            let r = parse_ls_remote(&format!("ref: {target}\tHEAD\n"));
+            assert_eq!(r.head, None, "{target:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_download_that_is_stopped_or_given_up_leaves_no_helper_running() {
+        use crate::git::tests::{helper_ends, with_a_helper};
+        let t = tempfile::tempdir().unwrap();
+        let second = Duration::from_secs(1);
+
+        let pid = t.path().join("late");
+        let r = run_bounded(with_a_helper(&pid), t.path(), u64::MAX, second).await;
+        assert_eq!(r, Err(Reason::FillFailed));
+        assert!(helper_ends(&pid).await, "past the limit");
+
+        let pid = t.path().join("big");
+        let r = run_bounded(with_a_helper(&pid), t.path(), 0, FILL_LIMIT).await;
+        assert_eq!(r, Err(Reason::TooBig));
+        assert!(helper_ends(&pid).await, "past the budget");
+
+        let pid = t.path().join("dropped");
+        let download = run_bounded(with_a_helper(&pid), t.path(), u64::MAX, FILL_LIMIT);
+        assert!(tokio::time::timeout(second, download).await.is_err());
+        assert!(helper_ends(&pid).await, "nobody waits for it");
     }
 }

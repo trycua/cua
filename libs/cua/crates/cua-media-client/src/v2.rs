@@ -76,6 +76,21 @@ impl std::fmt::Display for MediaClientError {
 
 impl std::error::Error for MediaClientError {}
 
+/// Most audio tracks one session has: the desktop mix, one per app that
+/// plays sound, and the microphone. Each holds decoder state, and the ids are
+/// the server's to choose.
+pub const MAX_AUDIO_TRACKS: usize = 256;
+
+/// Whether `id` may be configured: a track that exists always may.
+pub(crate) fn check_track_limit<T>(tracks: &HashMap<u16, T>, id: u16) -> Result<(), String> {
+    if tracks.len() >= MAX_AUDIO_TRACKS && !tracks.contains_key(&id) {
+        return Err(format!(
+            "audio track {id} is over the limit of {MAX_AUDIO_TRACKS}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct TrackState {
     config: AudioConfig,
@@ -182,6 +197,7 @@ impl MediaClient {
                 Ok(MediaEvent::Opened(opened))
             }
             ServerMessage::AudioConfig(config) => {
+                check_track_limit(&self.tracks, config.track_id).map_err(MediaClientError)?;
                 self.tracks.insert(
                     config.track_id,
                     TrackState {
@@ -211,6 +227,13 @@ impl MediaClient {
                 expected_sequence: Some(expected),
                 ..
             } => {
+                // Sequences start at 1 and only grow. One with no room left
+                // after it would refuse all input from here on.
+                if expected == 0 || expected > u64::MAX / 2 {
+                    return Err(MediaClientError(format!(
+                        "the server expects input sequence {expected}"
+                    )));
+                }
                 self.next_input_sequence = expected;
                 Ok(MediaEvent::Message(ServerMessage::error(
                     ErrorCode::InputSequenceGap,
@@ -257,17 +280,19 @@ impl MediaClient {
         {
             return Ok(None);
         }
+        // First: a late packet of an earlier codec epoch changes nothing.
+        if self
+            .last_sequence
+            .is_some_and(|last| descriptor.sequence.0 <= last)
+        {
+            return Ok(None);
+        }
         if self.codec_epoch != Some(descriptor.codec_epoch.0) {
             if !descriptor.keyframe {
                 self.awaiting_keyframe = true;
                 return Ok(None);
             }
             self.codec_epoch = Some(descriptor.codec_epoch.0);
-        }
-        if let Some(last) = self.last_sequence {
-            if descriptor.sequence.0 <= last {
-                return Ok(None);
-            }
         }
         if descriptor.keyframe {
             self.awaiting_keyframe = false;
@@ -316,22 +341,28 @@ impl MediaClient {
         }))
     }
 
-    /// One interactive input batch per call (split beyond 256 events).
+    /// One interactive input batch per call (split beyond 256 events). All
+    /// of `events` is sent or, on an error, none of it: the sequence only
+    /// moves past events the caller got a frame for.
     pub fn input(
         &mut self,
         events: Vec<InteractiveInputEvent>,
     ) -> Result<Vec<String>, MediaClientError> {
         let mut frames = Vec::new();
+        let mut next = self.next_input_sequence;
         for chunk in events.chunks(MAX_INTERACTIVE_INPUT_EVENTS) {
             let batch = InteractiveInputBatch {
                 session_id: self.session_id(),
-                first_sequence: self.next_input_sequence,
+                first_sequence: next,
                 events: chunk.to_vec(),
             };
             let through = batch.validate().map_err(MediaClientError)?;
-            self.next_input_sequence = through + 1;
+            next = through
+                .checked_add(1)
+                .ok_or_else(|| MediaClientError("the input sequence is used up".into()))?;
             frames.push(encode_client_text(&ClientMessage::InteractiveInput(batch)));
         }
+        self.next_input_sequence = next;
         Ok(frames)
     }
 
@@ -468,27 +499,52 @@ mod tests {
     }
 
     #[test]
+    fn a_late_packet_of_an_earlier_epoch_does_not_stop_the_video() {
+        let mut client = attached();
+        assert!(client.apply_binary(&video(10, 1, true)).unwrap().is_some());
+        assert!(client.apply_binary(&video(20, 2, true)).unwrap().is_some());
+        // Late: a keyframe and a delta of the epoch before.
+        assert!(client.apply_binary(&video(11, 1, true)).unwrap().is_none());
+        assert!(client.apply_binary(&video(12, 1, false)).unwrap().is_none());
+        assert!(!client.awaiting_keyframe());
+        assert!(client.apply_binary(&video(21, 2, false)).unwrap().is_some());
+    }
+
+    fn audio_config(track_id: u16) -> AudioConfig {
+        AudioConfig {
+            track_id,
+            config_epoch: 1,
+            direction: cua_media_protocol::v2::AudioDirection::Down,
+            codec: cua_media_protocol::v2::AudioCodecName::Opus,
+            sample_rate_hz: 48_000,
+            channels: 2,
+            frame_ms: 20,
+            bitrate_kbps: 64,
+            fec: true,
+            dtx: true,
+            opus_pre_skip: 312,
+            source: cua_media_protocol::v2::AudioSourceRef {
+                source_id: "desktop".into(),
+                kind: "desktop".into(),
+                desktop_fallback: false,
+            },
+        }
+    }
+
+    #[test]
+    fn a_server_cannot_add_audio_tracks_without_end() {
+        let mut client = attached();
+        let mut add = |id| client.apply(ServerMessage::AudioConfig(audio_config(id)));
+        let added = (1..=1_000).filter(|id| add(*id).is_ok()).count();
+        assert_eq!(added, 256);
+        add(1).expect("a track that exists can change");
+    }
+
+    #[test]
     fn audio_loss_is_counted_per_track_and_stale_epochs_dropped() {
         let mut client = attached();
         client
-            .apply(ServerMessage::AudioConfig(AudioConfig {
-                track_id: 1,
-                config_epoch: 1,
-                direction: cua_media_protocol::v2::AudioDirection::Down,
-                codec: cua_media_protocol::v2::AudioCodecName::Opus,
-                sample_rate_hz: 48_000,
-                channels: 2,
-                frame_ms: 20,
-                bitrate_kbps: 64,
-                fec: true,
-                dtx: true,
-                opus_pre_skip: 312,
-                source: cua_media_protocol::v2::AudioSourceRef {
-                    source_id: "desktop".into(),
-                    kind: "desktop".into(),
-                    desktop_fallback: false,
-                },
-            }))
+            .apply(ServerMessage::AudioConfig(audio_config(1)))
             .unwrap();
         let packet = |sequence: u32, epoch: u8| {
             cua_media_transport::audio::encode_audio_packet(
@@ -546,5 +602,37 @@ mod tests {
             .unwrap();
         let resynced = client.input(vec![key(InputKeyState::Up)]).unwrap();
         assert!(resynced[0].contains("\"first_sequence\":42"));
+    }
+
+    fn typed(text: &str) -> InteractiveInputEvent {
+        InteractiveInputEvent::TextCommit { text: text.into() }
+    }
+
+    #[test]
+    fn a_resync_to_a_sequence_with_no_room_after_it_does_not_stop_input() {
+        for expected in [0, u64::MAX, u64::MAX - 1] {
+            let mut client = attached();
+            let resync = client.apply(ServerMessage::Error {
+                code: ErrorCode::InputSequenceGap,
+                message: "gap".into(),
+                expected_sequence: Some(expected),
+            });
+            assert!(resync.is_err(), "{expected}");
+            for sequence in [5000, 5001] {
+                let frames = client.input(vec![typed("a")]).unwrap();
+                assert!(frames[0].contains(&format!("\"first_sequence\":{sequence}")));
+            }
+        }
+    }
+
+    #[test]
+    fn input_that_is_refused_uses_no_sequence_numbers() {
+        let mut client = attached();
+        // The second chunk is not valid, so the caller gets no frame at all.
+        let mut events = vec![typed("a"); MAX_INTERACTIVE_INPUT_EVENTS];
+        events.push(typed(""));
+        assert!(client.input(events).is_err());
+        let next = client.input(vec![typed("b")]).unwrap();
+        assert!(next[0].contains("\"first_sequence\":5000"), "{}", next[0]);
     }
 }

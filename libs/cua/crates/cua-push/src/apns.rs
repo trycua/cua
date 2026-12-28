@@ -38,6 +38,10 @@ pub const DEFAULT_TOPIC: &str = "ai.cua.spaces.mobile";
 const TOKEN_LIFE: Duration = Duration::from_secs(40 * 60);
 /// An alert not delivered within this long is dropped by Apple.
 const EXPIRES_IN_SECS: u64 = 60 * 60;
+/// The most of an error answer that is read: Apple's is one short JSON object.
+const ANSWER_MAX: usize = 4 * 1024;
+/// The most characters of its `reason` that are kept.
+const REASON_MAX: usize = 64;
 
 /// What the provider needs.
 #[derive(Clone)]
@@ -167,7 +171,11 @@ impl ApnsProvider {
         .map_err(|_| {
             ApnsError::Config("the APNs key is not an ES256 (P-256) PKCS #8 key".into())
         })?;
-        let mut http = reqwest::Client::builder().timeout(Duration::from_secs(15));
+        // Apple does not redirect. Following one would hand the phone's
+        // token and the alert to another address, or call the alert sent.
+        let mut http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none());
         if cfg.endpoint_override.is_some() {
             http = http.http2_prior_knowledge();
         }
@@ -235,6 +243,25 @@ pub fn classify(status: u16, reason: &str) -> Result<(), ProviderError> {
     }
 }
 
+/// The `reason` of an error answer; empty when it has none, or is not the
+/// short JSON object Apple sends.
+async fn reason_of(mut r: reqwest::Response) -> String {
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = r.chunk().await {
+        if body.len() + chunk.len() > ANSWER_MAX {
+            return String::new();
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| {
+            let reason = v["reason"].as_str()?;
+            Some(reason.chars().take(REASON_MAX).collect())
+        })
+        .unwrap_or_default()
+}
+
 #[async_trait]
 impl PushProvider for ApnsProvider {
     fn name(&self) -> &'static str {
@@ -264,17 +291,13 @@ impl PushProvider for ApnsProvider {
             .json(&payload.apns_json())
             .send()
             .await
-            .map_err(|e| ProviderError::Transient(e.to_string()))?;
+            // The URL holds the phone's token, and the error is logged.
+            .map_err(|e| ProviderError::Transient(e.without_url().to_string()))?;
         let status = r.status().as_u16();
         if status == 200 {
             return Ok(());
         }
-        let reason = r
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|v| v["reason"].as_str().map(str::to_string))
-            .unwrap_or_default();
+        let reason = reason_of(r).await;
         if reason == "ExpiredProviderToken" || reason == "InvalidProviderToken" {
             self.forget_token();
         }
@@ -622,5 +645,109 @@ mod tests {
                 .all(|t| t.ends_with("busy") || t.ends_with("fine")),
             "{left:?}"
         );
+    }
+
+    /// Serves `answer` for every request over HTTP/2 and counts them.
+    async fn apple_that_answers(
+        answer: fn(&str) -> hyper::Response<http_body_util::Full<bytes::Bytes>>,
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use hyper::{Request, body::Incoming, service::service_fn};
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use hyper_util::server::conn::auto::Builder;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let count: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
+        let served = count.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let served = served.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let response = answer(req.uri().path());
+                        async move { Ok::<_, std::convert::Infallible>(response) }
+                    });
+                    let _ = Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (addr, count)
+    }
+
+    fn an_alert() -> Payload {
+        PushEvent {
+            id: "n1".into(),
+            kind: EventKind::TaskFailed,
+            space: None,
+            entry: None,
+            agent: None,
+            scope_choices: vec![],
+            at_ms: 0,
+        }
+        .payload()
+    }
+
+    async fn send_to(addr: std::net::SocketAddr, token: &str) -> Result<(), ProviderError> {
+        let (pem, _) = test_key();
+        let p = ApnsProvider::new(cfg(pem, Some(format!("http://{addr}")))).unwrap();
+        p.send(&registration(token), &an_alert()).await
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_provider_is_reported_without_the_phones_token() {
+        // A port nothing listens on any more.
+        let addr = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let token = "ab".repeat(32);
+        let error = send_to(addr, &token).await.unwrap_err();
+        assert!(matches!(error, ProviderError::Transient(_)));
+        assert!(!format!("{error} {error:?}").contains(&token), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed_and_is_not_a_sent_alert() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        let (addr, served) = apple_that_answers(|path| {
+            let moved = path.starts_with("/3/device/");
+            let mut r = hyper::Response::builder().status(if moved { 302 } else { 200 });
+            if moved {
+                r = r.header("location", "/elsewhere");
+            }
+            r.body(Full::new(Bytes::new())).unwrap()
+        })
+        .await;
+        let got = send_to(addr, &"ab".repeat(32)).await;
+        assert!(matches!(got, Err(ProviderError::Rejected(_))), "{got:?}");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_huge_error_answer_is_not_taken_in() {
+        use bytes::Bytes;
+        use http_body_util::Full;
+        let (addr, _) = apple_that_answers(|path| {
+            let n = if path.ends_with("big") {
+                1 << 20
+            } else {
+                1_000
+            };
+            let body = format!(r#"{{"reason":"{}"}}"#, "x".repeat(n));
+            hyper::Response::builder()
+                .status(400)
+                .body(Full::new(Bytes::from(body)))
+                .unwrap()
+        })
+        .await;
+        for token in ["big", "long"] {
+            let error = send_to(addr, token).await.unwrap_err();
+            assert!(error.to_string().len() < 200, "{token}: {error}");
+        }
     }
 }

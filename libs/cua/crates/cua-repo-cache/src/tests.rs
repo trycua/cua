@@ -779,3 +779,84 @@ fn the_cache_has_a_directory_of_its_own_and_drops_what_an_older_version_kept() {
     store::retire_legacy(&legacy).unwrap();
     assert!(!legacy.exists());
 }
+
+/// Answers each `GET` with what `answer` makes of its path: a status code, a
+/// `Location` and a body.
+fn http_server(
+    answer: impl Fn(&str) -> (u16, Option<String>, Vec<u8>) + Send + 'static,
+) -> std::net::SocketAddr {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let Some(Ok(first)) = lines.next() else {
+                continue;
+            };
+            while lines.next().is_some_and(|l| l.is_ok_and(|l| !l.is_empty())) {}
+            let path = first.split(' ').nth(1).unwrap_or("/").to_string();
+            let (code, location, body) = answer(&path);
+            let location = location.map_or(String::new(), |l| format!("Location: {l}\r\n"));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code} X\r\n{location}Content-Type: text/plain\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+    addr
+}
+
+/// A public host can answer with a redirect to a host only this machine
+/// reaches: what is there is not mirrored for a Space. A redirect to where a
+/// repository may come from is followed.
+#[tokio::test]
+async fn a_redirect_leads_only_to_a_host_a_repository_may_come_from() {
+    let (_t, src, root) = dirs();
+    source(&src, "a", 2, 16);
+    git(&src, &["clone", "-q", "--bare", "a", "bare.git"]);
+    let bare = src.join("bare.git");
+    git(&bare, &["repack", "-a", "-d", "-q"]);
+    git(&bare, &["update-server-info"]);
+    let inside = http_server(move |path| {
+        let path = path.split('?').next().unwrap_or("");
+        let file = path
+            .strip_prefix("/moved/a.git/")
+            .and_then(|p| std::fs::read(bare.join(p)).ok());
+        file.map_or((404, None, vec![]), |body| (200, None, body))
+    });
+    let public = http_server(move |path| {
+        let to = path.replacen("/o/a/", "/moved/a.git/", 1);
+        (302, Some(format!("http://{inside}{to}")), vec![])
+    });
+    let mut repo = repo_url(Path::new("/"));
+    repo.url = format!("http://{public}/o/a");
+    repo.host = "1.1.1.1".into();
+
+    let mut c = cache(&root, Some(1 << 30));
+    c.policy = crate::Policy {
+        allow: "http",
+        check_host: true,
+    };
+    assert_eq!(
+        c.ensure(&repo).await,
+        Outcome::Skipped(Reason::HostNotPublic)
+    );
+    assert!(c.entries().is_empty());
+
+    let (_t2, _, root) = dirs();
+    let mut c = cache(&root, Some(1 << 30));
+    c.policy = crate::Policy {
+        allow: "http",
+        check_host: false,
+    };
+    let filled = c.ensure(&repo).await;
+    assert!(matches!(filled, Outcome::Filled { .. }), "{filled:?}");
+    let e = c.entries();
+    assert_eq!(e[0].url, repo.url, "kept under the URL a clone names");
+    assert_eq!(e[0].head, git(&src.join("a"), &["rev-parse", "HEAD"]));
+}

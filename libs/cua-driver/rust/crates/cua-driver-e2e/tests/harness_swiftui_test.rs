@@ -597,7 +597,7 @@ fn harness_swiftui_menu_button_never_rises_while_the_user_types() {
                     if first.is_error() {
                         let data = first.structured();
                         assert_eq!(data["code"], "user_busy", "{}", first.raw);
-                        assert_eq!(data["retryable"], true, "{}", first.raw);
+                        assert!(data["hint"].is_string(), "{}", first.raw);
                         assert!(
                             !snapshot_elements(driver, pid, wid)
                                 .tree_text()

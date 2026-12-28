@@ -19,15 +19,16 @@ tokio = { workspace = true }
 serde = { workspace = true }
 # raw_value: a release catalog is signed over its payload text as sent.
 serde_json = { workspace = true, features = ["raw_value"] }
+clap = { version = "4.6", features = ["derive"] }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 cua-driver-core = { path = "../cua-driver-core" }
 cua-driver-contract = { path = "../cua-driver-contract" }
+cua-driver-live = { path = "../cua-driver-live" }
 cua-driver-sdk = { path = "../cua-driver-sdk" }
 cursor-overlay = { path = "../cursor-overlay" }
 async-trait = "0.1"
-httparse = "1.10.1"
 base64 = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
@@ -39,37 +40,20 @@ ureq = { version = "3", features = ["json"] }
 # `[telemetry] enabled` in $CUA_HOME/config.toml). Only its config reader
 # is used; no sender.
 cua-telemetry = { path = "../../../../cua/crates/cua-telemetry", default-features = false }
-# `connect --replace` switches an agent's `cua-driver` server through the
-# step Cua Spaces' Set up runs (`AgentSetup::configure_mcp`).
-cua-agent-setup = { path = "../../../../cua/crates/cua-agent-setup" }
-# Reads Codex's config.toml in `connect`. Already in the tree through
-# cua-telemetry, at the same version.
-toml_edit = "0.25"
-# Strict semver comparison for the startup update-available banner so that
-# pre-release tags (`-dev`, `-rc.1`) sort below their corresponding release
-# and we never recommend a pre-release as an "update".
 semver = "1"
-# Tarball extraction for `cua-driver perception install` and
-# `cua-driver skills install`. The latter fetches a
-# versioned `cua-driver-rs-v<v>-skills.tar.gz` release asset from GitHub
-# and unpacks it under `<HomeDir>/skills/cua-driver-rs/`. `tar` is the
-# canonical streaming TAR reader; `flate2` provides gzip decoding (pulled
-# in transitively by ureq already, but declared explicitly here so the
-# dependency is easy to find).
+# `cua-driver perception install` unpacks a .tar.gz bundle.
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
 sha2 = { workspace = true }
 ring = "0.17"
-rustix = { version = "1.1", features = ["process"] }
 image = { workspace = true }
-# Use image's existing decoder on a borrowed JPEG header in the frame worker.
-zune-jpeg = "0.5.5"
 # RFB client for `permissions vnc`: VNC password (DES) and Apple Remote
 # Desktop (Diffie-Hellman, MD5, AES) authentication.
 des = "0.8"
 aes = "0.8"
 md-5 = "0.10"
 num-bigint = "0.4"
+rustix = { version = "1.1", features = ["process"] }
 
 # Used by crate::bundle::parent_is_not_launchd() for the TCC
 # auto-relaunch detection path on Unix (only the macOS heuristic
@@ -98,7 +82,7 @@ platform-linux = { path = "../platform-linux" }
 default = []
 # Opt-in display-only frame push, structural interrupts and direct cursor
 # motion. The live core and its MCP surfaces ship in the default build.
-experimental-realtime = []
+experimental-realtime = ["cua-driver-live/experimental-realtime"]
 # GNOME/KDE portal input and PipeWire capture both ship in ordinary Linux
 # releases. The combined name stays as a compatibility alias for downstream
 # builds.
@@ -118,11 +102,7 @@ cua-driver-testkit = { path = "../cua-driver-testkit" }
 jsonschema = { version = "0.46", default-features = false }
 tokio = { workspace = true, features = ["full"] }
 base64 = { workspace = true }
-# Isolated HOME / cache directories for `version_check` unit tests so they
-# never touch the developer's real `~/.cua-driver/version_check.json`.
 tempfile = "3"
-# Parses the Cordis patch `mcp-config --client deepseek-harness` prints.
-serde_yaml_ng = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # Private session and accessibility buses for the AT-SPI listener tests: the

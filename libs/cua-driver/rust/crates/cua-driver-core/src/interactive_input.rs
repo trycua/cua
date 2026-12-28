@@ -271,6 +271,7 @@ pub enum TargetedButton {
     Forward,
 }
 
+/// `cua-spacesd-desktop` parses the buttons of its own protocol with this.
 impl TargetedButton {
     /// `left` (default for anything unknown), `right`, `middle`, `back`,
     /// `forward`; case-insensitive.

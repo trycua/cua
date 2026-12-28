@@ -146,7 +146,8 @@ impl fmt::Display for BackendKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ImageSource {
-    /// A local disk file (`.qcow2`, `.img`/`.raw`, `.vhdx`, or an installer `.iso`).
+    /// A local disk file: a self-contained qcow2, a raw disk, or an installer
+    /// `.iso` (checked by [`crate::disk_image`]).
     Disk { path: PathBuf },
     /// An OCI reference. Interpreted per backend: a container image for
     /// `container`, a lume VM image for `lume`, a KubeVirt containerDisk for

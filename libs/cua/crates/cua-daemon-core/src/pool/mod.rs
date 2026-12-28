@@ -802,7 +802,7 @@ fn has_desktop(spec: &StartSpec) -> bool {
 }
 
 /// `spec` without what is particular to one Space: its name, token, the
-/// ephemeral label, pull details and credentials.
+/// ephemeral, pool and create-id labels, pull details and credentials.
 fn template_of(spec: &StartSpec) -> StartSpec {
     let mut t = spec.clone();
     t.name = String::new();
@@ -811,6 +811,7 @@ fn template_of(spec: &StartSpec) -> StartSpec {
     }
     t.labels.remove(cua_vmm::container::LABEL_EPHEMERAL);
     t.labels.remove(cua_vmm::container::LABEL_POOL);
+    t.labels.remove(cua_vmm::LABEL_CREATE);
     t.pull_layers.clear();
     t.registry_auth = None;
     t.pool_member = false;
@@ -2813,6 +2814,8 @@ mod tests {
         dropped: Mutex<Vec<String>>,
         /// The image of every start, in order.
         images: Mutex<Vec<String>>,
+        /// Accepted claims as `(new_name, identity)`, in order.
+        claims: Mutex<Vec<(String, ClaimIdentity)>>,
     }
 
     fn instance(name: &str) -> Instance {
@@ -2879,6 +2882,10 @@ mod tests {
             if all.contains_key(new_name) {
                 return Err(VmmError::AlreadyExists(new_name.into()));
             }
+            self.claims
+                .lock()
+                .unwrap()
+                .push((new_name.into(), identity.clone()));
             spec.name = new_name.into();
             spec.env.insert(
                 "CUA_ENV_TOKEN".into(),
@@ -3161,6 +3168,145 @@ mod tests {
         let mut img = spec("a", "t");
         img.image = ImageSource::oci("ghcr.io/trycua/linux@sha256:fedcba9876543210");
         assert_ne!(k(&a), k(&img), "another digest is another shape");
+    }
+
+    #[test]
+    fn template_and_shape_key_ignore_label_create_without_mutating_spec() {
+        let a = spec("a", "t1")
+            .label(cua_vmm::LABEL_CREATE, "create-1")
+            .label("role", "worker");
+        let b = spec("a", "t1")
+            .label(cua_vmm::LABEL_CREATE, "create-2")
+            .label("role", "worker");
+        let plain = spec("a", "t1").label("role", "worker");
+        let ta = template_of(&a);
+        let tb = template_of(&b);
+        let tp = template_of(&plain);
+        assert_eq!(
+            serde_json::to_value(&ta).unwrap(),
+            serde_json::to_value(&tb).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&ta).unwrap(),
+            serde_json::to_value(&tp).unwrap()
+        );
+        assert!(ta.registry_auth.is_none() && tb.registry_auth.is_none());
+        assert!(!ta.labels.contains_key(cua_vmm::LABEL_CREATE));
+        assert_eq!(ta.labels.get("role").map(String::as_str), Some("worker"));
+        assert_eq!(
+            a.labels.get(cua_vmm::LABEL_CREATE).map(String::as_str),
+            Some("create-1")
+        );
+        assert_eq!(
+            b.labels.get(cua_vmm::LABEL_CREATE).map(String::as_str),
+            Some("create-2")
+        );
+        let ka = shape_key(&a, BackendKind::Container, true);
+        let kb = shape_key(&b, BackendKind::Container, true);
+        let kp = shape_key(&plain, BackendKind::Container, true);
+        assert!(ka.is_some());
+        assert_eq!(ka, kb);
+        assert_eq!(ka, kp);
+        assert!(serves(&tp, &ta, BackendKind::Container));
+        let other = spec("a", "t1")
+            .label(cua_vmm::LABEL_CREATE, "create-1")
+            .label("role", "other");
+        assert_ne!(ka, shape_key(&other, BackendKind::Container, true));
+    }
+
+    #[tokio::test]
+    async fn claim_with_fresh_label_create_hits_warm_pool_and_forwards_create_id() {
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        warm(&f, &spec("warm", "token-warm")).await;
+        assert_eq!(f.rt.members().len(), 1);
+        let starts_before = f.rt.starts.load(SeqCst);
+        let req = spec("two", "token-two").label(cua_vmm::LABEL_CREATE, "create-fresh-1");
+        let inst = f
+            .pool
+            .claim(&req, BackendKind::Container, true)
+            .await
+            .expect("warm pool hit");
+        assert_eq!(inst.name, "two");
+        assert_eq!(f.rt.starts.load(SeqCst), starts_before);
+        assert!(f.rt.members().is_empty());
+        assert_eq!(
+            req.labels.get(cua_vmm::LABEL_CREATE).map(String::as_str),
+            Some("create-fresh-1")
+        );
+        assert_eq!(
+            f.rt.claims.lock().unwrap().clone(),
+            vec![(
+                "two".to_string(),
+                ClaimIdentity {
+                    token: Some("token-two".to_string()),
+                    hostname: Some("two".to_string()),
+                    create_id: Some("create-fresh-1".to_string()),
+                },
+            )]
+        );
+
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        let seed = spec("seed", "token-seed").label(cua_vmm::LABEL_CREATE, "create-seed");
+        warm(&f, &seed).await;
+        let member = f.rt.members()[0].clone();
+        assert!(
+            !f.rt.instances.lock().unwrap()[&member]
+                .labels
+                .contains_key(cua_vmm::LABEL_CREATE),
+            "warm member must not inherit the seeding create id"
+        );
+        let starts_before = f.rt.starts.load(SeqCst);
+        let req = spec("three", "token-three").label(cua_vmm::LABEL_CREATE, "create-fresh-2");
+        let inst = f
+            .pool
+            .claim(&req, BackendKind::Container, true)
+            .await
+            .expect("warm pool hit with distinct create id");
+        assert_eq!(inst.name, "three");
+        assert_eq!(f.rt.starts.load(SeqCst), starts_before);
+        assert_eq!(
+            f.rt.claims.lock().unwrap()[0].1.create_id.as_deref(),
+            Some("create-fresh-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_pool_groups_repeated_creates_with_distinct_label_create() {
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        for i in 0..5 {
+            let s = spec(&format!("s{i}"), &format!("t{i}"))
+                .label(cua_vmm::LABEL_CREATE, format!("create-{i}"));
+            create(&f, &s, 4.0);
+        }
+        assert_eq!(f.pool.inner.shapes.lock().unwrap().len(), 1);
+        let st = f.pool.status();
+        assert!(st.reason.starts_with("burst:"), "{st:?}");
+        let probe = spec("probe", "tp").label(cua_vmm::LABEL_CREATE, "create-other");
+        let key = shape_key(&probe, BackendKind::Container, true).unwrap();
+        f.pool.refill(&key).await;
+        assert!(
+            f.rt.starts.load(SeqCst) >= 1,
+            "repeat traffic warms a member"
+        );
+        assert!(f.pool.status().members >= 1);
+        assert!(
+            f.rt.instances
+                .lock()
+                .unwrap()
+                .values()
+                .all(|s| !s.labels.contains_key(cua_vmm::LABEL_CREATE))
+        );
+        let req = spec("s5", "t5").label(cua_vmm::LABEL_CREATE, "create-5");
+        let inst = f
+            .pool
+            .claim(&req, BackendKind::Container, true)
+            .await
+            .expect("auto-warmed member claimed");
+        assert_eq!(inst.name, "s5");
+        assert_eq!(
+            f.rt.claims.lock().unwrap()[0].1.create_id.as_deref(),
+            Some("create-5")
+        );
     }
 
     /// A member is made with the machine's default for `files`; a Space that

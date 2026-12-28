@@ -73,6 +73,14 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
     /// (`ProcessInfo.systemUptime`, s): when a frame reaches the layer, for
     /// the video bench. Tests fix it.
     var now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    /// Runs `work` after `delay` (grace timers for prewarm, slot return and
+    /// picture-in-picture hand-back). Tests swap in a manual clock.
+    var after: (Duration, @escaping @MainActor () -> Void) -> Void = { delay, work in
+        Task { @MainActor in
+            if delay > .zero { try? await Task.sleep(for: delay) }
+            work()
+        }
+    }
 
     private var streams: [StreamKey: Stream] = [:]
     private(set) var surfaces: [String: Surface] = [:]
@@ -201,8 +209,7 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
         streams[key] = stream
         openStream(stream, key: key)
         goWarm(key)
-        Task { @MainActor [weak self, weak stream] in
-            try? await Task.sleep(for: self?.prewarmGrace ?? .zero)
+        after(prewarmGrace) { [weak self, weak stream] in
             guard let self, let stream else { return }
             self.letGo(stream, key: key)
         }
@@ -509,8 +516,7 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
         }
         let key = surface.key
         goWarm(key)
-        Task { @MainActor [weak self, weak stream] in
-            try? await Task.sleep(for: self?.slotGrace ?? .zero)
+        after(slotGrace) { [weak self, weak stream] in
             guard let self, let stream else { return }
             self.letGo(stream, key: key)
         }
@@ -619,13 +625,12 @@ final class WebUIVideoSurfaces: NSObject, WKScriptMessageHandler {
     func releaseViewer(spaceId: String, after grace: Duration = handBackGrace) {
         let key = StreamKey(spaceId: spaceId, tier: .full)
         guard let stream = streams[key], stream.holds > 0 else { return }
-        Task { @MainActor [weak self, weak stream] in
-            if grace > .zero { try? await Task.sleep(for: grace) }
+        after(grace) { [weak self, weak stream] in
             guard let self, let stream else { return }
             stream.holds -= 1
             self.letGo(stream, key: key)
             if self.paused, stream.holds == 0, self.streams[key] === stream, let session = stream.session {
-                await session.stop()
+                Task { await session.stop() }
             }
         }
     }

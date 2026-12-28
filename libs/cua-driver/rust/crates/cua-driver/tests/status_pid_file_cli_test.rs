@@ -149,8 +149,8 @@ fn status_reports_the_pid_stored_in_the_file_named_by_pid_file() {
         status_pid(
             home.path(),
             &[
-                &format!("--pid-file={daemon_pid_file}"),
                 "status",
+                &format!("--pid-file={daemon_pid_file}"),
                 "--socket",
                 &socket,
             ],

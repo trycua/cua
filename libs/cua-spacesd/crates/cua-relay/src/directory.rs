@@ -227,6 +227,14 @@ struct Committed {
     undo: MapUndo<String, MachineRecord>,
 }
 
+/// A registration applied in memory whose write is queued: finish it with
+/// [`Directory::finish_register`].
+pub(crate) struct PendingRegistration {
+    committed: Option<Committed>,
+    record: MachineRecord,
+    token: String,
+}
+
 pub(crate) fn hash_token(token: &str) -> String {
     hex::encode(ring::digest::digest(&ring::digest::SHA256, token.as_bytes()).as_ref())
 }
@@ -389,74 +397,96 @@ impl Directory {
         allow: Option<&[String]>,
         confirmed: bool,
     ) -> Result<(MachineRecord, String), DirectoryError> {
+        let pending = self.begin_register(who, id, name, allow, confirmed)?;
+        self.finish_register(pending).await
+    }
+
+    /// The part of [`Self::register`] that decides and applies the change in
+    /// memory. It never waits on the disk, so a caller can hold the relay's
+    /// `machines` lock across it (`Relay::register_machine`).
+    pub(crate) fn begin_register(
+        &self,
+        who: &Identity,
+        id: &str,
+        name: Option<&str>,
+        allow: Option<&[String]>,
+        confirmed: bool,
+    ) -> Result<PendingRegistration, DirectoryError> {
         if !crate::valid_machine_id(id) {
             return Err(DirectoryError::Invalid("invalid computer id".into()));
         }
         let allow = allow.map(clean_allow).transpose()?;
         let token = new_token();
-        let (committed, out) = {
-            let mut records = self.records.lock().expect("directory");
-            let record = match records.get(id) {
-                Some(existing) if existing.owner.id != who.account => {
-                    return Err(DirectoryError::Conflict(
-                        "computer id registered to another account".into(),
-                    ))
+        let mut records = self.records.lock().expect("directory");
+        let record = match records.get(id) {
+            Some(existing) if existing.owner.id != who.account => {
+                return Err(DirectoryError::Conflict(
+                    "computer id registered to another account".into(),
+                ))
+            }
+            Some(existing) => {
+                let mut r = existing.clone();
+                if let Some(name) = name.map(clean_name).filter(|n| !n.is_empty()) {
+                    r.name = name;
                 }
-                Some(existing) => {
-                    let mut r = existing.clone();
-                    if let Some(name) = name.map(clean_name).filter(|n| !n.is_empty()) {
-                        r.name = name;
-                    }
-                    if let Some(allow) = allow {
-                        r.allow = allow;
-                    }
-                    r.owner.email = who.email.clone().or(r.owner.email);
-                    r.owner.name = who.name.clone().or(r.owner.name);
-                    r.token_sha256 = hash_token(&token);
-                    r
+                if let Some(allow) = allow {
+                    r.allow = allow;
                 }
-                None => {
-                    let owned = records
-                        .values()
-                        .filter(|r| r.owner.id == who.account)
-                        .count();
-                    if owned >= self.max_per_account {
-                        return Err(DirectoryError::Forbidden(format!(
-                            "an account may register at most {} computers",
-                            self.max_per_account
-                        )));
-                    }
-                    MachineRecord {
-                        id: id.to_owned(),
-                        name: name
-                            .map(clean_name)
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or_else(|| id.chars().take(12).collect()),
-                        owner: Owner {
-                            id: who.account.clone(),
-                            email: who.email.clone(),
-                            name: who.name.clone(),
-                        },
-                        allow: allow.unwrap_or_default(),
-                        viewers: Vec::new(),
-                        sharing: true,
-                        stopped_by: None,
-                        token_sha256: hash_token(&token),
-                        created_at: now_secs(),
-                        host: None,
-                        confirmed,
-                        meta: BTreeMap::new(),
-                        hidden_for: Vec::new(),
-                    }
+                r.owner.email = who.email.clone().or(r.owner.email);
+                r.owner.name = who.name.clone().or(r.owner.name);
+                r.token_sha256 = hash_token(&token);
+                r
+            }
+            None => {
+                let owned = records
+                    .values()
+                    .filter(|r| r.owner.id == who.account)
+                    .count();
+                if owned >= self.max_per_account {
+                    return Err(DirectoryError::Forbidden(format!(
+                        "an account may register at most {} computers",
+                        self.max_per_account
+                    )));
                 }
-            };
-            (
-                self.commit(&mut records, id, Some(record.clone())),
-                (record, token),
-            )
+                MachineRecord {
+                    id: id.to_owned(),
+                    name: name
+                        .map(clean_name)
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| id.chars().take(12).collect()),
+                    owner: Owner {
+                        id: who.account.clone(),
+                        email: who.email.clone(),
+                        name: who.name.clone(),
+                    },
+                    allow: allow.unwrap_or_default(),
+                    viewers: Vec::new(),
+                    sharing: true,
+                    stopped_by: None,
+                    token_sha256: hash_token(&token),
+                    created_at: now_secs(),
+                    host: None,
+                    confirmed,
+                    meta: BTreeMap::new(),
+                    hidden_for: Vec::new(),
+                }
+            }
         };
-        self.settle(committed).await?;
-        Ok(out)
+        Ok(PendingRegistration {
+            committed: self.commit(&mut records, id, Some(record.clone())),
+            record,
+            token,
+        })
+    }
+
+    /// Waits until a registration is on disk (undone if the write failed).
+    /// Returns the record and the new machine token.
+    pub(crate) async fn finish_register(
+        &self,
+        pending: PendingRegistration,
+    ) -> Result<(MachineRecord, String), DirectoryError> {
+        self.settle(pending.committed).await?;
+        Ok((pending.record, pending.token))
     }
 
     /// Marks `id` confirmed (an enrolled device vouched for a machine that
@@ -554,18 +584,23 @@ impl Directory {
             .insert(record.id.clone(), record);
     }
 
-    /// Looks up every distinct id in `ids` under a single directory lock.
-    pub(crate) fn get_many<'a>(
+    /// The records of the distinct `ids`, without the detached ones
+    /// ([`Self::is_detached`]), under a single directory lock.
+    pub(crate) fn get_attached<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> HashMap<String, MachineRecord> {
         let records = self.records.lock().expect("directory");
         let mut out = HashMap::new();
         for id in ids {
-            if !out.contains_key(id) {
-                if let Some(r) = records.get(id) {
-                    out.insert(id.to_owned(), r.clone());
-                }
+            if out.contains_key(id) {
+                continue;
+            }
+            let attached = records
+                .get(id)
+                .filter(|r| r.host.as_ref().is_none_or(|h| records.contains_key(h)));
+            if let Some(r) = attached {
+                out.insert(id.to_owned(), r.clone());
             }
         }
         out
@@ -783,6 +818,7 @@ mod tests {
             email: email.map(str::to_owned),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),

@@ -9,9 +9,9 @@
 //! - NSRunningApplication / NSWorkspace for app enumeration and lifecycle
 //! - CGWindow / ScreenCaptureKit for window enumeration and screenshots
 
-// Tool helpers return `Result<_, ToolResult>`: the error arm is the finished
-// tool reply (see the note in cua-driver-core), not a propagated error, so
-// clippy's result_large_err does not apply.
+// Native steps return `Result<_, Refusal>`: the error arm is the whole answer,
+// built once per call and handed to core, not an error that propagates through
+// a hot path.
 #![allow(clippy::result_large_err)]
 
 #[cfg(target_os = "macos")]
@@ -25,13 +25,19 @@ pub mod browser;
 #[cfg(target_os = "macos")]
 pub mod capture;
 #[cfg(target_os = "macos")]
+mod capture_binding;
+#[cfg(target_os = "macos")]
 pub mod capture_consent;
+#[cfg(target_os = "macos")]
+mod clipboard;
 #[cfg(target_os = "macos")]
 pub mod cursor;
 #[cfg(target_os = "macos")]
 pub mod display_awake;
 #[cfg(target_os = "macos")]
 pub mod document_edit;
+#[cfg(target_os = "macos")]
+mod event_cache;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub mod events;
@@ -44,11 +50,15 @@ pub mod focus_steal;
 #[cfg(target_os = "macos")]
 pub mod grant_prompt;
 #[cfg(target_os = "macos")]
+mod health_report;
+#[cfg(target_os = "macos")]
 pub mod hid_activity;
 #[cfg(target_os = "macos")]
 pub mod input;
 #[cfg(target_os = "macos")]
 pub mod key_focus_guard;
+#[cfg(target_os = "macos")]
+mod os;
 #[cfg(target_os = "macos")]
 mod permission_observation;
 #[cfg(target_os = "macos")]
@@ -58,6 +68,8 @@ pub mod pointer_shape;
 #[cfg(target_os = "macos")]
 pub mod recording_hooks;
 #[cfg(target_os = "macos")]
+mod registry;
+#[cfg(target_os = "macos")]
 pub mod running_image;
 #[cfg(target_os = "macos")]
 pub mod security_prompt;
@@ -65,8 +77,6 @@ pub mod security_prompt;
 pub mod session;
 #[cfg(target_os = "macos")]
 pub mod terminal;
-#[cfg(target_os = "macos")]
-pub mod tools;
 #[cfg(target_os = "macos")]
 pub mod video_sckit;
 #[cfg(target_os = "macos")]
@@ -103,7 +113,7 @@ pub fn register_tools() -> ToolRegistry {
     #[cfg(target_os = "macos")]
     {
         let mut r = ToolRegistry::new();
-        tools::register_all(&mut r, false, false, None);
+        registry::register_all(&mut r, false, false, None);
         r
     }
     #[cfg(not(target_os = "macos"))]
@@ -161,7 +171,7 @@ pub fn register_tools_with_cursor_and_provider(
         // display sleep do not lock the session mid-task.
         display_awake::install();
         let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
-        tools::register_all_with_overlay_reason(
+        registry::register_all_with_overlay_reason(
             &mut r,
             cursor_overlay_available,
             cursor_overlay_unavailable_reason,

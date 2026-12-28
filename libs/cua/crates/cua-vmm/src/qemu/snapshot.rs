@@ -49,7 +49,8 @@
 //! Pinned checkpoints ([`crate::Runtime::pin_checkpoint`]) are the fork
 //! sources to keep: `delete_checkpoint` refuses them until unpinned.
 //! Golden snapshots no VM or checkpoint uses are removed least recently
-//! used first beyond [`super::QemuConfig::golden_keep`].
+//! used first beyond [`super::QemuConfig::golden_keep`]; one in use is never
+//! removed ([`super::golden`]).
 //!
 //! Layout under the QEMU root: `_golden/<key>/{disk.qcow2, efivars.qcow2,
 //! mem.ram, state.mig, guest-token, id_ed25519, meta.json}`; a checkpoint's
@@ -64,7 +65,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use super::golden::{COLD_SUFFIX, GoldenLock};
 use super::{Boot, QemuRuntime, QemuState, QmpClient, img};
+use crate::disk_image::AdmittedDisk;
 use crate::error::{Result, VmmError};
 use crate::host;
 use crate::types::*;
@@ -78,11 +81,6 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 const MIGRATE_TIMEOUT: Duration = Duration::from_secs(600);
 /// A golden snapshot being recorded (renamed to its key when done).
 const REC_PREFIX: &str = ".rec-";
-/// `<key><COLD_SUFFIX>` in the golden root: this configuration's VMs boot
-/// cold (its image cannot take a restored VM's identity); holds why.
-const COLD_SUFFIX: &str = ".cold";
-/// A cold marker is dropped after this long (see `gc_golden`).
-const COLD_MARKER_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
 /// A recording older than this was left by a process that died.
 const STALE_RECORDING: Duration = Duration::from_secs(3600);
 /// The migration stream inside a snapshot directory.
@@ -182,15 +180,7 @@ fn random_hex(n: usize) -> Result<String> {
 /// A tmpfs file with room for a `bytes` migration stream of VM `name`
 /// (Linux `/dev/shm`, keeping a quarter of it free), or `None`.
 fn stage_file(name: &str, bytes: u64) -> Option<PathBuf> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    #[cfg(unix)]
-    let uid = unsafe { libc::getuid() };
-    #[cfg(not(unix))]
-    let uid = 0;
-    let base = PathBuf::from(format!("/dev/shm/cua-qemu-{uid}"));
-    std::fs::create_dir_all(&base).ok()?;
+    let base = crate::shm::user_dir("cua-qemu")?;
     let space = crate::disk::space(&base).ok()?;
     (space.available > bytes.saturating_add(space.total / 4))
         .then(|| base.join(format!("{name}-{}.mig", super::unique_suffix())))
@@ -309,10 +299,6 @@ fn cloud_init_finished(serial: &Path) -> bool {
 static NO_GOLDEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 impl QemuRuntime {
-    fn golden_root(&self) -> PathBuf {
-        self.cfg.root.join("_golden")
-    }
-
     /// The token a running entry's guest accepts, as recorded at its start.
     pub(crate) fn guest_token(&self, dir: &Path) -> Option<String> {
         std::fs::read_to_string(dir.join(GUEST_TOKEN))
@@ -421,14 +407,15 @@ impl QemuRuntime {
     }
 
     /// The golden snapshot for `key`, recorded from `st`'s configuration
-    /// the first time.
+    /// the first time, and the lock that keeps it in place until a VM's disk
+    /// is layered on it ([`Self::adopt_snapshot`]).
     pub(crate) async fn golden(
         &self,
         st: &QemuState,
         spec: &StartSpec,
-        backing: &Path,
+        backing: &AdmittedDisk,
         key: &str,
-    ) -> Result<MemorySnapshot> {
+    ) -> Result<(MemorySnapshot, GoldenLock)> {
         let dir = self.golden_root().join(key);
         let mut snap = MemorySnapshot {
             ram_file: Some(dir.join(RAM)),
@@ -472,7 +459,15 @@ impl QemuRuntime {
         if refused() {
             return no_golden();
         }
-        if !dir.join("meta.json").is_file() {
+        let meta = dir.join("meta.json");
+        let mut hold = self.hold_goldens().await?;
+        if !meta.is_file() {
+            // Not held while a VM boots, only to use what it recorded.
+            drop(hold);
+            if dir.exists() {
+                // What an interrupted removal left would stay in the way.
+                self.drop_golden_dir(&dir)?;
+            }
             let started = std::time::Instant::now();
             self.record_golden(st, spec, backing, &dir).await?;
             tracing::info!(
@@ -480,13 +475,19 @@ impl QemuRuntime {
                 ms = started.elapsed().as_millis() as u64,
                 "recorded a golden QEMU snapshot"
             );
-            self.gc_golden();
+            self.gc_golden(&dir);
+            hold = self.hold_goldens().await?;
+            if !meta.is_file() {
+                return Err(VmmError::other(format!(
+                    "golden snapshot {key} was removed by another process"
+                )));
+            }
         }
         crate::disk::mark_used(&dir);
         // Read once the snapshot exists: a recording just made says what it
         // holds.
         snap.bulk = golden_bulk(&dir);
-        Ok(snap)
+        Ok((snap, hold))
     }
 
     /// Boots a template VM of `st`'s configuration with a golden secret as
@@ -496,7 +497,7 @@ impl QemuRuntime {
         &self,
         st: &QemuState,
         spec: &StartSpec,
-        backing: &Path,
+        backing: &AdmittedDisk,
         target: &Path,
     ) -> Result<()> {
         let root = self.golden_root();
@@ -536,9 +537,9 @@ impl QemuRuntime {
             ..st.clone()
         };
         let res: Result<()> = async {
-            img::create_overlay(backing, &tpl.disk).await?;
+            let disk = img::create_overlay(backing, &tpl.disk).await?;
             if let Some(gb) = spec.disk_size_gb {
-                img::grow_to(&tpl.disk, gb).await?;
+                img::grow_to(&disk, gb).await?;
             }
             let ssh = crate::cloudinit::managed_ssh(&tmp)
                 .await
@@ -743,15 +744,17 @@ impl QemuRuntime {
 
     /// Makes new instance `st` a restore of golden `snap`: its disk becomes
     /// an overlay on the golden disk, and it takes the golden UEFI
-    /// variables and SSH key.
+    /// variables and SSH key. `_hold` keeps `snap` in place until `st` is
+    /// saved with its disk on it.
     pub(crate) async fn adopt_snapshot(
         &self,
         st: &mut QemuState,
         snap: &MemorySnapshot,
+        _hold: GoldenLock,
     ) -> Result<()> {
         let dir = self.dir(&st.name);
         let _ = std::fs::remove_file(&st.disk);
-        img::create_overlay(&snap.disk(), &st.disk).await?;
+        img::create_overlay(&self.admitted_disk(&snap.disk())?, &st.disk).await?;
         if let super::Firmware::UefiPflash { vars, .. } = &st.firmware {
             let golden = snap.dir.join("efivars.qcow2");
             if golden.exists() {
@@ -1159,7 +1162,7 @@ impl QemuRuntime {
             ..ck.clone()
         };
         let res: Result<()> = async {
-            img::create_overlay(&snap.disk(), &helper.disk).await?;
+            img::create_overlay(&self.admitted_disk(&snap.disk())?, &helper.disk).await?;
             if let Some(seed) = seed.filter(|p| p.is_file()) {
                 let p = tmp.join("seed.iso");
                 copy_file(seed, &p)?;
@@ -1229,89 +1232,6 @@ impl QemuRuntime {
             dir: snap.dir.clone(),
             ..snap.clone()
         })
-    }
-
-    /// Removes golden snapshots no entry uses beyond the
-    /// [`super::QemuConfig::golden_keep`] most recently used.
-    fn gc_golden(&self) {
-        let Ok(rd) = std::fs::read_dir(self.golden_root()) else {
-            return;
-        };
-        let mut all: Vec<(std::time::SystemTime, PathBuf)> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.join("meta.json").is_file())
-            .map(|p| {
-                let t = crate::disk::last_used(&p).unwrap_or(std::time::UNIX_EPOCH);
-                (t, p)
-            })
-            .collect();
-        let used = self.golden_in_use();
-        // Goldens in use neither go nor count against the budget.
-        all.retain(|(_, p)| !used.iter().any(|u| u.starts_with(p)));
-        all.sort_by_key(|x| std::cmp::Reverse(x.0));
-        for (_, p) in all.into_iter().skip(self.cfg.golden_keep) {
-            tracing::debug!(golden = %p.display(), "removing a golden QEMU snapshot");
-            let _ = std::fs::remove_dir_all(&p);
-        }
-        // Cold markers of configurations not started for a month (their
-        // key names an image file that has likely changed since).
-        if let Ok(rd) = std::fs::read_dir(self.golden_root()) {
-            for e in rd.flatten() {
-                let stale = e.file_name().to_string_lossy().ends_with(COLD_SUFFIX)
-                    && e.metadata()
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age > COLD_MARKER_TTL);
-                if stale {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
-    }
-
-    /// Files under the golden root that some entry uses (its disk's
-    /// backing, or a pending restore).
-    fn golden_in_use(&self) -> Vec<PathBuf> {
-        let root = self.golden_root();
-        let mut used = Vec::new();
-        for st in self.all_states().unwrap_or_default() {
-            if let Some(s) = &st.restore_from {
-                used.push(s.dir.clone());
-            }
-            // Overlays name their backing by absolute path: a cheap header
-            // read instead of `qemu-img info` per entry.
-            for f in super::backing_files(&st.disk) {
-                if f.starts_with(&root) {
-                    used.push(f);
-                }
-            }
-        }
-        used
-    }
-
-    /// Drops every golden snapshot no VM uses (the next start of each
-    /// configuration records it again).
-    pub fn clear_golden(&self) -> Result<()> {
-        let used = self.golden_in_use();
-        let Ok(rd) = std::fs::read_dir(self.golden_root()) else {
-            return Ok(());
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            if !used.iter().any(|u| u.starts_with(&p)) {
-                std::fs::remove_dir_all(&p)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Removes golden snapshot `snap` (one that failed to restore).
-    pub(crate) fn drop_golden(&self, snap: &MemorySnapshot) {
-        if snap.golden && snap.dir.starts_with(self.golden_root()) {
-            let _ = std::fs::remove_dir_all(&snap.dir);
-        }
     }
 }
 
@@ -1464,6 +1384,8 @@ mod tests {
         )
         .unwrap();
         let backing = d.path().join("base.qcow2");
+        crate::disk_image::testing::Qcow2::default().write(&backing);
+        let backing = AdmittedDisk::admit(&backing).unwrap();
         let err = r
             .golden(&st, &spec, &backing, "k1")
             .await
@@ -1482,49 +1404,6 @@ mod tests {
                 .all(|e| !e.file_name().to_string_lossy().starts_with(REC_PREFIX)),
             "no template VM was started"
         );
-    }
-
-    #[test]
-    fn golden_gc_keeps_those_in_use_and_the_newest_unused() {
-        let d = tempfile::tempdir().unwrap();
-        let r = rt(d.path(), 1);
-        let gold = |k: &str, age: u64| {
-            let p = d.path().join("_golden").join(k);
-            std::fs::create_dir_all(&p).unwrap();
-            std::fs::write(p.join("meta.json"), b"{}").unwrap();
-            std::fs::write(p.join("disk.qcow2"), b"").unwrap();
-            crate::disk::mark_used_at(&p, std::time::SystemTime::now() - Duration::from_secs(age));
-            p
-        };
-        let used_old = gold("aaa", 4000);
-        let newest = gold("bbb", 10);
-        let older = gold("ccc", 2000);
-        // An entry about to restore the oldest golden.
-        let mut vm = entry("vm", d.path().join("vm").join("disk.qcow2"));
-        vm.restore_from = Some(MemorySnapshot {
-            dir: used_old.clone(),
-            ram_file: Some(used_old.join(RAM)),
-            golden: true,
-            one_shot: false,
-            state_file: None,
-            disk: None,
-            free_page_reporting: false,
-            headless: false,
-            bulk: false,
-        });
-        std::fs::create_dir_all(d.path().join("vm")).unwrap();
-        std::fs::write(
-            d.path().join("vm").join("state.json"),
-            serde_json::to_vec(&vm).unwrap(),
-        )
-        .unwrap();
-        r.gc_golden();
-        assert!(used_old.exists(), "in use: kept, outside the budget");
-        assert!(
-            newest.exists(),
-            "the newest unused one is within the budget"
-        );
-        assert!(!older.exists(), "beyond the budget");
     }
 
     #[test]

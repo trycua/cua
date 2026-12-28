@@ -35,7 +35,7 @@
 mod common;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -104,9 +104,17 @@ struct Exec {
     /// Calls to this host fail (it is off or cut off).
     off: Arc<AtomicBool>,
     ctl: Arc<Mutex<HashMap<String, Ctl>>>,
+    /// How long a canceled member takes to stop (ms).
+    stop_ms: Arc<AtomicU64>,
 }
 
+/// A seed under which no member fails on its own.
+const CALM: u64 = u64::MAX;
+
 fn fails(seed: u64, run: &str, attempt: u32, rank: u32) -> bool {
+    if seed == CALM {
+        return false;
+    }
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     (seed, run, attempt, rank).hash(&mut h);
@@ -185,6 +193,9 @@ impl JobExecutor for Exec {
             _ = kill.cancelled() => ExecEnd::Error("the machine went off".into()),
             _ = work => ExecEnd::Exited(if fail { 1 } else { 0 }),
         };
+        if matches!(end, ExecEnd::Canceled) {
+            tokio::time::sleep(Duration::from_millis(self.stop_ms.load(Ordering::SeqCst))).await;
+        }
         // Stopped while its host was unreachable and still powered: its
         // host fenced it (a stale worker that did not outlive its gang).
         let stale = matches!(end, ExecEnd::Canceled) && self.off.load(Ordering::SeqCst);
@@ -242,6 +253,23 @@ const SELF_FENCE: Duration = Duration::from_millis(1500);
 struct HostLink {
     inner: Arc<dyn NodeLink>,
     off: Arc<AtomicBool>,
+    /// Calls arrive and their answers are lost.
+    mute: Arc<AtomicBool>,
+    lease: Arc<LeaseCtl>,
+    /// Cancels do not arrive.
+    deaf: Arc<AtomicBool>,
+}
+
+/// What happens to the leases the coordinator sends a host.
+#[derive(Default)]
+struct LeaseCtl {
+    /// Feed calls that carry one do not arrive yet.
+    hold: AtomicBool,
+    /// Once a job is sent, none arrives any more (the feed calls do).
+    last_before_run: AtomicBool,
+    sent: AtomicBool,
+    /// The host is from before leases: it ignores them.
+    ignored: AtomicBool,
 }
 
 impl HostLink {
@@ -252,39 +280,57 @@ impl HostLink {
             Ok(())
         }
     }
+
+    fn answer<T>(&self, r: Result<T, LinkError>) -> Result<T, LinkError> {
+        self.check()?;
+        if self.mute.load(Ordering::SeqCst) {
+            return Err(LinkError::Unreachable("the answer was lost".into()));
+        }
+        r
+    }
 }
 
 #[async_trait]
 impl NodeLink for HostLink {
     async fn run(&self, req: pb::RunHostJobsRequest) -> Result<pb::RunHostJobsResponse, LinkError> {
         self.check()?;
-        let r = self.inner.run(req).await;
-        self.check()?;
-        r
+        self.lease.sent.store(true, Ordering::SeqCst);
+        self.answer(self.inner.run(req).await)
     }
     async fn get(&self, job_id: &str) -> Result<pb::GetHostJobResponse, LinkError> {
         self.check()?;
-        self.inner.get(job_id).await
+        self.answer(self.inner.get(job_id).await)
     }
     async fn list(
         &self,
-        req: pb::ListHostJobsRequest,
+        mut req: pb::ListHostJobsRequest,
     ) -> Result<pb::ListHostJobsResponse, LinkError> {
+        let is_lease = |r: &pb::HostJobRef| r.job_id.starts_with("lease:");
+        while self.lease.hold.load(Ordering::SeqCst) && req.release.iter().any(is_lease) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if self.lease.ignored.load(Ordering::SeqCst)
+            || self.lease.last_before_run.load(Ordering::SeqCst)
+                && self.lease.sent.load(Ordering::SeqCst)
+        {
+            req.release.retain(|r| !is_lease(r));
+        }
         self.check()?;
-        let r = self.inner.list(req).await;
-        self.check()?;
-        r
+        self.answer(self.inner.list(req).await)
     }
     async fn cancel(
         &self,
         req: pb::CancelHostJobRequest,
     ) -> Result<pb::CancelHostJobResponse, LinkError> {
         self.check()?;
-        self.inner.cancel(req).await
+        if self.deaf.load(Ordering::SeqCst) {
+            return Err(LinkError::Unreachable("the cancel was lost".into()));
+        }
+        self.answer(self.inner.cancel(req).await)
     }
     async fn host(&self) -> Result<pb::GetHostSpacesResponse, LinkError> {
         self.check()?;
-        self.inner.host().await
+        self.answer(self.inner.host().await)
     }
     async fn create_space(
         &self,
@@ -306,6 +352,11 @@ struct Sim {
     keys: HashMap<String, Arc<PoolKeys>>,
     links: HashMap<String, Arc<dyn NodeLink>>,
     off: HashMap<String, Arc<AtomicBool>>,
+    mute: HashMap<String, Arc<AtomicBool>>,
+    leases: HashMap<String, Arc<LeaseCtl>>,
+    /// Cancels to any host are lost.
+    deaf: Arc<AtomicBool>,
+    stop_ms: Arc<AtomicU64>,
     kills: HashMap<String, Arc<Mutex<CancellationToken>>>,
     hist: Hist,
 }
@@ -319,17 +370,47 @@ fn config(dir: &std::path::Path) -> Config {
     c
 }
 
+fn row(name: &str) -> NodeRow {
+    NodeRow {
+        name: name.into(),
+        via: "local".into(),
+        state: "ready".into(),
+        os: "linux".into(),
+        ..Default::default()
+    }
+}
+
+/// How many attempts the coordinator still records as maybe running.
+async fn fences(coord: &Coordinator) -> usize {
+    coord
+        .store()
+        .call(|c| store::fences(c))
+        .await
+        .unwrap()
+        .len()
+}
+
 impl Sim {
     fn new(n_hosts: usize, seed: u64) -> Self {
+        Self::with_fence(n_hosts, seed, SELF_FENCE)
+    }
+
+    fn with_fence(n_hosts: usize, seed: u64, fence: Duration) -> Self {
         let root = tempfile::tempdir().unwrap();
         let hist: Hist = Arc::default();
         let mut links = HashMap::new();
         let mut off = HashMap::new();
+        let mut mute = HashMap::new();
+        let mut leases = HashMap::new();
+        let deaf: Arc<AtomicBool> = Arc::default();
+        let stop_ms: Arc<AtomicU64> = Arc::default();
         let mut kills = HashMap::new();
         for i in 0..n_hosts {
             let name = format!("h{i}");
             let kill = Arc::new(Mutex::new(CancellationToken::new()));
             let o = Arc::new(AtomicBool::new(false));
+            let m = Arc::new(AtomicBool::new(false));
+            let lease: Arc<LeaseCtl> = Arc::default();
             let jobs = NodeJobs::open(
                 NodeConfig {
                     dir: root.path().join(&name),
@@ -348,17 +429,23 @@ impl Sim {
                     seed,
                     off: o.clone(),
                     ctl: Arc::default(),
+                    stop_ms: stop_ms.clone(),
                 }),
             )
             .unwrap();
-            jobs.set_self_fence_after(SELF_FENCE);
+            jobs.set_self_fence_after(fence);
             links.insert(
                 name.clone(),
                 Arc::new(HostLink {
                     inner: Arc::new(LocalLink::new(jobs, name.clone(), "linux")),
                     off: o.clone(),
+                    mute: m.clone(),
+                    lease: lease.clone(),
+                    deaf: deaf.clone(),
                 }) as Arc<dyn NodeLink>,
             );
+            mute.insert(name.clone(), m);
+            leases.insert(name.clone(), lease);
             off.insert(name.clone(), o);
             kills.insert(name, kill);
         }
@@ -384,6 +471,10 @@ impl Sim {
             keys,
             links,
             off,
+            mute,
+            leases,
+            deaf,
+            stop_ms,
             kills,
             hist,
         }
@@ -402,6 +493,11 @@ impl Sim {
 
     /// `who` takes the lease and goes on from the log.
     async fn take_over(&self, who: &str) -> Arc<Coordinator> {
+        self.take_over_without(who, "").await
+    }
+
+    /// [`Sim::take_over`] with host `gone` no longer listed.
+    async fn take_over_without(&self, who: &str, gone: &str) -> Arc<Coordinator> {
         self.pool.expire();
         let epoch = self.pool.acquire(who).expect("vacant");
         let dir = self.root.path().join(who);
@@ -418,16 +514,8 @@ impl Sim {
             .expect("start");
         let mut names: Vec<&String> = self.links.keys().collect();
         names.sort();
-        for name in names {
-            let _ = c
-                .add_node(NodeRow {
-                    name: name.clone(),
-                    via: "local".into(),
-                    state: "ready".into(),
-                    os: "linux".into(),
-                    ..Default::default()
-                })
-                .await;
+        for name in names.into_iter().filter(|n| *n != gone) {
+            let _ = c.add_node(row(name)).await;
         }
         c
     }
@@ -678,5 +766,345 @@ async fn gangs_survive_lost_machines_takeovers_and_failures() {
     for seed in seeds() {
         run_seed(seed).await;
         eprintln!("seed {seed}: ok");
+    }
+}
+
+/// A pool of three hosts whose gang `g` (two ranks that work `ms`) runs:
+/// the simulation, its coordinator, and the host of rank 1.
+async fn running(fence: Duration, ms: u64) -> (Sim, Arc<Coordinator>, String) {
+    running_in(Sim::with_fence(3, CALM, fence), ms).await
+}
+
+/// [`running`] in `sim`.
+async fn running_in(sim: Sim, ms: u64) -> (Sim, Arc<Coordinator>, String) {
+    sim.keys_up().await;
+    let coord = sim.take_over("a").await;
+    requests::handle(
+        &coord,
+        "submit",
+        json!({
+            "run": "g", "gang": true, "nodes": {"min": 2, "max": 2},
+            "kind": "machine", "command": ["work", ms.to_string()],
+            "cpus": 1, "memory_mb": 64, "timeout_secs": 60, "retries": 0,
+            "result_path": "out", "barrier_timeout_secs": 20,
+        }),
+        &Caller::local(),
+    )
+    .await
+    .unwrap();
+    let started = until("both ranks run", 20, || {
+        let h = sim.hist.lock().unwrap();
+        (h.exes.len() == 2).then(|| h.exes.iter().find(|e| e.rank == 1).unwrap().host.clone())
+    })
+    .await;
+    (sim, coord, started)
+}
+
+async fn until<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits for attempt 2 and checks that it started only once the member on
+/// `host` had ended. Returns when the two happened.
+async fn next_attempt_ran_alone(sim: &Sim, host: &str, secs: u64) -> (Instant, Instant) {
+    until("the next attempt starts", secs, || {
+        let h = sim.hist.lock().unwrap();
+        h.exes.iter().any(|e| e.attempt == 2).then_some(())
+    })
+    .await;
+    let h = sim.hist.lock().unwrap().clone();
+    assert!(h.doubles.is_empty(), "{:?}", h.doubles);
+    let next = h
+        .exes
+        .iter()
+        .filter(|e| e.attempt == 2)
+        .map(|e| e.start)
+        .min()
+        .unwrap();
+    let old = h
+        .exes
+        .iter()
+        .find(|e| e.attempt == 1 && e.host == host)
+        .unwrap()
+        .end
+        .expect("attempt 1 ended before attempt 2 started");
+    assert!(old <= next);
+    (old, next)
+}
+
+/// A coordinator that takes over while a host is cut off has never heard
+/// from it. It still waits for that host's own self-fence time, which the
+/// pool log carries (not the 60 s default, and not none).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_waits_for_the_self_fence_of_a_host_it_never_heard() {
+    let (sim, first, host) = running(Duration::from_secs(5), 20_000).await;
+    sim.cut(&host, true);
+    first.stop();
+    let at = Instant::now();
+    let coord = sim.take_over("b").await;
+    let row = coord
+        .store()
+        .call(|c| store::nodes(c))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|n| n.name == host)
+        .unwrap();
+    assert_eq!(row.self_fence_after_ms, 6000);
+    let (_, next) = next_attempt_ran_alone(&sim, &host, 30).await;
+    assert!(next - at >= Duration::from_secs(6), "{:?}", next - at);
+    coord.stop();
+}
+
+/// A host that comes back cancels the member it still runs, but one that is
+/// still stopping runs: its rank is not placed again until the host says it
+/// ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_comes_back_is_waited_for_until_its_member_ended() {
+    let (sim, coord, host) = running(Duration::from_secs(30), 20_000).await;
+    sim.cut(&host, true);
+    // The other rank is stopped, and the gang queued behind the fence.
+    until("the gang waits", 20, || {
+        coord
+            .gang_waiting("g")
+            .contains("must have stopped its member")
+            .then_some(())
+    })
+    .await;
+    sim.stop_ms.store(5000, Ordering::SeqCst);
+    let back = Instant::now();
+    sim.cut(&host, false);
+    until("the gang waits for the host's word", 5, || {
+        coord
+            .gang_waiting("g")
+            .contains(&format!("{host} says its member"))
+            .then_some(())
+    })
+    .await;
+    let (old, next) = next_attempt_ran_alone(&sim, &host, 30).await;
+    // Its word, not the 30 s self-fence, ended the wait.
+    assert!(old - back >= Duration::from_secs(4), "{:?}", old - back);
+    assert!(next - back < Duration::from_secs(20), "{:?}", next - back);
+    coord.stop();
+}
+
+/// A coordinator that takes over while a host that came back still stops
+/// its member finds that in the pool log, and waits for the host's word too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_waits_for_a_member_that_is_still_stopping() {
+    let (sim, first, host) = running(Duration::from_secs(4), 20_000).await;
+    sim.cut(&host, true);
+    until("the gang waits", 20, || {
+        first
+            .gang_waiting("g")
+            .contains("must have stopped its member")
+            .then_some(())
+    })
+    .await;
+    let back = Instant::now();
+    sim.stop_ms.store(8000, Ordering::SeqCst);
+    sim.cut(&host, false);
+    first.stop();
+    let coord = sim.take_over("b").await;
+    let (old, _) = next_attempt_ran_alone(&sim, &host, 30).await;
+    assert!(old - back >= Duration::from_secs(5), "{:?}", old - back);
+    coord.stop();
+}
+
+/// A host that hears every call while its answers are lost stops its member
+/// all the same: a coordinator that gets no answer renews nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_answers_do_not_keep_a_member_running() {
+    let (sim, coord, host) = running(Duration::from_secs(3), 20_000).await;
+    let at = Instant::now();
+    sim.mute[&host].store(true, Ordering::SeqCst);
+    let (old, _) = next_attempt_ran_alone(&sim, &host, 30).await;
+    assert!(old - at < Duration::from_secs(8), "{:?}", old - at);
+    coord.stop();
+}
+
+/// The same on hosts from before leases, where any feed call keeps members
+/// alive: a coordinator that gets no answer makes none, it only asks whether
+/// the host answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lost_answers_do_not_keep_a_member_running_on_a_host_without_leases() {
+    let sim = Sim::with_fence(3, CALM, Duration::from_secs(3));
+    for l in sim.leases.values() {
+        l.ignored.store(true, Ordering::SeqCst);
+    }
+    let (sim, coord, host) = running_in(sim, 20_000).await;
+    // Its feed calls keep it running there past the self-fence time.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        sim.hist
+            .lock()
+            .unwrap()
+            .exes
+            .iter()
+            .all(|e| e.end.is_none())
+    );
+    let at = Instant::now();
+    sim.mute[&host].store(true, Ordering::SeqCst);
+    let (old, _) = next_attempt_ran_alone(&sim, &host, 30).await;
+    assert!(old - at < Duration::from_secs(8), "{:?}", old - at);
+    // It is used again once its answers arrive.
+    sim.mute[&host].store(false, Ordering::SeqCst);
+    until("the host is back", 10, || {
+        let nodes = coord.nodes();
+        let n = nodes.iter().find(|n| n.name == host).unwrap();
+        (n.health == "ready").then_some(())
+    })
+    .await;
+    coord.stop();
+}
+
+/// A host that comes back after its lease lapsed is given no member before
+/// the lease is renewed there, so that every member it starts lives by it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_that_comes_back_renews_its_lease_before_it_is_given_a_member() {
+    let sim = Sim::with_fence(1, CALM, Duration::from_secs(2));
+    sim.keys_up().await;
+    let coord = sim.take_over("a").await;
+    let health = || coord.nodes()[0].health.clone();
+    until("the host is up", 10, || (health() == "ready").then_some(())).await;
+    sim.cut("h0", true);
+    until("the host is down", 10, || {
+        (health() == "down").then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    requests::handle(
+        &coord,
+        "submit",
+        json!({
+            "run": "g", "gang": true, "nodes": {"min": 1, "max": 1},
+            "kind": "machine", "command": ["work", "20000"],
+            "cpus": 1, "memory_mb": 64, "timeout_secs": 60, "retries": 0,
+            "result_path": "out",
+        }),
+        &Caller::local(),
+    )
+    .await
+    .unwrap();
+    let lease = &sim.leases["h0"];
+    lease.sent.store(false, Ordering::SeqCst);
+    lease.last_before_run.store(true, Ordering::SeqCst);
+    lease.hold.store(true, Ordering::SeqCst);
+    sim.cut("h0", false);
+    // It answers, but the call that renews its lease has not arrived.
+    until("the host is up again", 10, || {
+        (health() == "ready").then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!lease.sent.load(Ordering::SeqCst), "placed without a lease");
+    lease.hold.store(false, Ordering::SeqCst);
+    until("the member starts", 10, || {
+        (!sim.hist.lock().unwrap().exes.is_empty()).then_some(())
+    })
+    .await;
+    // It started under the lease: feed calls without one do not keep it.
+    until("the member is fenced", 10, || {
+        sim.hist.lock().unwrap().exes[0].end
+    })
+    .await;
+    coord.stop();
+}
+
+/// A host is removed while it is cut off, and another coordinator takes over
+/// before the gang was queued again: it finds the member that may still run
+/// there in the pool log, and waits for that host's self-fence time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_waits_for_a_member_on_a_removed_host() {
+    let (sim, first, host) = running(Duration::from_secs(5), 20_000).await;
+    // The other rank takes a while to stop: the gang is not queued before
+    // the takeover.
+    sim.stop_ms.store(1500, Ordering::SeqCst);
+    sim.cut(&host, true);
+    first.remove_node(&host).await.unwrap();
+    first.stop();
+    let at = Instant::now();
+    let coord = sim.take_over_without("b", &host).await;
+    assert!(!coord.has_node(&host));
+    let kept = coord.store().call(|c| store::fences(c)).await.unwrap();
+    assert!(
+        kept.iter()
+            .any(|f| f.node == host && f.departed && f.self_fence_after_ms == 6000),
+        "{kept:?}"
+    );
+    // The removed host stops its member within the time it said.
+    sim.stop_ms.store(0, Ordering::SeqCst);
+    let (_, next) = next_attempt_ran_alone(&sim, &host, 30).await;
+    assert!(next - at >= Duration::from_secs(6), "{:?}", next - at);
+    // Nothing waits for it any more: nothing is kept.
+    assert_eq!(fences(&coord).await, 0);
+    coord.stop();
+}
+
+/// A removed host that is added again renews what its members live by: from
+/// then on its word counts, not the time since it was removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_host_that_is_added_again_is_waited_for() {
+    for takeover in [false, true] {
+        let (sim, mut coord, host) = running(Duration::from_secs(3), 20_000).await;
+        sim.cut(&host, true);
+        coord.remove_node(&host).await.unwrap();
+        let removed = Instant::now();
+        // The other rank stopped; only the removed host's is waited for.
+        until("the gang waits", 5, || {
+            coord
+                .gang_waiting("g")
+                .contains("must have stopped its member")
+                .then_some(())
+        })
+        .await;
+        sim.stop_ms.store(8000, Ordering::SeqCst);
+        sim.cut(&host, false);
+        if takeover {
+            coord.stop();
+            coord = sim.take_over("b").await;
+        } else {
+            coord.add_node(row(&host)).await.unwrap();
+        }
+        let (old, _) = next_attempt_ran_alone(&sim, &host, 40).await;
+        // Past the self-fence time counted from its removal.
+        assert!(
+            old - removed >= Duration::from_secs(6),
+            "{:?}",
+            old - removed
+        );
+        assert_eq!(fences(&coord).await, 0);
+        coord.stop();
+    }
+}
+
+/// A stop that did not arrive is sent again, also by a coordinator that took
+/// over: its members do not run on until their time is up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_that_was_lost_is_sent_again() {
+    for takeover in [false, true] {
+        let (sim, mut coord, _) = running(Duration::from_secs(30), 20_000).await;
+        sim.deaf.store(true, Ordering::SeqCst);
+        coord.cancel_run("g").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let running = || {
+            let h = sim.hist.lock().unwrap();
+            h.exes.iter().filter(|e| e.end.is_none()).count()
+        };
+        assert_eq!(running(), 2);
+        if takeover {
+            coord.stop();
+            coord = sim.take_over("b").await;
+        }
+        sim.deaf.store(false, Ordering::SeqCst);
+        until("both ranks stop", 5, || (running() == 0).then_some(())).await;
+        coord.stop();
     }
 }

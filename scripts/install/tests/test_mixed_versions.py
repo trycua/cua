@@ -20,6 +20,8 @@ import threading
 import unittest
 from pathlib import Path
 
+from host_tools import fake_tool, host_tools
+
 HERE = Path(__file__).resolve().parent
 SH = HERE.parent / "install.sh"
 PS1 = HERE.parent / "install.ps1"
@@ -56,6 +58,9 @@ class MixedVersions(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         root = Path(cls.tmp.name)
         cls.release = root / "release"
+        cls.tools = host_tools(root / "tools")
+        for name in ("qemu-img", f"qemu-system-{os.uname().machine}"):
+            fake_tool(cls.tools, name)
 
         class Quiet(http.server.SimpleHTTPRequestHandler):
             def log_message(self, *args):
@@ -142,7 +147,7 @@ class MixedVersions(unittest.TestCase):
 
     def sh(self, os_name, arch, prefix, *extra):
         env = {
-            "PATH": os.environ["PATH"], "HOME": str(prefix), "CUA_HOME": str(prefix / ".cua"),
+            "PATH": str(self.tools), "HOME": str(prefix), "CUA_HOME": str(prefix / ".cua"),
             "CUA_INSTALL_OS": os_name, "CUA_INSTALL_ARCH": arch,
             "CUA_INSTALL_MANIFEST_URL": self.manifest_url, "CUA_TELEMETRY_FORBID_NETWORK": "1",
         }

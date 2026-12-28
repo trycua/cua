@@ -21,7 +21,6 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`set_config`](#set_config) | Update driver configuration. | macOS, Linux, Windows |
 | [`check_permissions`](#check_permissions) | Report TCC permission status and Secure Event Input state. | macOS, Linux, Windows |
 | [`health_report`](#health_report) | Single-call end-to-end driver diagnostics. | macOS, Linux, Windows |
-| [`check_for_update`](#check_for_update) | Check the saved stable/nightly Cua Driver channel for a release on GitHub. | macOS, Linux, Windows |
 
 Served by `cua-driver mcp`; see [MCP tools](/cua-driver/reference/mcp-tools) for every tool.
 
@@ -115,7 +114,7 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
 ## Configuration and maintenance tools
 
-Configuration, permissions, health and updates.
+Configuration, permissions and health.
 
 ### `get_config`
 
@@ -301,13 +300,3 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 | <span id="health_report--include"></span>`include` | `string[]` |  | Only run these checks (canonical names). Wins over `skip`. |
 | <span id="health_report--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="health_report--skip"></span>`skip` | `string[]` |  | Skip these checks (canonical names). Ignored when `include` is set. |
-
-### `check_for_update`
-
-Check the saved stable/nightly Cua Driver channel for a release on GitHub. Returns current and selected channels, current and latest versions, an `update_available` boolean, the install one-liner, and the release notes URL. Read-only: never installs. Pacman-owned Linux executables return package-manager guidance without checking GitHub. Mirror of `cua-driver check-update --json`.
-
-Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="check_for_update--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |

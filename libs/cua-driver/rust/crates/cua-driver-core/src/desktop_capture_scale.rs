@@ -24,7 +24,7 @@
 use crate::call::{Call, Pixels};
 use crate::element_token::SESSION_SCOPED_SNAPSHOTS;
 use crate::observations::NATIVE_WINDOW_PIXELS_ARG;
-use crate::protocol::ToolResult;
+use crate::{observations::ObservationRefusal, os_backend::Refusal};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -234,7 +234,7 @@ pub(crate) fn map_desktop_args_for_dispatch(args: &mut Value) {
 /// this reads the dispatch-time attestation stamped atomically with
 /// coordinate scaling by [`map_desktop_args_for_dispatch`]; direct calls
 /// inspect the session store.
-pub fn require_desktop_state(tool: &str, call: &Call) -> Result<(), ToolResult> {
+pub fn require_desktop_state(tool: &'static str, call: &Call) -> Result<(), Refusal> {
     if !call.desktop_frame || call.capture_id.is_some() || call.pixels == Pixels::Native {
         return Ok(());
     }
@@ -252,49 +252,30 @@ pub fn require_desktop_state(tool: &str, call: &Call) -> Result<(), ToolResult> 
     });
     match read {
         DesktopRead::Mapped => Ok(()),
-        missing => Err(missing_desktop_state_refusal(
-            tool,
-            missing == DesktopRead::SessionMissing,
-        )),
+        missing => {
+            let why = match missing {
+                DesktopRead::SessionMissing => "the call names no session",
+                _ => "this session has read no desktop screenshot",
+            };
+            let message = format!(
+                "{tool}: desktop coordinates are pixels of a desktop screenshot, and {why}. Call \
+                 get_desktop_state and take x,y from its image. {SESSION_SCOPED_SNAPSHOTS}"
+            );
+            let hint = Some(SESSION_SCOPED_SNAPSHOTS);
+            let code = "screenshot_context_missing";
+            let refusal = ObservationRefusal::capture(code, message, hint);
+            Err(refusal.because(missing.as_str()).into())
+        }
     }
-}
-
-fn missing_desktop_state_refusal(tool: &str, session_missing: bool) -> ToolResult {
-    let (reason, message) = if session_missing {
-        (
-            "session_missing",
-            format!(
-                "{tool}: desktop-scope coordinates require a get_desktop_state screenshot in a \
-                 session. Call get_desktop_state first and take x,y from the returned image. \
-                 {SESSION_SCOPED_SNAPSHOTS}"
-            ),
-        )
-    } else {
-        (
-            "desktop_never_read",
-            format!(
-                "No get_desktop_state screenshot in this session: {tool} with scope:\"desktop\" \
-                 takes coordinates from get_desktop_state (pass max_image_dimension:0 for \
-                 full-size native pixels). Call get_desktop_state first with the same session \
-                 and take x,y from that image. {SESSION_SCOPED_SNAPSHOTS}"
-            ),
-        )
-    };
-    ToolResult::error(message).with_structured(json!({
-        "code": "screenshot_context_missing",
-        "reason": reason,
-        "pid": Value::Null,
-        "window_id": Value::Null,
-        "hint": SESSION_SCOPED_SNAPSHOTS,
-    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ToolResult;
 
-    fn require_desktop_state(tool: &str, args: &Value) -> Result<(), ToolResult> {
-        super::require_desktop_state(tool, &Call::parse(args))
+    fn require_desktop_state(tool: &'static str, args: &Value) -> Result<(), ToolResult> {
+        super::require_desktop_state(tool, &Call::parse(args)).map_err(ToolResult::from)
     }
 
     use crate::authorization::PermissionMode;

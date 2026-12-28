@@ -89,35 +89,6 @@ impl Default for CursorConfig {
     }
 }
 
-impl CursorConfig {
-    /// Read this process's arguments and saved settings.
-    pub fn from_args() -> Self {
-        settings::load();
-        Self::parse(&std::env::args().skip(1).collect::<Vec<_>>())
-    }
-
-    pub fn parse(args: &[String]) -> Self {
-        let mut config = Self::default();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--no-overlay" => config.enabled = false,
-                "--cursor-reduced-motion" => {
-                    config.reduced_motion = args.next().is_some_and(|value| value == "on");
-                }
-                "--idle-hide-ms" => {
-                    let value = args.next().and_then(|value| value.parse::<f64>().ok());
-                    if let Some(ms) = value.filter(|ms| ms.is_finite() && *ms >= 0.0) {
-                        config.idle_hide_ms = ms;
-                    }
-                }
-                _ => {}
-            }
-        }
-        config
-    }
-}
-
 /// What the tools know about one session's cursor without asking the overlay,
 /// which may be off.
 #[derive(Debug, Clone, PartialEq)]
@@ -299,25 +270,6 @@ impl<F: Fn(OverlayCommand)> Drop for PressedVisualGuard<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn arguments_set_only_what_they_name() {
-        let parse = |line: &str| {
-            CursorConfig::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>())
-        };
-        assert_eq!(parse("serve --port 1"), CursorConfig::default());
-        let config = parse("--no-overlay --cursor-reduced-motion on --idle-hide-ms 0");
-        assert!(!config.enabled && config.reduced_motion);
-        assert_eq!(config.idle_hide_ms, 0.0);
-        for ignored in [
-            "--idle-hide-ms soon",
-            "--idle-hide-ms -1",
-            "--idle-hide-ms NaN",
-        ] {
-            assert_eq!(parse(ignored), CursorConfig::default(), "{ignored}");
-        }
-        assert!(!parse("--cursor-reduced-motion auto").reduced_motion);
-    }
 
     #[test]
     fn a_visual_press_releases_only_its_own_cursor() {

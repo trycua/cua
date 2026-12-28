@@ -80,7 +80,7 @@ fn main() {
     );
     let e1 = extract_text(&serde_json::from_str(r1.trim()).unwrap());
     assert!(
-        e1.contains("from_x, from_y, to_x, and to_y are all required"),
+        e1.contains("from_x/from_y/to_x/to_y are all required"),
         "Missing-coords wording wrong: {e1:?}"
     );
     println!("Missing-coords err OK");
@@ -95,14 +95,13 @@ fn main() {
     let t2 = extract_text(&serde_json::from_str(r2.trim()).unwrap());
     println!("Drag resp: {t2:?}");
     assert!(
-        t2.starts_with("✅ Posted drag to pid ")
-            && t2.contains("from window-pixel (")
-            && t2.contains("screen (")
-            && t2.contains("in 50ms / 2 steps."),
+        t2.contains("dragged to (102, 102) at (100, 100)")
+            && t2.contains("[screen (")
+            && t2.contains(&format!("of pid {pid}")),
         "Drag text format wrong: {t2:?}"
     );
 
-    println!("\n✅ PASS: drag error wording + Swift-shape text format verified");
+    println!("\n✅ PASS: drag error wording + text format verified");
 }
 
 #[cfg(not(target_os = "windows"))]

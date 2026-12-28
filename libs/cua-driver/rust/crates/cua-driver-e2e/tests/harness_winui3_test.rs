@@ -784,7 +784,7 @@ fn harness_winui3_radio_select() {
 
 /// Documents cua-driver gap: WinUI3 Slider implements
 /// `RangeValuePattern`, not `ValuePattern`. cua-driver's `set_value` tool
-/// queries `ValuePatternId` specifically (tools/set_value.rs), so it silently
+/// queries `ValuePatternId` specifically (os/value.rs), so it silently
 /// fails on RangeValuePattern-only elements. Real fix: cua-driver should
 /// try RangeValuePattern.SetValue (coercing the string to a double) when
 /// ValuePattern isn't found.
@@ -956,12 +956,6 @@ fn harness_winui3_text_drag_select() {
             "background_unavailable",
             "WinUI3 background drag was not refused: {}",
             refused.text()
-        );
-        assert_eq!(
-            refused.structured()["event_kind"],
-            "mouse_move",
-            "WinUI3 background drag refusal names the wrong event kind: {}",
-            refused.structured()
         );
         assert_eq!(
             stable_text(&state_path, "txt-selectable-selection"),

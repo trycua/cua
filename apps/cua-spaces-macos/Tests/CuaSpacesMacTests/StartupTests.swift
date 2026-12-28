@@ -289,6 +289,7 @@ import Testing
                              onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                              settingsPath: dir.appendingPathComponent("settings.json").path,
                              account: PendingAccount(gate: gate), telemetry: FixtureTelemetry(), startup: startup)
+            .withTestDeadline()
         #expect(model.identity == nil)
         // The menu says why nothing shows yet.
         #expect(model.menuBar.first?.label == "Starting Cua…")

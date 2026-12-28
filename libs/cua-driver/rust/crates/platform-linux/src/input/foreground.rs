@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! X11 foreground steps (`delivery_mode:"foreground"`) that
-//! [`crate::interaction::with_x11_foreground`] runs.
+//! [`crate::interaction::ForegroundGuard`] runs.
 //!
 //! A foreground action behaves like a user at the keyboard: activate + raise the
 //! target toplevel, wait until the window manager confirms that it is the
@@ -137,10 +137,6 @@ impl ForegroundOptions {
 pub struct ForegroundReport {
     /// The target was already active and focused; no activation was sent.
     pub already_active: bool,
-    /// Activation had to be re-sent once before the WM confirmed it.
-    pub retried_activation: bool,
-    /// Milliseconds from start until activation + focus were confirmed.
-    pub confirm_ms: u64,
     /// Focus location after the body.
     pub focus_after: FocusAfter,
     /// Toplevels of the target's process (managed windows and popup menus)
@@ -167,31 +163,6 @@ pub struct ForegroundReport {
 }
 
 impl ForegroundReport {
-    pub fn to_json(&self) -> serde_json::Value {
-        let mut v = serde_json::json!({
-            "activated": !self.already_active,
-            "retried_activation": self.retried_activation,
-            "confirm_ms": self.confirm_ms,
-            "focus_after": self.focus_after.as_str(),
-        });
-        if let Some(change) = &self.window_change {
-            v["window_change"] = serde_json::json!(change);
-        }
-        if let Some(pid) = self.menu_open {
-            v["focus_outcome"] = serde_json::json!("menu_open");
-            v["grab_held_by"] = serde_json::json!(pid);
-        }
-        if self.keyboard_grabbed {
-            v["keyboard_grab"] = serde_json::json!("unattributed");
-        }
-        v
-    }
-
-    /// [`menu_open_note`] for this report.
-    pub fn focus_note(&self) -> String {
-        menu_open_note(self.menu_open)
-    }
-
     /// Focus is proven to have stayed inside the target process after the
     /// body ran (the target toplevel itself, or a dialog/popup it owns).
     pub fn focus_kept(&self) -> bool {
@@ -210,20 +181,6 @@ impl ForegroundReport {
             && self.window_change.is_some()
             && (self.window_change_owned || self.focus_kept())
     }
-}
-
-/// A sentence for the tool's text when a foreground action left the target
-/// focused because pid `menu_open` mapped a popup during it; empty
-/// otherwise. A new popup is read as a menu: its grab is not probed.
-pub fn menu_open_note(menu_open: Option<u32>) -> String {
-    menu_open
-        .map(|pid| {
-            format!(
-                " The target was left focused because a menu is open (a new popup of pid \
-                 {pid}); giving the focus back would close it."
-            )
-        })
-        .unwrap_or_default()
 }
 
 /// One on-screen toplevel of a window set read for a before/after diff.
@@ -962,7 +919,6 @@ fn await_keyboard_readiness(
 struct ConfirmOutcome {
     confirmed: bool,
     already_active: bool,
-    retried: bool,
     elapsed: Duration,
     active_after: Window,
     focus_within: bool,
@@ -991,7 +947,6 @@ fn confirm_phase(
 ) -> Result<ConfirmOutcome> {
     let start = Instant::now();
     let prior = x.active_window().unwrap_or(0);
-    let mut retried = false;
     let ready = |already_active: bool| -> Option<String> {
         if !keyboard {
             return None;
@@ -1022,7 +977,6 @@ fn confirm_phase(
         return Ok(ConfirmOutcome {
             confirmed: true,
             already_active: true,
-            retried: false,
             elapsed: start.elapsed(),
             active_after: target,
             focus_within: true,
@@ -1042,7 +996,6 @@ fn confirm_phase(
         .wait_focus(target, retry_at, || held().then_some(()))
         .is_some();
     if !got_focus && Instant::now() < deadline {
-        retried = true;
         x.request_activation(req, target, x.active_window().unwrap_or(0), deadline)?;
         got_focus = x
             .wait_focus(target, deadline, || held().then_some(()))
@@ -1057,7 +1010,6 @@ fn confirm_phase(
     Ok(ConfirmOutcome {
         confirmed: got_focus,
         already_active: false,
-        retried,
         elapsed: start.elapsed(),
         active_after: x.active_window().unwrap_or(0),
         focus_within: x.focus_is_within(target),
@@ -1296,19 +1248,17 @@ impl Activated {
 
     /// Where focus and the target process's window set ended up once the
     /// body ran.
-    pub fn report(self, req: Request<'_>) -> ForegroundReport {
+    pub fn report(&self, req: Request<'_>) -> ForegroundReport {
         let Activated {
-            x,
+            ref x,
+            ref outcome,
+            ref windows_before,
             keyboard_grabbed,
             target,
             target_pid,
-            outcome,
-            windows_before,
-        } = self;
+        } = *self;
         let mut report = ForegroundReport {
             already_active: outcome.already_active,
-            retried_activation: outcome.retried,
-            confirm_ms: outcome.elapsed.as_millis() as u64,
             focus_after: FocusAfter::Unknown,
             window_change_owned: false,
             window_change: None,
@@ -1334,12 +1284,12 @@ impl Activated {
             Dispatch::current().report_budget(timeout, Duration::from_millis(100))
         };
         let (windows_after, window_change) = wait_for_window_change(
-            || pid_window_set(&x, target_pid),
-            &windows_before,
-            (!timeout.is_zero()).then(|| (&x, target, req.deadline(wait))),
+            || pid_window_set(x, target_pid),
+            windows_before,
+            (!timeout.is_zero()).then(|| (x, target, req.deadline(wait))),
         );
         let focus_after = post_check(
-            &x,
+            x,
             target,
             target_pid,
             &windows_after,
@@ -1531,41 +1481,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn report_json_shape() {
-        let report = ForegroundReport {
-            already_active: true,
-            retried_activation: false,
-            confirm_ms: 3,
-            focus_after: FocusAfter::SamePid,
-            window_change: Some("appeared: popup window 7 (200x300 at 1,2)".into()),
-            window_change_owned: false,
-            menu_open: None,
-            keyboard_grabbed: false,
-        };
-        let json = report.to_json();
-        assert_eq!(json["activated"], false);
-        assert_eq!(json["focus_after"], "same_pid");
-        assert_eq!(json["confirm_ms"], 3);
-        assert_eq!(
-            json["window_change"],
-            "appeared: popup window 7 (200x300 at 1,2)"
-        );
-        assert!(report.focus_kept());
-        assert!(json.get("focus_outcome").is_none());
-        assert!(report.focus_note().is_empty());
-        let menu = ForegroundReport {
-            menu_open: Some(42),
-            ..report
-        };
-        let json = menu.to_json();
-        assert_eq!(json["focus_outcome"], "menu_open");
-        assert_eq!(json["grab_held_by"], 42);
-        assert!(menu
-            .focus_note()
-            .contains("left focused because a menu is open"));
-    }
-
     fn entry(window: u64, description: &str, owned: bool) -> WindowEntry {
         WindowEntry {
             window,
@@ -1678,26 +1593,6 @@ mod tests {
         assert!(!popup(false, None, None).owned());
         assert!(!popup(false, Some(3), None).owned());
         assert!(popup(true, Some(3), Some(4)).owned());
-    }
-
-    #[test]
-    fn report_names_the_keyboard_grab() {
-        let report = ForegroundReport {
-            already_active: true,
-            retried_activation: false,
-            confirm_ms: 0,
-            focus_after: FocusAfter::Target,
-            window_change: None,
-            window_change_owned: false,
-            menu_open: None,
-            keyboard_grabbed: true,
-        };
-        assert_eq!(report.to_json()["keyboard_grab"], "unattributed");
-        let free = ForegroundReport {
-            keyboard_grabbed: false,
-            ..report
-        };
-        assert!(free.to_json().get("keyboard_grab").is_none());
     }
 
     #[test]

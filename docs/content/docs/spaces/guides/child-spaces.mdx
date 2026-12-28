@@ -109,6 +109,17 @@ The channel a Space uses answers for its own children and nothing else.
 
 - **Other Spaces.** Your other Spaces, its parent and its siblings look
   the same as a Space that does not exist.
+- **Your files.** The tools that copy files between this computer and a Space
+  (`upload`, `send_file`, `download`) are yours only. A Space writes files
+  into its children with `space_write`.
+- **Other runs.** It sees, reads and cancels only the pool runs its own tree
+  submitted. A run id you already use is refused.
+- **Its network rules.** A Space with network rules must say the kind of a job
+  it submits (`--kind container`, `vm` or `microvm`). A native `machine` job,
+  which would run outside those rules, is refused.
+- **Your cloud.** The runs it submits stay on your own computers. They never
+  go to a cloud you connected or to a computer you added there, and they don't
+  start one: with no room, they wait.
 - **Your account.** It holds no account sign-in, cloud link or key, so it
   can't share, connect clouds or reach your other computers.
 - **A copied capability.** The capability it holds works only on its own

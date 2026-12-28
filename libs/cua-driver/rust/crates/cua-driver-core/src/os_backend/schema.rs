@@ -30,10 +30,17 @@ impl Operation {
             Menu => "invoke_menu",
             SetCursor => "set_agent_cursor",
             CursorState => "get_agent_cursor_state",
+            Permissions => "check_permissions",
+            AgentDisplay => "agent_display",
+            ParallelDrag => "parallel_mouse_drag",
+            WindowReport => "debug_window_info",
         }
     }
 
     pub fn definition(self, platform: Platform) -> ToolDef {
+        if let Some(definition) = crate::engine::extra::definition(self) {
+            return definition;
+        }
         let name = self.name();
         if matches!(self, SetFrame | Menu | SetCursor | CursorState) {
             let contract = cua_driver_contract::tool_contract(name).expect("desktop contract");
@@ -51,10 +58,13 @@ impl Operation {
             name: name.into(),
             description: self.description(platform).into(),
             input_schema: self.input_schema(platform),
-            read_only: matches!(self, ListApps | ListWindows | Desktop | Window),
+            read_only: matches!(self, ListApps | ListWindows | Desktop | Window)
+                || (self == Permissions && platform != Macos),
             destructive: matches!(self, Click | PressKey | TypeText | Drag | SetValue | Kill),
-            idempotent: matches!(self, Hover | ListApps | ListWindows | Activate | Kill)
-                || (platform != Linux && matches!(self, Launch | SetValue)),
+            idempotent: matches!(
+                self,
+                Hover | ListApps | ListWindows | Activate | Kill | Permissions
+            ) || (platform != Linux && matches!(self, Launch | SetValue)),
             open_world: matches!(
                 self,
                 Click | PressKey | TypeText | Scroll | Drag | SetValue | Launch
@@ -202,13 +212,13 @@ impl Operation {
                     popup option by title or value (case-insensitive). Unknown values list options. A native menu \
                     may briefly open. Covered background popups use closed type-select with readback and may \
                     activate the app internally while the user keeps keyboard focus. If unavailable, \
-                    background_unavailable reports popup_menu_would_raise_window and type_select. Check \
-                    user_disturbance for focus or stacking changes.\n\nFor a Calc cell the Name Box receives the \
+                    background_unavailable has the reason popup_menu_would_raise_window. A note names any focus \
+                    or stacking change that was put back.\n\nFor a Calc cell the Name Box receives the \
                     address, then the cell receives one entry and Return. Empty clears it. Tabs and returns are \
-                    refused. Check cell_value. On the Name Box itself, the value navigates to a cell.\n\nFor a \
+                    refused. A note says when the cell reads something else. On the Name Box itself, the value navigates to a cell.\n\nFor a \
                     Finder file name cell pass the full name including extension. Renaming uses scripting and disk \
                     readback and may prompt for Automation consent. With --no-automation-prompts missing consent \
-                    returns automation_consent_required. Get Info's Name field returns file_name_needs_rename.",
+                    returns permission_denied. Get Info's Name field returns set_value_unavailable.",
             },
             Window => match platform {
                 Linux => "Read a window's AT-SPI tree and screenshot. Compare both. For row [N] use element_token \
@@ -233,13 +243,12 @@ impl Operation {
                 Macos => "Read a window's AX tree and screenshot. Cross-check virtualized rows against the image. Prefer \
                     element_token `<snapshot_id>:N` for row [N]. A new tree replaces this session's tokens for that \
                     window. Use `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results \
-                    are partial.\n\nFor window_id_not_found with stale_pid_alive=false refresh both IDs via \
-                    list_windows. window_owner_pid_mismatch gives owner_pid (Open/Save panels may have another \
-                    owner). For ax_window_unresolved or ax_app_launching retry the read. A popup's ax_host_window_id \
+                    are partial.\n\nFor window_not_found or window_pid_mismatch refresh both IDs via list_windows (Open/Save panels \
+                    may have another owner). For ax_window_unresolved or ax_app_launching retry the read. A popup's ax_host_window_id \
                     identifies its tree. Closed menus expose only titles. Use invoke_menu for a known path.\n\nFor \
                     app_unresponsive wait and read again. For screen_locked wake and unlock the Mac first. \
-                    Foreground input would reach the lock screen. px_frame_mismatch and px_capture_unavailable omit \
-                    the image but leave AX data valid.",
+                    Foreground input would reach the lock screen. capture_unavailable omits \
+                    the image but leaves AX data valid.",
             },
             Desktop => match platform {
                 Linux => "Capture the full display in the desktop action coordinate frame. Use the returned PNG directly \
@@ -310,20 +319,14 @@ impl Operation {
                     multiple calls, such as an RDP or Windows App session, or when repeated action-scoped activation \
                     prevents the remote surface from accepting input. \n\nImplementation uses the \
                     `AttachThreadInput` trick to bypass Windows' foreground-lock when the daemon is not at UIAccess \
-                    integrity. Returns structured `{previous_fg_hwnd, now_fg_hwnd}` so callers can later restore. \
+                    integrity. Returns `previous_window_id` and `front_window_id` so callers can later restore. \
                     Windows only; macOS / Linux return an error pointing at platform-native alternatives.",
                 Macos => "Persistently activate an app and leave it in the foreground. Most input does not need this; use \
                     it only for a focus-proxy surface that must remain foreground across interactions. With \
                     window_id, success means the exact ordinary macOS window was independently verified as the \
                     frontmost process's focused window and the front window of that process on the display it sits \
-                    on. `exact_window_effect.frontmost_ordinary` additionally reports whether it is first in the \
-                    global WindowServer layer-0 order; another application (an always-raised utility window, another \
-                    display's front window) can hold that spot without the requested window losing keyboard focus, \
-                    so it is reported and not required. `exact_window_effect.unobstructed` is false when another \
-                    ordinary (layer-0) window lies over part of the target, and `observed.occluding_window` names \
-                    the frontmost one. It may intercept desktop pointer input at a covered point, even after a \
-                    verified activation. Request acceptance alone is reported as a partial result, never as \
-                    activation. This DOES steal foreground and does NOT restore the previously frontmost \
+                    on. Another app's window can still lie over part of it. Request \
+                    acceptance alone is never reported as activation. This DOES steal foreground and does NOT restore the previously frontmost \
                     application.",
             },
             ListApps => match platform {
@@ -365,8 +368,7 @@ impl Operation {
                     system-frontmost app? (implies running)\n- launch_path: filesystem path to the `.app` bundle, \
                     when known. Pass this as `name` to `launch_app` to start the app cold.\n- kind: `\"desktop\"` \
                     for `.app` bundles on macOS.\n- last_used: RFC3339 timestamp from the bundle's filesystem mtime, \
-                    when readable.\n\nOptional fields (bundle_id, launch_path, kind, last_used) are omitted when \
-                    unknown, never null.\n\nStandalone running entries include only apps with \
+                    when readable.\n\nFields that are unknown (bundle_id, launch_path, kind, last_used) are null.\n\nStandalone running entries include only apps with \
                     NSApplicationActivationPolicyRegular — background helpers and system UI agents are filtered out. \
                     Installed apps resolve their running/pid state against all live processes by bundle identifier, \
                     so an installed app whose process runs as an accessory (LSUIElement / menu-bar apps, e.g. Cua \
@@ -428,10 +430,7 @@ impl Operation {
                     --args.\n\nReturns the launched app's pid, bundle_id, name, and a `windows` array (same shape as \
                     `list_windows`) so callers can skip an extra round-trip before `get_window_state(pid, \
                     window_id)`. `launch_state` distinguishes whether the request was sent, the process is running, \
-                    and a window is ready. When the focus-steal belt-and-braces demotion check ran (target pid ≠ \
-                    prior frontmost), the response also includes `self_activation_suppressed: bool` — true if focus \
-                    stayed with the prior frontmost, false if the launched app held focus despite the re-demote \
-                    attempt.",
+                    and a window is ready. A note says so when the app came to the front by itself and stayed there.",
             },
             Kill => match platform {
                 Linux => "Force-terminate a process by pid (kill -9 equivalent on Linux). Use as escalation when the \
@@ -447,7 +446,38 @@ impl Operation {
                     click-the-X on Windows) failed to make the process exit. Unsaved state is lost — prefer the \
                     cooperative path first.",
             },
-            Menu | SetFrame | SetCursor | CursorState => unreachable!("defined by contract"),
+            Permissions => match platform {
+                Linux => "Check required permissions for cua-driver-rs on Linux.",
+                Windows => "Report the answering process's Windows integrity level, UIA/PostMessage \
+            availability, and `source` attribution (standalone `driver-daemon` vs direct or \
+            embedded `host`, with `pid`, `parent_pid`, `session_id`, and `executable`). Bare \
+            `cua-driver mcp` in an interactive session owns a direct runtime that inherits its \
+            launcher's token, while `cua-driver call` and `cua-driver mcp --socket` execute in \
+            the `cua-driver serve` daemon.",
+                Macos => "Report TCC permission status and Secure Event Input state. Read-only by default. \
+            Only a trusted setup route can request Accessibility and Screen Recording.\n\n\
+            Returns: `accessibility`, `accessibility_scope` (`all_apps`, `per_app`, or `none`; \
+            distinguishes macOS 27.3+ per-app \"Choose Apps\" access from all-applications trust), \
+            `screen_recording` and optional `input_monitoring` \
+            (TCC preflights; Input Monitoring is not used for sending input and is never requested), \
+            `secure_event_input_enabled` (session-wide; null if unknown; true means macOS hides \
+            key presses from event listeners, and the driver still sends keys), \
+            `screen_recording_capturable` (a live ScreenCaptureKit \
+            probe when `prompt` is true; null on read-only calls), \
+            `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, \
+            `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured \
+            timeout/probe failure when applicable), `direct_capture_verification` (validated \
+            source, UTC time, and bundle identity from an explicit grant probe), and `source` \
+            (which TCC identity the \
+            booleans reflect: the CuaDriver daemon vs the launching terminal/IDE). \
+            macOS attributes grants to the responsible process, so a standalone call \
+            from a terminal reports the terminal's grants, not the driver's. The \
+            prompt-capable ScreenCaptureKit probe never runs when `prompt` is false. \
+            Pass `probe_direct_capture:false` with `prompt:true` to register/request only \
+            the two required TCC grants before separately explaining Tahoe's direct-capture \
+            consent.",
+            },
+            _ => unreachable!("defined elsewhere"),
         }
     }
 
@@ -977,8 +1007,24 @@ impl Operation {
             Kill => json!({
                 "pid": {"type": "integer", "description": "PID of the process to terminate."},
             }),
-
-            Menu | SetFrame | SetCursor | CursorState => unreachable!("defined by contract"),
+            Permissions => match platform {
+                Macos => json!({
+                    "prompt": {
+                        "type": "boolean",
+                        "description": "Raise the system permission prompts for missing grants. Default false; only a trusted host setup route may set true.",
+                        "default": false,
+                    },
+                    "probe_direct_capture": {
+                        "type": "boolean",
+                        "description": "When prompting and Screen Recording is granted, also run the live ScreenCaptureKit probe that may raise Tahoe's direct-capture consent. Default true. Set false for a staged Accessibility/Screen Recording request.",
+                    },
+                }),
+                _ => json!({"prompt": {"type": "boolean", "description": format!(
+                    "Accepted and ignored: {} has no permission prompts, so the call only reports state.",
+                    if platform == Linux { "Linux" } else { "Windows" }
+                )}}),
+            },
+            _ => unreachable!("defined elsewhere"),
         };
         match platform {
             Linux => {
@@ -1169,12 +1215,64 @@ fn every_platform_advertises_the_same_screenshot_encoding_options() {
                 properties["screenshot_quality"],
                 screenshot_quality_schema()
             );
+            // T3 Code feature-detects the preview mode from this property.
             assert_eq!(properties["display_only"]["type"], "boolean");
+            assert_eq!(schema["additionalProperties"], false);
             assert!(properties["screenshot_out_file"]["description"]
                 .as_str()
                 .unwrap()
                 .contains("JPEG with screenshot_format"));
         }
+    }
+}
+
+#[test]
+fn window_reads_advertise_their_tree_and_image_controls() {
+    for platform in [Linux, Windows, Macos] {
+        let schema = Window.definition(platform).input_schema;
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.contains(&json!("pid")));
+        assert_eq!(required.contains(&json!("window_id")), platform != Linux);
+        let properties = &schema["properties"];
+        assert_eq!(
+            properties["tree_format"]["enum"],
+            json!(["markdown", "elements", "both"])
+        );
+        for name in [
+            "include_accessibility_tree",
+            "since",
+            "verbose",
+            "full_output",
+        ] {
+            assert!(properties[name].is_object(), "{platform:?} {name}");
+        }
+        // Zero asks for the native resolution.
+        assert_eq!(properties["max_image_dimension"]["minimum"], 0);
+        let timeout = &properties["capture_timeout_ms"];
+        assert_eq!(timeout.is_object(), platform == Macos);
+        if platform == Macos {
+            let bounds = ["type", "minimum", "maximum", "default"].map(|key| &timeout[key]);
+            assert_eq!(json!(bounds), json!(["integer", 500, 30_000, 5_000]));
+        }
+    }
+}
+
+#[test]
+fn a_click_advertises_its_capture_and_delivery_modes() {
+    for platform in [Linux, Windows, Macos] {
+        let schema = Click.definition(platform).input_schema;
+        let capture = &schema["properties"]["capture_id"];
+        assert_eq!(capture["type"], "string");
+        if platform == Windows {
+            assert_eq!(capture["minLength"], 1);
+        }
+        let mode = &schema["properties"]["delivery_mode"];
+        assert_eq!(mode["enum"], json!(["background", "foreground"]));
+        // The others name their default in the description only.
+        assert_eq!(mode["default"] == "background", platform == Linux);
+        // Lasting activation is not a way to deliver one click.
+        let description = mode["description"].as_str().unwrap();
+        assert!(!description.contains("bring_to_front"), "{platform:?}");
     }
 }
 
@@ -1193,8 +1291,11 @@ fn desktop_schema_matches_the_typed_contract_fields() {
         <cua_driver_contract::GetDesktopStateInput as cua_driver_contract::ToolInput>::input_schema(
         );
     for platform in [Linux, Windows, Macos] {
-        let live = Desktop.definition(platform).input_schema;
-        assert_eq!(fields(&live), fields(&contract), "{platform:?}");
+        let live = Desktop.definition(platform);
+        let accepted = fields(&live.input_schema);
+        assert_eq!(accepted, fields(&contract), "{platform:?}");
+        assert!(!accepted.contains("pid") && !accepted.contains("window_id"));
+        assert!(live.read_only && !live.destructive && !live.idempotent && !live.open_world);
     }
 }
 

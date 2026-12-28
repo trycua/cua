@@ -109,12 +109,18 @@ fn launch_unknown_app_is_bounded_and_keeps_mcp_session_responsive() {
         "unknown app should fail: {:?}",
         launch.raw
     );
-    let error = launch.text().to_ascii_lowercase();
+    let refusal = launch.structured();
+    let (code, reason) = (refusal["code"].as_str(), refusal["reason"].as_str());
     assert!(
-        error.contains("not found") || error.contains("lookup") && error.contains("unavailable"),
-        "expected an explicit not-found or lookup-unavailable error, got: {}",
-        launch.text()
+        matches!(
+            (code, reason),
+            (Some("operation_failed"), Some("app_not_installed"))
+                | (Some("facility_unavailable"), Some("app_lookup_unavailable"))
+        ),
+        "expected a missing app or an unavailable lookup, got: {:?}",
+        launch.raw
     );
+    assert!(launch.text().contains(&missing_name), "{}", launch.text());
 
     let follow_up_started = std::time::Instant::now();
     let windows = driver.call("list_windows", serde_json::json!({}));

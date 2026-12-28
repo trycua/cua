@@ -89,8 +89,16 @@ This works for a computer in your office or a small server you rent from any
 provider. You can do it over ssh, with no screen.
 
 Before you start, make sure the computer can run Linux Spaces. They run in
-containers, so **install Docker first**. Spaces on a Linux box are Linux
-Spaces. A Mac or Windows Space needs a Mac or a Windows computer.
+containers, so **install Docker first**.
+
+Linux hosts run Linux Spaces by default. A Linux x64 host with QEMU and KVM
+(`/dev/kvm`) can also run Windows Spaces as virtual machines: after installing
+Cua, run `cua runtime setup qemu` and check the QEMU rows below. To start an
+x64 Windows Space on a remote Linux or cloud host from a Mac, turn on the
+`windows-kvm` [experiment](/spaces/guides/experiments) first; otherwise the
+Mac blocks the image before placement. The same experiment turns on nested KVM
+on supported AWS instance types when Cua provisions a host in your AWS
+account. A macOS Space still needs a Mac.
 
 1. Connect to the computer with ssh.
 2. Install Cua Spaces without questions:
@@ -135,8 +143,9 @@ fix.
 | `passt` | QEMU Spaces (virtual machines) get their network from `pasta`, which is in the `passt` package. | `sudo apt-get install passt`. `cua runtime setup qemu` installs it for you when `sudo` needs no password. |
 | Permission for `pasta`'s user namespace | Ubuntu 24.04 sets `kernel.apparmor_restrict_unprivileged_userns=1`, which blocks programs without an AppArmor profile that grants `userns`. `cua runtime doctor` runs `pasta` once to check and names this when it is blocked. | Add an AppArmor profile that grants `userns` to `/usr/bin/pasta`, or `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` and keep that line in `/etc/sysctl.d/`. Setup cannot change it for you. |
 
-Container Spaces need only Docker. `passt` and the namespace permission matter
-for QEMU Spaces.
+Container Spaces need only Docker. `passt`, the namespace permission and read
+and write access to `/dev/kvm` matter for QEMU Spaces, including Windows
+Spaces.
 
 Setup shows its options for a direct connection (`--direct ip:port`) under
 `cua help advanced`.
@@ -159,8 +168,9 @@ else hosts. Create the VM yourself, in your account, then add it by hand.
 </Callout>
 
 1. Create a VM in your cloud account. Ubuntu 24.04 is a safe choice. Give it
-   enough disk and memory for the Spaces you plan to run. Allow ssh from your
-   own address only.
+   enough disk and memory for the Spaces you plan to run. For Windows Spaces,
+   pick a Linux x64 machine type with nested virtualization or bare metal so
+   `/dev/kvm` is available. Allow ssh from your own address only.
 2. Connect with ssh and install Docker.
 3. Follow the steps in [A Linux box or VPS](#a-linux-box-or-vps): install, then
    `cua host setup --remote`.

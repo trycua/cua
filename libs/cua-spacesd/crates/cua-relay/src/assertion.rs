@@ -81,6 +81,11 @@ pub struct AssertionClaims {
     /// also limits a phone's calls itself. Additive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dcls: Option<String>,
+    /// When the user last signed in interactively (Unix seconds), as the
+    /// identity provider's verified token says ([`crate::oidc::Identity`]);
+    /// absent when it did not. Refreshing a session keeps it. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_time: Option<u64>,
 }
 
 /// The `role` of a thread grant: an account the machine is not shared with
@@ -638,6 +643,7 @@ mod tests {
             space_role: None,
             dev: None,
             dcls: None,
+            auth_time: None,
         }
     }
 
@@ -665,6 +671,43 @@ mod tests {
             trusted.verify(&key.sign(&c), "machine-01").unwrap().teams,
             ["team-a"]
         );
+    }
+
+    #[test]
+    fn auth_time_claim_is_additive() {
+        // Absent (a relay that predates it, a token without it) or null: none.
+        let mut v = serde_json::to_value(claims("machine-01", 60)).unwrap();
+        assert!(v.get("auth_time").is_none(), "none is not serialized");
+        let parsed: AssertionClaims = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(parsed.auth_time, None);
+        v["auth_time"] = serde_json::Value::Null;
+        let parsed: AssertionClaims = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(parsed.auth_time, None);
+        // No relay signs anything but Unix seconds.
+        for odd in [
+            serde_json::json!("1700000000"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            v["auth_time"] = odd.clone();
+            assert!(
+                serde_json::from_value::<AssertionClaims>(v.clone()).is_err(),
+                "{odd}"
+            );
+        }
+        let key = RelayKey::generate();
+        let trusted = TrustedKeys::default();
+        trusted
+            .set_from_header(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.jwks().to_string()),
+            )
+            .unwrap();
+        let mut c = claims("machine-01", 60);
+        for at in [None, Some(1_700_000_000)] {
+            c.auth_time = at;
+            let verified = trusted.verify(&key.sign(&c), "machine-01").unwrap();
+            assert_eq!(verified.auth_time, at);
+        }
     }
 
     #[test]

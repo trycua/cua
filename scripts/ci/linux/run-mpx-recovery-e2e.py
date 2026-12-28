@@ -73,7 +73,7 @@ def main():
         (root / name).write_text(json.dumps(value, indent=2) + "\n")
 
     def raw(endpoint, tool, params, image=None, text_result=False):
-        argv = [driver, "--socket", endpoint, "call", tool, json.dumps(params)]
+        argv = [driver, "call", "--socket", endpoint, tool, json.dumps(params)]
         if image:
             argv += ["--screenshot-out-file", str(image)]
         result = subprocess.run(argv, capture_output=True, text=True, timeout=25)
@@ -110,7 +110,7 @@ def main():
         raise AssertionError("daemon startup timed out")
 
     def stop(process, endpoint):
-        result = subprocess.run([driver, "--socket", endpoint, "stop"],
+        result = subprocess.run([driver, "stop", "--socket", endpoint],
                                 capture_output=True, text=True, timeout=20)
         assert result.returncode == 0, result.stderr
         process.wait(timeout=20)
@@ -159,7 +159,7 @@ def main():
         before = len(events("scroll"))
         log = (root / (label + "-action.log")).open("w")
         handles.append(log)
-        actor = subprocess.Popen([driver, "--socket", endpoint, "call", "scroll",
+        actor = subprocess.Popen([driver, "call", "--socket", endpoint, "scroll",
                                   json.dumps(dict(target, direction="down", amount=50, x=350, y=250))],
                                  stdout=log, stderr=log)
         actors.append(actor)

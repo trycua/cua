@@ -654,20 +654,7 @@ impl NodeLink for LocalLink {
         &self,
         req: pb::ListHostJobsRequest,
     ) -> Result<pb::ListHostJobsResponse, LinkError> {
-        let wait = Duration::from_millis(u64::from(req.wait_ms));
-        self.jobs.release(self.owner.as_deref(), &req.release);
-        Ok(match &self.owner {
-            Some(o) => {
-                self.jobs
-                    .list_for(o, req.after_seq, req.limit, wait, !req.without_output)
-                    .await
-            }
-            None => {
-                self.jobs
-                    .list(req.after_seq, req.limit, wait, !req.without_output)
-                    .await
-            }
-        })
+        Ok(self.jobs.feed(self.owner.as_deref(), &req).await)
     }
 
     async fn cancel(
@@ -769,17 +756,8 @@ impl pb::host_jobs_service_server::HostJobsService for JobsService {
         &self,
         req: tonic::Request<pb::ListHostJobsRequest>,
     ) -> Result<tonic::Response<pb::ListHostJobsResponse>, tonic::Status> {
-        let r = req.into_inner();
-        self.0.release(None, &r.release);
         Ok(tonic::Response::new(
-            self.0
-                .list(
-                    r.after_seq,
-                    r.limit,
-                    Duration::from_millis(u64::from(r.wait_ms)),
-                    !r.without_output,
-                )
-                .await,
+            self.0.feed(None, &req.into_inner()).await,
         ))
     }
 

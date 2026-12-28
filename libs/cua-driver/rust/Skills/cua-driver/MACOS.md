@@ -99,8 +99,8 @@ before menu lookup and again before dispatch. While a sheet is open (an Open,
 Save or attach panel) the sheet is focused and the window under it stays main:
 pass the sheet's own `window_id`, since a call aimed at the window under it is
 refused. When the window cannot be confirmed the call is refused with
-`window_not_key`, and the refusal names the app's key window, when it can be read, as
-`key_window_id`. Retry an app-wide command (View, Window, Help) in the
+`background_unavailable`, reason `window_not_key`, and the refusal names the app's
+key window when it can be read. Retry an app-wide command (View, Window, Help) in the
 background bound to that window; use the foreground only for a command about
 the requested window's own document. The tool does not silently change
 documents to satisfy this check. An enabled item is pressed without opening its
@@ -114,7 +114,7 @@ One exception: a Save (the ⌘S item) of a document window that stays disabled i
 saved through the app's scripting interface instead, still in the background,
 and the result says so; TextEdit disables Save whenever it is behind the user's
 window.
-A Save is verified on disk. A scripted save that was sent but did not confirm (the app still reports unsaved changes, answered something unexpected, or its modified flag could not be read afterwards), or that timed out after 30 s and may have reached the app, returns `save_indeterminate` with `effect: "indeterminate"`: read the document's state (the window's edited mark or the file on disk) before saving again, and do not resend the save in the foreground blindly. A timeout for an app macOS had not yet asked Automation consent for, whose consent is still pending or was declined, sent nothing and is refused with `background_unavailable`. A background `press_key` whose combo is a
+A Save is verified on disk. A scripted save that was sent but did not confirm (the app still reports unsaved changes, answered something unexpected, or its modified flag could not be read afterwards), or that timed out after 30 s and may have reached the app, fails with `effect: "unknown"`, reason `save_unconfirmed` or `automation_timeout`: read the document's state (the window's edited mark or the file on disk) before saving again, and do not resend the save in the foreground blindly. A timeout for an app macOS had not yet asked Automation consent for, whose consent is still pending or was declined, sent nothing and is refused with `background_unavailable`. A background `press_key` whose combo is a
 menu item's key equivalent (⌘S, ⌘W, ⌘C, ...) in a native app takes the same route, because
 background key events never reach an app's menus; no keys are sent. A combo
 aimed at an open sheet is the exception: an Open or Save panel gets it as keys
@@ -132,7 +132,8 @@ enable this protection, and the flag is serve-only. Only explicitly granted
 Automation targets may receive scripting actions: background Save (including
 hotkeys), Finder rename, browser Apple Events JavaScript and browser quit for
 JavaScript setup, and Safari select updates. Ungranted or unknown consent
-refuses immediately with `automation_consent_required`, naming the app and
+refuses immediately with `permission_denied`, reason
+`automation_consent_required`, naming the app and
 System Settings > Privacy & Security > Automation; no scripting action or
 keyboard fallback is sent. Grant consent with the user's authorization before
 retrying. This does not suppress Accessibility/Screen Recording onboarding or
@@ -324,9 +325,7 @@ browser-profile consent, or any other app's prompts.
 Install or update only when the user asked for it or approved it.
 
 ```bash
-cua-driver check-update       # read-only
-cua-driver update --apply     # installs the latest release
-# No driver yet (no administrator access needed):
+# Installs or updates to the latest release (no administrator access needed):
 /bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
 ```
 
@@ -578,7 +577,7 @@ the one exception, and only on these terms:
 
 Approvals persist across signed updates, because the signature's designated
 requirement names only the bundle id `com.trycua.driver` and the Developer ID
-Team ID. `cua-driver update --apply` keeps them. A local or ad-hoc build has a
+Team ID. The installer keeps them. A local or ad-hoc build has a
 different identity and asks again.
 
 Do not run `tccutil reset` unless the user asks you to. If Cua Driver reports a
@@ -642,14 +641,15 @@ window that another app's window covers:
 
 - A web `<select>` in Chrome or an Electron app: `set_value` types the
   option's text into the closed control and the menu never opens. A
-  `click` on it is refused (`select_menu_would_raise_window`).
+  `click` on it is refused with `background_unavailable`, reason
+  `select_menu_would_raise_window`.
 - A web menu button (`<button aria-haspopup="menu">`) is also an
   `AXPopUpButton`, but the page draws its menu and no window rises: `click`
   it, or `press_key` down, up, space or return on it, as usual.
 - A native popup button (`AXPopUpButton`): AppKit lists its items only
   while the menu is open. `set_value` chooses the item by typing its title
   into the closed popup (AppKit type-select) when the app takes it, and
-  reads the popup back (`popup_route: "type_select"`). AppKit applies
+  reads the popup back. AppKit applies
   type-select only in an app it counts as active, which a background app
   usually is not, so for the length of the typing the driver makes it
   count itself active with AppKit's own activation event, sent to that app
@@ -657,8 +657,8 @@ window that another app's window covers:
   window moves. When the app still does not take it (or showing it active
   would put one of its panels on screen), `set_value` is refused with
   `background_unavailable`, reason `popup_menu_would_raise_window`, and
-  nothing changes; `type_select` says why and the refusal gives the
-  current value. left and right clicks on the popup, and `press_key`
+  nothing changes; the refusal says why the typing did not choose it and
+  gives the current value. left and right clicks on the popup, and `press_key`
   of up, down, space or return on it, would open the menu and are refused
   the same way.
 - A menu button (a SwiftUI `Menu`, `AXMenuButton`): it has no `set_value`
@@ -681,8 +681,8 @@ If the user agrees to the window coming forward, call `bring_to_front`
 for it first; the menu then opens normally. A menu that is already open,
 or a window that already sits above every other app's window, is used as
 before. If an app still raises its window or activates itself during
-`set_value`, Cua Driver puts the user's window back and the result says so
-in `user_disturbance`.
+`set_value`, Cua Driver puts the user's window back and the result text
+says so.
 
 ### Apps that activate themselves
 
@@ -788,7 +788,7 @@ and drop, moving a file) drops in the background too. AppKit ends a session
 that window-routed events started soon after it starts, dropping at the last
 dragged point, so the driver moves straight to the drop point once the drag
 image shows and holds it there until the session ends. The result then says
-`drag_session: true`. If the session is still open when the hold runs out,
+that a drag-and-drop session ended at the drop point. If the session is still open when the hold runs out,
 no drop landed and the result is `background_unavailable` with
 `reason: "drag_and_drop_session"`. Then look for a non-drag route (Move
 Up/Down, a menu or context-menu command, a shortcut, cut and paste), and
@@ -890,15 +890,15 @@ There is no backgrounded path that reaches these apps today.
 
 Some apps accept an accessibility value write and ignore it. `set_value`
 re-reads the value, and when it has not moved it fails with
-`code:"write_not_applied"` and `effect:"not_applied"`, so a `run_steps`
-batch stops there.
+`operation_failed`, reason `write_not_applied`, and `effect:"none"`, so a
+`run_steps` batch stops there.
 
 LibreOffice Calc cells ignore the write too, so `set_value` on a Calc cell
 does not write AXValue. It goes to the cell through the Name Box with keys
 posted to the window (Cmd+Shift+F5, the address, Return), types the value
 and Return, and reads the cell back, with LibreOffice left in the
-background. An empty value clears the cell. The result has `path:"keys"`,
-the `cell` address and `cell_value`, what the cell reads after the write.
+background. An empty value clears the cell. The result text names the cell
+and what it reads after the write.
 When Calc changes the entry (AutoCorrect capitalising a word, a number or
 date format, a formula's result) the result is `unverifiable`. `set_value` on the Name Box (the combo box named after the
 current cell) takes a cell address and goes there. One call fills one
@@ -966,8 +966,8 @@ on a best-effort basis.
 It refuses missing, duplicate, disabled, or non-actionable segments and never
 falls back to pixels.
 When a path fails after the tool already opened a menu, it cancels that menu
-and the refusal says whether any menu window it opened is still on screen. If
-the refusal says the menu may still be open, press `escape` on the window
+and warns when the menu may still be open. If
+it does, press `escape` on the window
 before other input.
 
 A `get_window_state` read lists only the menu bar's titles and says
@@ -1019,10 +1019,10 @@ and unbound embedded webviews remain native surfaces. Inspect them with
 | macOS system-alert beep on `press_key` with no visible change | Target window is minimized; Return / Space / Tab commits don't establish real renderer focus on minimized windows | AX-click a clickable equivalent (Go button, Submit button, checkbox) instead of pressing the key; see "Keyboard commits on minimized windows" under the Browser section                                                             |
 | `Accessibility permission not granted`                        | TCC not granted                                                                                                   | Stop. Follow [Install and approve permissions](#install-and-approve-permissions): approve it yourself only when the owner authorized that for this task, otherwise tell the user to grant it in System Settings                       |
 | `Screen Recording permission not granted`                     | TCC not granted for capture                                                                                       | Screenshots and pixel actions are unavailable. If the task is AX-completable, use `get_window_state({include_screenshot:false})` and `element_token` actions; otherwise stop and ask the user to run `cua-driver permissions grant` (see [Install and approve permissions](#install-and-approve-permissions)) |
-| `AX action failed: ... returned -25200` (or -25205, -25206)   | The app may have acted anyway: some AppKit controls return these after a press they performed                     | Re-read with `get_window_state` before retrying; a second press on a checkbox toggles it back. A radio button or checkbox whose AXValue settles on the pressed state is reported as performed, naming the error                     |
-| `automation_consent_required` | With `serve --no-automation-prompts`, Automation consent is not explicitly granted for the named app; no scripting action was sent | With the user's authorization, grant access in System Settings > Privacy & Security > Automation |
-| `set_value refused (file_name_needs_rename)`                  | A file's name in Finder's Get Info window (AXIdentifier `Name`): an AXValue write changes only the field          | `set_value` the full new name on the file's name cell in a Finder window that lists it (renamed through Finder in the background and read back from disk) |
-| `Background input refused (no_focused_text_input)`           | Untargeted background `type_text` while the window's focused element is not a text input or an editing surface (spreadsheet grid, document canvas: `AXLayoutArea`, `AXScrollArea`, `AXTable`, `AXCell`, `AXGroup`; not in Finder/Dock); keys would drive the view (Finder type-to-select) | pass the field's `element_token`, or `x,y` to pixel-focus it first; to rename a Finder file, `set_value` its name cell |
+| `AXUIElementPerformAction(...) returned -25200` (or -25205, -25206) | The app may have acted anyway: some AppKit controls return these after a press they performed                     | Re-read with `get_window_state` before retrying; a second press on a checkbox toggles it back. A radio button or checkbox whose AXValue settles on the pressed state is reported as performed, naming the error                     |
+| `permission_denied`, reason `automation_consent_required` | With `serve --no-automation-prompts`, Automation consent is not explicitly granted for the named app; no scripting action was sent | With the user's authorization, grant access in System Settings > Privacy & Security > Automation |
+| `set_value_unavailable`, reason `file_name_needs_rename`      | A file's name in Finder's Get Info window (AXIdentifier `Name`): an AXValue write changes only the field          | `set_value` the full new name on the file's name cell in a Finder window that lists it (renamed through Finder in the background and read back from disk) |
+| `background_unavailable`, reason `no_focused_text_input`     | Untargeted background `type_text` while the window's focused element is not a text input or an editing surface (spreadsheet grid, document canvas: `AXLayoutArea`, `AXScrollArea`, `AXTable`, `AXCell`, `AXGroup`; not in Finder/Dock); keys would drive the view (Finder type-to-select) | pass the field's `element_token`, or `x,y` to pixel-focus it first; to rename a Finder file, `set_value` its name cell |
 
 ## Example end-to-end task (macOS)
 
@@ -1044,7 +1044,7 @@ above (`invoke_menu` with a path such as `["Go", "Downloads"]`).
 
 ### LibreOffice, Numbers and other editors in the background
 
-With `window_id`, `type_text` and `press_key` post keys to that exact window: the driver makes it the app's key window through in-app key-window records (no raise, no activation, real pointer untouched), confirms that the app's focused window and focused element are in that window, posts, and hands key back. This also covers another window or dialog of the app holding focus, and a LibreOffice that was never activated. When the switch cannot be confirmed the call is refused with `window_not_key` and no key is sent. A second window of the same app (Find & Replace, another document) is no longer `same_pid_keyboard_ambiguity`. When the menu route of a command key returns `background_unavailable` (the item is disabled while the app is in the background), the combo falls through to key events in that window only in LibreOffice, whose VCL handles its shortcuts from key events, or when it is aimed at an open sheet; in any other native app (Numbers, TextEdit) `press_key` with modifiers refuses it with `background_unavailable` and no key sent, with an escalation to `delivery_mode:"foreground"`. The exception is Save: a disabled Save of a file-backed document is saved in the background through its scripting interface when the driver may send the app Apple Events: Automation already granted, or, unless the daemon runs with `--no-automation-prompts`, allowed by the user at macOS's consent prompt within 30 s. Recipe: pass `window_id` on every call; go to the cell with Name Box navigation (`type_text` `A1\n`), type with `\n` and `\t`, read the cell back; run commands (Paste Special, Format, Save) with `invoke_menu({pid, window_id, path})` rather than clicking the menu bar. A `background_unavailable` refusal here means use `get_window_state` and act by element, not stop. Calc lists only the visible cells, so an address outside the view is a `not_found`: click the Name Box (the combo box named after the current cell), type the address and `\n`, then type the value. A sheet tab is an `AXRadioButton` without actions: switch with `press_key` `ctrl+pagedown` or `invoke_menu`. A `window_not_key` refusal now names the window that holds focus (Tip of the Day, Confirmation, Delete Contents): answer that dialog with its own `window_id`, then retry.
+With `window_id`, `type_text` and `press_key` post keys to that exact window: the driver makes it the app's key window through in-app key-window records (no raise, no activation, real pointer untouched), confirms that the app's focused window and focused element are in that window, posts, and hands key back. This also covers another window or dialog of the app holding focus, and a LibreOffice that was never activated. When the switch cannot be confirmed the call is refused with `background_unavailable`, reason `window_not_key`, and no key is sent. A second window of the same app (Find & Replace, another document) is no longer `same_pid_keyboard_ambiguity`. When the menu route of a command key returns `background_unavailable` (the item is disabled while the app is in the background), the combo falls through to key events in that window only in LibreOffice, whose VCL handles its shortcuts from key events, or when it is aimed at an open sheet; in any other native app (Numbers, TextEdit) `press_key` with modifiers refuses it with `background_unavailable` and no key sent, with an escalation to `delivery_mode:"foreground"`. The exception is Save: a disabled Save of a file-backed document is saved in the background through its scripting interface when the driver may send the app Apple Events: Automation already granted, or, unless the daemon runs with `--no-automation-prompts`, allowed by the user at macOS's consent prompt within 30 s. Recipe: pass `window_id` on every call; go to the cell with Name Box navigation (`type_text` `A1\n`), type with `\n` and `\t`, read the cell back; run commands (Paste Special, Format, Save) with `invoke_menu({pid, window_id, path})` rather than clicking the menu bar. A `background_unavailable` refusal here means use `get_window_state` and act by element, not stop. Calc lists only the visible cells, so an address outside the view is a `not_found`: click the Name Box (the combo box named after the current cell), type the address and `\n`, then type the value. A sheet tab is an `AXRadioButton` without actions: switch with `press_key` `ctrl+pagedown` or `invoke_menu`. A refusal with that reason names the window that holds focus (Tip of the Day, Confirmation, Delete Contents): answer that dialog with its own `window_id`, then retry.
 
 ### Preview: export before resizing
 

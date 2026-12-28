@@ -1,5 +1,68 @@
 # Changelog
 
+## [0.25.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.2...cua-spacesd-v0.25.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server:** reject revoked stops and unpublishes after turn ([#10739](https://github.com/trycua/cua/issues/10739)) ([be2acfd](https://github.com/trycua/cua/commit/be2acfd52b8b2482f57e3a40210ed7a51d11a346))
+* **cua-spacesd-teleport:** track Firefox login and localStorage items per delivery for lossless wipe ([#10729](https://github.com/trycua/cua/issues/10729)) ([3dfdfdb](https://github.com/trycua/cua/commit/3dfdfdba6a798c637dc8b1d3bbd2d10784a7dd7d))
+* **cua-spaces:** enforce live fail-closed Space network rules on manual hotspots ([#10737](https://github.com/trycua/cua/issues/10737)) ([95e8b6c](https://github.com/trycua/cua/commit/95e8b6c0a5ae9fb9f2ec7913a27208615521715d))
+
+## [0.25.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.1...cua-spacesd-v0.25.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** block post-erasure and mid-erasure HTTP/WS access and state resurrection ([#10703](https://github.com/trycua/cua/issues/10703)) ([718176c](https://github.com/trycua/cua/commit/718176c9a1db94417dd53b164aed631c2048a51b))
+* **cua-relay:** use causal sequence stamps for revocation ordering and add auth_time and structured device error codes ([#10723](https://github.com/trycua/cua/issues/10723)) ([708e58a](https://github.com/trycua/cua/commit/708e58af96572795f7f7c6cf935f978593f48bab))
+* **cua-spacesd:** close share slots on session revocation and serialize async tunnel listener teardown ([#10714](https://github.com/trycua/cua/issues/10714)) ([75b9b8c](https://github.com/trycua/cua/commit/75b9b8ce8235233accb3d6faaa17f30af757607b))
+* **cua-spacesd:** prevent Move overwrite data loss with atomic swap and safe cross-device relocation ([#10711](https://github.com/trycua/cua/issues/10711)) ([6da94fa](https://github.com/trycua/cua/commit/6da94fa0398e814132a2eadbdb5943f855389fba))
+
+## [0.25.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.0...cua-spacesd-v0.25.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** settle mesh joins and revocations under one lock order ([#10675](https://github.com/trycua/cua/issues/10675)) ([05f2442](https://github.com/trycua/cua/commit/05f24421a12a26740a33c149d9f28dfd07eb7e9d))
+
+## [0.25.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.8...cua-spacesd-v0.25.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628))
+
+### Features
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628)) ([116adc6](https://github.com/trycua/cua/commit/116adc68e7d2311299e45740f2650f03cc4b0697))
+
+
+### Bug Fixes
+
+* **cua-vmm:** trust the host's proxy CA in the built-in Linux runtime ([#10643](https://github.com/trycua/cua/issues/10643)) ([d948d03](https://github.com/trycua/cua/commit/d948d03a665329ce911ead95da6e54da49d037de)), closes [#7964](https://github.com/trycua/cua/issues/7964)
+
+## [0.24.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.7...cua-spacesd-v0.24.8) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** settle machine joins under the machines lock ([#10647](https://github.com/trycua/cua/issues/10647)) ([54f8370](https://github.com/trycua/cua/commit/54f83700fc0e8e8c7310160ea0585b3c6cd81239))
+
+## [0.24.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.6...cua-spacesd-v0.24.7) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-relay:** bind TCP share listeners before returning 201 and use OS ports in tests ([#10640](https://github.com/trycua/cua/issues/10640)) ([e6116e5](https://github.com/trycua/cua/commit/e6116e5853dc3bb9bc670c06e80856a8519e301f)), closes [#6564](https://github.com/trycua/cua/issues/6564)
+
+## [0.24.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.5...cua-spacesd-v0.24.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces:** list agent runs without starting a process ([#10605](https://github.com/trycua/cua/issues/10605)) ([ce8d0dc](https://github.com/trycua/cua/commit/ce8d0dc4dcf1454bd52b59fdef205e8c38a8a8e2)), closes [#10341](https://github.com/trycua/cua/issues/10341)
+
 ## [0.24.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.24.4...cua-spacesd-v0.24.5) (2026-12-27)
 
 

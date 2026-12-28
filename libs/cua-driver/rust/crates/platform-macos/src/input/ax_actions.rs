@@ -4,6 +4,8 @@
 //! AX action dispatch — the preferred click/interaction path for indexed elements.
 
 use crate::ax::bindings::*;
+use crate::events::{AxSignal, AxWait};
+use cua_driver_core::os_backend::{Refusal, RefusalCode};
 
 const MAX_SELECTION_ANCESTORS: usize = 8;
 
@@ -104,31 +106,15 @@ pub fn capture_nearest_container_selection(element_ptr: usize) -> Option<Selecti
     }
 }
 
-/// The live `AXEnabled` read said the target is disabled, so nothing was sent.
-/// Tools turn this into a structured `element_disabled` refusal.
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "refusing {action}: the target reports AXEnabled=false, so the app would ignore it. \
-     Nothing was sent. Snapshot again and act once the element reports enabled"
-)]
-pub struct ElementDisabled {
-    pub action: String,
-}
-
-impl ElementDisabled {
-    pub const CODE: &'static str = "element_disabled";
-}
-
 fn ensure_ax_enabled_if(
     enabled: Option<bool>,
     action: &str,
     ignores_disabled: impl FnOnce() -> bool,
 ) -> anyhow::Result<()> {
     if enabled == Some(false) && !ignores_disabled() {
-        return Err(ElementDisabled {
-            action: action.to_owned(),
-        }
-        .into());
+        let detail =
+            format!("the target reports AXEnabled=false, so the app would ignore {action}");
+        return Err(Refusal::new(RefusalCode::ElementDisabled, detail).into());
     }
     Ok(())
 }
@@ -240,15 +226,15 @@ pub fn ensure_ax_action_enabled(element_ptr: usize, action: &str) -> anyhow::Res
 /// How long a read made right after a foreground activation waits for a
 /// control that reports disabled to become enabled.
 const ACTIVATION_ENABLE_SETTLE: std::time::Duration = std::time::Duration::from_millis(750);
-const ACTIVATION_ENABLE_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// Like [`ensure_ax_action_enabled`], for a read made right after a foreground
-/// activation. The window reports focus before the app has handled its
+/// activation of `pid`. The window reports focus before the app has handled its
 /// activation, so a control that is enabled only while the app is active can
-/// still read `AXEnabled=false` for a moment. Re-read until it reports enabled
-/// or the settle window ends, then refuse. A control that stays disabled costs
+/// still read `AXEnabled=false` for a moment. Re-read on the app's activation
+/// and focus notices, and now and then without one, until it reports enabled or the settle window ends, then refuse. A control that stays disabled costs
 /// one settle window before the refusal.
 pub fn ensure_ax_action_enabled_after_activation(
+    pid: i32,
     element_ptr: usize,
     action: &str,
 ) -> anyhow::Result<()> {
@@ -256,7 +242,15 @@ pub fn ensure_ax_action_enabled_after_activation(
     let mut role_checked = false;
     let mut is_link = false;
     let mut in_web_content: Option<bool> = None;
-    cua_driver_core::pacing::poll_until(ACTIVATION_ENABLE_SETTLE, ACTIVATION_ENABLE_POLL, || {
+    let wait = AxWait::arm(
+        pid,
+        &[
+            AxSignal::Activated,
+            AxSignal::KeyWindow,
+            AxSignal::FocusedElement,
+        ],
+    );
+    wait.until(ACTIVATION_ENABLE_SETTLE, |_| {
         if unsafe { copy_bool_attr(element, "AXEnabled") } != Some(false) {
             return Some(());
         }
@@ -342,29 +336,30 @@ pub fn element_has_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
         || unsafe { copy_bool_attr(element_ptr as AXUIElementRef, "AXFocused") } == Some(true)
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error(
-    "the addressed element did not acquire keyboard focus; no key was dispatched. Click the field \
-     by element_token first, then retry"
-)]
-pub struct KeyFocusUnconfirmed;
+fn focus_unconfirmed() -> Refusal {
+    let detail = "the element did not take the keyboard focus, so click it first";
+    Refusal::new(RefusalCode::OperationFailed, detail).reason("target_focus_unconfirmed")
+}
 
 /// Focus `target` and confirm it holds keyboard focus before `dispatch` runs.
-/// A target whose focus is not confirmed within 200ms fails with
-/// [`KeyFocusUnconfirmed`] and nothing is dispatched; `None` dispatches as is.
+/// Nothing is dispatched to a target whose focus is not confirmed within
+/// 200 ms; `None` dispatches as is.
 pub fn with_confirmed_key_focus<T>(
+    pid: i32,
     target: Option<usize>,
     mut focus: impl FnMut(usize) -> anyhow::Result<()>,
     mut is_focused: impl FnMut(usize) -> bool,
     dispatch: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     if let Some(target) = target {
-        let ms = std::time::Duration::from_millis;
-        cua_driver_core::pacing::poll_until(ms(200), ms(10), || match focus(target) {
-            Ok(()) => is_focused(target).then_some(Ok(())),
-            Err(error) => Some(Err(error)),
-        })
-        .unwrap_or_else(|| Err(KeyFocusUnconfirmed.into()))?;
+        AxWait::arm(pid, &[AxSignal::FocusedElement])
+            .until(std::time::Duration::from_millis(200), |_| {
+                match focus(target) {
+                    Ok(()) => is_focused(target).then_some(Ok(())),
+                    Err(error) => Some(Err(error)),
+                }
+            })
+            .unwrap_or_else(|| Err(focus_unconfirmed().into()))?;
     }
     dispatch()
 }
@@ -391,15 +386,11 @@ mod tests {
     #[test]
     fn disabled_elements_are_refused_before_dispatch() {
         let error = ensure_ax_enabled(Some(false), "AXPick").unwrap_err();
-        let disabled = error
-            .downcast_ref::<ElementDisabled>()
-            .expect("a disabled target is a typed refusal");
-        assert_eq!(disabled.action, "AXPick");
-        let message = error.to_string();
-        assert!(message.contains("AXEnabled=false"));
+        let refusal = Refusal::from(error);
+        assert!(refusal.is(RefusalCode::ElementDisabled));
+        assert!(refusal.to_string().contains("AXPick"));
         // A foreground retry does not enable a disabled control.
-        assert!(!message.contains("foreground"));
-        assert!(!message.contains("bring_to_front"));
+        assert_eq!(refusal.fault().unwrap().escalation, None);
     }
 
     #[test]

@@ -325,11 +325,11 @@ Effect: destructive, idempotent. Platforms: macOS, Linux, Windows.
 
 Replace a token's value. Native non-secure single-line fields receive a typed replacement and end editing. Other fields use AXValue, which web inputs may ignore. Check `committed` for committed, not_committed or unproven. A committed edit does not prove a disk save.
 
-Choose a popup option by title or value (case-insensitive). Unknown values list options. A native menu may briefly open. Covered background popups use closed type-select with readback and may activate the app internally while the user keeps keyboard focus. If unavailable, background_unavailable reports popup_menu_would_raise_window and type_select. Check user_disturbance for focus or stacking changes.
+Choose a popup option by title or value (case-insensitive). Unknown values list options. A native menu may briefly open. Covered background popups use closed type-select with readback and may activate the app internally while the user keeps keyboard focus. If unavailable, background_unavailable has the reason popup_menu_would_raise_window. A note names any focus or stacking change that was put back.
 
-For a Calc cell the Name Box receives the address, then the cell receives one entry and Return. Empty clears it. Tabs and returns are refused. Check cell_value. On the Name Box itself, the value navigates to a cell.
+For a Calc cell the Name Box receives the address, then the cell receives one entry and Return. Empty clears it. Tabs and returns are refused. A note says when the cell reads something else. On the Name Box itself, the value navigates to a cell.
 
-For a Finder file name cell pass the full name including extension. Renaming uses scripting and disk readback and may prompt for Automation consent. With --no-automation-prompts missing consent returns automation_consent_required. Get Info's Name field returns file_name_needs_rename.
+For a Finder file name cell pass the full name including extension. Renaming uses scripting and disk readback and may prompt for Automation consent. With --no-automation-prompts missing consent returns permission_denied. Get Info's Name field returns set_value_unavailable.
 
 **macOS parameters**
 

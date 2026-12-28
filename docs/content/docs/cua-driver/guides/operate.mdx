@@ -205,51 +205,58 @@ variable unset on a Mac someone is using.
 
 ## Update
 
-```bash test="cli-shape" id="cua-driver-check-update"
-cua-driver check-update
-cua-driver update --apply
+Run the installer again. It installs the newest release of your channel and
+keeps your settings:
+
+<Tabs items={['macOS and Linux', 'Windows']}>
+  <Tab value="macOS and Linux">
+
+```bash skip="host-install"
+/bin/bash -c "$(curl -fsSL https://cua.ai/driver/install.sh)"
 ```
 
-`check-update` only checks (`--json` for scripts, `--no-cache` to skip the
-1-hour cache). The `check_for_update` MCP tool runs the same check. If the
-lookup fails, `error` gives the reason, and `latest_version` keeps the last
-cached answer when there is one.
-`update --apply` runs the canonical installer. On macOS it reloads the active
-LaunchAgent above with its saved arguments and environment. An unloaded job
-stays unloaded. For other setups, restart the daemon with your usual start
-command, keeping any mode flags and environment settings.
+  </Tab>
+  <Tab value="Windows">
 
-The check reads the version the installer itself would install, so it agrees
-with `curl -fsSL https://cua.ai/driver/install.sh | bash`, and it does not spend
-GitHub's REST API quota for stable releases. When GitHub's API does answer with
-a rate limit (nightly lookups and fallbacks), the message says so and shows when
-the limit resets; set `GITHUB_TOKEN` or `GH_TOKEN` to use your own quota.
-
-```bash test="cli-shape" id="cua-driver-update-2"
-if cua-driver check-update --json | jq -e '.update_available' > /dev/null; then
-  cua-driver update --apply
-fi
+```powershell skip="host-install"
+irm https://cua.ai/driver/install.ps1 | iex
 ```
 
-`mcp`, `serve`, and `doctor` print a banner when a newer release exists. Turn
-the check off for one run with `CUA_DRIVER_RS_UPDATE_CHECK=false`, or always:
+  </Tab>
+</Tabs>
 
-```bash test="cli-shape" id="cua-driver-config-set"
-cua-driver config set update_check_enabled false
-```
+On macOS the installer reloads the active LaunchAgent above with its saved
+arguments and environment. An unloaded job stays unloaded. For other setups,
+restart the daemon with your usual start command, keeping any mode flags and
+environment settings. `cua-driver --version` prints the installed version, and
+[GitHub Releases](https://github.com/trycua/cua/releases) lists the newest one.
 
-If pacman owns the executable, update with `sudo pacman -Syu`; Driver's own
-update and channel commands refuse with pacman guidance (builds with
-[#3636](https://github.com/trycua/cua/pull/3636)).
+If pacman owns the executable, update with `sudo pacman -Syu`. The Cua Driver
+inside Cua Spaces for Mac updates with the app: use **Cua Spaces > Check for
+Updates…**. The Cua Driver inside the `cua-driver` Python package updates with
+`python -m pip install --upgrade cua-driver`. If you also use the standalone
+installer, the copy that comes first on your `PATH` is the one that runs.
 
-The Cua Driver inside Cua Spaces for Mac updates with the app. Its update and
-channel commands refuse and point to **Cua Spaces > Check for Updates…**, so a
-second standalone driver is never installed beside it.
+### Before updating to 0.88
 
-The Cua Driver inside the `cua-driver` Python package updates with pip:
-`python -m pip install --upgrade cua-driver`. Its update and channel commands
-refuse and print that command. If you also use the standalone installer, the copy
-that comes first on your `PATH` is the one that runs.
+The command line is smaller, and its options are stricter. Restart the daemon
+after updating: clients and daemons from before 0.79 no longer connect to newer
+ones.
+
+1. **Options follow the command.** Write `cua-driver mcp --socket <path>`, not
+   `cua-driver --socket <path> mcp`. Check hand-written MCP configurations.
+2. **`connect`, `mcp-config` and `skills` were removed.** Use
+   [`cua connect setup --cua-driver`](/cua-driver/guides/connect-your-agent).
+   The installer no longer connects agents.
+3. **`update`, `check-update` and `channel` were removed**, with the
+   `check_for_update` tool. Run the installer again, with `--channel` to change
+   channels.
+4. **`manifest`, `test`, `diagnose`, `doctor --fix` and `telemetry inspect`
+   were removed.** `doctor` runs the checks, and
+   `dump-docs` prints the command line and tools as JSON.
+5. **Cua Driver serves MCP over stdio only.** `CUA_DRIVER_RS_MCP_HTTP_PORT`,
+   `CUA_DRIVER_RS_MCP_HTTP_TOKEN`, `CUA_DRIVER_MCP_ENVELOPES` and
+   `CUA_DRIVER_ENVELOPE_HTTP_PORT` do nothing.
 
 ### Before updating to 0.35
 
@@ -342,10 +349,9 @@ the SDK and the daemon together: a mismatched pair refuses to connect.
    whose element is gone now fails with `stale_element_token` instead of being
    matched to a similar row. Tool names must be exact (`press_key`, not
    `press`).
-3. **`cua-driver test` and `cua-driver diagnose` run `doctor`.** They no longer
-   type into TextEdit or print signing and permission-database details. On
-   macOS, `cua-driver permissions status` reports the Accessibility and Screen
-   Recording grants.
+3. **`cua-driver test` and `cua-driver diagnose` run `doctor`.** 0.88 removes
+   both names. On macOS, `cua-driver permissions status` reports the
+   Accessibility and Screen Recording grants.
 
 The packed `computer` tool still accepts a control's name and `expect`.
 
@@ -397,14 +403,8 @@ its tokens or pixels.
 
 Stable is the default. Nightlies are immutable builds of `main`.
 
-```bash test="cli-shape" id="cua-driver-channel-set-nightly"
-cua-driver channel status
-cua-driver channel set nightly
-cua-driver update --apply
-```
-
-`channel set` only saves the preference; `update --apply` installs. Fresh
-installs can choose the channel directly:
+Choose the channel when you run the installer. It is saved, so later runs keep
+it; `--channel stable` switches back.
 
 <Tabs items={['macOS and Linux', 'Windows']}>
   <Tab value="macOS and Linux">
@@ -460,8 +460,7 @@ irm https://cua.ai/driver/install.ps1 | iex
   </Tab>
 </Tabs>
 
-`cua-driver update --apply` runs the same installer, so keep the variable set
-for updates too.
+Keep the variable set when you run the installer again to update.
 
 ## Personalize the cursor
 
@@ -548,23 +547,22 @@ endpoint, on by default. The installer shows a notice before the first event.
 ```bash test="cli-shape" id="cua-driver-telemetry-status"
 cua-driver telemetry status --json
 cua-driver telemetry disable
-cua-driver telemetry inspect cua_driver_mcp_tool_completed --json
 cua-driver telemetry reset-id
 ```
 
 `CUA_DRIVER_RS_TELEMETRY_ENABLED=false` overrides the saved setting for one
 process. The switches every Cua program shares also turn it off:
 `DO_NOT_TRACK=1`, `CUA_TELEMETRY=0` and `cua telemetry off` (see
-[Telemetry and privacy](/cua-sdk/concepts/telemetry)). `inspect` builds an event locally without sending it; `reset-id`
+[Telemetry and privacy](/cua-sdk/concepts/telemetry)). `reset-id`
 creates a new installation ID. The uninstaller keeps your ID and preferences
 by default. To delete them and any local history files saved by older releases,
 pass `--purge` on Linux or macOS. On Windows, set
 `$env:CUA_DRIVER_RS_UNINSTALL_PURGE = '1'` before running the uninstaller.
 
-Events carry the product version, OS family and major version, architecture,
-transport, built-in tool names (any other tool is `other`), and bucketed
-durations and outcomes. GeoIP lookup is disabled on every event. Never collected: prompts, tool arguments or
-results, typed text, screenshots, accessibility trees, window titles, app
-names, file paths, URLs, or error messages. The update check is separate and
-not controlled by this setting. See the
-[privacy policy](https://cua.ai/privacy-policy).
+Usage is counted on your computer and sent as one summary a day. Two more events
+record a new installation and a new release. Events carry the product version, OS
+family and major version, architecture, transport, command and built-in tool names
+(any other tool is `other`), the kind of MCP client, and how many calls failed.
+GeoIP lookup is disabled on every event. Never collected: prompts, tool arguments or results, typed text,
+screenshots, accessibility trees, window titles, app names, file paths, URLs, or
+error messages. See the [privacy policy](https://cua.ai/privacy-policy).

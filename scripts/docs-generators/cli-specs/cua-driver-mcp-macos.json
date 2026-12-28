@@ -1,7 +1,7 @@
 {
  "tools": [
   {
-   "description": "List macOS apps — both currently running and installed-but-not-running — with per-app state flags:\n\n- running: is a process for this app live? (pid is 0 when false)\n- active: is it the system-frontmost app? (implies running)\n- launch_path: filesystem path to the `.app` bundle, when known. Pass this as `name` to `launch_app` to start the app cold.\n- kind: `\"desktop\"` for `.app` bundles on macOS.\n- last_used: RFC3339 timestamp from the bundle's filesystem mtime, when readable.\n\nOptional fields (bundle_id, launch_path, kind, last_used) are omitted when unknown, never null.\n\nStandalone running entries include only apps with NSApplicationActivationPolicyRegular — background helpers and system UI agents are filtered out. Installed apps resolve their running/pid state against all live processes by bundle identifier, so an installed app whose process runs as an accessory (LSUIElement / menu-bar apps, e.g. Cua Driver itself) still reports its live pid. Installed apps come from scanning /Applications, /Applications/Utilities, ~/Applications, /System/Applications, and /System/Applications/Utilities.\n\nUse this for \"is X installed?\" as well as \"is X running?\"; the list includes every installed app. To get an open app's pid and window_id, call list_windows({app: \"Name\"}) instead, which also gives per-window state (on-screen, on-current-Space, minimized, window titles). For just opening an app — running or not — call launch_app({bundle_id: ...}) directly; list_apps is not a prerequisite.",
+   "description": "List macOS apps — both currently running and installed-but-not-running — with per-app state flags:\n\n- running: is a process for this app live? (pid is 0 when false)\n- active: is it the system-frontmost app? (implies running)\n- launch_path: filesystem path to the `.app` bundle, when known. Pass this as `name` to `launch_app` to start the app cold.\n- kind: `\"desktop\"` for `.app` bundles on macOS.\n- last_used: RFC3339 timestamp from the bundle's filesystem mtime, when readable.\n\nFields that are unknown (bundle_id, launch_path, kind, last_used) are null.\n\nStandalone running entries include only apps with NSApplicationActivationPolicyRegular — background helpers and system UI agents are filtered out. Installed apps resolve their running/pid state against all live processes by bundle identifier, so an installed app whose process runs as an accessory (LSUIElement / menu-bar apps, e.g. Cua Driver itself) still reports its live pid. Installed apps come from scanning /Applications, /Applications/Utilities, ~/Applications, /System/Applications, and /System/Applications/Utilities.\n\nUse this for \"is X installed?\" as well as \"is X running?\"; the list includes every installed app. To get an open app's pid and window_id, call list_windows({app: \"Name\"}) instead, which also gives per-window state (on-screen, on-current-Space, minimized, window titles). For just opening an app — running or not — call launch_app({bundle_id: ...}) directly; list_apps is not a prerequisite.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -47,7 +47,7 @@
    "read_only": true
   },
   {
-   "description": "Read a window's AX tree and screenshot. Cross-check virtualized rows against the image. Prefer element_token `<snapshot_id>:N` for row [N]. A new tree replaces this session's tokens for that window. Use `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are partial.\n\nFor window_id_not_found with stale_pid_alive=false refresh both IDs via list_windows. window_owner_pid_mismatch gives owner_pid (Open/Save panels may have another owner). For ax_window_unresolved or ax_app_launching retry the read. A popup's ax_host_window_id identifies its tree. Closed menus expose only titles. Use invoke_menu for a known path.\n\nFor app_unresponsive wait and read again. For screen_locked wake and unlock the Mac first. Foreground input would reach the lock screen. px_frame_mismatch and px_capture_unavailable omit the image but leave AX data valid.",
+   "description": "Read a window's AX tree and screenshot. Cross-check virtualized rows against the image. Prefer element_token `<snapshot_id>:N` for row [N]. A new tree replaces this session's tokens for that window. Use `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are partial.\n\nFor window_not_found or window_pid_mismatch refresh both IDs via list_windows (Open/Save panels may have another owner). For ax_window_unresolved or ax_app_launching retry the read. A popup's ax_host_window_id identifies its tree. Closed menus expose only titles. Use invoke_menu for a known path.\n\nFor app_unresponsive wait and read again. For screen_locked wake and unlock the Mac first. Foreground input would reach the lock screen. capture_unavailable omits the image but leaves AX data valid.",
    "destructive": false,
    "idempotent": false,
    "input_schema": {
@@ -55,7 +55,7 @@
     "properties": {
      "capture_timeout_ms": {
       "default": 5000,
-      "description": "Unified screenshot capture deadline in ms covering every capture backend (default 5000, allowed 500-30000). On expiry the accessibility tree is returned without an image (screenshot_error.code \"px_capture_unavailable\", capture_timed_out: true).",
+      "description": "Unified screenshot capture deadline in ms covering every capture backend (default 5000, allowed 500-30000). On expiry the accessibility tree is returned without an image (screenshot_error.code \"capture_unavailable\", capture_timed_out: true).",
       "maximum": 30000,
       "minimum": 500,
       "type": "integer"
@@ -160,7 +160,7 @@
    "read_only": true
   },
   {
-   "description": "Launch a macOS app in the background — the target does NOT come to the foreground.\n\nProvide either `bundle_id` (preferred — unambiguous, e.g. `com.apple.calculator`) or `name` (e.g. \"Calculator\", or the absolute `.app` path from `list_apps` `launch_path`). If both are given, bundle_id wins.\n\nOptional `urls` are handed to the app as open targets — for Finder, pass a folder path to open a backgrounded Finder window there.\n\nBrowser DevTools setup belongs to `browser_prepare`, which can prove that a separate isolated profile is driver-owned before enabling CDP.\n\nOptional `webkit_inspector_port`: opens a WebKit inspector server on the specified port (sets WEBKIT_INSPECTOR_SERVER=127.0.0.1:N + TAURI_WEBVIEW_AUTOMATION=1). Use this for Tauri/WebKit-based apps.\n\nOptional `creates_new_application_instance`: when true, forces a new app instance even if one is already running (passes -n to open). Reach for this when another agent or session may drive the SAME app concurrently — it returns a fresh pid + window so each session acts on its own isolated window instead of clobbering one shared instance. Without it, single-instance apps (Calculator, many utilities) hand every caller the same window, so two sessions fight over it.\n\nOptional `additional_arguments`: extra argv strings appended after --args.\n\nReturns the launched app's pid, bundle_id, name, and a `windows` array (same shape as `list_windows`) so callers can skip an extra round-trip before `get_window_state(pid, window_id)`. `launch_state` distinguishes whether the request was sent, the process is running, and a window is ready. When the focus-steal belt-and-braces demotion check ran (target pid ≠ prior frontmost), the response also includes `self_activation_suppressed: bool` — true if focus stayed with the prior frontmost, false if the launched app held focus despite the re-demote attempt.",
+   "description": "Launch a macOS app in the background — the target does NOT come to the foreground.\n\nProvide either `bundle_id` (preferred — unambiguous, e.g. `com.apple.calculator`) or `name` (e.g. \"Calculator\", or the absolute `.app` path from `list_apps` `launch_path`). If both are given, bundle_id wins.\n\nOptional `urls` are handed to the app as open targets — for Finder, pass a folder path to open a backgrounded Finder window there.\n\nBrowser DevTools setup belongs to `browser_prepare`, which can prove that a separate isolated profile is driver-owned before enabling CDP.\n\nOptional `webkit_inspector_port`: opens a WebKit inspector server on the specified port (sets WEBKIT_INSPECTOR_SERVER=127.0.0.1:N + TAURI_WEBVIEW_AUTOMATION=1). Use this for Tauri/WebKit-based apps.\n\nOptional `creates_new_application_instance`: when true, forces a new app instance even if one is already running (passes -n to open). Reach for this when another agent or session may drive the SAME app concurrently — it returns a fresh pid + window so each session acts on its own isolated window instead of clobbering one shared instance. Without it, single-instance apps (Calculator, many utilities) hand every caller the same window, so two sessions fight over it.\n\nOptional `additional_arguments`: extra argv strings appended after --args.\n\nReturns the launched app's pid, bundle_id, name, and a `windows` array (same shape as `list_windows`) so callers can skip an extra round-trip before `get_window_state(pid, window_id)`. `launch_state` distinguishes whether the request was sent, the process is running, and a window is ready. A note says so when the app came to the front by itself and stayed there.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -276,7 +276,7 @@
    "read_only": false
   },
   {
-   "description": "Persistently activate an app and leave it in the foreground. Most input does not need this; use it only for a focus-proxy surface that must remain foreground across interactions. With window_id, success means the exact ordinary macOS window was independently verified as the frontmost process's focused window and the front window of that process on the display it sits on. `exact_window_effect.frontmost_ordinary` additionally reports whether it is first in the global WindowServer layer-0 order; another application (an always-raised utility window, another display's front window) can hold that spot without the requested window losing keyboard focus, so it is reported and not required. `exact_window_effect.unobstructed` is false when another ordinary (layer-0) window lies over part of the target, and `observed.occluding_window` names the frontmost one. It may intercept desktop pointer input at a covered point, even after a verified activation. Request acceptance alone is reported as a partial result, never as activation. This DOES steal foreground and does NOT restore the previously frontmost application.",
+   "description": "Persistently activate an app and leave it in the foreground. Most input does not need this; use it only for a focus-proxy surface that must remain foreground across interactions. With window_id, success means the exact ordinary macOS window was independently verified as the frontmost process's focused window and the front window of that process on the display it sits on. Another app's window can still lie over part of it. Request acceptance alone is never reported as activation. This DOES steal foreground and does NOT restore the previously frontmost application.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -1087,7 +1087,7 @@
    "read_only": false
   },
   {
-   "description": "Replace a token's value. Native non-secure single-line fields receive a typed replacement and end editing. Other fields use AXValue, which web inputs may ignore. Check `committed` for committed, not_committed or unproven. A committed edit does not prove a disk save.\n\nChoose a popup option by title or value (case-insensitive). Unknown values list options. A native menu may briefly open. Covered background popups use closed type-select with readback and may activate the app internally while the user keeps keyboard focus. If unavailable, background_unavailable reports popup_menu_would_raise_window and type_select. Check user_disturbance for focus or stacking changes.\n\nFor a Calc cell the Name Box receives the address, then the cell receives one entry and Return. Empty clears it. Tabs and returns are refused. Check cell_value. On the Name Box itself, the value navigates to a cell.\n\nFor a Finder file name cell pass the full name including extension. Renaming uses scripting and disk readback and may prompt for Automation consent. With --no-automation-prompts missing consent returns automation_consent_required. Get Info's Name field returns file_name_needs_rename.",
+   "description": "Replace a token's value. Native non-secure single-line fields receive a typed replacement and end editing. Other fields use AXValue, which web inputs may ignore. Check `committed` for committed, not_committed or unproven. A committed edit does not prove a disk save.\n\nChoose a popup option by title or value (case-insensitive). Unknown values list options. A native menu may briefly open. Covered background popups use closed type-select with readback and may activate the app internally while the user keeps keyboard focus. If unavailable, background_unavailable has the reason popup_menu_would_raise_window. A note names any focus or stacking change that was put back.\n\nFor a Calc cell the Name Box receives the address, then the cell receives one entry and Return. Empty clears it. Tabs and returns are refused. A note says when the cell reads something else. On the Name Box itself, the value navigates to a cell.\n\nFor a Finder file name cell pass the full name including extension. Renaming uses scripting and disk readback and may prompt for Automation consent. With --no-automation-prompts missing consent returns permission_denied. Get Info's Name field returns set_value_unavailable.",
    "destructive": true,
    "idempotent": true,
    "input_schema": {
@@ -1989,23 +1989,6 @@
    },
    "name": "run_steps",
    "read_only": false
-  },
-  {
-   "description": "Check the saved stable/nightly Cua Driver channel for a release on GitHub. Returns current and selected channels, current and latest versions, an `update_available` boolean, the install one-liner, and the release notes URL. Read-only — never installs. Pacman-owned Linux executables return package-manager guidance without checking GitHub. Mirror of `cua-driver check-update --json`.",
-   "destructive": false,
-   "idempotent": true,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
-      "type": "string"
-     }
-    },
-    "type": "object"
-   },
-   "name": "check_for_update",
-   "read_only": true
   },
   {
    "description": "Parse one immutable registered capture into model-neutral text and icon regions.",

@@ -153,8 +153,13 @@ impl Receiver {
             Err(e) => {
                 // Undo the partial import: nothing it wrote is ledgered.
                 let partial = Ledger::new("", &provider_id, &record, 0, 0);
-                let _ = self.wipe(&partial);
-                return Err(ImportError::Failed(e.to_string()));
+                let undone = self.wipe(&partial);
+                let mut why = e.to_string();
+                if !undone.complete() {
+                    why.push_str("; part of the import could not be undone: ");
+                    why.push_str(&undone.errors.join("; "));
+                }
+                return Err(ImportError::Failed(why));
             }
         };
         let mut imported: Vec<String> = header

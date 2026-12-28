@@ -292,6 +292,67 @@ fn is_conflict(e: &bollard::errors::Error) -> bool {
     )
 }
 
+/// The id the engine gave container `name` it just created. An answer without
+/// one is an error: no later request could be sure to reach that container.
+pub(crate) fn created_id(
+    name: &str,
+    resp: bollard::models::ContainerCreateResponse,
+) -> Result<String> {
+    if resp.id.is_empty() {
+        return Err(VmmError::Engine(format!(
+            "the engine created container '{name}' but gave no id for it"
+        )));
+    }
+    Ok(resp.id)
+}
+
+/// Whether container `i` is named exactly `name`. Engines also resolve a
+/// container id, or any unique prefix of one, wherever they take a name.
+fn is_named(i: &bollard::models::ContainerInspectResponse, name: &str) -> bool {
+    i.name
+        .as_deref()
+        .is_some_and(|n| n.strip_prefix('/').unwrap_or(n) == name)
+}
+
+/// Whether the labels show that the cua home tagged `home` created container
+/// `name` as a sandbox or as an image build's container.
+///
+/// [`LABEL_MANAGED`] proves nothing: images this backend writes carry it (and
+/// the labels of the container they were committed from), and every container
+/// run from an image inherits them. Such an image's [`LABEL_KIND`] says
+/// `checkpoint`, `intermediate` and so on, so the kind tells them apart.
+fn labels_owned(name: &str, labels: &HashMap<String, String>, home: &str) -> bool {
+    let get = |k: &str| labels.get(k).map(String::as_str);
+    // Labels are fixed at create: a claimed warm-pool member still has the
+    // name it was created with.
+    let named = get(LABEL_NAME).is_some_and(|n| {
+        n == name || (labels.contains_key(LABEL_POOL) && crate::is_pool_member(n))
+    });
+    get(LABEL_SANDBOX) == Some("true")
+        && named
+        && !labels.contains_key(LABEL_SIDECAR_OF)
+        && get(LABEL_KIND).is_none_or(|k| matches!(k, "sandbox" | "build"))
+        && get(LABEL_HOME).is_none_or(|h| h == home)
+}
+
+/// Whether the labels show that the cua home tagged `home` created a
+/// container as a sidecar of `sandbox`.
+fn sidecar_labels_owned(sandbox: &str, labels: &HashMap<String, String>, home: &str) -> bool {
+    let get = |k: &str| labels.get(k).map(String::as_str);
+    get(LABEL_SANDBOX) == Some("true")
+        && get(LABEL_SIDECAR_OF) == Some(sandbox)
+        && get(LABEL_KIND).is_none_or(|k| k == "sidecar")
+        && get(LABEL_HOME).is_none_or(|h| h == home)
+}
+
+/// A container this cua home created ([`ContainerRuntime::verify_owned_container`]).
+struct OwnedContainer {
+    /// The full container id: what every change to it is addressed to, so a
+    /// container that takes the name meanwhile is never touched.
+    id: String,
+    info: bollard::models::ContainerInspectResponse,
+}
+
 impl ContainerRuntime {
     /// Connect to the engine (discovering it when no endpoint is configured).
     pub async fn connect(cfg: ContainerConfig) -> Result<Self> {
@@ -769,7 +830,14 @@ impl ContainerRuntime {
                             attempt += 1;
                             continue 'attempts;
                         }
-                        return Err(VmmError::Engine(format!("pull {reference}: {message}")));
+                        let hint = if cua_create_failure::untrusted_certificate(&message) {
+                            format!(". {}", cua_create_failure::UNTRUSTED_CERTIFICATE_HINT)
+                        } else {
+                            String::new()
+                        };
+                        return Err(VmmError::Engine(format!(
+                            "pull {reference}: {message}{hint}"
+                        )));
                     }
                 };
                 if let Some(id) = info.id.as_deref() {
@@ -872,6 +940,53 @@ impl ContainerRuntime {
         }
     }
 
+    /// The container named exactly `name`, whoever made it.
+    async fn inspect_named(
+        &self,
+        name: &str,
+    ) -> Result<Option<bollard::models::ContainerInspectResponse>> {
+        Ok(self.inspect(name).await?.filter(|i| is_named(i, name)))
+    }
+
+    /// `i` as this cua home's container `name`, or `None` when its labels do
+    /// not say so ([`labels_owned`]) or the engine gave no id for it.
+    fn owned(name: &str, i: bollard::models::ContainerInspectResponse) -> Option<OwnedContainer> {
+        let ours = is_named(&i, name)
+            && i.config
+                .as_ref()
+                .and_then(|c| c.labels.as_ref())
+                .is_some_and(|l| labels_owned(name, l, &home_tag()));
+        match i.id.clone() {
+            Some(id) if ours && !id.is_empty() => Some(OwnedContainer { id, info: i }),
+            _ => {
+                tracing::debug!(
+                    container = name,
+                    "a container has this name, but this cua home did not create it; leaving it alone"
+                );
+                None
+            }
+        }
+    }
+
+    /// The one check in front of everything that changes a container by its
+    /// sandbox name: the container named exactly `name`, which this cua home
+    /// created. Any other container (the user's own, another cua home's, a
+    /// sidecar, one whose id merely starts with `name`) is
+    /// [`VmmError::NotFound`]: it is no sandbox of this home.
+    async fn verify_owned_container(&self, name: &str) -> Result<OwnedContainer> {
+        self.find_owned_container(name)
+            .await?
+            .ok_or_else(|| VmmError::NotFound(name.into()))
+    }
+
+    /// [`Self::verify_owned_container`], `None` when there is none.
+    async fn find_owned_container(&self, name: &str) -> Result<Option<OwnedContainer>> {
+        Ok(self
+            .inspect_named(name)
+            .await?
+            .and_then(|i| Self::owned(name, i)))
+    }
+
     fn status_from(i: &bollard::models::ContainerInspectResponse) -> Status {
         use bollard::models::ContainerStateStatusEnum as S;
         match i.state.as_ref().and_then(|s| s.status) {
@@ -886,9 +1001,12 @@ impl ContainerRuntime {
     /// How the container `name` ended, when it has stopped: the engine's
     /// exit code and whether the kernel killed it for memory
     /// (`State.OOMKilled`). `None` while it runs, when it never ran, or
-    /// when there is no such container.
+    /// when this home has no such container.
     pub async fn exit_of(&self, name: &str) -> Result<Option<ExitRecord>> {
-        Ok(self.inspect(name).await?.as_ref().and_then(Self::exit_from))
+        Ok(self
+            .find_owned_container(name)
+            .await?
+            .and_then(|c| Self::exit_from(&c.info)))
     }
 
     fn exit_from(i: &bollard::models::ContainerInspectResponse) -> Option<ExitRecord> {
@@ -1155,11 +1273,7 @@ impl ContainerRuntime {
                 return Err(e);
             }
         };
-        let target = if resp_id.is_empty() {
-            name
-        } else {
-            resp_id.as_str()
-        };
+        let target = resp_id.as_str();
         let mut wrote_egress = false;
         if let Some(planned) = planned_kept {
             match planned {
@@ -1199,7 +1313,8 @@ impl ContainerRuntime {
 
     /// Sends `POST /containers/create` for `name` under [`crate::cleanup::complete_or_undo`],
     /// mapping HTTP 409 to [`VmmError::AlreadyExists`] and removing by container
-    /// id (never by name) if the caller drops the future mid-request.
+    /// id (never by name) if the caller drops the future mid-request. The id
+    /// returned is never empty.
     async fn create_container_with_body(
         &self,
         name: &str,
@@ -1212,18 +1327,15 @@ impl ContainerRuntime {
         };
         let docker = self.docker.clone();
         let undo_docker = self.docker.clone();
-        let created = name.to_string();
         let resp = crate::cleanup::complete_or_undo(
             async move { docker.create_container(Some(opts), body).await },
             move |resp| async move {
-                let target = if resp.id.is_empty() {
-                    created.as_str()
-                } else {
-                    resp.id.as_str()
-                };
+                if resp.id.is_empty() {
+                    return;
+                }
                 let _ = undo_docker
                     .remove_container(
-                        target,
+                        &resp.id,
                         Some(RemoveContainerOptions {
                             force: true,
                             v: true,
@@ -1241,7 +1353,7 @@ impl ContainerRuntime {
                 engine_err(e)
             }
         })?;
-        Ok(resp.id)
+        created_id(name, resp)
     }
 
     /// Puts the static cua-spacesd into container `name` (created, not yet
@@ -1293,12 +1405,12 @@ impl ContainerRuntime {
         }
     }
 
-    /// Removes container `name` (and its anonymous volumes), ignoring errors.
-    async fn remove_force(&self, name: &str) {
+    /// Removes container `id`, ignoring errors.
+    async fn remove_force(&self, id: &str) {
         let _ = self
             .docker
             .remove_container(
-                name,
+                id,
                 Some(RemoveContainerOptions {
                     force: true,
                     ..Default::default()
@@ -1584,9 +1696,17 @@ impl Runtime for ContainerRuntime {
         // Refuse a sidecar group gVisor cannot run before anything is
         // pulled or created.
         self.group_runtime(spec).await?;
-        let existing = self.inspect(&spec.name).await?;
+        // The name may be taken by a container this home did not create: it
+        // is never started, rebuilt or policed as if it were a sandbox.
+        let existing = match self.inspect_named(&spec.name).await? {
+            Some(i) => Some(Self::owned(&spec.name, i).ok_or_else(|| match spec.image {
+                ImageSource::Existing => VmmError::NotFound(spec.name.clone()),
+                _ => VmmError::AlreadyExists(spec.name.clone()),
+            })?),
+            None => None,
+        };
         let existing_before = existing.is_some();
-        if let Some(ref i) = existing
+        if let Some(OwnedContainer { info: ref i, .. }) = existing
             && let Some(want) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty())
         {
             let got = i
@@ -1636,8 +1756,13 @@ impl Runtime for ContainerRuntime {
         let mut restored: Option<(Option<String>, Option<String>, String)> = None;
         // A golden checkpoint to record once this cold start is ready.
         let mut record_golden: Option<(snapshot::GoldenPlan, String)> = None;
-        let info = match existing {
-            Some(mut i) => {
+        // `id`: the container this start verified or created. Everything below
+        // is sent to it, never to the name.
+        let (id, info) = match existing {
+            Some(OwnedContainer {
+                mut id,
+                info: mut i,
+            }) => {
                 // A fork that never ran takes this start's environment (its
                 // own token) and ports; a memory fork restores now.
                 let forked = i
@@ -1658,9 +1783,10 @@ impl Runtime for ContainerRuntime {
                     }
                     let have = Self::published(&i);
                     if merged != env || spec.ports.iter().any(|p| !have.contains(p)) {
-                        boxed(|| self.recreate(&spec.name, &i, merged, &spec.ports)).await?;
+                        id = boxed(|| self.recreate(&spec.name, &id, &i, merged, &spec.ports))
+                            .await?;
                         i = self
-                            .inspect(&spec.name)
+                            .inspect(&id)
                             .await?
                             .ok_or_else(|| VmmError::NotFound(spec.name.clone()))?;
                     }
@@ -1668,7 +1794,7 @@ impl Runtime for ContainerRuntime {
                 let st = Self::status_from(&i);
                 if st == Status::Paused {
                     self.docker
-                        .unpause_container(&spec.name)
+                        .unpause_container(&id)
                         .await
                         .map_err(engine_err)?;
                 } else if st != Status::Running {
@@ -1681,16 +1807,11 @@ impl Runtime for ContainerRuntime {
                         // recreate from a commit so filesystem changes
                         // survive.
                         let img = format!("{CKPT_REPO}:{}-rebind", spec.name);
-                        self.commit(
-                            &spec.name,
-                            CKPT_REPO,
-                            &format!("{}-rebind", spec.name),
-                            false,
-                        )
-                        .await?;
+                        self.commit(&id, CKPT_REPO, &format!("{}-rebind", spec.name), false)
+                            .await?;
                         self.docker
                             .remove_container(
-                                &spec.name,
+                                &id,
                                 Some(RemoveContainerOptions {
                                     force: true,
                                     ..Default::default()
@@ -1706,7 +1827,7 @@ impl Runtime for ContainerRuntime {
                         let existing_resolv = egress::resolv_bind_key(
                             i.host_config.as_ref().and_then(|h| h.binds.as_ref()),
                         );
-                        let _ = boxed(|| {
+                        id = boxed(|| {
                             self.create(
                                 &spec.name,
                                 &img,
@@ -1719,13 +1840,16 @@ impl Runtime for ContainerRuntime {
                                 },
                             )
                         })
-                        .await?;
+                        .await?
+                        .id;
                     }
-                    self.start_policed(&spec.name).await?;
+                    self.start_policed(&spec.name, &id).await?;
                 }
-                self.inspect(&spec.name)
+                let info = self
+                    .inspect(&id)
                     .await?
-                    .ok_or_else(|| VmmError::NotFound(spec.name.clone()))?
+                    .ok_or_else(|| VmmError::NotFound(spec.name.clone()))?;
+                (id, info)
             }
             None => {
                 let ImageSource::Oci { reference } = &spec.image else {
@@ -1791,7 +1915,7 @@ impl Runtime for ContainerRuntime {
                 // starts (the built-in runtime picks numbers on the Mac):
                 // start again with new ones.
                 let mut attempt = 0;
-                loop {
+                let id = loop {
                     attempt += 1;
                     let created = boxed(|| {
                         self.create(
@@ -1805,11 +1929,7 @@ impl Runtime for ContainerRuntime {
                         )
                     })
                     .await?;
-                    let target = if created.id.is_empty() {
-                        spec.name.as_str()
-                    } else {
-                        created.id.as_str()
-                    };
+                    let target = created.id.as_str();
                     if let Some(secret) = &secret
                         && let Err(e) = self.write_token_file(target, secret).await
                     {
@@ -1821,8 +1941,8 @@ impl Runtime for ContainerRuntime {
                     crate::progress::report(crate::progress::Progress::phase(
                         crate::progress::Phase::Booting,
                     ));
-                    match boxed(|| self.start_policed(&spec.name)).await {
-                        Ok(()) => break,
+                    match boxed(|| self.start_policed(&spec.name, target)).await {
+                        Ok(()) => break created.id,
                         Err(e) => {
                             self.unpolice(&spec.name, created.resolv_key.as_deref())
                                 .await;
@@ -1835,10 +1955,12 @@ impl Runtime for ContainerRuntime {
                             return Err(e);
                         }
                     }
-                }
-                self.inspect(&spec.name)
+                };
+                let info = self
+                    .inspect(&id)
                     .await?
-                    .ok_or_else(|| VmmError::NotFound(spec.name.clone()))?
+                    .ok_or_else(|| VmmError::NotFound(spec.name.clone()))?;
+                (id, info)
             }
         };
         let inst = self.instance_from(&spec.name, &info);
@@ -1853,17 +1975,15 @@ impl Runtime for ContainerRuntime {
                 .endpoints
                 .host_port(snapshot::SPACESD_PORT)
                 .map(|p| format!("http://{}:{p}", inst.endpoints.host));
-            if let Err(e) =
-                boxed(|| snapshot::give_identity(&self.docker, &spec.name, spacesd, auth, token))
-                    .await
+            if let Err(e) = boxed(|| {
+                snapshot::give_identity(&self.docker, &spec.name, &id, spacesd, auth, token)
+            })
+            .await
             {
                 // A clone must never run on with its source's identity.
                 let _ = self
                     .docker
-                    .kill_container(
-                        &spec.name,
-                        None::<bollard::query_parameters::KillContainerOptions>,
-                    )
+                    .kill_container(&id, None::<bollard::query_parameters::KillContainerOptions>)
                     .await;
                 return Err(e);
             }
@@ -1895,6 +2015,7 @@ impl Runtime for ContainerRuntime {
         boxed(|| {
             self.wait_probes(
                 &spec.name,
+                &id,
                 &inst.endpoints,
                 &spec.probes,
                 spec.ready_timeout,
@@ -1908,7 +2029,8 @@ impl Runtime for ContainerRuntime {
     }
 
     async fn stop(&self, name: &str) -> Result<()> {
-        for sc in self.sidecar_names(name).await? {
+        let OwnedContainer { id, .. } = self.verify_owned_container(name).await?;
+        for sc in self.sidecar_ids(name, None).await? {
             let opts = StopContainerOptions {
                 t: Some(self.cfg.stop_timeout),
                 signal: None,
@@ -1919,7 +2041,7 @@ impl Runtime for ContainerRuntime {
             t: Some(self.cfg.stop_timeout),
             signal: None,
         };
-        match self.docker.stop_container(name, Some(opts)).await {
+        match self.docker.stop_container(&id, Some(opts)).await {
             Ok(()) => Ok(()),
             Err(e) if is_not_found(&e) => Err(VmmError::NotFound(name.into())),
             Err(bollard::errors::Error::DockerResponseServerError {
@@ -1930,11 +2052,9 @@ impl Runtime for ContainerRuntime {
     }
 
     async fn suspend(&self, name: &str) -> Result<()> {
-        self.docker
-            .pause_container(name)
-            .await
-            .map_err(engine_err)?;
-        for sc in self.sidecar_names(name).await? {
+        let OwnedContainer { id, .. } = self.verify_owned_container(name).await?;
+        self.docker.pause_container(&id).await.map_err(engine_err)?;
+        for sc in self.sidecar_ids(name, None).await? {
             let _ = self.docker.pause_container(&sc).await;
         }
         Ok(())
@@ -1944,10 +2064,7 @@ impl Runtime for ContainerRuntime {
     /// `docker stop`, an engine restart), then its sidecars, which join its
     /// network namespace and so start after it.
     async fn resume(&self, name: &str) -> Result<Instance> {
-        let before = self
-            .inspect(name)
-            .await?
-            .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        let OwnedContainer { id, info: before } = self.verify_owned_container(name).await?;
         if Self::status_from(&before) == Status::Stopped {
             if self.needs_recreate(name, &before) {
                 // Recreating it would drop its writable layer: never done for you.
@@ -1959,21 +2076,21 @@ impl Runtime for ContainerRuntime {
                      (`cua sandbox cp`) and delete it"
                 )));
             }
-            self.start_policed(name).await?;
-            for sc in self.sidecar_names(name).await? {
+            self.start_policed(name, &id).await?;
+            for sc in self.sidecar_ids(name, None).await? {
                 let _ = self.docker.start_container(&sc, None).await;
             }
         } else {
             self.docker
-                .unpause_container(name)
+                .unpause_container(&id)
                 .await
                 .map_err(engine_err)?;
-            for sc in self.sidecar_names(name).await? {
+            for sc in self.sidecar_ids(name, None).await? {
                 let _ = self.docker.unpause_container(&sc).await;
             }
         }
         let i = self
-            .inspect(name)
+            .inspect(&id)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
         Ok(self.instance_from(name, &i))
@@ -1983,9 +2100,10 @@ impl Runtime for ContainerRuntime {
     /// created (stopped) with the source's config and runtime.
     async fn fork(&self, source: &str, new_name: &str) -> Result<()> {
         validate_name(new_name)?;
-        if self.inspect(new_name).await?.is_some() {
+        if self.inspect_named(new_name).await?.is_some() {
             return Err(VmmError::AlreadyExists(new_name.into()));
         }
+        let src = self.find_owned_container(source).await?;
         let mut labels = HashMap::new();
         labels.insert("cua.vmm.source".to_string(), source.to_string());
         // A fork inherits its source's egress policy and network settings
@@ -1993,8 +2111,7 @@ impl Runtime for ContainerRuntime {
         egress::copy(source, new_name)?;
         // Memory: a running gVisor Space (checkpointed now) or a memory
         // checkpoint; the fork restores it when it starts.
-        let src = self.inspect(source).await?;
-        if let Some(i) = &src
+        if let Some(OwnedContainer { info: i, .. }) = &src
             && Self::under_wrapper(i)
             && Self::status_from(i) == Status::Running
             && self.support().await.ok()
@@ -2011,12 +2128,12 @@ impl Runtime for ContainerRuntime {
             return self.create_restoring(new_name, &rec, labels).await;
         }
         let mut spec = StartSpec::new(new_name, ImageSource::Existing);
-        let image = if let Some(i) = src {
+        let image = if let Some(OwnedContainer { id, info: i }) = src {
             let tag = format!("fork-{new_name}");
             if self.needs_rootfs_stream(&i).await {
-                self.export_import(source, &i, &tag).await?;
+                self.export_import(&id, &i, &tag).await?;
             } else {
-                self.commit(source, CKPT_REPO, &tag, true).await?;
+                self.commit(&id, CKPT_REPO, &tag, true).await?;
             }
             if let Some(cfg) = &i.config {
                 spec.env = cfg
@@ -2070,10 +2187,7 @@ impl Runtime for ContainerRuntime {
     /// a single-layer image carrying the original config.
     async fn checkpoint(&self, name: &str, checkpoint: &str) -> Result<CheckpointInfo> {
         validate_name(checkpoint)?;
-        let i = self
-            .inspect(name)
-            .await?
-            .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        let OwnedContainer { id, info: i } = self.verify_owned_container(name).await?;
         // Forks of the checkpoint inherit the policy.
         egress::copy(name, checkpoint)?;
         if Self::under_wrapper(&i)
@@ -2087,9 +2201,9 @@ impl Runtime for ContainerRuntime {
             rec.name = checkpoint.to_string();
             snapshot::write_record("checkpoints", &rec)?;
         } else if self.needs_rootfs_stream(&i).await {
-            self.export_import(name, &i, checkpoint).await?;
+            self.export_import(&id, &i, checkpoint).await?;
         } else {
-            self.commit(name, CKPT_REPO, checkpoint, true).await?;
+            self.commit(&id, CKPT_REPO, checkpoint, true).await?;
         }
         Ok(CheckpointInfo::now(
             checkpoint,
@@ -2104,18 +2218,15 @@ impl Runtime for ContainerRuntime {
 
     async fn save_prepared(&self, name: &str, tag: &str) -> Result<Option<ImageSource>> {
         validate_name(tag)?;
-        let i = self
-            .inspect(name)
-            .await?
-            .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        let OwnedContainer { id, info: i } = self.verify_owned_container(name).await?;
         // The root filesystem as it is now. Under the wrapper gVisor keeps its
         // writes in its own overlay, which a commit cannot see: the rootfs is
         // streamed out ([`Self::needs_rootfs_stream`]).
         if self.needs_rootfs_stream(&i).await {
-            self.export_import_as(name, PREPARED_REPO, tag, config_changes(i.config.as_ref()))
+            self.export_import_as(&id, PREPARED_REPO, tag, config_changes(i.config.as_ref()))
                 .await?;
         } else {
-            self.commit(name, PREPARED_REPO, tag, true).await?;
+            self.commit(&id, PREPARED_REPO, tag, true).await?;
         }
         Ok(Some(ImageSource::oci(format!("{PREPARED_REPO}:{tag}"))))
     }
@@ -2236,11 +2347,10 @@ impl Runtime for ContainerRuntime {
             .collect())
     }
 
+    /// Only this home's containers: callers ask every backend for a name's
+    /// status to find the one to act on.
     async fn status(&self, name: &str) -> Result<Status> {
-        let i = self
-            .inspect(name)
-            .await?
-            .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        let i = self.verify_owned_container(name).await?.info;
         Ok(Self::status_from(&i))
     }
 
@@ -2253,10 +2363,7 @@ impl Runtime for ContainerRuntime {
         policy: &crate::egress::EgressPolicy,
     ) -> Result<crate::egress::Enforcement> {
         crate::egress::check(BackendKind::Container, policy)?;
-        let i = self
-            .inspect(name)
-            .await?
-            .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        let OwnedContainer { id, info: i } = self.verify_owned_container(name).await?;
         let running = matches!(Self::status_from(&i), Status::Running | Status::Paused);
         let previous = egress::kept(name);
         egress::keep(
@@ -2280,7 +2387,7 @@ impl Runtime for ContainerRuntime {
             // Applied, recreated, at its next start.
             return Ok(crate::egress::Enforcement::Host);
         }
-        if let Err(e) = self.police(name, policy).await {
+        if let Err(e) = self.police(name, &id, policy).await {
             // Keep what was there.
             match previous {
                 Some(k) => egress::keep(name, &k)?,
@@ -2308,10 +2415,7 @@ impl Runtime for ContainerRuntime {
         settings: &crate::network::NetworkSettings,
     ) -> Result<crate::network::Applied> {
         settings.validate()?;
-        let i = self
-            .inspect(name)
-            .await?
-            .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        let OwnedContainer { id, info: i } = self.verify_owned_container(name).await?;
         let previous = egress::kept(name);
         let k = egress::Kept {
             policy: settings.custom.split_domains().0,
@@ -2323,7 +2427,7 @@ impl Runtime for ContainerRuntime {
         if !running || self.needs_recreate(name, &i) {
             return Ok(crate::network::Applied::NextStart);
         }
-        if let Err(e) = self.police(name, &k.policy).await {
+        if let Err(e) = self.police(name, &id, &k.policy).await {
             match previous {
                 Some(p) => egress::keep(name, &p)?,
                 None => egress::forget(name),
@@ -2334,21 +2438,23 @@ impl Runtime for ContainerRuntime {
     }
 
     async fn delete(&self, name: &str) -> Result<()> {
-        let (info, inspect_err) = match self.inspect(name).await {
-            Ok(i) => (i, false),
-            Err(_) => (None, true),
+        // An engine that cannot say whose container this is gets no delete.
+        let Some(i) = self.inspect_named(name).await? else {
+            // Already gone: what this home still has of it goes too.
+            for sc in self.sidecar_ids(name, None).await.unwrap_or_default() {
+                self.remove_with_volumes(&sc).await;
+            }
+            egress::forget(name);
+            return Err(VmmError::NotFound(name.into()));
         };
-        let cid = info.as_ref().and_then(|i| i.id.clone());
-        let res = self
-            .delete_target(name, name, info, inspect_err, None)
-            .await;
-        if let Some(cid) = cid.filter(|c| !c.is_empty())
-            && matches!(res, Ok(()) | Err(VmmError::NotFound(_)))
-        {
+        let owned = Self::owned(name, i).ok_or_else(|| VmmError::NotFound(name.into()))?;
+        let id = owned.id.clone();
+        let res = self.delete_target(name, owned, None).await;
+        if matches!(res, Ok(()) | Err(VmmError::NotFound(_))) {
             self.claimed_creates
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .remove(&cid);
+                .remove(&id);
         }
         res
     }
@@ -2357,84 +2463,60 @@ impl Runtime for ContainerRuntime {
         if create_id.is_empty() {
             return Ok(DeleteOwned::NotOwned);
         }
-        let Some(i) = self.inspect(name).await? else {
+        let Some(i) = self.inspect_named(name).await? else {
             return Ok(DeleteOwned::NotFound);
         };
-        let cid = i.id.clone().unwrap_or_default();
-        let label_matches = i
+        let Some(owned) = Self::owned(name, i) else {
+            return Ok(DeleteOwned::NotOwned);
+        };
+        let cid = owned.id.clone();
+        let label_matches = owned
+            .info
             .config
             .as_ref()
             .and_then(|c| c.labels.as_ref())
             .and_then(|l| l.get(LABEL_CREATE))
             .is_some_and(|v| v == create_id);
-        let claimed_matches = !cid.is_empty()
-            && self
-                .claimed_creates
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&cid)
-                .is_some_and(|v| v == create_id);
+        let claimed_matches = self
+            .claimed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cid)
+            .is_some_and(|v| v == create_id);
         if !label_matches && !claimed_matches {
             return Ok(DeleteOwned::NotOwned);
         }
-        // Remove by container id rather than name so a concurrent replace
-        // between `inspect` and `remove_container` cannot delete the new owner.
-        let target = if cid.is_empty() { name } else { cid.as_str() };
-        match self
-            .delete_target(name, target, Some(i), false, Some(create_id))
-            .await
-        {
-            Ok(()) => {
-                if !cid.is_empty() {
-                    self.claimed_creates
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&cid);
-                }
-                Ok(DeleteOwned::Deleted)
-            }
-            Err(VmmError::NotFound(_)) => {
-                if !cid.is_empty() {
-                    self.claimed_creates
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&cid);
-                }
-                Ok(DeleteOwned::NotFound)
-            }
-            Err(e) => Err(e),
-        }
+        let outcome = match self.delete_target(name, owned, Some(create_id)).await {
+            Ok(()) => DeleteOwned::Deleted,
+            Err(VmmError::NotFound(_)) => DeleteOwned::NotFound,
+            Err(e) => return Err(e),
+        };
+        self.claimed_creates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&cid);
+        Ok(outcome)
     }
 
     async fn endpoints(&self, name: &str) -> Result<Endpoints> {
-        let i = self
-            .inspect(name)
-            .await?
-            .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        let i = self.verify_owned_container(name).await?.info;
         Ok(Self::endpoints_from(&i))
     }
 
     async fn guest_exec(&self, name: &str) -> Result<Option<Arc<dyn GuestExec>>> {
-        Ok(Some(Arc::new(self.exec_handle(name))))
+        let OwnedContainer { id, .. } = self.verify_owned_container(name).await?;
+        Ok(Some(Arc::new(self.exec_handle(&id))))
     }
 
     /// Reads the container's `/proc/net/tcp{,6}` through the engine (exec
     /// `cat`, no shell): the published port's userland proxy accepts before
     /// the guest listens, so only the container's own netns can tell.
     async fn guest_tcp_listening(&self, name: &str, guest_port: u16) -> Result<Option<bool>> {
-        let text = match self
-            .exec_capture(name, &["cat", "/proc/net/tcp", "/proc/net/tcp6"])
-            .await
-        {
-            Ok(t) => t,
-            Err(VmmError::NotFound(n)) => return Err(VmmError::NotFound(n)),
-            // No `cat` in the image, or exec refused: the caller falls back.
-            Err(e) => {
-                tracing::debug!(container = name, error = %e, "procfs probe unavailable");
-                return Ok(None);
-            }
-        };
-        Ok(crate::probe::proc_net_listens(&text, guest_port))
+        let OwnedContainer { id, .. } = self.verify_owned_container(name).await?;
+        match self.guest_tcp_listening_id(&id, guest_port).await {
+            Err(VmmError::NotFound(_)) => Err(VmmError::NotFound(name.into())),
+            other => other,
+        }
     }
 
     /// Binds a running warm-pool member to a Space: writes the Space's
@@ -2454,10 +2536,8 @@ impl Runtime for ContainerRuntime {
         identity: &ClaimIdentity,
     ) -> Result<Instance> {
         validate_name(new_name)?;
-        let i = self
-            .inspect(member)
-            .await?
-            .ok_or_else(|| VmmError::NotFound(member.into()))?;
+        // By id: the rename runs at the same time.
+        let OwnedContainer { id, info: i } = self.verify_owned_container(member).await?;
         let pooled = i
             .config
             .as_ref()
@@ -2473,8 +2553,6 @@ impl Runtime for ContainerRuntime {
                 "warm-pool member {member} is not running"
             )));
         }
-        // By id: the rename runs at the same time.
-        let id = i.id.clone().unwrap_or_else(|| member.to_string());
         // Two copies: inside the running guest (what a cua-spacesd restart
         // reads), and in the container's rootfs on the engine's side (what
         // the next container start reads: gVisor keeps the guest's own
@@ -2803,23 +2881,21 @@ impl ContainerRuntime {
         for sc in &spec.sidecars {
             let cname = sidecar_container_name(&spec.name, &sc.name);
             validate_name(&cname)?;
-            match self.inspect(&cname).await? {
-                Some(i) if Self::status_from(&i) == Status::Running => continue,
-                Some(_) => {
-                    // A stopped sidecar may point at a namespace that is
-                    // gone: recreate it.
-                    let _ = self
-                        .docker
-                        .remove_container(
-                            &cname,
-                            Some(RemoveContainerOptions {
-                                force: true,
-                                ..Default::default()
-                            }),
-                        )
-                        .await;
+            if let Some(i) = self.inspect_named(&cname).await? {
+                let ours = i
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.labels.as_ref())
+                    .is_some_and(|l| sidecar_labels_owned(&spec.name, l, &home_tag()));
+                let Some(id) = i.id.as_deref().filter(|id| ours && !id.is_empty()) else {
+                    return Err(VmmError::AlreadyExists(cname));
+                };
+                if Self::status_from(&i) == Status::Running {
+                    continue;
                 }
-                None => {}
+                // A stopped sidecar may point at a namespace that is gone:
+                // recreate it.
+                self.remove_force(id).await;
             }
             self.ensure_image_with(&sc.image, platform.as_deref(), spec.registry_auth.as_ref())
                 .await?;
@@ -2829,7 +2905,8 @@ impl ContainerRuntime {
                     .get_or_insert_with(Default::default)
                     .insert(LABEL_CREATE.to_string(), cid.clone());
             }
-            self.docker
+            let made = self
+                .docker
                 .create_container(
                     Some(CreateContainerOptions {
                         name: Some(cname.clone()),
@@ -2840,20 +2917,29 @@ impl ContainerRuntime {
                 .await
                 .map_err(|e| VmmError::Engine(format!("sidecar {}: {e}", sc.name)))?;
             self.docker
-                .start_container(&cname, None)
+                .start_container(&created_id(&cname, made)?, None)
                 .await
                 .map_err(|e| VmmError::Engine(format!("sidecar {}: {e}", sc.name)))?;
         }
         Ok(())
     }
 
-    /// Containers created as sidecars of sandbox `name`.
+    /// Removes container `id` and its anonymous volumes, ignoring errors.
+    async fn remove_with_volumes(&self, id: &str) {
+        let opts = RemoveContainerOptions {
+            force: true,
+            v: true,
+            ..Default::default()
+        };
+        let _ = self.docker.remove_container(id, Some(opts)).await;
+    }
+
+    /// Deletes sandbox `name`'s verified container, its sidecars and what
+    /// this backend keeps for it.
     async fn delete_target(
         &self,
         name: &str,
-        target: &str,
-        info: Option<bollard::models::ContainerInspectResponse>,
-        inspect_err: bool,
+        OwnedContainer { id, info }: OwnedContainer,
         owned_create_id: Option<&str>,
     ) -> Result<()> {
         let opts = RemoveContainerOptions {
@@ -2863,28 +2949,20 @@ impl ContainerRuntime {
         };
         // A restored container: the engine forgets it, and a fork that never
         // started still owns its private checkpoint. Its resolv.conf is
-        // removed only when it mounts one (when it can't be told, as before).
-        let (restored, image_id, resolv) = match info {
-            Some(i) => (
-                restore_dir(&i).map(|d| (i.id.clone().unwrap_or_default(), d)),
-                i.image.clone(),
-                egress::resolv_bind_key(i.host_config.as_ref().and_then(|h| h.binds.as_ref())),
-            ),
-            None => (None, None, inspect_err.then(|| name.to_string())),
-        };
+        // removed only when it mounts one.
+        let restored = restore_dir(&info);
+        let resolv =
+            egress::resolv_bind_key(info.host_config.as_ref().and_then(|h| h.binds.as_ref()));
         // Sidecars first: they hold the sandbox's network namespace. When
         // deleting only what one create owns, restrict to matching sidecars.
-        let sidecars = match owned_create_id {
-            Some(cid) => self
-                .sidecar_names_owned(name, cid)
-                .await
-                .unwrap_or_default(),
-            None => self.sidecar_names(name).await.unwrap_or_default(),
-        };
-        for sc in sidecars {
-            let _ = self.docker.remove_container(&sc, Some(opts.clone())).await;
+        for sc in self
+            .sidecar_ids(name, owned_create_id)
+            .await
+            .unwrap_or_default()
+        {
+            self.remove_with_volumes(&sc).await;
         }
-        match self.docker.remove_container(target, Some(opts)).await {
+        match self.docker.remove_container(&id, Some(opts)).await {
             Ok(()) => {}
             Err(e) if is_not_found(&e) => {
                 if owned_create_id.is_none() {
@@ -2895,15 +2973,15 @@ impl ContainerRuntime {
             Err(e) => return Err(engine_err(e)),
         }
         self.unpolice(name, resolv.as_deref()).await;
-        if let Some((id, dir)) = restored {
+        if let Some(dir) = restored {
             let helper = self.helper();
             let _ = helper.forget(&[&id]).await;
             if dir.contains("/fork-") {
                 let _ = helper.remove(&[&dir]).await;
             }
         }
-        if let Some(id) = image_id {
-            self.drop_orphaned_image(&id).await;
+        if let Some(image) = info.image {
+            self.drop_orphaned_image(&image).await;
         }
         // Intermediate images this backend created for the instance (port
         // rebinds, fork sources). Best effort: still-referenced images stay.
@@ -2920,19 +2998,9 @@ impl ContainerRuntime {
         Ok(())
     }
 
-    async fn sidecar_names(&self, name: &str) -> Result<Vec<String>> {
-        self.sidecar_names_filtered(name, None).await
-    }
-
-    async fn sidecar_names_owned(&self, name: &str, create_id: &str) -> Result<Vec<String>> {
-        self.sidecar_names_filtered(name, Some(create_id)).await
-    }
-
-    async fn sidecar_names_filtered(
-        &self,
-        name: &str,
-        create_id: Option<&str>,
-    ) -> Result<Vec<String>> {
+    /// The ids of the sidecars this cua home created for sandbox `name`
+    /// (only those of create `create_id`, when given).
+    async fn sidecar_ids(&self, name: &str, create_id: Option<&str>) -> Result<Vec<String>> {
         let mut labels = vec![format!("{LABEL_SIDECAR_OF}={name}")];
         if let Some(cid) = create_id {
             labels.push(format!("{LABEL_CREATE}={cid}"));
@@ -2948,28 +3016,30 @@ impl ContainerRuntime {
             }))
             .await
             .map_err(engine_err)?;
+        let home = home_tag();
         Ok(rows
             .into_iter()
-            .filter_map(|c| {
-                c.id.filter(|id| !id.is_empty()).or_else(|| {
-                    c.names?
-                        .first()
-                        .map(|n| n.trim_start_matches('/').to_string())
-                })
+            .filter(|c| {
+                c.labels
+                    .as_ref()
+                    .is_some_and(|l| sidecar_labels_owned(name, l, &home))
             })
+            .filter_map(|c| c.id.filter(|id| !id.is_empty()))
             .collect())
     }
 
-    /// Replaces never-started container `name` (`i`) by one with `env` and
+    /// Replaces never-started container `name` (`id`, `i`) by one with `env` and
     /// `ports` added to its published ports; everything else (image,
-    /// command, labels, runtime, restore annotation) is kept.
+    /// command, labels, runtime, restore annotation) is kept. Returns the
+    /// new container's id.
     async fn recreate(
         &self,
         name: &str,
+        id: &str,
         i: &bollard::models::ContainerInspectResponse,
         env: Vec<String>,
         ports: &[u16],
-    ) -> Result<()> {
+    ) -> Result<String> {
         let cfg = i.config.clone().unwrap_or_default();
         let mut hc = i.host_config.clone().unwrap_or_default();
         let mut bindings = hc.port_bindings.clone().unwrap_or_default();
@@ -3018,7 +3088,7 @@ impl ContainerRuntime {
         };
         self.docker
             .remove_container(
-                name,
+                id,
                 Some(RemoveContainerOptions {
                     force: true,
                     ..Default::default()
@@ -3026,7 +3096,8 @@ impl ContainerRuntime {
             )
             .await
             .map_err(engine_err)?;
-        self.docker
+        let made = self
+            .docker
             .create_container(
                 Some(CreateContainerOptions {
                     name: Some(name.to_string()),
@@ -3036,7 +3107,7 @@ impl ContainerRuntime {
             )
             .await
             .map_err(engine_err)?;
-        Ok(())
+        created_id(name, made)
     }
 
     /// A fresh start served by golden checkpoint `rec`: the container is
@@ -3062,11 +3133,7 @@ impl ContainerRuntime {
                 CreateEgress::Fresh,
             )
             .await?;
-        let target = if created.id.is_empty() {
-            spec.name.as_str()
-        } else {
-            created.id.as_str()
-        };
+        let target = created.id.as_str();
         let booted: Result<Instance> = async {
             // A warm-pool member's pool secret, where a restart reads it.
             if let Some(secret) = secret {
@@ -3075,7 +3142,7 @@ impl ContainerRuntime {
             crate::progress::report(crate::progress::Progress::phase(
                 crate::progress::Phase::Booting,
             ));
-            self.start_policed(&spec.name).await?;
+            self.start_policed(&spec.name, target).await?;
             let info = self
                 .inspect(target)
                 .await?
@@ -3097,9 +3164,23 @@ impl ContainerRuntime {
                     .iter()
                     .find_map(|k| spec.env.get(*k).filter(|v| !v.is_empty()).cloned())
             });
-            snapshot::give_identity(&self.docker, target, spacesd, rec.token(), token).await?;
-            self.wait_probes(target, &inst.endpoints, &spec.probes, spec.ready_timeout)
-                .await?;
+            snapshot::give_identity(
+                &self.docker,
+                &spec.name,
+                target,
+                spacesd,
+                rec.token(),
+                token,
+            )
+            .await?;
+            self.wait_probes(
+                &spec.name,
+                target,
+                &inst.endpoints,
+                &spec.probes,
+                spec.ready_timeout,
+            )
+            .await?;
             tracing::info!(
                 name = spec.name,
                 restored_ms,
@@ -3119,10 +3200,12 @@ impl ContainerRuntime {
 
     /// Readiness probes where a TCP probe asks the container's netns
     /// ([`Runtime::guest_tcp_listening`]) and only falls back to the
-    /// host-side check when the image cannot answer.
+    /// host-side check when the image cannot answer. The engine is asked about
+    /// container `id`; errors call it `name`.
     async fn wait_probes(
         &self,
         name: &str,
+        id: &str,
         ep: &Endpoints,
         probes: &[Probe],
         timeout: Duration,
@@ -3132,9 +3215,11 @@ impl ContainerRuntime {
             let mut backoff = crate::probe::Backoff::default();
             loop {
                 let ok = match probe {
-                    Probe::Tcp { port } => match self.guest_tcp_listening(name, *port).await? {
-                        Some(listening) => listening,
-                        None => crate::probe::check(ep, probe).await?,
+                    Probe::Tcp { port } => match self.guest_tcp_listening_id(id, *port).await {
+                        Ok(Some(listening)) => listening,
+                        Ok(None) => crate::probe::check(ep, probe).await?,
+                        Err(VmmError::NotFound(_)) => return Err(VmmError::NotFound(name.into())),
+                        Err(e) => return Err(e),
                     },
                     other => crate::probe::check(ep, other).await?,
                 };
@@ -3143,7 +3228,7 @@ impl ContainerRuntime {
                 }
                 // Fail fast when the container's command exited: its
                 // probe can never pass.
-                if let Some(i) = self.inspect(name).await?
+                if let Some(i) = self.inspect(id).await?
                     && Self::status_from(&i) == Status::Stopped
                 {
                     let code = i.state.as_ref().and_then(|s| s.exit_code);
@@ -3164,6 +3249,25 @@ impl ContainerRuntime {
             }
         }
         Ok(())
+    }
+
+    /// Reads container `id`'s `/proc/net/tcp{,6}` through the engine (exec
+    /// `cat`, no shell): the published port's userland proxy accepts before
+    /// the guest listens, so only the container's own netns can tell.
+    async fn guest_tcp_listening_id(&self, id: &str, guest_port: u16) -> Result<Option<bool>> {
+        let text = match self
+            .exec_capture(id, &["cat", "/proc/net/tcp", "/proc/net/tcp6"])
+            .await
+        {
+            Ok(t) => t,
+            Err(VmmError::NotFound(n)) => return Err(VmmError::NotFound(n)),
+            // No `cat` in the image, or exec refused: the caller falls back.
+            Err(e) => {
+                tracing::debug!(container = id, error = %e, "procfs probe unavailable");
+                return Ok(None);
+            }
+        };
+        Ok(crate::probe::proc_net_listens(&text, guest_port))
     }
 
     /// Runs `argv` in the container (no shell) and returns its stdout, capped
@@ -3798,7 +3902,7 @@ fn pull_error_is_transient(message: &str) -> bool {
         "toomanyrequests",
         "rate limit",
     ];
-    if PERMANENT.iter().any(|p| l.contains(p)) {
+    if PERMANENT.iter().any(|p| l.contains(p)) || cua_create_failure::untrusted_certificate(&l) {
         return false;
     }
     const TRANSIENT: &[&str] = &[
@@ -4089,6 +4193,8 @@ mod tests {
             "unauthorized: authentication required",
             "write /var/lib/docker/tmp: no space left on device",
             "toomanyrequests: You have reached your pull rate limit (timeout)",
+            // The digest has a 503 in it.
+            "sha256:1eb503: tls: failed to verify certificate: x509: certificate signed by unknown authority",
             "boom",
         ] {
             assert!(!pull_error_is_transient(m), "{m}");
@@ -4805,10 +4911,13 @@ mod tests {
                         } else if method == "GET" && path.ends_with("/containers/box/json") {
                             match &g.box_entry {
                                 Some((cid, label)) => {
-                                    let labels = match label {
-                                        Some(l) => serde_json::json!({ LABEL_CREATE: l }),
-                                        None => serde_json::json!({}),
-                                    };
+                                    let mut labels = serde_json::json!({
+                                        LABEL_SANDBOX: "true",
+                                        LABEL_NAME: "box",
+                                    });
+                                    if let Some(l) = label {
+                                        labels[LABEL_CREATE] = l.as_str().into();
+                                    }
                                     (
                                         "200 OK",
                                         serde_json::json!({
@@ -4978,6 +5087,526 @@ mod tests {
         assert_eq!(state.lock().unwrap().deletes, vec!["cid-aaa", "cid-pool"]);
 
         srv.abort();
+    }
+
+    fn sandbox_labels(name: &str, home: &str) -> HashMap<String, String> {
+        [
+            (LABEL_SANDBOX, "true"),
+            (LABEL_NAME, name),
+            (LABEL_MANAGED, "true"),
+            (LABEL_KIND, "sandbox"),
+            (LABEL_HOME, home),
+        ]
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .into()
+    }
+
+    #[test]
+    fn only_labels_this_home_wrote_for_the_name_make_a_container_ours() {
+        let with = |k: &str, v: &str| {
+            let mut l = sandbox_labels("box", "home-a");
+            l.insert(k.into(), v.into());
+            l
+        };
+        let without = |k: &str| {
+            let mut l = sandbox_labels("box", "home-a");
+            l.remove(k);
+            l
+        };
+        let ours = |l: &HashMap<String, String>| labels_owned("box", l, "home-a");
+        assert!(ours(&sandbox_labels("box", "home-a")));
+        // Containers from before the kind and home labels.
+        assert!(ours(&without(LABEL_KIND)));
+        assert!(ours(&without(LABEL_HOME)));
+        // An image build's container is made, and deleted, the same way.
+        assert!(ours(&with(LABEL_KIND, "build")));
+
+        assert!(!ours(&HashMap::new()));
+        assert!(!ours(&HashMap::from([(
+            LABEL_MANAGED.into(),
+            "true".into()
+        )])));
+        assert!(!ours(&without(LABEL_SANDBOX)));
+        assert!(!ours(&with(LABEL_SANDBOX, "false")));
+        assert!(!ours(&without(LABEL_NAME)));
+        assert!(!ours(&with(LABEL_NAME, "other")));
+        assert!(!ours(&with(LABEL_HOME, "home-b")));
+        assert!(!ours(&with(LABEL_SIDECAR_OF, "box")));
+        // `docker run --name box <a checkpoint of box>` inherits its labels.
+        for kind in [
+            "checkpoint",
+            "intermediate",
+            "prepared",
+            "sidecar",
+            "helper",
+        ] {
+            assert!(!ours(&with(LABEL_KIND, kind)), "{kind}");
+        }
+
+        // A claimed pool member keeps the name it was created with.
+        let mut claimed = sandbox_labels("cua-pool-1", "home-a");
+        assert!(!ours(&claimed), "renamed, but no pool member");
+        claimed.insert(LABEL_POOL.into(), "true".into());
+        assert!(ours(&claimed));
+        assert!(!labels_owned("box", &claimed, "home-b"));
+        assert!(!ours(&{
+            let mut l = with(LABEL_POOL, "true");
+            l.insert(LABEL_NAME.into(), "other".into());
+            l
+        }));
+
+        // What the create paths write passes.
+        let spec = StartSpec::new("box", ImageSource::Existing);
+        let body = create_body("box", "img", &spec, HashMap::new(), "runc".into());
+        assert!(labels_owned("box", &body.labels.unwrap(), &home_tag()));
+    }
+
+    /// Containers of [`fake_engine`]: id, name, labels, state.
+    #[cfg(unix)]
+    type FakeContainers = Vec<(String, String, HashMap<String, String>, &'static str)>;
+
+    /// A Docker API that resolves `/containers/<ref>` as Docker does (a name,
+    /// an id or an id prefix) and records every request that is not a read.
+    #[cfg(unix)]
+    fn fake_engine(
+        dir: &std::path::Path,
+        containers: FakeContainers,
+    ) -> (ContainerRuntime, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sock = dir.join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let containers = Arc::new(std::sync::Mutex::new(containers));
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                let (log, containers) = (log.clone(), containers.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match c.read(&mut chunk).await {
+                            Ok(n) if n > 0 => buf.extend_from_slice(&chunk[..n]),
+                            _ => return,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    let (head, sent) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+                    let mut left = head
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                        .unwrap_or(0usize)
+                        .saturating_sub(sent.len());
+                    while left > 0 {
+                        match c.read(&mut chunk).await {
+                            Ok(n) if n > 0 => left = left.saturating_sub(n),
+                            _ => return,
+                        }
+                    }
+                    let mut parts = req.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_string();
+                    let target = parts.next().unwrap_or("").to_string();
+                    let path = target.split('?').next().unwrap_or("").to_string();
+                    let rest = path.split("/containers/").nth(1).unwrap_or("");
+                    let (wanted, verb) = rest.split_once('/').unwrap_or((rest, ""));
+                    if method != "GET" {
+                        log.lock().unwrap().push(format!("{method} {rest}"));
+                    }
+                    let (status, body) = {
+                        let mut all = containers.lock().unwrap();
+                        let at = all
+                            .iter()
+                            .position(|(id, name, ..)| name == wanted || id == wanted)
+                            .or_else(|| {
+                                all.iter().position(|(id, ..)| {
+                                    !wanted.is_empty() && id.starts_with(wanted)
+                                })
+                            });
+                        match (method.as_str(), verb, at) {
+                            ("GET", ..)
+                                if path.contains("/images/") && !path.contains("cua-vmm") =>
+                            {
+                                (200, r#"{"Id":"sha256:img"}"#.to_string())
+                            }
+                            ("POST", ..) if rest == "create" => {
+                                let name = target
+                                    .split(['?', '&'])
+                                    .find_map(|q| q.strip_prefix("name="))
+                                    .unwrap_or_default();
+                                // As an engine that answers without an id.
+                                let id = if name == "no-id" {
+                                    String::new()
+                                } else {
+                                    "f0".repeat(32)
+                                };
+                                all.push((id.clone(), name.into(), HashMap::new(), "created"));
+                                let made = serde_json::json!({ "Id": id, "Warnings": [] });
+                                (201, made.to_string())
+                            }
+                            ("POST", "start", Some(at)) => {
+                                all[at].3 = "running";
+                                (204, String::new())
+                            }
+                            ("GET", "", _) if rest == "json" => {
+                                // The engine filters by label.
+                                let rows: Vec<_> = all
+                                    .iter()
+                                    .filter(|(_, _, l, _)| l.contains_key(LABEL_SIDECAR_OF))
+                                    .map(|(id, name, labels, state)| {
+                                        serde_json::json!({
+                                            "Id": id, "Names": [format!("/{name}")],
+                                            "Labels": labels, "State": state,
+                                        })
+                                    })
+                                    .collect();
+                                (200, serde_json::Value::from(rows).to_string())
+                            }
+                            ("GET", "json", Some(at)) => {
+                                let (id, name, labels, state) = &all[at];
+                                let v = serde_json::json!({
+                                    "Id": id, "Name": format!("/{name}"),
+                                    "Config": { "Labels": labels },
+                                    "State": {
+                                        "Status": state, "ExitCode": 3,
+                                        "FinishedAt": "2026-01-01T00:00:00Z",
+                                    },
+                                });
+                                (200, v.to_string())
+                            }
+                            ("DELETE", "", Some(at)) => {
+                                all.remove(at);
+                                (204, String::new())
+                            }
+                            ("POST", "stop" | "pause", Some(at)) => {
+                                all[at].3 = if verb == "stop" { "exited" } else { "paused" };
+                                (204, String::new())
+                            }
+                            ("POST", "unpause", Some(at)) => {
+                                all[at].3 = "running";
+                                (204, String::new())
+                            }
+                            ("POST", "exec", Some(_)) => {
+                                (500, r#"{"message":"no exec"}"#.to_string())
+                            }
+                            _ => (404, r#"{"message":"not found"}"#.to_string()),
+                        }
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = c.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        let uri = format!("unix://{}", sock.display());
+        let rt = ContainerRuntime {
+            docker: Docker::connect_with_socket(&uri, 10, bollard::API_DEFAULT_VERSION).unwrap(),
+            endpoint: EngineEndpoint {
+                kind: EngineKind::NativeLinux,
+                uri,
+                source: "test".into(),
+            },
+            cfg: ContainerConfig {
+                prefer_gvisor: false,
+                ..ContainerConfig::default()
+            },
+            oci_runtime: Mutex::new(Some("runc".into())),
+            engine_cpus: Mutex::new(Some(4)),
+            snap: tokio::sync::OnceCell::new(),
+            runsc_files: tokio::sync::OnceCell::new(),
+            podman_version: tokio::sync::OnceCell::new(),
+            engine_caps: tokio::sync::Mutex::new(None),
+            claimed_creates: std::sync::Mutex::new(HashMap::new()),
+        };
+        (rt, seen)
+    }
+
+    /// The user's `postgres`, another home's Space, a sidecar, a container
+    /// run from a checkpoint image and an id prefix are no sandboxes of this
+    /// home: no operation sends the engine a single change for them.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_container_cua_did_not_create_is_never_touched() {
+        crate::host::temp_home();
+        let id = "deadbeef".repeat(8);
+        let mut sidecar = sandbox_labels("sc", &home_tag());
+        sidecar.insert(LABEL_SIDECAR_OF.into(), "box".into());
+        let mut from_image = sandbox_labels("ckpt", &home_tag());
+        from_image.insert(LABEL_KIND.into(), "checkpoint".into());
+        for (name, labels) in [
+            ("postgres", HashMap::new()),
+            ("theirs", sandbox_labels("theirs", "0123456789ab")),
+            ("sc", sidecar),
+            ("ckpt", from_image),
+            ("renamed", sandbox_labels("before", &home_tag())),
+        ] {
+            for state in ["running", "paused", "exited"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (rt, seen) = fake_engine(
+                    dir.path(),
+                    vec![(id.clone(), name.into(), labels.clone(), state)],
+                );
+                let none = ClaimIdentity::default();
+                for (what, r) in [
+                    ("delete", rt.delete(name).await),
+                    ("stop", rt.stop(name).await),
+                    ("suspend", rt.suspend(name).await),
+                    ("resume", rt.resume(name).await.map(drop)),
+                    ("status", rt.status(name).await.map(drop)),
+                    ("checkpoint", rt.checkpoint(name, "ck").await.map(drop)),
+                    ("claim", rt.claim(name, "new", &none).await.map(drop)),
+                    ("fork", rt.fork(name, "forked").await),
+                    ("endpoints", rt.endpoints(name).await.map(drop)),
+                    ("guest_exec", rt.guest_exec(name).await.map(drop)),
+                    (
+                        "guest_tcp_listening",
+                        rt.guest_tcp_listening(name, 80).await.map(drop),
+                    ),
+                ] {
+                    assert!(
+                        matches!(&r, Err(VmmError::NotFound(n)) if n == name),
+                        "{what} {name} {state}: {r:?}"
+                    );
+                }
+                assert_eq!(
+                    rt.delete_if_owned(name, "create-a").await.unwrap(),
+                    DeleteOwned::NotOwned
+                );
+                assert!(rt.exit_of(name).await.unwrap().is_none());
+                // Never adopted by a start either.
+                let mut spec = StartSpec::new(name, ImageSource::oci("alpine:3.20"));
+                spec.container_runtime = Some("runc".into());
+                let r = rt.start(&spec).await;
+                assert!(matches!(r, Err(VmmError::AlreadyExists(_))), "{r:?}");
+                spec.image = ImageSource::Existing;
+                let r = rt.start(&spec).await;
+                assert!(matches!(r, Err(VmmError::NotFound(_))), "{r:?}");
+                assert_eq!(seen.lock().unwrap().as_slice(), [""; 0], "{name} {state}");
+            }
+        }
+    }
+
+    /// Docker resolves an id prefix wherever it takes a name, also that of a
+    /// Space this home does own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_id_prefix_names_no_sandbox() {
+        crate::host::temp_home();
+        let id = "deadbeef".repeat(8);
+        let dir = tempfile::tempdir().unwrap();
+        let mut labels = sandbox_labels("box", &home_tag());
+        labels.insert(LABEL_CREATE.into(), "create-a".into());
+        let (rt, seen) = fake_engine(
+            dir.path(),
+            vec![(id.clone(), "box".into(), labels, "running")],
+        );
+        for name in ["deadbeef", "d", id.as_str()] {
+            for (what, r) in [
+                ("delete", rt.delete(name).await),
+                ("stop", rt.stop(name).await),
+                ("suspend", rt.suspend(name).await),
+                ("resume", rt.resume(name).await.map(drop)),
+                ("status", rt.status(name).await.map(drop)),
+                ("guest_exec", rt.guest_exec(name).await.map(drop)),
+                (
+                    "guest_tcp_listening",
+                    rt.guest_tcp_listening(name, 80).await.map(drop),
+                ),
+            ] {
+                assert!(matches!(r, Err(VmmError::NotFound(_))), "{what}: {r:?}");
+            }
+            assert_eq!(
+                rt.delete_if_owned(name, "create-a").await.unwrap(),
+                DeleteOwned::NotFound
+            );
+        }
+        assert_eq!(seen.lock().unwrap().as_slice(), [""; 0]);
+    }
+
+    /// An owned sandbox is acted on by its full id, its own sidecars with it,
+    /// and another home's leftover sidecar of the same sandbox name is not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_owned_container_is_changed_by_its_full_id() {
+        crate::host::temp_home();
+        let (id, sc, other) = ("a1".repeat(32), "b2".repeat(32), "c3".repeat(32));
+        let sidecar = |home: &str| {
+            HashMap::from([
+                (LABEL_SANDBOX.to_string(), "true".to_string()),
+                (LABEL_SIDECAR_OF.to_string(), "own-by-id".to_string()),
+                (LABEL_KIND.to_string(), "sidecar".to_string()),
+                (LABEL_HOME.to_string(), home.to_string()),
+            ])
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, seen) = fake_engine(
+            dir.path(),
+            vec![
+                (
+                    id.clone(),
+                    "own-by-id".into(),
+                    sandbox_labels("own-by-id", &home_tag()),
+                    "running",
+                ),
+                (
+                    sc.clone(),
+                    "own-by-id-sc-db".into(),
+                    sidecar(&home_tag()),
+                    "running",
+                ),
+                (
+                    other.clone(),
+                    "elsewhere".into(),
+                    sidecar("0123456789ab"),
+                    "running",
+                ),
+            ],
+        );
+        let exec = rt.guest_exec("own-by-id").await.unwrap().expect("exec");
+        let _ = exec.exec(ExecRequest::sh("true")).await;
+        assert_eq!(rt.guest_tcp_listening("own-by-id", 80).await.unwrap(), None);
+        assert_eq!(rt.guest_tcp_listening_id(&id, 80).await.unwrap(), None);
+        rt.suspend("own-by-id").await.unwrap();
+        rt.resume("own-by-id").await.unwrap();
+        rt.stop("own-by-id").await.unwrap();
+        rt.delete("own-by-id").await.unwrap();
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(
+            seen[..11],
+            [
+                format!("POST {id}/exec"),
+                format!("POST {id}/exec"),
+                format!("POST {id}/exec"),
+                format!("POST {id}/pause"),
+                format!("POST {sc}/pause"),
+                format!("POST {id}/unpause"),
+                format!("POST {sc}/unpause"),
+                format!("POST {sc}/stop"),
+                format!("POST {id}/stop"),
+                format!("DELETE {sc}"),
+                format!("DELETE {id}"),
+            ],
+            "{seen:?}"
+        );
+        assert!(!seen.iter().any(|r| r.contains(&other)), "{seen:?}");
+        assert!(!seen.iter().any(|r| r.contains("own-by-id")), "{seen:?}");
+    }
+
+    /// A container of a sidecar's name that is not this sandbox's sidecar is
+    /// neither replaced nor started, stopped or not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_foreign_container_of_a_sidecars_name_is_never_touched() {
+        crate::host::temp_home();
+        let labelled = |sandbox: &str, home: &str| {
+            HashMap::from([
+                (LABEL_SANDBOX.to_string(), "true".to_string()),
+                (LABEL_SIDECAR_OF.to_string(), sandbox.to_string()),
+                (LABEL_KIND.to_string(), "sidecar".to_string()),
+                (LABEL_HOME.to_string(), home.to_string()),
+            ])
+        };
+        let mut spec = StartSpec::new("side", ImageSource::oci("alpine:3.20"));
+        spec.container_runtime = Some("runc".into());
+        spec.sidecars = vec![SidecarSpec {
+            name: "db".into(),
+            image: "postgres:17".into(),
+            command: None,
+            env: Default::default(),
+            ports: vec![],
+        }];
+        let id = "deadbeef".repeat(8);
+        for labels in [
+            HashMap::new(),
+            labelled("other", &home_tag()),
+            labelled("side", "0123456789ab"),
+        ] {
+            for state in ["exited", "created", "running"] {
+                let dir = tempfile::tempdir().unwrap();
+                let (rt, seen) = fake_engine(
+                    dir.path(),
+                    vec![(id.clone(), "side-sc-db".into(), labels.clone(), state)],
+                );
+                let r = rt.ensure_sidecars(&spec).await;
+                assert!(
+                    matches!(&r, Err(VmmError::AlreadyExists(n)) if n == "side-sc-db"),
+                    "{state}: {r:?}"
+                );
+                assert_eq!(seen.lock().unwrap().as_slice(), [""; 0], "{state}");
+            }
+        }
+
+        // Its own stopped sidecar is replaced, and started by the new id.
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, seen) = fake_engine(
+            dir.path(),
+            vec![(
+                id.clone(),
+                "side-sc-db".into(),
+                labelled("side", &home_tag()),
+                "exited",
+            )],
+        );
+        rt.ensure_sidecars(&spec).await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [
+                format!("DELETE {id}"),
+                "POST create".into(),
+                format!("POST {}/start", "f0".repeat(32)),
+            ]
+        );
+    }
+
+    /// Without the id of what it created nothing can be addressed safely: the
+    /// create fails, and no container is removed by the name.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_create_answered_without_an_id_fails_and_removes_nothing() {
+        crate::host::temp_home();
+        let dir = tempfile::tempdir().unwrap();
+        let (rt, seen) = fake_engine(dir.path(), vec![]);
+        let spec = StartSpec::new("no-id", ImageSource::Existing);
+        let body = create_body("no-id", "img", &spec, HashMap::new(), "runc".into());
+        let r = rt.create_container_with_body("no-id", None, body).await;
+        assert!(matches!(r, Err(VmmError::Engine(_))), "{r:?}");
+        assert_eq!(seen.lock().unwrap().as_slice(), ["POST create"]);
+    }
+
+    /// An engine that cannot say whose container it is gets no delete.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_inspect_deletes_nothing() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        crate::host::temp_home();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rt, _) = fake_engine(dir.path(), vec![]);
+        let sock = dir.path().join("broken.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                log.lock()
+                    .unwrap()
+                    .push(req.split(' ').next().unwrap_or("").to_string());
+                let _ = c
+                    .write_all(
+                        b"HTTP/1.1 500 X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+        let uri = format!("unix://{}", sock.display());
+        rt.docker = Docker::connect_with_socket(&uri, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        let r = rt.delete("box").await;
+        assert!(matches!(r, Err(VmmError::Engine(_))), "{r:?}");
+        assert!(seen.lock().unwrap().iter().all(|m| m == "GET"));
     }
 
     #[cfg(unix)]

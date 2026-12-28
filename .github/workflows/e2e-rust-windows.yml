@@ -504,7 +504,7 @@ jobs:
             $connected = $false
             foreach ($attempt in 1..30) {
               if ($daemon.HasExited) { throw "installed daemon exited early with code $($daemon.ExitCode)" }
-              $config = (& $installed --socket $socket call get_config '{}' 2>$null | Out-String).Trim()
+              $config = (& $installed call --socket $socket get_config '{}' 2>$null | Out-String).Trim()
               if ($LASTEXITCODE -eq 0) {
                 $config | Tee-Object -FilePath $configPath
                 $connected = $true

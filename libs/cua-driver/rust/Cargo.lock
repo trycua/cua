@@ -940,24 +940,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cua-agent-setup"
-version = "0.35.14"
-dependencies = [
- "base64",
- "chrono",
- "cua-home",
- "hex",
- "include_dir",
- "jsonc-parser",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2",
- "thiserror 2.0.18",
- "toml_edit 0.25.12+spec-1.1.0",
-]
-
-[[package]]
 name = "cua-driver"
 version = "0.87.0"
 dependencies = [
@@ -965,10 +947,11 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64",
+ "clap",
  "core-foundation",
- "cua-agent-setup",
  "cua-driver-contract",
  "cua-driver-core",
+ "cua-driver-live",
  "cua-driver-sdk",
  "cua-driver-testkit",
  "cua-telemetry",
@@ -977,7 +960,6 @@ dependencies = [
  "dispatch2",
  "embed-resource",
  "flate2",
- "httparse",
  "image",
  "jsonschema",
  "libc",
@@ -991,12 +973,10 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
- "serde_yaml_ng",
  "sha2",
  "tar",
  "tempfile",
  "tokio",
- "toml_edit 0.25.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
  "ureq",
@@ -1004,7 +984,6 @@ dependencies = [
  "windows 0.61.3",
  "zbus",
  "zeroize",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -1088,6 +1067,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "cua-driver-live"
+version = "0.87.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64",
+ "cua-driver-contract",
+ "cua-driver-core",
+ "cua-driver-sdk",
+ "cursor-overlay",
+ "image",
+ "jsonschema",
+ "platform-linux",
+ "platform-macos",
+ "platform-windows",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+ "windows 0.61.3",
+ "zune-jpeg",
+]
+
+[[package]]
 name = "cua-driver-sdk"
 version = "0.87.0"
 dependencies = [
@@ -1148,14 +1155,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cua-home"
-version = "0.35.14"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "cua-perception"
 version = "0.2.3"
 dependencies = [
@@ -1172,7 +1171,7 @@ dependencies = [
 
 [[package]]
 name = "cua-telemetry"
-version = "0.35.14"
+version = "0.36.5"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -1981,25 +1980,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "include_dir"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "923d117408f1e49d914f1a379a309cffe4f18c05cf4e3d12e613a15fc81bd0dd"
-dependencies = [
- "include_dir_macros",
-]
-
-[[package]]
-name = "include_dir_macros"
-version = "0.7.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7cab85a7ed0bd5f0e76d93846e0147172bed2e2d3f859bcc33a8d9699cad1a75"
-dependencies = [
- "proc-macro2",
- "quote",
-]
-
-[[package]]
 name = "indexmap"
 version = "2.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2049,15 +2029,6 @@ dependencies = [
  "futures-util",
  "once_cell",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "jsonc-parser"
-version = "0.33.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ff5a48f48971be8e762a6ff955725a0802b6e46c441057992da5a673db9fd3a"
-dependencies = [
- "serde_json",
 ]
 
 [[package]]

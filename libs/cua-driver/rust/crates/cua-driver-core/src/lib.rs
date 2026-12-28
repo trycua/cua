@@ -13,6 +13,8 @@
 // here would churn every adapter's call sites for no runtime gain.
 #![allow(clippy::result_large_err)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 pub mod mcp_skills;
 pub mod mcp_wire;
 
@@ -49,6 +51,19 @@ pub fn is_embedded_sentinel(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
 }
 
+static HOST_OWNED_RUNTIME: AtomicBool = AtomicBool::new(false);
+
+/// Say that a host app owns this process without [`embedded_mode`]: the SDK's
+/// private worker, whose cleared environment has no marker.
+pub fn treat_as_host_owned() {
+    HOST_OWNED_RUNTIME.store(true, Ordering::Relaxed);
+}
+
+/// Whether what this process does lands under the identity of a host app.
+pub fn host_owned_runtime() -> bool {
+    embedded_mode() || HOST_OWNED_RUNTIME.load(Ordering::Relaxed)
+}
+
 /// Parent-EOF shutdown is valid only for a directly embedded daemon. Requiring
 /// both sentinels prevents an ambient variable from changing ordinary
 /// standalone or MCP stdin behavior.
@@ -64,7 +79,6 @@ pub mod app_names;
 pub mod authority;
 pub mod authorization;
 pub mod background_input;
-pub mod background_retry;
 pub mod batch_tools;
 pub mod blocking;
 pub mod browser;
@@ -88,10 +102,12 @@ pub mod desktop_capture_scale;
 pub mod desktop_pointer;
 pub mod desktop_state;
 pub mod dispatch_identity;
+pub mod drag_path;
 pub mod driver_surface;
 pub mod element_frame;
 pub mod element_query;
 pub mod element_token;
+mod engine;
 pub mod health_report;
 pub mod image_defaults;
 pub mod image_utils;
@@ -133,7 +149,6 @@ pub mod tool_args;
 pub mod tool_schema;
 pub mod typed_text;
 pub mod ui_tree_revision;
-pub mod unfocused_text;
 pub mod unsupported_platform;
 pub mod user_activity;
 pub mod walk_budget;
@@ -142,6 +157,7 @@ pub mod window_inspection;
 pub mod window_observation;
 pub mod window_state_view;
 pub mod window_target;
+pub mod wire;
 
 pub use cua_driver_contract::TOOL_INVOCATION_FAILED_CODE;
 pub use recording::{video, RecordingSession};

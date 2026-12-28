@@ -8,48 +8,7 @@
 //! both the `check_permissions` MCP tool and the startup permissions gate
 //! (`super::gate`).
 
-/// Scope of the current process's macOS Accessibility TCC grant.
-///
-/// On macOS 27.3+, Apple split Accessibility into all-applications trust and
-/// per-application trust ("Choose Apps" under System & App Protection
-/// Override). Bare `AXIsProcessTrusted()` returns `true` for both. Probing
-/// `AXIsProcessTrustedWithOptions` with
-/// `kAXTrustedCheckOptionTargetBundleIdentifier = kAXTrustedCheckTargetAllApplications`
-/// distinguishes them using public `HIServices` symbols without touching
-/// private TCC APIs.
-///
-/// On macOS versions earlier than 27.3 (where those symbols are not exported),
-/// trust is binary: [`Self::AllApps`] when `AXIsProcessTrusted()` is `true`,
-/// otherwise [`Self::None`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccessibilityScope {
-    /// Trusted to control all applications (or macOS < 27.3 where trust is global).
-    AllApps,
-    /// macOS 27.3+: `AXIsProcessTrusted()` is `true`, but the process is not
-    /// trusted for all applications (`kAXTrustedCheckTargetAllApplications` is
-    /// `false`). Only user-selected applications are allowed; unapproved apps
-    /// refuse requests with `kAXErrorAPIDisabled` or prompt under "Ask First".
-    PerApp,
-    /// Not trusted for any application.
-    None,
-}
-
-impl AccessibilityScope {
-    /// True when at least some Accessibility trust is active (`AllApps` or `PerApp`).
-    pub const fn is_granted(self) -> bool {
-        !matches!(self, Self::None)
-    }
-
-    /// Stable wire string matching serde's `snake_case` representation.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::AllApps => "all_apps",
-            Self::PerApp => "per_app",
-            Self::None => "none",
-        }
-    }
-}
+use super::answer::AccessibilityScope;
 
 /// Snapshot of which TCC grants are active for the current process.
 ///
@@ -391,27 +350,6 @@ mod tests {
             classify_accessibility_scope(false, None),
             AccessibilityScope::None
         );
-    }
-
-    #[test]
-    fn accessibility_scope_wire_strings_and_granted_flag_match() {
-        let cases = [
-            (AccessibilityScope::AllApps, true, "all_apps"),
-            (AccessibilityScope::PerApp, true, "per_app"),
-            (AccessibilityScope::None, false, "none"),
-        ];
-        for (scope, granted, wire) in cases {
-            assert_eq!(scope.is_granted(), granted);
-            assert_eq!(scope.as_str(), wire);
-            assert_eq!(
-                serde_json::to_value(scope).unwrap(),
-                serde_json::json!(wire)
-            );
-            assert_eq!(
-                serde_json::from_value::<AccessibilityScope>(serde_json::json!(wire)).unwrap(),
-                scope
-            );
-        }
     }
 
     fn parse_macos_major_minor(version: &str) -> Option<(u32, u32)> {

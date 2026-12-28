@@ -111,15 +111,28 @@ pub async fn sweep(relay: &Relay) -> Result<SweepReport, String> {
     }
     let mut touched = Vec::new();
     for (id, who) in &remove {
-        match relay.directory.remove_shares(id, who).await {
-            Ok(Some(record)) => {
+        let clean = async {
+            // Nothing to clean, and no audit log to write to, once the owner
+            // is erased.
+            if relay.machine_record(id).is_none() {
+                return Ok(None);
+            }
+            let changed = relay.directory.remove_shares(id, who).await?;
+            if let Some(record) = &changed {
+                audit_sweep(relay, record, who);
+            }
+            Ok(changed)
+        };
+        match relay.erasures.run(clean).await.unwrap_or(Ok(None)) {
+            Ok(Some(_)) => {
                 report.removed += who.len();
                 touched.push(id.clone());
                 tracing::info!(machine = %id, people = who.len(), "outside shares removed (team-only sharing)");
-                audit_sweep(relay, &record, who);
             }
             Ok(None) => {}
-            Err(e) => tracing::warn!(machine = %id, error = %e, "share sweep: could not save"),
+            Err::<_, crate::directory::DirectoryError>(e) => {
+                tracing::warn!(machine = %id, error = %e, "share sweep: could not save")
+            }
         }
     }
     if !touched.is_empty() {

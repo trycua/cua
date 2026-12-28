@@ -18,8 +18,11 @@ pub mod live;
 mod stacking;
 pub(crate) use stacking::accessibility;
 
-use super::handback::{self, Borrowed, FocusGuardReport, FocusNative, SavedFocus};
 use super::Request;
+use super::{
+    handback::{self, Borrowed, FocusNative, SavedFocus},
+    FocusGuardReport,
+};
 use anyhow::{anyhow, Result};
 use cua_driver_core::desktop_state::{DesktopMode, Dispatch, Window as DesktopWindow};
 use std::collections::HashSet;
@@ -111,10 +114,6 @@ impl X {
             .atom;
         let wm = self.first(self.root, atom, AtomEnum::WINDOW)?;
         (self.first(wm, atom, AtomEnum::WINDOW) == Some(wm)).then(|| self.window_title(wm))
-    }
-
-    pub(super) fn focus_pair(&self) -> (Option<Window>, Window) {
-        (self.active_window(), self.core_focus().0)
     }
 
     pub(super) fn active_window(&self) -> Option<Window> {

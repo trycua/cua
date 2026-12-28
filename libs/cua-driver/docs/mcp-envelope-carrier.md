@@ -1,35 +1,16 @@
 # Typed Driver envelopes over MCP
 
-This opt-in candidate implements the [accepted RFC 2512 transport addendum](../../../docs/rfcs/2512-mcp-envelope-carrier.md).
-It is not a released SDK feature or a qualification of an existing guest image.
+This is the wire contract of the [accepted RFC 2512 transport addendum](../../../docs/rfcs/2512-mcp-envelope-carrier.md).
+cua-spacesd implements it on its `/mcp` endpoint, on by default;
+`CUA_ENV_MCP_ENVELOPES=0` turns it off. The `cua-driver` binary does not serve
+it. The receiver is [`cua-driver-sdk`'s](../rust/crates/cua-driver-sdk/src/remote_receiver.rs).
+
 The extension carries the canonical Driver envelopes through an existing MCP
-transport. It does not replace cua-spacesd, add agent tools, or open a port.
+session. It adds no agent tools and opens no port. A request cannot select
+permissions, an endpoint path, or an independent trusted session. Do not log raw
+action arguments or results.
 
-## Runtime ownership and opt-in
-
-Set `CUA_DRIVER_MCP_ENVELOPES=1` in the trusted launcher. An absent value or `0`
-keeps the existing MCP implementation. Other values fail startup.
-
-For direct stdio, the MCP process owns the runtime. For an explicitly selected
-daemon, both the proxy and daemon must opt in. The proxy requests an envelope
-stream on the existing authenticated local socket or named pipe. The daemon
-creates and owns the typed sessions. The proxy gains no trusted-session binding
-authority. An old or disabled daemon refuses the upgrade; the proxy does not
-fall back to another protocol or runtime.
-
-The receiver uses `CUA_DRIVER_ENVELOPE_PERMISSION_MODE`, with Standard as the
-default. Unrestricted requires the existing explicit unrestricted host
-acknowledgement as well as launcher selection. Capability-manifest hosts remain
-unsupported by this first receiver slice. A request cannot select permissions,
-an endpoint path, or an independent trusted session.
-
-The same stateful MCP HTTP wrapper can carry the stdio stream. A deployment
-still needs its existing authentication boundary and a verified wrapper logging
-policy. Do not log raw action arguments or results. This change does not enable
-the extension in any image, expose a public unauthenticated listener, or require
-the separate private HTTP receiver listener.
-
-## Wire contract for this candidate
+## Wire contract
 
 `initialize` adds the following capability without changing the ordinary tools:
 
@@ -66,37 +47,22 @@ Messages contain bounded reasons, not raw request bodies.
 
 ## Lifecycle and limits
 
-Each accepted transport owns a separate receiver registry. Another transport
+Each MCP session owns a separate receiver registry. Another session
 cannot use its connection IDs. The existing receiver supplies real generations,
 deadlines, request ledgers, cancellation, session binding, and permission checks.
 There is no action replay or reconnect after a replaced daemon or guest.
 
-Open, cancel, and close do not wait behind pending exchanges. The stream limits
-pending action requests to 32 and input lines to 1 MiB. The receiver limits
+Open, cancel, and close do not wait behind pending exchanges. The receiver limits
 connections to 64, exchanges to 32, and serialized envelope results to 16 MiB.
-Writes have a 10-second bound including lock wait. Idle receiver entries expire
-after five minutes without active work, checked at least every 30 seconds.
+Idle receiver entries expire after five minutes without active work.
 
-EOF, output failure, or task cancellation invalidates owned receivers before
-aborting transport work. Closing a proxy stream does not shut down a shared
-daemon. Direct stdio still shuts down its owned runtime. Interrupted native
-effects can outlive the request: cancellation is not rollback, and unknown
-completion remains unknown. Closing the MCP HTTP session is not guest resource
-cleanup.
+Deleting the MCP session closes its receivers. Interrupted native effects can
+outlive the request: cancellation is not rollback, and unknown completion remains
+unknown. Closing the MCP session is not guest resource cleanup.
 
-## Verification and release gate
-
-Run the focused deterministic tests from `libs/cua-driver/rust`:
+## Verification
 
 ```sh
-cargo test -p cua-driver --bin cua-driver mcp_envelope --locked
-cargo test -p cua-driver --bin cua-driver driver_service_http --locked
-cargo test -p cua-driver --bin cua-driver proxy --locked
+cd libs/cua-driver/rust && cargo test -p cua-driver-sdk --lib remote_ --locked
+cd libs/cua-spacesd && cargo test -p cua-spacesd-server --test mcp_envelope --locked
 ```
-
-Before image enablement, separately prove the generated SDK carrier, real
-Linux/Windows guest effects, concurrent session isolation, cancellation,
-replacement, cua-spacesd compatibility, and owned-resource cleanup. A
-successful wrapper handshake or these headless tests do not prove desktop
-behavior. Keep existing images and connection defaults unchanged until that
-qualification and the separate rollout approval are complete.

@@ -64,6 +64,7 @@ pub mod portal_screenshot;
 mod primary_seat;
 #[cfg(any(feature = "portal-input", test))]
 mod region_route;
+pub(crate) mod seat_input;
 pub(crate) mod shell_cursor;
 pub mod shell_helper;
 mod shm;
@@ -100,7 +101,7 @@ pub use layout::DesktopInputSpace;
 pub(crate) use layout::{desktop_layout, ipc_layout, screen_report};
 #[cfg(test)]
 pub(crate) use pointer::tests::vptr_output_mode_tests as fake_pointer;
-pub(crate) use pointer::{click_window, element_pointer_gap, PointerButton};
+pub(crate) use pointer::{click_focused, element_pointer_gap, PointerButton};
 pub use pointer::{drag, last_synth_cursor_pos, scroll, scroll_at};
 pub(crate) use text_keys::NOTHING_TYPED;
 pub(crate) use windows::{

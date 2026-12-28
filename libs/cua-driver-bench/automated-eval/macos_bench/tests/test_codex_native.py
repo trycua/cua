@@ -433,7 +433,7 @@ class CuaDriverUnderCodexTest(unittest.TestCase):
                 "cua": {
                     "type": "stdio",
                     "command": "/w/cua-driver",
-                    "args": ["--socket", "/tmp/s", "mcp"],
+                    "args": ["mcp", "--socket", "/tmp/s"],
                     "env": {"CUA_DRIVER_HOME": "/w/h"},
                 }
             }
@@ -446,7 +446,7 @@ class CuaDriverUnderCodexTest(unittest.TestCase):
             )
             cfg = tomllib.loads((Path(env["CODEX_HOME"]) / "config.toml").read_text("utf-8"))
         server = cfg["mcp_servers"]["cua"]
-        self.assertEqual(server["args"], ["--socket", "/tmp/s", "mcp"])
+        self.assertEqual(server["args"], ["mcp", "--socket", "/tmp/s"])
         self.assertNotIn("enabled_tools", server)
         self.assertEqual(server["env"], {"CUA_DRIVER_HOME": "/w/h"})
         self.assertNotIn("cua_repl", cfg["mcp_servers"])

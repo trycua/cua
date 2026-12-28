@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::era::{Eras, Pos};
 use super::link::Link;
 use super::migrate::{self, Unlogged};
-use super::node::{Inner, save_eras};
+use super::node::{Inner, State, save_eras};
 use super::oplog::{Op, Record};
 use super::wire::{Cond, Hello, Msg, Pending, Rep, Req, Src};
 use crate::backend::{Backend, ObjectMeta};
@@ -115,6 +115,12 @@ impl Inner {
                     applied: st.log.tail(),
                 };
             }
+        }
+        if let Err(e) = self.settle_past().await {
+            return Msg::Error {
+                kind: e.tag().into(),
+                message: e.to_string(),
+            };
         }
         // Runs of small puts that came with their bytes are applied as one
         // batch (one disk barrier, one run of log records).
@@ -256,7 +262,11 @@ impl Inner {
 
     pub(super) async fn handle_snapshot(self: &Arc<Self>, link: &Arc<Link>, at: Pos) -> Msg {
         let _g = self.gate.lock().await;
-        match self.pull_snapshot(link, at).await {
+        let r = match self.settle_past().await {
+            Ok(()) => self.pull_snapshot(link, at).await,
+            Err(e) => Err(e),
+        };
+        match r {
             Ok(()) => Msg::Ack { applied: at },
             Err(e) => Msg::Error {
                 kind: e.tag().into(),
@@ -330,73 +340,114 @@ impl Inner {
     /// keep every version, and queue the changes for the new owner.
     pub(super) async fn reconcile_eras(self: &Arc<Self>) {
         let _g = self.gate.lock().await;
-        if let Err(e) = self.reconcile_locked().await {
+        if let Err(e) = self.settle_past().await {
             tracing::warn!(error = %e, "replica: could not hand over this machine's divergent changes yet");
         }
     }
 
-    async fn reconcile_locked(self: &Arc<Self>) -> Result<()> {
-        let tail_records = {
-            let mut st = self.st.lock().await;
-            let Some(keep) = st.eras.divergence(st.log.tail()) else {
-                return Ok(());
-            };
-            tracing::info!(%keep, "replica: this machine was ahead of the new owner; handing over its tail");
-            st.log.cut_after(keep)?
+    /// Puts right what this machine did before now (gate held): a write cut
+    /// short, then the records a later era left behind. Whatever adds to the
+    /// log or replaces it calls this first: a record past the divergent tail
+    /// would hide it for good.
+    pub(super) async fn settle_past(&self) -> Result<()> {
+        self.recover_intent_gated().await?;
+        self.reconcile_locked().await
+    }
+
+    /// Puts the head of `op`'s key back to what it was before `op`, unless
+    /// something else changed it since (gate held).
+    pub(super) async fn rewind(&self, op: &Op) -> Result<()> {
+        let head = self.store.head(op.key()).await?;
+        let ours = match op {
+            Op::Put { meta, .. } => head.is_some_and(|h| h.version == meta.version),
+            Op::Delete { .. } => head.is_none(),
         };
-        tracing::debug!(n = tail_records.len(), first = ?tail_records.last().map(|r| r.op.key().to_string()), "replica: tail cut");
-        // Newest first: rewind each head to what it was before.
-        for rec in &tail_records {
-            match &rec.op {
-                Op::Put { meta, prev } => {
-                    if self
-                        .store
-                        .head(&meta.key)
-                        .await?
-                        .is_some_and(|h| h.version == meta.version)
-                    {
-                        self.store.set_head(&meta.key, prev.clone()).await?;
-                    }
+        if !ours {
+            return Ok(());
+        }
+        match self.store.set_head(op.key(), op.prev().cloned()).await {
+            // A presence record keeps only its newest version: there is
+            // nothing to go back to.
+            Err(Error::NotFound(_)) => self.store.set_head(op.key(), None).await,
+            r => r,
+        }
+    }
+
+    /// Puts `op` in the outbox as a change against what its key was before,
+    /// unless it already waits there (state lock held).
+    pub(super) fn queue_for_owner(&self, st: &mut State, op: &Op) -> Result<()> {
+        let key = op.key().to_string();
+        let meta = match op {
+            Op::Put { meta, .. } => Some(meta.clone()),
+            Op::Delete { .. } => None,
+        };
+        let base = op.prev().map(|p| p.version.clone());
+        let src = Src::Data {
+            key: key.clone(),
+            version: meta.as_ref().map(|m| m.version.clone()).unwrap_or_default(),
+        };
+        if st
+            .outbox
+            .items()
+            .iter()
+            .any(|p| p.key == key && p.src == src && p.base == base)
+        {
+            return Ok(());
+        }
+        st.outbox.add(Pending {
+            id: crate::new_id(),
+            key,
+            meta,
+            base,
+            cond: Cond::None,
+            machine: self.me.clone(),
+            name: self.name.clone(),
+            ts_ms: self.wall_ms(),
+            src,
+            body: None,
+        })
+    }
+
+    /// [`Inner::reconcile_eras`] with the gate held. The records leave the
+    /// log last: a crash or an error before that finds them there again, and
+    /// every step can be repeated.
+    pub(super) async fn reconcile_locked(&self) -> Result<()> {
+        // Again after each cut: a later era may have come meanwhile, with an
+        // earlier base.
+        loop {
+            let (keep, tail_records) = {
+                let mut st = self.st.lock().await;
+                let tail = st.log.tail();
+                let Some(keep) = st.eras.divergence(tail) else {
+                    return Ok(());
+                };
+                let recs = st.log.range(keep, tail);
+                tracing::info!(%keep, n = recs.len(), "replica: this machine was ahead of the new owner; handing over its tail");
+                // Oldest first: they go to the new owner as changes against
+                // what each key was before.
+                for rec in &recs {
+                    self.queue_for_owner(&mut st, &rec.op)?;
                 }
-                Op::Delete { key, prev, .. } => {
-                    if self.store.head(key).await?.is_none() {
-                        self.store.set_head(key, prev.clone()).await?;
-                    }
+                (keep, recs)
+            };
+            // Newest first: rewind each head to what it was before.
+            for rec in tail_records.iter().rev() {
+                self.rewind(&rec.op).await?;
+            }
+            let mut st = self.st.lock().await;
+            st.log.cut_after(keep)?;
+            let tail = st.log.tail();
+            for p in st.peers.values_mut() {
+                if p.acked > tail {
+                    p.acked = tail;
                 }
             }
-        }
-        // Oldest first: they go to the new owner as changes against what
-        // each key was before.
-        let mut st = self.st.lock().await;
-        for rec in tail_records.iter().rev() {
-            let (key, meta, prev) = match &rec.op {
-                Op::Put { meta, prev } => (meta.key.clone(), Some(meta.clone()), prev.clone()),
-                Op::Delete { key, prev, .. } => (key.clone(), None, prev.clone()),
-            };
-            let src = Src::Data {
-                key: key.clone(),
-                version: meta.as_ref().map(|m| m.version.clone()).unwrap_or_default(),
-            };
-            st.outbox.add(Pending {
-                id: crate::new_id(),
-                key,
-                meta,
-                base: prev.map(|p| p.version),
-                cond: Cond::None,
-                machine: self.me.clone(),
-                name: self.name.clone(),
-                ts_ms: self.wall_ms(),
-                src,
-                body: None,
-            })?;
-        }
-        let tail = st.log.tail();
-        for p in st.peers.values_mut() {
-            if p.acked > tail {
-                p.acked = tail;
+            if tail_records.is_empty() {
+                // It joined by a snapshot past `keep`: there are no records
+                // to hand over, and the tail stays where it is.
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     /// Two volumes that started apart met; this machine is the less
@@ -405,6 +456,11 @@ impl Inner {
     /// ones become conflict copies).
     pub(super) async fn join_lineage(self: &Arc<Self>, h: Hello) {
         let _g = self.gate.lock().await;
+        // The log starts over below.
+        if let Err(e) = self.recover_intent_gated().await {
+            tracing::warn!(error = %e, "replica: could not join another machine's volume yet");
+            return;
+        }
         let mut st = self.st.lock().await;
         if st.eras.lineage == h.lineage {
             return;
@@ -443,6 +499,9 @@ impl Inner {
         self.applied_tx.send_replace(Pos::ZERO);
         for p in st.peers.values_mut() {
             p.acked = Pos::ZERO;
+            p.answered = Pos::ZERO;
+            p.missed_acks = 0;
+            p.ack_rtt_ms = None;
         }
     }
 

@@ -11,20 +11,94 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+import secrets
+import shutil
 import subprocess
 from pathlib import Path
 
-from cua_sandbox._paths import cua_home
+from cua_sandbox._names import validate_sandbox_name
+from cua_sandbox._paths import cua_home, guard_write, patched_or
+from cua_sandbox._qemu_args import wsl_to_win
+from cua_sandbox.disk_image import (
+    QCOW2,
+    AdmittedDisk,
+    DiskImageRefused,
+    admit,
+    managed_chain,
+    read_header,
+)
 
 logger = logging.getLogger(__name__)
 
+#: Import-time default; use :func:`images_dir`.
 IMAGES_DIR = cua_home() / "cua-sandbox" / "images"
+_IMAGES_DIR_DEFAULT = IMAGES_DIR
+
+
+def images_dir() -> Path:
+    """``$CUA_HOME/cua-sandbox/images`` now (or the patched ``IMAGES_DIR``)."""
+    return patched_or(IMAGES_DIR, _IMAGES_DIR_DEFAULT, "cua-sandbox", "images")
+
+
+def _backing_roots() -> list[Path]:
+    """Where the backing files of cua's overlays are: here, or among the disks
+    the SDK pulled."""
+    return [images_dir(), cua_home() / "images" / "disks"]
+
+
+def _is_overlay(path: Path) -> bool:
+    """Whether ``path`` (canonical) is where this module puts overlays. Pulled
+    images and imported bases are deeper in the same tree, and those may never
+    have a backing file."""
+    root = images_dir().resolve()
+    if not path.is_relative_to(root):
+        return False
+    parts = path.relative_to(root).parts
+    return len(parts) == 2 and (parts[0] == "sessions" or parts[1] == "disk.qcow2")
+
+
+def _host_path(backing: str) -> str:
+    # The WSL runtime rewrites the backing path of an overlay on a Windows host.
+    return wsl_to_win(backing) if os.name == "nt" else backing
+
+
+def admit_boot_disk(disk: str | Path) -> AdmittedDisk:
+    """Admit a disk to boot: a self-contained image from anywhere, or an
+    overlay cua made whose whole chain is in cua's image storage."""
+    return managed_chain(
+        disk, roots=_backing_roots(), is_overlay=_is_overlay, host_path=_host_path
+    )[0]
+
+
+def _import_base(disk: AdmittedDisk) -> AdmittedDisk:
+    """Bring a base disk from elsewhere into cua's image storage: a hard link,
+    or a copy when it is on another filesystem. Kept for later overlays."""
+    info = disk.path.stat()
+    identity = [str(disk.path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+    key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()[:32]
+    target = images_dir() / "imported" / key / f"disk.{disk.format}"
+    guard_write(target)
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_name(f"{secrets.token_hex(8)}.partial")
+        try:
+            try:
+                os.link(disk.path, partial)
+            except OSError:
+                logger.info(f"Copying base disk {disk.path} into {target}")
+                shutil.copy2(disk.path, partial)
+            os.replace(partial, target)
+        finally:
+            partial.unlink(missing_ok=True)
+    imported = admit(target)
+    if imported.format != disk.format:
+        raise DiskImageRefused(imported.path, f"it was {disk.format} when it was imported")
+    return imported
 
 
 def _qemu_img() -> str:
     """Resolve qemu-img binary."""
-    import shutil
-
     found = shutil.which("qemu-img")
     if found:
         return found
@@ -39,8 +113,18 @@ def _qemu_img() -> str:
 
 
 def create_overlay(backing: Path, overlay: Path) -> Path:
-    """Create a qcow2 overlay with the given backing file."""
+    """Create a qcow2 overlay with the given backing file.
+
+    ``backing`` has to pass :func:`admit_boot_disk`; one from outside cua's
+    image storage is imported first, so that a chain never leaves it.
+    """
+    base = admit_boot_disk(backing)
+    if not any(base.path.is_relative_to(root.resolve()) for root in _backing_roots()):
+        base = _import_base(base)
     overlay.parent.mkdir(parents=True, exist_ok=True)
+    target = overlay.parent.resolve() / overlay.name
+    if not _is_overlay(target):
+        raise ValueError(f"Overlay {target} is not in cua's image storage ({images_dir()})")
     cmd = [
         _qemu_img(),
         "create",
@@ -48,26 +132,31 @@ def create_overlay(backing: Path, overlay: Path) -> Path:
         "-f",
         "qcow2",
         "-b",
-        str(backing),
+        str(base.path),
         "-F",
-        "qcow2",
-        str(overlay),
+        base.format,
+        str(target),
     ]
     subprocess.run(cmd, check=True, capture_output=True)
-    logger.info(f"Created overlay: {overlay} (backing: {backing})")
+    logger.info(f"Created overlay: {overlay} (backing: {base.path})")
     return overlay
 
 
 def commit_overlay(overlay: Path) -> None:
     """Commit an overlay's changes into its backing file (flattens one level)."""
-    cmd = [_qemu_img(), "commit", "-q", str(overlay)]
+    disk = admit_boot_disk(overlay)
+    cmd = [_qemu_img(), "commit", "-q", "-f", disk.format, str(disk.path)]
     subprocess.run(cmd, check=True, capture_output=True)
     logger.info(f"Committed overlay: {overlay}")
 
 
 def rebase_standalone(disk: Path) -> None:
     """Remove backing file reference, making the disk standalone."""
-    cmd = [_qemu_img(), "rebase", "-u", "-b", "", str(disk)]
+    # The backing file is dropped without being opened, so any may be named.
+    path = disk.resolve(strict=True)
+    if read_header(path).format != QCOW2:
+        raise DiskImageRefused(path, "it is not a qcow2")
+    cmd = [_qemu_img(), "rebase", "-u", "-f", QCOW2, "-b", "", str(path)]
     subprocess.run(cmd, check=True, capture_output=True)
     logger.info(f"Rebased standalone: {disk}")
 
@@ -80,14 +169,14 @@ def layers_hash(layers: list[dict]) -> str:
 
 def base_image_path(os_type: str, version: str) -> Path:
     """Path to the cached base image (OS + cua-spacesd installed)."""
-    return IMAGES_DIR / f"{os_type}-{version}-base" / "disk.qcow2"
+    return images_dir() / f"{os_type}-{version}-base" / "disk.qcow2"
 
 
 def user_image_path(os_type: str, version: str, layer_hash: str) -> Path:
     """Path to a cached user layer image."""
-    return IMAGES_DIR / f"{os_type}-{version}-{layer_hash}" / "disk.qcow2"
+    return images_dir() / f"{os_type}-{version}-{layer_hash}" / "disk.qcow2"
 
 
 def session_overlay_path(name: str) -> Path:
     """Path to an ephemeral session overlay."""
-    return IMAGES_DIR / "sessions" / f"{name}.qcow2"
+    return images_dir() / "sessions" / f"{validate_sandbox_name(name)}.qcow2"

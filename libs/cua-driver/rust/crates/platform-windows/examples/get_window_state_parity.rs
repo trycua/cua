@@ -110,7 +110,7 @@ fn main() {
         );
         let e3 = extract_text(&serde_json::from_str(r3.trim()).unwrap());
         assert!(
-            e3.contains("belongs to pid") || e3.contains("No window with window_id"),
+            e3.contains("belongs to pid") || e3.contains("has no window_id"),
             "Mismatched-pid wording wrong: {e3:?}"
         );
         println!("Mismatched-pid err OK");
@@ -125,7 +125,7 @@ fn main() {
     );
     let e4 = extract_text(&serde_json::from_str(r4.trim()).unwrap());
     assert!(
-        e4.contains("No window with window_id"),
+        e4.contains("has no window_id"),
         "Bogus-window_id wording wrong: {e4:?}"
     );
     println!("Bogus-window_id err OK");

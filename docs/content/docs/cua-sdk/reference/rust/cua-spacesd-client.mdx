@@ -931,6 +931,7 @@ pub struct Output {
   pub stdout: Vec<u8>,
   pub stderr: Vec<u8>,
   pub pty: Vec<u8>,
+  pub dropped_bytes: u64,
 }
 impl Output {
   fn success(&self) -> bool;
@@ -1184,6 +1185,7 @@ impl SpacesdClient {
   async fn download(&self, path: &str) -> Result<Bytes>;
   async fn download_vec(&self, path: &str) -> Result<Vec<u8>>;
   async fn download_to_file(&self, path: &str, local: &Path, options: DownloadOptions) -> Result<DownloadResult>;
+  async fn download_under(&self, path: &str, root: &Path, rel: &str, options: DownloadOptions) -> Result<DownloadResult>;
   async fn download_with<S: DownloadSink>(&self, path: &str, options: DownloadOptions, sink: &mut S) -> Result<DownloadResult>;
   async fn require_file_features(&self, run_as: Option<&str>, metadata: bool) -> Result<()>;
   async fn stat(&self, path: &str) -> Result<EntryInfo>;
@@ -1313,8 +1315,14 @@ pub enum UploadSource {
 ## Functions
 
 ```rust
+/// Checks one guest file name as a single ...
+pub fn check_host_component(name: &str) -> Result<(), String>
+/// Checks a `/`-separated relative path ...
+pub fn check_host_relative_path(rel: &str) -> Result<(), String>
 /// Opens a `ws://` or `wss://` WebSocket ...
 pub async fn connect_websocket(request: Request, config: Option<WebSocketConfig>, connect_timeout: Duration) -> Result<(RoutedWebSocket, Response), Error>
+/// Creates the folder `rel` (checked by ...
+pub async fn create_host_dir_under(root: &Path, rel: &str) -> Result<PathBuf>
 /// The `ffmpeg` to use.
 pub fn find_ffmpeg() -> Option<PathBuf>
 /// Sets the principal every client in this ...

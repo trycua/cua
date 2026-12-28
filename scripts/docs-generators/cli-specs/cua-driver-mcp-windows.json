@@ -240,7 +240,7 @@
    "read_only": false
   },
   {
-   "description": "Activate `pid`'s window (or `window_id` if specified) -- bring it to the OS foreground. \n\n**This deliberately breaks the no-foreground contract.** It is not part of the normal input ladder. For an ordinary `background_unavailable` response, retry only the refused action with `delivery_mode:\"foreground\"`; the input tool performs its own activate, act, and restore sequence. Use `bring_to_front` only for a focus-proxy surface that must remain foreground across multiple calls, such as an RDP or Windows App session, or when repeated action-scoped activation prevents the remote surface from accepting input. \n\nImplementation uses the `AttachThreadInput` trick to bypass Windows' foreground-lock when the daemon is not at UIAccess integrity. Returns structured `{previous_fg_hwnd, now_fg_hwnd}` so callers can later restore. Windows only; macOS / Linux return an error pointing at platform-native alternatives.",
+   "description": "Activate `pid`'s window (or `window_id` if specified) -- bring it to the OS foreground. \n\n**This deliberately breaks the no-foreground contract.** It is not part of the normal input ladder. For an ordinary `background_unavailable` response, retry only the refused action with `delivery_mode:\"foreground\"`; the input tool performs its own activate, act, and restore sequence. Use `bring_to_front` only for a focus-proxy surface that must remain foreground across multiple calls, such as an RDP or Windows App session, or when repeated action-scoped activation prevents the remote surface from accepting input. \n\nImplementation uses the `AttachThreadInput` trick to bypass Windows' foreground-lock when the daemon is not at UIAccess integrity. Returns `previous_window_id` and `front_window_id` so callers can later restore. Windows only; macOS / Linux return an error pointing at platform-native alternatives.",
    "destructive": false,
    "idempotent": true,
    "input_schema": {
@@ -1920,23 +1920,6 @@
    },
    "name": "run_steps",
    "read_only": false
-  },
-  {
-   "description": "Check the saved stable/nightly Cua Driver channel for a release on GitHub. Returns current and selected channels, current and latest versions, an `update_available` boolean, the install one-liner, and the release notes URL. Read-only — never installs. Pacman-owned Linux executables return package-manager guidance without checking GitHub. Mirror of `cua-driver check-update --json`.",
-   "destructive": false,
-   "idempotent": true,
-   "input_schema": {
-    "additionalProperties": false,
-    "properties": {
-     "session": {
-      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it.",
-      "type": "string"
-     }
-    },
-    "type": "object"
-   },
-   "name": "check_for_update",
-   "read_only": true
   },
   {
    "description": "Parse one immutable registered capture into model-neutral text and icon regions.",

@@ -12,7 +12,7 @@ const MARGIN: Duration = Duration::from_millis(1);
 
 /// Wait for `gap`, never less: a timer exempt from grouping, then a spin of
 /// at most [`MARGIN`].
-pub(super) fn wait(gap: Duration) {
+pub(crate) fn wait(gap: Duration) {
     let end = Instant::now() + gap;
     let coarse = gap.saturating_sub(MARGIN);
     if !coarse.is_zero() && !critical_timer(coarse) {

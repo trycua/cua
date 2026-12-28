@@ -509,14 +509,6 @@ fn await_web_content_until(
     false
 }
 
-/// # Safety
-///
-/// `app_element` must be a valid application `AXUIElementRef` for `pid`.
-pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) {
-    let _ =
-        ensure_chromium_ax_enabled_within(pid, app_element, None, WebContentWaitBudget::FullWindow);
-}
-
 /// Outcome of [`ensure_chromium_ax_enabled_within`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
@@ -541,16 +533,6 @@ pub(crate) enum ChromiumEnablement {
     /// application, a timed-out opt-in, or a timed-out non-blocking check).
     /// Callers must not cascade into further AX reads on the same attempt.
     Stopped(AxIpcStop),
-}
-
-impl ChromiumEnablement {
-    /// The fail-closed [`AxIpcStop`], if enablement stopped early.
-    pub(crate) fn ipc_stop(self) -> Option<AxIpcStop> {
-        match self {
-            Self::Stopped(stop) => Some(stop),
-            Self::Immediate | Self::Waited | Self::WebContentTimedOut => None,
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1513,7 +1495,6 @@ mod tests {
         };
         assert_eq!(next_wait, Some(expected_wait));
         assert_eq!(outcome, ChromiumEnablement::WebContentTimedOut);
-        assert_eq!(outcome.ipc_stop(), None);
         assert_eq!(enables.get(), 2, "the opt-in, then one re-assert midway");
         assert!(settles.get() >= 1);
         assert!(clock.get() >= t0 + budget);

@@ -37,7 +37,7 @@ const SUBTREE_DEPTH: usize = 4;
 /// Longest wait for new controls after `AXShowAlternateUI`, and how often the
 /// subtree is counted meanwhile.
 const REVEAL_SETTLE: Duration = Duration::from_millis(150);
-const REVEAL_POLL: Duration = Duration::from_millis(25);
+const REVEAL_POLL: Duration = Duration::from_millis(8);
 
 /// The element whose alternate UI the last hover revealed. Moving the hover
 /// elsewhere restores its default UI, the way the pointer leaving it would.
@@ -139,11 +139,11 @@ unsafe fn text_of(element: &Ax) -> Option<String> {
 }
 
 /// [`subtree_size`] once it has grown past `before` and stopped changing, or
-/// after [`REVEAL_SETTLE`].
+/// after [`REVEAL_SETTLE`]. The app sends no notice for the controls it adds,
+/// so only reads show them.
 unsafe fn settled_subtree_size(element: AXUIElementRef, before: usize) -> usize {
     let mut last = before;
-    std::thread::sleep(REVEAL_POLL);
-    poll_until(REVEAL_SETTLE - REVEAL_POLL, REVEAL_POLL, || {
+    poll_until(REVEAL_SETTLE, REVEAL_POLL, || {
         let now = subtree_size(element, SUBTREE_DEPTH);
         let settled = now > before && now == last;
         last = now;

@@ -265,11 +265,6 @@ impl PerceptionClient {
         self.config.is_some()
     }
 
-    /// The verified worker configuration, when an extension is installed.
-    pub fn worker_config(&self) -> Option<&PerceptionWorkerConfig> {
-        self.config.as_deref()
-    }
-
     /// Cancel any in-flight request and synchronously drop an idle worker.
     pub fn shutdown_now(&self) {
         self.state.shutdown_now();

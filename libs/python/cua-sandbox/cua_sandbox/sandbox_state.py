@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from cua_sandbox._names import validate_sandbox_name
 from cua_sandbox._paths import cua_home, guard_write, patched_or
 
 #: Import-time default; tests may patch it. Use :func:`state_dir`.
@@ -28,7 +29,7 @@ def state_dir() -> Path:
 
 
 def _state_path(name: str) -> Path:
-    return state_dir() / f"{name}.json"
+    return state_dir() / f"{validate_sandbox_name(name)}.json"
 
 
 def save(
@@ -45,6 +46,7 @@ def save(
     adb_serial: Optional[str] = None,
     sdk_root: Optional[str] = None,
     disk_path: Optional[str] = None,
+    iso_path: Optional[str] = None,
     os_type: Optional[str] = None,
     vnc_display: Optional[int] = None,
     memory_mb: Optional[int] = None,
@@ -69,6 +71,7 @@ def save(
         "adb_serial": adb_serial,
         "sdk_root": sdk_root,
         "disk_path": disk_path,
+        "iso_path": iso_path,
         "os_type": os_type,
         "vnc_display": vnc_display,
         "memory_mb": memory_mb,

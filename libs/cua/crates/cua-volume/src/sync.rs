@@ -14,7 +14,7 @@
 //! scanner apply: a file that trips the scanner is skipped and reported,
 //! the rest of the push still lands.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -47,11 +47,11 @@ pub const DEFAULT_IGNORES: &[&str] = &[
 
 /// Whether `rel` (a `/`-separated relative path) is excluded.
 pub fn ignored(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    let name = parts.last().copied().unwrap_or("");
-    if name.starts_with(crate::drive::INTERNAL_PREFIX) {
+    if crate::drive::is_internal(rel) {
         return true;
     }
+    let parts: Vec<&str> = rel.split('/').collect();
+    let name = parts.last().copied().unwrap_or("");
     DEFAULT_IGNORES.iter().any(|p| {
         if let Some(dir) = p.strip_suffix('/') {
             parts[..parts.len().saturating_sub(1)].contains(&dir)
@@ -85,6 +85,10 @@ pub struct PushReport {
     /// Files the scanner kept out: `(path, kind)`.
     pub blocked: Vec<(String, String)>,
     pub bytes: u64,
+    /// Every file the source holds and the drive now records: the next
+    /// push's `restored`.
+    #[serde(skip)]
+    pub held: BTreeSet<String>,
 }
 
 /// What a pull fetched.
@@ -94,6 +98,9 @@ pub struct Pulled {
     pub files: Vec<(String, Vec<u8>)>,
     /// Relative paths in `have` the drive no longer holds.
     pub removed: Vec<String>,
+    /// Every file the destination holds once `files` are written and
+    /// `removed` are gone: the next push's `restored`.
+    pub held: BTreeSet<String>,
     pub bytes: u64,
 }
 
@@ -119,15 +126,21 @@ pub async fn manifest(session: &Session, prefix: &str) -> Result<Manifest> {
     }
 }
 
-/// Uploads `files` (the changed ones) into `prefix`, deletes `deleted`, and
-/// records `local` (every file the source holds, with hashes) as the new
-/// manifest. Files the scanner blocks are left out of the manifest too, so
-/// the next push tries them again.
+/// Uploads `files` (the changed ones) into `prefix` and records `local`
+/// (every file the source holds, with hashes) in the manifest. Files the
+/// scanner blocks are left out of the manifest too, so the next push tries
+/// them again.
+///
+/// A file missing from `local` is deleted from the drive only when it is in
+/// `restored`: the files this source is known to have held (a pull's or an
+/// earlier push's `held`). Absence of any other file says nothing about it,
+/// so it stays, and stays recorded.
 pub async fn push(
     session: &Session,
     prefix: &str,
     local: &BTreeMap<String, FileState>,
     files: Vec<(String, Vec<u8>)>,
+    restored: &BTreeSet<String>,
 ) -> Result<PushReport> {
     let prefix = path::folder(prefix)?;
     if session.mode(&prefix)? != Some(Mode::ReadWrite) {
@@ -158,16 +171,26 @@ pub async fn push(
         report.blocked.push((rel, kind));
     }
     report.uploaded.sort();
-    for rel in before.files.keys() {
-        if !recorded.contains_key(rel) && !report.blocked.iter().any(|(r, _)| r == rel) {
-            let key = format!("{prefix}{rel}");
-            match session.delete(&key, Condition::None).await {
-                Ok(()) | Err(Error::NotFound(_)) => report.deleted.push(rel.clone()),
-                Err(e) => return Err(e),
-            }
+    let mut kept = vec![];
+    for (rel, state) in before.files {
+        if recorded.contains_key(&rel) || report.blocked.iter().any(|(r, _)| *r == rel) {
+            continue;
+        }
+        if !restored.contains(&rel) {
+            kept.push((rel, state));
+            continue;
+        }
+        match session
+            .delete(&format!("{prefix}{rel}"), Condition::None)
+            .await
+        {
+            Ok(()) | Err(Error::NotFound(_)) => report.deleted.push(rel),
+            Err(e) => return Err(e),
         }
     }
     report.unchanged = recorded.len().saturating_sub(report.uploaded.len());
+    report.held = recorded.keys().cloned().collect();
+    recorded.extend(kept);
     let m = Manifest { files: recorded };
     session
         .drive()
@@ -219,13 +242,12 @@ pub async fn pull(
         Err(e) => return Err(e),
     };
     let m = manifest(session, &prefix).await?;
-    let mut present = std::collections::BTreeSet::new();
     for o in objects {
         let rel = o.key[prefix.len()..].to_string();
         if ignored(&rel) {
             continue;
         }
-        present.insert(rel.clone());
+        out.held.insert(rel.clone());
         let known = m.files.get(&rel).map(|s| s.sha256.as_str());
         if known.is_some() && have.get(&rel).map(|s| s.sha256.as_str()) == known {
             continue;
@@ -242,7 +264,7 @@ pub async fn pull(
     }
     out.removed = have
         .keys()
-        .filter(|r| !present.contains(*r) && !ignored(r))
+        .filter(|r| !out.held.contains(*r) && !ignored(r))
         .cloned()
         .collect();
     let _ = session.drive().audit().append(
@@ -294,15 +316,24 @@ pub fn scan_dir(dir: &Path) -> Result<BTreeMap<String, FileState>> {
 }
 
 /// Pushes a local directory into `prefix` (the whole flow for callers that
-/// hold the tree on disk).
-pub async fn push_dir(session: &Session, prefix: &str, dir: &Path) -> Result<PushReport> {
+/// hold the tree on disk; `restored` as in [`push`]). A directory that is
+/// not there is an error, never an empty tree.
+pub async fn push_dir(
+    session: &Session,
+    prefix: &str,
+    dir: &Path,
+    restored: &BTreeSet<String>,
+) -> Result<PushReport> {
+    if !dir.is_dir() {
+        return Err(Error::NotFound(format!("directory {}", dir.display())));
+    }
     let local = scan_dir(dir)?;
     let remote = manifest(session, prefix).await?;
     let mut files = vec![];
     for rel in changed(&local, &remote) {
         files.push((rel.clone(), std::fs::read(dir.join(&rel))?));
     }
-    push(session, prefix, &local, files).await
+    push(session, prefix, &local, files, restored).await
 }
 
 /// Pulls `prefix` into a local directory: writes what differs and removes
@@ -339,6 +370,8 @@ mod tests {
             "a.log",
             "openclaw/credentials/k",
             ".cua-lease",
+            ".cua-foo/bar.txt",
+            "a/.CUA-foo/b/c.txt",
         ] {
             assert!(ignored(yes), "{yes}");
         }
@@ -362,15 +395,16 @@ mod tests {
         std::fs::write(src.join("hermes/memories/MEMORY.md"), "likes tea").unwrap();
         std::fs::write(src.join("hermes/state.db"), vec![7u8; 4096]).unwrap();
         std::fs::write(src.join("hermes/.env"), "OPENAI_API_KEY=x").unwrap();
-        let r = push_dir(&ada, "agents/ada/", &src).await.unwrap();
+        let none = BTreeSet::new();
+        let r = push_dir(&ada, "agents/ada/", &src, &none).await.unwrap();
         assert_eq!(r.uploaded.len(), 2, "{r:?}");
-        let r = push_dir(&ada, "agents/ada/", &src).await.unwrap();
+        let r = push_dir(&ada, "agents/ada/", &src, &r.held).await.unwrap();
         assert!(r.uploaded.is_empty() && r.unchanged == 2, "{r:?}");
         std::fs::write(src.join("hermes/memories/MEMORY.md"), "likes tea and jazz").unwrap();
         std::fs::remove_file(src.join("hermes/state.db")).unwrap();
         let leak = format!("token {}{}", "ghp_", "a".repeat(36));
         std::fs::write(src.join("hermes/memories/leak.md"), leak).unwrap();
-        let r = push_dir(&ada, "agents/ada/", &src).await.unwrap();
+        let r = push_dir(&ada, "agents/ada/", &src, &r.held).await.unwrap();
         assert_eq!(r.uploaded, ["hermes/memories/MEMORY.md"]);
         assert_eq!(r.deleted, ["hermes/state.db"]);
         assert_eq!(
@@ -397,8 +431,45 @@ mod tests {
         // Another agent cannot push into ada's home.
         let bob = d.session(Context::agent("bob", None));
         assert_eq!(
-            push_dir(&bob, "agents/ada/", &src).await.unwrap_err().tag(),
+            push_dir(&bob, "agents/ada/", &src, &none)
+                .await
+                .unwrap_err()
+                .tag(),
             "forbidden"
         );
+    }
+
+    #[tokio::test]
+    async fn a_push_deletes_only_what_its_source_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(&dir.path().join("home"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        let (src, none) = (dir.path().join("src"), BTreeSet::new());
+        std::fs::create_dir_all(&src).unwrap();
+        for f in ["a.md", "b.md"] {
+            std::fs::write(src.join(f), f).unwrap();
+        }
+        push_dir(&ada, "agents/ada/", &src, &none).await.unwrap();
+        let stored = manifest(&ada, "agents/ada/").await.unwrap();
+        // A source that is not there is an error, not an empty tree.
+        let e = push_dir(&ada, "agents/ada/", &dir.path().join("gone"), &none)
+            .await
+            .unwrap_err();
+        assert_eq!(e.tag(), "not_found");
+        // One that never held the files deletes none and keeps them recorded.
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let r = push_dir(&ada, "agents/ada/", &empty, &none).await.unwrap();
+        assert!(r.deleted.is_empty() && r.held.is_empty(), "{r:?}");
+        assert_eq!(manifest(&ada, "agents/ada/").await.unwrap(), stored);
+        // One that pulled them deletes what it removed since.
+        let dst = dir.path().join("dst");
+        let p = pull_dir(&ada, "agents/ada/", &dst).await.unwrap();
+        assert_eq!(p.held.len(), 2);
+        std::fs::remove_file(dst.join("a.md")).unwrap();
+        let r = push_dir(&ada, "agents/ada/", &dst, &p.held).await.unwrap();
+        assert_eq!(r.deleted, ["a.md"]);
+        assert!(ada.read("agents/ada/a.md", None).await.is_err());
+        assert!(ada.read("agents/ada/b.md", None).await.is_ok());
     }
 }

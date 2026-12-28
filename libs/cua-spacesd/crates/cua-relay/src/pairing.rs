@@ -167,7 +167,8 @@ impl PairingRecord {
         }
     }
 
-    /// The identity the machine registers as.
+    /// The identity the machine registers as. Issued when the code was, so a
+    /// code from before the account's erasure is refused after it.
     pub fn identity(&self) -> Identity {
         Identity {
             user: self.user.clone(),
@@ -175,6 +176,7 @@ impl PairingRecord {
             email: self.email.clone(),
             name: self.owner_name.clone(),
             auth_time: None,
+            issued_at: Some(self.created_at),
             mfa: false,
             azp: None,
             orgs: Vec::new(),
@@ -702,6 +704,7 @@ mod tests {
             email: Some("ada@example.com".into()),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),

@@ -65,20 +65,60 @@ enum StreamMsg {
 
 struct Tunnel {
     to_peer: mpsc::Sender<Frame>,
-    streams: Mutex<HashMap<u32, mpsc::Sender<StreamMsg>>>,
+    /// `None` once the peer is detached.
+    streams: Mutex<Option<HashMap<u32, mpsc::Sender<StreamMsg>>>>,
     next_stream: AtomicU32,
 }
 
 impl Tunnel {
+    /// Adds a stream. After the peer is detached its receiver is closed.
     fn register(&self) -> (u32, mpsc::Receiver<StreamMsg>) {
         let id = self.next_stream.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(CHANNEL_DEPTH);
-        self.streams.lock().expect("streams").insert(id, tx);
+        if let Some(streams) = self.streams.lock().expect("streams").as_mut() {
+            streams.insert(id, tx);
+        }
         (id, rx)
     }
 
     fn drop_stream(&self, id: u32) {
-        self.streams.lock().expect("streams").remove(&id);
+        if let Some(streams) = self.streams.lock().expect("streams").as_mut() {
+            streams.remove(&id);
+        }
+    }
+
+    fn sender(&self, id: u32) -> Option<mpsc::Sender<StreamMsg>> {
+        self.streams
+            .lock()
+            .expect("streams")
+            .as_ref()?
+            .get(&id)
+            .cloned()
+    }
+}
+
+/// An attached peer. Dropping it detaches the peer, closes the streams it
+/// carries and drops its sink, also when [`Hub::run_peer`] is cancelled.
+struct Attached {
+    current: Arc<Mutex<Option<Arc<Tunnel>>>>,
+    tunnel: Arc<Tunnel>,
+    writer: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        {
+            let mut current = self.current.lock().expect("hub");
+            if current
+                .as_ref()
+                .is_some_and(|a| Arc::ptr_eq(a, &self.tunnel))
+            {
+                *current = None;
+            }
+        }
+        *self.tunnel.streams.lock().expect("streams") = None;
+        self.writer.abort();
+        tracing::info!("hotspot peer detached");
     }
 }
 
@@ -111,6 +151,7 @@ impl Hub {
 
     /// Serves one attached peer until its channel closes. `source` yields
     /// binary messages from the peer; `sink` sends binary messages to it.
+    /// Dropping the future detaches the peer too.
     pub async fn run_peer<S, K>(&self, mut source: S, mut sink: K)
     where
         S: Stream<Item = Vec<u8>> + Unpin + Send,
@@ -119,7 +160,7 @@ impl Hub {
         let (to_peer, mut peer_rx) = mpsc::channel::<Frame>(CHANNEL_DEPTH);
         let tunnel = Arc::new(Tunnel {
             to_peer,
-            streams: Mutex::new(HashMap::new()),
+            streams: Mutex::new(Some(HashMap::new())),
             next_stream: AtomicU32::new(1),
         });
         *self.current.lock().expect("hub") = Some(tunnel.clone());
@@ -132,6 +173,11 @@ impl Hub {
             }
             let _ = sink.close().await;
         });
+        let attached = Attached {
+            current: self.current.clone(),
+            tunnel,
+            writer,
+        };
         while let Some(message) = source.next().await {
             let Ok(frame) = Frame::decode(&message) else {
                 continue;
@@ -143,26 +189,11 @@ impl Hub {
                 Frame::Close { stream } => (stream, StreamMsg::Close),
                 Frame::Open { .. } => continue,
             };
-            let sender = tunnel
-                .streams
-                .lock()
-                .expect("streams")
-                .get(&stream)
-                .cloned();
-            if let Some(sender) = sender {
+            if let Some(sender) = attached.tunnel.sender(stream) {
                 // Backpressure instead of dropping data for a slow client.
                 let _ = sender.send(msg).await;
             }
         }
-        {
-            let mut current = self.current.lock().expect("hub");
-            if current.as_ref().is_some_and(|a| Arc::ptr_eq(a, &tunnel)) {
-                *current = None;
-            }
-        }
-        tunnel.streams.lock().expect("streams").clear();
-        writer.abort();
-        tracing::info!("hotspot peer detached");
     }
 }
 
@@ -491,6 +522,65 @@ mod tests {
         assert_eq!(&got, b"ping");
         assert_eq!(hub.stats().bytes_out.load(Ordering::SeqCst), 4);
         assert_eq!(hub.stats().bytes_in.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_peer_is_detached_while_a_stream_does_not_read() {
+        let hub = Hub::new();
+        let (to_peer_tx, mut to_peer_rx) = pipe();
+        let (to_hub, mut from_peer) = mpsc::channel::<Vec<u8>>(CHANNEL_DEPTH + 1);
+        let source = futures_util::stream::poll_fn(move |cx| from_peer.poll_recv(cx));
+        let mut run = Box::pin(hub.run_peer(source, to_peer_tx));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        let tunnel = hub.tunnel().expect("attached");
+        let (stalled, mut unread) = tunnel.register();
+        let (_, mut idle) = tunnel.register();
+        // One frame more than the stream holds: the loop waits in its send.
+        for _ in 0..=CHANNEL_DEPTH {
+            let frame = Frame::Data {
+                stream: stalled,
+                bytes: vec![0],
+            };
+            to_hub.send(frame.encode()).await.unwrap();
+        }
+        while to_hub.capacity() != to_hub.max_capacity() {
+            assert!(futures_util::poll!(&mut run).is_pending());
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tunnel.sender(stalled).unwrap().capacity(), 0);
+        drop(run);
+        assert!(!hub.is_connected());
+        assert!(tunnel.streams.lock().unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Both streams end, the stalled one after what it already held.
+            assert!(idle.recv().await.is_none());
+            for _ in 0..CHANNEL_DEPTH {
+                assert!(matches!(unread.recv().await, Some(StreamMsg::Data(_))));
+            }
+            assert!(unread.recv().await.is_none());
+            // A connection that got the peer just before ends too.
+            assert!(tunnel.register().1.recv().await.is_none());
+            // The writer let go of the peer's sink.
+            assert!(to_peer_rx.next().await.is_none());
+        })
+        .await
+        .expect("everything ended in time");
+        assert!(tunnel.to_peer.is_closed());
+    }
+
+    #[tokio::test]
+    async fn a_replaced_peer_that_ends_leaves_the_newer_one() {
+        let hub = Hub::new();
+        let (sink, _old_rx) = pipe();
+        let mut old = Box::pin(hub.run_peer(futures_util::stream::pending(), sink));
+        assert!(futures_util::poll!(&mut old).is_pending());
+        let (sink, _new_rx) = pipe();
+        let mut new = Box::pin(hub.run_peer(futures_util::stream::pending(), sink));
+        assert!(futures_util::poll!(&mut new).is_pending());
+        drop(old);
+        assert!(hub.is_connected());
+        drop(new);
+        assert!(!hub.is_connected());
     }
 
     #[tokio::test]

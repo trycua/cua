@@ -39,14 +39,6 @@ pub enum WindowScope {
     },
 }
 
-impl WindowScope {
-    /// True only when the requested window's own AX surface was found.
-    /// Element caches and element-token snapshots may be written only then.
-    pub fn is_matched(&self) -> bool {
-        matches!(self, WindowScope::Matched)
-    }
-}
-
 /// A top-level child of the application AX element, reduced to the two facts
 /// the scoping decision needs.
 #[derive(Debug, Clone)]
@@ -398,7 +390,7 @@ mod tests {
         ] {
             let d = decide_window_scope(&[], 11, None, || owner.clone());
             assert!(d.walk.is_empty());
-            assert!(!d.scope.is_matched());
+            assert!(d.scope != WindowScope::Matched);
         }
     }
 
@@ -421,7 +413,7 @@ mod tests {
         ] {
             let d = decide_window_scope(&candidates, 67340, None, || owner.clone());
             assert!(
-                !d.scope.is_matched(),
+                d.scope != WindowScope::Matched,
                 "id 67340 is claimed by nothing; scope was {:?}",
                 d.scope
             );

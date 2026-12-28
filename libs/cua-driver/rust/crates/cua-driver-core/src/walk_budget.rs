@@ -11,7 +11,10 @@
 
 pub mod cold_start;
 
-use crate::element_query::Query;
+use crate::{
+    accessibility::{RowText, TreeText},
+    element_query::Query,
+};
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
@@ -47,6 +50,8 @@ pub enum WalkStop {
     /// thread is blocked), so the rest of the walk would only wait out one
     /// messaging timeout per node.
     AppUnresponsive,
+    /// A list or table with more children than a walk reads was skipped.
+    HugeContainer,
 }
 
 impl WalkStop {
@@ -56,7 +61,21 @@ impl WalkStop {
             WalkStop::NodeBudget => "node_budget",
             WalkStop::AppLookupTimeout => "app_lookup_timeout",
             WalkStop::AppUnresponsive => "app_unresponsive",
+            WalkStop::HugeContainer => "huge_container",
         }
+    }
+
+    /// The stop that `reason` names.
+    pub fn named(reason: &str) -> Option<Self> {
+        use WalkStop::*;
+        let all = [
+            Timeout,
+            NodeBudget,
+            AppLookupTimeout,
+            AppUnresponsive,
+            HugeContainer,
+        ];
+        all.into_iter().find(|stop| stop.as_str() == reason)
     }
 }
 
@@ -260,7 +279,7 @@ impl WalkBudget {
     /// matching rows, and a cut stops the walk with [`WalkStop::NodeBudget`].
     /// A walker counts a row it cannot yet render exactly as not matching,
     /// so this cap is what keeps such rows within `max_elements`.
-    pub fn filter_query_rows(&mut self, rows: &[(usize, String)], query: &str) -> String {
+    pub fn filter_query_rows(&mut self, rows: &[(usize, RowText)], query: &str) -> TreeText {
         let (tree, cut) = match self.rows.query.as_ref() {
             Some(parsed) => crate::element_query::filter_rows(rows, parsed, self.rows.limit),
             None => crate::element_query::filter_rows(rows, &Query::parse(query), usize::MAX),
@@ -268,7 +287,7 @@ impl WalkBudget {
         if cut {
             self.stop.get_or_insert(WalkStop::NodeBudget);
         }
-        tree
+        TreeText::filtered(tree)
     }
 
     fn node_budget_spent(&self) -> bool {
@@ -538,18 +557,18 @@ mod tests {
     /// walk says it was cut (#6270).
     #[test]
     fn the_query_filter_caps_matches_at_max_elements() {
-        let rows: Vec<(usize, String)> = [
+        let rows: Vec<(usize, RowText)> = [
             (0, "- [0] Window \"W\""),
             (1, "- [1] Button \"Apply\""),
             (1, "- [2] Button \"Apply all\""),
         ]
         .into_iter()
-        .map(|(d, r)| (d, r.to_owned()))
+        .map(|(d, r)| (d, RowText::from(r.to_owned())))
         .collect();
         let mut budget = WalkBudget::new(60_000, 1);
         budget.count_matches("apply");
         assert_eq!(
-            budget.filter_query_rows(&rows, "apply"),
+            &*budget.filter_query_rows(&rows, "apply"),
             "- [0] Window \"W\"\n  - [1] Button \"Apply\"\n"
         );
         assert_eq!(budget.outcome().reason(), Some("node_budget"));

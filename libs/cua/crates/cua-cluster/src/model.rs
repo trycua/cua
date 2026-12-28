@@ -447,6 +447,41 @@ pub fn normalize_auto(s: &str) -> String {
     if t == "auto" { String::new() } else { t }
 }
 
+/// What a job runs in, read from its `kind` word. The one reader of that word:
+/// what checks a job (the daemon that lets a Space submit it) and what places
+/// and runs it (the coordinator, the host) see the same kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum JobKind {
+    /// Not said: the host picks (its own Space when it is dedicated).
+    Auto,
+    /// A container Space.
+    Container,
+    /// A VM Space.
+    Vm,
+    /// A container image with its own kernel.
+    MicroVm,
+    /// A dedicated host's own Space ([`KIND_MACHINE`]).
+    Machine,
+}
+
+impl JobKind {
+    /// Reads a kind as [`normalize_auto`] spells it (any case, blanks around
+    /// it; empty is `auto`). A word that is no kind is an error.
+    pub fn parse(kind: &str) -> Result<Self, String> {
+        match normalize_auto(kind).as_str() {
+            "" => Ok(Self::Auto),
+            "container" => Ok(Self::Container),
+            "vm" => Ok(Self::Vm),
+            "microvm" => Ok(Self::MicroVm),
+            KIND_MACHINE => Ok(Self::Machine),
+            KIND_PROCESS => Err(process_refused()),
+            other => Err(format!(
+                "kind {other:?}: use container, vm, microvm or machine (or leave it out)"
+            )),
+        }
+    }
+}
+
 /// The name of the Space a job attempt runs in: unique per job and
 /// attempt, a valid local Space name, and recognizable (`cj-`) so a host
 /// can find the ones a crash left behind in its ledger.
@@ -470,6 +505,31 @@ pub const ENV_TREE_DEPTH: &str = "CUA_TREE_DEPTH";
 /// The submitter's network settings (JSON), for a host that does not hold
 /// the parent's record: the job's Space is no more open than this.
 pub const ENV_PARENT_NETWORK: &str = "CUA_PARENT_NETWORK";
+
+/// Who submitted a run from inside a Space: the submitting computer's own id
+/// and the root of the Space's tree, set by its daemon over anything the Space
+/// said. A coordinator lets nobody else add to that run, and lets a submit that
+/// carries it attach only to a run that carries the same.
+pub const ENV_RUN_SUBMITTER: &str = "CUA_RUN_SUBMITTER";
+
+/// Whether a job with environment `env` was submitted from inside a Space
+/// ([`ENV_PARENT_SPACE`], [`ENV_RUN_SUBMITTER`], [`ENV_PARENT_NETWORK`]: a
+/// daemon sets all three, any one is enough). Such a job stays on the owner's
+/// own machines: a cloud spends the owner's money outside the tree's budget
+/// and holds none of the Space's network rules.
+pub fn from_space(env: &std::collections::BTreeMap<String, String>) -> bool {
+    [ENV_PARENT_SPACE, ENV_RUN_SUBMITTER, ENV_PARENT_NETWORK]
+        .iter()
+        .any(|k| env.get(*k).is_some_and(|v| !v.trim().is_empty()))
+}
+
+/// Why a job from a Space ([`from_space`]) does not run on `place`.
+pub fn cloud_refused(place: &str) -> String {
+    format!(
+        "{place} is cloud capacity, and a run started inside a Space stays on the owner's own \
+         machines (ask the owner to start it outside the Space)"
+    )
+}
 
 /// A short name for the job, shown in place of any id: what the agent called its app, cut to a
 /// pet-name shape by [`sanitize_job_name`], else one made from the run ([`pet_name`]).
@@ -659,6 +719,31 @@ mod tests {
         assert_eq!(normalize_accelerator("CUDA").unwrap(), "nvidia");
         assert_eq!(normalize_accelerator(" ").unwrap(), "");
         assert!(normalize_accelerator("tpu").is_err());
+    }
+
+    #[test]
+    fn a_kind_is_read_one_way_whatever_its_case_and_blanks() {
+        for (word, kind) in [
+            ("", JobKind::Auto),
+            ("  ", JobKind::Auto),
+            ("AUTO", JobKind::Auto),
+            ("Container", JobKind::Container),
+            (" vm\n", JobKind::Vm),
+            ("MicroVM", JobKind::MicroVm),
+            ("machine", JobKind::Machine),
+            ("Machine", JobKind::Machine),
+            ("\tMACHINE ", JobKind::Machine),
+        ] {
+            assert_eq!(JobKind::parse(word), Ok(kind), "{word:?}");
+            // What reaches a host is read the same.
+            let wire = JobSpec::from_pb(&pb::HostJobSpec {
+                kind: word.into(),
+                ..Default::default()
+            });
+            assert_eq!(JobKind::parse(&wire.kind), Ok(kind), "{word:?}");
+        }
+        assert_eq!(JobKind::parse("Process"), Err(process_refused()));
+        assert!(JobKind::parse("mach1ne").is_err());
     }
 
     #[test]

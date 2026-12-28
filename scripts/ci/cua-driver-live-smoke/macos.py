@@ -65,7 +65,7 @@ def launch(app, pid, work):
     ):
         launcher = subprocess.Popen([
             "/usr/bin/open", "-n", "-g", "-W", "--stdin", requests, "--stdout", replies,
-            "--stderr", stderr, app, "--args", "live", "--pid", str(pid),
+            "--stderr", stderr, app, "--args", "mcp", "--pid", str(pid),
         ])
         try:
             yield Client(writer, reader)

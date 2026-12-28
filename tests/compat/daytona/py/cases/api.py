@@ -40,6 +40,11 @@ async def create_params(c):
     assert (
         got.labels.get("team") == "x" and got.labels.get("code-toolbox-language") == "python"
     ), got.labels
+    if hasattr(got, "to_dict"):
+        d = got.to_dict()
+        assert isinstance(d, dict) and d.get("id") == sb.id and "nodes" not in d, d
+    if hasattr(got, "nodes") and got.nodes is not None:
+        assert len(got.nodes) == 1 and got.nodes[0].id == sb.id, got.nodes
     return {
         "started": started(got),
         "autoStop": got.auto_stop_interval,
@@ -129,11 +134,8 @@ async def get_missing(c):
 async def auth_bad_key(c):
     import os
 
-    sdk = c.sdk
     url = os.environ["DAYTONA_API_URL"]
-    bad = (sdk.AsyncDaytona if c.is_async else sdk.Daytona)(
-        sdk.DaytonaConfig(api_key="dtn_not_a_key", api_url=url)
-    )
+    bad, owner = c.open_client(api_key="dtn_not_a_key", api_url=url)
     try:
         try:
             await c.w(bad.get("whatever"))
@@ -145,7 +147,9 @@ async def auth_bad_key(c):
             raise AssertionError("a bad key was accepted")
     finally:
         if c.is_async:
-            await bad.close()
+            await owner.close()
+        elif hasattr(owner, "close"):
+            owner.close()
     assert o["type"] == "DaytonaAuthenticationError" and o["status_code"] == 401, o
     return err_obs(o)
 

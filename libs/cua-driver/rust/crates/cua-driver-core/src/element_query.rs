@@ -143,7 +143,11 @@ pub fn filter_tree(markdown: &str, query: &str) -> String {
 /// continuation lines that match, as [`filter_tree`] shows them, and never a
 /// blank one. An ancestor is the nearest shallower row, as the indent shows
 /// it.
-pub fn filter_rows(rows: &[(usize, String)], query: &Query, max_rows: usize) -> (String, bool) {
+pub fn filter_rows<R: AsRef<str>>(
+    rows: &[(usize, R)],
+    query: &Query,
+    max_rows: usize,
+) -> (String, bool) {
     let mut chain: Vec<Option<usize>> = Vec::new();
     let mut emitted = vec![false; rows.len()];
     let mut output = String::new();
@@ -153,7 +157,7 @@ pub fn filter_rows(rows: &[(usize, String)], query: &Query, max_rows: usize) -> 
         chain.truncate(*depth);
         chain.resize(*depth, None);
         chain.push(Some(position));
-        if !query.matches_row(row) {
+        if !query.matches_row(row.as_ref()) {
             continue;
         }
         if matched >= max_rows {
@@ -167,7 +171,7 @@ pub fn filter_rows(rows: &[(usize, String)], query: &Query, max_rows: usize) -> 
             }
             emitted[at] = true;
             let (depth, row) = &rows[at];
-            for (number, line) in row.lines().enumerate() {
+            for (number, line) in row.as_ref().lines().enumerate() {
                 // The first line carries the row's index and role; a kept
                 // row adds the continuation lines that match.
                 let shown = number == 0 || (at == position && query.matches(line));

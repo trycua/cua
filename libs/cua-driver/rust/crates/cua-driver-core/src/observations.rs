@@ -24,7 +24,9 @@ use crate::element_token::{
     ResolvedElement, TokenOwner, LRU_CAP_PER_PID,
 };
 use crate::protocol::ToolResult;
+use crate::walk_budget::cold_start::ColdStartTracker;
 use crate::window_state_view::ViewKey;
+pub use refusal::ObservationRefusal;
 use refusal::{Current, MissingFrame, RowMiss};
 use serde_json::Value;
 use std::any::Any;
@@ -120,6 +122,8 @@ pub enum FrameUpdate {
     /// image width).
     Captured {
         scale: f64,
+        /// Its size before it was scaled down, if that was measured.
+        native: Option<(u32, u32)>,
         geometry: Option<WindowGeometry>,
     },
     /// No screenshot was requested (for example `include_screenshot: false`).
@@ -132,15 +136,20 @@ pub enum FrameUpdate {
 }
 
 impl FrameUpdate {
-    /// The frame of a read that delivered an image at `scale`, failed to with
-    /// an error code and whether it timed out, or asked for none.
+    /// The frame of a read that delivered an image at a scale, from one of a
+    /// native size, failed to with an error code and whether it timed out, or
+    /// asked for none.
     pub fn of_read(
-        scale: Option<f64>,
+        image: Option<(f64, (u32, u32))>,
         failed: Option<(&str, bool)>,
         geometry: Option<WindowGeometry>,
     ) -> Self {
-        match (scale, failed) {
-            (Some(scale), _) => Self::Captured { scale, geometry },
+        match (image, failed) {
+            (Some((scale, native)), _) => Self::Captured {
+                scale,
+                native: Some(native),
+                geometry,
+            },
             (None, Some((code, timed_out))) => Self::Failed {
                 code: code.to_owned(),
                 timed_out,
@@ -168,19 +177,25 @@ impl<S> From<Option<S>> for Rows<S> {
 #[derive(Clone, Copy, Debug)]
 struct CoordinateFrame {
     context: ScreenshotContext,
+    native: Option<(u32, u32)>,
     geometry: Option<WindowGeometry>,
 }
 
 impl FrameUpdate {
     fn apply(self, previous: Option<Frame>) -> Frame {
         match self {
-            Self::Captured { scale, geometry } => {
+            Self::Captured {
+                scale,
+                native,
+                geometry,
+            } => {
                 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
                 Ok(CoordinateFrame {
                     context: ScreenshotContext {
                         frame_id: NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed),
                         scale,
                     },
+                    native,
                     geometry,
                 })
             }
@@ -505,6 +520,7 @@ pub struct Observations<S: SnapshotPayload> {
     runtime_scope: String,
     inner: Mutex<State<S>>,
     window_owner: RwLock<Option<WindowOwnerResolver>>,
+    first_reads: Mutex<ColdStartTracker>,
 }
 
 impl<S: SnapshotPayload> Default for Observations<S> {
@@ -519,7 +535,15 @@ impl<S: SnapshotPayload> Observations<S> {
             runtime_scope: current_runtime_scope(),
             inner: Mutex::default(),
             window_owner: RwLock::new(None),
+            first_reads: Mutex::default(),
         }
+    }
+
+    /// Which windows had the longer budget of a first walk.
+    pub(crate) fn first_reads(&self) -> MutexGuard<'_, ColdStartTracker> {
+        self.first_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     fn state(&self) -> MutexGuard<'_, State<S>> {
@@ -580,7 +604,11 @@ impl<S: SnapshotPayload> Observations<S> {
     ) -> Option<(u32, Vec<u32>)> {
         let geometry = None;
         let frame = scale.map_or(FrameUpdate::Omitted { geometry }, |scale| {
-            FrameUpdate::Captured { scale, geometry }
+            FrameUpdate::Captured {
+                scale,
+                native: None,
+                geometry,
+            }
         });
         let update = self.record_read(pid, window_id, session, Rows::Replace(payload), frame);
         Some((update.id?, update.invalidated))
@@ -646,7 +674,7 @@ impl<S: SnapshotPayload> Observations<S> {
         pid: i32,
         window_id: Option<u64>,
         session: Option<&str>,
-    ) -> Result<ScreenshotContext, ToolResult> {
+    ) -> Result<ScreenshotContext, ObservationRefusal> {
         let state = self.state();
         let frame = match window_id {
             Some(window_id) => state
@@ -700,7 +728,7 @@ impl<S: SnapshotPayload> Observations<S> {
         pid: i32,
         window_id: Option<u64>,
         call: &crate::call::Call,
-    ) -> Result<f64, ToolResult> {
+    ) -> Result<f64, ObservationRefusal> {
         if call.pixels == crate::call::Pixels::Native {
             return Ok(1.0);
         }
@@ -805,6 +833,15 @@ impl<S: SnapshotPayload> Observations<S> {
         pid: i32,
         args: &Value,
     ) -> Result<ResolvedElement<S::Element>, ToolResult> {
+        Ok(self.locate(pid, args)?)
+    }
+
+    /// The element a call's token names.
+    pub(crate) fn locate(
+        &self,
+        pid: i32,
+        args: &Value,
+    ) -> Result<ResolvedElement<S::Element>, ObservationRefusal> {
         let token_value = match args.get("element_token") {
             None | Some(Value::Null) => return Ok(ResolvedElement::None),
             Some(value) => value,
@@ -879,6 +916,10 @@ pub(crate) trait ReadLog: Any + Send + Sync {
     /// The window a snapshot was read from, for as long as it is remembered.
     fn window_of(&self, snapshot: u32) -> Option<(i32, u64)>;
 
+    /// The size in pixels of the last verified screenshot of the window at
+    /// this geometry, whichever session took it.
+    fn native_size(&self, window: (i32, u64), geometry: WindowGeometry) -> Option<(u32, u32)>;
+
     /// The window's `ui_tree_revision`, when this runtime has read its tree.
     fn revision(&self, window: (i32, u64)) -> Option<u64>;
 
@@ -915,6 +956,17 @@ impl<S: SnapshotPayload> ReadLog for Observations<S> {
         let state = self.state();
         let read = state.reads.get(&snapshot)?;
         Some((read.pid, read.window_id))
+    }
+
+    fn native_size(&self, (pid, window): (i32, u64), now: WindowGeometry) -> Option<(u32, u32)> {
+        let state = self.state();
+        let of_window = state.frames(pid).filter(|(of, ..)| of.1 == window);
+        let sized = of_window.filter_map(|(_, at, frame)| {
+            let frame = frame.as_ref().ok()?;
+            let same = frame.geometry.is_some_and(|then| then.matches(now));
+            Some((at, frame.native.filter(|_| same)?))
+        });
+        sized.max_by_key(|(at, _)| *at).map(|(_, size)| size)
     }
 
     fn revision(&self, window: (i32, u64)) -> Option<u64> {
@@ -1071,6 +1123,24 @@ pub fn retire_runtime_scope(runtime_scope: &str) -> usize {
     store.map_or(0, |store| store.clear())
 }
 
+/// Every live store. Used and dropped outside the lock: dropping the last
+/// handle of one takes it.
+fn live_stores() -> Vec<Arc<dyn ReadLog>> {
+    let stores = runtime_stores().lock().unwrap();
+    stores.values().filter_map(Weak::upgrade).collect()
+}
+
+/// The size in pixels a capture of the window has: that of a verified
+/// screenshot some session of this process took of it at the same size and
+/// display scale. It saves the native code a capture that only measures.
+pub fn screenshot_size(pid: i32, window_id: u64, geometry: WindowGeometry) -> Option<(u32, u32)> {
+    let stores = live_stores();
+    let mut sizes = stores
+        .iter()
+        .filter_map(|store| store.native_size((pid, window_id), geometry));
+    sizes.next()
+}
+
 /// Look at the rows of the latest read of a window of `pid` (any window when
 /// none is named), whichever session of whichever runtime in this process made
 /// it. For native code that addresses an element by window and index and has
@@ -1080,12 +1150,6 @@ pub fn with_newest_rows<S: SnapshotPayload, T>(
     window_id: Option<u64>,
     look: impl FnOnce(&S) -> Option<T>,
 ) -> Option<T> {
-    // Upgraded handles are used and dropped outside the lock: dropping the
-    // last one takes it.
-    let stores: Vec<_> = {
-        let stores = runtime_stores().lock().unwrap();
-        stores.values().filter_map(Weak::upgrade).collect()
-    };
     let newest = |store: &Observations<S>| {
         let state = store.state();
         let trees = state.windows.iter().filter(|((of, window), _)| {
@@ -1093,7 +1157,7 @@ pub fn with_newest_rows<S: SnapshotPayload, T>(
         });
         trees.filter_map(|(_, tree)| tree.newest).max()
     };
-    let (id, store) = stores
+    let (id, store) = live_stores()
         .into_iter()
         .filter_map(downcast::<S>)
         .filter_map(|store| Some((newest(&store)?, store)))

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use super::compositor::{focused_pid, tree_transaction, Body, Focused, Listing, WaylandCompositor};
+use super::compositor::{focus_in_tree, focused_pid, Focused, Listing, WaylandCompositor};
 use super::compositor_peer::declares_desktop;
 use super::foreign_toplevel::list_windows_with_sway;
 use super::windows::foreign_windows;
@@ -278,15 +278,14 @@ impl WaylandCompositor for Adapter {
         Outcome::when(configured(), || Ok(focused_pid(focused)))
     }
 
-    fn with_focus(
+    fn focus(
         &self,
         req: Request<'_>,
         target: cua_driver_core::desktop_state::Window,
-        body: &mut Body<'_>,
     ) -> Outcome<Focused> {
         match list_windows_checked() {
             Ok(None) => Outcome::NotApplicable,
-            Ok(Some(windows)) => tree_transaction(req, target, &windows, focused, focus, body),
+            Ok(Some(windows)) => focus_in_tree(req, target, &windows, focused, focus),
             Err(_) => Outcome::Done(Focused::NotListed),
         }
     }

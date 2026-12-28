@@ -1,5 +1,152 @@
 # Changelog
 
+## [0.46.12](https://github.com/trycua/cua/compare/cua-spaces-v0.46.11...cua-spaces-v0.46.12) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-daemon:** isolate child-channel tool calls, pool runs, and cloud placement ([#10754](https://github.com/trycua/cua/issues/10754)) ([8adb10b](https://github.com/trycua/cua/commit/8adb10b0c4b4dbb8154e0875f0c1ea37e634fabb))
+* **cua-sandbox-core:** keep a sandbox's lifetime out of its checkpoints and forks ([#10743](https://github.com/trycua/cua/issues/10743)) ([dfabc57](https://github.com/trycua/cua/commit/dfabc57e3f8f73ba0506dfb31b7b42034a13a82d))
+* **cua-spaces:** validate host download paths cross-platform and harden Volume ACL and VFS name checks ([#10749](https://github.com/trycua/cua/issues/10749)) ([33f5c47](https://github.com/trycua/cua/commit/33f5c47cccfd1134e7100d8ae4569d8bae94e6b7))
+* **cua-vmm:** never remove a golden QEMU disk that a VM is layered on, and refuse foreign /dev/shm directories ([#10744](https://github.com/trycua/cua/issues/10744)) ([4a9df50](https://github.com/trycua/cua/commit/4a9df504ecdb484367d612d4ee0a9972aafa9c92))
+* **cua-vmm:** strip smuggled xattrs file in squashfs and harden init path checks ([#10735](https://github.com/trycua/cua/issues/10735)) ([ec31c93](https://github.com/trycua/cua/commit/ec31c9321b8d369e41a98a285b1b22003025aada))
+
+## [0.46.11](https://github.com/trycua/cua/compare/cua-spaces-v0.46.10...cua-spaces-v0.46.11) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces:** enforce live fail-closed Space network rules on manual hotspots ([#10737](https://github.com/trycua/cua/issues/10737)) ([95e8b6c](https://github.com/trycua/cua/commit/95e8b6c0a5ae9fb9f2ec7913a27208615521715d))
+
+## [0.46.10](https://github.com/trycua/cua/compare/cua-spaces-v0.46.9...cua-spaces-v0.46.10) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-cli:** allowlist MCP --out extensions and refuse overwrites ([#10741](https://github.com/trycua/cua/issues/10741)) ([165cbe0](https://github.com/trycua/cua/commit/165cbe026b8a803ef7d2c18e33619deeb204bc33))
+
+## [0.46.9](https://github.com/trycua/cua/compare/cua-spaces-v0.46.8...cua-spaces-v0.46.9) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-byoc:** serialize state.json with OS file lock, atomic host promotion, and fail-closed autosweep ([#10736](https://github.com/trycua/cua/issues/10736)) ([be32a95](https://github.com/trycua/cua/commit/be32a9538c5cfef7f87fc6f56dd00d599f62c1b6))
+
+## [0.46.8](https://github.com/trycua/cua/compare/cua-spaces-v0.46.7...cua-spaces-v0.46.8) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-sandbox-core:** preserve and fail closed on network settings across forks and checkpoints ([#10731](https://github.com/trycua/cua/issues/10731)) ([7e60d9d](https://github.com/trycua/cua/commit/7e60d9ddca77cc4e90f4dba435565c0255f7d656))
+* **cua-spaces:** require affirmative relay evidence before deleting pool hosts in elastic_reconcile ([#10730](https://github.com/trycua/cua/issues/10730)) ([2164516](https://github.com/trycua/cua/commit/216451601b6667372863f6a3c2c54e44e603bceb))
+* **cua-vmm:** fail closed on unreadable or invalid Lume network.json and persist durable policy ([#10726](https://github.com/trycua/cua/issues/10726)) ([4a806b9](https://github.com/trycua/cua/commit/4a806b92b5642610d51d301da38c4c2fbb2ea364))
+* **cua-vmm:** validate untrusted disk image headers in Rust before qemu-img and enforce checkpoint containment ([#10724](https://github.com/trycua/cua/issues/10724)) ([7116b50](https://github.com/trycua/cua/commit/7116b500cc93419b486370c98ea5f2d651cef6a7))
+* **spaces-macos:** bundle cua 0.36.3 in Cua Spaces ([#10732](https://github.com/trycua/cua/issues/10732)) ([0f0ccd5](https://github.com/trycua/cua/commit/0f0ccd5b36aa9e8948df1032fe6663b192b206c1))
+
+## [0.46.7](https://github.com/trycua/cua/compare/cua-spaces-v0.46.6...cua-spaces-v0.46.7) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** prevent Move overwrite data loss with atomic swap and safe cross-device relocation ([#10711](https://github.com/trycua/cua/issues/10711)) ([6da94fa](https://github.com/trycua/cua/commit/6da94fa0398e814132a2eadbdb5943f855389fba))
+
+## [0.46.6](https://github.com/trycua/cua/compare/cua-spaces-v0.46.5...cua-spaces-v0.46.6) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces-cluster:** harden gang dual-execution fencing across partitions, host removal, and coordinator takeover ([#10713](https://github.com/trycua/cua/issues/10713)) ([96355e6](https://github.com/trycua/cua/commit/96355e69f3e2fa6b0dd287fb1375e8b8cda4e9f1))
+* **cua-vmm:** build microVM ext4 rootfs in-process from an in-memory OCI layer tree ([#10716](https://github.com/trycua/cua/issues/10716)) ([1f3b11d](https://github.com/trycua/cua/commit/1f3b11d1d7bd6b2bcf597d598f26e94477f16390))
+
+
+### Performance Improvements
+
+* **cua-compat:** use O(1) id lookup in Daytona::find and isolate overhead guard ([#10719](https://github.com/trycua/cua/issues/10719)) ([f701978](https://github.com/trycua/cua/commit/f701978d4af895aa4c5a35a0332bed0eff764bba))
+
+## [0.46.5](https://github.com/trycua/cua/compare/cua-spaces-v0.46.4...cua-spaces-v0.46.5) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces:** fail closed on exit policy errors, apply live rule updates, and isolate hotspot ownership ([#10712](https://github.com/trycua/cua/issues/10712)) ([bce0c20](https://github.com/trycua/cua/commit/bce0c20b39e6210c6bf09055fa23deafdb822faf))
+
+## [0.46.4](https://github.com/trycua/cua/compare/cua-spaces-v0.46.3...cua-spaces-v0.46.4) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-daemon-core:** unlock InstanceLock on drop ([#10705](https://github.com/trycua/cua/issues/10705)) ([a949a6a](https://github.com/trycua/cua/commit/a949a6ab5ae3f482d42ac5785bc1367faf6ddcbc))
+* **cua-volume:** release replica state lock during owner disk I/O and harden takeover recovery ([#10709](https://github.com/trycua/cua/issues/10709)) ([8f7330a](https://github.com/trycua/cua/commit/8f7330ab16135a9ef160e361e500557883f136ca))
+* **spaces-macos:** bundle cua 0.36.0 in Cua Spaces ([#10696](https://github.com/trycua/cua/issues/10696)) ([c94d724](https://github.com/trycua/cua/commit/c94d724db3c618f538d2c1769ab4d4bc97912771))
+* **spaces-macos:** bundle cua 0.36.1 in Cua Spaces ([#10706](https://github.com/trycua/cua/issues/10706)) ([d3fe2bc](https://github.com/trycua/cua/commit/d3fe2bc03e4f906ea0c72f19374b444dd9024efc))
+
+## [0.46.3](https://github.com/trycua/cua/compare/cua-spaces-v0.46.2...cua-spaces-v0.46.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-compat:** support daytona 2.x v0-sdk and 0.233+ multi-node surface ([#10684](https://github.com/trycua/cua/issues/10684)) ([b91c003](https://github.com/trycua/cua/commit/b91c0034fbc54d9da1c45c0a243e59e5e877b575))
+* **cua-daemon-core:** strip ai.cua.create label in warm-pool templates ([#10682](https://github.com/trycua/cua/issues/10682)) ([35a32ee](https://github.com/trycua/cua/commit/35a32ee728e1964759c90a13b2e1e308c692b400))
+* **cua-vmm:** pass -config in Lume fake_running_gateway test fixture ([#10690](https://github.com/trycua/cua/issues/10690)) ([6b88de1](https://github.com/trycua/cua/commit/6b88de16e2a8c6c3d7c17bf75d4f9089bc87fd45))
+* **cua-vmm:** use compact /24 tree subnets and surface rollout guard failures ([#10685](https://github.com/trycua/cua/issues/10685)) ([219f69a](https://github.com/trycua/cua/commit/219f69a0c9cd1766d1ef8d5b8615e128042ffc3f))
+
+## [0.46.2](https://github.com/trycua/cua/compare/cua-spaces-v0.46.1...cua-spaces-v0.46.2) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-volume:** surface fs listing errors and tighten supervision ([#10680](https://github.com/trycua/cua/issues/10680)) ([a15e986](https://github.com/trycua/cua/commit/a15e986283ebdbca3d9063521731fa60b4eb7b97))
+
+## [0.46.1](https://github.com/trycua/cua/compare/cua-spaces-v0.46.0...cua-spaces-v0.46.1) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-cli:** fail closed on unavailable --steps and decouple linux push from docker ([#10673](https://github.com/trycua/cua/issues/10673)) ([1a51bb6](https://github.com/trycua/cua/commit/1a51bb6fe4d8ea1f51bc3ab7b1298f64ee921a16))
+* **cua-relay:** settle mesh joins and revocations under one lock order ([#10675](https://github.com/trycua/cua/issues/10675)) ([05f2442](https://github.com/trycua/cua/commit/05f24421a12a26740a33c149d9f28dfd07eb7e9d))
+* **cua-volume:** eliminate shipper lost wakeup, RTT poisoning, and sim races ([#10668](https://github.com/trycua/cua/issues/10668)) ([02a1689](https://github.com/trycua/cua/commit/02a168930ab23c71b0e8ae1faa2bb0cd0e2ba29d))
+
+## [0.46.0](https://github.com/trycua/cua/compare/cua-spaces-v0.45.30...cua-spaces-v0.46.0) (2026-12-27)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628))
+
+### Features
+
+* **cua-driver:** reduce the binary to a clap CLI and daemon shell ([#10628](https://github.com/trycua/cua/issues/10628)) ([116adc6](https://github.com/trycua/cua/commit/116adc68e7d2311299e45740f2650f03cc4b0697))
+
+
+### Bug Fixes
+
+* **cua-spaces:** avoid duplicate sample when starting resources loop ([#10654](https://github.com/trycua/cua/issues/10654)) ([dd596c5](https://github.com/trycua/cua/commit/dd596c5f2d8f69b18aa08516d2ce310a27dbe730))
+* **cua-vmm:** trust the host's proxy CA in the built-in Linux runtime ([#10643](https://github.com/trycua/cua/issues/10643)) ([d948d03](https://github.com/trycua/cua/commit/d948d03a665329ce911ead95da6e54da49d037de)), closes [#7964](https://github.com/trycua/cua/issues/7964)
+* **cua-volume:** only a new acknowledgement makes writes wait for a machine again ([#10652](https://github.com/trycua/cua/issues/10652)) ([638e048](https://github.com/trycua/cua/commit/638e048b19b99186c0d95bd3aa6b12661a52871d))
+* **keyvault:** avoid SUN_LEN staging overflow and surface reclaim retry errors ([#10653](https://github.com/trycua/cua/issues/10653)) ([a39c9f6](https://github.com/trycua/cua/commit/a39c9f6cd0ee7c7f3958411af17eee2b5030f96e))
+* **spaces-web:** wait for Settings tabs to settle before measuring layout ([#10650](https://github.com/trycua/cua/issues/10650)) ([4ab49bf](https://github.com/trycua/cua/commit/4ab49bfbcd69ddb6b4c3906c020da0fb919d8059)), closes [#6172](https://github.com/trycua/cua/issues/6172)
+
+## [0.45.30](https://github.com/trycua/cua/compare/cua-spaces-v0.45.29...cua-spaces-v0.45.30) (2026-12-27)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle Cua Driver 0.87.0 in Cua Spaces ([#10631](https://github.com/trycua/cua/issues/10631)) ([679d368](https://github.com/trycua/cua/commit/679d368e5b26c6d6366e4b9492d20559716586ba))
+
+## [0.45.29](https://github.com/trycua/cua/compare/cua-spaces-v0.45.28...cua-spaces-v0.45.29) (2026-12-27)
+
+
+### Bug Fixes
+
+* **spaces-macos:** bundle cua 0.35.14 in Cua Spaces ([#10626](https://github.com/trycua/cua/issues/10626)) ([4ef5575](https://github.com/trycua/cua/commit/4ef55757216d8aee148508416592f2ae57212178))
+
+## [0.45.28](https://github.com/trycua/cua/compare/cua-spaces-v0.45.27...cua-spaces-v0.45.28) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spaces-web:** use detected host OS in ask-first picker ([#10630](https://github.com/trycua/cua/issues/10630)) ([b436f89](https://github.com/trycua/cua/commit/b436f897544dd55aa4fbe384c5317b09c04772a2)), closes [#6214](https://github.com/trycua/cua/issues/6214)
+
 ## [0.45.27](https://github.com/trycua/cua/compare/cua-spaces-v0.45.26...cua-spaces-v0.45.27) (2026-12-27)
 
 

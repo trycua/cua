@@ -48,7 +48,7 @@ These run without the repo-local GUI applications:
 | Lifecycle sessions and per-call targets | Core `session`, `session_tools` and `action_target` tests | One implicit session per transport, five-minute idle policy, in-flight and exact-once cleanup, owner-scoped inspection and revival, and per-call target validation |
 | Tool-contract gate | `schema_consistency_test.rs` | Shared tool schema parity and reviewed risk metadata across OS backends |
 | Configuration transport | `transport_config_persistence_test.rs` | CLI configuration persistence across daemon-backed processes |
-| Token and protocol surfaces | `protocol_element_token_test.rs`, related tests | JSON-RPC-visible contract behavior |
+| Token and protocol surfaces | `protocol_schema_test.rs`, related tests | JSON-RPC-visible contract behavior |
 | Permission modes and policy startup | `permission_policy_startup_test.rs`, `daemon_required_test.rs`, core `authorization`, `policy`, and `session_manifest` tests | Fail-before-bind policy loading, managed/user intersection, immutable standard/bounded/unrestricted startup, danger acknowledgement, admin disable, deny-by-default manifests, and canonical daemon dispatch |
 | Browser attachment and launch | Core `consent` and `browser` | Exact request digests, provider deadline, loopback-only endpoints owned by the process, declined and unanswered prompts, exact PID/window manifest scope, window matching, session teardown of launched browsers, method policy, and the live-origin check before a command |
 

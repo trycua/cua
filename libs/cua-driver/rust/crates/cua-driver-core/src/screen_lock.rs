@@ -7,16 +7,15 @@
 
 use crate::{
     background_input::refusal_codes,
+    os_backend::{Refusal, RefusalCode},
     protocol::ToolResult,
     tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef},
 };
 use async_trait::async_trait;
-use serde_json::{json, Value};
+use serde_json::Value;
 
-const SCREEN_LOCKED_CODE: &str = refusal_codes::SCREEN_LOCKED;
+pub(crate) const SCREEN_LOCKED_CODE: &str = refusal_codes::SCREEN_LOCKED;
 const LOCK_UNKNOWN_PREFIX: &str = "foreground_unavailable: the lock state is unknown";
-const CAPTURE_SCREEN_LOCKED_SUGGESTION: &str = "Unlock the session and retry to capture a fresh \
-    screenshot, or read the accessibility tree with include_screenshot:false.";
 
 /// Typed error returned when an operation is refused because the Linux session
 /// screen is locked or its screensaver is active.
@@ -115,32 +114,6 @@ pub fn scope_for_args(args: &Value) -> LockScope {
     }
 }
 
-fn screen_locked_result(message: String) -> ToolResult {
-    let hint = "The Linux session screen is locked, so nothing was sent. Unlock the session and \
-                retry; do not retry with foreground delivery while locked.";
-    let structured = json!({
-        "code": SCREEN_LOCKED_CODE,
-        "effect": "refused",
-        "reason": message,
-        "detail": message,
-        "hint": hint,
-    });
-    ToolResult::error(message).with_structured(structured)
-}
-
-fn lock_unknown_result(message: String) -> ToolResult {
-    let hint = "The Linux session's lock state could not be confirmed unlocked, so nothing was \
-                sent. Confirm the session is unlocked and retry.";
-    let structured = json!({
-        "code": "foreground_unavailable",
-        "effect": "none",
-        "reason": message,
-        "detail": message,
-        "hint": hint,
-    });
-    ToolResult::error(message).with_structured(structured)
-}
-
 fn is_screen_locked_message(text: &str) -> bool {
     text.strip_prefix(SCREEN_LOCKED_CODE)
         .is_some_and(|rest| rest.starts_with(':'))
@@ -181,71 +154,18 @@ pub fn capture_with_lock_preserving_fallback<T>(
     }
 }
 
-/// Structured `screenshot_error` payload for `get_window_state` when a window
-/// screenshot is withheld because the Linux session screen is locked.
-pub fn window_screenshot_error_payload(window_id: u64, error: &anyhow::Error) -> Value {
-    json!({
-        "code": SCREEN_LOCKED_CODE,
-        "window_id": window_id,
-        "reason": error.to_string(),
-        "suggestion": CAPTURE_SCREEN_LOCKED_SUGGESTION,
-    })
-}
-
-/// Outcome of publishing a captured window screenshot while checking for a
-/// concurrent screen lock.
-#[derive(Debug)]
-pub enum ScreenshotPublish<T> {
-    /// Publication succeeded (or was skipped for observation-only reads); the
-    /// caller may now attach or write the screenshot bytes.
-    Published(T),
-    /// The session locked before publication completed; withhold the frame
-    /// instead of failing the entire `get_window_state` call so the
-    /// accessibility tree stays valid.
-    WithheldLocked(anyhow::Error),
-}
-
-/// Publish a captured window screenshot before any caller writes it to disk,
-/// converting a `screen_locked` refusal into
-/// [`ScreenshotPublish::WithheldLocked`] while propagating all other errors.
-pub fn publish_or_withhold_locked_screenshot<T>(
-    publish: impl FnOnce() -> anyhow::Result<T>,
-) -> anyhow::Result<ScreenshotPublish<T>> {
-    match publish() {
-        Ok(published) => Ok(ScreenshotPublish::Published(published)),
-        Err(error) if is_screen_locked_error(&error) => {
-            Ok(ScreenshotPublish::WithheldLocked(error))
-        }
-        Err(error) => Err(error),
-    }
-}
-
-/// Convert a lock-refusal error string into a structured [`ToolResult`], or
-/// return `None` if `text` is not a screen-lock refusal.
-pub fn refusal_from_message(text: &str) -> Option<ToolResult> {
-    if is_screen_locked_message(text) {
-        return Some(screen_locked_result(text.to_owned()));
-    }
-    if text.starts_with(LOCK_UNKNOWN_PREFIX) {
-        return Some(lock_unknown_result(text.to_owned()));
-    }
-    None
-}
-
-/// Convert a lock-refusal `anyhow::Error` into a structured [`ToolResult`].
-pub fn refusal_from_error(error: &anyhow::Error) -> Option<ToolResult> {
-    refusal_from_message(&error.to_string())
-}
-
-fn check_admission(
-    scope: LockScope,
-    locked: &LockState,
-    focused: Option<bool>,
-) -> Option<ToolResult> {
-    let Err(error) = admit(scope, locked, focused) else {
+/// The refusal a lock-refusal error string stands for, or `None` if `text` is
+/// not one.
+pub fn refusal_from_message(text: &str) -> Option<Refusal> {
+    let code = if is_screen_locked_message(text) {
+        RefusalCode::ScreenLocked
+    } else if text.starts_with(LOCK_UNKNOWN_PREFIX) {
+        RefusalCode::ForegroundUnavailable
+    } else {
         return None;
     };
-    Some(refusal_from_error(&error).unwrap_or_else(|| ToolResult::error(error.to_string())))
+    let detail = text.split_once(": ").map_or(text, |(_, detail)| detail);
+    Some(Refusal::new(code, detail.to_owned()))
 }
 
 /// Guard isolated input at tool entry, including nested script calls. `probe`
@@ -316,8 +236,8 @@ impl<T: Tool> Tool for ScreenLockGuardTool<T> {
                 .unwrap_or_else(|error| {
                     LockState::Unknown(format!("lock check task failed: {error}"))
                 });
-            if let Some(refusal) = check_admission(scope, &locked, None) {
-                return refusal;
+            if let Err(error) = admit(scope, &locked, None) {
+                return Refusal::from(error).into();
             }
         }
         self.inner.invoke_recorded(args, click).await
@@ -328,6 +248,7 @@ impl<T: Tool> Tool for ScreenLockGuardTool<T> {
 mod tests {
     use super::*;
     use crate::security_prompt::PromptInput;
+    use serde_json::json;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, OnceLock,
@@ -406,18 +327,14 @@ mod tests {
     #[test]
     fn refusal_from_message_matches_only_lock_refusals() {
         let locked = refusal_from_message("screen_locked: active").unwrap();
-        assert_eq!(locked.is_error, Some(true));
-        let structured = locked.structured_content.unwrap();
+        let structured = locked.fields();
         assert_eq!(structured["code"], "screen_locked");
         assert_eq!(structured["effect"], "refused");
 
         let unknown =
             refusal_from_message("foreground_unavailable: the lock state is unknown (timeout)")
                 .unwrap();
-        assert_eq!(
-            unknown.structured_content.unwrap()["code"],
-            "foreground_unavailable"
-        );
+        assert_eq!(unknown.code(), "foreground_unavailable");
 
         assert!(refusal_from_message("screen_locked_other: nope").is_none());
         assert!(refusal_from_message("foreground_unavailable: window lost focus").is_none());
@@ -581,76 +498,5 @@ mod tests {
         .unwrap();
         assert_eq!(recovered, "fallback-frame");
         assert_eq!(fallback_calls.get(), 1);
-    }
-
-    #[test]
-    fn publish_or_withhold_preserves_tree_contract_on_lock_and_propagates_other_errors() {
-        use cua_driver_contract::{ToolOutput, WindowStateOutput};
-
-        let locked = admit(
-            LockScope::Capture,
-            &LockState::Locked("org.gnome.ScreenSaver active".into()),
-            None,
-        )
-        .unwrap_err();
-        let outcome =
-            publish_or_withhold_locked_screenshot(|| Err::<Option<String>, _>(locked)).unwrap();
-        let withheld = match outcome {
-            ScreenshotPublish::WithheldLocked(err) => err,
-            ScreenshotPublish::Published(_) => panic!("expected WithheldLocked"),
-        };
-
-        // Simulate a get_window_state response that keeps its AT-SPI tree intact
-        // while omitting the stale screenshot.
-        let payload = window_screenshot_error_payload(0x2a, &withheld);
-        assert_eq!(payload["code"], "screen_locked");
-        assert_eq!(payload["window_id"], 0x2a);
-        assert!(payload["reason"]
-            .as_str()
-            .is_some_and(|r| r.starts_with("screen_locked:")));
-        assert!(payload["suggestion"]
-            .as_str()
-            .is_some_and(|s| s.contains("Unlock")));
-
-        let structured = json!({
-            "pid": 1234,
-            "window_id": 0x2a,
-            "element_count": 1,
-            "returned_element_count": 1,
-            "total_element_count": 1,
-            "elements": [{
-                "element_index": 0,
-                "role": "label",
-                "depth": 0,
-                "label": "Count: 505",
-                "enabled": true,
-            }],
-            "elements_complete": true,
-            "tree_markdown": "- [0] label \"Count: 505\"\n",
-            "screenshot_frame_valid": false,
-            "screenshot_error": payload,
-        });
-        let parsed: WindowStateOutput = serde_json::from_value(structured.clone()).unwrap();
-        parsed.validate().unwrap();
-        assert_eq!(parsed.screenshot_frame_valid, Some(false));
-        assert!(parsed.screenshot_width.is_none());
-        assert!(parsed.screenshot_height.is_none());
-        assert!(parsed.screenshot_file_path.is_none());
-        assert_eq!(parsed.element_count, Some(1));
-        assert_eq!(structured["elements"][0]["label"], "Count: 505");
-
-        // Ordinary publish failures propagate as Err instead of being withheld.
-        let other = publish_or_withhold_locked_screenshot(|| {
-            Err::<Option<String>, _>(anyhow::anyhow!("invalid capture binding"))
-        })
-        .unwrap_err();
-        assert!(!is_screen_locked_error(&other));
-
-        let published =
-            publish_or_withhold_locked_screenshot(|| Ok(Some("cap-1".to_owned()))).unwrap();
-        assert!(matches!(
-            published,
-            ScreenshotPublish::Published(Some(ref id)) if id == "cap-1"
-        ));
     }
 }

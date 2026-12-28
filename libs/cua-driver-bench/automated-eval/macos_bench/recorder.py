@@ -167,7 +167,7 @@ class CuaRecorder:
     def _connect(self) -> McpStdioClient:
         if self.client is None or self.client.proc.poll() is not None:
             self.client = McpStdioClient(
-                [str(self.binary), "--socket", self.socket, "mcp"], self.env
+                [str(self.binary), "mcp", "--socket", self.socket], self.env
             )
         return self.client
 

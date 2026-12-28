@@ -282,6 +282,10 @@ impl NativeInputState {
         if self.config.delivery_mode == InteractiveDeliveryMode::PersistentForeground
             && crate::apps::frontmost_pid() != Some(self.config.pid)
         {
+            let taken = crate::events::AxWait::arm(
+                self.config.pid,
+                crate::input::skylight::ACTIVATION_SIGNALS,
+            );
             if !crate::input::skylight::set_front_process_persistently(
                 self.config.pid as libc::pid_t,
                 self.config.window_id,
@@ -289,7 +293,10 @@ impl NativeInputState {
                 crate::apps::activate_pid(self.config.pid);
             }
             // Paid once when opening the session, never on the event hot path.
-            thread::sleep(std::time::Duration::from_millis(40));
+            let cap = std::time::Duration::from_millis(40);
+            if taken.arrived(cap) {
+                crate::ax::bindings::main_thread_turn(self.config.pid, cap);
+            }
         }
         Ok(())
     }

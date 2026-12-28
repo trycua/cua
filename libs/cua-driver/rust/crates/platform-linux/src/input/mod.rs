@@ -16,10 +16,9 @@
 
 pub mod action;
 pub use action::Request;
-/// Shared `delivery_mode` contract (background|foreground) — mirrors macOS
-/// `tools::DeliveryMode` and Windows `input::delivery`.
 pub mod delivery;
 pub mod focus_guard;
+pub(crate) mod focus_report;
 pub mod foreground;
 pub(crate) mod handback;
 mod hover;
@@ -36,23 +35,27 @@ pub(crate) use xtest_drag::send_gtk3_drag;
 pub mod targeted;
 
 pub use focus_guard::FocusSnapshot;
-pub use foreground::{ForegroundOptions, ForegroundReport};
-pub use handback::FocusGuardReport;
+pub use focus_report::FocusGuardReport;
+pub use foreground::{FocusAfter, ForegroundOptions, ForegroundReport};
 pub use hover::{
     clamp_dwell as clamp_hover_dwell, send_real_pointer_hover, send_virtual_pointer_hover,
-    HoverObservation, HoverPopup, VirtualPointerHover, MPX_HOVER_PATH, REAL_HOVER_PATH,
+    HoverObservation, HoverPopup, VirtualPointerHover,
 };
 pub use mpx_keyboard::{
     real_keyboard_input_available, send_popup_keyboard_key, send_popup_keyboard_text,
     send_popup_keyboard_text_paced, send_virtual_keyboard_key, send_virtual_keyboard_text,
-    send_virtual_keyboard_text_paced, KeyboardDeliveryReport, MPX_UINPUT_PATH,
+    send_virtual_keyboard_text_paced, KeyboardDeliveryReport,
 };
 
 use crate::x11_mpx_pool::{
     self, PairPreference, ParkedSlave, SlavePool, XiDevice, UINPUT_POINTER_SUFFIX,
 };
-use crate::x11_text_plan::{self, KEY_DELAY_MS, SPARE_KEYCODE_BIND_SETTLE, SPARE_KEYCODE_IDLE};
+use crate::x11_text_plan::{self, SPARE_KEYCODE_BIND_SETTLE, SPARE_KEYCODE_IDLE};
 use anyhow::{anyhow, bail, Context, Result};
+use cua_driver_core::drag_path::DragPath;
+use cua_driver_core::pacing::{
+    click_gap, multi_click_gap, DEFAULT_KEY_GAP, DEFAULT_SCROLL_TICK_GAP,
+};
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
@@ -70,14 +73,11 @@ use x11rb::connection::Connection;
 use x11rb::protocol::xproto::*;
 use x11rb::rust_connection::RustConnection;
 
-const CLICK_DELAY_MS: u64 = 35;
-pub(crate) const DOUBLE_CLICK_DELAY_MS: u64 = 50;
-
 /// How `type_text` paces key delivery on X11 (see
 /// [`cua_driver_core::pacing`] for the shared contract). The default,
 /// `delay_ms` 0, sends keys back to back with a server round trip every
 /// [`cua_driver_core::pacing::BATCH_UNITS`] keys. A positive `delay_ms`
-/// holds each key [`KEY_DELAY_MS`] and then waits `delay_ms`.
+/// holds each key [`DEFAULT_KEY_GAP`] and then waits `delay_ms`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypePacing {
     pub delay_ms: u64,
@@ -99,7 +99,7 @@ impl TypePacing {
         if self.is_batched() {
             Duration::ZERO
         } else {
-            Duration::from_millis(KEY_DELAY_MS)
+            DEFAULT_KEY_GAP
         }
     }
 
@@ -132,14 +132,14 @@ pub struct VirtualPointerDrag {
     pub steps: usize,
 }
 
-/// Shared arc-length interpolation. X11 rounds the sampled position to
-/// pixels. The nested compositor takes fractional, window-local coordinates.
-pub(crate) struct DragPath<'a, T> {
+/// Arc-length interpolation along a drawn path of several points. X11 rounds
+/// the sampled position to pixels. The nested compositor takes fractional, window-local coordinates.
+pub(crate) struct Polyline<'a, T> {
     points: &'a [(T, T)],
     distances: Vec<f64>,
 }
 
-impl<'a, T: Copy + Into<f64>> DragPath<'a, T> {
+impl<'a, T: Copy + Into<f64>> Polyline<'a, T> {
     pub(crate) fn new(points: &'a [(T, T)]) -> Result<Self> {
         anyhow::ensure!(!points.is_empty(), "drag path is empty");
         let mut distances = Vec::with_capacity(points.len());
@@ -174,7 +174,7 @@ impl<'a, T: Copy + Into<f64>> DragPath<'a, T> {
     }
 }
 
-impl DragPath<'_, i32> {
+impl Polyline<'_, i32> {
     fn pixel(&self, fraction: f64) -> (i32, i32) {
         let (x, y) = self.at(fraction);
         (x.round() as i32, y.round() as i32)
@@ -266,10 +266,6 @@ const REMOVE_MASTERS_ENV: &str = "CUA_DRIVER_RS_REMOVE_MPX_MASTERS";
 // evdev 0.12.2 asserts `name.len() + 1 < UINPUT_MAX_NAME_SIZE` while building
 // a device. Linux defines UINPUT_MAX_NAME_SIZE as 80, leaving 78 usable bytes.
 const EVDEV_UINPUT_NAME_MAX_BYTES: usize = 78;
-pub const UINPUT_UNAVAILABLE_CODE: &str = "uinput_unavailable";
-/// Result `path` for pointer actions delivered as real button events from the
-/// session's MPX virtual master pointer.
-pub const MPX_POINTER_PATH: &str = "mpx_pointer";
 
 #[derive(Debug, thiserror::Error)]
 #[error("Linux uinput device unavailable: {reason}")]
@@ -1695,14 +1691,14 @@ fn master_input(display: *mut x11::xlib::Display, pointer_id: i32) -> Option<Mas
 /// keyboard then carries `Button1Mask` (bit 8) in its core `state`, which
 /// at-spi2 forwards verbatim and Orca reads as its `ORCA_MODIFIER_MASK`
 /// (`1 << 8`) — a plain space becomes "Orca+space" and opens the Screen
-/// Reader Preferences. Returns what was released, for the tool's report.
+/// Reader Preferences.
 fn release_stuck_virtual_input(
     cursor_id: &str,
     display: *mut x11::xlib::Display,
     ids: MasterPointerIds,
     pointer: Option<&mut Slave>,
     keyboard: &mut VirtualDevice,
-) -> Vec<String> {
+) {
     let mut released = Vec::new();
     let MasterInput { buttons, mods, .. } =
         master_input(display, ids.pointer_id).unwrap_or_default();
@@ -1745,7 +1741,6 @@ fn release_stuck_virtual_input(
         tracing::warn!(cursor_id, ?released, "released stuck virtual input state");
         sleep(Duration::from_millis(20));
     }
-    released
 }
 
 /// Release a device frozen by a synchronous grab; harmless when not frozen.
@@ -1869,7 +1864,7 @@ pub fn send_parallel_virtual_pointer_drags(
         cursor_id: &'a str,
         ids: MasterPointerIds,
         drag: &'a VirtualPointerDrag,
-        path: DragPath<'a, i32>,
+        path: Polyline<'a, i32>,
         steps: usize,
         step_delay: Duration,
         current_step: usize,
@@ -1890,7 +1885,7 @@ pub fn send_parallel_virtual_pointer_drags(
                     cursor_id,
                     ids,
                     drag,
-                    path: DragPath::new(&drag.path)?,
+                    path: Polyline::new(&drag.path)?,
                     steps: drag.steps.max(1),
                     step_delay: Duration::from_millis(drag.duration_ms / drag.steps.max(1) as u64),
                     current_step: 0,
@@ -2064,15 +2059,6 @@ pub struct PopupWindow {
 }
 
 impl PopupWindow {
-    pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "window_id": self.window,
-            "bounds": { "x": self.x, "y": self.y, "width": self.width, "height": self.height },
-            "title": self.title,
-            "pid": self.pid,
-        })
-    }
-
     /// `popup window 12345678 "Edit" (220x340 at 410,220)`.
     pub fn describe(&self) -> String {
         format!(
@@ -2181,10 +2167,6 @@ pub fn core_focus_owner_pid() -> Option<u32> {
         .flatten()
 }
 
-/// Delivery path name for keys sent on the core keyboard while the target's
-/// own popup holds the keyboard grab.
-pub const XTEST_CORE_GRAB_PATH: &str = "xtest_core_grab";
-
 /// A popup of the target pid holds the keyboard grab and the core focus is
 /// not the target's, so no route reaches the target without stealing input
 /// from the focused application; refused before any key was sent.
@@ -2215,8 +2197,7 @@ impl std::error::Error for PopupKeyboardGrab {}
 /// Keys for a target whose own popup (`popup`) holds the keyboard grab: the
 /// X server routes the *core* keyboard to the grab holder, which is the
 /// target itself, so XTest on the core keyboard reaches it without any
-/// focus change — verified afterwards on the core focus and the active
-/// window. Refused (`PopupKeyboardGrab`) when the core focus belongs to
+/// focus change. Refused (`PopupKeyboardGrab`) when the core focus belongs to
 /// another pid: then a missing grab would send the keys elsewhere.
 pub fn send_keys_under_popup_grab(
     pid: u32,
@@ -2232,31 +2213,19 @@ pub fn send_keys_under_popup_grab(
         }
         .into());
     }
-    let x = focus_guard::X::open()?;
-    let saved = x.focus_pair();
     send()?;
-    let unchanged = x.focus_pair() == saved;
     Ok(KeyboardDeliveryReport {
         virtual_focus_held: true,
-        core_focus_unchanged: unchanged,
         delivery_confirmed: true,
-        key_events: 0,
         skipped_characters: Vec::new(),
-        focus_guard: None,
-        released_stuck: Vec::new(),
-        path: XTEST_CORE_GRAB_PATH,
         grab_popup: Some(popup),
     })
 }
 
 /// Cheap post-checks a real-pointer action can make without touching the
-/// application: whether the WM's active window / core focus stayed put, and
-/// whether the screen region around the action point changed.
+/// application: which windows appeared, and whether the screen region around the action point changed.
 #[derive(Clone, Debug, Default)]
 pub struct PointerEffect {
-    /// `_NET_ACTIVE_WINDOW` and the core input focus were the same after the
-    /// action as before it (sampled before the safety-net restore).
-    pub focus_unchanged: bool,
     /// Percentage of pixels (0..100) that changed in a bounded region around
     /// the action point, comparing right before the press with ~250 ms after
     /// the release; `None` when the capture failed.
@@ -2264,22 +2233,14 @@ pub struct PointerEffect {
     /// Real screen point the pointer acted at.
     pub x: i32,
     pub y: i32,
+    /// The point was under another window of the target's own pid (its
+    /// dialog over its main window) and the press went to that window.
+    pub retargeted_to: Option<SameAppCover>,
     /// Mapped override-redirect toplevels (menus, popovers, combo lists,
     /// tooltips) that appeared between the press and the post-check. A
     /// context menu opening is a window change the contract accepts as
     /// evidence of a landed click.
-    pub popups_appeared: usize,
-    /// Background focus-guard outcome when the tool ran the action under
-    /// [`focus_guard`]: whether the application moved the desktop focus after
-    /// the press (a menu grab, a dialog) and whether it was restored.
-    pub focus_guard: Option<FocusGuardReport>,
-    /// The point was under another window of the target's own pid (its
-    /// dialog over its main window) and the press went to that window.
-    pub retargeted_to: Option<SameAppCover>,
-    /// The popups behind `popups_appeared`, so the tool can name them.
     pub popups: Vec<PopupWindow>,
-    /// The window-local point the caller asked for, when it had one.
-    pub window_point: Option<(i32, i32)>,
     /// A toplevel of ANOTHER pid under the action point (a drop target, the
     /// window a drag ended on): what it did during the action.
     pub foreign_window: Option<ForeignWindowEffect>,
@@ -2301,16 +2262,6 @@ pub struct ForeignWindowEffect {
 impl ForeignWindowEffect {
     pub fn changed(&self) -> bool {
         self.title_before != self.title_after || !self.new_windows.is_empty()
-    }
-
-    pub fn to_json(&self) -> serde_json::Value {
-        serde_json::json!({
-            "window_id": self.window,
-            "pid": self.pid,
-            "title_before": self.title_before,
-            "title_after": self.title_after,
-            "new_windows": self.new_windows.iter().map(|(id, title)| serde_json::json!({"window_id": id, "title": title})).collect::<Vec<_>>(),
-        })
     }
 
     /// One sentence for the tool text.
@@ -2408,7 +2359,7 @@ impl PointerEffect {
     pub const LANDED_THRESHOLD_PCT: f64 = 0.4;
 
     pub fn landed(&self) -> bool {
-        self.popups_appeared > 0
+        !self.popups.is_empty()
             || self
                 .region_diff_pct
                 .is_some_and(|pct| pct >= Self::LANDED_THRESHOLD_PCT)
@@ -2435,7 +2386,7 @@ fn click_cadence() -> (u64, u64) {
     }
     (
         env_ms("CUA_MPX_PRESS_MS", 12),
-        env_ms("CUA_MPX_CLICK_GAP_MS", CLICK_DELAY_MS),
+        env_ms("CUA_MPX_CLICK_GAP_MS", 35),
     )
 }
 
@@ -2624,12 +2575,10 @@ fn wait_for_pointer_effect(
     });
 }
 
-/// A local observation for the pointer result. Only the desktop worker
-/// owns the saved focus and can decide to restore it.
+/// What the screen showed before a pointer action, for its result.
 struct PointerObservation<'a> {
     probe: &'a focus_guard::X,
     point: (i32, i32),
-    focus: (Option<Window>, Window),
     popups: Vec<PopupWindow>,
     foreign: Option<(crate::x11::WindowInfo, Vec<u64>)>,
     pixels: Option<(Vec<u8>, usize, usize)>,
@@ -2639,7 +2588,6 @@ impl<'a> PointerObservation<'a> {
     fn read(
         display: *mut x11::xlib::Display,
         probe: &'a focus_guard::X,
-        focus: (Option<Window>, Window),
         target: Option<u64>,
         (x, y): (i32, i32),
     ) -> Self {
@@ -2647,7 +2595,6 @@ impl<'a> PointerObservation<'a> {
         Self {
             probe,
             point: (x, y),
-            focus,
             popups: probe.popup_windows(),
             foreign: target.and_then(|id| foreign_toplevel_under(crate::x11::window_pid(id), x, y)),
             pixels: root_region_pixels(x, y),
@@ -2662,18 +2609,14 @@ impl<'a> PointerObservation<'a> {
         let popups = new_popups(&self.popups, self.probe.popup_windows());
         let foreign_window = foreign_window_effect(self.foreign);
         PointerEffect {
-            focus_unchanged: self.focus == self.probe.focus_pair(),
             region_diff_pct: match (before, after) {
                 (Some(b), Some(a)) => region_diff_pct(&b, &a),
                 _ => None,
             },
             x,
             y,
-            popups_appeared: popups.len(),
-            focus_guard: None,
             retargeted_to: None,
             popups,
-            window_point: None,
             foreign_window,
         }
     }
@@ -2690,7 +2633,6 @@ pub fn send_virtual_pointer_click(
     let mut pool = mpx_op_guard(cursor_id);
     with_virtual_pointer(|display| {
         let probe = probe_after_sync(display)?;
-        let saved = probe.focus_pair();
         let retargeted_to = check_point(&probe, click.target_window, click.x, click.y)?;
         let (ids, device) = pool.pointer_for(req, display, cursor_id)?;
         let count = click.count.max(1);
@@ -2701,7 +2643,6 @@ pub fn send_virtual_pointer_click(
         let before = PointerObservation::read(
             display,
             &probe,
-            saved,
             Some(click.target_window),
             (click.x, click.y),
         );
@@ -2765,16 +2706,14 @@ pub fn send_virtual_pointer_drag(
         let start = drag.path[0];
         let end = drag.path[drag.path.len() - 1];
         let probe = probe_after_sync(display)?;
-        let saved = probe.focus_pair();
         let retargeted_to = check_point(&probe, drag.target_window, start.0, start.1)?;
         let (ids, device) = pool.pointer_for(req, display, cursor_id)?;
-        let path = DragPath::new(&drag.path)?;
+        let path = Polyline::new(&drag.path)?;
         let steps = drag.steps.max(1);
         let step_delay = Duration::from_millis(drag.duration_ms / steps as u64);
         thaw_device(display, ids.pointer_id);
         warp_master_pointer(req, display, ids, start.0, start.1)?;
-        let before =
-            PointerObservation::read(display, &probe, saved, Some(drag.target_window), end);
+        let before = PointerObservation::read(display, &probe, Some(drag.target_window), end);
         let gesture = (|| -> Result<_> {
             emit_button(req, device, drag.button, true)?;
             // Let the toolkit register the press (and arm its drag threshold)
@@ -2855,7 +2794,7 @@ pub fn send_virtual_pointer_scroll(
         let unit = if scroll.ticks >= 0 { 1 } else { -1 };
         for _ in 0..detents {
             emit_scroll(req, device, scroll.horizontal, unit)?;
-            req.pause(Duration::from_millis(CLICK_DELAY_MS));
+            req.pause(DEFAULT_SCROLL_TICK_GAP);
         }
         Ok(())
     })
@@ -3193,12 +3132,12 @@ fn connect_x11_for_input(req: Request<'_>) -> Result<(RustConnection, usize)> {
 /// A verified foreground window gets a routed press, a distinct release,
 /// and a client queue barrier in Activated::report. Bare desktop XTest has
 /// no such target or barrier. Preserve its delivered hold interval.
-fn hold_unverified_tap(req: Request<'_>, ms: u64) {
+fn hold_unverified_tap(req: Request<'_>, hold: Duration) {
     use cua_driver_core::desktop_state::{Dispatch, Mode};
     if !matches!(Dispatch::current().focus_guard(),
         Some((Mode::Active | Mode::Borrowed, w)) if w.id != 0 && w.pid != 0)
     {
-        req.pause(Duration::from_millis(ms));
+        req.pause(hold);
     }
 }
 
@@ -3413,7 +3352,10 @@ pub fn send_click_with_modifiers(
     let root = conn.setup().roots[0].root;
     let modifier_state = modifiers_to_state(modifiers);
 
-    for _ in 0..count {
+    for click in 0..count {
+        if click > 0 {
+            req.pause(multi_click_gap());
+        }
         let target = resolve_click_event_target(&conn, xid, x, y)?;
         let press = target.button(root, button, modifier_state, true);
         let release = target.button(root, button, modifier_state, false);
@@ -3423,13 +3365,9 @@ pub fn send_click_with_modifiers(
         // binding (such as Tk's <Button-1>) receives one coherent click.
         req.send(|| conn.send_event(false, target.window, EventMask::BUTTON_PRESS, press))?
             .check()?;
-        req.pause(Duration::from_millis(CLICK_DELAY_MS));
+        req.pause(click_gap());
         conn.send_event(false, target.window, EventMask::BUTTON_PRESS, release)?
             .check()?;
-
-        if count > 1 {
-            req.pause(Duration::from_millis(80));
-        }
     }
     settle_synthetic_events(&conn);
     Ok(())
@@ -3985,7 +3923,7 @@ pub fn send_key_xtest(req: Request<'_>, key: &str, modifiers: &[&str]) -> Result
     )?;
     // The server has routed the press before we queue its release.
     conn.get_input_focus()?.reply()?;
-    hold_unverified_tap(req, KEY_DELAY_MS);
+    hold_unverified_tap(req, DEFAULT_KEY_GAP);
     delivered.release_held()?;
     conn.flush()?;
     delivered.confirmed();
@@ -4003,7 +3941,7 @@ pub fn send_key_xtest(req: Request<'_>, key: &str, modifiers: &[&str]) -> Result
     if !guards.is_empty() {
         // Spare-keycode remap: give the target a beat to translate the events
         // under the temporary mapping before the guards restore it on drop.
-        sleep(Duration::from_millis(KEY_DELAY_MS));
+        sleep(DEFAULT_KEY_GAP);
     }
     drop(guards);
     Ok(())
@@ -4106,13 +4044,13 @@ pub fn send_click_xtest_desktop_with_modifiers(
             })?;
             // Confirm the press before queueing the corresponding release.
             press.check()?;
-            hold_unverified_tap(req, CLICK_DELAY_MS);
+            hold_unverified_tap(req, click_gap());
             conn.xtest_fake_input(BUTTON_RELEASE_EVENT, button, 0, root, x as i16, y as i16, 0)?
                 .check()?;
             delivered.released(BUTTON_RELEASE_EVENT, button);
             if click_index + 1 < count {
                 // Keep the existing gap between completed click pairs.
-                req.pause(Duration::from_millis(DOUBLE_CLICK_DELAY_MS));
+                req.pause(multi_click_gap());
             }
         }
         Ok(())
@@ -4177,8 +4115,9 @@ pub fn send_drag_xtest_desktop_with_modifiers(
     modifiers: &[&str],
 ) -> Result<()> {
     use x11rb::protocol::xtest::ConnectionExt as _;
-    let steps = steps.max(1);
-    let delay = duration_ms / steps as u64;
+    let end = (f64::from(to_x), f64::from(to_y));
+    let path = DragPath::new((f64::from(from_x), f64::from(from_y)), end, steps);
+    let delay = path.pause(Duration::from_millis(duration_ms));
     xtest_gesture(req, modifiers, (from_x, from_y), |delivered, root| {
         let conn = delivered.conn;
         delivered.press(BUTTON_PRESS_EVENT, button, || {
@@ -4193,10 +4132,7 @@ pub fn send_drag_xtest_desktop_with_modifiers(
             )
         })?;
         conn.flush()?;
-        for step in 1..=steps {
-            let t = step as f64 / steps as f64;
-            let x = f64::from(from_x) + (f64::from(to_x) - f64::from(from_x)) * t;
-            let y = f64::from(from_y) + (f64::from(to_y) - f64::from(from_y)) * t;
+        for (x, y) in path.points() {
             req.send(|| {
                 conn.xtest_fake_input(
                     MOTION_NOTIFY_EVENT,
@@ -4209,8 +4145,8 @@ pub fn send_drag_xtest_desktop_with_modifiers(
                 )
             })?;
             conn.flush()?;
-            if delay > 0 {
-                req.pause(Duration::from_millis(delay));
+            if !delay.is_zero() {
+                req.pause(delay);
             }
         }
         conn.xtest_fake_input(
@@ -4307,7 +4243,7 @@ fn send_key_to_target(
         let state = KeyButMask::from(state_bits);
         send_key_event(KEY_PRESS_EVENT, keycode, state, EventMask::KEY_PRESS)?;
         conn.flush()?;
-        req.pause(Duration::from_millis(KEY_DELAY_MS));
+        req.pause(DEFAULT_KEY_GAP);
         send_key_event(KEY_RELEASE_EVENT, keycode, state, EventMask::KEY_RELEASE)?;
         Ok(())
     })();
@@ -4331,7 +4267,7 @@ fn send_key_to_target(
     // our queued requests have been processed) plus a short settle keeps that
     // race closed; the guard then reinstates the original keysyms on drop.
     if remap_guard.is_some() || !remap_guards.is_empty() {
-        sleep(Duration::from_millis(KEY_DELAY_MS));
+        sleep(DEFAULT_KEY_GAP);
     }
     drop(remap_guard);
     settle_synthetic_events(&conn);
@@ -4462,7 +4398,7 @@ mod admission_tests {
     /// answers every ping. Returns the window and the time of its first read.
     fn busy_client(
         display: &str,
-        answers_ping: bool,
+        answers_to: Option<EventMask>,
         busy: Duration,
     ) -> (Window, std::thread::JoinHandle<Instant>) {
         use x11rb::wrapper::ConnectionExt as _;
@@ -4484,7 +4420,7 @@ mod admission_tests {
                 &CreateWindowAux::new(),
             )
             .unwrap();
-        if answers_ping {
+        if answers_to.is_some() {
             let atom = |name: &[u8]| client.intern_atom(false, name).unwrap().reply();
             let protocols = atom(b"WM_PROTOCOLS").unwrap().atom;
             let ping = atom(b"_NET_WM_PING").unwrap().atom;
@@ -4505,12 +4441,12 @@ mod admission_tests {
             let read_at = Instant::now();
             let until = read_at + Duration::from_millis(400);
             while let Some(event) = event_before(&client, until) {
-                if let x11rb::protocol::Event::ClientMessage(mut pong) = event {
+                if let (x11rb::protocol::Event::ClientMessage(mut pong), Some(mask)) =
+                    (event, answers_to)
+                {
                     pong.response_type = CLIENT_MESSAGE_EVENT;
                     pong.window = root;
-                    client
-                        .send_event(false, root, EventMask::SUBSTRUCTURE_NOTIFY, pong)
-                        .unwrap();
+                    client.send_event(false, root, mask, pong).unwrap();
                     client.flush().unwrap();
                 }
             }
@@ -4565,7 +4501,11 @@ mod admission_tests {
     fn input_counts_as_handled_only_after_a_busy_client_answered() {
         let (_server, display) = private_display();
         let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
-        let (window, answering) = busy_client(&display, true, Duration::from_millis(80));
+        let (window, answering) = busy_client(
+            &display,
+            Some(EventMask::SUBSTRUCTURE_NOTIFY),
+            Duration::from_millis(80),
+        );
         let until = Instant::now() + Duration::from_secs(5);
         assert!(client_handled_input(&conn, window, until));
         let handled_at = Instant::now();
@@ -4576,13 +4516,47 @@ mod admission_tests {
     }
 
     #[test]
+    fn a_pointer_settle_waits_for_a_busy_client_and_never_past_its_cap() {
+        let (_server, display) = private_display();
+        let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
+        let answers_to = Some(EventMask::SUBSTRUCTURE_NOTIFY);
+        let (window, answering) = busy_client(&display, answers_to, Duration::from_millis(80));
+        let until = Instant::now() + Duration::from_secs(5);
+        assert!(client_dispatched(&conn, window, until));
+        let handled_at = Instant::now();
+        assert!(handled_at < until);
+        assert!(handled_at >= answering.join().unwrap());
+
+        let (stuck, _) = busy_client(&display, answers_to, Duration::from_secs(1));
+        let until = Instant::now() + Duration::from_millis(50);
+        assert!(!client_dispatched(&conn, stuck, until));
+        assert!(Instant::now() >= until);
+    }
+
+    #[test]
+    fn a_ping_answer_sent_the_way_qt_sends_it_is_heard() {
+        let (_server, display) = private_display();
+        let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
+        let (qt, _) = busy_client(
+            &display,
+            Some(EventMask::STRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT),
+            Duration::ZERO,
+        );
+        assert!(ping_client(&conn, Some(qt), Duration::from_millis(300)) == ClientSync::Confirmed);
+    }
+
+    #[test]
     fn input_is_never_called_handled_without_an_answer_in_time() {
         let (_server, display) = private_display();
         let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
-        let (silent, _) = busy_client(&display, false, Duration::ZERO);
+        let (silent, _) = busy_client(&display, None, Duration::ZERO);
         let until = Instant::now() + Duration::from_secs(5);
         assert!(!client_handled_input(&conn, silent, until));
-        let (stuck, _) = busy_client(&display, true, Duration::from_secs(1));
+        let (stuck, _) = busy_client(
+            &display,
+            Some(EventMask::SUBSTRUCTURE_NOTIFY),
+            Duration::from_secs(1),
+        );
         let until = Instant::now() + Duration::from_millis(60);
         assert!(!client_handled_input(&conn, stuck, until));
         assert!(Instant::now() >= until);
@@ -4869,7 +4843,7 @@ mod spare_keycode_restore_tests {
                         has_extended,
                     ),
                 };
-                assert_eq!(pacing.delay_ms, KEY_DELAY_MS);
+                assert_eq!(pacing.gap(), DEFAULT_KEY_GAP);
                 for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
                     conn.xtest_fake_input(kind, key.keycode, 0, x11rb::NONE, 0, 0, 0)?;
                 }
@@ -5794,28 +5768,46 @@ fn sync_client(conn: &RustConnection, window: Option<Window>) -> ClientSync {
 /// answer `_NET_WM_PING`, and any window outside native X11, where a ping can
 /// overtake input the compositor still holds.
 pub(crate) fn settle_client(xid: u64, cap: Duration) {
+    settle(xid, cap, client_handled_input);
+}
+
+/// [`settle_client`] for pointer input that no key follows, so no input method
+/// has to catch up.
+fn settle_pointer(xid: u64, cap: Duration) {
+    settle(xid, cap, client_dispatched);
+}
+
+fn settle(xid: u64, cap: Duration, handled: impl FnOnce(&RustConnection, Window, Instant) -> bool) {
     let until = Instant::now() + cap;
     let handled = crate::desktop::desktop() == crate::desktop::Desktop::X11
         && Window::try_from(xid).is_ok_and(|window| {
-            RustConnection::connect(None)
-                .is_ok_and(|(conn, _)| client_handled_input(&conn, window, until))
+            RustConnection::connect(None).is_ok_and(|(conn, _)| handled(&conn, window, until))
         });
     if !handled {
         sleep(until.saturating_duration_since(Instant::now()));
     }
 }
 
+fn client_answers(conn: &RustConnection, window: Window, until: Instant) -> bool {
+    let left = until.saturating_duration_since(Instant::now());
+    ping_client(conn, Some(window), left) == ClientSync::Confirmed
+}
+
 /// Two answers prove the client read its events and finished a dispatch turn
-/// (see [`required_pings`](crate::x11_focus_ready::required_pings)). No X event
-/// reports that its input method followed the widget focus, so
+/// (see [`required_pings`](crate::x11_focus_ready::required_pings)).
+fn client_dispatched(conn: &RustConnection, window: Window, until: Instant) -> bool {
+    client_answers(conn, window, until) && client_answers(conn, window, until)
+}
+
+/// The client dispatched its input and its input method had time to follow. No
+/// X event reports that its input method followed the widget focus, so
 /// [`POST_FOCUS_SETTLE`](crate::x11_focus_ready::POST_FOCUS_SETTLE) passes
 /// before the third, which covers a uinput event the server read late.
 fn client_handled_input(conn: &RustConnection, window: Window, until: Instant) -> bool {
-    let left = || until.saturating_duration_since(Instant::now());
-    let answers = || ping_client(conn, Some(window), left()) == ClientSync::Confirmed;
-    answers() && answers() && {
-        sleep(crate::x11_focus_ready::POST_FOCUS_SETTLE.min(left()));
-        answers()
+    client_dispatched(conn, window, until) && {
+        let left = until.saturating_duration_since(Instant::now());
+        sleep(crate::x11_focus_ready::POST_FOCUS_SETTLE.min(left));
+        client_answers(conn, window, until)
     }
 }
 
@@ -5857,7 +5849,8 @@ fn ping_client(conn: &RustConnection, window: Option<Window>, timeout: Duration)
         return ClientSync::Unsupported;
     };
     let root = conn.setup().roots[0].root;
-    let listen = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+    let listen = ChangeWindowAttributesAux::new()
+        .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_NOTIFY);
     let serial = PING_SERIAL.fetch_add(1, Ordering::Relaxed).max(1);
     let event = ClientMessageEvent::new(32, window, protocols, [ping, serial, window, 0, 0]);
     if conn.change_window_attributes(root, &listen).is_err()
@@ -6013,7 +6006,7 @@ mod path_tests {
     use super::{
         click_event_target, create_uinput_pointer, guarded_uinput_creation, is_uinput_unavailable,
         modifiers_to_state, mpx_op_guard, normalize_uinput_device_name,
-        real_pointer_capabilities_available, sample_function, slave_pointer_name, DragPath,
+        real_pointer_capabilities_available, sample_function, slave_pointer_name, Polyline,
         EVDEV_UINPUT_NAME_MAX_BYTES, UINPUT_POINTER_SUFFIX,
     };
     use x11rb::protocol::xproto::{EventMask, KeyButMask};
@@ -6380,23 +6373,23 @@ mod path_tests {
     fn cumulative_lengths_and_total() {
         // 3-4-5 triangle then a zero-length repeat.
         let path = [(0, 0), (3, 4), (3, 4)];
-        let path = DragPath::new(&path).unwrap();
+        let path = Polyline::new(&path).unwrap();
         assert_eq!(path.distances, [0.0, 5.0, 5.0]);
     }
 
     #[test]
     fn compositor_samples_preserve_fractional_points_and_reject_empty_paths() {
-        assert!(DragPath::new(&[(f64::MAX, 0.0), (-f64::MAX, 0.0)]).is_err());
-        assert!(DragPath::new(&[(f64::NAN, 0.0)]).is_err());
-        let path = DragPath::new(&[(0.25, 1.5), (0.25, 1.5), (1.25, 1.5)]).unwrap();
+        assert!(Polyline::new(&[(f64::MAX, 0.0), (-f64::MAX, 0.0)]).is_err());
+        assert!(Polyline::new(&[(f64::NAN, 0.0)]).is_err());
+        let path = Polyline::new(&[(0.25, 1.5), (0.25, 1.5), (1.25, 1.5)]).unwrap();
         assert_eq!(path.at(0.5), (0.75, 1.5));
-        assert!(DragPath::<f64>::new(&[]).is_err());
+        assert!(Polyline::<f64>::new(&[]).is_err());
     }
 
     #[test]
     fn straight_segment_interpolates_by_fraction() {
         let path = [(0, 0), (10, 0)];
-        let path = DragPath::new(&path).unwrap();
+        let path = Polyline::new(&path).unwrap();
         assert_eq!(path.pixel(0.0), (0, 0));
         assert_eq!(path.pixel(0.5), (5, 0));
         assert_eq!(path.pixel(1.0), (10, 0));
@@ -6406,7 +6399,7 @@ mod path_tests {
     fn multi_segment_follows_arc_length() {
         // L-shape: (0,0)->(10,0)->(10,10), total length 20.
         let path = [(0, 0), (10, 0), (10, 10)];
-        let path = DragPath::new(&path).unwrap();
+        let path = Polyline::new(&path).unwrap();
         assert_eq!(path.distances.last(), Some(&20.0));
         // Halfway by arc length lands exactly on the corner.
         assert_eq!(path.pixel(0.5), (10, 0));
@@ -6417,7 +6410,7 @@ mod path_tests {
     #[test]
     fn fraction_is_clamped_and_endpoints_exact() {
         let path = [(2, 2), (8, 2), (8, 8)];
-        let path = DragPath::new(&path).unwrap();
+        let path = Polyline::new(&path).unwrap();
         // t past the ends clamps to the terminal points (no overshoot).
         assert_eq!(path.pixel(-0.5), (2, 2));
         assert_eq!(path.pixel(2.0), (8, 8));
@@ -6426,7 +6419,7 @@ mod path_tests {
     #[test]
     fn degenerate_path_returns_last_point() {
         let path = [(5, 5), (5, 5)];
-        let path = DragPath::new(&path).unwrap();
+        let path = Polyline::new(&path).unwrap();
         assert_eq!(path.distances.last(), Some(&0.0));
         assert_eq!(path.pixel(0.3), (5, 5));
     }
@@ -6449,7 +6442,7 @@ mod type_pacing_tests {
     fn a_positive_delay_holds_each_key_and_waits() {
         let pacing = TypePacing::requested(Some(30));
         assert!(!pacing.is_batched());
-        assert_eq!(pacing.hold(), Duration::from_millis(KEY_DELAY_MS));
+        assert_eq!(pacing.hold(), DEFAULT_KEY_GAP);
         assert_eq!(pacing.gap(), Duration::from_millis(30));
         assert!((1..100).all(|sent| !pacing.batch_boundary(sent)));
     }

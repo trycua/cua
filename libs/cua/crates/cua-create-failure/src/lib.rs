@@ -96,6 +96,36 @@ fn timeout_in(phase: &str) -> &'static str {
     }
 }
 
+/// What to do about [`untrusted_certificate`], for the end of the error a
+/// person reads.
+pub const UNTRUSTED_CERTIFICATE_HINT: &str = "The container engine does not trust the \
+     registry's TLS certificate. If a corporate proxy or VPN (such as Cloudflare WARP or \
+     Zscaler) inspects HTTPS here, its CA certificate has to be trusted on this computer: on a \
+     Mac, set it to Always Trust in the System keychain. Then stop your Linux Spaces and create \
+     this one again";
+
+/// Whether an error says a TLS certificate comes from a CA this side does
+/// not trust. Trying again fails the same way until the CA is trusted,
+/// unlike a handshake the network cut short.
+pub fn untrusted_certificate(message: &str) -> bool {
+    has(
+        &message.to_ascii_lowercase(),
+        &[
+            // Go (Docker, containerd).
+            "unknown authority",
+            "certificate is not trusted",
+            // OpenSSL, Node and curl.
+            "certificate verify failed",
+            "unable to verify the first certificate",
+            "unable to get local issuer certificate",
+            "self-signed certificate",
+            "self signed certificate",
+            // rustls.
+            "unknownissuer",
+        ],
+    )
+}
+
 fn has(l: &str, any: &[&str]) -> bool {
     any.iter().any(|n| l.contains(n))
 }
@@ -274,11 +304,11 @@ fn from_text(message: &str, phase: &str, local: bool) -> Option<&'static str> {
             "network is unreachable",
             "no internet",
             "tls handshake",
-            "certificate verify failed",
             "proxyconnect",
             "failed to lookup address",
         ],
-    ) {
+    ) || untrusted_certificate(&l)
+    {
         return Some("network");
     }
     // The Space booted but its service (cua-spacesd, the computer server)
@@ -322,8 +352,8 @@ fn from_text(message: &str, phase: &str, local: bool) -> Option<&'static str> {
 }
 
 /// An image download failure split by why: the image is not there, the
-/// registry refused, the network failed, the registry rate-limited, or it
-/// stopped partway.
+/// registry refused, its TLS certificate is not trusted, the network failed,
+/// the registry rate-limited, or it stopped partway.
 fn image_pull(l: &str, phase: &str) -> Option<&'static str> {
     let about_pull = phase == "pulling"
         || has(
@@ -343,6 +373,9 @@ fn image_pull(l: &str, phase: &str) -> Option<&'static str> {
         );
     if !about_pull {
         return None;
+    }
+    if untrusted_certificate(l) {
+        return Some("image_pull_tls");
     }
     if has(
         l,
@@ -430,6 +463,7 @@ pub const TEXT_KINDS: &[&str] = &[
     "image_pull_rate_limited",
     "image_pull_auth",
     "image_pull_not_found",
+    "image_pull_tls",
     "image_pull_network",
     "image_pull",
     "runtime_permission",
@@ -685,6 +719,41 @@ mod tests {
             "image_pull"
         );
         assert_eq!(kind("boom", p, ""), "image_pull");
+    }
+
+    /// A certificate from an unknown CA (a TLS-inspecting proxy's) is its own
+    /// cause; a handshake the network cut short stays a network failure.
+    #[test]
+    fn an_untrusted_certificate_is_not_a_network_failure() {
+        // What Docker says behind such a proxy, as a create carries it.
+        let docker = "local runtime: container engine: pull ghcr.io/x/y@sha256:1eb4444fdc81: \
+             Docker responded with status code 500: failed to resolve reference \
+             \"ghcr.io/x/y@sha256:1eb4444fdc81\": failed to do request: Head \
+             \"https://ghcr.io/v2/x/y/manifests/sha256:1eb4444fdc81\": tls: failed to verify \
+             certificate: x509: certificate signed by unknown authority";
+        assert_eq!(kind(docker, "", "Runtime"), "image_pull_tls");
+        let hinted = format!("{docker}. {UNTRUSTED_CERTIFICATE_HINT}");
+        assert_eq!(kind(&hinted, "pulling", "Runtime"), "image_pull_tls");
+        for m in [
+            "x509: certificate signed by unknown authority",
+            "SSL: CERTIFICATE_VERIFY_FAILED certificate verify failed",
+            "unable to verify the first certificate",
+            "self-signed certificate in certificate chain",
+            "unable to get local issuer certificate",
+            "invalid peer certificate: UnknownIssuer",
+        ] {
+            assert_eq!(kind(m, "pulling", ""), "image_pull_tls", "{m}");
+            // Outside an image pull it stays the plain network word.
+            assert_eq!(kind(m, "preparing", "Runtime"), "network", "{m}");
+        }
+        for m in [
+            "net/http: TLS handshake timeout",
+            "read tcp 10.0.0.2:443: i/o timeout",
+            "remote error: connection reset by peer",
+        ] {
+            assert!(!untrusted_certificate(m), "{m}");
+            assert_eq!(kind(m, "pulling", ""), "image_pull_network", "{m}");
+        }
     }
 
     #[test]

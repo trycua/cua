@@ -17,6 +17,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+use crate::security_prompt::PromptTarget;
 use crate::{
     authority::{CallLease, CallRefusal},
     dispatch_identity::DispatchIdentity,
@@ -913,7 +914,7 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
 ///   `agent_cursor.set_badge`, `agent_cursor.state`
 /// - `recording.start`, `recording.stop`, `recording.state`
 /// - `browser.state`, `browser.prepare`, `browser.cdp`
-/// - `driver.update_check`, `driver.probe`
+/// - `driver.probe`
 ///
 /// Tools with no entry get `[]` — that's fine, it just means
 /// downstream consumers fall back to matching by tool name for them.
@@ -993,7 +994,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "browser_cdp" => &["browser.cdp"],
 
         // ── driver self-service ──────────────────────────────────────
-        "check_for_update" => &["driver.update_check"],
         "probe" => &["driver.probe"],
 
         // ── unsupported_platform stub & anything else ────────────────
@@ -1397,9 +1397,9 @@ pub type RunningPidsResolver =
 pub fn handler<Fut>(
     def: ToolDef,
     run: impl Fn(Value) -> Fut + Send + Sync + 'static,
-) -> Box<dyn Tool>
+) -> impl PromptTarget
 where
-    Fut: std::future::Future<Output = ToolResult> + Send,
+    Fut: std::future::Future<Output: Into<ToolResult>> + Send,
 {
     struct Handler<F>(ToolDef, F);
 
@@ -1407,18 +1407,25 @@ where
     impl<F, Fut> Tool for Handler<F>
     where
         F: Fn(Value) -> Fut + Send + Sync,
-        Fut: std::future::Future<Output = ToolResult> + Send,
+        Fut: std::future::Future<Output: Into<ToolResult>> + Send,
     {
         fn def(&self) -> &ToolDef {
             &self.0
         }
 
         async fn invoke(&self, args: Value) -> ToolResult {
-            (self.1)(args).await
+            (self.1)(args).await.into()
         }
     }
 
-    Box::new(Handler(def, run))
+    impl<F, Fut> PromptTarget for Handler<F>
+    where
+        F: Fn(Value) -> Fut + Send + Sync,
+        Fut: std::future::Future<Output: Into<ToolResult>> + Send,
+    {
+    }
+
+    Handler(def, run)
 }
 
 impl ToolRegistry {
@@ -1677,9 +1684,9 @@ impl ToolRegistry {
         def: ToolDef,
         run: impl Fn(Value) -> Fut + Send + Sync + 'static,
     ) where
-        Fut: std::future::Future<Output = ToolResult> + Send,
+        Fut: std::future::Future<Output: Into<ToolResult>> + Send + 'static,
     {
-        self.register(handler(def, run));
+        self.register(Box::new(handler(def, run)));
     }
 
     pub fn register(&mut self, tool: Box<dyn Tool>) {
@@ -3525,7 +3532,6 @@ fn publish_action_result(result: &mut ToolResult) -> Result<(), String> {
     let mut public = action
         .public_result()
         .map_err(|error| format!("invalid internal execution record: {error:?}"))?;
-    lead_text_with_effect(&mut result.content, public.effect);
     // Some MCP clients (Claude Code among them) hand the model only
     // `structuredContent` when it is present and drop the text blocks. The
     // producer's text is the only place the resolved points, the element hit,
@@ -3546,30 +3552,6 @@ fn publish_action_result(result: &mut ToolResult) -> Result<(), String> {
     // raw content.
     result.structured_content = Some(structured);
     Ok(())
-}
-
-/// Platform tools open their text with a success glyph once input is
-/// delivered, before the dispatch seam knows whether anything changed. A
-/// text-only client reads that glyph as a confirmed outcome (#4723), so a
-/// result whose `effect` is not `confirmed` swaps it for words saying what is
-/// known.
-fn lead_text_with_effect(content: &mut [Content], effect: cua_driver_contract::ActionEffect) {
-    use cua_driver_contract::ActionEffect;
-    const SUCCESS_GLYPH: &str = "✅";
-    let lead = match effect {
-        ActionEffect::Confirmed => return,
-        ActionEffect::Unverifiable => "Sent, effect not verified:",
-        ActionEffect::SuspectedNoop => "Sent, but probably had no effect:",
-        ActionEffect::Partial => "Partly done:",
-        ActionEffect::Refused => "Refused:",
-    };
-    for content in content {
-        if let Content::Text { text, .. } = content {
-            if let Some(rest) = text.strip_prefix(SUCCESS_GLYPH) {
-                *text = format!("{lead} {}", rest.trim_start());
-            }
-        }
-    }
 }
 
 fn restore_public_runtime_result(result: &mut ToolResult, runtime_prefix: &str) {
@@ -3623,9 +3605,9 @@ fn restore_public_runtime_value(value: &mut Value, runtime_prefix: &str) -> bool
 #[cfg(test)]
 mod runtime_isolation_tests {
     use super::{
-        canonical_proposed_path, platform_args, publish_action_result,
-        restore_public_runtime_result, DesktopCall, DesktopLane, DesktopLease, InputAdmission,
-        Lane, LaneState, TrustedInvocationEvidence, DISPATCH_RUNTIME_SCOPE,
+        canonical_proposed_path, platform_args, restore_public_runtime_result, DesktopCall,
+        DesktopLane, DesktopLease, InputAdmission, Lane, LaneState, TrustedInvocationEvidence,
+        DISPATCH_RUNTIME_SCOPE,
     };
     use crate::{
         authorization::PermissionMode,
@@ -3789,12 +3771,11 @@ mod runtime_isolation_tests {
             let result = crate::protocol::ToolResult::text("operation ran");
             // Hover producers attach their own record.
             if self.def.name == "hover" {
-                return result.with_action_record(
-                    crate::action_record::ActionExecutionRecord::cursor_move(
-                        crate::action_record::ActionTransport::MacosCgEventHid,
-                        &crate::call::Call::parse(&args),
-                    ),
-                );
+                let record = crate::os_backend::DeliveryOutcome::untargeted(
+                    crate::action_record::ActionTransport::MacosCgEventHid,
+                )
+                .record;
+                return result.with_action_record(record);
             }
             result
         }
@@ -5622,24 +5603,11 @@ resources:
                     .invoke_with_context(tool, args, standard_context())
                     .await;
                 assert_eq!(result.is_error, Some(true));
-                assert!(matches!(
-                    &result.content[0],
-                    Content::Text { text, .. }
-                        if text.starts_with(reason) && text.contains("target {kind:\"window\"")
-                ));
-                let structured = result.structured_content.expect("structured refusal");
-                assert_eq!(
-                    structured,
-                    serde_json::json!({
-                        "code": "background_unavailable",
-                        "effect": "refused",
-                        "suggestion": "Retry this action with delivery_mode:\"foreground\".",
-                        "escalation": {
-                            "recommended": "foreground",
-                            "reason": reason,
-                        },
-                    })
-                );
+                let refused = result.structured_content.expect("structured refusal");
+                assert_eq!(refused["code"], "background_unavailable");
+                assert_eq!(refused["effect"], "refused");
+                assert_eq!(refused["escalation"]["recommended"], "foreground");
+                assert_eq!(refused["escalation"]["reason"], reason);
                 assert_eq!(
                     hits.load(Ordering::SeqCst),
                     0,
@@ -6699,96 +6667,6 @@ resources:
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
-    fn published_click(text: &str, legacy: serde_json::Value) -> crate::protocol::ToolResult {
-        published_action("click", text, legacy)
-    }
-
-    fn published_action(
-        tool: &str,
-        text: &str,
-        legacy: serde_json::Value,
-    ) -> crate::protocol::ToolResult {
-        let mut result = crate::protocol::ToolResult::text(text).with_structured(legacy.clone());
-        result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
-            tool,
-            &serde_json::json!({"pid": 42, "window_id": 7}),
-            &legacy,
-        );
-        publish_action_result(&mut result).expect("action should project");
-        result
-    }
-
-    fn first_text(result: &crate::protocol::ToolResult) -> &str {
-        result
-            .content
-            .iter()
-            .find_map(|content| match content {
-                Content::Text { text, .. } => Some(text.as_str()),
-                _ => None,
-            })
-            .expect("result has text")
-    }
-
-    #[test]
-    fn unverifiable_action_text_drops_the_success_glyph() {
-        let result = published_click(
-            "✅ Performed AXPress on [2] AXButton \"\".",
-            serde_json::json!({"path": "ax", "verified": false, "effect": "unverifiable"}),
-        );
-        let structured = result.structured_content.as_ref().unwrap();
-        assert_eq!(structured["effect"], "unverifiable");
-        let text = first_text(&result);
-        assert_eq!(
-            text,
-            "Sent, effect not verified: Performed AXPress on [2] AXButton \"\"."
-        );
-        assert_eq!(structured["summary"].as_str(), Some(text));
-    }
-
-    #[test]
-    fn suspected_noop_and_partial_action_text_drop_the_success_glyph() {
-        for (tool, effect, lead) in [
-            (
-                "click",
-                "suspected_noop",
-                "Sent, but probably had no effect: ",
-            ),
-            ("type_text", "partial", "Partly done: "),
-        ] {
-            let result = published_action(
-                tool,
-                "✅ Posted input to pid 42.",
-                serde_json::json!({"path": "ax", "effect": effect, "delivered_chars": 3}),
-            );
-            assert_eq!(
-                result.structured_content.as_ref().unwrap()["effect"],
-                effect
-            );
-            assert_eq!(
-                first_text(&result),
-                format!("{lead}Posted input to pid 42.")
-            );
-        }
-    }
-
-    #[test]
-    fn confirmed_action_text_keeps_the_success_glyph() {
-        let result = published_click(
-            "✅ Selected nearest AXRow for [2] AXCell \"a\"; confirmed AXSelected=true.",
-            serde_json::json!({
-                "path": "ax",
-                "verified": true,
-                "effect": "confirmed",
-                "evidence": [{"kind": "accessibility_readback"}],
-            }),
-        );
-        assert_eq!(
-            result.structured_content.as_ref().unwrap()["effect"],
-            "confirmed"
-        );
-        assert!(first_text(&result).starts_with("✅ Selected nearest AXRow"));
-    }
-
     #[tokio::test]
     async fn element_tokens_resolve_only_in_the_runtime_that_published_them() {
         let pid = 8_675_309;
@@ -7625,7 +7503,6 @@ mod capability_tests {
         "stop_recording",
         "get_recording_state",
         // misc
-        "check_for_update",
         "probe",
         // Browser binding and CDP
         "get_browser_state",
@@ -7706,7 +7583,6 @@ mod capability_tests {
         "browser.prepare",
         "browser.cdp",
         // driver self
-        "driver.update_check",
         "driver.guide",
         "driver.probe",
     ];
@@ -8046,7 +7922,7 @@ mod capability_tests {
         });
         let window_target_not_found = serde_json::json!({
             "candidates": [],
-            "code": "window_target_not_found",
+            "code": "window_not_found",
             "effect": "refused",
             "pid": 999_999
         });

@@ -1134,8 +1134,116 @@ pub enum McpAction {
     },
 }
 
+/// Maps an untrusted MIME type to a fixed, safe lowercase ASCII extension.
+/// Parameters (such as `;charset=...`) are ignored and matching is ASCII
+/// case-insensitive. Any unknown, malformed, or suspicious input falls back
+/// to `"bin"`.
+fn safe_mime_extension(mime: &str) -> &'static str {
+    if mime.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+        return "bin";
+    }
+    let essence = mime
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match essence.as_str() {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/ogg" => "ogg",
+        "audio/webm" => "webm",
+        "audio/flac" => "flac",
+        "audio/mp4" => "m4a",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "application/pdf" => "pdf",
+        "application/json" => "json",
+        "application/xml" | "text/xml" => "xml",
+        "text/plain" => "txt",
+        "text/markdown" => "md",
+        "text/html" => "html",
+        "text/csv" => "csv",
+        _ => "bin",
+    }
+}
+
+/// Validates that `name` is a single plain filename with no path separators,
+/// parent-directory references, colons (Windows drive/ADS), or NUL bytes.
+fn validate_output_filename(name: &str) -> Result<(), CuaError> {
+    let mut components = std::path::Path::new(name).components();
+    let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':', '\0'])
+        || name.contains("..")
+        || !single_normal
+    {
+        return Err(CuaError::Internal(format!(
+            "refusing unsafe output filename: {name:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Builds a validated single-component output filename from an untrusted MIME type.
+fn safe_output_filename(hint: &str, index: usize, mime: &str) -> Result<String, CuaError> {
+    let ext = safe_mime_extension(mime);
+    let name = format!("{hint}-{index}.{ext}");
+    validate_output_filename(&name)?;
+    Ok(name)
+}
+
+/// Creates a brand-new file at `path` and writes `bytes`, refusing to overwrite
+/// existing files or follow symlinks at `path`.
+fn write_new_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), CuaError> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let kind = if meta.file_type().is_symlink() {
+            "symlink"
+        } else {
+            "file"
+        };
+        return Err(CuaError::Internal(format!(
+            "refusing to overwrite existing {kind}: {}",
+            path.display()
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(CuaError::Internal(format!(
+                "refusing to overwrite existing file: {}",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(CuaError::Internal(format!("{}: {e}", path.display()))),
+    };
+    if let Err(e) = file.write_all(bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(CuaError::Internal(format!("{}: {e}", path.display())));
+    }
+    Ok(())
+}
+
 /// Renders MCP content blocks for a terminal: text as is; image, audio and
-/// blob contents summarized, or saved under `out`; everything else as JSON.
+/// blob contents summarized, or saved as new files under `out` with allowlisted
+/// extensions; everything else as JSON.
 fn render_blocks(blocks: &[serde_json::Value], out: Option<&PathBuf>) -> Result<String, CuaError> {
     use base64::Engine;
     let mut lines = Vec::new();
@@ -1149,9 +1257,9 @@ fn render_blocks(blocks: &[serde_json::Value], out: Option<&PathBuf>) -> Result<
         };
         std::fs::create_dir_all(dir).map_err(internal)?;
         saved += 1;
-        let ext = mime.rsplit('/').next().unwrap_or("bin");
-        let path = dir.join(format!("{hint}-{saved}.{ext}"));
-        std::fs::write(&path, &bytes).map_err(internal)?;
+        let filename = safe_output_filename(hint, saved, mime)?;
+        let path = dir.join(&filename);
+        write_new_file(&path, &bytes)?;
         Ok(format!(
             "[{hint} {mime}, {} bytes: {}]",
             bytes.len(),
@@ -4913,5 +5021,285 @@ mod tests {
             confirm_delete(false, true, || false),
             DeleteConfirmation::Declined
         );
+    }
+
+    #[test]
+    fn safe_mime_extension_maps_allowlisted_types() {
+        let cases = [
+            ("image/png", "png"),
+            ("IMAGE/PNG", "png"),
+            ("image/jpeg", "jpg"),
+            ("image/jpeg; charset=binary", "jpg"),
+            ("  Text/Plain ; charset=utf-8 ", "txt"),
+            ("image/webp", "webp"),
+            ("image/gif", "gif"),
+            ("image/bmp", "bmp"),
+            ("image/svg+xml; charset=utf-8", "svg"),
+            ("application/pdf", "pdf"),
+            ("application/json; charset=utf-8", "json"),
+            ("application/xml", "xml"),
+            ("text/xml", "xml"),
+            ("text/markdown", "md"),
+            ("text/html; charset=utf-8", "html"),
+            ("text/csv", "csv"),
+            ("audio/mpeg", "mp3"),
+            ("audio/wav", "wav"),
+            ("audio/x-wav", "wav"),
+            ("audio/wave", "wav"),
+            ("audio/ogg", "ogg"),
+            ("audio/webm", "webm"),
+            ("audio/flac", "flac"),
+            ("audio/mp4", "m4a"),
+            ("video/mp4", "mp4"),
+            ("video/webm", "webm"),
+        ];
+        for (mime, want) in cases {
+            assert_eq!(safe_mime_extension(mime), want, "mime={mime:?}");
+        }
+    }
+
+    #[test]
+    fn safe_mime_extension_falls_back_to_bin_for_malicious_or_unknown() {
+        let cases = [
+            r"image/x\..\..\evil.bat",
+            r"image/x\..\..\..\Startup\a.bat",
+            "image/png/../../evil",
+            "image/..",
+            "image/.",
+            "image/png\0.exe",
+            "image/png;\0",
+            "image/png\r\n",
+            "image/foo:bar",
+            "image/png.bat",
+            "../etc/passwd",
+            r".\evil.bat",
+            "application/octet-stream",
+            "application/x-msdownload",
+            "application/x-bat",
+            "application/javascript",
+            "text/x-shellscript",
+            "",
+            "image/",
+            "unknown",
+        ];
+        for mime in cases {
+            assert_eq!(safe_mime_extension(mime), "bin", "mime={mime:?}");
+        }
+    }
+
+    #[test]
+    fn validate_output_filename_rejects_unsafe_names() {
+        for ok in ["image-1.png", "blob-42.bin", "audio-3.wav"] {
+            assert!(validate_output_filename(ok).is_ok(), "name={ok:?}");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b.png",
+            r"a\b.png",
+            "image-1..png",
+            "../evil.bat",
+            "image-1.x:ads",
+            "C:evil.bat",
+            "image-1.png\0.exe",
+        ] {
+            assert!(validate_output_filename(bad).is_err(), "name={bad:?}");
+        }
+        assert!(safe_output_filename("../evil", 1, "image/png").is_err());
+    }
+
+    #[test]
+    fn render_blocks_confines_malicious_mimetypes_inside_out_dir() {
+        use base64::Engine as _;
+        let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        let blocks = vec![
+            serde_json::json!({
+                "type": "image",
+                "data": b64(b"one"),
+                "mimeType": r"image/x\..\..\evil.bat",
+            }),
+            serde_json::json!({
+                "type": "audio",
+                "data": b64(b"two"),
+                "mimeType": "image/png/../../evil",
+            }),
+            serde_json::json!({
+                "type": "resource",
+                "resource": {
+                    "uri": "mem://a",
+                    "blob": b64(b"three"),
+                    "mimeType": "image/..",
+                },
+            }),
+            serde_json::json!({
+                "uri": "mem://b",
+                "blob": b64(b"four"),
+                "mimeType": "image/png\0.exe",
+            }),
+            serde_json::json!({
+                "type": "image",
+                "data": b64(b"five"),
+                "mimeType": "image/foo:bar",
+            }),
+            serde_json::json!({
+                "type": "image",
+                "data": b64(b"six"),
+                "mimeType": "application/x-unknown-custom",
+            }),
+        ];
+        render_blocks(&blocks, Some(&out)).unwrap();
+
+        let mut root_entries: Vec<String> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        root_entries.sort();
+        assert_eq!(root_entries, vec!["out"]);
+
+        let mut out_entries: Vec<String> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out_entries.sort();
+        assert_eq!(
+            out_entries,
+            vec![
+                "audio-2.bin",
+                "blob-3.bin",
+                "blob-4.bin",
+                "image-1.bin",
+                "image-5.bin",
+                "image-6.bin",
+            ]
+        );
+        for (file, want) in [
+            ("image-1.bin", b"one".as_slice()),
+            ("audio-2.bin", b"two".as_slice()),
+            ("blob-3.bin", b"three".as_slice()),
+            ("blob-4.bin", b"four".as_slice()),
+            ("image-5.bin", b"five".as_slice()),
+            ("image-6.bin", b"six".as_slice()),
+        ] {
+            assert_eq!(std::fs::read(out.join(file)).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn render_blocks_saves_valid_mimetypes_with_expected_extensions() {
+        use base64::Engine as _;
+        let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+        let blocks = vec![
+            serde_json::json!({
+                "type": "image",
+                "data": b64(b"png-bytes"),
+                "mimeType": "image/png",
+            }),
+            serde_json::json!({
+                "type": "image",
+                "data": b64(b"jpg-bytes"),
+                "mimeType": "image/jpeg; charset=binary",
+            }),
+            serde_json::json!({
+                "type": "resource",
+                "resource": {
+                    "uri": "mem://data",
+                    "blob": b64(br#"{"ok":true}"#),
+                    "mimeType": "application/json",
+                },
+            }),
+            serde_json::json!({
+                "uri": "mem://note",
+                "blob": b64(b"hello"),
+                "mimeType": "text/plain",
+            }),
+            serde_json::json!({
+                "type": "audio",
+                "data": b64(b"RIFF"),
+                "mimeType": "audio/wav",
+            }),
+        ];
+
+        let summary = render_blocks(&blocks, None).unwrap();
+        assert!(summary.contains("[image image/png, 9 bytes]"), "{summary}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("saved");
+        render_blocks(&blocks, Some(&out)).unwrap();
+        assert_eq!(
+            std::fs::read(out.join("image-1.png")).unwrap(),
+            b"png-bytes"
+        );
+        assert_eq!(
+            std::fs::read(out.join("image-2.jpg")).unwrap(),
+            b"jpg-bytes"
+        );
+        assert_eq!(
+            std::fs::read(out.join("blob-3.json")).unwrap(),
+            br#"{"ok":true}"#
+        );
+        assert_eq!(std::fs::read(out.join("blob-4.txt")).unwrap(), b"hello");
+        assert_eq!(std::fs::read(out.join("audio-5.wav")).unwrap(), b"RIFF");
+    }
+
+    #[test]
+    fn render_blocks_refuses_to_overwrite_existing_file() {
+        use base64::Engine as _;
+        let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let target = out.join("image-1.png");
+        std::fs::write(&target, b"keep-me").unwrap();
+
+        let blocks = vec![serde_json::json!({
+            "type": "image",
+            "data": b64(b"overwrite"),
+            "mimeType": "image/png",
+        })];
+        let err = render_blocks(&blocks, Some(&out)).unwrap_err().to_string();
+        assert!(err.contains("refusing to overwrite"), "{err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep-me");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn render_blocks_refuses_symlink_targets() {
+        use base64::Engine as _;
+        use std::os::unix::fs::symlink;
+        let b64 = |s: &[u8]| base64::engine::general_purpose::STANDARD.encode(s);
+        let root = tempfile::tempdir().unwrap();
+        let out = root.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+
+        let victim = root.path().join("victim.png");
+        std::fs::write(&victim, b"untouched").unwrap();
+        symlink(&victim, out.join("image-1.png")).unwrap();
+
+        let img_blocks = vec![serde_json::json!({
+            "type": "image",
+            "data": b64(b"pwn"),
+            "mimeType": "image/png",
+        })];
+        let err = render_blocks(&img_blocks, Some(&out))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+
+        let dangling_target = root.path().join("created.bin");
+        symlink(&dangling_target, out.join("audio-1.bin")).unwrap();
+        let audio_blocks = vec![serde_json::json!({
+            "type": "audio",
+            "data": b64(b"pwn"),
+            "mimeType": r"image/x\..\..\evil.bat",
+        })];
+        let err = render_blocks(&audio_blocks, Some(&out))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!dangling_target.exists());
     }
 }

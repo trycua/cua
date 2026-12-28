@@ -5,10 +5,12 @@
 //! typed text, and whether any of it may be typed again. Adapters read the
 //! value and send the keys.
 
+mod probe;
 mod progress;
 mod readback;
 mod tail;
 
+pub(crate) use probe::*;
 pub use progress::*;
 pub use readback::*;
 pub use tail::*;

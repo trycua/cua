@@ -134,14 +134,6 @@ at `c040fe23ec084fbb540390f994a50c8c75e72f7b`. Both require `resultType`,
 fields, and the skill entry, manifest, and digests are identical in both
 protocols.
 
-## HTTP limitation
-
-The authenticated loopback HTTP endpoint remains on legacy MCP. It explicitly
-rejects modern metadata and discovery requests. Use stdio for `2026-07-28`.
-Modern HTTP requires a reviewed application-handle contract so sessions can
-survive connection changes without weakening client isolation. OAuth and
-gateway ownership remain in RFC #3197.
-
 ## Reproduce the protocol check
 
 From the repository root, install the isolated test dependencies and point the

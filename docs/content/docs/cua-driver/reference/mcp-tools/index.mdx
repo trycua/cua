@@ -31,7 +31,7 @@ The first stateful call on a connection creates its implicit lifecycle session; 
 
 Each `get_window_state` read replaces the previous snapshot of that window and lists the replaced ids in `invalidated_snapshot_ids`; a token from a replaced snapshot is refused with `stale_element_token`, which names the current snapshots. Window-relative `x, y` coordinates need a screenshot read of that window in the same session first (`screenshot_context_missing` otherwise), so pass one `session` label to the read and the actions of a one-shot `cua-driver call` sequence.
 
-A window action may omit `window_id` only when its `pid` owns exactly one eligible top-level window. With several, the driver sends no input and returns `code: "ambiguous_window_target"`, `effect: "refused"` and the candidates; retry with an exact `window_id` from that result or from `list_windows`. A `pid` with no eligible window returns `window_target_not_found`.
+A window action may omit `window_id` only when its `pid` owns exactly one eligible top-level window. With several, the driver sends no input and returns `code: "ambiguous_window_target"`, `effect: "refused"` and a message that names the candidates; retry with an exact `window_id` from that result or from `list_windows`. A `pid` with no eligible window returns `window_not_found`.
 
 ## Action results
 
@@ -174,7 +174,7 @@ Record trajectories. [Reference](/cua-driver/reference/mcp-tools/batch-recording
 
 ## Configuration and maintenance tools
 
-Configuration, permissions, health and updates. [Reference](/cua-driver/reference/mcp-tools/batch-recording-and-settings#configuration-and-maintenance-tools).
+Configuration, permissions and health. [Reference](/cua-driver/reference/mcp-tools/batch-recording-and-settings#configuration-and-maintenance-tools).
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
@@ -182,4 +182,3 @@ Configuration, permissions, health and updates. [Reference](/cua-driver/referenc
 | <span id="set_config"></span>[`set_config`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#set_config) | Update driver configuration. | macOS, Linux, Windows |
 | <span id="check_permissions"></span>[`check_permissions`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#check_permissions) | Report TCC permission status and Secure Event Input state. | macOS, Linux, Windows |
 | <span id="health_report"></span>[`health_report`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#health_report) | Single-call end-to-end driver diagnostics. | macOS, Linux, Windows |
-| <span id="check_for_update"></span>[`check_for_update`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#check_for_update) | Check the saved stable/nightly Cua Driver channel for a release on GitHub. | macOS, Linux, Windows |

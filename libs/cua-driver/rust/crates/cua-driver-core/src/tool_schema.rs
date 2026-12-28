@@ -180,7 +180,7 @@ pub fn capture_timeout_ms_schema() -> Value {
             "Unified screenshot capture deadline in ms covering every capture backend \
              (default {CAPTURE_TIMEOUT_MS_DEFAULT}, allowed {CAPTURE_TIMEOUT_MS_MIN}-{CAPTURE_TIMEOUT_MS_MAX}). \
              On expiry the accessibility tree is returned without an image \
-             (screenshot_error.code \"px_capture_unavailable\", capture_timed_out: true)."
+             (screenshot_error.code \"capture_unavailable\", capture_timed_out: true)."
         )
     })
 }

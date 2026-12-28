@@ -6,17 +6,14 @@
 
 use std::sync::Arc;
 
+use crate::{CursorRegistry, OverlayCommand, OVERLAY};
 use cua_driver_contract::{Platform, SetAgentCursorInput};
 use cua_driver_core::{
     agent_cursor::{overlay_suppressed, set_explicit_cursor, OverlayUnavailableReason},
-    os_backend::CursorCommand,
-    protocol::ToolResult,
+    os_backend::{CursorAnswer, CursorCommand, Refusal},
     session,
     tool::ToolRegistry,
 };
-use serde_json::json;
-
-use crate::{CursorRegistry, OverlayCommand, DEFAULT_CURSOR_KEY, OVERLAY};
 
 /// The live cursor controls of one tool runtime.
 pub struct SessionCursors {
@@ -30,18 +27,8 @@ pub struct SessionCursors {
 /// tears down its own sessions.
 pub fn bind_sessions(tools: &mut ToolRegistry, registry: Arc<CursorRegistry>) {
     let records = registry.clone();
-    tools.retain_hook(session::register_scoped_cursor_outcome_reader(Arc::new(
-        move |id| {
-            let record = records.get(id);
-            let sessions = records.sessions();
-            let count = sessions.iter().filter(|s| *s != DEFAULT_CURSOR_KEY).count();
-            session::bounded_cursor_outcome(
-                record.is_some(),
-                record.is_some_and(|record| record.enabled),
-                OVERLAY.is_visible(id),
-                count.max(1),
-            )
-        },
+    tools.retain_hook(session::register_scoped_cursor_visibility(Arc::new(
+        move |id| records.get(id).is_some_and(|record| record.enabled) && OVERLAY.is_visible(id),
     )));
     let records = registry.clone();
     tools.retain_hook(session::register_scoped_session_end_hook(move |id| {
@@ -62,12 +49,12 @@ pub fn bind_sessions(tools: &mut ToolRegistry, registry: Arc<CursorRegistry>) {
 }
 
 impl SessionCursors {
-    pub async fn apply(&self, command: CursorCommand) -> ToolResult {
-        let result = match command {
+    pub async fn apply(&self, command: CursorCommand) -> Result<CursorAnswer, Refusal> {
+        let answered = match command {
             CursorCommand::Set(input) => self.update(*input).await,
             CursorCommand::Get(session) => self.state(&session).await,
         };
-        result.unwrap_or_else(|reason| reason.refusal(self.platform))
+        answered.map_err(|reason| reason.refusal(self.platform))
     }
 
     /// Refuse before anything changes, so a refusal has no effect.
@@ -84,44 +71,42 @@ impl SessionCursors {
     async fn update(
         &self,
         input: SetAgentCursorInput,
-    ) -> Result<ToolResult, OverlayUnavailableReason> {
+    ) -> Result<CursorAnswer, OverlayUnavailableReason> {
         let session = input.session;
         self.ready(&session).await?;
-        let mut output = json!({"session": session});
-        if let Some(visible) = input.badge.and_then(|badge| badge.show_session_label) {
+        let label = input.badge.and_then(|badge| badge.show_session_label);
+        if let Some(visible) = label {
             OVERLAY.send(&session, OverlayCommand::SetSessionLabelVisible(visible));
-            output["badge"] = json!({"show_session_label": visible});
         }
         if let Some(enabled) = input.enabled {
             OVERLAY.set_enabled(&session, enabled).await?;
             self.registry.set_enabled(&session, enabled);
             set_explicit_cursor(&session, enabled);
-            output["enabled"] = json!(enabled);
         }
-        let text = format!("Updated cursor for session '{session}'.");
-        Ok(ToolResult::text(text).with_structured(output))
+        Ok(CursorAnswer::Updated {
+            session,
+            label,
+            enabled: input.enabled,
+        })
     }
 
-    async fn state(&self, session: &str) -> Result<ToolResult, OverlayUnavailableReason> {
+    async fn state(&self, session: &str) -> Result<CursorAnswer, OverlayUnavailableReason> {
         self.ready(session).await?;
-        let position = OVERLAY
-            .resting_position(session)
-            .or_else(|| self.registry.position(session))
-            .map(|(x, y)| json!({"x": x, "y": y}));
-        let output = json!({
-            "session": session,
-            "enabled": OVERLAY.is_enabled(session),
-            "position": position,
-            "badge": {"show_session_label": OVERLAY.shows_label(session)},
-        });
-        let text = format!("Agent cursor state for session '{session}'.");
-        Ok(ToolResult::text(text).with_structured(output))
+        Ok(CursorAnswer::State {
+            session: session.to_owned(),
+            enabled: OVERLAY.is_enabled(session),
+            label: OVERLAY.shows_label(session),
+            position: OVERLAY
+                .resting_position(session)
+                .or_else(|| self.registry.position(session)),
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[tokio::test]
     async fn a_refused_control_reports_why_and_changes_nothing() {
@@ -135,15 +120,13 @@ mod tests {
             registry: registry.clone(),
         };
         let change = json!({"session": session, "enabled": false});
-        for reason in ["not_enabled_by_host", "suppressed_for_session"] {
+        for expected in ["not_enabled_by_host", "suppressed_for_session"] {
             for command in [
                 CursorCommand::set(change.clone()),
                 CursorCommand::get(&change),
             ] {
-                let refused = cursors.apply(command.ok().unwrap()).await;
-                assert_eq!(refused.is_error, Some(true));
-                let refusal = refused.structured_content.unwrap();
-                assert_eq!(refusal["refusal"]["reason"], reason);
+                let refused = cursors.apply(command.ok().unwrap()).await.unwrap_err();
+                assert_eq!(refused.fault().unwrap().reason, Some(expected));
             }
             cursors.disabled = None;
             set_input_origin(session, InputOrigin::Human);

@@ -1230,7 +1230,7 @@ mod tests {
         assert_eq!(result.validate_invariants(), Ok(()));
 
         result.error = Some(ActionError {
-            code: "window_target_not_found".into(),
+            code: "window_not_found".into(),
             hint: None,
         });
         assert_eq!(result.validate_invariants(), Ok(()));

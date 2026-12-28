@@ -112,6 +112,12 @@ pub trait Journal: Send + Sync + 'static {
     /// Whether ops go anywhere (false: the database is the record).
     fn replicated(&self) -> bool;
 
+    /// The lease epoch it writes under (0: no lease, a coordinator nobody
+    /// takes over from).
+    fn term(&self) -> u64 {
+        0
+    }
+
     /// Appends `entries` after position `from`; returns the new head. A
     /// retry of an append that was stored returns the same head.
     async fn append(&self, from: u64, entries: Vec<LogEntry>) -> Result<u64, JournalError>;
@@ -252,7 +258,7 @@ fn apply_entries(
         }
         let op: Op = serde_json::from_value(entry.data.clone())
             .map_err(|e| format!("pool log entry {}: {e}", entry.seq))?;
-        let out = store::apply_op(&tx, &op)?;
+        let out = store::replay_op(&tx, &op)?;
         if !out.took_effect() {
             return Err(format!(
                 "pool log entry {} ({}) did not take effect again: the state diverged",

@@ -1,0 +1,490 @@
+"""The Android emulator's gRPC service is only used with its access token."""
+
+from __future__ import annotations
+
+import email
+import io
+import os
+import socket
+import subprocess
+import urllib.request
+import urllib.response
+from concurrent import futures
+from pathlib import Path
+
+import grpc
+import pytest
+from cua_sandbox import _emulator_discovery as discovery
+from cua_sandbox import sandbox_state
+from cua_sandbox.image import Image
+from cua_sandbox.runtime import android_emulator as android
+from cua_sandbox.transport import grpc_emulator
+from cua_sandbox.transport._grpc_emulator import emulator_controller_pb2 as pb2
+from cua_sandbox.transport._grpc_emulator import (
+    emulator_controller_pb2_grpc as pb2_grpc,
+)
+
+TOKEN = "dGVzdC10b2tlbg=="
+
+
+@pytest.fixture
+def running_dir(tmp_path, monkeypatch) -> Path:
+    """The one discovery directory the code under test can see."""
+    directory = tmp_path / "avd" / "running"
+    directory.mkdir(parents=True)
+    monkeypatch.setattr(discovery, "discovery_dirs", lambda env=None: [directory])
+    return directory
+
+
+def advertise(directory: Path, *, pid=None, serial=5554, port=8554, token=TOKEN, end="\n") -> Path:
+    pid = os.getpid() if pid is None else pid
+    lines = [f"port.serial={serial}", "avd.name=x", f"grpc.port={port}"]
+    if token is not None:
+        lines.append(f"grpc.token={token}")
+    path = directory / f"pid_{pid}.ini"
+    path.write_text("\n".join(lines) + end)
+    return path
+
+
+# -- discovery file ----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("system", "env", "expected"),
+    [
+        ("Darwin", {"HOME": "/h"}, "/h/Library/Caches/TemporaryItems/avd/running"),
+        ("Linux", {"HOME": "/h", "XDG_RUNTIME_DIR": "/run/x"}, "/run/x/avd/running"),
+        ("Windows", {"HOME": "/h", "LOCALAPPDATA": "/l"}, "/l/Temp/avd/running"),
+    ],
+)
+def test_discovery_dir_per_platform(monkeypatch, system, env, expected):
+    monkeypatch.setattr(discovery.platform, "system", lambda: system)
+    dirs = discovery.discovery_dirs(env)
+    assert dirs[0] == Path(expected)
+    assert dirs[-1] == Path("/h/.android/avd/running")
+
+
+def test_linux_without_xdg_uses_run_user(monkeypatch):
+    monkeypatch.setattr(discovery.platform, "system", lambda: "Linux")
+    dirs = discovery.discovery_dirs({"HOME": "/h"})
+    assert dirs[0] == Path(f"/run/user/{os.getuid()}/avd/running")
+
+
+def test_reads_port_and_token(running_dir):
+    advertise(running_dir, port=8601)
+    endpoint = discovery.find_endpoint(5554)
+    assert (endpoint.pid, endpoint.grpc_port, endpoint.token) == (os.getpid(), 8601, TOKEN)
+    assert TOKEN not in repr(endpoint)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [{"token": None}, {"token": ""}, {"serial": 5556}, {"port": "x"}, {"end": ""}],
+    ids=["no-token", "empty-token", "other-emulator", "bad-port", "half-written"],
+)
+def test_ignores_unusable_entries(running_dir, entry):
+    advertise(running_dir, **entry)
+    assert discovery.find_endpoint(5554) is None
+
+
+def test_ignores_stale_and_dead_entries(running_dir):
+    path = advertise(running_dir)
+    os.utime(path, (1000, 1000))
+    assert discovery.find_endpoint(5554, not_before=2000) is None
+    path.unlink()
+    child = subprocess.Popen(["true"])
+    child.wait()
+    advertise(running_dir, pid=child.pid)
+    assert discovery.find_endpoint(5554) is None
+
+
+posix_only = pytest.mark.skipif(os.name == "nt", reason="POSIX file semantics")
+
+
+@posix_only
+def test_ignores_a_symlinked_entry(running_dir, tmp_path):
+    path = advertise(running_dir)
+    target = path.rename(tmp_path / "elsewhere.ini")
+    path.symlink_to(target)
+    assert discovery.find_endpoint(5554) is None
+
+
+@posix_only
+@pytest.mark.timeout(10)
+def test_ignores_a_fifo_without_blocking(running_dir):
+    os.mkfifo(running_dir / f"pid_{os.getpid()}.ini")
+    assert discovery.find_endpoint(5554) is None
+
+
+@posix_only
+def test_ignores_a_file_of_another_user(running_dir, monkeypatch):
+    advertise(running_dir)
+    uid = os.getuid()
+    monkeypatch.setattr(discovery.os, "getuid", lambda: uid + 1)
+    assert discovery.find_endpoint(5554) is None
+
+
+@posix_only
+def test_reads_the_file_it_checked(running_dir, monkeypatch):
+    """A file swapped in after the check is not the one that is read."""
+    path = advertise(running_dir)
+    real_fstat = os.fstat
+
+    def swap(fd):
+        info = real_fstat(fd)
+        path.unlink(missing_ok=True)
+        advertise(running_dir, token="swapped")
+        return info
+
+    monkeypatch.setattr(discovery.os, "fstat", swap)
+    assert discovery.find_endpoint(5554).token == TOKEN
+
+
+@posix_only
+def test_a_process_of_another_user_is_not_our_emulator(running_dir, monkeypatch):
+    advertise(running_dir)
+
+    def kill(pid, signal):
+        raise PermissionError
+
+    monkeypatch.setattr(discovery.os, "kill", kill)
+    assert discovery._pid_alive(os.getpid()) is False
+    assert discovery.find_endpoint(5554) is None
+
+
+# -- transport ---------------------------------------------------------------
+
+
+@pytest.fixture
+def emulator(monkeypatch):
+    """A gRPC server that records the authorization header of each call."""
+    seen: list[str | None] = []
+
+    class Service(pb2_grpc.EmulatorControllerServicer):
+        def getScreenshot(self, request, context):
+            seen.append(dict(context.invocation_metadata()).get("authorization"))
+            return pb2.Image(image=b"png", format=pb2.ImageFormat(width=3, height=4))
+
+        def sendTouch(self, request, context):
+            from google.protobuf import empty_pb2
+
+            seen.append(dict(context.invocation_metadata()).get("authorization"))
+            return empty_pb2.Empty()
+
+        def streamScreenshot(self, request, context):
+            seen.append(dict(context.invocation_metadata()).get("authorization"))
+            yield pb2.Image(image=b"png")
+
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=2))
+    pb2_grpc.add_EmulatorControllerServicer_to_server(Service(), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    server.start()
+    monkeypatch.setattr(grpc_emulator, "_find_adb", lambda sdk_root=None: "adb")
+    yield port, seen
+    server.stop(None)
+
+
+async def test_every_call_carries_the_discovered_token(running_dir, emulator):
+    port, seen = emulator
+    advertise(running_dir, port=port)
+    transport = grpc_emulator.GRPCEmulatorTransport(host="127.0.0.1", grpc_port=port)
+    await transport.connect()
+    assert await transport.get_screen_size() == {"width": 3, "height": 4}
+    await transport.send("left_click", x=1, y=2)
+    list(transport._stub.streamScreenshot(pb2.ImageFormat()))
+    await transport.disconnect()
+    assert seen == [f"Bearer {TOKEN}"] * 4
+
+
+async def test_refuses_to_connect_without_a_token(running_dir, emulator):
+    port, seen = emulator
+    advertise(running_dir, port=port, token=None)
+    transport = grpc_emulator.GRPCEmulatorTransport(host="127.0.0.1", grpc_port=port)
+    with pytest.raises(RuntimeError, match="refusing to connect"):
+        await transport.connect()
+    assert transport._channel is None and seen == []
+
+
+async def test_refuses_to_send_the_token_elsewhere(running_dir, emulator):
+    port, _ = emulator
+    advertise(running_dir, port=8554 if port != 8554 else 8555)
+    with pytest.raises(RuntimeError, match="another port"):
+        await grpc_emulator.GRPCEmulatorTransport(host="127.0.0.1", grpc_port=port).connect()
+    with pytest.raises(ValueError, match="loopback"):
+        await grpc_emulator.GRPCEmulatorTransport(host="192.0.2.5", token=TOKEN).connect()
+
+
+@pytest.mark.parametrize(
+    ("host", "target"),
+    [("::1", "[::1]:8554"), ("[::1]", "[::1]:8554"), ("127.0.0.1", "127.0.0.1:8554")],
+)
+async def test_ipv6_target_is_bracketed(monkeypatch, host, target):
+    targets = []
+    real_channel = grpc.insecure_channel
+
+    def channel(target, **kwargs):
+        targets.append(target)
+        return real_channel(target, **kwargs)
+
+    monkeypatch.setattr(grpc_emulator, "_find_adb", lambda sdk_root=None: "adb")
+    monkeypatch.setattr(grpc_emulator.grpc, "insecure_channel", channel)
+    transport = grpc_emulator.GRPCEmulatorTransport(host=host, token=TOKEN)
+    await transport.connect()
+    await transport.disconnect()
+    assert targets == [target]
+
+
+# -- runtime start -----------------------------------------------------------
+
+
+class FakeProc:
+    def __init__(self, exit_code=None):
+        self.returncode = exit_code
+        self.stderr = None
+        self.terminated = False
+
+    def poll(self):
+        return self.returncode
+
+    def terminate(self):
+        self.terminated = True
+        self.returncode = -15
+
+    def wait(self, timeout=None):
+        return self.returncode
+
+
+@pytest.fixture
+def host(tmp_path, monkeypatch, running_dir):
+    """An Android SDK whose emulator advertises itself when launched."""
+    launched: dict = {"argv": None, "advert": {}, "proc": None}
+
+    def popen(argv, **kwargs):
+        launched["argv"] = argv
+        launched["proc"] = FakeProc()
+        if launched["advert"] is not None:
+            console = int(argv[argv.index("-port") + 1])
+            advertise(running_dir, **{"serial": console, "port": 8600, **launched["advert"]})
+        return launched["proc"]
+
+    async def ready(self, info, timeout=300):
+        return True
+
+    monkeypatch.setattr(android, "_AVD_HOME", tmp_path / "avds")
+    monkeypatch.setattr(android, "_ensure_sdk", lambda: tmp_path)
+    monkeypatch.setattr(android, "_java_env", dict)
+    monkeypatch.setattr(android, "_find_bin", lambda sdk, name: name)
+    monkeypatch.setattr(android, "_port_open", lambda host, port: False)
+    monkeypatch.setattr(
+        android.subprocess, "run", lambda a, **k: subprocess.CompletedProcess(a, 0, "", "")
+    )
+    monkeypatch.setattr(android.subprocess, "Popen", popen)
+    monkeypatch.setattr(android.AndroidEmulatorRuntime, "is_ready", ready)
+    return launched
+
+
+async def test_start_requires_the_token_and_reports_the_live_port(host):
+    runtime = android.AndroidEmulatorRuntime(adb_port=5555)
+    info = await runtime.start(Image.android(), "box")
+    assert "-grpc" not in host["argv"]
+    assert "-grpc-use-token" in host["argv"]
+    assert "-wipe-data" not in host["argv"]
+    assert info.grpc_port == 8600
+
+
+async def test_explicit_port_is_never_passed_without_the_token(host):
+    host["advert"] = {"port": 9000}
+    runtime = android.AndroidEmulatorRuntime(adb_port=5555, grpc_port=9000)
+    info = await runtime.start(Image.android(), "box")
+    argv = host["argv"]
+    assert argv[argv.index("-grpc") + 1] == "9000" and "-grpc-use-token" in argv
+    assert info.grpc_port == 9000
+
+
+async def test_start_fails_and_stops_when_the_port_is_exposed(host, monkeypatch):
+    monkeypatch.setattr(android, "_reachable_from_network", lambda port: True)
+    with pytest.raises(RuntimeError, match="reachable from the network"):
+        await android.AndroidEmulatorRuntime(adb_port=5555).start(Image.android(), "box")
+    assert host["proc"].terminated
+
+
+@pytest.mark.parametrize(
+    ("routes", "listening", "exposed"),
+    [
+        ({socket.AF_INET6: "2001:db8::5"}, {"2001:db8::5"}, True),
+        ({socket.AF_INET: "192.0.2.5", socket.AF_INET6: "2001:db8::5"}, {"2001:db8::5"}, True),
+        ({socket.AF_INET: "192.0.2.5"}, {"192.0.2.5"}, True),
+        ({socket.AF_INET: "192.0.2.5", socket.AF_INET6: "2001:db8::5"}, set(), False),
+        ({socket.AF_INET: "127.0.0.1", socket.AF_INET6: "::1"}, {"127.0.0.1", "::1"}, False),
+        ({}, set(), False),
+    ],
+)
+def test_network_probe_covers_both_address_families(monkeypatch, routes, listening, exposed):
+    class Probe:
+        def __init__(self, family, kind):
+            self.family = family
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def connect(self, address):
+            if self.family not in routes:
+                raise OSError("no route")
+
+        def getsockname(self):
+            return (routes[self.family], 9)
+
+    monkeypatch.setattr(android.socket, "socket", Probe)
+    monkeypatch.setattr(android, "_port_open", lambda host, port: host in listening)
+    assert android._reachable_from_network(8554) is exposed
+
+
+async def test_start_fails_without_a_token(host, running_dir):
+    host["advert"] = {"token": None}
+    runtime = android.AndroidEmulatorRuntime(adb_port=5555)
+    runtime._proc = FakeProc()
+    with pytest.raises(RuntimeError, match="access token"):
+        await runtime._wait_for_endpoint({}, 0, timeout=0)
+
+
+async def test_a_reused_avd_is_wiped(host, tmp_path):
+    (tmp_path / "avds" / "box.avd").mkdir(parents=True)
+    await android.AndroidEmulatorRuntime(adb_port=5555).start(Image.android(), "box")
+    assert "-wipe-data" in host["argv"]
+
+
+# -- runtime stop ------------------------------------------------------------
+
+
+@pytest.fixture
+def console(monkeypatch):
+    """One emulator console: which AVD it runs, and whether kill works."""
+    state = {"avd": "box", "open": True, "kill_works": True, "calls": []}
+
+    def run(argv, **kwargs):
+        state["calls"].append(argv)
+        if argv[-2:] == ["avd", "name"]:
+            return subprocess.CompletedProcess(argv, 0, f"{state['avd']}\nOK\n", "")
+        assert argv[-2:] == ["emu", "kill"]
+        if state["kill_works"]:
+            state["open"] = False
+            return subprocess.CompletedProcess(argv, 0, "OK", "")
+        return subprocess.CompletedProcess(argv, 1, "", "kill refused")
+
+    clock = iter(range(0, 10_000, 20))
+    monkeypatch.setattr(android.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(android.time, "sleep", lambda s: None)
+    monkeypatch.setattr(android, "_find_bin", lambda sdk, name: name)
+    monkeypatch.setattr(android, "_port_open", lambda host, port: state["open"])
+    monkeypatch.setattr(android.subprocess, "run", run)
+    monkeypatch.setattr(
+        sandbox_state,
+        "load",
+        lambda name: {"adb_serial": "emulator-5560"} if name == "box" else None,
+    )
+    return state
+
+
+async def test_stop_uses_the_saved_serial(console):
+    await android.AndroidEmulatorRuntime().stop("box")
+    assert console["calls"][-1] == ["adb", "-s", "emulator-5560", "emu", "kill"]
+
+
+async def test_stop_leaves_another_emulator_alone(console):
+    console["avd"] = "someone-else"
+    await android.AndroidEmulatorRuntime().stop("box")
+    assert console["open"] and len(console["calls"]) == 1
+
+
+async def test_stop_reports_failures(console):
+    console["kill_works"] = False
+    with pytest.raises(RuntimeError, match="did not stop: kill refused"):
+        await android.AndroidEmulatorRuntime().stop("box")
+    with pytest.raises(RuntimeError, match="No record"):
+        await android.AndroidEmulatorRuntime().stop("unknown")
+
+
+# -- APK downloads -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "url", ["http://example.com/a.apk", "HTTP://example.com/a.apk", "http://localhost/a.apk"]
+)
+async def test_plain_http_apk_is_refused(url):
+    with pytest.raises(ValueError, match="insecure connection"):
+        await android.AndroidEmulatorRuntime._resolve_apk(url)
+
+
+def test_http_apk_opt_in_is_loopback_only(monkeypatch):
+    monkeypatch.setenv("CUA_ALLOW_LOCALHOST_HTTP_APK", "1")
+    android._check_apk_url("http://127.0.0.1:8000/a.apk")
+    android._check_apk_url("https://example.com/a.apk")
+    for url in ("http://example.com/a.apk", "http://localhost.example.com/a.apk"):
+        with pytest.raises(ValueError):
+            android._check_apk_url(url)
+
+
+async def test_apk_redirect_cannot_leave_https(monkeypatch, tmp_path):
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    from threading import Thread
+
+    class Redirect(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/ok.apk":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"apk")
+                return
+            self.send_response(302)
+            self.send_header("Location", "http://example.invalid/evil.apk")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setenv("CUA_ALLOW_LOCALHOST_HTTP_APK", "1")
+    monkeypatch.setattr(android, "cua_home", lambda: tmp_path)
+    server = HTTPServer(("127.0.0.1", 0), Redirect)
+    Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    try:
+        with pytest.raises(ValueError, match="example.invalid"):
+            await android.AndroidEmulatorRuntime._resolve_apk(f"{base}/a.apk")
+        apk = await android.AndroidEmulatorRuntime._resolve_apk(f"{base}/ok.apk")
+        assert apk.read_bytes() == b"apk"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    "target", ["http://127.0.0.1/evil.apk", "HTTP://localhost:8000/evil.apk", "http://[::1]/e.apk"]
+)
+async def test_https_apk_never_redirects_to_localhost_http(monkeypatch, tmp_path, target):
+    opened = []
+
+    class Server(urllib.request.HTTPSHandler, urllib.request.HTTPHandler):
+        def https_open(self, req):
+            opened.append((req.full_url, req.timeout))
+            headers = email.message_from_string(f"Location: {target}\n\n")
+            response = urllib.response.addinfourl(io.BytesIO(), headers, req.full_url, 302)
+            response.msg = "Found"
+            return response
+
+        def http_open(self, req):
+            raise AssertionError(f"followed the redirect to {req.full_url}")
+
+    real_build_opener = urllib.request.build_opener
+    monkeypatch.setattr(
+        android.urllib.request, "build_opener", lambda *h: real_build_opener(Server, *h)
+    )
+    monkeypatch.setenv("CUA_ALLOW_LOCALHOST_HTTP_APK", "1")
+    monkeypatch.setattr(android, "cua_home", lambda: tmp_path)
+    url = "https://example.com/a.apk"
+    with pytest.raises(ValueError, match="insecure redirect"):
+        await android.AndroidEmulatorRuntime._resolve_apk(url)
+    assert opened == [(url, android._APK_DOWNLOAD_TIMEOUT)]
+    assert not list((tmp_path / "cua-sandbox" / "apk-cache").iterdir())

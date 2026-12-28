@@ -236,7 +236,7 @@ async fn e2e_hotspot_egress_through_this_host() {
             socks_port: 18_080 + (rand_u32() % 500),
             set_system_proxy: false,
             bypass: vec![],
-            dialer,
+            dialer: Some(dialer),
         })
         .await
         .unwrap();

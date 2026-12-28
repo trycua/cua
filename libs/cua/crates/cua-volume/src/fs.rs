@@ -114,13 +114,20 @@ impl FsBackend {
         Ok(f)
     }
 
-    fn read_head(&self, key: &str) -> Result<Option<ObjectMeta>> {
-        let p = self.head_path(key)?;
-        match fs::read(&p) {
+    /// Reads one head metadata file. Returns `Ok(None)` when the file is
+    /// missing (including when a concurrent delete removes it after a
+    /// directory scan); all other I/O and JSON errors are returned so callers
+    /// do not mistake unreadable or corrupt entries for absent ones.
+    fn read_head_file(path: &Path) -> Result<Option<ObjectMeta>> {
+        match fs::read(path) {
             Ok(b) => Ok(Some(serde_json::from_slice(&b)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    fn read_head(&self, key: &str) -> Result<Option<ObjectMeta>> {
+        Self::read_head_file(&self.head_path(key)?)
     }
 
     fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -232,22 +239,18 @@ impl FsBackend {
         }
     }
 
-    /// Many unconditional writes under one lock, on a few threads (each file
-    /// is still written, synced and renamed into place on its own).
-    fn put_many_blocking(&self, items: Vec<(String, Vec<u8>)>) -> Result<Vec<ObjectMeta>> {
-        let _lock = self.lock()?;
+    /// Runs `f` over `items` on a few threads; the results keep their order.
+    fn on_threads<T: Sync, R: Send>(
+        items: &[T],
+        f: impl Fn(&T) -> Result<R> + Sync,
+    ) -> Result<Vec<R>> {
         const THREADS: usize = 8;
         let chunk = items.len().div_ceil(THREADS).max(1);
-        let results: Vec<Result<Vec<ObjectMeta>>> = std::thread::scope(|s| {
+        let f = &f;
+        let results: Vec<Result<Vec<R>>> = std::thread::scope(|s| {
             let handles: Vec<_> = items
                 .chunks(chunk)
-                .map(|part| {
-                    s.spawn(move || {
-                        part.iter()
-                            .map(|(k, b)| self.put_locked_with(k, b, false))
-                            .collect::<Result<Vec<_>>>()
-                    })
-                })
+                .map(|part| s.spawn(move || part.iter().map(f).collect::<Result<Vec<_>>>()))
                 .collect();
             handles
                 .into_iter()
@@ -257,18 +260,31 @@ impl FsBackend {
                 })
                 .collect()
         });
-        let mut out = vec![];
+        let mut out = Vec::with_capacity(items.len());
         for r in results {
             out.extend(r?);
         }
-        // One full barrier for the whole batch.
+        Ok(out)
+    }
+
+    /// The full disk barrier that ends a batch (store lock held).
+    fn batch_barrier(&self) -> Result<()> {
+        // Opened for writing: Windows refuses FlushFileBuffers on a
+        // read-only handle (Access is denied).
+        OpenOptions::new()
+            .write(true)
+            .open(self.root.join(".lock"))?
+            .sync_all()?;
+        Ok(())
+    }
+
+    /// Many unconditional writes under one lock, on a few threads (each file
+    /// is still written, synced and renamed into place on its own).
+    fn put_many_blocking(&self, items: Vec<(String, Vec<u8>)>) -> Result<Vec<ObjectMeta>> {
+        let _lock = self.lock()?;
+        let out = Self::on_threads(&items, |(k, b)| self.put_locked_with(k, b, false))?;
         if !out.is_empty() {
-            // Opened for writing: Windows refuses FlushFileBuffers on a
-            // read-only handle (Access is denied).
-            OpenOptions::new()
-                .write(true)
-                .open(self.root.join(".lock"))?
-                .sync_all()?;
+            self.batch_barrier()?;
         }
         Ok(out)
     }
@@ -290,20 +306,19 @@ impl FsBackend {
     }
 
     fn get_blocking(&self, key: &str, version: Option<&str>) -> Result<(Vec<u8>, ObjectMeta)> {
-        let head = self.read_head(key)?;
         match version {
             None => {
+                let head = self.read_head(key)?;
                 let meta = head.ok_or_else(|| Error::NotFound(key.to_string()))?;
                 let bytes = fs::read(self.versions_dir(key)?.join(&meta.version))?;
                 Ok((bytes, meta))
             }
             Some(v) => {
-                if v.contains('/') || v.contains("..") || v.ends_with(".del") {
-                    return Err(Error::Invalid(format!("version {v:?}")));
-                }
-                let path = self.versions_dir(key)?.join(v);
-                let bytes =
-                    fs::read(&path).map_err(|_| Error::NotFound(format!("{key} version {v}")))?;
+                let path = self.version_path(key, v)?;
+                let bytes = fs::read(&path).map_err(|e| match e.kind() {
+                    std::io::ErrorKind::NotFound => Error::NotFound(format!("{key} version {v}")),
+                    _ => e.into(),
+                })?;
                 let modified_ms = version_ms(v);
                 Ok((
                     bytes.clone(),
@@ -343,8 +358,7 @@ impl FsBackend {
                 } else if let Some(o) = name.strip_suffix(".o") {
                     let key = format!("{key_prefix}{o}");
                     if key.starts_with(prefix)
-                        && let Ok(b) = fs::read(entry.path())
-                        && let Ok(m) = serde_json::from_slice::<ObjectMeta>(&b)
+                        && let Some(m) = Self::read_head_file(&entry.path())?
                     {
                         out.push(m);
                     }
@@ -513,22 +527,27 @@ impl FsBackend {
         Ok(meta)
     }
 
-    fn has_object(dir: &Path) -> bool {
+    fn has_object(dir: &Path) -> Result<bool> {
         let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
-            let Ok(rd) = fs::read_dir(&d) else { continue };
-            for e in rd.flatten() {
+            let rd = match fs::read_dir(&d) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            for e in rd {
+                let e = e?;
                 let name = e.file_name();
                 let name = name.to_string_lossy();
                 if name.ends_with(".o") {
-                    return true;
+                    return Ok(true);
                 }
                 if name.ends_with(".d") {
                     stack.push(e.path());
                 }
             }
         }
-        false
+        Ok(false)
     }
 
     fn list_dir_blocking(&self, folder: &str) -> Result<(Vec<ObjectMeta>, Vec<String>)> {
@@ -544,12 +563,11 @@ impl FsBackend {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Some(d) = name.strip_suffix(".d") {
-                if Self::has_object(&entry.path()) {
+                if Self::has_object(&entry.path())? {
                     folders.push(format!("{folder}{d}/"));
                 }
             } else if name.ends_with(".o")
-                && let Ok(b) = fs::read(entry.path())
-                && let Ok(m) = serde_json::from_slice::<ObjectMeta>(&b)
+                && let Some(m) = Self::read_head_file(&entry.path())?
             {
                 files.push(m);
             }
@@ -644,35 +662,45 @@ impl FsBackend {
         .await
     }
 
-    /// [`FsBackend::apply_put`] for many small objects at once: one lock, one
-    /// disk barrier at the end (each file is still written and renamed whole,
-    /// so a crash leaves each either old or new).
+    /// [`FsBackend::apply_put`] for many small objects at once: one lock, a
+    /// few threads, one disk barrier at the end (each file is still written,
+    /// synced and renamed whole, so a crash leaves each either old or new).
+    /// `items` are in log order; a key that comes up twice ends at its last.
     pub async fn apply_many(&self, items: Vec<(ObjectMeta, Vec<u8>)>) -> Result<()> {
         let me = self.clone();
         blocking(move || {
+            if items.is_empty() {
+                return Ok(());
+            }
             let _lock = me.lock()?;
-            for (meta, bytes) in &items {
+            // Every version first, then the heads that point at them.
+            Self::on_threads(&items, |(meta, bytes)| {
                 me.install_version(
                     &meta.key,
                     &meta.version,
                     ApplySource::Bytes(bytes.clone()),
                     false,
-                )?;
+                )
+            })?;
+            let last: std::collections::BTreeMap<&str, &ObjectMeta> =
+                items.iter().map(|(m, _)| (m.key.as_str(), m)).collect();
+            let heads: Vec<&ObjectMeta> = last.into_values().collect();
+            Self::on_threads(&heads, |meta| {
                 Self::atomic_write_with(
                     &me.head_path(&meta.key)?,
                     &serde_json::to_vec(meta)?,
                     false,
-                )?;
-            }
-            if !items.is_empty() {
-                OpenOptions::new()
-                    .write(true)
-                    .open(me.root.join(".lock"))?
-                    .sync_all()?;
-            }
-            Ok(())
+                )
+            })?;
+            me.batch_barrier()
         })
         .await
+    }
+
+    /// The heads of `keys`, in order.
+    pub async fn heads(&self, keys: Vec<String>) -> Result<Vec<Option<ObjectMeta>>> {
+        let me = self.clone();
+        blocking(move || keys.iter().map(|k| me.read_head(k)).collect()).await
     }
 
     /// Records the owner's delete marker `version` and removes the head.
@@ -972,6 +1000,33 @@ mod tests {
         }
     }
 
+    /// A run of log records may hold several versions of one key: all are
+    /// kept, and the head is the last one, however the threads interleave.
+    #[tokio::test]
+    async fn a_batch_applied_with_a_key_twice_ends_at_its_last_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path().join("data"));
+        let items: Vec<(ObjectMeta, Vec<u8>)> = (0..64)
+            .map(|i| {
+                let bytes = format!("{i}").into_bytes();
+                let meta = ObjectMeta {
+                    key: format!("k{}", i % 2),
+                    size: bytes.len() as u64,
+                    etag: sha256_hex(&bytes),
+                    version: FsBackend::new_version(),
+                    modified_ms: 0,
+                };
+                (meta, bytes)
+            })
+            .collect();
+        b.apply_many(items.clone()).await.unwrap();
+        for (key, last) in [("k0", 62), ("k1", 63)] {
+            let (bytes, meta) = b.get(key, None).await.unwrap();
+            assert_eq!((&meta, &bytes), (&items[last].0, &items[last].1));
+            assert_eq!(b.versions(key).await.unwrap().len(), 32);
+        }
+    }
+
     #[tokio::test]
     async fn versions_preconditions_and_s3_shaped_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -1069,5 +1124,224 @@ mod tests {
             }
         }
         assert_eq!(ok, 1);
+    }
+
+    #[cfg(unix)]
+    struct RestoreMode(PathBuf, u32);
+
+    #[cfg(unix)]
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    #[tokio::test]
+    async fn list_and_list_dir_surface_io_and_corrupt_head_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path());
+        b.put("ok/a.txt", b"hello".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        b.put("other.txt", b"world".to_vec(), Condition::None)
+            .await
+            .unwrap();
+
+        // Corrupt JSON in a head file is surfaced by both list and list_dir,
+        // while an unrelated prefix that does not inspect it still succeeds.
+        let bad_json = dir.path().join("heads/ok.d/bad.txt.o");
+        fs::write(&bad_json, b"{not json").unwrap();
+        let err = b.list("ok/").await.unwrap_err();
+        assert_eq!(err.tag(), "backend", "{err}");
+        let err = b.list_dir("ok/").await.unwrap_err();
+        assert_eq!(err.tag(), "backend", "{err}");
+        let other: Vec<String> = b
+            .list("other")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.key)
+            .collect();
+        assert_eq!(other, ["other.txt"]);
+        fs::remove_file(&bad_json).unwrap();
+
+        // A directory where a `.o` head file belongs causes a non-NotFound
+        // read error on every platform (including when running as root).
+        let dir_as_obj = dir.path().join("heads/ok.d/dir.o");
+        fs::create_dir(&dir_as_obj).unwrap();
+        let err = b.list("ok/").await.unwrap_err();
+        assert_ne!(err.tag(), "not_found", "{err}");
+        let err = b.list_dir("ok/").await.unwrap_err();
+        assert_ne!(err.tag(), "not_found", "{err}");
+        fs::remove_dir(&dir_as_obj).unwrap();
+
+        // A regular file where a `.d` folder belongs surfaces from has_object
+        // inside list_dir instead of silently hiding the folder.
+        let file_as_dir = dir.path().join("heads/onlybad.d");
+        fs::write(&file_as_dir, b"x").unwrap();
+        let err = b.list_dir("").await.unwrap_err();
+        assert_ne!(err.tag(), "not_found", "{err}");
+        fs::remove_file(&file_as_dir).unwrap();
+
+        let nested_bad = dir.path().join("heads/nest.d/sub.d");
+        fs::create_dir_all(nested_bad.parent().unwrap()).unwrap();
+        fs::write(&nested_bad, b"x").unwrap();
+        let err = b.list_dir("").await.unwrap_err();
+        assert_ne!(err.tag(), "not_found", "{err}");
+        fs::remove_file(&nested_bad).unwrap();
+        fs::remove_dir(nested_bad.parent().unwrap()).unwrap();
+
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let unreadable = dir.path().join("heads/ok.d/secret.o");
+            fs::write(&unreadable, b"{}").unwrap();
+            let _guard = RestoreMode(unreadable.clone(), 0o644);
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(b.list("ok/").await.unwrap_err().tag(), "forbidden");
+            assert_eq!(b.list_dir("ok/").await.unwrap_err().tag(), "forbidden");
+            drop(_guard);
+            fs::remove_file(&unreadable).unwrap();
+
+            b.put("locked/sub/f.txt", b"v".to_vec(), Condition::None)
+                .await
+                .unwrap();
+            let locked_sub = dir.path().join("heads/locked.d/sub.d");
+            let _dir_guard = RestoreMode(locked_sub.clone(), 0o755);
+            fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(b.list("").await.unwrap_err().tag(), "forbidden");
+            assert_eq!(b.list_dir("").await.unwrap_err().tag(), "forbidden");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_head_file_and_list_skip_missing_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path());
+        b.put("keep.txt", b"stay".to_vec(), Condition::None)
+            .await
+            .unwrap();
+
+        // Missing entries returned between read_dir and open/read are skipped.
+        assert_eq!(
+            FsBackend::read_head_file(&dir.path().join("heads/gone.o")).unwrap(),
+            None
+        );
+        assert!(!FsBackend::has_object(&dir.path().join("heads/gone.d")).unwrap());
+        assert!(b.list("missing/").await.unwrap().is_empty());
+        assert_eq!(b.list_dir("missing/").await.unwrap(), (vec![], vec![]));
+
+        // On Windows NTFS, concurrent delete plus read can hit delete-pending ERROR_ACCESS_DENIED.
+        #[cfg(unix)]
+        {
+            let writer = b.clone();
+            let churn = tokio::spawn(async move {
+                for _ in 0..100 {
+                    writer
+                        .put("churn.txt", b"tmp".to_vec(), Condition::None)
+                        .await
+                        .unwrap();
+                    writer.delete("churn.txt", Condition::None).await.unwrap();
+                }
+            });
+            while !churn.is_finished() {
+                let keys: Vec<String> = b
+                    .list("")
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|m| m.key)
+                    .collect();
+                assert!(keys.iter().any(|k| k == "keep.txt"), "{keys:?}");
+            }
+            churn.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn get_version_surfaces_non_not_found_io_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path());
+        let meta = b
+            .put("v.txt", b"data".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        assert_eq!(
+            b.get("v.txt", Some(&meta.version)).await.unwrap().0,
+            b"data"
+        );
+
+        assert_eq!(
+            b.get("v.txt", Some("0000000000001-missing0"))
+                .await
+                .unwrap_err()
+                .tag(),
+            "not_found"
+        );
+        assert_eq!(
+            b.get("v.txt", Some("")).await.unwrap_err().tag(),
+            "invalid_argument"
+        );
+        assert_eq!(
+            b.get("v.txt", Some(".tmp-1")).await.unwrap_err().tag(),
+            "invalid_argument"
+        );
+
+        let dir_ver = dir.path().join("versions/v.txt.o/0000000000001-deadbeef");
+        fs::create_dir(&dir_ver).unwrap();
+        let err = b
+            .get("v.txt", Some("0000000000001-deadbeef"))
+            .await
+            .unwrap_err();
+        assert_ne!(err.tag(), "not_found", "{err}");
+
+        #[cfg(unix)]
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let ver_path = b.version_file("v.txt", &meta.version).unwrap();
+            let _guard = RestoreMode(ver_path.clone(), 0o644);
+            fs::set_permissions(&ver_path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                b.get("v.txt", Some(&meta.version)).await.unwrap_err().tag(),
+                "forbidden"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_version_succeeds_when_head_is_corrupt_or_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path());
+        let meta = b
+            .put("v.txt", b"data".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        assert_eq!(
+            b.get("../bad", Some(&meta.version))
+                .await
+                .unwrap_err()
+                .tag(),
+            "invalid_argument"
+        );
+
+        let head = dir.path().join("heads/v.txt.o");
+        fs::write(&head, b"{not json").unwrap();
+        assert_eq!(b.get("v.txt", None).await.unwrap_err().tag(), "backend");
+        assert_eq!(
+            b.get("v.txt", Some(&meta.version)).await.unwrap().0,
+            b"data"
+        );
+
+        fs::remove_file(&head).unwrap();
+        assert_eq!(b.get("v.txt", None).await.unwrap_err().tag(), "not_found");
+        assert_eq!(
+            b.get("v.txt", Some(&meta.version)).await.unwrap().0,
+            b"data"
+        );
     }
 }

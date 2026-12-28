@@ -8,7 +8,7 @@ use super::*;
 use crate::capture::rgba_frame;
 use crate::input::Request;
 use crate::routes::Outcome;
-use crate::wayland::compositor::{Body, Bounds, Focused, Listing, WaylandCompositor};
+use crate::wayland::compositor::{Bounds, Focused, Listing, WaylandCompositor};
 use crate::wayland::gate::{AimedPoint, InputGate, PointerTarget};
 use crate::wayland::keyboard_route::{Keyboard, KeyboardVia};
 use crate::wayland::text_keys::{chord_keysym, key_to_keysym, partition_modifiers};
@@ -84,34 +84,27 @@ impl WaylandCompositor for Adapter {
         here(|| activate(req, id, pid))
     }
 
-    fn with_focus(
+    fn focus(
         &self,
         req: Request<'_>,
         target: cua_driver_core::desktop_state::Window,
-        body: &mut Body<'_>,
     ) -> Outcome<Focused> {
         here(|| {
-            crate::interaction::transaction(
-                req,
-                &mut ipc().for_input(req),
+            crate::interaction::take_focus(
+                ipc().for_input(req),
                 |ipc| save_focus(ipc, target.pid, target.id),
                 |ipc, saved| match saved {
                     Some(saved) => focus_saved(ipc, saved, FOCUS_CONFIRM_TIMEOUT),
                     None => activate(req, target.id, Some(target.pid)),
                 },
-                body,
                 restore_saved,
             )
-            .map(|()| Focused::Ran)
+            .map(Focused::Held)
         })
     }
 
     fn holds_keyboard(&self, id: u64) -> Option<bool> {
         Some(keyboard_focus().ok()? == Some(id))
-    }
-
-    fn refusal_suggestion(&self, detail: &str) -> Option<&'static str> {
-        refusal_suggestion(detail)
     }
 
     fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
@@ -136,7 +129,7 @@ impl WaylandCompositor for Adapter {
         desktop_snapshot()
     }
 
-    fn screen_report(&self) -> Result<(DesktopFrame, serde_json::Value)> {
+    fn screen_report(&self) -> Result<(DesktopFrame, Vec<Monitor>)> {
         screen_report()
     }
 

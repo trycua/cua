@@ -113,7 +113,7 @@ unsafe fn run_appkit() {
     let _: bool = msg_send![app, setActivationPolicy: 2i64];
     let _: () = msg_send![app, finishLaunching];
 
-    crate::capture::ensure_display_reconfiguration_callback();
+    crate::os::screen::watch_displays();
     OVERLAY.start(AppKitSurface::open);
     observe_desktop();
     let _main_loop = crate::ax::main_thread::enter_main_loop();
@@ -173,7 +173,7 @@ fn displays() -> Vec<Display> {
         .map(crate::virtual_display::bounds_of)
         .filter(|bounds| bounds.width > 0.0 && bounds.height > 0.0)
         .map(|bounds| {
-            let scale = crate::tools::get_desktop_state::get_backing_scale(bounds.display_id);
+            let scale = crate::os::screen::backing_scale(bounds.display_id);
             Display {
                 x: bounds.x,
                 y: bounds.y,
@@ -229,7 +229,7 @@ struct AppKitSurface {
 
 impl AppKitSurface {
     fn open() -> Opened {
-        let generation = crate::capture::display_reconfig_generation();
+        let generation = crate::os::screen::display_changes();
         let displays = displays();
         if displays.is_empty() {
             return Err(OverlayUnavailableReason::NoDisplay);
@@ -302,7 +302,7 @@ impl AppKitSurface {
         }
         self.stacked.1 = Instant::now();
         let own = window_ids();
-        let windows = crate::windows::visible_windows_without_spaces();
+        let windows = crate::windows::visible_windows();
         let others: Vec<WindowInfo> = windows
             .iter()
             .filter(|window| !own.contains(&window.window_id))
@@ -430,7 +430,7 @@ impl AppKitSurface {
 
 impl OverlaySurface for AppKitSurface {
     fn sync_displays(&mut self) -> Result<Vec<Display>, SurfaceLost> {
-        let generation = crate::capture::display_reconfig_generation();
+        let generation = crate::os::screen::display_changes();
         let current = displays();
         let known = |surface: &Self| {
             surface
@@ -611,51 +611,26 @@ fn on_another_space(window: u64) -> bool {
     space == Some(false)
 }
 
-/// Whether window `target_wid` is the frontmost visible window of the
-/// frontmost app: on screen at the normal level, its app frontmost, no other
-/// app's window over it, and its app's topmost window. Also used by scroll to
-/// decide whether a wheel event reaches the window.
-pub(crate) fn target_is_frontmost_visible_window(
+/// Whether nothing covers the pinned window of the frontmost app. NSWorkspace can report that app
+/// active while its window stays behind another app's (a background click's prologue does that), so
+/// the live stack decides whether a raised overlay would paint over a window in between.
+fn target_is_frontmost_visible_window(
     target_wid: u64,
     frontmost_pid: Option<i32>,
     windows: &[crate::windows::WindowInfo],
 ) -> bool {
-    let Some(target) = windows
+    let shown = windows
         .iter()
-        .find(|window| u64::from(window.window_id) == target_wid)
-    else {
-        return false;
-    };
-    if !target.is_on_screen || target.layer != 0 || frontmost_pid != Some(target.pid) {
-        return false;
-    }
-
-    // NSWorkspace can report the target app active while its window stays
-    // behind another app's: a background click's focus-without-raise prologue
-    // does exactly that. Only the live stack says whether the overlay would
-    // paint over a window covering the target.
-    let covered = windows.iter().any(|window| {
-        window.pid != target.pid
-            && window.is_on_screen
-            && window.layer == 0
-            && window.z_index > target.z_index
-            && crate::windows::overlap_area(&window.bounds, &target.bounds) > 0.0
-    });
-    if covered {
-        return false;
-    }
-
-    windows
+        .filter(|window| window.is_on_screen && window.layer == 0);
+    let mut shown: Vec<_> = shown.collect();
+    shown.sort_by_key(|window| std::cmp::Reverse(window.z_index));
+    let shown = shown
         .iter()
-        .filter(|window| {
-            window.is_on_screen
-                && window.layer == 0
-                && window.pid == target.pid
-                && window.bounds.width > 1.0
-                && window.bounds.height > 1.0
-        })
-        .max_by_key(|window| window.z_index)
-        .is_some_and(|window| u64::from(window.window_id) == target_wid)
+        .map(|window| (window.window_id, window.pid, &window.bounds));
+    u32::try_from(target_wid)
+        .ok()
+        .zip(frontmost_pid)
+        .is_some_and(|(target, front)| crate::windows::is_front_window(shown, target, front))
 }
 
 const NS_WINDOW_BELOW: i64 = -1;
@@ -999,7 +974,16 @@ mod tests {
         // A different foreground app blocks the fallback raise.
         assert!(!target_is_frontmost_visible_window(10, Some(200), &windows,));
 
-        // So does another visible window belonging to the active target app.
+        // So does another visible window belonging to the active target app,
+        // unless it is a helper of one point.
+        let mut helper = window(12, target_pid, 40);
+        (helper.bounds.width, helper.bounds.height) = (1.0, 1.0);
+        windows.push(helper);
+        assert!(target_is_frontmost_visible_window(
+            10,
+            Some(target_pid),
+            &windows,
+        ));
         windows.push(window(13, target_pid, 40));
         assert!(!target_is_frontmost_visible_window(
             10,

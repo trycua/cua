@@ -17,6 +17,7 @@
 //! on the host.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -235,6 +236,63 @@ pub enum ExecFrame {
 /// The init's version, reported by [`Request::Ping`].
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Resolves an [`Xattr::path`] beneath `root`, returning `None` if `root` is
+/// empty, either path contains a NUL byte, `entry_path` contains a
+/// parent-directory (`..`) or prefix component, `entry_path` has no normal
+/// component (such as `""`, `"/"`, or `"."`), or the result would escape
+/// `root`.
+///
+/// Both relative paths (`usr/bin/ping`) and paths anchored at the image root
+/// (`/usr/bin/ping`) resolve strictly inside `root`.
+pub fn resolve_xattr_path(root: &str, entry_path: &str) -> Option<PathBuf> {
+    if root.is_empty() || root.contains('\0') || entry_path.contains('\0') {
+        return None;
+    }
+    let root_path = Path::new(root);
+    let mut out = root_path.to_path_buf();
+    let mut has_normal = false;
+    for component in Path::new(entry_path).components() {
+        match component {
+            Component::Normal(part) => {
+                out.push(part);
+                has_normal = true;
+            }
+            Component::CurDir | Component::RootDir => {}
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    if !has_normal || !out.starts_with(root_path) || out == root_path {
+        return None;
+    }
+    Some(out)
+}
+
+/// Returns `true` if `target` is not inside `root` or any directory component
+/// strictly between `root` and `target` is a symbolic link.
+///
+/// The final component is not checked because `lsetxattr` does not follow a
+/// trailing symbolic link.
+pub fn has_symlink_parent(root: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return true;
+    };
+    let mut cur = root.to_path_buf();
+    let mut comps = rel.components().peekable();
+    while let Some(c) = comps.next() {
+        if !matches!(c, Component::Normal(_)) {
+            return true;
+        }
+        if comps.peek().is_none() {
+            break;
+        }
+        cur.push(c);
+        if std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Splits `user[:group]` into its parts.
 pub fn split_user(spec: &str) -> (&str, Option<&str>) {
     match spec.split_once(':') {
@@ -406,6 +464,104 @@ mod tests {
         assert_eq!(group_lookup(group, "missing"), None);
         assert_eq!(split_user("cua:audio"), ("cua", Some("audio")));
         assert_eq!(split_user("1000"), ("1000", None));
+    }
+
+    #[test]
+    fn xattr_paths_stay_inside_root() {
+        let root = "/newroot";
+        for (input, want) in [
+            ("usr/bin/ping", "/newroot/usr/bin/ping"),
+            ("./usr/bin/ping", "/newroot/usr/bin/ping"),
+            ("/usr/bin/ping", "/newroot/usr/bin/ping"),
+            ("///usr//bin/./ping", "/newroot/usr/bin/ping"),
+            ("ping", "/newroot/ping"),
+            ("/ping", "/newroot/ping"),
+            ("usr/bin/..hidden", "/newroot/usr/bin/..hidden"),
+            ("usr/bin/...", "/newroot/usr/bin/..."),
+            ("usr/bin/", "/newroot/usr/bin"),
+        ] {
+            assert_eq!(
+                resolve_xattr_path(root, input),
+                Some(PathBuf::from(want)),
+                "expected {input:?} to resolve to {want:?}"
+            );
+        }
+        assert_eq!(
+            resolve_xattr_path("/newroot/", "usr/bin/ping"),
+            Some(PathBuf::from("/newroot/usr/bin/ping"))
+        );
+        assert_eq!(
+            resolve_xattr_path("/", "/usr/bin/ping"),
+            Some(PathBuf::from("/usr/bin/ping"))
+        );
+        assert_eq!(
+            resolve_xattr_path("/newroot", "/newroot/etc/shadow"),
+            Some(PathBuf::from("/newroot/newroot/etc/shadow"))
+        );
+
+        for bad in [
+            "..",
+            "../init",
+            "/../init",
+            "./../init",
+            "usr/../../init",
+            "usr/../bin/ping",
+            "/usr/../bin/ping",
+            "usr/bin/..",
+            "../newroot/usr/bin/ping",
+            "../newroot2/usr/bin/ping",
+            "usr/bin/ping\0",
+            "usr/\0bin/ping",
+            "\0",
+            "",
+            "/",
+            "///",
+            ".",
+            "./",
+            "/.",
+            "/./.",
+        ] {
+            assert_eq!(
+                resolve_xattr_path(root, bad),
+                None,
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(resolve_xattr_path("", "usr/bin/ping"), None);
+        assert_eq!(resolve_xattr_path("/newroot\0", "usr/bin/ping"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xattr_symlink_parents_are_rejected() {
+        use std::os::unix::fs::symlink;
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = TempDir(std::env::temp_dir().join(format!(
+            "cua-microvm-init-xattr-{}-{nanos}",
+            std::process::id()
+        )));
+        let root = base.0.join("newroot");
+        let outside = base.0.join("outside");
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("usr/bin/ping"), b"ping").unwrap();
+        std::fs::write(outside.join("secret"), b"secret").unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
+        symlink(outside.join("secret"), root.join("leaf-link")).unwrap();
+
+        assert!(!has_symlink_parent(&root, &root.join("usr/bin/ping")));
+        // A trailing symlink is operated on by lsetxattr without following it.
+        assert!(!has_symlink_parent(&root, &root.join("leaf-link")));
+        assert!(has_symlink_parent(&root, &root.join("escape/secret")));
+        assert!(has_symlink_parent(&root, &outside.join("secret")));
     }
 
     #[test]

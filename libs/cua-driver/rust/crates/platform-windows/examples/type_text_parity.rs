@@ -102,15 +102,12 @@ fn main() {
     let r3 = req(&mut pipe, &tt);
     let t3 = extract_text(&serde_json::from_str(r3.trim()).unwrap());
     println!("Type resp: {t3:?}");
-    // Swift format: "✅ Typed N char(s) on pid X via CGEvent (Yms delay)."
-    // Windows variant: "✅ Typed N char(s) on pid X via PostMessage (Yms delay)."
     assert!(
-        t3.starts_with(&format!("✅ Typed 5 char(s) on pid {pid} via PostMessage"))
-            && t3.contains("10ms delay"),
-        "Type text response doesn't match Swift-shape format: {t3:?}"
+        t3.contains("typed 5 character(s)") && t3.contains(&format!("of pid {pid}")),
+        "Type text format wrong: {t3:?}"
     );
 
-    println!("\n✅ PASS: type_text validation + Swift-shape text format verified");
+    println!("\n✅ PASS: type_text validation + text format verified");
 }
 
 #[cfg(not(target_os = "windows"))]

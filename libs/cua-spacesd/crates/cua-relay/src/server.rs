@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Body;
-use axum::extract::ws::WebSocketUpgrade;
+use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
@@ -45,7 +45,8 @@ use tokio_util::sync::CancellationToken;
 use crate::assertion::{self, AssertionClaims, RelayKey, ASSERTION_HEADER};
 use crate::auth_log::{self, Reason, Route};
 use crate::devices::{DevicePolicy, DeviceStore, DEVICE_SESSION_HEADER};
-use crate::directory::{Directory, MachineRecord, MACHINE_TOKEN_PREFIX};
+use crate::directory::{Directory, DirectoryError, MachineRecord, MACHINE_TOKEN_PREFIX};
+use crate::erasure::SyncHold;
 use crate::meter::{Meter, MeterStream};
 use crate::mux::{self, Counted, Counters, MuxHandle};
 use crate::oidc::{Identity, OidcValidator};
@@ -338,6 +339,56 @@ pub(crate) enum Registrant {
     Account(String),
 }
 
+/// The registrant name of `account` in the mesh registry
+/// ([`Relay::registrant_name`]).
+pub(crate) fn account_registrant(account: &str) -> String {
+    format!("account:{account}")
+}
+
+/// The registrant name of a static relay token.
+fn static_registrant(token: &str) -> String {
+    format!("static:{}", crate::ident::static_token_tag(token))
+}
+
+/// The credential a machine joins with.
+struct JoinCredential {
+    registrant: Registrant,
+    /// Hash of the machine token, for [`Registrant::Account`].
+    token_sha256: Option<String>,
+}
+
+/// Why a machine may not join.
+struct JoinRefusal {
+    status: StatusCode,
+    message: &'static str,
+}
+
+impl JoinRefusal {
+    const DRAINING: Self = Self::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the relay is restarting; reconnect",
+    );
+
+    const fn new(status: StatusCode, message: &'static str) -> Self {
+        Self { status, message }
+    }
+
+    /// Tells a computer that is already upgraded, with a close frame.
+    async fn close(self, mut socket: WebSocket) {
+        let code = match self.status {
+            StatusCode::SERVICE_UNAVAILABLE => close_code::RESTART,
+            StatusCode::TOO_MANY_REQUESTS => close_code::AGAIN,
+            _ => close_code::POLICY,
+        };
+        let frame = Message::Close(Some(CloseFrame {
+            code,
+            reason: self.message.into(),
+        }));
+        // A peer that does not read is dropped.
+        let _ = tokio::time::timeout(Duration::from_secs(5), socket.send(frame)).await;
+    }
+}
+
 /// One client (account user) using a machine.
 #[derive(Debug, Clone)]
 pub(crate) struct ClientPresence {
@@ -354,6 +405,8 @@ const PHONE_CUT_PREFIX: &str = "phone:";
 pub(crate) struct Machine {
     pub(crate) id: String,
     pub(crate) registrant: Registrant,
+    /// Hash of the machine token it joined with, for [`Registrant::Account`].
+    token_sha256: Option<String>,
     pub(crate) version: String,
     /// The machine said it serves phones (`PHONE_SUPPORT_HEADER`).
     pub(crate) phone_support: bool,
@@ -462,6 +515,13 @@ impl Machine {
         }
     }
 
+    /// Forgets that `user` used this machine: nothing is metered as them any
+    /// more.
+    #[cfg(feature = "hosted")]
+    pub(crate) fn forget_client(&self, user: &str) {
+        self.clients.lock().expect("clients").remove(user);
+    }
+
     /// The account user who most recently used this machine (within the
     /// presence linger): who a machine-minted ticket (a viewer's media
     /// WebSocket) most likely belongs to, for metering only.
@@ -477,6 +537,7 @@ impl Machine {
                 email: c.email.clone(),
                 name: c.name.clone(),
                 auth_time: None,
+                issued_at: None,
                 mfa: false,
                 azp: None,
                 orgs: Vec::new(),
@@ -500,6 +561,9 @@ impl Machine {
 #[derive(Clone)]
 pub struct Relay {
     pub(crate) config: Arc<RelayConfig>,
+    /// The connected machines. Lock order: `machines`, then the mesh's tables,
+    /// then the directory's records (see [`crate::mesh`] for the whole
+    /// order). The directory never calls out while it holds its lock.
     pub(crate) machines: Arc<Mutex<HashMap<String, Arc<Machine>>>>,
     generation: Arc<AtomicU64>,
     pub(crate) directory: Arc<Directory>,
@@ -510,6 +574,8 @@ pub struct Relay {
     /// Plans from the Spaces API's entitlements, when that is the source.
     #[cfg(feature = "hosted")]
     pub(crate) plans: Option<crate::plan_source::EntitlementPlans>,
+    /// Accounts being erased, and the requests that hold accounts.
+    pub(crate) erasures: Arc<crate::erasure::Erasures>,
     /// Who reached each machine, and whose access was revoked (tickets).
     pub(crate) grants: Arc<crate::grants::Grants>,
     /// Pairing codes ("add a machine" by link or QR).
@@ -632,7 +698,11 @@ impl Relay {
         }
         // The analytics id / log tag key, before anything can log a tag.
         let ident_path = config.analytics_key_file.clone().or_else(|| {
-            crate::ident::default_path(config.state_file.as_deref(), devices_file.as_deref())
+            crate::ident::default_path(
+                config.state_file.as_deref(),
+                devices_file.as_deref(),
+                config.mesh_file.as_deref(),
+            )
         });
         crate::ident::install(ident_path.as_deref())?;
         let storage = Arc::new(crate::storage::Storage::new(
@@ -736,6 +806,7 @@ impl Relay {
             org,
             #[cfg(feature = "hosted")]
             plans,
+            erasures: Arc::default(),
             grants: Arc::new(grants),
             pairing: Arc::new(pairing),
             spaces: Arc::new(spaces),
@@ -804,6 +875,12 @@ impl Relay {
             } else {
                 Router::new()
             })
+            // Every route above; `proxy` has its own scope. Outside one no
+            // account credential is good.
+            .route_layer(axum::middleware::from_fn_with_state(
+                self.clone(),
+                erasure_scope,
+            ))
             .fallback(proxy)
             .layer(axum::middleware::from_fn_with_state(self.clone(), cors))
             .layer(axum::middleware::from_fn_with_state(
@@ -828,7 +905,7 @@ impl Relay {
     }
 
     /// The mesh coordinator (registry, connections, counters).
-    pub fn mesh(&self) -> &crate::mesh::MeshState {
+    pub fn mesh(&self) -> &Arc<crate::mesh::MeshState> {
         &self.mesh
     }
 
@@ -897,7 +974,7 @@ impl Relay {
     /// including the owner, keeps their sessions (CUA-1416, CUA-1417).
     pub(crate) fn reauthorize(&self, machines: Option<&[String]>) {
         use crate::grants::rank;
-        let at = crate::grants::now_ms();
+        let at = self.grants.revoke_stamp();
         let ids = match machines {
             Some(ids) => ids.to_vec(),
             None => {
@@ -946,6 +1023,7 @@ impl Relay {
                     email: c.email,
                     name: c.name,
                     auth_time: None,
+                    issued_at: None,
                     mfa: false,
                     azp: None,
                     orgs: Vec::new(),
@@ -959,7 +1037,14 @@ impl Relay {
 
     /// Revokes account user `user` on machine `id` (it had role rank
     /// `before`, now `now`): cuts its streams and refuses its older tickets.
-    pub(crate) fn revoke_user(&self, id: &str, user: &str, before: u8, now: Option<u8>, at: u64) {
+    pub(crate) fn revoke_user(
+        &self,
+        id: &str,
+        user: &str,
+        before: u8,
+        now: Option<u8>,
+        at: crate::grants::Stamp,
+    ) {
         self.grants.revoke(id, user, before, now, at);
         if let Some(m) = self.machine(id) {
             m.cut_user(user);
@@ -979,7 +1064,7 @@ impl Relay {
     }
 
     pub(crate) fn cut_account(&self, account: &str, machines: Option<&[String]>) {
-        let at = crate::grants::now_ms();
+        let at = self.grants.revoke_stamp();
         let ids = match machines {
             Some(ids) => ids.to_vec(),
             None => self.grants.machines(),
@@ -1022,8 +1107,9 @@ impl Relay {
         if ticket.user.is_empty() {
             return true;
         }
-        // An account deleted since the ticket was minted (CUA-1950).
-        if self.grants.erased_since(&ticket.user, ticket.issued) {
+        // An account deleted since the ticket was minted, or being deleted
+        // (CUA-1950).
+        if self.admit_ticket(ticket).is_err() {
             return false;
         }
         let (seen, mark) = self.grants.lookup(id, &ticket.user);
@@ -1035,7 +1121,7 @@ impl Relay {
             .map(|(role, _)| rank(role));
         if now.is_none_or(|n| n < s.role) {
             // A change the relay hasn't acted on yet: act on it now.
-            self.revoke_user(id, &ticket.user, s.role, now, crate::grants::now_ms());
+            self.revoke_user(id, &ticket.user, s.role, now, self.grants.revoke_stamp());
             return false;
         }
         crate::grants::ticket_allowed(ticket, Some(&s), mark, now)
@@ -1103,12 +1189,216 @@ impl Relay {
         None
     }
 
-    /// Drops machine `id` and cuts its clients.
-    pub(crate) fn drop_machine(&self, id: &str) {
-        if let Some(m) = self.machines.lock().expect("machines").remove(id) {
+    /// Whether `id` may join with `credential`, given the connected
+    /// `machines`. The answer holds only while the caller keeps that lock:
+    /// whoever revokes a credential changes the directory first and then
+    /// drops the session under the same lock, so a join either sees the
+    /// change here or is dropped by it.
+    fn check_join(
+        &self,
+        machines: &HashMap<String, Arc<Machine>>,
+        id: &str,
+        credential: &JoinCredential,
+    ) -> Result<(), JoinRefusal> {
+        // The request that presented the token is over once the socket is
+        // upgraded, so an erasure does not end it.
+        if let Registrant::Account(owner) = &credential.registrant {
+            if self.erasures.is_erasing(owner) {
+                return Err(JoinRefusal::new(
+                    StatusCode::UNAUTHORIZED,
+                    crate::erasure::ERASED,
+                ));
+            }
+        }
+        let record = self.directory.get(id);
+        match (&credential.registrant, record) {
+            (Registrant::Static(_), Some(_)) => {
+                return Err(JoinRefusal::new(
+                    StatusCode::CONFLICT,
+                    "computer id is registered to an account",
+                ));
+            }
+            (Registrant::Static(_), None) => {}
+            (Registrant::Account(owner), Some(record))
+                if record.owner.id == *owner
+                    && credential.token_sha256.as_ref() == Some(&record.token_sha256) =>
+            {
+                if self.directory.is_detached(&record) {
+                    return Err(JoinRefusal::new(
+                        StatusCode::FORBIDDEN,
+                        crate::api::DETACHED_MESSAGE,
+                    ));
+                }
+            }
+            // Removed, rotated or registered again since it was presented.
+            (Registrant::Account(_), _) => {
+                return Err(JoinRefusal::new(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid relay token",
+                ));
+            }
+        }
+        // The mesh matters to a static token only: an id with a record is
+        // never a static machine's there.
+        let static_name = matches!(credential.registrant, Registrant::Static(_))
+            .then(|| self.registrant_name(&credential.registrant));
+        if machines
+            .get(id)
+            .is_some_and(|m| m.registrant != credential.registrant)
+            || static_name
+                .as_deref()
+                .is_some_and(|name| self.mesh.claimed_by_other(self, id, name))
+        {
+            return Err(JoinRefusal::new(
+                StatusCode::CONFLICT,
+                "computer id registered with another token",
+            ));
+        }
+        if let Some(name) = static_name {
+            // Every computer the token has connected, by tunnel or mesh,
+            // counts once. A session under `id` is this registrant's own
+            // (checked above) and the join replaces it, so it does not count.
+            let mut ids = self.mesh.connected_ids(&name);
+            ids.extend(
+                machines
+                    .values()
+                    .filter(|m| m.registrant == credential.registrant)
+                    .map(|m| m.id.clone()),
+            );
+            ids.remove(id);
+            if ids.len() >= self.config.max_machines_per_token {
+                return Err(JoinRefusal::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "computer limit for this token reached",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Holds `who`, the [`Machine::recent_client`] a stream without an account
+    /// is metered as, until it is. `None` when they are being erased, or were
+    /// since `machine` named them.
+    fn hold_recent_client(&self, machine: &Machine, who: &Identity) -> Option<SyncHold<'_>> {
+        let hold = self.erasures.try_hold_sync(&[&who.account, &who.user])?;
+        machine
+            .clients
+            .lock()
+            .expect("clients")
+            .contains_key(&who.user)
+            .then_some(hold)
+    }
+
+    /// How the mesh registry names `registrant`. A static token goes by a
+    /// keyed tag, not its place in the configuration: the registry outlives
+    /// the process, and the next one may be given other tokens.
+    pub(crate) fn registrant_name(&self, registrant: &Registrant) -> String {
+        match registrant {
+            Registrant::Static(index) => static_registrant(&self.config.tokens[*index]),
+            Registrant::Account(owner) => account_registrant(owner),
+        }
+    }
+
+    /// Whether `name` is the registrant name of a static token this relay
+    /// accepts.
+    pub(crate) fn is_static_registrant(&self, name: &str) -> bool {
+        self.config
+            .tokens
+            .iter()
+            .any(|token| static_registrant(token) == name)
+    }
+
+    /// Whether machine `id` is connected with a static relay token, by tunnel
+    /// or mesh.
+    pub(crate) fn static_connected(&self, id: &str) -> bool {
+        self.machine(id)
+            .is_some_and(|m| matches!(m.registrant, Registrant::Static(_)))
+            || self.mesh.static_connected(id)
+    }
+
+    /// Registers `id` in the directory ([`Directory::register`]) unless it is
+    /// connected with a static relay token. Both are decided under the
+    /// `machines` lock, as a join is, so an id never ends up registered to an
+    /// account and held by a static session. A new token ends the sessions of
+    /// the one it replaces.
+    pub(crate) async fn register_machine(
+        &self,
+        who: &Identity,
+        id: &str,
+        name: Option<&str>,
+        allow: Option<&[String]>,
+        confirmed: bool,
+    ) -> Result<(MachineRecord, String), DirectoryError> {
+        let pending = {
+            let machines = self.machines.lock().expect("machines");
+            if machines
+                .get(id)
+                .is_some_and(|m| matches!(m.registrant, Registrant::Static(_)))
+                || self.mesh.static_connected(id)
+            {
+                return Err(DirectoryError::Conflict(
+                    "computer id is connected with a relay token".into(),
+                ));
+            }
+            self.directory
+                .begin_register(who, id, name, allow, confirmed)?
+        };
+        let registered = self.directory.finish_register(pending).await?;
+        self.drop_machine(id);
+        self.mesh.forget_static(self, id);
+        Ok(registered)
+    }
+
+    /// Whether `account` may run machine `id` with the machine token hashed
+    /// `token_sha256`: it owns the record, the token is the current one, and
+    /// the machine is not a detached Space.
+    pub(crate) fn machine_token_stands(
+        &self,
+        id: &str,
+        account: &str,
+        token_sha256: Option<&str>,
+    ) -> bool {
+        self.directory.get(id).is_some_and(|r| {
+            r.owner.id == account
+                && token_sha256 == Some(r.token_sha256.as_str())
+                && !self.directory.is_detached(&r)
+        })
+    }
+
+    /// Ends the sessions of machine `id`, by tunnel or mesh, whose machine
+    /// token no longer stands ([`Self::machine_token_stands`]), and cuts
+    /// their clients. Call it after the directory changed: a join in progress
+    /// then either sees the change or is dropped here. Whoever took the id
+    /// since (a static token, another account, or the same one with a new
+    /// token) keeps its session. Returns the mesh nodes forgotten.
+    pub(crate) fn drop_machine(&self, id: &str) -> usize {
+        let tunnel = {
+            let mut machines = self.machines.lock().expect("machines");
+            let revoked = machines.get(id).is_some_and(|m| match &m.registrant {
+                Registrant::Static(_) => false,
+                Registrant::Account(owner) => {
+                    !self.machine_token_stands(id, owner, m.token_sha256.as_deref())
+                }
+            });
+            if revoked {
+                machines.remove(id)
+            } else {
+                None
+            }
+        };
+        if let Some(m) = tunnel {
             m.cut_clients();
             m.abort.abort();
         }
+        self.mesh.drop_machine(self, id)
+    }
+
+    /// Ends the mesh connections of `account`'s revoked (or replaced)
+    /// devices. Call it after the device store changed.
+    pub(crate) fn drop_revoked_devices(&self, account: &str) {
+        self.mesh.drop_devices(account, |id| {
+            self.devices.get(id).is_none_or(|d| d.revoked_at.is_some())
+        });
     }
 
     /// Connected machine ids.
@@ -1729,23 +2019,29 @@ async fn machine_connect_inner(
     if relay.is_draining() {
         return draining_response();
     }
-    let registrant = if let Some(index) = relay.token_index(&headers) {
+    let credential = if let Some(index) = relay.token_index(&headers) {
         if relay.directory.get(&id).is_some() {
             return text(
                 StatusCode::CONFLICT,
                 "computer id is registered to an account",
             );
         }
-        Registrant::Static(index)
+        JoinCredential {
+            registrant: Registrant::Static(index),
+            token_sha256: None,
+        }
     } else {
         let record = bearer(&headers, header::AUTHORIZATION.as_str())
             .filter(|t| t.starts_with(MACHINE_TOKEN_PREFIX))
-            .and_then(|t| relay.directory.machine_for_token(t));
+            .and_then(|t| relay.machine_for_token(t));
         match record {
             Some(record) if record.id == id && relay.directory.is_detached(&record) => {
                 return text(StatusCode::FORBIDDEN, crate::api::DETACHED_MESSAGE)
             }
-            Some(record) if record.id == id => Registrant::Account(record.owner.id),
+            Some(record) if record.id == id => JoinCredential {
+                registrant: Registrant::Account(record.owner.id),
+                token_sha256: Some(record.token_sha256),
+            },
             Some(_) => {
                 return text(
                     StatusCode::FORBIDDEN,
@@ -1799,30 +2095,16 @@ async fn machine_connect_inner(
         .get(PHONE_SUPPORT_HEADER)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.trim() == "1");
-    {
+    // Refuses what is already known to fail, with an HTTP status. The join is
+    // settled after the upgrade.
+    let checked = {
         let machines = relay.machines.lock().expect("machines");
-        if let Registrant::Static(_) = registrant {
-            let same_token = machines
-                .values()
-                .filter(|m| m.registrant == registrant && m.id != id)
-                .count();
-            if same_token >= relay.config.max_machines_per_token {
-                return text(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "computer limit for this token reached",
-                );
-            }
-        }
-        if let Some(existing) = machines.get(&id) {
-            if existing.registrant != registrant {
-                return text(
-                    StatusCode::CONFLICT,
-                    "computer id registered with another token",
-                );
-            }
-        }
+        relay.check_join(&machines, &id, &credential)
+    };
+    if let Err(refusal) = checked {
+        return text(refusal.status, refusal.message);
     }
-    let owner = match &registrant {
+    let owner = match &credential.registrant {
         Registrant::Account(owner) => Some(owner.clone()),
         Registrant::Static(_) => None,
     };
@@ -1833,63 +2115,60 @@ async fn machine_connect_inner(
     let mut response = upgrade
         .max_message_size(64 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
-            let (inbound_tx, mut inbound_rx) = mpsc::channel(64);
-            let (handle, driver) = mux::spawn(
-                WsIo::new(socket),
-                yamux::Mode::Client,
-                inbound_tx,
-                relay.config.machine_max_streams,
-                relay.config.machine_window_bytes,
-            );
-            let generation = relay.generation.fetch_add(1, Ordering::SeqCst);
-            let machine = Arc::new(Machine {
-                id: id.clone(),
-                registrant,
-                version,
-                phone_support,
-                connected_at: SystemTime::now(),
-                generation,
-                handle,
-                counters: Arc::default(),
-                active: AtomicU32::new(0),
-                last_heartbeat: Mutex::new(Instant::now()),
-                abort: driver.abort_handle(),
-                clients_cut: Mutex::default(),
-                user_cuts: Mutex::default(),
-                clients: Mutex::default(),
-            });
-            // The limit was checked before the upgrade, and joins that arrive together all
-            // pass it. Settle it here, under the same lock as the insert: a join that would
-            // put its token past the limit is dropped (it retries), so the sessions already
-            // in keep their places. Counting by arrival here, not by `generation`, keeps a
-            // join that upgraded earlier but arrives later from pushing the count past it.
-            let (replaced, over_limit) = {
+            // Joins, registrations, removals and a drain can all happen while
+            // the upgrade completes, so the join is checked again under the
+            // same lock as the insert. A refused one leaves the sessions
+            // already in untouched.
+            let joined = {
                 let mut machines = relay.machines.lock().expect("machines");
-                // The drain began after the check above: do not take a tunnel
-                // the drain would not see (it closes what is registered).
-                if relay.is_draining() {
-                    drop(machines);
-                    driver.abort();
+                // The drain closes what is registered: it would not see a
+                // tunnel that joins after it.
+                let checked = if relay.is_draining() {
+                    Err(JoinRefusal::DRAINING)
+                } else {
+                    relay.check_join(&machines, &id, &credential)
+                };
+                match checked {
+                    Err(refusal) => Err((refusal, socket)),
+                    Ok(()) => {
+                        let (inbound_tx, inbound_rx) = mpsc::channel(64);
+                        let (handle, driver) = mux::spawn(
+                            WsIo::new(socket),
+                            yamux::Mode::Client,
+                            inbound_tx,
+                            relay.config.machine_max_streams,
+                            relay.config.machine_window_bytes,
+                        );
+                        let machine = Arc::new(Machine {
+                            id: id.clone(),
+                            registrant: credential.registrant,
+                            token_sha256: credential.token_sha256,
+                            version,
+                            phone_support,
+                            connected_at: SystemTime::now(),
+                            generation: relay.generation.fetch_add(1, Ordering::SeqCst),
+                            handle,
+                            counters: Arc::default(),
+                            active: AtomicU32::new(0),
+                            last_heartbeat: Mutex::new(Instant::now()),
+                            abort: driver.abort_handle(),
+                            clients_cut: Mutex::default(),
+                            user_cuts: Mutex::default(),
+                            clients: Mutex::default(),
+                        });
+                        let replaced = machines.insert(id.clone(), machine.clone());
+                        Ok((machine, driver, inbound_rx, replaced))
+                    }
+                }
+            };
+            let (machine, driver, mut inbound_rx, replaced) = match joined {
+                Ok(joined) => joined,
+                Err((refusal, socket)) => {
+                    tracing::info!(machine = %id, reason = refusal.message, "machine refused after the upgrade");
+                    refusal.close(socket).await;
                     return;
                 }
-                let over_limit = matches!(machine.registrant, Registrant::Static(_))
-                    && machines
-                        .values()
-                        .filter(|m| m.registrant == machine.registrant && m.id != id)
-                        .count()
-                        >= relay.config.max_machines_per_token;
-                let replaced = if over_limit {
-                    None
-                } else {
-                    machines.insert(id.clone(), machine.clone())
-                };
-                (replaced, over_limit)
             };
-            if over_limit {
-                tracing::info!(machine = %id, "computer limit for this token reached");
-                driver.abort();
-                return;
-            }
             if let Some(old) = replaced {
                 // Both versions and the old session's age: two installs that
                 // share one computer id (and replace each other every few
@@ -1938,7 +2217,10 @@ async fn machine_connect_inner(
             watchdog.abort();
             machine.cut_clients();
             let mut machines = relay.machines.lock().expect("machines");
-            if machines.get(&id).is_some_and(|m| m.generation == generation) {
+            if machines
+                .get(&id)
+                .is_some_and(|m| m.generation == machine.generation)
+            {
                 machines.remove(&id);
             }
             tracing::info!(machine = %id, "machine disconnected");
@@ -2322,6 +2604,50 @@ pub(crate) async fn security_headers(request: Request, next: axum::middleware::N
         }
     }
     response
+}
+
+async fn erasure_scope(
+    State(relay): State<Relay>,
+    request: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    in_erasure_scope(&relay, request, |request| next.run(request)).await
+}
+
+/// Runs `handle`, which may hold the accounts it acts for or on, and answers
+/// for it when one of them is erased meanwhile ([`crate::erasure`]).
+async fn in_erasure_scope<F>(
+    relay: &Relay,
+    request: Request,
+    handle: impl FnOnce(Request) -> F,
+) -> Response
+where
+    F: std::future::Future<Output = Response>,
+{
+    let json = is_json_api_path(request.uri().path());
+    let mut asked = HeaderMap::new();
+    if let Some(v) = request.headers().get(header::CONTENT_TYPE) {
+        asked.insert(header::CONTENT_TYPE, v.clone());
+    }
+    let (status, code, message) = match relay.erasures.run(handle(request)).await {
+        Ok(response) => return response,
+        Err(crate::erasure::Holds::Caller) => (
+            StatusCode::UNAUTHORIZED,
+            GrpcCode::Unauthenticated,
+            crate::erasure::ERASED,
+        ),
+        // The caller's own sign-in is fine: only the computer is gone.
+        Err(crate::erasure::Holds::Owner) => (
+            StatusCode::NOT_FOUND,
+            GrpcCode::NotFound,
+            "no such computer",
+        ),
+    };
+    if json {
+        crate::api::error(status, message)
+    } else {
+        refuse(&asked, status, code, message)
+    }
 }
 
 fn is_json_api_path(path: &str) -> bool {
@@ -2774,8 +3100,8 @@ pub(crate) struct Authorized {
     /// The account a machine-minted ticket was issued to, when the request
     /// carries one instead: its streams are cut with that account's.
     pub(crate) ticket_user: Option<String>,
-    /// When the request was authorized (ms).
-    pub(crate) at: u64,
+    /// When the request was authorized.
+    pub(crate) at: crate::grants::Stamp,
 }
 
 /// A machine nobody owns or shares, standing in for an id that does not exist
@@ -2801,7 +3127,7 @@ async fn authorize_account_client(
 ) -> Result<Authorized, Response> {
     // Taken before the role is computed: a revoke racing this request
     // counts as later (see `Grants::record`).
-    let authorized_at = crate::grants::now_ms();
+    let authorized_at = relay.grants.authorize_stamp();
     let headers = request.headers();
     let record = match relay.directory.get(id) {
         Some(record) => Some(record),
@@ -2811,7 +3137,7 @@ async fn authorize_account_client(
         None if relay.config.push.is_some() => Some(absent_machine(id)),
         None => None,
     };
-    let Some(record) = record else {
+    let Some(mut record) = record else {
         return Err(refuse(
             headers,
             StatusCode::BAD_GATEWAY,
@@ -2824,16 +3150,19 @@ async fn authorize_account_client(
         // A signed-in browser on a private share origin: the relay verified
         // its cookie already (machine, share and host bound).
         _ if share_session.is_some() => share_session.clone(),
-        (Some(token), Some(oidc)) => match oidc.validate(token).await {
+        (Some(token), Some(oidc)) => match relay.account_for_token(oidc, token).await {
             Ok(identity) => Some(identity),
+            // A ticket next to the token does not stand in for it when its
+            // account was erased.
             Err(e)
-                if !has_forwardable_credential(
-                    relay.config.push.is_some(),
-                    request.method(),
-                    request.uri(),
-                    headers,
-                    forwarded,
-                ) =>
+                if e.reason == Reason::AccountErased
+                    || !has_forwardable_credential(
+                        relay.config.push.is_some(),
+                        request.method(),
+                        request.uri(),
+                        headers,
+                        forwarded,
+                    ) =>
             {
                 auth_log::rejected(headers, Route::Proxy, e.reason, Some(&e.facts));
                 return Err(refuse(
@@ -2847,6 +3176,49 @@ async fn authorize_account_client(
         },
         _ => None,
     };
+    // Nobody registered it, or its owner's account is being erased, or was
+    // since the lookup: the same answers for each. An erasure removes the
+    // record before it disconnects the computer, so one without a record may
+    // still be connected.
+    let absent = record.owner.id.is_empty() || !relay.hold_owner(&record);
+    if absent {
+        if relay.config.push.is_none() {
+            return Err(refuse(
+                headers,
+                StatusCode::BAD_GATEWAY,
+                GrpcCode::Unavailable,
+                format!("computer {id:?} is not registered"),
+            ));
+        }
+        // A thread call is refused as on a computer that is not shared with
+        // the caller and does not provide the Space, even when the Space's
+        // record still names this one: nothing is granted or written here.
+        if let Some(who) = &identity {
+            return Err(match thread_grant(relay, id, forwarded, headers, who) {
+                ThreadGrant::NotAsked => refuse(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    GrpcCode::PermissionDenied,
+                    "this computer is not shared with your account",
+                ),
+                ThreadGrant::Refused(message) => refuse_as(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    GrpcCode::PermissionDenied,
+                    message,
+                    Some(THREAD_GRANT_REFUSED),
+                ),
+                ThreadGrant::Granted { space, .. } => refuse_as(
+                    headers,
+                    StatusCode::FORBIDDEN,
+                    GrpcCode::PermissionDenied,
+                    format!("relay:{space} is not a Space this computer provides"),
+                    Some(THREAD_GRANT_REFUSED),
+                ),
+            });
+        }
+        record = absent_machine(id);
+    }
     if !record.sharing && !is_health {
         return Err(refuse(
             headers,
@@ -3115,6 +3487,7 @@ async fn authorize_account_client(
                 dcls: phone_device
                     .as_ref()
                     .map(|_| crate::phone::CLASS_MOBILE.to_owned()),
+                auth_time: who.auth_time,
             };
             Some(relay.key.sign(&claims))
         }
@@ -3187,6 +3560,11 @@ async fn authorize_account_client(
             ));
         }
     };
+    // A ticket gets this far for an absent computer too. It may still be
+    // connected, but nothing is forwarded to it any more.
+    if absent {
+        return Err(refuse_offline(headers, id));
+    }
     let headers = request.headers_mut();
     // A viewer's own ticket is the credential of a call that carries no
     // account (the relay checked it above); the machine validates it, so it
@@ -3288,7 +3666,8 @@ fn thread_grant(
             "relay:{space} is not shared with your account, so its thread is not either"
         ))
     };
-    let Some(record) = relay.directory.get(space) else {
+    // The Space's owner need not be the computer's: theirs is held too.
+    let Some(record) = relay.machine_record(space) else {
         return not_shared();
     };
     if record.host.as_deref() != Some(host) {
@@ -3314,8 +3693,11 @@ fn thread_grant(
     }
 }
 
-async fn proxy(state: State<Relay>, request: Request) -> Response {
-    let mut response = proxy_inner(state, request).await;
+async fn proxy(State(relay): State<Relay>, request: Request) -> Response {
+    let mut response = in_erasure_scope(&relay, request, |request| {
+        proxy_inner(State(relay.clone()), request)
+    })
+    .await;
     response
         .extensions_mut()
         .insert(crate::conn_metrics::Kind::Client);
@@ -3474,7 +3856,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
                 for name in CLIENT_CREDENTIAL_HEADERS {
                     headers.remove(*name);
                 }
-                let record = relay.directory.get(&id);
+                let record = relay.machine_record(&id);
                 if !edge && !record.is_some_and(|r| r.sharing) {
                     return refuse(
                         request.headers(),
@@ -3565,7 +3947,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     let mut identity = None;
     let mut phone_call = false;
     let mut ticket_user = None;
-    let mut authorized_at = 0;
+    let mut authorized_at = crate::grants::Stamp::default();
     let mut grace = false;
     if public_share {
         // Anonymous by design: no identity, no assertion.
@@ -3695,13 +4077,17 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     // a header the client turns into an upgrade prompt (CUA-1360).
     // A ticketed WebSocket (a viewer's media stream) carries no account:
     // it is metered as the account that last used the machine.
+    let mut metering = None;
     let metered_as = match &identity {
         Some(who) => Some(who.clone()),
         None if account_machine
             && !public_share
             && request.headers().contains_key(header::UPGRADE) =>
         {
-            machine.recent_client()
+            machine.recent_client().filter(|who| {
+                metering = relay.hold_recent_client(&machine, who);
+                metering.is_some()
+            })
         }
         None => None,
     };
@@ -3744,6 +4130,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         Some(who) => relay.meter.enter(who, &id),
         None => None,
     };
+    drop(metering);
     let allowance = metered.as_ref().and_then(|(_, over)| {
         crate::meter::allowance_header(*over, &relay.meter.config().upgrade_url)
     });
@@ -4670,6 +5057,7 @@ mod tests {
         let machine = Machine {
             id: "m1".into(),
             registrant: Registrant::Static(0),
+            token_sha256: None,
             version: "0.0.0".into(),
             phone_support: true,
             connected_at: SystemTime::now(),
@@ -4707,6 +5095,433 @@ mod tests {
         assert!(!bob_phone_3.is_cancelled());
 
         driver.abort();
+    }
+
+    fn idle_machine(id: &str, registrant: Registrant) -> Arc<Machine> {
+        machine_over(tokio::io::duplex(64).0, id, registrant)
+    }
+
+    /// Connects a computer of `owner`, and returns the streams that reach it.
+    fn connect(relay: &Relay, id: &str, owner: &str) -> tokio::sync::mpsc::Receiver<yamux::Stream> {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let (tx, reached) = tokio::sync::mpsc::channel(16);
+        mux::spawn(
+            theirs.compat(),
+            yamux::Mode::Server,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        let machine = machine_over(ours, id, Registrant::Account(owner.into()));
+        relay.machines.lock().unwrap().insert(id.into(), machine);
+        reached
+    }
+
+    fn machine_over(a: tokio::io::DuplexStream, id: &str, registrant: Registrant) -> Arc<Machine> {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (handle, driver) = mux::spawn(
+            a.compat(),
+            yamux::Mode::Client,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        Arc::new(Machine {
+            id: id.into(),
+            registrant,
+            token_sha256: None,
+            version: "0.0.0".into(),
+            phone_support: false,
+            connected_at: SystemTime::now(),
+            generation: 1,
+            handle,
+            counters: Arc::default(),
+            active: AtomicU32::new(0),
+            last_heartbeat: Mutex::new(Instant::now()),
+            abort: driver.abort_handle(),
+            clients_cut: Mutex::default(),
+            user_cuts: Mutex::default(),
+            clients: Mutex::default(),
+        })
+    }
+
+    fn person(user: &str) -> Identity {
+        Identity {
+            user: user.into(),
+            account: user.into(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_without_an_account_is_not_metered_as_an_erased_one() {
+        let relay = relay(None);
+        let machine = idle_machine("machine-0001", Registrant::Account("ada".into()));
+        machine.client_enter(&person("bob"));
+
+        let who = machine.recent_client().unwrap();
+        assert_eq!(who.user, "bob");
+        let hold = relay.hold_recent_client(&machine, &who).unwrap();
+        // The erasure waits until the stream is in the meter.
+        let erasing = relay.begin_erase("bob");
+        {
+            let done = erasing.requests_done();
+            tokio::pin!(done);
+            assert!(futures_util::poll!(done.as_mut()).is_pending());
+            drop(hold);
+            assert!(futures_util::poll!(done.as_mut()).is_ready());
+        }
+        assert!(relay.hold_recent_client(&machine, &who).is_none());
+        // It forgets them on the machine before it ends.
+        machine.clients.lock().unwrap().remove("bob");
+        drop(erasing);
+        assert!(relay.hold_recent_client(&machine, &who).is_none());
+    }
+
+    const COMPUTER: &str = "machine-0001";
+    const SPACE: &str = "space-0001";
+
+    /// Ada's computer, shared with bob when `computer_shared`, provides
+    /// carol's Space, always shared with him. Also returns his token.
+    async fn a_shared_computer(computer_shared: bool) -> (Relay, String) {
+        let issuer = crate::oidc::testing::FakeIssuer::new("https://auth.test/realms/cua");
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Arc::new(cua_push::PushHub::new(
+            cua_push::Registry::open(dir.path().join("push.json")).unwrap(),
+            Arc::new(cua_push::MockProvider::new()),
+        ));
+        let relay = Relay::new(RelayConfig {
+            oidc: Some(Arc::new(OidcValidator::with_jwks(
+                crate::oidc::OidcConfig::new("https://auth.test/realms/cua"),
+                issuer.jwks(),
+            ))),
+            device_enrollment: false,
+            push: Some(crate::push_api::PushConfig::new(hub)),
+            ..RelayConfig::default()
+        });
+        let bob = ["bob".to_owned()];
+        let allow = computer_shared.then_some(&bob[..]);
+        for (owner, id, allow) in [("ada", COMPUTER, allow), ("carol", SPACE, Some(&bob[..]))] {
+            relay
+                .register_machine(&person(owner), id, None, allow, true)
+                .await
+                .unwrap();
+        }
+        relay
+            .directory
+            .set_host(SPACE, Some(COMPUTER))
+            .await
+            .unwrap();
+        (relay, issuer.token("bob", None, "cua-relay", 600))
+    }
+
+    fn ask(path: &str) -> http::request::Builder {
+        axum::http::Request::builder().uri(format!("/m/{COMPUTER}{path}"))
+    }
+
+    /// Bob's call for the thread of carol's Space.
+    fn ask_thread(token: &str) -> http::request::Builder {
+        ask(THREAD_GRANT_PATHS[0])
+            .method("POST")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(THREAD_SPACE_HEADER, SPACE)
+    }
+
+    /// The relay's answer, or `None` when the request reached the computer
+    /// (which never answers).
+    async fn refusal(
+        relay: &Relay,
+        reached: &mut tokio::sync::mpsc::Receiver<yamux::Stream>,
+        request: http::request::Builder,
+    ) -> Option<StatusCode> {
+        use tower::ServiceExt as _;
+        let request = request.body(axum::body::Body::empty()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                stream = reached.recv() => {
+                    assert!(stream.is_some(), "the computer disconnected");
+                    None
+                }
+                answer = relay.router().oneshot(request) => Some(answer.unwrap().status()),
+            }
+        })
+        .await
+        .expect("neither refused nor forwarded")
+    }
+
+    /// An erasure removes a computer's record before it disconnects it.
+    #[tokio::test]
+    async fn a_connected_computer_without_a_record_is_not_reached() {
+        use base64::Engine as _;
+        let claims = serde_json::json!({
+            "s": "viewer", "r": "sess", "p": "bob", "n": "abc",
+            "e": (assertion::now_secs() + 600) * 1000,
+        });
+        let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+        let ticket = format!("/media?ticket=v1.{claims}.c2ln");
+        for (removed, erasing) in [(true, false), (true, true), (false, true)] {
+            let what = format!("removed: {removed}, erasing: {erasing}");
+            // Not shared with bob for the thread call: his role on the
+            // computer would answer it before the Space's does.
+            let (shared, _) = a_shared_computer(true).await;
+            let (relay, bob) = a_shared_computer(false).await;
+            let mut at_shared = connect(&shared, COMPUTER, "ada");
+            let mut at_relay = connect(&relay, COMPUTER, "ada");
+            for path in ["/media?sig=abc", &ticket] {
+                let reached = refusal(&shared, &mut at_shared, ask(path)).await;
+                assert_eq!(reached, None, "{path}");
+            }
+            let reached = refusal(&relay, &mut at_relay, ask_thread(&bob)).await;
+            assert_eq!(reached, None, "thread");
+            let audited = relay.audit_kinds("ada");
+
+            let _erasing = erasing.then(|| (shared.begin_erase("ada"), relay.begin_erase("ada")));
+            if removed {
+                shared.directory.remove(COMPUTER).await.unwrap();
+                relay.directory.remove(COMPUTER).await.unwrap();
+            }
+            for path in ["/media?sig=abc", &ticket] {
+                let refused = refusal(&shared, &mut at_shared, ask(path)).await;
+                assert_eq!(refused, Some(StatusCode::BAD_GATEWAY), "{what}: {path}");
+            }
+            let refused = refusal(&relay, &mut at_relay, ask_thread(&bob)).await;
+            assert_eq!(refused, Some(StatusCode::FORBIDDEN), "{what}: thread");
+            for relay in [&shared, &relay] {
+                assert!(relay.machine(COMPUTER).is_some(), "{what}: disconnected");
+                assert!(relay.audit_kinds("").is_empty(), "{what}: audit log");
+            }
+            assert_eq!(relay.audit_kinds("ada"), audited, "{what}: audit log");
+        }
+    }
+
+    /// A caller cannot find out which computers exist, or are being erased,
+    /// by asking them for a thread.
+    #[tokio::test]
+    async fn a_thread_call_is_refused_alike_whether_the_computer_exists() {
+        use tower::ServiceExt as _;
+        const UNSHARED_COMPUTER: &str = "machine-0002";
+        const UNKNOWN_COMPUTER: &str = "machine-0003";
+        const OTHER_HOST: &str = "machine-0004";
+        const UNSHARED_SPACE: &str = "space-0002";
+        const UNKNOWN_SPACE: &str = "space-0003";
+
+        let (relay, bob) = a_shared_computer(false).await;
+        for (owner, id) in [
+            ("dave", UNSHARED_COMPUTER),
+            ("dave", OTHER_HOST),
+            ("carol", UNSHARED_SPACE),
+        ] {
+            relay
+                .register_machine(&person(owner), id, None, None, true)
+                .await
+                .unwrap();
+        }
+        relay
+            .directory
+            .set_host(UNSHARED_SPACE, Some(OTHER_HOST))
+            .await
+            .unwrap();
+        let mut reached = connect(&relay, COMPUTER, "ada");
+        // The shared Space's thread is reached until the erasure starts.
+        let answer = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(answer, None);
+        let audited = || ["", "ada", "bob", "carol", "dave"].map(|a| relay.audit_kinds(a));
+        let before = audited();
+        let _erasing = relay.begin_erase("ada");
+
+        let ask = |computer: &str, path: &str, grpc: bool, space: Option<&str>| {
+            let mut request = axum::http::Request::builder()
+                .uri(format!("/m/{computer}{path}"))
+                .method("POST")
+                .header(header::AUTHORIZATION, format!("Bearer {bob}"));
+            if grpc {
+                request = request.header(header::CONTENT_TYPE, "application/grpc");
+            }
+            if let Some(space) = space {
+                request = request.header(THREAD_SPACE_HEADER, space);
+            }
+            let answer = relay
+                .router()
+                .oneshot(request.body(axum::body::Body::empty()).unwrap());
+            async {
+                let (head, body) = tokio::time::timeout(Duration::from_secs(10), answer)
+                    .await
+                    .expect("forwarded")
+                    .unwrap()
+                    .into_parts();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                // Every header, `x-cua-relay-error` and the gRPC ones included.
+                (head.status, head.headers, body)
+            }
+        };
+        let thread = THREAD_GRANT_PATHS[0];
+        let not_provided = |space| format!("relay:{space} is not a Space this computer provides");
+        let cases = [
+            (thread, Some(SPACE), not_provided(SPACE)),
+            (thread, Some(UNSHARED_SPACE), not_provided(UNSHARED_SPACE)),
+            (
+                thread,
+                Some(UNKNOWN_SPACE),
+                format!(
+                    "relay:{UNKNOWN_SPACE} is not shared with your account, so its thread is \
+                     not either"
+                ),
+            ),
+            (
+                "/other",
+                Some(SPACE),
+                format!(
+                    "this computer is not shared with your account; relay:{SPACE} being shared \
+                     with you reaches only its thread here, not /other"
+                ),
+            ),
+            (
+                thread,
+                None,
+                "this computer is not shared with your account".to_owned(),
+            ),
+        ];
+        // First with the erased computer's record, then without it.
+        for removed in [false, true] {
+            if removed {
+                relay.directory.remove(COMPUTER).await.unwrap();
+            }
+            for (path, space, message) in &cases {
+                for grpc in [false, true] {
+                    let what = format!("removed: {removed}, {path}, {space:?}, grpc: {grpc}");
+                    let unshared = ask(UNSHARED_COMPUTER, path, grpc, *space).await;
+                    if grpc {
+                        assert_eq!(unshared.0, StatusCode::OK, "{what}");
+                        assert_eq!(unshared.1["grpc-status"], "7", "{what}");
+                    } else {
+                        assert_eq!(unshared.0, StatusCode::FORBIDDEN, "{what}");
+                        assert_eq!(unshared.2, message.as_bytes(), "{what}");
+                    }
+                    let unknown = ask(UNKNOWN_COMPUTER, path, grpc, *space).await;
+                    assert_eq!(unknown, unshared, "{what}: unknown");
+                    let erasing = ask(COMPUTER, path, grpc, *space).await;
+                    assert_eq!(erasing, unshared, "{what}: erasing");
+                }
+            }
+        }
+        assert!(reached.try_recv().is_err(), "forwarded");
+        assert_eq!(audited(), before, "audit log");
+        assert!(relay.grants.machines().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_space_whose_owner_is_erased_grants_no_thread() {
+        let (relay, bob) = a_shared_computer(false).await;
+        let mut reached = connect(&relay, COMPUTER, "ada");
+        let refused = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(refused, None);
+        let erasing = relay.begin_erase("carol");
+        let refused = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(refused, Some(StatusCode::FORBIDDEN));
+        // An erasure that gave up lets go of the Space.
+        drop(erasing);
+        let refused = refusal(&relay, &mut reached, ask_thread(&bob)).await;
+        assert_eq!(refused, None);
+    }
+
+    /// The upgrade outlives the request that presented the machine token.
+    #[tokio::test]
+    async fn a_computer_does_not_join_while_its_owner_is_erased() {
+        let relay = relay(None);
+        let id = "machine-0001";
+        let (_, token) = relay
+            .register_machine(&person("ada"), id, None, None, true)
+            .await
+            .unwrap();
+        let credential = JoinCredential {
+            registrant: Registrant::Account("ada".into()),
+            token_sha256: Some(crate::directory::hash_token(&token)),
+        };
+        let join = || {
+            let machines = relay.machines.lock().unwrap();
+            relay
+                .check_join(&machines, id, &credential)
+                .map_err(|r| (r.status, r.message))
+        };
+        assert_eq!(join(), Ok(()));
+        let erasing = relay.begin_erase("ada");
+        let refused = (StatusCode::UNAUTHORIZED, crate::erasure::ERASED);
+        assert_eq!(join(), Err(refused));
+        drop(erasing);
+        assert_eq!(join(), Ok(()));
+    }
+
+    /// A static join that lands after the registration route's early check:
+    /// the registration itself must refuse, and leave no record.
+    #[tokio::test]
+    async fn an_account_cannot_register_an_id_a_static_token_just_joined() {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        let relay = relay(None);
+        let id = "machine-0001";
+        let (a, _b) = tokio::io::duplex(64);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (handle, driver) = mux::spawn(
+            a.compat(),
+            yamux::Mode::Client,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        relay.machines.lock().unwrap().insert(
+            id.into(),
+            Arc::new(Machine {
+                id: id.into(),
+                registrant: Registrant::Static(0),
+                token_sha256: None,
+                version: "0.0.0".into(),
+                phone_support: false,
+                connected_at: SystemTime::now(),
+                generation: 1,
+                handle,
+                counters: Arc::default(),
+                active: AtomicU32::new(0),
+                last_heartbeat: Mutex::new(Instant::now()),
+                abort: driver.abort_handle(),
+                clients_cut: Mutex::default(),
+                user_cuts: Mutex::default(),
+                clients: Mutex::default(),
+            }),
+        );
+        let ada = Identity {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        };
+        let refused = relay.register_machine(&ada, id, None, None, true).await;
+        assert!(
+            matches!(refused, Err(DirectoryError::Conflict(_))),
+            "{refused:?}"
+        );
+        assert!(relay.directory.get(id).is_none());
+        relay.drop_machine(id);
+        assert_eq!(relay.machine_ids(), [id], "not an account's to drop");
+
+        relay.machines.lock().unwrap().remove(id);
+        relay
+            .register_machine(&ada, id, None, None, true)
+            .await
+            .unwrap();
+        assert!(relay.directory.get(id).is_some());
     }
 
     #[test]

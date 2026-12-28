@@ -5,11 +5,60 @@
 //! or window pixels is not one it can act on.
 
 use crate::element_token::{
-    current_snapshots_json, current_snapshots_phrase, format_snapshot_id, refusal, token_for,
+    current_snapshots_json, current_snapshots_phrase, format_snapshot_id, token_for,
     CurrentSnapshot, SESSION_SCOPED_SNAPSHOTS, STALE_TOKEN_ERROR,
 };
 use crate::protocol::ToolResult;
 use serde_json::{json, Value};
+
+/// A call named a read, or pixels of one, that it can't act on. Only the store
+/// makes one, so what it says is always what the store saw.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[error("{message}")]
+pub struct ObservationRefusal {
+    message: String,
+    structured: Value,
+}
+
+impl ObservationRefusal {
+    /// The published code.
+    pub fn code(&self) -> &str {
+        let code = self.structured["code"].as_str();
+        code.or_else(|| self.structured["refusal"]["code"].as_str())
+            .unwrap_or_default()
+    }
+
+    /// A capture that can't admit the action that names it.
+    pub(crate) fn capture(code: &str, message: String, hint: Option<&str>) -> Self {
+        let mut refusal = Self::token(code, message);
+        refusal.structured["code"] = json!(code);
+        refusal.structured["effect"] = json!("refused");
+        if let Some(hint) = hint {
+            refusal.structured["hint"] = json!(hint);
+        }
+        refusal
+    }
+
+    pub(crate) fn because(mut self, reason: &str) -> Self {
+        self.structured["reason"] = json!(reason);
+        self
+    }
+
+    fn token(code: &str, message: String) -> Self {
+        let structured =
+            json!({"status": "refused", "refusal": {"code": code, "message": message}});
+        Self {
+            message,
+            structured,
+        }
+    }
+}
+
+impl From<ObservationRefusal> for ToolResult {
+    fn from(refusal: ObservationRefusal) -> Self {
+        ToolResult::error(refusal.message).with_structured(refusal.structured)
+    }
+}
 
 /// A read whose rows are current, as a refusal names it.
 #[derive(Clone, Copy, Debug)]
@@ -55,7 +104,7 @@ pub(super) fn screenshot_context(
     pid: i32,
     window_id: Option<u64>,
     why: &MissingFrame,
-) -> ToolResult {
+) -> ObservationRefusal {
     let read = window_id.map_or_else(
         || "get_window_state(pid, window_id)".to_owned(),
         |window_id| format!("get_window_state(pid:{pid}, window_id:{window_id})"),
@@ -119,10 +168,13 @@ pub(super) fn screenshot_context(
     ) {
         structured["hint"] = json!(SESSION_SCOPED_SNAPSHOTS);
     }
-    ToolResult::error(message).with_structured(structured)
+    ObservationRefusal {
+        message,
+        structured,
+    }
 }
 
-pub(super) fn stale_token(pid: i32, current: &[CurrentSnapshot]) -> ToolResult {
+pub(super) fn stale_token(pid: i32, current: &[CurrentSnapshot]) -> ObservationRefusal {
     let message = if current.is_empty() {
         format!(
             "{STALE_TOKEN_ERROR}; pid {pid} has no current snapshot in this session. \
@@ -134,11 +186,9 @@ pub(super) fn stale_token(pid: i32, current: &[CurrentSnapshot]) -> ToolResult {
             current_snapshots_phrase(pid, current)
         )
     };
-    ToolResult::error(message.clone()).with_structured(json!({
-        "status": "refused",
-        "refusal": { "code": "stale_element_token", "message": message },
-        "current_snapshots": current_snapshots_json(current),
-    }))
+    let mut refusal = ObservationRefusal::token("stale_element_token", message);
+    refusal.structured["current_snapshots"] = current_snapshots_json(current);
+    refusal
 }
 
 /// Why a bare row number did not resolve to exactly one read.
@@ -157,7 +207,12 @@ pub(super) enum RowMiss {
 }
 
 /// The refusal for a bare row number that cannot name exactly one read.
-pub(super) fn bare_row(pid: i32, row: usize, current: &[Current], miss: RowMiss) -> ToolResult {
+pub(super) fn bare_row(
+    pid: i32,
+    row: usize,
+    current: &[Current],
+    miss: RowMiss,
+) -> ObservationRefusal {
     let (reason, read, message) = match miss {
         RowMiss::Reread(read) => {
             let token = token_for(read.id, row);
@@ -225,18 +280,21 @@ pub(super) fn bare_row(pid: i32, row: usize, current: &[Current], miss: RowMiss)
     if let Some(read) = read {
         structured["current_snapshot"] = format_snapshot_id(read.id).into();
     }
-    ToolResult::error(message).with_structured(structured)
+    ObservationRefusal {
+        message,
+        structured,
+    }
 }
 
 /// An `element_token` that is neither `<snapshot_id>:<row>` nor a row number.
-pub(super) fn malformed_token(value: &Value, current: &[Current]) -> ToolResult {
+pub(super) fn malformed_token(value: &Value, current: &[Current]) -> ObservationRefusal {
     let example = current
         .last()
         .map_or_else(|| "s0000002a:11".to_owned(), |read| token_for(read.id, 11));
     let snapshot_id = example.split(':').next().unwrap_or_default();
     let kind = match value {
         Value::String(token) => {
-            return refusal(
+            return ObservationRefusal::token(
                 "invalid_element_token",
                 format!(
                     "element_token \"{token}\" has invalid format: use <snapshot_id>:<row>, e.g. \
@@ -249,7 +307,7 @@ pub(super) fn malformed_token(value: &Value, current: &[Current]) -> ToolResult 
         Value::Array(_) => "an array",
         _ => "an object",
     };
-    refusal(
+    ObservationRefusal::token(
         "invalid_element_token",
         format!(
             "element_token must be a string, not {kind} ({value}): pass it exactly as \
@@ -259,13 +317,13 @@ pub(super) fn malformed_token(value: &Value, current: &[Current]) -> ToolResult 
     )
 }
 
-pub(super) fn row_out_of_range(id: u32, row: usize, len: usize) -> ToolResult {
+pub(super) fn row_out_of_range(id: u32, row: usize, len: usize) -> ObservationRefusal {
     let snapshot_id = format_snapshot_id(id);
     let rows = match len {
         0 => "no rows".to_owned(),
         n => format!("rows [0] to [{}] only", n - 1),
     };
-    refusal(
+    ObservationRefusal::token(
         "invalid_element_token",
         format!(
             "element_token {snapshot_id}:{row} is out of range: snapshot {snapshot_id} has \
@@ -277,8 +335,8 @@ pub(super) fn row_out_of_range(id: u32, row: usize, len: usize) -> ToolResult {
     )
 }
 
-pub(super) fn other_window(token: &str, owner: u64, window_id: u64) -> ToolResult {
-    refusal(
+pub(super) fn other_window(token: &str, owner: u64, window_id: u64) -> ObservationRefusal {
+    ObservationRefusal::token(
         "conflicting_element_target",
         format!(
             "element_token {token} was read from window_id {owner} but this call names \

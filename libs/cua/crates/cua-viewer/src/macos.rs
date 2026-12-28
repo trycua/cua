@@ -6,6 +6,8 @@ use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 #[cfg(target_os = "macos")]
+use std::io::Read as _;
+#[cfg(target_os = "macos")]
 use std::path::Path;
 use std::path::PathBuf;
 #[cfg(target_os = "macos")]
@@ -209,8 +211,15 @@ fn encode_local_clipboard_files(
             .and_then(|name| name.to_str())
             .filter(|name| safe_clipboard_filename(name))
             .ok_or_else(|| "clipboard file has an unsafe or non-UTF-8 name".to_owned())?;
-        let bytes =
-            std::fs::read(path).map_err(|error| format!("clipboard file read failed: {error}"))?;
+        // Read at most one byte past the limit: any file can be on the
+        // clipboard, also one larger than memory or one still growing.
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .and_then(|file| {
+                file.take(MAX_CLIPBOARD_FILE_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+            })
+            .map_err(|error| format!("clipboard file read failed: {error}"))?;
         if bytes.len() > MAX_CLIPBOARD_FILE_BYTES {
             return Err(format!(
                 "clipboard file exceeds {MAX_CLIPBOARD_FILE_BYTES} bytes"
@@ -1314,6 +1323,12 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
 const REMOTE_RESIZE_SUPPRESSION: Duration = Duration::from_millis(750);
 const WINDOW_SIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CONNECTION_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Longest the server may take to answer one handshake step.
+const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(15);
+/// The same, once the server said a person has to approve the session.
+const HANDSHAKE_CONSENT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+/// Largest remote window edge, in points, the local window is resized to.
+const MAX_REMOTE_WINDOW_POINTS: f64 = 65_536.0;
 const SESSION_HEALTH_INTERVAL: Duration = Duration::from_secs(1);
 const SESSION_VIDEO_IDLE_PROBE_AFTER: Duration = Duration::from_secs(5);
 const SESSION_VIDEO_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -3154,8 +3169,14 @@ async fn wait_for_control(
     transport: &mut ClientTransport,
     predicate: impl Fn(&ServerMessage) -> bool,
 ) -> ClientResult<ServerMessage> {
+    let mut deadline = tokio::time::Instant::now() + HANDSHAKE_STEP_TIMEOUT;
     loop {
-        let message = next_server(transport).await?;
+        let message = tokio::time::timeout_at(deadline, next_server(transport))
+            .await
+            .map_err(|_| "the server did not answer the handshake in time")??;
+        if matches!(message, ServerMessage::ConsentRequired { .. }) {
+            deadline = tokio::time::Instant::now() + HANDSHAKE_CONSENT_TIMEOUT;
+        }
         if predicate(&message) {
             return Ok(message);
         }
@@ -3456,10 +3477,10 @@ fn remote_logical_size(geometry: &SurfaceGeometry) -> Option<LogicalSize<f64>> {
     {
         return None;
     }
-    Some(LogicalSize::new(
-        f64::from(geometry.width_px) / geometry.scale_factor,
-        f64::from(geometry.height_px) / geometry.scale_factor,
-    ))
+    let width = f64::from(geometry.width_px) / geometry.scale_factor;
+    let height = f64::from(geometry.height_px) / geometry.scale_factor;
+    (width <= MAX_REMOTE_WINDOW_POINTS && height <= MAX_REMOTE_WINDOW_POINTS)
+        .then(|| LogicalSize::new(width, height))
 }
 
 fn draw(
@@ -4445,8 +4466,65 @@ fn replaceable_scroll_sample(phase: InputGesturePhase, momentum_phase: InputGest
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    /// A transport whose server upgrades the socket and then does nothing.
+    pub(super) async fn silent_websocket() -> ClientTransport {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        ClientTransport::connect(&url, None, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_fails_the_handshake() {
+        let mut transport = silent_websocket().await;
+        tokio::time::pause();
+        tokio::time::timeout(
+            Duration::from_secs(120),
+            wait_for_control(&mut transport, |message| {
+                matches!(message, ServerMessage::Authenticated)
+            }),
+        )
+        .await
+        .expect("the handshake must end so the viewer can reconnect")
+        .unwrap_err();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn oversized_clipboard_file_is_refused_without_reading_it() {
+        let path =
+            std::env::temp_dir().join(format!("cua-viewer-oversized-{}", std::process::id()));
+        // Sparse, so it takes no disk space; reading it would need 64 TiB.
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(1 << 46)
+            .unwrap();
+        let result = encode_local_clipboard_files(std::slice::from_ref(&path));
+        std::fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
+    }
+
+    #[test]
+    fn unusable_remote_geometry_is_ignored() {
+        for (width_px, scale_factor) in [(1280, f64::MIN_POSITIVE), (u32::MAX, 1.0)] {
+            assert_eq!(
+                remote_logical_size(&SurfaceGeometry {
+                    width_px,
+                    height_px: 640,
+                    scale_factor,
+                }),
+                None
+            );
+        }
+    }
 
     #[test]
     fn parses_fallback_connection_endpoint() {

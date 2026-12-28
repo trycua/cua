@@ -551,6 +551,11 @@ Stops, clones and restarts, so clones are always taken from a stopped
 VM. *name* is never deleted, ephemeral or not. Raises `RuntimeError`
 without cloning when *name* does not exist or cannot be stopped.
 
+Local SDK-managed VMs are suspended and resumed through the SDK so they
+keep their setup share, published ports and network settings, unless
+`opts` passes non-default run options (anything other than
+`no_display=True` and an empty `shared_directories`).
+
 #### LumeRuntime.list_checkpoints
 
 ```python

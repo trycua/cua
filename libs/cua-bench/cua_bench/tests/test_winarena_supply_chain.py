@@ -147,7 +147,8 @@ def _run_azcopy_step(tmp_path, sha256):
     }.items():
         (stubs / name).write_text(f"#!/bin/sh\n{body}\n")
         (stubs / name).chmod(0o755)
-    step = step.replace("/usr/local/bin", str(bin_dir)).replace("/tmp/", f"{tmp_path}/")
+    paths = {"/usr/local/bin": str(bin_dir), "/tmp/": f"{tmp_path}/"}
+    step = re.sub("|".join(map(re.escape, paths)), lambda match: paths[match.group(0)], step)
     actual = hashlib.sha256((tmp_path / "azcopy.src").read_bytes()).hexdigest()
     env = {
         "PATH": f"{stubs}:/usr/bin:/bin",
@@ -167,6 +168,15 @@ def test_azcopy_step_refuses_another_archive(tmp_path):
 @pytest.mark.skipif(not shutil.which("shasum"), reason="needs shasum")
 def test_azcopy_step_installs_the_pinned_archive(tmp_path):
     result, azcopy = _run_azcopy_step(tmp_path, None)
+    assert result.returncode == 0, result.stderr
+    assert azcopy.read_text() == "azcopy"
+
+
+@pytest.mark.skipif(not shutil.which("shasum"), reason="needs shasum")
+def test_azcopy_step_handles_tmp_in_workdir(tmp_path):
+    workdir = tmp_path / "tmp" / "run"
+    workdir.mkdir(parents=True)
+    result, azcopy = _run_azcopy_step(workdir, None)
     assert result.returncode == 0, result.stderr
     assert azcopy.read_text() == "azcopy"
 

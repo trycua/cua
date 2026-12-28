@@ -18,7 +18,10 @@ use crate::{
         },
         WindowScope,
     },
-    windows::{describe_window, on_current_space_for_description, WindowDescription, WindowOwner},
+    windows::{
+        describe_window_coalesced, invalidate_window_description, on_current_space_for_description,
+        try_cached_preflight_window_owner, WindowDescription, WindowOwner,
+    },
 };
 use cua_driver_core::{
     accessibility::{Frame, Node},
@@ -29,7 +32,10 @@ use cua_driver_core::{
     },
     walk_defaults::WalkLimits,
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 /// The AX walker's own caps, which bound the saved walk defaults.
 pub(crate) const WALK_LIMITS: WalkLimits = WalkLimits {
@@ -43,6 +49,9 @@ pub(crate) struct Window {
     seen: WindowDescription,
     /// `None` when its Space can't be told, or it has none.
     on_current_space: Option<bool>,
+    /// Post-capture WindowServer description confirmed during [`capture`], so
+    /// [`facts`] reuses it instead of repeating `describe_window`.
+    captured: Mutex<Option<WindowDescription>>,
 }
 
 impl Window {
@@ -60,7 +69,9 @@ impl Verified for Window {
 /// `target` as WindowServer describes it now, if it still is what it names.
 fn look_up(target: WindowTarget) -> Result<WindowDescription, Refusal> {
     let (pid, window) = (target.pid.0, target.window.0);
-    let seen = u32::try_from(window).ok().and_then(describe_window);
+    let seen = u32::try_from(window)
+        .ok()
+        .and_then(describe_window_coalesced);
     let refused = match seen.filter(|seen| seen.pid > 0) {
         Some(seen) if seen.pid as u32 == pid => return Ok(seen),
         Some(seen) => Refusal::new(
@@ -85,12 +96,26 @@ fn look_up(target: WindowTarget) -> Result<WindowDescription, Refusal> {
 }
 
 pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
+    if let (Ok(pid), Ok(wid)) = (i32::try_from(target.pid.0), u32::try_from(target.window.0)) {
+        if let Some((WindowOwner::SamePid, on_current_space, Some(seen))) =
+            try_cached_preflight_window_owner(pid, wid)
+        {
+            crate::events::adopt_observed_window(&seen);
+            return Ok(Window {
+                target,
+                seen,
+                on_current_space,
+                captured: Mutex::new(None),
+            });
+        }
+    }
     let seen = look_up(target)?;
     crate::events::adopt_observed_window(&seen);
     Ok(Window {
         target,
         on_current_space: on_current_space_for_description(&seen),
         seen,
+        captured: Mutex::new(None),
     })
 }
 
@@ -175,12 +200,51 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AxSnapshot> {
 }
 
 pub(crate) fn capture(window: &Window, request: ShotRequest) -> ShotRead {
+    *window.captured.lock().unwrap_or_else(|e| e.into_inner()) = None;
     let off_space = window.on_current_space == Some(false);
-    crate::capture::window(&window.seen, off_space, request)
+    let (read, verified) =
+        crate::capture::window_with_description(&window.seen, off_space, request);
+    if read.shot.is_ok() {
+        *window.captured.lock().unwrap_or_else(|e| e.into_inner()) = verified;
+    }
+    read
+}
+
+fn resolve_facts_description(
+    target: WindowTarget,
+    captured: Option<WindowDescription>,
+    lookup_live: impl FnOnce(WindowTarget) -> Result<WindowDescription, Refusal>,
+    invalidate: impl FnOnce(u32),
+) -> Result<WindowDescription, Refusal> {
+    if let Some(now) = captured.filter(|w| u64::from(w.window_id) == target.window.0 && w.pid > 0) {
+        if now.pid as u32 == target.pid.0 {
+            return Ok(now);
+        }
+        invalidate(now.window_id);
+        return Err(Refusal::new(
+            RefusalCode::WindowPidMismatch,
+            format!(
+                "window {} belongs to {} (pid {})",
+                target.window.0, now.app_name, now.pid
+            ),
+        )
+        .target(target.pid.0, target.window.0));
+    }
+    lookup_live(target)
 }
 
 pub(crate) fn facts(window: &Window) -> Result<WindowFacts, Refusal> {
-    let now = look_up(window.target)?;
+    let captured = window
+        .captured
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let now = resolve_facts_description(
+        window.target,
+        captured,
+        look_up,
+        invalidate_window_description,
+    )?;
     crate::events::adopt_observed_window(&now);
     let bounds = &now.bounds;
     Ok(WindowFacts {
@@ -283,12 +347,36 @@ fn bundles_own_renderer(frameworks: impl IntoIterator<Item = impl AsRef<str>>) -
     names.any(|name| OWN_RENDERER_FRAMEWORKS.contains(&name.as_ref()))
 }
 
-fn own_renderer_app(pid: i32) -> bool {
-    let bundle = apps::bundle_path_for_pid(pid);
-    let frameworks = bundle.map(|bundle| bundle.join("Contents/Frameworks"));
-    let entries = frameworks.and_then(|path| std::fs::read_dir(path).ok());
+fn own_renderer_cache() -> &'static Mutex<apps::ProcessMetadataCache<bool>> {
+    static CACHE: OnceLock<Mutex<apps::ProcessMetadataCache<bool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(apps::ProcessMetadataCache::new()))
+}
+
+fn own_renderer_app_live(pid: i32) -> Option<bool> {
+    let bundle = apps::bundle_path_for_pid(pid)?;
+    let entries = std::fs::read_dir(bundle.join("Contents/Frameworks")).ok();
     let names = entries.into_iter().flatten().flatten();
-    bundles_own_renderer(names.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+    Some(bundles_own_renderer(names.map(|entry| {
+        entry.file_name().to_string_lossy().into_owned()
+    })))
+}
+
+fn own_renderer_app_cached_with(
+    cache: &Mutex<apps::ProcessMetadataCache<bool>>,
+    pid: i32,
+    read_stamp: impl Fn(i32) -> Option<(u64, u64)>,
+    probe: impl FnOnce(i32) -> Option<bool>,
+) -> bool {
+    apps::ProcessMetadataCache::get_or_probe(cache, pid, read_stamp, probe).unwrap_or(false)
+}
+
+fn own_renderer_app(pid: i32) -> bool {
+    own_renderer_app_cached_with(
+        own_renderer_cache(),
+        pid,
+        crate::ax::enablement::process_start_stamp,
+        own_renderer_app_live,
+    )
 }
 
 #[cfg(test)]
@@ -302,5 +390,94 @@ mod tests {
         }
         assert!(!bundles_own_renderer(["Sparkle.framework"]));
         assert!(!bundles_own_renderer([""; 0]));
+    }
+
+    #[test]
+    fn resolve_facts_description_reuses_post_capture_and_rejects_foreign_owner() {
+        let target = WindowTarget::new(42, 10);
+        let matching = crate::windows::fixture(10, 42, 0, [1.0, 2.0, 300.0, 200.0]);
+        let reused = resolve_facts_description(
+            target,
+            Some(matching.clone()),
+            |_| panic!("must reuse verified post-capture WindowDescription"),
+            |_| panic!("matching owner must not invalidate cache"),
+        )
+        .expect("reused");
+        assert_eq!(reused, matching);
+
+        let foreign = crate::windows::fixture(10, 99, 0, [1.0, 2.0, 300.0, 200.0]);
+        let mut invalidated = None;
+        let err = resolve_facts_description(
+            target,
+            Some(foreign),
+            |_| panic!("foreign owner must fail closed immediately"),
+            |wid| invalidated = Some(wid),
+        )
+        .expect_err("foreign owner refused");
+        assert_eq!(err.code(), "window_pid_mismatch");
+        assert_eq!(invalidated, Some(10));
+
+        let live = crate::windows::fixture(10, 42, 0, [3.0, 4.0, 500.0, 400.0]);
+        let fetched = resolve_facts_description(target, None, |_| Ok(live.clone()), |_| {})
+            .expect("live fallback");
+        assert_eq!(fetched, live);
+    }
+
+    #[test]
+    fn own_renderer_app_cache_tracks_pid_start_stamp_and_both_booleans() {
+        let cache = Mutex::new(apps::ProcessMetadataCache::new());
+        assert!(!own_renderer_app_cached_with(
+            &cache,
+            100,
+            |_| Some((1, 1)),
+            |_| Some(false),
+        ));
+        assert!(!own_renderer_app_cached_with(
+            &cache,
+            100,
+            |_| Some((1, 1)),
+            |_| panic!("cached false must not re-probe"),
+        ));
+        assert!(own_renderer_app_cached_with(
+            &cache,
+            100,
+            |_| Some((2, 5)),
+            |_| Some(true),
+        ));
+        assert!(own_renderer_app_cached_with(
+            &cache,
+            100,
+            |_| Some((2, 5)),
+            |_| panic!("cached true must not re-probe"),
+        ));
+        assert!(!own_renderer_app_cached_with(
+            &cache,
+            101,
+            |_| None,
+            |_| Some(false)
+        ));
+        assert!(own_renderer_app_cached_with(
+            &cache,
+            101,
+            |_| None,
+            |_| Some(true)
+        ));
+    }
+
+    #[test]
+    fn verify_uses_cached_preflight_without_windowserver_ipc() {
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::windows::invalidate_window_description_cache();
+        // Layer-8 modal panel requires no Space query for cached preflight.
+        let wid = 0x7FFF_0455;
+        let desc = crate::windows::fixture(wid, 4242, 8, [10.0, 20.0, 320.0, 200.0]);
+        crate::windows::record_window_description_for_test(desc.clone());
+        crate::windows::reset_thread_ipc_counters_for_test();
+        let verified = verify(WindowTarget::new(4242, u64::from(wid))).expect("cached hit");
+        assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
+        assert_eq!(verified.seen, desc);
+        assert_eq!(verified.on_current_space, None);
     }
 }

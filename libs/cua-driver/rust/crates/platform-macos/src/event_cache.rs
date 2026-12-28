@@ -52,6 +52,15 @@ impl<T: Clone> EventCache<T> {
         }
     }
 
+    /// The kept value without probing, unless it is `ttl` old or absent.
+    pub(crate) fn peek(&self, ttl: Duration) -> Option<T> {
+        self.held()
+            .value
+            .clone()
+            .filter(|(_, read)| read.elapsed() < ttl)
+            .map(|(value, _)| value)
+    }
+
     /// The kept value, unless it is `ttl` old, else a new read.
     pub(crate) fn get(&self, ttl: Duration, probe: impl FnOnce() -> Option<T>) -> Option<T> {
         let kept = self.held().value.clone();
@@ -109,8 +118,11 @@ mod tests {
         let cache = EventCache::new();
         assert_eq!(cache.get(HOUR, || Some(1)), Some(1));
         assert_eq!(kept(&cache), None);
+        assert_eq!(cache.peek(HOUR), None);
         cache.observe();
         assert_eq!(cache.get(HOUR, || Some(2)), Some(2));
+        assert_eq!(cache.peek(HOUR), Some(2));
+        assert_eq!(cache.peek(Duration::ZERO), None);
         assert_eq!(cache.get(HOUR, || panic!("kept")), Some(2));
         cache.observe();
         assert_eq!(kept(&cache), Some(2), "observed already");

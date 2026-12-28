@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import stat
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
@@ -90,11 +91,34 @@ def _read_owned_file(path: Path, not_before: float) -> Optional[tuple[float, str
         os.close(fd)
 
 
-def _parse_endpoint(text: str, pid: int) -> Optional[EmulatorEndpoint]:
-    # The file is not written atomically: a last line without its newline may
-    # hold a truncated port or token.
-    lines = text[: text.rfind("\n") + 1].splitlines()
-    props = dict(line.split("=", 1) for line in lines if "=" in line)
+def _live_entries(
+    env: Optional[Mapping[str, str]] = None, not_before: float = 0.0
+) -> Iterator[tuple[float, int, dict[str, str]]]:
+    """``(mtime, pid, properties)`` of each running emulator of this user."""
+    for directory in discovery_dirs(env):
+        try:
+            entries = list(directory.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            match = _PID_FILE.fullmatch(path.name)
+            if not match:
+                continue
+            pid = int(match.group(1))
+            try:
+                content = _read_owned_file(path, not_before) if _pid_alive(pid) else None
+            except OSError:
+                continue
+            if content is None:
+                continue
+            mtime, text = content
+            # The file is not written atomically: a last line without its newline
+            # may hold a truncated port or token.
+            lines = text[: text.rfind("\n") + 1].splitlines()
+            yield mtime, pid, dict(line.split("=", 1) for line in lines if "=" in line)
+
+
+def _parse_endpoint(props: Mapping[str, str], pid: int) -> Optional[EmulatorEndpoint]:
     try:
         console_port = int(props["port.serial"])
         grpc_port = int(props["grpc.port"])
@@ -119,24 +143,20 @@ def find_endpoint(
     match wins.
     """
     found: list[tuple[float, EmulatorEndpoint]] = []
-    for directory in discovery_dirs(env):
-        try:
-            entries = list(directory.iterdir())
-        except OSError:
-            continue
-        for path in entries:
-            match = _PID_FILE.fullmatch(path.name)
-            if not match:
-                continue
-            pid = int(match.group(1))
-            try:
-                content = _read_owned_file(path, not_before) if _pid_alive(pid) else None
-            except OSError:
-                continue
-            if content is None:
-                continue
-            mtime, text = content
-            endpoint = _parse_endpoint(text, pid)
-            if endpoint and endpoint.console_port == console_port:
-                found.append((mtime, endpoint))
+    for mtime, pid, props in _live_entries(env, not_before):
+        endpoint = _parse_endpoint(props, pid)
+        if endpoint and endpoint.console_port == console_port:
+            found.append((mtime, endpoint))
     return max(found, key=lambda item: item[0])[1] if found else None
+
+
+def running_avds(env: Optional[Mapping[str, str]] = None) -> dict[int, Path]:
+    """The AVD directory of each running emulator, by console port."""
+    found: dict[int, tuple[float, Path]] = {}
+    for mtime, _pid, props in _live_entries(env):
+        port, directory = props.get("port.serial", ""), props.get("avd.dir", "").strip()
+        if not port.isdecimal() or not directory:
+            continue
+        if int(port) not in found or found[int(port)][0] < mtime:
+            found[int(port)] = (mtime, Path(directory))
+    return {port: directory for port, (_, directory) in found.items()}

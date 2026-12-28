@@ -55,7 +55,7 @@ Every Space has one thread: what people and its agent members said, the tasks @m
 | `follow_ms` | `integer` | `0` | With `after`: wait up to this many milliseconds (at most 25000) for a new entry when there is none after it. Default 0 (answer at once). At least 0. |
 | `limit` | `integer` | `100` | Most entries to return (1-500). Default 100. At least 0. |
 | `live_after` | `string` | none | With `follow_ms`: the `live.key` of the previous call. The wait also ends when an agent's live stage (`live.agents`) is no longer the one that key names, so a reader sees "thinking", "using Bash" as it changes. |
-| `mark_read` | `boolean` | `false` | Advance your read cursor to the last entry returned. Default false. |
+| `mark_read` | `boolean` | `false` | Advance your read cursor to the last entry returned. Default false. Over `cua mcp` it needs the permission `spaces:thread_mark_read`. |
 | `space` | `string` | required | Space id or name. |
 | `with` | `string` | none | Only your DM with this agent member (its handle): its entries, yours that task or @mention it, and their replies, task updates, answers and notes. Paging, `unread` and `mark_read` then apply to the DM, with its own read cursor. |
 

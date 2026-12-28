@@ -452,8 +452,10 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
     private let downloadLock = NSLock()
     private var activeDownloads: [String] = []
     private let cachingEnabled: Bool
-    /// Extra URLProtocol classes for layer downloads (tests serve blobs locally).
+    /// Extra URLProtocol classes for registry requests (tests serve them locally).
     var urlProtocolClasses: [AnyClass]? = nil
+    /// Where the GitHub credentials for ghcr.io are read from.
+    var environment = ProcessInfo.processInfo.environment
     /// Base delay in seconds between layer download retries.
     var retryBaseDelay: Double = 2
     /// Part of the hidden name a layer has while it is being copied into the cache.
@@ -488,12 +490,13 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
     /// Creates a registry client with an explicit cache (tests).
     init(
-        registry: String, organization: String, cacheDirectory: URL, cachingEnabled: Bool
+        registry: String, organization: String, cacheDirectory: URL, cachingEnabled: Bool,
+        username: String? = nil, password: String? = nil
     ) {
         self.registry = registry
         self.organization = organization
-        self.username = nil
-        self.password = nil
+        self.username = username
+        self.password = password
         self.cacheDirectory = cacheDirectory
         self.cachingEnabled = cachingEnabled
     }
@@ -2044,7 +2047,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         Logger.debug("Cache copy complete")
     }
 
-    private func getToken(
+    func getToken(
         repository: String, scopes: [String] = ["pull"], requireAllScopes: Bool = false
     ) async throws
         -> String
@@ -2067,24 +2070,15 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         request.httpMethod = "GET"  // Token endpoint uses GET
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        // *** Add Basic Authentication Header if credentials exist ***
-        let (username, password) = getCredentialsFromEnvironment()
-        if let username = username, let password = password, !username.isEmpty, !password.isEmpty {
-            let authString = "\(username):\(password)"
-            if let authData = authString.data(using: .utf8) {
-                let base64Auth = authData.base64EncodedString()
-                request.setValue("Basic \(base64Auth)", forHTTPHeaderField: "Authorization")
-                Logger.debug("Adding Basic Authentication header to token request")
-            } else {
-                Logger.error("Failed to encode credentials for Basic Auth")
-            }
+        if let credentials = resolveCredentials() {
+            request.setValue(credentials.basicAuthorization, forHTTPHeaderField: "Authorization")
+            Logger.debug("Adding Basic Authentication header to token request")
         } else {
-            Logger.debug("No credentials found in environment for token request")
+            Logger.debug("No credentials for \(self.registry); requesting an anonymous token")
             // Allow anonymous request for pull scope, but push scope likely requires auth
         }
-        // *** End Basic Auth addition ***
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await send(request)
 
         // Check response status code *before* parsing JSON
         guard let httpResponse = response as? HTTPURLResponse else {
@@ -2161,20 +2155,17 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         return token
     }
 
-    private func fetchManifest(repository: String, tag: String, token: String) async throws -> (
+    func fetchManifest(repository: String, tag: String, token: String) async throws -> (
         Manifest, String
     ) {
         var request = URLRequest(
             url: URL(string: "https://\(self.registry)/v2/\(repository)/manifests/\(tag)")!)
 
-        // Only add Authorization header if token is not empty
-        if !token.isEmpty {
-            request.addValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        authorize(&request, token: token)
 
         request.addValue("application/vnd.oci.image.manifest.v1+json", forHTTPHeaderField: "Accept")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await send(request)
         guard let httpResponse = response as? HTTPURLResponse,
             httpResponse.statusCode == 200,
             let digest = httpResponse.value(forHTTPHeaderField: "Docker-Content-Digest")
@@ -2215,10 +2206,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                 var request = URLRequest(
                     url: URL(string: "https://\(self.registry)/v2/\(repository)/blobs/\(digest)")!)
 
-                // Only add Authorization header if token is not empty
-                if !token.isEmpty {
-                    request.addValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-                }
+                authorize(&request, token: token)
 
                 request.addValue(mediaType, forHTTPHeaderField: "Accept")
                 request.timeoutInterval = 60
@@ -2354,7 +2342,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             url: URL(string: "https://\(registry)/v2/\(organization)/repositories/list")!)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await send(request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw PullError.manifestFetchFailed
         }
@@ -2454,7 +2442,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             url: URL(string: "https://\(registry)/v2/\(organization)/\(repository)/tags/list")!)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await send(request)
         guard let httpResponse = response as? HTTPURLResponse else {
             throw PullError.manifestFetchFailed
         }
@@ -3001,17 +2989,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
         // Check for credentials if not in dry-run mode
         if !dryRun {
-            let (username, token) = getCredentialsFromEnvironment()
-            if username == nil || token == nil {
-                Logger.error(
-                    "Missing GitHub credentials. Please set GITHUB_USERNAME and GITHUB_TOKEN environment variables"
-                )
-                Logger.error(
-                    "Your token must have 'packages:read' and 'packages:write' permissions")
-                throw PushError.authenticationFailed
-            }
-
-            Logger.info("Using GitHub credentials from environment variables")
+            try requirePushCredentials()
         }
 
         // Remove tag parsing here, imageName is now passed directly
@@ -3663,7 +3641,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         return manifest
     }
 
-    private func uploadBlobFromData(repository: String, data: Data, token: String) async throws
+    func uploadBlobFromData(repository: String, data: Data, token: String) async throws
         -> String
     {
         // Calculate digest
@@ -3687,7 +3665,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         return digest
     }
 
-    private func uploadBlobFromPath(
+    func uploadBlobFromPath(
         repository: String, path: URL, digest: String, token: String,
         onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
     ) async throws -> String {
@@ -3718,9 +3696,9 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         let url = URL(string: "https://\(registry)/v2/\(repository)/blobs/\(digest)")!
         var request = URLRequest(url: url)
         request.httpMethod = "HEAD"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        authorize(&request, token: token)
 
-        let (_, response) = try await URLSession.shared.data(for: request)
+        let (_, response) = try await send(request)
 
         if let httpResponse = response as? HTTPURLResponse {
             return httpResponse.statusCode == 200
@@ -3733,10 +3711,10 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         let url = URL(string: "https://\(registry)/v2/\(repository)/blobs/uploads/")!
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        authorize(&request, token: token)
         request.setValue("0", forHTTPHeaderField: "Content-Length")  // Explicitly set Content-Length to 0 for POST
 
-        let (_, response) = try await URLSession.shared.data(for: request)
+        let (_, response) = try await send(request)
 
         guard let httpResponse = response as? HTTPURLResponse,
             httpResponse.statusCode == 202,
@@ -3745,7 +3723,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             // Log response details on failure
             let responseBody =
                 String(
-                    data: (try? await URLSession.shared.data(for: request).0) ?? Data(),
+                    data: (try? await send(request).0) ?? Data(),
                     encoding: .utf8) ?? "(No Body)"
             Logger.error(
                 "Failed to initiate blob upload. Status: \( (response as? HTTPURLResponse)?.statusCode ?? 0 ). Headers: \( (response as? HTTPURLResponse)?.allHeaderFields ?? [:] ). Body: \(responseBody)"
@@ -3791,7 +3769,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         var request = URLRequest(url: uploadURL)
         request.httpMethod = "PUT"
         request.timeoutInterval = 3600
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        authorize(&request, token: token)
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue("\(fileSize)", forHTTPHeaderField: "Content-Length")
 
@@ -3801,7 +3779,9 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
         let delegate = UploadProgressDelegate(
             totalBytes: fileSize, onProgress: onProgress)
+        config.protocolClasses = urlProtocolClasses ?? config.protocolClasses
         let session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
 
         let (_, response) = try await session.upload(for: request, fromFile: filePath)
 
@@ -3825,7 +3805,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         var request = URLRequest(url: uploadURL)
         request.httpMethod = "PUT"
         request.timeoutInterval = 3600  // 1 hour for large blob uploads
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        authorize(&request, token: token)
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         request.setValue("\(data.count)", forHTTPHeaderField: "Content-Length")
         request.httpBody = data
@@ -3833,7 +3813,10 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 3600
         config.timeoutIntervalForResource = 7200
-        let session = URLSession(configuration: config)
+        config.protocolClasses = urlProtocolClasses ?? config.protocolClasses
+        let session = URLSession(
+            configuration: config, delegate: CredentialRedirectGuard(), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
         let (_, response) = try await session.data(for: request)
 
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 201 else {
@@ -3841,37 +3824,63 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         }
     }
 
-    private func pushManifest(repository: String, tag: String, manifest: Data, token: String)
+    func pushManifest(repository: String, tag: String, manifest: Data, token: String)
         async throws
     {
         let url = URL(string: "https://\(registry)/v2/\(repository)/manifests/\(tag)")!
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
-        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        authorize(&request, token: token)
         request.setValue(
             "application/vnd.oci.image.manifest.v1+json", forHTTPHeaderField: "Content-Type")
         request.httpBody = manifest
 
-        let (_, response) = try await URLSession.shared.data(for: request)
+        let (_, response) = try await send(request)
 
         guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 201 else {
             throw PushError.manifestPushFailed
         }
     }
 
-    private func getCredentialsFromEnvironment() -> (String?, String?) {
-        // Prefer explicit credentials over environment variables
-        if let username = self.username, let password = self.password,
-           !username.isEmpty, !password.isEmpty {
-            return (username, password)
+    private func resolveCredentials() -> RegistryCredentials? {
+        RegistryCredentials.resolve(
+            registry: registry, username: username, password: password, environment: environment)
+    }
+
+    /// Adds the registry token, but only to a request that goes to the registry.
+    /// Upload URLs come from the registry's response and may name another host.
+    private func authorize(_ request: inout URLRequest, token: String) {
+        guard !token.isEmpty, let origin = HTTPOrigin(url: request.url),
+            origin == HTTPOrigin(registry: registry)
+        else { return }
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+
+    /// Sends a registry request without letting a redirect carry its credentials away.
+    private func send(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        let redirectGuard = CredentialRedirectGuard()
+        guard let urlProtocolClasses else {
+            return try await URLSession.shared.data(for: request, delegate: redirectGuard)
         }
-        let username =
-            ProcessInfo.processInfo.environment["GITHUB_USERNAME"]
-            ?? ProcessInfo.processInfo.environment["GHCR_USERNAME"]
-        let password =
-            ProcessInfo.processInfo.environment["GITHUB_TOKEN"]
-            ?? ProcessInfo.processInfo.environment["GHCR_TOKEN"]
-        return (username, password)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = urlProtocolClasses
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
+        return try await session.data(for: request, delegate: redirectGuard)
+    }
+
+    private func requirePushCredentials() throws {
+        guard resolveCredentials() == nil else { return }
+        if HTTPOrigin(registry: registry) == .ghcr {
+            Logger.error(
+                "Missing GitHub credentials. Set GITHUB_USERNAME and GITHUB_TOKEN env vars.")
+            Logger.error("Your token must have 'packages:read' and 'packages:write' permissions")
+        } else {
+            Logger.error(
+                "No credentials for \(registry). GITHUB_USERNAME and GITHUB_TOKEN are only used for ghcr.io."
+            )
+        }
+        throw PushError.authenticationFailed
     }
 
     // Add these helper methods for dry-run and reassemble implementation
@@ -4244,12 +4253,7 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             ])
 
         if !dryRun {
-            let (username, token) = getCredentialsFromEnvironment()
-            guard username != nil, token != nil else {
-                Logger.error(
-                    "Missing GitHub credentials. Set GITHUB_USERNAME and GITHUB_TOKEN env vars.")
-                throw PushError.authenticationFailed
-            }
+            try requirePushCredentials()
         }
 
         var token = ""
@@ -5283,6 +5287,16 @@ final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked
         totalBytesExpectedToSend: Int64
     ) {
         onProgress?(totalBytesSent, totalBytes)
+    }
+
+    func urlSession(
+        _ session: URLSession, task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(
+            CredentialRedirectGuard.redirected(
+                request, from: response.url, originalURL: task.originalRequest?.url))
     }
 }
 

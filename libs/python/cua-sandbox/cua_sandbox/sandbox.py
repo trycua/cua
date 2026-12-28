@@ -1899,6 +1899,8 @@ class Sandbox:
                     ssh_port=rt_info.ssh_port,
                     ssh_username=rt_info.ssh_username or "admin",
                     ssh_password=rt_info.ssh_password or "admin",
+                    ssh_key_filename=rt_info.ssh_key_filename,
+                    ssh_host_key_file=rt_info.ssh_host_key_file,
                     vnc_host=rt_info.vnc_host or rt_info.host,
                     vnc_port=rt_info.vnc_port,
                     vnc_password=rt_info.vnc_password,

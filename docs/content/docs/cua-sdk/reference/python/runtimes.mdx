@@ -107,6 +107,9 @@ async def stop(name: str) -> None
 
 Stop and clean up a VM/container.
 
+This may delete it (an ephemeral one, for example). Code that needs the
+sandbox afterwards, such as `checkpoint`, must not call it.
+
 #### Runtime.is_ready
 
 ```python
@@ -173,6 +176,8 @@ async def checkpoint(name: str, checkpoint_name: str, **opts) -> CheckpointInfo
 
 Capture the current state of a running sandbox as a named checkpoint.
 
+Never deletes the sandbox, ephemeral or not.
+
 #### Runtime.list_checkpoints
 
 ```python
@@ -206,6 +211,7 @@ RuntimeInfo(
     ssh_username: Optional[str] = None,
     ssh_password: Optional[str] = None,
     ssh_key_filename: Optional[str] = None,
+    ssh_host_key_file: Optional[str] = None,
     vnc_host: Optional[str] = None,
     vnc_password: Optional[str] = None,
     grpc_port: Optional[int] = None,
@@ -234,6 +240,7 @@ Connection info returned after a runtime spins up.
 | `ssh_username` | `Optional[str]` |  |
 | `ssh_password` | `Optional[str]` |  |
 | `ssh_key_filename` | `Optional[str]` |  |
+| `ssh_host_key_file` | `Optional[str]` |  |
 | `vnc_host` | `Optional[str]` |  |
 | `vnc_password` | `Optional[str]` |  |
 | `grpc_port` | `Optional[int]` |  |
@@ -542,8 +549,14 @@ async def checkpoint(name: str, checkpoint_name: str, **opts)
 
 Stop *name*, clone it into a checkpoint, then restart *name*.
 
-Stops, clones and restarts, so clones are always taken from a clean
-stopped state.
+Stops, clones and restarts, so clones are always taken from a stopped
+VM. *name* is never deleted, ephemeral or not. Raises `RuntimeError`
+without cloning when *name* does not exist or cannot be stopped.
+
+Local SDK-managed VMs are suspended and resumed through the SDK so they
+keep their setup share, published ports and network settings, unless
+`opts` passes non-default run options (anything other than
+`no_display=True` and an empty `shared_directories`).
 
 #### LumeRuntime.list_checkpoints
 
@@ -731,6 +744,10 @@ Android emulator runtime using the official Android SDK.
 Creates an AVD and launches the Android emulator, following the
 docker-android pattern. Uses ADB for boot detection, APK install,
 and shell commands.
+
+`start()` gives every sandbox an empty device. It wipes and reuses an AVD
+that an earlier, deleted or ephemeral sandbox of the same name left behind,
+and raises `RuntimeError` when the name is taken by anything else.
 
 The emulator's gRPC service listens on loopback only and requires the token
 it generates at launch. `grpc_port` asks for a fixed port; by default the

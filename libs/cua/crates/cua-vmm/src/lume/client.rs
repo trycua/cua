@@ -187,22 +187,61 @@ pub struct SharedDir {
     pub read_only: bool,
 }
 
-/// `POST /lume/pull[/start]` body. Splits `registry/org/image:tag` the same
-/// way `cua_sandbox/runtime/lume.py` does.
-pub fn pull_body(reference: &str, name: &str) -> Value {
+/// Default registry `lume pull` and `POST /lume/pull` use when `registry` is
+/// omitted.
+pub const DEFAULT_PULL_REGISTRY: &str = crate::registry_auth::DEFAULT_REGISTRY_HOST;
+
+/// `POST /lume/pull[/start]` body. Splits `registry/org/image:tag` using the
+/// same registry-host detection as [`crate::registry_of`].
+///
+/// Lume requires a non-empty organization (defaulting to `trycua` when
+/// omitted), so a two-segment reference naming a registry host (such as
+/// `evil.example/img:1` or `localhost:5000/img:1`) is rejected rather than
+/// falling back to `ghcr.io` or an implicit organization.
+pub fn pull_body(reference: &str, name: &str) -> Result<Value> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return Err(VmmError::invalid("lume image reference is empty"));
+    }
     let parts: Vec<&str> = reference.split('/').collect();
-    if parts.len() >= 3 && parts[0].contains('.') {
-        json!({
-            "image": parts[2..].join("/"),
+    if parts.len() >= 2 && crate::registry_auth::has_registry_prefix(parts[0]) {
+        if parts[0].is_empty() || parts[0].contains('@') || parts[0].contains(char::is_whitespace) {
+            return Err(VmmError::invalid(format!(
+                "lume image reference '{reference}' has an invalid registry host"
+            )));
+        }
+        let image = if parts.len() >= 3 {
+            parts[2..].join("/")
+        } else {
+            String::new()
+        };
+        if parts.len() < 3 || parts[1].is_empty() || image.is_empty() {
+            return Err(VmmError::invalid(format!(
+                "lume image reference '{reference}' with a registry host must be in \
+                 'registry/organization/image:tag' form"
+            )));
+        }
+        Ok(json!({
+            "image": image,
             "name": name,
             "registry": parts[0],
             "organization": parts[1],
-        })
+        }))
     } else if parts.len() == 2 {
-        json!({ "image": parts[1], "name": name, "organization": parts[0] })
+        Ok(json!({ "image": parts[1], "name": name, "organization": parts[0] }))
     } else {
-        json!({ "image": reference, "name": name })
+        Ok(json!({ "image": reference, "name": name }))
     }
+}
+
+/// The registry host Lume will contact for `reference`: the `registry` field
+/// of [`pull_body`], or [`DEFAULT_PULL_REGISTRY`] when omitted.
+pub fn pull_registry(reference: &str) -> Result<String> {
+    let body = pull_body(reference, "")?;
+    Ok(body["registry"]
+        .as_str()
+        .unwrap_or(DEFAULT_PULL_REGISTRY)
+        .to_string())
 }
 
 /// The one HTTP client every [`LumeClient`] uses. Building a client reads
@@ -665,7 +704,7 @@ impl LumeClient {
         {
             return self.wait_pulled(name, timeout).await;
         }
-        let body = pull_body(reference, name);
+        let body = pull_body(reference, name)?;
         let mut start = None;
         for attempt in 0..3 {
             if attempt > 0 {
@@ -1267,14 +1306,45 @@ pub(crate) mod tests {
 
     #[test]
     fn pull_body_splits_registry_and_org() {
-        let b = pull_body("ghcr.io/trycua/macos-sequoia-cua:latest", "cua-base-x");
+        let b = pull_body("ghcr.io/trycua/macos-sequoia-cua:latest", "cua-base-x").unwrap();
         assert_eq!(b["registry"], "ghcr.io");
         assert_eq!(b["organization"], "trycua");
         assert_eq!(b["image"], "macos-sequoia-cua:latest");
-        let b = pull_body("trycua/macos:latest", "n");
+        for (reference, registry) in [
+            ("localhost:5000/org/img:1", "localhost:5000"),
+            ("localhost/org/img:1", "localhost"),
+            ("MyReg/org/img:1", "MyReg"),
+            (" localhost:5000/org/img:1 ", "localhost:5000"),
+        ] {
+            let b = pull_body(reference, "n").unwrap();
+            assert_eq!(b["registry"], registry, "{reference}");
+            assert_eq!(b["organization"], "org", "{reference}");
+            assert_eq!(b["image"], "img:1", "{reference}");
+            assert_eq!(pull_registry(reference).unwrap(), registry, "{reference}");
+        }
+        let b = pull_body("trycua/macos:latest", "n").unwrap();
         assert_eq!(b["organization"], "trycua");
         assert!(b.get("registry").is_none());
-        assert_eq!(pull_body("macos:1", "n")["image"], "macos:1");
+        assert_eq!(
+            pull_registry("trycua/macos:latest").unwrap(),
+            DEFAULT_PULL_REGISTRY
+        );
+        assert_eq!(pull_body("macos:1", "n").unwrap()["image"], "macos:1");
+        assert_eq!(pull_registry("macos:1").unwrap(), DEFAULT_PULL_REGISTRY);
+        for bad in [
+            "evil.example/img:1",
+            "localhost:5000/img:1",
+            "localhost/img:1",
+            "MyReg/img:1",
+            "ghcr.io@evil.example/org/img:1",
+            "ghcr.io /org/img:1",
+            "ghcr.io//img:1",
+            "ghcr.io/org/",
+            "/img:1",
+            "",
+        ] {
+            assert!(pull_body(bad, "n").is_err(), "{bad}");
+        }
     }
 
     #[test]

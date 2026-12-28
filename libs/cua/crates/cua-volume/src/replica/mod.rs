@@ -18,6 +18,7 @@
 //! | [`merge`] | what to do when two machines changed one key |
 //! | [`migrate`] | turning replication on for an existing Volume: format marker, backup, changes made behind its back |
 //! | [`wire`], [`link`], [`transport`] | the peer protocol, one connection, how machines reach each other |
+//! | [`copymark`] | whether this machine's copy is whole (only then can it own the Volume or count as a copy) |
 //! | [`outbox`] | changes saved here that the owner has not taken yet |
 //! | [`node`] | the runtime: owner writes, log shipping, catch-up, takeover, hand-back |
 //! | [`words`], [`status`] | what the app and the CLI say |
@@ -26,6 +27,7 @@
 
 mod apply;
 pub mod backend;
+pub mod copymark;
 pub mod detector;
 mod election;
 pub mod era;

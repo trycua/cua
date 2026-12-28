@@ -47,9 +47,10 @@ pub mod spec;
 pub mod testing;
 pub mod windows;
 
+pub use auth::{normalize_registry, registry_of};
 pub use cache::ImageCache;
 pub use containerdisk::ContainerDiskResolver;
-pub use cua_vmm::{GuestExec, RegistryCredentials, normalize_registry, registry_of};
+pub use cua_vmm::{GuestExec, RegistryCredentials};
 pub use error::{ImageError, InvalidArgument, Result};
 pub use layout::{PackedImage, push_multiarch};
 pub use registry::{ManifestSource, RegistryClient};

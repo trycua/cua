@@ -762,7 +762,8 @@ def resolve_image_kind(image: Image) -> Image:
     except n.CuaError.Unauthenticated as error:
         raise PermissionError(
             f"cannot read {ref}: {error}. Log in to its registry (`docker login`), "
-            "or set CUA_REGISTRY_USERNAME/CUA_REGISTRY_PASSWORD"
+            "or set CUA_REGISTRY_USERNAME, CUA_REGISTRY_PASSWORD and CUA_REGISTRY_HOST "
+            "(the registry they are for; ghcr.io when unset)"
         ) from error
     except n.CuaError.Unsupported as error:
         raise ValueError(str(error)) from error

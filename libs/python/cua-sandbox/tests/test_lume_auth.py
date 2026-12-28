@@ -22,7 +22,9 @@ def requests_seen(monkeypatch):
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx.Response(200, json=[] if request.url.path == "/lume/vms" else {})
+        return httpx.Response(
+            200, json=[] if request.url.path == "/lume/vms" else {"status": "stopped"}
+        )
 
     real = httpx.AsyncClient
     monkeypatch.setattr(
@@ -62,8 +64,10 @@ async def test_every_request_carries_the_token(home, requests_seen):
     await runtime._pull_start_with_retry(url, {"image": "x", "name": "vm"})
     await runtime._fetch_created_at("vm", url)
     await runtime._deliver_vnc_config("vm", url)
+    # The checkpoint stop: the stop itself, then the status read that confirms it.
+    await runtime._stop_vm("vm", url)
 
-    assert len(requests_seen) == 6
+    assert len(requests_seen) == 8
     for request in requests_seen:
         assert request.headers["authorization"] == "Bearer file-token"
         if request.method == "POST":

@@ -64,12 +64,18 @@ refuses the rest.
 | Group | Expands to |
 |-------|-----------|
 | `all` | Everything. |
-| `spaces:all`, `spaces:readonly` | Every Spaces tool, or the read-only ones (`list_spaces`, `download`, `agent_status`, ...). |
+| `spaces:all`, `spaces:readonly` | Every Spaces tool, or the read-only ones (`list_spaces`, `agent_status`, `volume_read`, ...). |
+| `runs:all`, `runs:readonly` | `runs:run`, `runs:read` and `runs:cancel`, or only `runs:read` |
 | `sandbox:all` | `sandbox:list`, `create`, `delete`, `start`, `stop`, `restart`, `suspend`, `get`, `view` |
 | `sandbox:readonly` | `sandbox:list`, `sandbox:get` |
 | `computer:all` | `computer:screenshot`, `click`, `type`, `key`, `scroll`, `drag`, `hotkey`, `clipboard`, `file`, `shell`, `window`, `accessibility` |
 | `computer:readonly` | `computer:screenshot` |
 | `skills:all`, `skills:readonly` | `skills:list`, `read`, `record`, `delete`, or only `list` and `read` |
+
+A read-only grant never writes. `download` saves files on this computer, so it
+needs `spaces:download`. Two arguments need a permission besides their tool's:
+`cancel` of `space_runs` needs `runs:cancel`, and `mark_read` of `thread_read`
+needs `spaces:thread_mark_read`.
 
 <Callout type="warn">
   Only an empty list grants everything. An unknown permission is skipped with a

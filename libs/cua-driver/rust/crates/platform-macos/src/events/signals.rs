@@ -462,6 +462,9 @@ mod tests {
 
     #[test]
     fn a_display_change_wakes_a_display_wait() {
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let wait = SIGNALS.arm(std::process::id() as i32, &[AxSignal::Displays]);
         crate::os::screen::report_display_change_for_test();
         assert!(wait.arrived(Duration::ZERO));

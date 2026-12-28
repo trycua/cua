@@ -43,9 +43,12 @@ use crate::{
         },
         skylight::{self, ForegroundTarget, WindowKeyScope},
     },
-    key_focus_guard::{menu_would_raise, stacked},
+    key_focus_guard::menu_would_raise,
     window_change_detector::WindowChangeDetector,
-    windows::{ActionWindowSnapshot, FocusedElementStamp, OnScreenWindows, PanelRoute},
+    windows::{
+        ActionWindowSnapshot, FocusedElementStamp, InvalidateWindowCacheGuard, OnScreenWindows,
+        PanelRoute,
+    },
 };
 use async_trait::async_trait;
 use cua_driver_core::{
@@ -289,6 +292,7 @@ pub(crate) struct KeyAim {
     scope: Option<WindowKeyScope>,
     under_lock: bool,
     steps: Steps,
+    _cache_guard: InvalidateWindowCacheGuard,
 }
 
 #[async_trait]
@@ -296,6 +300,7 @@ impl Perform<Key> for Native {
     type Aim = KeyAim;
 
     async fn on_screen(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
+        let _cache_guard = InvalidateWindowCacheGuard::new();
         let mut steps = started_steps(&input);
         position_desktop_keyboard_cursor(&self.state, &input.call).await;
         let (prompt, Key { key, modifiers, .. }) = (input.call.prompt, input.action);
@@ -318,6 +323,12 @@ impl Perform<Key> for Native {
     async fn aim(&self, input: &Input<Self, Key>) -> Result<KeyAim, Refusal> {
         let pid = input.pid as i32;
         let foreground = input.call.delivery.is_foreground();
+        let _cache_guard =
+            if !input.desktop && input.point.is_none() && !foreground && !input.action.locked {
+                InvalidateWindowCacheGuard::on_drop()
+            } else {
+                InvalidateWindowCacheGuard::new()
+            };
         let (element_index, window, element) = self.target(input)?;
         validate_post_target(pid)?;
         let mut key = input.action.key.clone();
@@ -347,6 +358,7 @@ impl Perform<Key> for Native {
             scope: None,
             under_lock: false,
             steps: started_steps(input),
+            _cache_guard,
         };
         aim.refuse_covered_popup(input).await?;
         if !foreground && !input.action.locked {
@@ -578,6 +590,7 @@ impl KeyAim {
             window_id: wid,
             action: window_keyboard_action(BackgroundAction::GenericKey),
             locked_input: input.action.locked,
+            allow_cached_window: !foreground && input.point.is_none() && !input.action.locked,
         };
         let element = self.element.as_ref().map(RetainedElement::as_ptr);
         self.under_lock = asked
@@ -679,7 +692,7 @@ impl KeyAim {
         let watched = watched.await;
         self.steps.add("watch_snap_ms", started);
         let (snapshot, prior_front, watch) = watched.map_err(Refusal::task)?;
-        let stack = snapshot.on_screen().as_deref().map(stacked);
+        let on_screen = snapshot.on_screen().clone();
         let reuse = !foreground && input.point.is_none() && !under_lock && self.element.is_none();
         let seen = window.filter(|_| reuse);
         let seen_window = seen.and_then(|_| snapshot.cached_focused_window_with_epoch());
@@ -729,17 +742,17 @@ impl KeyAim {
                 })
             })
         };
-        let started = Instant::now();
-        let (pressed_key, changes) = run_guarded_with_snapshot(
+        let (pressed_key, changes, guarded) = run_guarded_with_snapshot(
             (!foreground).then_some(pid),
             prior_front,
             "press_key.CGEvent",
             watch,
-            stack,
+            on_screen,
             press,
         )
         .await;
-        self.steps.add("deliver_ms", started);
+        self.steps.put("deliver_ms", guarded.deliver_ms);
+        self.steps.put("watch_detect_ms", guarded.watch_detect_ms);
 
         let confirmed = pressed_key.map_err(lost)?;
         let mut chromium = false;

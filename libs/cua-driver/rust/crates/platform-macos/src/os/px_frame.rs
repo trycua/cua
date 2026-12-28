@@ -6,7 +6,7 @@
 
 use crate::{
     capture,
-    windows::{self, describe_window, WindowBounds, WindowDescription},
+    windows::{self, describe_window_coalesced, WindowBounds, WindowDescription},
 };
 use cua_driver_core::os_backend::{backing_scale, PixelPoint, Refusal, RefusalCode};
 use std::time::Instant;
@@ -67,7 +67,7 @@ fn resolve(
     window_id: u32,
 ) -> Result<(WindowPxFrame, WindowDescription), Refusal> {
     let started = Instant::now();
-    let window = describe_window(window_id)
+    let window = describe_window_coalesced(window_id)
         .filter(|window| framed(window, pid))
         .ok_or_else(|| windows::gone(window_id))?;
     let bounds = window.bounds.clone();
@@ -89,8 +89,30 @@ fn resolve(
     Ok((frame, window))
 }
 
+/// Whether `info` is eligible to resolve pixel-frame dimensions from a cached
+/// screenshot or display-contained bounds without issuing a capture.
+pub(crate) fn cached_dimensions_eligible(info: &WindowDescription, foreground: bool) -> bool {
+    foreground || (info.layer == 0 && info.is_on_screen && info.alpha > 0.0)
+}
+
+/// Resolve `window`'s pixel frame strictly without capturing it. Returns
+/// `None` when a capture is required so the caller falls back to the full path.
+pub(crate) fn try_resolve_frame_without_capture(
+    window: &WindowDescription,
+) -> Option<(WindowPxFrame, &'static str)> {
+    let known = capture::known_window_size(window).ok()?;
+    Some((
+        WindowPxFrame {
+            bounds: window.bounds.clone(),
+            scale: known.scale,
+            native_size: known.pixels,
+        },
+        known.source,
+    ))
+}
+
 /// Whether `window` is `pid`'s and has a rectangle: rows without bounds read as 0×0.
-fn framed(window: &WindowDescription, pid: Option<i32>) -> bool {
+pub(crate) fn framed(window: &WindowDescription, pid: Option<i32>) -> bool {
     let WindowBounds {
         x,
         y,

@@ -856,12 +856,19 @@ pub fn conflict_path(key: &str, device_name: &str, ts_ms: u64) -> String {
         Some(i) if i > 0 => (&name[..i], &name[i..]),
         _ => (name, ""),
     };
-    let device: String = device_name
+    let device: String = device_name.chars().take(40).collect();
+    // The copy is a new name, so it has to be a portable one.
+    let name: String = format!("{stem} (conflict from {device} {}){ext}", stamp(ts_ms))
         .chars()
-        .map(|c| if c == '/' { '-' } else { c })
-        .take(40)
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':') || c.is_control() {
+                '-'
+            } else {
+                c
+            }
+        })
         .collect();
-    format!("{dir}{stem} (conflict from {device} {}){ext}", stamp(ts_ms))
+    format!("{dir}{name}")
 }
 
 /// `yyyy-mm-dd hh.mm.ss` (UTC) for a unix ms time.

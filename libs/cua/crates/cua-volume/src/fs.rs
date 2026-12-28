@@ -13,12 +13,17 @@
 //! Every path component gets a suffix (`.d` for folders, `.o` for objects),
 //! so `a` and `a/b` can both exist, as they can in S3. Version ids sort by
 //! time. The etag is the content's SHA-256.
+//!
+//! Keys and version ids also arrive from other machines and from agents, so
+//! both are checked before they become a path, and the path is checked to be
+//! inside the store ([`FsBackend::contained`]).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::backend::{Backend, Condition, ObjectMeta, VersionInfo};
+use crate::path::{check_components, check_portable};
 use crate::{Error, Result, now_ms, sha256_hex};
 
 /// A directory-backed, versioned object store.
@@ -73,32 +78,85 @@ impl FsBackend {
         if key.is_empty() {
             return Err(Error::Invalid("empty key".into()));
         }
+        check_components(key, cfg!(windows))?;
         let parts: Vec<&str> = key.split('/').collect();
         let mut p = PathBuf::new();
         for (i, c) in parts.iter().enumerate() {
-            if c.is_empty() || *c == "." || *c == ".." {
-                return Err(Error::Invalid(format!("key {key:?}")));
-            }
             let suffix = if i + 1 == parts.len() { "o" } else { "d" };
             p.push(format!("{c}.{suffix}"));
         }
         Ok(p)
     }
 
-    fn folder_dir(base: &Path, folder: &str) -> PathBuf {
-        let mut p = base.to_path_buf();
+    /// The directory of heads directly in `folder`.
+    fn folder_dir(&self, folder: &str) -> Result<PathBuf> {
+        let mut p = PathBuf::from("heads");
         for c in folder.split('/').filter(|c| !c.is_empty()) {
+            check_components(c, cfg!(windows))?;
             p.push(format!("{c}.d"));
         }
-        p
+        self.contained(&p)
+    }
+
+    /// `rel` under the store's root, once it is sure to stay there: `rel`
+    /// has only plain names in it, and what is on disk along the way does
+    /// not lead out through a link.
+    fn contained(&self, rel: &Path) -> Result<PathBuf> {
+        let outside = || Error::Invalid(format!("{} is not inside the store", rel.display()));
+        if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+            return Err(outside());
+        }
+        let path = self.root.join(rel);
+        let is_link = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink());
+        if is_link(&path) {
+            return Err(outside());
+        }
+        let root = match self.root.canonicalize() {
+            Ok(root) => root,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+            Err(e) => return Err(e.into()),
+        };
+        // The nearest folder that exists speaks for those still to be made.
+        for dir in path.ancestors().skip(1) {
+            match dir.canonicalize() {
+                Ok(real) if real.starts_with(&root) => break,
+                Ok(_) => return Err(outside()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if is_link(dir) {
+                        return Err(outside());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+            if dir == self.root {
+                break;
+            }
+        }
+        Ok(path)
     }
 
     fn head_path(&self, key: &str) -> Result<PathBuf> {
-        Ok(self.root.join("heads").join(Self::encode(key)?))
+        self.contained(&Path::new("heads").join(Self::encode(key)?))
     }
 
     fn versions_dir(&self, key: &str) -> Result<PathBuf> {
-        Ok(self.root.join("versions").join(Self::encode(key)?))
+        self.contained(&Path::new("versions").join(Self::encode(key)?))
+    }
+
+    /// The file `name` among the versions of `key`.
+    fn version_entry(&self, key: &str, name: &str) -> Result<PathBuf> {
+        self.contained(&Path::new("versions").join(Self::encode(key)?).join(name))
+    }
+
+    fn version_path(&self, key: &str, version: &str) -> Result<PathBuf> {
+        check_version(version)?;
+        self.version_entry(key, version)
+    }
+
+    /// The delete marker `version` of `key`.
+    fn marker_path(&self, key: &str, version: &str) -> Result<PathBuf> {
+        check_version(version)?;
+        self.version_entry(key, &format!("{version}.del"))
     }
 
     fn lock(&self) -> Result<File> {
@@ -191,9 +249,19 @@ impl FsBackend {
         }
     }
 
+    /// Whether a write may give `key` content: a name nothing has yet must
+    /// be one every machine sharing the volume can hold.
+    fn check_name(key: &str, current: Option<&ObjectMeta>) -> Result<()> {
+        match current {
+            Some(_) => Ok(()),
+            None => check_portable(key),
+        }
+    }
+
     fn put_blocking(&self, key: &str, bytes: Vec<u8>, cond: Condition) -> Result<ObjectMeta> {
         let _lock = self.lock()?;
         let current = self.read_head(key)?;
+        Self::check_name(key, current.as_ref())?;
         Self::check(&cond, current.as_ref(), key)?;
         self.put_locked(key, &bytes)
     }
@@ -212,7 +280,7 @@ impl FsBackend {
             version: version.clone(),
             modified_ms: now_ms(),
         };
-        Self::atomic_write_with(&self.versions_dir(key)?.join(&version), bytes, full)?;
+        Self::atomic_write_with(&self.version_path(key, &version)?, bytes, full)?;
         Self::atomic_write_with(&self.head_path(key)?, &serde_json::to_vec(&meta)?, full)?;
         if key.starts_with(crate::feed::DEVICES_PREFIX) {
             self.drop_older_versions(key, &version);
@@ -282,6 +350,11 @@ impl FsBackend {
     /// is still written, synced and renamed into place on its own).
     fn put_many_blocking(&self, items: Vec<(String, Vec<u8>)>) -> Result<Vec<ObjectMeta>> {
         let _lock = self.lock()?;
+        for (key, _) in &items {
+            if check_portable(key).is_err() {
+                Self::check_name(key, self.read_head(key)?.as_ref())?;
+            }
+        }
         let out = Self::on_threads(&items, |(k, b)| self.put_locked_with(k, b, false))?;
         if !out.is_empty() {
             self.batch_barrier()?;
@@ -297,8 +370,7 @@ impl FsBackend {
         }
         Self::check(&cond, current.as_ref(), key)?;
         let version = Self::new_version();
-        let marker = self.versions_dir(key)?.join(format!("{version}.del"));
-        Self::atomic_write(&marker, b"")?;
+        Self::atomic_write(&self.marker_path(key, &version)?, b"")?;
         let head = self.head_path(key)?;
         cua_home::guard_write(&head)?;
         fs::remove_file(head)?;
@@ -310,7 +382,7 @@ impl FsBackend {
             None => {
                 let head = self.read_head(key)?;
                 let meta = head.ok_or_else(|| Error::NotFound(key.to_string()))?;
-                let bytes = fs::read(self.versions_dir(key)?.join(&meta.version))?;
+                let bytes = fs::read(self.version_path(key, &meta.version)?)?;
                 Ok((bytes, meta))
             }
             Some(v) => {
@@ -335,12 +407,11 @@ impl FsBackend {
     }
 
     fn list_blocking(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
-        let heads = self.root.join("heads");
         let (folder, _) = match prefix.rfind('/') {
             Some(i) => prefix.split_at(i + 1),
             None => ("", prefix),
         };
-        let start = Self::folder_dir(&heads, folder);
+        let start = self.folder_dir(folder)?;
         let mut out = vec![];
         let mut stack = vec![(start, folder.to_string())];
         // Bounded by the tree on disk; each directory is visited once.
@@ -383,13 +454,14 @@ impl FsBackend {
         for entry in rd {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(".tmp-") {
-                continue;
-            }
             let (version, deleted) = match name.strip_suffix(".del") {
                 Some(v) => (v.to_string(), true),
                 None => (name.clone(), false),
             };
+            // A write in progress, or not a file of the store's.
+            if check_version(&version).is_err() {
+                continue;
+            }
             let size = if deleted { 0 } else { entry.metadata()?.len() };
             out.push(VersionInfo {
                 latest: !deleted && head.as_ref().is_some_and(|h| h.version == version),
@@ -405,18 +477,6 @@ impl FsBackend {
 }
 
 impl FsBackend {
-    fn version_path(&self, key: &str, version: &str) -> Result<PathBuf> {
-        if version.is_empty()
-            || version.contains('/')
-            || version.contains("..")
-            || version.ends_with(".del")
-            || version.starts_with('.')
-        {
-            return Err(Error::Invalid(format!("version {version:?}")));
-        }
-        Ok(self.versions_dir(key)?.join(version))
-    }
-
     fn get_range_blocking(
         &self,
         key: &str,
@@ -484,12 +544,14 @@ impl FsBackend {
         };
         let _lock = self.lock()?;
         let current = self.read_head(key)?;
-        if let Err(e) = Self::check(&cond, current.as_ref(), key) {
+        if let Err(e) = Self::check_name(key, current.as_ref())
+            .and_then(|()| Self::check(&cond, current.as_ref(), key))
+        {
             let _ = fs::remove_file(&tmp);
             return Err(e);
         }
         let version = Self::new_version();
-        fs::rename(&tmp, dir.join(&version)).inspect_err(|_| {
+        fs::rename(&tmp, self.version_path(key, &version)?).inspect_err(|_| {
             let _ = fs::remove_file(&tmp);
         })?;
         let meta = ObjectMeta {
@@ -503,24 +565,24 @@ impl FsBackend {
         Ok(meta)
     }
 
-    fn copy_blocking(&self, from: &str, to: &str, cond: Condition) -> Result<ObjectMeta> {
+    /// `to` may keep a name from before names had to be portable: moving a
+    /// Space's folder copies what is in it. [`crate::Session`] checks the
+    /// names its callers choose.
+    fn copy_blocking(&self, src: &ObjectMeta, to: &str, cond: Condition) -> Result<ObjectMeta> {
         let _lock = self.lock()?;
         Self::check(&cond, self.read_head(to)?.as_ref(), to)?;
-        let src = self
-            .read_head(from)?
-            .ok_or_else(|| Error::NotFound(from.to_string()))?;
         let dir = self.versions_dir(to)?;
         self.ensure_root()?;
         fs::create_dir_all(&dir)?;
         let version = Self::new_version();
-        let dst = dir.join(&version);
+        let dst = self.version_path(to, &version)?;
         cua_home::guard_write(&dst)?;
         // A clone on APFS; a copy elsewhere.
-        fs::copy(self.versions_dir(from)?.join(&src.version), &dst)?;
+        fs::copy(self.version_path(&src.key, &src.version)?, &dst)?;
         let meta = ObjectMeta {
             key: to.to_string(),
             size: src.size,
-            etag: src.etag,
+            etag: src.etag.clone(),
             version,
             modified_ms: now_ms(),
         };
@@ -552,7 +614,7 @@ impl FsBackend {
     }
 
     fn list_dir_blocking(&self, folder: &str) -> Result<(Vec<ObjectMeta>, Vec<String>)> {
-        let dir = Self::folder_dir(&self.root.join("heads"), folder);
+        let dir = self.folder_dir(folder)?;
         let rd = match fs::read_dir(&dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], vec![])),
@@ -710,7 +772,7 @@ impl FsBackend {
         let (me, key, version) = (self.clone(), key.to_string(), version.to_string());
         blocking(move || {
             let _lock = me.lock()?;
-            let marker = me.versions_dir(&key)?.join(format!("{version}.del"));
+            let marker = me.marker_path(&key, &version)?;
             if !marker.is_file() {
                 Self::atomic_write(&marker, b"")?;
             }
@@ -821,6 +883,24 @@ fn device_sync(f: &File) -> Result<()> {
     Ok(f.sync_data()?)
 }
 
+/// Whether `v` has the form [`FsBackend::new_version`] gives: 13 digits, a
+/// `-` and 8 lowercase hex digits.
+fn check_version(v: &str) -> Result<()> {
+    let ok = v.split_once('-').is_some_and(|(ms, id)| {
+        ms.len() == 13
+            && ms.bytes().all(|b| b.is_ascii_digit())
+            && id.len() == 8
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Invalid(format!("version {v:?}")))
+    }
+}
+
 fn version_ms(v: &str) -> u64 {
     v.split('-')
         .next()
@@ -889,14 +969,14 @@ impl Backend for FsBackend {
         blocking(move || me.list_dir_blocking(&folder)).await
     }
 
-    async fn copy(&self, from: &str, to: &str) -> Result<ObjectMeta> {
-        let (me, from, to) = (self.clone(), from.to_string(), to.to_string());
-        blocking(move || me.copy_blocking(&from, &to, Condition::None)).await
-    }
-
-    async fn copy_new(&self, from: &str, to: &str) -> Result<ObjectMeta> {
-        let (me, from, to) = (self.clone(), from.to_string(), to.to_string());
-        blocking(move || me.copy_blocking(&from, &to, Condition::IfNoneMatch)).await
+    async fn copy_version(
+        &self,
+        src: &ObjectMeta,
+        to: &str,
+        cond: Condition,
+    ) -> Result<ObjectMeta> {
+        let (me, src, to) = (self.clone(), src.clone(), to.to_string());
+        blocking(move || me.copy_blocking(&src, &to, cond)).await
     }
 
     fn identity(&self) -> String {
@@ -1111,6 +1191,166 @@ mod tests {
         assert!(b.get("a/b.txt", Some("../../x")).await.is_err());
     }
 
+    /// Version ids come from agents (`volume_read`, `volume_restore`) and
+    /// from other machines: only the store's own form reaches the disk.
+    #[tokio::test]
+    async fn a_version_id_is_never_a_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path().join("data"));
+        let m = b.put("k", b"v".to_vec(), Condition::None).await.unwrap();
+        for _ in 0..1000 {
+            check_version(&FsBackend::new_version()).unwrap();
+        }
+        let upper = m.version.to_uppercase() + "A";
+        let marker = format!("{}.del", m.version);
+        let stream = format!("{}:x", m.version);
+        let padded = format!("{} ", m.version);
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".tmp-1",
+            "../../x",
+            "\\Users\\me\\.ssh\\id_ed25519",
+            "C:\\Users\\me\\.ssh\\id_ed25519",
+            "C:x",
+            "\\\\host\\share\\x",
+            "\\\\?\\C:\\x",
+            "/etc/passwd",
+            "0000000000001-0000000\0",
+            "0000000000001-0000000G",
+            "0000000000001-0000000A",
+            "0000000000001",
+            "1-00000000",
+            &upper,
+            &marker,
+            &stream,
+            &padded,
+        ] {
+            let meta = ObjectMeta {
+                version: bad.to_string(),
+                ..m.clone()
+            };
+            let refused = [
+                b.get("k", Some(bad)).await.err(),
+                b.get_range("k", bad, 0, 1).await.err(),
+                b.version_file("k", bad).err(),
+                b.copy_version(&meta, "k2", Condition::None).await.err(),
+                b.apply_put(meta.clone(), ApplySource::Bytes(vec![]))
+                    .await
+                    .err(),
+                b.apply_many(vec![(meta.clone(), vec![])]).await.err(),
+                b.apply_delete("k", bad).await.err(),
+                b.set_head("k", Some(meta)).await.err(),
+                b.purge_version("k", bad).await.err(),
+            ];
+            for (i, e) in refused.into_iter().enumerate() {
+                assert_eq!(e.expect(bad).tag(), "invalid_argument", "{i} {bad:?}");
+            }
+        }
+        // A head that was tampered with does not lead anywhere either.
+        let head = b.head_path("k").unwrap();
+        let forged = ObjectMeta {
+            version: "../../../secret".into(),
+            ..m.clone()
+        };
+        fs::write(dir.path().join("secret"), b"s").unwrap();
+        fs::write(&head, serde_json::to_vec(&forged).unwrap()).unwrap();
+        assert_eq!(
+            b.get("k", None).await.unwrap_err().tag(),
+            "invalid_argument"
+        );
+        assert_eq!(b.get("k", Some(&m.version)).await.unwrap().0, b"v");
+    }
+
+    #[tokio::test]
+    async fn new_names_are_portable_and_old_ones_stay_within_reach() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path().join("data"));
+        let file = dir.path().join("f");
+        fs::write(&file, b"x").unwrap();
+        for bad in ["C:x", "a/b:c", "a/nul.txt", "a\\b", "a/\0", "../x", "a//b"] {
+            let refused = [
+                b.put(bad, vec![], Condition::None).await.err(),
+                b.put_file(bad, &file, Condition::None).await.err(),
+                b.put_many(vec![("ok".into(), vec![]), (bad.into(), vec![])])
+                    .await
+                    .err(),
+            ];
+            for e in refused {
+                assert_eq!(e.expect(bad).tag(), "invalid_argument", "{bad:?}");
+            }
+        }
+        for bad in ["a\\b/", "../", "a/\0/"] {
+            assert!(b.list(bad).await.is_err(), "{bad:?}");
+            assert!(b.list_dir(bad).await.is_err(), "{bad:?}");
+        }
+        assert!(b.list("").await.unwrap().is_empty());
+        // A file named before names had to be portable.
+        let old = "a/12:30.md";
+        let meta = ObjectMeta {
+            key: old.into(),
+            size: 1,
+            etag: sha256_hex(b"1"),
+            version: FsBackend::new_version(),
+            modified_ms: 0,
+        };
+        let applied = b.apply_put(meta, ApplySource::Bytes(b"1".to_vec())).await;
+        if cfg!(windows) {
+            assert_eq!(applied.unwrap_err().tag(), "invalid_argument");
+            return;
+        }
+        applied.unwrap();
+        b.put(old, b"2".to_vec(), Condition::None).await.unwrap();
+        assert_eq!(b.get(old, None).await.unwrap().0, b"2");
+        b.copy_new(old, "a/12.30.md").await.unwrap();
+        b.delete(old, Condition::None).await.unwrap();
+        assert_eq!(b.list("a/").await.unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_does_not_lead_out_of_the_store() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        // The store itself may be reached through a link.
+        fs::create_dir(dir.path().join("real")).unwrap();
+        symlink(dir.path().join("real"), dir.path().join("data")).unwrap();
+        let b = FsBackend::new(dir.path().join("data"));
+        let m = b.put("a/k", b"v".to_vec(), Condition::None).await.unwrap();
+        assert_eq!(b.get("a/k", None).await.unwrap().0, b"v");
+
+        let out = dir.path().join("out");
+        fs::create_dir_all(out.join("k.o")).unwrap();
+        fs::write(out.join("k.o").join(&m.version), b"host").unwrap();
+        for tree in ["heads", "versions"] {
+            symlink(&out, dir.path().join("real").join(tree).join("out.d")).unwrap();
+            symlink(
+                dir.path().join("gone"),
+                dir.path().join("real").join(tree).join("gone.d"),
+            )
+            .unwrap();
+        }
+        for key in ["out/k", "gone/k"] {
+            let refused = [
+                b.get(key, Some(&m.version)).await.err(),
+                b.put(key, vec![], Condition::None).await.err(),
+                b.list_dir(&key[..key.len() - 1]).await.err(),
+            ];
+            for e in refused {
+                assert_eq!(e.expect(key).tag(), "invalid_argument", "{key}");
+            }
+        }
+        // A version that is itself a link.
+        let version = FsBackend::new_version();
+        let leaf = dir.path().join("real/versions/a.d/k.o").join(&version);
+        symlink(out.join("k.o").join(&m.version), leaf).unwrap();
+        assert_eq!(
+            b.get("a/k", Some(&version)).await.unwrap_err().tag(),
+            "invalid_argument"
+        );
+    }
+
     #[tokio::test]
     async fn concurrent_creates_have_one_winner() {
         let dir = tempfile::tempdir().unwrap();
@@ -1281,7 +1521,7 @@ mod tests {
         );
 
         assert_eq!(
-            b.get("v.txt", Some("0000000000001-missing0"))
+            b.get("v.txt", Some("0000000000001-00000000"))
                 .await
                 .unwrap_err()
                 .tag(),

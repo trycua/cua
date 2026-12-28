@@ -139,6 +139,125 @@ describe("the .deb's removal script (CUA-1521)", () => {
     expect(existsSync(path.join(home, ".local/share/cua-spaces/daemon"))).toBe(true);
   });
 
+  describe.skipIf(process.platform === "win32")("process matching and daemon-dir guards", () => {
+    const runHarness = (home: string, body: string) => {
+      const full = readFileSync(script, "utf8");
+      const marker = '\ncase "${1:-}" in\n';
+      const idx = full.indexOf(marker);
+      expect(idx).toBeGreaterThan(0);
+      const lib = path.join(tmp(), "prerm-lib.sh");
+      const log = path.join(tmp(), "log");
+      writeFileSync(lib, `${full.slice(0, idx)}\n`);
+      const r = spawnSync("sh", ["-c", `LIB="$1"\nLOG="$2"\n. "$LIB"\nCUA=/nonexistent\n${body}\n`, "sh", lib, log], {
+        env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, XDG_DATA_HOME: "/nonexistent" },
+        encoding: "utf8",
+      });
+      return {
+        ...r,
+        log: existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean) : [],
+      };
+    };
+
+    const procStubs = `
+pid=$(($$ + 1))
+readlink() { printf 'readlink:%s\\n' "$1" >> "$LOG"; echo /usr/bin/unrelated; }
+sed() { echo 1000; }
+id() { echo 1000; }
+kill() { printf 'kill:%s\\n' "$*" >> "$LOG"; }
+sleep() { :; }
+`;
+
+    it("refuses empty, root, and relative folder paths in runs_from and stop_running", () => {
+      const home = tmp();
+      const bad = runHarness(
+        home,
+        `${procStubs}
+for dir in "" "/" "." "relative" "usr/bin"; do
+  if runs_from "$pid" "$dir"; then printf 'matched:%s\\n' "$dir" >> "$LOG"; fi
+done
+running_from() { printf 'scan:%s\\n' "$1" >> "$LOG"; echo "$pid"; }
+for dir in "" "/" "." "relative" "usr/bin"; do
+  stop_running "$dir"
+done
+`,
+      );
+      expect(bad.status).toBe(0);
+      expect(bad.log).toEqual([]);
+
+      const good = runHarness(
+        home,
+        `${procStubs}
+if runs_from "$pid" /usr/bin; then echo matched >> "$LOG"; fi
+running_from() {
+  printf 'scan:%s\\n' "$1" >> "$LOG"
+  if [ ! -f "$LOG.stopped" ]; then echo "$pid"; fi
+}
+kill() {
+  printf 'kill:%s\\n' "$*" >> "$LOG"
+  : > "$LOG.stopped"
+}
+stop_running /usr/bin
+`,
+      );
+      expect(good.status).toBe(0);
+      expect(good.log).toContain("matched");
+      expect(good.log).toContain("scan:/usr/bin");
+      expect(good.log.some((l) => /^kill:-s TERM \d+$/.test(l))).toBe(true);
+    });
+
+    it("does not call stop_running or signal unrelated processes when the daemon folder is missing", () => {
+      const home = tmp();
+      const direct = runHarness(home, 'stop_running() { printf "stop:%s\\n" "$1" >> "$LOG"; }\nclean_home\n');
+      expect(direct.status).toBe(0);
+      expect(direct.log).toEqual([]);
+
+      const full = runHarness(
+        home,
+        `${procStubs}
+running_from() {
+  printf 'scan:%s\\n' "$1" >> "$LOG"
+  if runs_from "$pid" "$1"; then echo "$pid"; fi
+}
+as_user
+`,
+      );
+      expect(full.status).toBe(0);
+      expect(full.log.filter((l) => l.startsWith("scan:"))).toEqual(["scan:/opt/Cua Spaces"]);
+      expect(full.log.some((l) => l.startsWith("kill:"))).toBe(false);
+    });
+
+    it.skipIf(process.getuid?.() === 0)("does not call stop_running or signal unrelated processes when the daemon folder is unsearchable", () => {
+      const home = tmp();
+      const daemon = path.join(home, ".local/share/cua-spaces/daemon");
+      mkdirSync(daemon, { recursive: true });
+      writeFileSync(path.join(daemon, "cua"), "x");
+      chmodSync(daemon, 0o000);
+      try {
+        const direct = runHarness(home, 'stop_running() { printf "stop:%s\\n" "$1" >> "$LOG"; }\nclean_home || true\n');
+        expect(direct.status).toBe(0);
+        expect(direct.log).toEqual([]);
+        expect(direct.stderr).not.toContain("cd:");
+
+        const full = runHarness(
+          home,
+          `${procStubs}
+running_from() {
+  printf 'scan:%s\\n' "$1" >> "$LOG"
+  if runs_from "$pid" "$1"; then echo "$pid"; fi
+}
+as_user || true
+`,
+        );
+        expect(full.status).toBe(0);
+        expect(full.log.filter((l) => l.startsWith("scan:"))).toEqual(["scan:/opt/Cua Spaces"]);
+        expect(full.log.some((l) => l.startsWith("kill:"))).toBe(false);
+        expect(full.stderr).not.toContain("cd:");
+      } finally {
+        if (existsSync(daemon)) chmodSync(daemon, 0o700);
+      }
+    });
+  });
+
   // The user's stage looks for a running app: not on a computer that has one installed.
   describe.skipIf(process.platform === "win32" || existsSync("/opt/Cua Spaces"))("as the user", () => {
     const run = (home: string) => {
@@ -210,6 +329,39 @@ describe("the .deb's removal script (CUA-1521)", () => {
         other.kill("SIGKILL");
       }
     });
+
+    it.skipIf(process.getuid?.() === 0)("exits cleanly without cd errors when the daemon folder is unsearchable", () => {
+      const home = tmp();
+      const daemon = path.join(home, ".local/share/cua-spaces/daemon");
+      put(path.join(daemon, "cua"));
+      chmodSync(daemon, 0o000);
+      try {
+        expect(run(home)).not.toContain("cd:");
+      } finally {
+        if (existsSync(daemon)) chmodSync(daemon, 0o700);
+      }
+    });
+
+    it.runIf(process.platform === "linux" && process.getuid?.() !== 0)(
+      "leaves unrelated processes running when the daemon folder is missing or unsearchable",
+      async () => {
+        const missingHome = tmp();
+        const lockedHome = tmp();
+        const daemon = path.join(lockedHome, ".local/share/cua-spaces/daemon");
+        put(path.join(daemon, "cua"));
+        chmodSync(daemon, 0o000);
+        const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+        try {
+          await new Promise((resolve) => other.once("spawn", resolve));
+          run(missingHome);
+          run(lockedHome);
+          expect(other.exitCode ?? other.signalCode).toBeNull();
+        } finally {
+          if (existsSync(daemon)) chmodSync(daemon, 0o700);
+          other.kill("SIGKILL");
+        }
+      },
+    );
   });
 });
 

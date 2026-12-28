@@ -75,6 +75,7 @@ clean_users() {
 # Whether <pid> is this user's and runs a program under <folder>. By the
 # program itself, not the command line, which any process can choose.
 runs_from() {
+  case "$2" in /?*) ;; *) return 1 ;; esac
   [ "$1" -gt 1 ] && [ "$1" != "$$" ] || return 1
   case "$(readlink "/proc/$1/exe" 2>/dev/null)" in "$2"/*) ;; *) return 1 ;; esac
   # Root may read every process: only its own count.
@@ -91,6 +92,7 @@ running_from() {
 # Ends them: asks, waits up to five seconds, then forces what is left. Each
 # one is checked again right before its signal.
 stop_running() {
+  case "$1" in /?*) ;; *) return 0 ;; esac
   for signal in TERM KILL; do
     pids=$(running_from "$1")
     [ -n "$pids" ] || return 0
@@ -127,7 +129,7 @@ turn_off() {
     timeout -k 5 20 systemctl --user disable --now "$name" >/dev/null 2>&1 || true
   fi
   # A driver no service manager runs.
-  if host=$(cd "$ch/host/bin" 2>/dev/null && pwd -P); then stop_running "$host"; fi
+  if host=$(cd -- "$ch/host/bin" 2>/dev/null && pwd -P); then stop_running "$host"; fi
 }
 
 # Whether <path under home> is reached through a symlink: nothing is deleted there.
@@ -163,7 +165,7 @@ clean_home() {
   # The copy of cua the daemon runs from when it cannot run from the package.
   data=.local/share/cua-spaces/daemon
   if [ -d "$HOME/$data" ] && ! has_symlink "$data"; then
-    stop_running "$(cd "$HOME/$data" && pwd -P)"
+    if daemon=$(cd -- "$HOME/$data" 2>/dev/null && pwd -P); then stop_running "$daemon"; fi
     rm -rf -- "${HOME:?}/$data"
   fi
 }
@@ -183,7 +185,7 @@ as_user() {
 case "${1:-}" in
 remove | purge)
   # Absolute, as each user's stage starts in /.
-  SELF="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+  SELF="$(cd -- "$(dirname -- "$0")" && pwd -P)/$(basename -- "$0")"
   clean_users
   ;;
 --as-user) as_user ;;

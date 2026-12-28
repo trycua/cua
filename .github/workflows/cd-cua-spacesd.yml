@@ -95,19 +95,24 @@ jobs:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/cua-spacesd-v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/cua-spacesd-v}"
-            REF="$GITHUB_REF"
-            PUBLISH=true
-          else
-            VERSION="${INPUT_VERSION#v}"
-            if [[ "$INPUT_DRY_RUN" == "false" ]]; then
+          if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" || -n "${INPUT_VERSION:-}" ]]; then
+            VERSION="${INPUT_VERSION:-}"
+            VERSION="${VERSION#v}"
+            [ -n "$VERSION" ] || { echo "::error::workflow_dispatch requires a version input"; exit 1; }
+            if [[ "${INPUT_DRY_RUN:-}" == "false" ]]; then
               REF="refs/tags/cua-spacesd-v$VERSION"
               PUBLISH=true
             else
               REF="$GITHUB_SHA"
               PUBLISH=false
             fi
+          elif [[ "$GITHUB_REF" == refs/tags/cua-spacesd-v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/cua-spacesd-v}"
+            REF="$GITHUB_REF"
+            PUBLISH=true
+          else
+            echo "::error::unexpected ref $GITHUB_REF for event ${GITHUB_EVENT_NAME:-unknown}"
+            exit 1
           fi
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "invalid version $VERSION" >&2; exit 1

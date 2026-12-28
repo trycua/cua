@@ -69,7 +69,8 @@ done
 case "$url" in
   */releases/tags/*)
     python3 -c 'import json,os,sys
-print(json.dumps({"assets":[{"id":i,"name":n} for i,n in enumerate(sorted(os.listdir(sys.argv[1])))]}))' "$REL" ;;
+oid=os.environ.get("CURL_ASSET_ID")
+print(json.dumps({"assets":[{"id":i if oid is None else oid,"name":n} for i,n in enumerate(sorted(os.listdir(sys.argv[1])))]}))' "$REL" ;;
   */releases/assets/*)
     python3 -c 'import os,shutil,sys
 d=sys.argv[1]; shutil.copyfile(os.path.join(d,sorted(os.listdir(d))[int(sys.argv[2])]),sys.argv[3])' "$REL" "${url##*/}" "$out" ;;
@@ -222,6 +223,11 @@ mkdir -p "$DEST"; echo evil > "$DEST/cua-spacesd-linux-x86_64"
 offline trycua/cua x86_64 "$DEST"
 expect_ok; expect_log "downloading it again"; expect_installed x86_64; ok
 
+begin "a read-only tampered cached binary is replaced"
+mkdir -p "$DEST"; echo evil > "$DEST/cua-spacesd-linux-x86_64"; chmod 0444 "$DEST/cua-spacesd-linux-x86_64"
+offline trycua/cua x86_64 "$DEST"
+expect_ok; expect_log "downloading it again"; expect_installed x86_64; ok
+
 begin "a cached symlink is replaced, not followed"
 mkdir -p "$DEST" "$C/elsewhere"; cp "$REL/$X86" "$C/target"; chmod 0600 "$C/target"
 ln -s "$C/target" "$DEST/cua-spacesd-linux-x86_64"
@@ -252,6 +258,16 @@ expect_ok; expect_installed x86_64
 if grep -qF "http://" "$CALLS/curl"; then fail "used http://"; fi
 ok
 
+begin "without gh, a non-numeric asset id is refused"
+mkdir -p "$C/bin"
+for tool in bash env awk cat chmod cp dirname git mkdir mktemp mv python3 rm shasum sha256sum tr uname; do
+  if p="$(command -v "$tool")"; then ln -s "$p" "$C/bin/$tool"; fi
+done
+run PATH="$T/curlshim:$T/shims:$C/bin" CURL_ASSET_ID="../123" CUA_SPACESD_TEST_COSIGN="$T/shims/cosign" -- trycua/cua x86_64 "$DEST"
+expect_refused "invalid id"
+if grep -qF "/releases/assets/" "$CALLS/curl"; then fail "fetched an unvalidated asset id"; fi
+ok
+
 begin "with gh, the assets come from the pinned tag"
 run PATH="$T/ghshim:$T/shims:$PATH" CUA_SPACESD_TEST_COSIGN="$T/shims/cosign" -- trycua/cua x86_64 "$DEST"
 expect_ok; expect_installed x86_64
@@ -277,11 +293,17 @@ for url in "http://127.0.0.1:1" "https://example.com" "file://host/x"; do
   expect_refused "must be a file:// URL"; ok
 done
 
-for var in "CUA_SPACESD_TEST_BASE_URL=file:///x" "CUA_SPACESD_TEST_COSIGN=/bin/true"; do
-  begin "${var%%=*} is refused in GitHub Actions"
-  run GITHUB_ACTIONS=true "$var" -- trycua/cua x86_64 "$DEST"
-  expect_refused "not allowed in GitHub Actions"; ok
+for val in true 1; do
+  for var in "CUA_SPACESD_TEST_BASE_URL=file:///x" "CUA_SPACESD_TEST_COSIGN=/bin/true"; do
+    begin "${var%%=*} is refused when GITHUB_ACTIONS=$val"
+    run GITHUB_ACTIONS="$val" "$var" -- trycua/cua x86_64 "$DEST"
+    expect_refused "not allowed in GitHub Actions"; ok
+  done
 done
+
+begin "test overrides are allowed when GITHUB_ACTIONS=false"
+run GITHUB_ACTIONS=false CUA_SPACESD_TEST_BASE_URL="file://$C/release" CUA_SPACESD_TEST_COSIGN="$T/shims/cosign" -- trycua/cua x86_64 "$DEST"
+expect_ok; expect_installed x86_64; ok
 
 for bad in "" "../1.2.3" "1.2" "latest"; do
   begin "VERSION '$bad' is refused"

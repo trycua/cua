@@ -47,7 +47,7 @@ esac
 
 TEST_BASE_URL="${CUA_SPACESD_TEST_BASE_URL:-}"
 TEST_COSIGN="${CUA_SPACESD_TEST_COSIGN:-}"
-if [ -n "$TEST_BASE_URL$TEST_COSIGN" ] && [ "${GITHUB_ACTIONS:-}" = true ]; then
+if [ -n "$TEST_BASE_URL$TEST_COSIGN" ] && [ -n "${GITHUB_ACTIONS:-}" ] && [ "${GITHUB_ACTIONS}" != false ]; then
   die "the CUA_SPACESD_TEST_* overrides are not allowed in GitHub Actions"
 fi
 case "$TEST_BASE_URL" in
@@ -100,6 +100,7 @@ is_plain_file() { [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ]; }
 # download NAME: fetches one release asset to $work/NAME.
 download() {
   local name="$1" rel id
+  rm -f "${work:?}/${name:?}"
   if [ -n "$TEST_BASE_URL" ]; then
     curl -fsS --proto '=file' -o "$work/$name" "$TEST_BASE_URL/$TAG/$name" || return 1
   elif command -v gh >/dev/null 2>&1; then
@@ -113,6 +114,7 @@ download() {
       "https://api.github.com/repos/$REPO/releases/tags/$TAG")" || return 1
     id="$(python3 -c 'import json,sys; n=sys.argv[1]; print(next((a["id"] for a in json.load(sys.stdin)["assets"] if a["name"]==n), ""))' "$name" <<<"$rel")" || return 1
     [ -n "$id" ] || { echo "$TAG has no asset $name" >&2; return 1; }
+    [[ "$id" =~ ^[0-9]+$ ]] || { echo "$TAG asset $name has invalid id '$id'" >&2; return 1; }
     https_get ${auth[@]+"${auth[@]}"} -H "Accept: application/octet-stream" -o "$work/$name" \
       "https://api.github.com/repos/$REPO/releases/assets/$id" || return 1
   fi
@@ -178,7 +180,8 @@ for arch in "${arches[@]}"; do
     if verify "$file" "$work/$bundle"; then
       verified=cached
     else
-      # `download` overwrites the copy.
+      # Remove the rejected copy so a read-only (0444/0555) cache cannot block re-download.
+      rm -f "${file:?}"
       echo "$dest does not verify as $TAG; downloading it again" >&2
     fi
   fi

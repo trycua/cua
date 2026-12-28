@@ -68,6 +68,9 @@ pub fn uv_sha256(target: &str) -> Option<&'static str> {
         .map(|(_, h)| *h)
 }
 
+/// Upper bound for a uv archive (they are about 20 MiB).
+const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
+
 /// The file in a tools directory saying which uv release it holds (the
 /// binary may be for another OS than this one's, so it is not asked).
 const VERSION_FILE: &str = ".uv-version";
@@ -93,18 +96,7 @@ pub async fn ensure_uv_in(dir: &Path, target: &str) -> Result<PathBuf> {
         "{}/{UV_VERSION}/uv-{target}.tar.gz",
         base.trim_end_matches('/')
     );
-    let bytes = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(300))
-        .build()
-        .map_err(|e| Error::Download(e.to_string()))?
-        .get(&url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| Error::Download(format!("{url}: {e}")))?
-        .bytes()
-        .await
-        .map_err(|e| Error::Download(format!("{url}: {e}")))?;
+    let bytes = crate::driver::fetch(&url, MAX_ARCHIVE_BYTES).await?;
     let sha = uv_sha256(target).expect("pinned target");
     let dir = dir.to_path_buf();
     let target = target.to_string();

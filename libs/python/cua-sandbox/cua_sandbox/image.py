@@ -537,6 +537,12 @@ class Image:
     # ── Chainable mutations (return new Image) ───────────────────────────
 
     def _add_layer(self, layer: Dict[str, Any]) -> Image:
+        if layer.get("type") == "pwa_install" and layer.get("builder", "pwa2apk") == "pwa2apk":
+            from cua_sandbox.builder.pwa2apk import PWA2APK_COMMIT
+
+            # Layers are in the cache key, so a new pin is a new key. The commit
+            # of a deserialized layer is replaced: only the pinned one is run.
+            layer = {**layer, "pwa2apk_commit": PWA2APK_COMMIT}
         return self._with(_layers=self._layers + (layer,))
 
     def _with(self, **kwargs) -> Image:
@@ -756,12 +762,7 @@ class Image:
                         "checking it. Use the local AndroidEmulatorRuntime, which validates "
                         "the manifest first, or builder='pwa2apk'."
                     )
-                lines.append(
-                    "# pwa2apk: WebView APK (no Chrome dependency)\n"
-                    "if [ ! -d /tmp/pwa2apk ]; then git clone https://github.com/trycua/pwa2apk.git /tmp/pwa2apk; fi\n"
-                    f"node /tmp/pwa2apk/src/cli.js {shlex.quote(manifest_url)} --output /tmp/pwa.apk\n"
-                    "adb install /tmp/pwa.apk"
-                )
+                lines.append(_pwa2apk_script(manifest_url))
             elif lt == "run":
                 lines.append(layer["command"])
         return "\n".join(lines) + "\n"
@@ -799,6 +800,34 @@ class Image:
             f"Image({self.os_type}/{self.distro}:{self.version}, "
             f"kind={self.kind}, {len(self._layers)} layers{reg})"
         )
+
+
+def _pwa2apk_script(manifest_url: str) -> str:
+    """Shell commands that build the PWA with pwa2apk at the pinned commit and
+    install it.
+
+    The checkout is a new private directory, so one that is already in /tmp is
+    never used. Gradle checks its own download against the pinned digest.
+    """
+    from cua_sandbox.builder.pwa2apk import GRADLE_SHA256, PWA2APK_COMMIT, PWA2APK_REPO
+
+    return "\n".join(
+        [
+            "# pwa2apk: WebView APK (no Chrome dependency)",
+            'pwa2apk="$(mktemp -d "${TMPDIR:-/tmp}/pwa2apk.XXXXXXXX")"',
+            'git -C "$pwa2apk" init --quiet --template=',
+            f'git -C "$pwa2apk" fetch --quiet --depth=1 {PWA2APK_REPO} {PWA2APK_COMMIT}',
+            f'git -C "$pwa2apk" checkout --quiet --detach {PWA2APK_COMMIT}',
+            f'if [ "$(git -C "$pwa2apk" rev-parse HEAD)" != {PWA2APK_COMMIT} ]; then',
+            f'  echo "pwa2apk is not at the pinned commit {PWA2APK_COMMIT}" >&2',
+            "  exit 1",
+            "fi",
+            f"printf '\\ndistributionSha256Sum=%s\\n' {GRADLE_SHA256}"
+            ' >> "$pwa2apk/template/gradle/wrapper/gradle-wrapper.properties"',
+            f'node "$pwa2apk/src/cli.js" {shlex.quote(manifest_url)} --output "$pwa2apk/pwa.apk"',
+            'adb install "$pwa2apk/pwa.apk"',
+        ]
+    )
 
 
 def registry_image(image: Image) -> Optional[str]:

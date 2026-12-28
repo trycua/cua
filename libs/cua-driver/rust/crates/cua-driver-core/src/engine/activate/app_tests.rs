@@ -42,6 +42,8 @@ struct Fake {
     ignores: usize,
     /// The app does not say what is minimized.
     silent: bool,
+    /// The window belongs to another app by now.
+    reassigned: bool,
     did: Vec<String>,
 }
 
@@ -80,6 +82,9 @@ impl AppFront for Fake {
     }
     fn request_window(&mut self, _: u64) -> Requested {
         self.did("request");
+        if self.reassigned {
+            return Requested::default();
+        }
         self.seen = self.then.unwrap_or(self.seen);
         self.active = true;
         Requested {
@@ -148,6 +153,17 @@ fn a_window_that_is_in_front_is_made_key_and_not_activated_again() {
         restored: false,
     };
     assert!(!FRONT.already_front(APP, sliding_into_the_dock));
+}
+
+#[test]
+fn a_window_that_changed_hands_is_not_raised_for_one_action() {
+    let mut app = Fake {
+        seen: BEHIND,
+        reassigned: true,
+        ..Default::default()
+    };
+    assert!(!borrow_window(&mut app, APP));
+    assert_eq!(app.did, ["request"]);
 }
 
 #[test]

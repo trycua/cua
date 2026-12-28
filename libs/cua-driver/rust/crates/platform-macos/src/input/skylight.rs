@@ -2114,12 +2114,17 @@ pub fn set_front_process_persistently(target_pid: pid_t, target_wid: u32) -> boo
 }
 
 /// [`set_front_process_persistently`], then [`make_exact_window_key`], for the
-/// process of one lookup. Returns whether each was accepted.
-pub(crate) fn front_with_key(pid: pid_t, wid: u32) -> (bool, bool) {
+/// process of one lookup. Returns whether each was accepted, or `None` when
+/// the window is not `pid`'s (any more).
+pub(crate) fn front_with_key(pid: pid_t, wid: u32) -> Option<(bool, bool)> {
     desktop().note_activation();
-    psn_to_front(pid, wid).map_or((false, false), |psn| {
+    let psn = match lookup_window_psn(wid) {
+        WindowPsnLookup::Unavailable => process_psn_for_pid(pid),
+        lookup => Some(owned_psn(pid, lookup, pid_of)?),
+    };
+    Some(psn.map_or((false, false), |psn| {
         (set_front(psn, wid), make_window_key(psn, wid))
-    })
+    }))
 }
 
 fn set_front(psn: Psn, target_wid: u32) -> bool {
@@ -2354,11 +2359,13 @@ pub(crate) fn check_window_owner(pid: pid_t, window_id: u32) -> Result<(), Refus
 
 /// [`check_window_owner`] for a window that only helps input addressed to
 /// `pid`: it is described only when WindowServer does not name `pid` for it.
-pub(crate) fn check_assist_owner(pid: pid_t, wid: u32) -> Result<(), Refusal> {
-    if owned_psn(pid, lookup_window_psn(wid), pid_of).is_some() {
-        return Ok(());
+/// Returns whether `pid` is in front already.
+pub(crate) fn check_assist_owner(pid: pid_t, wid: u32) -> Result<bool, Refusal> {
+    if let Some(psn) = owned_psn(pid, lookup_window_psn(wid), pid_of) {
+        return Ok(front_psn() == Some(psn));
     }
-    check_window_owner(pid, wid)
+    check_window_owner(pid, wid)?;
+    Ok(front_process_matches(pid, wid) == Some(true))
 }
 
 /// The process to bring forward for `wid`. `confirm_owner` has it proven to be

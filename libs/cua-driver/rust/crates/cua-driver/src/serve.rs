@@ -159,16 +159,10 @@ async fn serve_claimed_socket(
 
     let (service, shutdown_requested) = connection::Service::new(sdk.clone());
     #[cfg(target_os = "macos")]
-    let service = service.with_display_frame_root(
-        (!listener.is_default_endpoint())
-            .then(|| {
-                std::path::Path::new(socket_path)
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .map(std::path::Path::to_path_buf)
-            })
-            .flatten(),
-    );
+    let service = service.with_display_frame_root(display_frame_root_for_socket(
+        socket_path,
+        listener.is_default_endpoint(),
+    ));
     let shutdown_reason = async {
         tokio::select! {
             _ = shutdown_requested => "Cua Driver daemon shutting down.",
@@ -215,6 +209,21 @@ async fn serve_claimed_socket(
         .await
         .map_err(|error| anyhow::anyhow!("shut down SDK runtime: {error}"))?;
     result
+}
+
+#[cfg(target_os = "macos")]
+fn display_frame_root_for_socket(
+    socket_path: &str,
+    is_default_endpoint: bool,
+) -> Option<std::path::PathBuf> {
+    (!is_default_endpoint)
+        .then(|| {
+            std::path::Path::new(socket_path)
+                .parent()
+                .filter(|parent| parent.is_absolute())
+                .map(std::path::Path::to_path_buf)
+        })
+        .flatten()
 }
 
 fn reap_finished_connections(connection_tasks: &mut tokio::task::JoinSet<()>) {
@@ -444,5 +453,35 @@ mod connection_reaping_tests {
         }
         reap_finished_connections(&mut tasks);
         assert!(tasks.is_empty());
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod display_frame_root_tests {
+    use super::display_frame_root_for_socket;
+    use std::path::PathBuf;
+
+    #[test]
+    fn requires_non_default_absolute_socket_parent() {
+        assert_eq!(
+            display_frame_root_for_socket("/var/tmp/sockdir/cua-driver.sock", false),
+            Some(PathBuf::from("/var/tmp/sockdir"))
+        );
+        assert_eq!(
+            display_frame_root_for_socket("/var/tmp/sockdir/cua-driver.sock", true),
+            None
+        );
+        assert_eq!(
+            display_frame_root_for_socket("cua-driver.sock", false),
+            None
+        );
+        assert_eq!(
+            display_frame_root_for_socket("./cua-driver.sock", false),
+            None
+        );
+        assert_eq!(
+            display_frame_root_for_socket("relative/dir/cua-driver.sock", false),
+            None
+        );
     }
 }

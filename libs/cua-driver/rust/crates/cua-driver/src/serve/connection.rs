@@ -160,7 +160,7 @@ impl Connection {
             .ok_or_else(|| DaemonResponse::err("invalid daemon protocol or grant", 65))
     }
 
-    async fn answer(&mut self, mut request: DaemonRequest) -> DaemonResponse {
+    async fn answer(&mut self, request: DaemonRequest) -> DaemonResponse {
         let sdk = &self.service.sdk;
         match request.method.as_str() {
             "metadata" => daemon_metadata_response(
@@ -204,11 +204,12 @@ impl Connection {
                 if request.name.as_deref() == Some("get_window_state") {
                     if let (Some(root), Some(path)) = (
                         self.service.display_frame_root.clone(),
-                        request.display_frame_path.take(),
+                        request.display_frame_path.as_deref(),
                     ) {
+                        let path = std::path::PathBuf::from(path);
                         return cua_driver_core::desktop_state::Dispatch::with_display_frame(
                             root,
-                            std::path::PathBuf::from(path),
+                            path,
                             cua_driver_live::invoke_daemon_tool(sdk, request),
                         )
                         .await;

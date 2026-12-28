@@ -49,7 +49,7 @@ pub(super) fn try_crop_window(
     root: &Path,
     path: &Path,
 ) -> Option<(RawCapture, WindowDescription)> {
-    if off_space || seen.layer != 0 || !seen.is_on_screen || seen.alpha <= 0.0 {
+    if !is_crop_candidate(seen, off_space) {
         return None;
     }
     let displays = displays::active();
@@ -73,6 +73,10 @@ pub(super) fn try_crop_window(
         return None;
     }
     Some((raw, now))
+}
+
+fn is_crop_candidate(seen: &WindowDescription, off_space: bool) -> bool {
+    !off_space && seen.layer == 0 && seen.is_on_screen && seen.alpha > 0.0
 }
 
 fn rects_intersect(a: &WindowBounds, b: &WindowBounds) -> bool {
@@ -335,6 +339,17 @@ mod tests {
         img.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
             .expect("encode test PNG");
         out
+    }
+
+    #[test]
+    fn crop_candidate_rejects_non_positive_and_nan_alpha() {
+        let visible = win(1, 100, (0.0, 0.0, 200.0, 150.0), 0, true, 1.0);
+        assert!(is_crop_candidate(&visible, false));
+        assert!(!is_crop_candidate(&visible, true));
+        for alpha in [0.0, -0.0, -0.5, f64::NAN] {
+            let candidate = win(1, 100, (0.0, 0.0, 200.0, 150.0), 0, true, alpha);
+            assert!(!is_crop_candidate(&candidate, false), "alpha={alpha:?}");
+        }
     }
 
     #[test]

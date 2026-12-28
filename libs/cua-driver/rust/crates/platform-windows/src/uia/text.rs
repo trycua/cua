@@ -125,16 +125,22 @@ pub(crate) enum ValueRefused {
 }
 
 /// Replace the element's value through ValuePattern, or RangeValuePattern.
+///
+/// When `shield` is true, wraps the call in the `EnableWindow` foreground-steal
+/// bypass (for background writes, or foreground writes whose window is not yet
+/// in front).
 pub(crate) fn set(
     element: &RetainedElement,
     hwnd: u64,
     value: &str,
+    shield: bool,
 ) -> Result<ValueSet, ValueRefused> {
     let elem = view(element);
     let is_combo = unsafe { elem.CurrentControlType() }
         .is_ok_and(|control_type| control_type == UIA_ComboBoxControlTypeId);
+    let shield_hwnd = if shield { hwnd as isize } else { 0 };
     // Try ValuePattern first (text inputs, editable combos, etc).
-    // The SetValue is shielded by the EnableWindow bypass: a
+    // When shielded, the SetValue uses the EnableWindow bypass: a
     // Chromium/Electron (or XAML) SetValue handler self-foregrounds via
     // SetForegroundWindow, which WS_EX_NOACTIVATE alone does not stop;
     // disabling the host for the duration does, while the a11y-channel
@@ -143,7 +149,7 @@ pub(crate) fn set(
     if let Ok(pattern) = unsafe { elem.GetCurrentPattern(UIA_ValuePatternId) } {
         if let Ok(vp) = pattern.cast::<IUIAutomationValuePattern>() {
             let set =
-                run_with_uwp_bypass(hwnd as isize, || unsafe { vp.SetValue(&BSTR::from(value)) });
+                run_with_uwp_bypass(shield_hwnd, || unsafe { vp.SetValue(&BSTR::from(value)) });
             match set {
                 Ok(()) if is_combo => return Ok(ValueSet::ComboBox),
                 Ok(()) => return Ok(ValueSet::ValuePattern),
@@ -160,7 +166,7 @@ pub(crate) fn set(
                 let detail = format!("the element is a numeric range, and {value:?} is no number");
                 ValueRefused::Failed(Refusal::new(RefusalCode::InvalidArguments, detail))
             })?;
-            run_with_uwp_bypass(hwnd as isize, || unsafe { rv.SetValue(parsed) })
+            run_with_uwp_bypass(shield_hwnd, || unsafe { rv.SetValue(parsed) })
                 .map_err(|error| ValueRefused::Failed(Refusal::failed(error.to_string())))?;
             return Ok(ValueSet::RangeValuePattern);
         }

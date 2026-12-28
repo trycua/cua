@@ -23,11 +23,17 @@ use cua_driver_core::{
     typed_text::normalize_newlines,
 };
 use std::{convert::Infallible, time::Duration};
+use windows::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT},
+};
 
 pub(crate) struct Aim {
     target: Target,
     /// Where a click gives the field the focus, if UI Automation can't.
     at: Option<(i32, i32)>,
+    /// Whether `control_set_value` completed a direct write instead of typing.
+    direct_write: bool,
 }
 
 #[async_trait]
@@ -47,7 +53,11 @@ impl Perform<String> for Native {
         if !uia {
             return Err(no_route(&target, "an MSAA element takes no value"));
         }
-        Ok(Aim { target, at: None })
+        Ok(Aim {
+            target,
+            at: None,
+            direct_write: false,
+        })
     }
 
     /// The viewer can see *where* the agent is acting, as for a click.
@@ -89,6 +99,7 @@ impl Values for Native {
         let front = mode.is_foreground();
         let (written, at) = blocking(move || write(&target, &value, front, still)).await??;
         act.aim.at = at;
+        act.aim.direct_write = !matches!(written, Written::NeedsTyping);
         Ok(written)
     }
 
@@ -115,12 +126,21 @@ impl Values for Native {
         ActionTransport::WindowsSendInput
     }
 
+    fn focus_written(&self, act: &Aimed<Self, String>) -> bool {
+        act.aim.direct_write
+    }
+
     fn control_focus(
         &self,
         held: &Held<'_, Self>,
         act: &Aimed<Self, String>,
     ) -> Result<(), Refusal> {
-        act.aim.target.focus(front(held), act.aim.at)
+        let front = front(held);
+        if act.aim.direct_write {
+            act.aim.target.focus_without_click(front)
+        } else {
+            act.aim.target.focus(front, act.aim.at)
+        }
     }
 
     fn control_read_value(&self, act: &Aimed<Self, String>) -> Option<String> {
@@ -223,7 +243,9 @@ fn write(
         ActualDelivery::Unknown
     };
     let sent = |mode| DeliveryOutcome::sent(ActionTransport::WindowsUiaValue, mode);
-    let written = match text::set(element, target.hwnd, value) {
+    let in_front = foreground && target_is_foreground(target.hwnd);
+    let shield = crate::value_focus::should_shield_value_write(foreground, in_front);
+    let written = match text::set(element, target.hwnd, value, shield) {
         // Chromium echoes the write whether or not the page took it, so a
         // read-back proves nothing there.
         Ok(ValueSet::ValuePattern)
@@ -252,6 +274,20 @@ fn write(
         Err(ValueRefused::Failed(refusal)) => return Err(refusal),
     };
     Ok((written, None))
+}
+
+fn target_is_foreground(hwnd: u64) -> bool {
+    let front = unsafe { GetForegroundWindow() };
+    !front.0.is_null() && root_hwnd(front) == root_hwnd(HWND(hwnd as *mut _))
+}
+
+fn root_hwnd(hwnd: HWND) -> HWND {
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    if root.0.is_null() {
+        hwnd
+    } else {
+        root
+    }
 }
 
 fn reads_back(what: &str, seen: &str, unchanged: bool) -> String {

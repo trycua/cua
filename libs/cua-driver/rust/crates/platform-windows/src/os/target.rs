@@ -247,13 +247,42 @@ impl Target {
         let Some(element) = self.element() else {
             return Ok(());
         };
+        let has_focus = element.element_has_keyboard_focus();
+        self.focus_retained(front, element, has_focus, click)
+    }
+
+    /// Move keyboard focus to the element via UIA `SetFocus` (without clicking),
+    /// skipping the call when it is already focused or explicitly non-focusable.
+    pub(super) fn focus_without_click(&self, front: &Fronted) -> Result<(), Refusal> {
+        let Some(element) = self.element() else {
+            return Ok(());
+        };
+        let has_focus = element.element_has_keyboard_focus();
+        crate::value_focus::decide_post_write_focus(
+            has_focus,
+            || element.element_is_keyboard_focusable(),
+            || {
+                let detail = format!("{} is not keyboard-focusable", self.name());
+                self.refusal(RefusalCode::ForegroundUnavailable, detail)
+            },
+            || self.focus_retained(front, element, has_focus, None),
+        )
+    }
+
+    fn focus_retained(
+        &self,
+        front: &Fronted,
+        element: &RetainedElement,
+        has_focus: Option<bool>,
+        click: Option<(i32, i32)>,
+    ) -> Result<(), Refusal> {
         let press = mouse::Press {
             button: "left",
             count: 1,
             modifiers: &[],
         };
         focus_with(
-            || element.element_has_keyboard_focus(),
+            || has_focus,
             || element.focus_element(),
             |timeout| {
                 let ms = Duration::from_millis;

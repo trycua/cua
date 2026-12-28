@@ -197,6 +197,11 @@ pub trait Values: Perform<String> {
 
     /// The route typed characters take.
     fn typed_by(&self, held: &Held<'_, Self>) -> ActionTransport;
+    /// Whether a direct foreground write can leave keyboard focus elsewhere, so
+    /// core should call [`Self::control_focus`] while holding the foreground.
+    fn focus_written(&self, _act: &Aimed<Self, String>) -> bool {
+        false
+    }
     /// Give the field the keyboard focus.
     fn control_focus(
         &self,

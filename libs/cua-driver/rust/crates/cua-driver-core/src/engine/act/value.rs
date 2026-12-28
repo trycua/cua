@@ -13,6 +13,7 @@ use crate::{
     },
     typed_text::{probe_and_burst, values_agree, ProbeBurstError, DELIVERY_DRAIN_TIMEOUT},
 };
+use cua_driver_contract::ActionCommit;
 use std::{cell::RefCell, time::Duration};
 
 /// How long an accepted write may take to show in the control.
@@ -22,27 +23,81 @@ const KEY_SETTLE: Duration = Duration::from_millis(500);
 
 pub(crate) async fn set_value<B: Values>(os: &B, input: Input<B, String>) -> Sent {
     let mut act = aimed(os, input).await?;
-    match os.control_set_value(&mut act).await? {
-        Written::Done(sent) => return Ok(sent),
+    let sent = match os.control_set_value(&mut act).await? {
+        Written::Done(sent) => sent,
         Written::Accepted(sent) => {
             let os = os.clone();
             let read = move || {
                 let field = Field { os: &os, act: &act };
                 field.shows(&mut os.watch_value(&act), &act.input.action, WRITE_SETTLE);
-                judged(sent, &act.input.action, field.read())
+                let sent = judged(sent, &act.input.action, field.read());
+                (sent, act)
             };
             let read = crate::desktop_state::spawn_blocking(read).await;
-            return read.map_err(Refusal::task);
+            let (sent, returned) = read.map_err(Refusal::task)?;
+            act = returned;
+            sent
         }
-        Written::NeedsTyping => {}
+        Written::NeedsTyping => {
+            if let Some(front) = front(os, &act) {
+                let send =
+                    move |os: &B, guard: &_| Field { os, act: &act }.retype(&Held::Front(guard));
+                return held(os, front, send).await;
+            }
+            let native = os.clone();
+            let send =
+                move |hold: &_, act: &_| Field { os: &native, act }.retype(&Held::Behind(hold));
+            return os.hold_keys(act, send).await;
+        }
+    };
+    Ok(focus_after_write(os, act, sent).await)
+}
+
+/// After a direct foreground write on an OS where that leaves the keyboard
+/// behind, move keyboard focus to the written control while holding the
+/// foreground. Because the write has already succeeded, an unconfirmed focus
+/// preserves the delivery outcome and marks `committed` as `unproven` so a
+/// caller or batch stops before sending a follow-up key elsewhere.
+async fn focus_after_write<B: Values>(
+    os: &B,
+    act: Aimed<B, String>,
+    sent: DeliveryOutcome,
+) -> DeliveryOutcome {
+    if sent.record.effect == ActionEffect::SuspectedNoop || !os.focus_written(&act) {
+        return sent;
     }
-    if let Some(front) = front(os, &act) {
-        let send = move |os: &B, guard: &_| Field { os, act: &act }.retype(&Held::Front(guard));
-        return held(os, front, send).await;
+    let Some(front) = front(os, &act) else {
+        return sent;
+    };
+    let fallback = sent.clone();
+    let focused = held(os, front, move |os, guard| {
+        Ok(match os.control_focus(&Held::Front(guard), &act) {
+            Ok(()) => sent,
+            Err(refusal) => focus_unconfirmed(sent, refusal),
+        })
+    })
+    .await;
+    focused.unwrap_or_else(|refusal| focus_unconfirmed(fallback, refusal))
+}
+
+fn focus_unconfirmed(mut sent: DeliveryOutcome, refusal: Refusal) -> DeliveryOutcome {
+    if sent.record.committed != Some(ActionCommit::NotCommitted) {
+        sent.record.committed = Some(ActionCommit::Unproven);
     }
-    let native = os.clone();
-    let send = move |hold: &_, act: &_| Field { os: &native, act }.retype(&Held::Behind(hold));
-    os.hold_keys(act, send).await
+    let detail = refusal
+        .fault()
+        .map(|fault| fault.detail.trim_end_matches('.'))
+        .filter(|detail| !detail.is_empty());
+    let note = match detail {
+        Some(detail) => format!(
+            "The value was written, but keyboard focus could not be confirmed ({detail}); \
+             a following key may go elsewhere."
+        ),
+        None => "The value was written, but keyboard focus could not be confirmed; \
+                 a following key may go elsewhere."
+            .to_owned(),
+    };
+    sent.note(note)
 }
 
 /// What the control shows after the write settles it.

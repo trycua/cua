@@ -134,6 +134,20 @@ impl RetainedElement {
             .map(|value| value.as_bool())
     }
 
+    /// The element's live `IsKeyboardFocusable`. `None` for an MSAA element or
+    /// when UIA cannot read it.
+    pub fn element_is_keyboard_focusable(&self) -> Option<bool> {
+        if !self.is_uia() || self.ptr == 0 {
+            return None;
+        }
+        let element = std::mem::ManuallyDrop::new(unsafe {
+            IUIAutomationElement::from_raw(self.ptr as *mut _)
+        });
+        unsafe { element.CurrentIsKeyboardFocusable() }
+            .ok()
+            .map(|value| value.as_bool())
+    }
+
     pub fn element_has_keyboard_focus(&self) -> Option<bool> {
         if !self.is_uia() {
             return None;

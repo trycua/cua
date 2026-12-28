@@ -5,33 +5,26 @@
 # install-unity.sh — install Unity Hub and the Editor the demo project targets,
 # with no GUI interaction.
 #
-# Pinned to the version biome-tiles was authored with. The Editor is installed
-# through the Hub's headless CLI, which needs BOTH the version and its
-# changeset — Unity's download URLs are changeset-addressed, and a version
-# alone will not resolve.
+# Pinned (golden-pins.env) to the version biome-tiles was authored with. The
+# Editor is installed through the Hub's headless CLI, which needs BOTH the
+# version and its changeset: Unity's download URLs are changeset-addressed, and
+# a version alone will not resolve.
 #
 # Nothing here signs in. The Unity account, its license, and the Unity Version
 # Control credentials all arrive later by teleport; an image that bakes them is
 # not publishable (see sanitize-golden.sh).
 set -uo pipefail
 
-UNITY_VERSION="6000.3.9f1"
-# Unity's editor downloads are changeset-addressed, so the version alone will
-# not resolve. Verify a change here against
-#   https://download.unity3d.com/download_unity/<changeset>/MacEditorInstallerArm64/Unity-<version>.pkg
-UNITY_CHANGESET="7a9955a4f2fa"
-
-# Unity publishes per-architecture Hub images; the unsuffixed UnityHubSetup.dmg
-# that most guides cite now 404s.
-case "$(uname -m)" in
-  arm64) HUB_DMG_URL="https://public-cdn.cloud.unity3d.com/hub/prod/UnityHubSetup-arm64.dmg" ;;
-  *)     HUB_DMG_URL="https://public-cdn.cloud.unity3d.com/hub/prod/UnityHubSetup-x64.dmg" ;;
-esac
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_verify.sh
+. "$HERE/_verify.sh"
+# shellcheck source=golden-pins.env
+. "$HERE/golden-pins.env"
 
 HUB_APP="/Applications/Unity Hub.app"
 HUB_BIN="${HUB_APP}/Contents/MacOS/Unity Hub"
 EDITOR_DIR="/Applications/Unity/Hub/Editor/${UNITY_VERSION}"
-WORK="$(mktemp -d)"
+WORK="$(mktemp -d)" || exit 1
 trap 'rm -rf "$WORK"' EXIT
 
 say() { printf '\033[1;36m==> %s\033[0m\n' "$*"; }
@@ -68,25 +61,13 @@ accept_editor_terms() {
 }
 
 install_hub() {
-  if [ -d "$HUB_APP" ]; then
+  if [ -d "$HUB_APP" ] &&
+    verify_apple_signature "$HUB_APP" "$UNITY_TEAM" "$UNITY_HUB_BUNDLE_ID"; then
     say "Unity Hub already installed"; return 0
   fi
-  say "Downloading Unity Hub"
-  curl -fL --retry 3 --retry-delay 2 -o "$WORK/UnityHub.dmg" "$HUB_DMG_URL"
-
-  say "Mounting and copying (non-interactive)"
-  # -nobrowse: no Finder window, so nothing needs dismissing.
-  # Do not pipe `yes` into hdiutil: it dies on SIGPIPE when hdiutil exits, which
-  # under `set -o pipefail` fails the build (exit 141) despite a good mount.
-  local attach mnt
-  attach="$(hdiutil attach -nobrowse -noverify -noautoopen "$WORK/UnityHub.dmg" 2>&1)" || {
-    echo "hdiutil attach failed:" >&2; echo "${attach}" >&2; exit 1; }
-  mnt="$(printf '%s\n' "${attach}" | grep -Eo '/Volumes/[^"]+' | tail -1)"
-  [ -n "$mnt" ] || { echo "Failed to mount Unity Hub DMG" >&2; exit 1; }
-  cp -R "$mnt/Unity Hub.app" /Applications/
-  hdiutil detach "$mnt" -quiet || hdiutil detach "$mnt" -force
-  # Strip quarantine so launching never raises an "unidentified developer" prompt.
-  xattr -dr com.apple.quarantine "$HUB_APP" 2>/dev/null || true
+  say "Installing Unity Hub $UNITY_HUB_VERSION"
+  fetch_verified "$UNITY_HUB_URL" "$UNITY_HUB_SHA256" "$WORK/UnityHub.dmg" || exit 1
+  install_dmg_app "$WORK/UnityHub.dmg" "$HUB_APP" "$UNITY_TEAM" "$UNITY_HUB_BUNDLE_ID" "$WORK" || exit 1
   say "Unity Hub installed"
 }
 
@@ -121,10 +102,16 @@ JSON
 }
 
 install_editor() {
-  if [ -x "$EDITOR_DIR/Unity.app/Contents/MacOS/Unity" ]; then
+  local app="$EDITOR_DIR/Unity.app"
+  # The marker is written only after both checks below passed. The Editor's own
+  # signature cannot be checked again later: the IL2CPP module adds files
+  # inside the bundle, which breaks its seal by design.
+  if [ -x "$app/Contents/MacOS/Unity" ] && [ -f "$EDITOR_DIR/.cua-verified" ]; then
     say "Unity ${UNITY_VERSION} already installed"; return 0
   fi
   [ -x "$HUB_BIN" ] || { echo "Unity Hub binary missing" >&2; exit 1; }
+  # Left by a build that did not finish, or never checked: start again.
+  rm -rf "$EDITOR_DIR"
 
   say "Installing Unity ${UNITY_VERSION} (${UNITY_CHANGESET}) via the Hub CLI"
   # `-- --headless` is the Hub's documented CLI entry point. This downloads
@@ -133,22 +120,39 @@ install_editor() {
   # --architecture is REQUIRED for an unattended run: without it the Hub stops
   # on an interactive "Please select preferred architecture" picker and waits
   # forever. `</dev/null` is belt-and-braces against any other prompt.
-  local arch; case "$(uname -m)" in arm64) arch="arm64";; *) arch="x86_64";; esac
   "$HUB_BIN" -- --headless install \
       --version "$UNITY_VERSION" \
       --changeset "$UNITY_CHANGESET" \
-      --architecture "$arch" \
-      --module mac-il2cpp --childModules </dev/null || true
+      --architecture arm64 </dev/null || true
 
-  [ -x "$EDITOR_DIR/Unity.app/Contents/MacOS/Unity" ] || {
+  [ -x "$app/Contents/MacOS/Unity" ] || {
     echo "Editor not found at $EDITOR_DIR after install." >&2
     echo "Check the changeset matches $UNITY_VERSION at" >&2
     echo "  https://unity.com/releases/editor/archive" >&2
     exit 1
   }
+  verify_apple_signature "$app" "$UNITY_TEAM" "$UNITY_EDITOR_BUNDLE_ID" || exit 1
+  install_il2cpp "$app"
+  : > "$EDITOR_DIR/.cua-verified"
   say "Unity ${UNITY_VERSION} installed"
 }
 
+install_il2cpp() {  # the verified Unity.app
+  # Mac build support (IL2CPP), from Unity's own package instead of through the
+  # Hub: its files are not covered by the Editor's signature, so the package is
+  # the only place they can be checked.
+  local dest="$1/Contents/PlaybackEngines/MacStandaloneSupport"
+  say "Installing Mac build support (IL2CPP)"
+  fetch_verified "$UNITY_IL2CPP_URL" "$UNITY_IL2CPP_SHA256" "$WORK/il2cpp.pkg" || exit 1
+  verify_pkg_signature "$WORK/il2cpp.pkg" "$UNITY_TEAM" || exit 1
+  if ! pkgutil --expand-full "$WORK/il2cpp.pkg" "$WORK/il2cpp" ||
+    ! mkdir -p "$dest" ||
+    ! ditto "$WORK/il2cpp/TargetSupport.pkg.tmp/Payload" "$dest"; then
+    echo "could not install Mac build support (IL2CPP)" >&2; exit 1
+  fi
+}
+
+[ "$(uname -m)" = arm64 ] || { echo "the golden is Apple silicon only" >&2; exit 1; }
 install_rosetta
 install_hub
 accept_hub_terms

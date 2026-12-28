@@ -79,6 +79,10 @@
         "docker"
       ],
       "run": [
+        "{root}/scripts/images/with-spacesd-digest.sh",
+        "{spacesd_source}",
+        "{spacesd_version}",
+        "{arch}",
         "{cua}",
         "images",
         "build",

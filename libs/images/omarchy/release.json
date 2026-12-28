@@ -19,7 +19,8 @@
     },
     {
       "id": "build/{arch}", "phase": "build", "per_arch": true, "requires": ["docker"],
-      "run": ["{cua}", "images", "build", "{dir}", "--platform", "linux/{arch}", "--tag", "{tag}",
+      "run": ["{root}/scripts/images/with-spacesd-digest.sh", "{spacesd_source}", "{spacesd_version}", "{arch}",
+              "{cua}", "images", "build", "{dir}", "--platform", "linux/{arch}", "--tag", "{tag}",
               "--outputs", "rootfs,disk", "--out", "{out}",
               "--build-arg", "CUA_SPACESD_SOURCE={spacesd_source}",
               "--build-arg", "CUA_SPACESD_VERSION={spacesd_version}"],

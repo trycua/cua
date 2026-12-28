@@ -389,7 +389,9 @@ class ReleaseWiringTests(unittest.TestCase):
 
         with open(os.path.join(ROOT, "libs/images/omarchy/Dockerfile")) as fh:
             dockerfile = fh.read()
-        self.assertIn("$url.sha256", dockerfile)
+        # The digest is an argument or pinned here, never read from the release.
+        self.assertNotIn("$url.sha256", dockerfile)
+        self.assertIn("needs CUA_SPACESD_SHA256", dockerfile)
         self.assertIn("/etc/cua-image/spacesd-release", dockerfile)
         version_re = r"^[0-9]+\.[0-9]+\.[0-9]+$"
         self.assertIn(version_re, dockerfile)
@@ -397,7 +399,6 @@ class ReleaseWiringTests(unittest.TestCase):
             dockerfile.index(version_re),
             dockerfile.index("s/{version}/$CUA_SPACESD_VERSION/g"),
         )
-        self.assertIn('$2 == f || $2 == "*" f', dockerfile)
         self.assertIn("sha256sum --strict -c -", dockerfile)
         self.assertIn("--no-same-owner --no-same-permissions", dockerfile)
         self.assertIn(

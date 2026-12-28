@@ -895,7 +895,9 @@ fn bases_map_to_cua_images_or_say_what_works() {
     assert!(classify_base("scratch").is_err());
     assert!(classify_base("ubuntu:jammy").is_err());
     assert!(classify_base("").is_err());
-    assert!(super::python_script("3.12").contains("uv python install"));
+    let script = super::python_script("3.12");
+    assert!(script.contains(&cua_image::pinned::install_uv("")));
+    assert!(script.contains("uv python install"));
     assert_eq!(super::python_version("3.13t"), "3.13");
     assert_eq!(super::python_version("latest"), "3");
 }

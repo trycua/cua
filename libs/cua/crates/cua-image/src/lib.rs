@@ -23,6 +23,7 @@
 //!   [`cua_vmm::GuestExec`], pack as containerDisk and/or rootfs, push.
 //! * [`build`] — what a layered build on a registry base is
 //!   ([`build::BuildSpec`]) and the content-addressed names and recipes it gets.
+//! * [`pinned`] - the release files guests download, by version and SHA-256.
 //! * [`sidecar`] — extra containers next to a sandbox and the rules every
 //!   provider applies to them.
 
@@ -40,6 +41,7 @@ pub mod error;
 pub mod layout;
 pub mod manifest;
 pub mod media_types;
+pub mod pinned;
 pub mod public;
 pub mod publish;
 pub mod registry;

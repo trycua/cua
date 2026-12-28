@@ -46,6 +46,8 @@ on:
       - "libs/cua/crates/cua-sdk-native/**"
       # The channel names the Local bundle is stamped from (CuaChannel).
       - "libs/cua/crates/cua-home/**"
+      # The volume state folder names the uninstaller keeps (STATE_DIR).
+      - "libs/cua/crates/cua-volume/**"
       - "libs/cua/scripts/generate-app-core-ffi.py"
       - "libs/cua/swift/**"
       - "libs/spaces-sdk-swift/**"
@@ -80,6 +82,8 @@ on:
       - "libs/cua/crates/cua-sdk-native/**"
       # The channel names the Local bundle is stamped from (CuaChannel).
       - "libs/cua/crates/cua-home/**"
+      # The volume state folder names the uninstaller keeps (STATE_DIR).
+      - "libs/cua/crates/cua-volume/**"
       - "libs/cua/scripts/generate-app-core-ffi.py"
       - "libs/cua/swift/**"
       - "libs/spaces-sdk-swift/**"
@@ -156,7 +160,8 @@ jobs:
               packaging=false
             fi
             # install-local-test.sh copies the real scripts and two web build
-            # pins into its fixture, checks channel.rs and stubs the build.
+            # pins into its fixture, checks channel.rs and cua-volume's lib.rs,
+            # and stubs the build.
             external=(
               libs/cua-driver/scripts/_local-signing.sh
               apps/cua-spaces-web/scripts/build-core-wasm.mjs
@@ -164,7 +169,8 @@ jobs:
             )
             if git diff --quiet --no-renames "$BASE" HEAD -- \
                 apps/cua-spaces-macos/scripts/{install-local.sh,uninstall-local.sh,_local-common.sh,tests/install-local-test.sh} \
-                libs/cua/crates/cua-home/src/channel.rs .github/workflows/ci-cua-spaces-macos.yml "${external[@]}"; then
+                libs/cua/crates/cua-home/src/channel.rs libs/cua/crates/cua-volume/src/lib.rs \
+                .github/workflows/ci-cua-spaces-macos.yml "${external[@]}"; then
               install_local=false
             # The external files trigger this workflow only for install-local.
             # If anything else changed, keep all the usual app checks.

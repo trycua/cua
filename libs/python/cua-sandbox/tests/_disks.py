@@ -64,6 +64,15 @@ def overlay_of(backing: str | Path, fmt: str = "qcow2") -> bytes:
     return qcow2(backing=str(backing).encode(), extensions=extension(BACKING_FORMAT, fmt.encode()))
 
 
+def fake_qemu_img_create(cmd: list[str]) -> None:
+    """What ``qemu-img create`` leaves behind: an overlay with ``-b``, or an empty disk."""
+    if "-b" in cmd:
+        backing, fmt = cmd[cmd.index("-b") + 1], cmd[cmd.index("-F") + 1]
+        Path(cmd[-1]).write_bytes(overlay_of(backing, fmt))
+    else:
+        Path(cmd[-2]).write_bytes(qcow2())
+
+
 class FakeProcesses:
     """The QEMU processes "launched" by a fake ``subprocess.run``, on the host
     and inside a WSL whose home directory is ``wsl_home``."""

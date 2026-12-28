@@ -3,6 +3,7 @@ explicit formats, escaped paths, no shell."""
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 import re
@@ -25,7 +26,7 @@ from cua_sandbox.runtime import qemu
 from cua_sandbox.runtime._qemu_process import QemuProcesses
 from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime, QEMUWSL2Runtime
 
-from ._disks import FakeProcesses, qcow2
+from ._disks import FakeProcesses, fake_qemu_img_create, qcow2
 
 NASTY = "a,file=b,$(id);'x"
 BAD_NAMES = ["", "a,b", "a b", "$(id)", "a;b", "../a", "-a", ".a", "a/b", "a'b", "a\n", "x" * 65]
@@ -90,12 +91,13 @@ def host(monkeypatch, tmp_path):
             except RuntimeError as exc:
                 err = str(exc)
         elif "create" in cmd:
-            Path(cmd[-2]).write_bytes(qcow2())
+            fake_qemu_img_create(cmd)
         return subprocess.CompletedProcess(cmd, 1 if err else 0, out, err)
 
     monkeypatch.setenv("CUA_SANDBOX_LEGACY_QEMU", "1")
     monkeypatch.setenv("CUA_HOME", str(tmp_path / "home"))
     monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(overlay, "_qemu_img", lambda: "qemu-img")
     monkeypatch.setattr("platform.system", lambda: "Linux")
     monkeypatch.setattr("platform.machine", lambda: "x86_64")
     monkeypatch.setattr(QEMUBaremetalRuntime, "_qemu_bin", lambda self: "qemu-system-x86_64")
@@ -103,7 +105,7 @@ def host(monkeypatch, tmp_path):
     monkeypatch.setattr(QemuProcesses, "_signal", lambda self, pid, force: procs.signal(pid))
     monkeypatch.setattr(sandbox_state, "save", lambda name, **kw: states.update({name: kw}))
     monkeypatch.setattr(sandbox_state, "load", lambda name: states.get(name))
-    monkeypatch.setattr(sandbox_state, "update", lambda name, **kw: None)
+    monkeypatch.setattr(sandbox_state, "update", lambda name, **kw: states[name].update(kw))
     monkeypatch.setattr(sandbox_state, "delete", lambda name: None)
 
     async def ready(self, info, timeout=120):
@@ -111,6 +113,12 @@ def host(monkeypatch, tmp_path):
 
     monkeypatch.setattr(QEMUBaremetalRuntime, "is_ready", ready)
     monkeypatch.setattr(QEMUBaremetalRuntime, "_send_boot_key", ready)
+
+    async def loaded(*_args):
+        return None
+
+    monkeypatch.setattr(QEMUBaremetalRuntime, "_restore_snapshot", loaded)
+    monkeypatch.setattr(QEMUBaremetalRuntime, "_drop_snapshot", loaded)
     return procs
 
 
@@ -120,6 +128,11 @@ def _disk(tmp_path: Path, name: str = f"{NASTY}.qcow2") -> Path:
     return disk
 
 
+def _without_launch_paths(cmd: list[str]) -> list[str]:
+    """``cmd`` without the socket and the pidfile, which are new for every launch."""
+    return [arg for i, arg in enumerate(cmd) if cmd[i - 1] not in ("-qmp", "-pidfile")]
+
+
 @pytest.mark.parametrize("os_type", ["linux", "windows", "android"])
 @pytest.mark.parametrize("suffix", [".qcow2", ".iso"])
 async def test_baremetal_start_and_resume(host, monkeypatch, tmp_path, os_type, suffix):
@@ -127,15 +140,23 @@ async def test_baremetal_start_and_resume(host, monkeypatch, tmp_path, os_type, 
     firmware.write_bytes(b"code")
     monkeypatch.setattr(qemu, "_locate_uefi_firmware", lambda _dir: (firmware, firmware))
     disk = _disk(tmp_path, f"{NASTY}{suffix}")
-    image = Image.from_file(str(disk), os_type=os_type)
-    runtime = QEMUBaremetalRuntime()
-    await runtime.start(image, "vm", ephemeral=False)
-    await runtime.resume(image, "vm")
+    image = Image.from_file(str(disk), os_type=os_type).expose(8080)
+    runtime = QEMUBaremetalRuntime(extra_args=["-rtc", "base=utc"])
+    started = await runtime.start(image, "vm", ephemeral=False, enable_kvm=False)
+    sandbox_state.update("vm", status="suspended")
+    # Another process resumes it: all it has is the state file.
+    resumed = await QEMUBaremetalRuntime().resume(image, "vm")
+    assert dataclasses.replace(resumed, qmp_port=started.qmp_port) == started
     assert len(host.launched) == len(set(host.sockets)) == 2
     for cmd in host.launched:
         check_argv(cmd)
         assert "-qmp" in cmd and "-pidfile" in cmd
-    assert any(f"file={opt_value(disk)}," in arg for arg in host.launched[0])
+    first, second = (_without_launch_paths(cmd) for cmd in host.launched)
+    assert second == [*first, "-S"]
+    if suffix == ".iso":
+        assert any(f"file={opt_value(disk)}," in arg for arg in first)
+    else:
+        assert not any(opt_value(disk) in arg for arg in first)
     await runtime.stop("vm")
     assert not any(socket.parent.exists() for socket in host.sockets)
 
@@ -166,13 +187,38 @@ async def test_wsl2_start(host, monkeypatch, tmp_path, os_type):
     await runtime.start(Image.from_file(str(disk), os_type=os_type), "vm")
     [cmd] = host.launched
     check_argv(cmd)
-    assert f"file={opt_value(disk)},format=qcow2,if=virtio" in cmd
+    [drive] = [arg for arg in cmd if arg.endswith(",format=qcow2,if=virtio")]
+    assert "/sessions/vm-" in drive and opt_value(disk) not in drive
     assert cmd[-2:] == ["-device", "x y;$(id)"]
     await runtime.stop("vm")
     assert host.commands == {} and len(host.signalled) == 1
     # Programs run directly: a file name is always one argument of its own.
-    assert all(c[:2] == ["wsl", "--exec"] for c in host.all)
+    assert all(c[:2] == ["wsl", "--exec"] or c[1] == "create" for c in host.all)
     assert not {"bash", "sh", "-c"} & {arg for c in host.all for arg in c}
+
+
+@pytest.mark.parametrize("ephemeral", [True, False])
+@pytest.mark.parametrize("via", ["from_file", "disk_path"])
+@pytest.mark.parametrize("runtime_class", [QEMUBaremetalRuntime, QEMUWSL2Runtime])
+async def test_a_callers_disk_is_only_a_backing_file(host, tmp_path, runtime_class, via, ephemeral):
+    disk = _disk(tmp_path)
+    original = disk.read_bytes()
+    if via == "from_file":
+        image, opts = Image.from_file(str(disk), os_type="linux"), {}
+    else:
+        image, opts = Image.linux(kind="vm"), {"disk_path": str(disk)}
+    runtime = runtime_class(**({"use_sdk": False} if runtime_class is QEMUBaremetalRuntime else {}))
+    for _ in range(2):  # a name that is used again gets a new overlay
+        await runtime.start(image, "vm", ephemeral=ephemeral, **opts)
+    drives = [cmd[cmd.index("-drive") + 1] for cmd in host.launched]
+    assert len(set(drives)) == 2
+    for drive in drives:
+        booted = Path(re.search(r"file=(.*),format=qcow2", drive)[1].replace(",,", ","))
+        assert booted.parent == overlay.images_dir().resolve() / "sessions"
+        backing = Path(overlay.read_header(booted).backing)
+        assert backing != booted and backing.samefile(disk)
+    await runtime.stop("vm")
+    assert disk.read_bytes() == original
 
 
 @pytest.mark.parametrize("name", BAD_NAMES)

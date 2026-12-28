@@ -28,8 +28,12 @@ import platform as _plat
 import re
 import shutil
 import subprocess
+import tempfile
+import time
+import uuid
 from collections.abc import Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -81,31 +85,171 @@ def _qemu_storage_root() -> Path:
     return patched_or(QEMU_STORAGE_ROOT, _QEMU_STORAGE_ROOT_DEFAULT, "cua-sandbox", "qemu-storage")
 
 
+class QmpError(RuntimeError):
+    """QEMU answered a QMP command with an error."""
+
+
+class _QmpSession:
+    """One negotiated QMP connection. QEMU serves one client at a time."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._reader = reader
+        self._writer = writer
+
+    @classmethod
+    async def open(cls, host: str, port: int, *, timeout: float = 5) -> _QmpSession:
+        reader, writer = await _qmp.open_port(host, port)
+        session = cls(reader, writer)
+        try:
+            await _qmp.read_greeting(reader, writer, timeout=timeout)
+            await session.execute("qmp_capabilities", timeout=timeout)
+        except BaseException:
+            await session.close()
+            raise
+        return session
+
+    async def __aenter__(self) -> _QmpSession:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        self._writer.close()
+        try:
+            await self._writer.wait_closed()
+        except Exception:
+            pass
+
+    async def execute(
+        self, command: str, arguments: Optional[dict] = None, *, timeout: float = 30
+    ) -> dict:
+        """Run ``command`` and return its reply. :class:`QmpError` when QEMU refuses it."""
+        message: dict = {"execute": command}
+        if arguments:
+            message["arguments"] = arguments
+        self._writer.write((_json.dumps(message) + "\n").encode())
+        await self._writer.drain()
+        reply = await asyncio.wait_for(self._reply(command), timeout=timeout)
+        if "error" in reply:
+            error = reply["error"]
+            detail = error.get("desc", error) if isinstance(error, dict) else error
+            raise QmpError(f"QEMU refused {command}: {detail}")
+        return reply
+
+    async def _reply(self, command: str) -> dict:
+        while True:
+            line = await self._reader.readline()
+            if not line:
+                raise ConnectionError(f"QEMU closed its control socket during {command}")
+            message = _json.loads(line)
+            # Events arrive at any time, also between a command and its reply.
+            if "event" not in message:
+                return message
+
+    async def run_job(self, command: str, arguments: dict) -> None:
+        """Run ``command`` as a QEMU job to its end. :class:`QmpError` when it fails.
+
+        The reply to such a command only says that the job was created; whether
+        it worked is in the concluded job.
+        """
+        job_id = f"cua-{uuid.uuid4().hex}"
+        deadline = time.monotonic() + _SNAPSHOT_TIMEOUT
+        await self.execute(command, {"job-id": job_id, **arguments}, timeout=_SNAPSHOT_TIMEOUT)
+        while True:
+            # QEMU answers nothing while it writes the guest's memory.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"{command} did not finish in {_SNAPSHOT_TIMEOUT}s")
+            jobs = (await self.execute("query-jobs", timeout=remaining)).get("return") or []
+            job = next((job for job in jobs if job.get("id") == job_id), None)
+            if job is None:
+                raise QmpError(f"QEMU lost the {command} job")
+            if job.get("status") == "concluded":
+                break
+            await asyncio.sleep(0.1)
+        await self.execute("job-dismiss", {"id": job_id})
+        if job.get("error"):
+            raise QmpError(f"{command} failed: {job['error']}")
+
+
+#: The snapshot suspend() saves in the VM's own disks and resume() consumes.
+_SNAPSHOT_TAG = "cua-snapshot"
+#: For one snapshot job: writing the guest's memory can take minutes. A QEMU that
+#: dies meanwhile closes the connection, which is noticed at once.
+_SNAPSHOT_TIMEOUT = 1800.0
+
+
 async def _qmp_command(
     host: str, port: int, command: str, arguments: Optional[dict] = None
 ) -> dict:
-    """Send a single QMP command and return the response."""
-    reader, writer = await _qmp.open_port(host, port)
-    try:
-        await _qmp.read_greeting(reader, writer, timeout=5)
-        # Negotiate capabilities
-        writer.write(b'{"execute":"qmp_capabilities"}\n')
-        await writer.drain()
-        await asyncio.wait_for(reader.readline(), timeout=5)
-        # Send command
-        msg: dict = {"execute": command}
-        if arguments:
-            msg["arguments"] = arguments
-        writer.write((_json.dumps(msg) + "\n").encode())
-        await writer.drain()
-        raw = await asyncio.wait_for(reader.readline(), timeout=30)
-        return _json.loads(raw)
-    finally:
-        writer.close()
-        try:
-            await writer.wait_closed()
-        except Exception:
-            pass
+    """Run a single QMP command and return the reply. :class:`QmpError` when QEMU refuses it."""
+    async with await _QmpSession.open(host, port) as session:
+        return await session.execute(command, arguments)
+
+
+async def _query_block(qmp: _QmpSession) -> list[dict]:
+    return (await qmp.execute("query-block")).get("return") or []
+
+
+def _snapshot_nodes(blocks: list[dict]) -> list[str]:
+    """The nodes of the VM's writable disks; the first one also holds its memory.
+
+    ``RuntimeError`` when a writable disk cannot hold a snapshot.
+    """
+    disks: list[str] = []
+    varstores: list[str] = []
+    for block in blocks:
+        inserted = block.get("inserted")
+        if not inserted or inserted.get("ro"):
+            continue
+        is_pflash = str(block.get("device", "")).startswith("pflash")
+        if inserted.get("drv") == QCOW2:
+            (varstores if is_pflash else disks).append(inserted["node-name"])
+        elif not is_pflash:
+            raise RuntimeError(
+                f"disk {inserted.get('file')} is {inserted.get('drv')}, "
+                "and only qcow2 disks can hold a snapshot"
+            )
+        # A raw pflash is left out: QEMU keeps its content in guest memory, and
+        # writes it back to the file when the snapshot is loaded.
+    if not disks:
+        raise RuntimeError("the VM has no writable qcow2 disk to hold a snapshot")
+    return disks + varstores
+
+
+def _has_snapshot(blocks: list[dict], nodes: list[str]) -> bool:
+    """Whether every node has the snapshot, and the first one the memory with it."""
+    sizes: dict[str, int] = {}
+    for block in blocks:
+        inserted = block.get("inserted") or {}
+        for snapshot in (inserted.get("image") or {}).get("snapshots") or []:
+            if snapshot.get("name") == _SNAPSHOT_TAG:
+                sizes[inserted.get("node-name", "")] = snapshot.get("vm-state-size", 0)
+    return all(node in sizes for node in nodes) and sizes[nodes[0]] > 0
+
+
+async def _save_snapshot(qmp: _QmpSession, nodes: list[str]) -> None:
+    """Save the paused VM, and check that the snapshot is there."""
+    # One left by an earlier suspend is older than the disks are now.
+    await qmp.run_job("snapshot-delete", {"tag": _SNAPSHOT_TAG, "devices": nodes})
+    await qmp.run_job(
+        "snapshot-save", {"tag": _SNAPSHOT_TAG, "vmstate": nodes[0], "devices": nodes}
+    )
+    if not _has_snapshot(await _query_block(qmp), nodes):
+        raise RuntimeError("QEMU reported success, but the snapshot is not in the disks")
+
+
+async def _load_snapshot(qmp: _QmpSession) -> None:
+    """Load the snapshot into a VM that never ran, and let it run."""
+    blocks = await _query_block(qmp)
+    nodes = _snapshot_nodes(blocks)
+    if not _has_snapshot(blocks, nodes):
+        raise RuntimeError("its disks hold no saved snapshot")
+    await qmp.run_job(
+        "snapshot-load", {"tag": _SNAPSHOT_TAG, "vmstate": nodes[0], "devices": nodes}
+    )
+    await qmp.execute("cont")
 
 
 def _legacy_forced() -> bool:
@@ -237,6 +381,70 @@ def _owned_overlay_path(
     return overlay_path
 
 
+async def _create_session_overlay(
+    image: Image, name: str, disk_path: Optional[str | Path]
+) -> tuple[Optional[Path], Optional[Path]]:
+    """``(overlay, caller's disk)``: the new overlay a VM boots, and what it is put on.
+
+    A disk the caller names is only ever a backing file. The guest writes to the
+    overlay, never to that disk. ``(None, None)`` when there is no disk at all.
+    """
+    from cua_sandbox.builder import build
+
+    disk = disk_path or image._disk_path
+    if not disk:
+        if image.kind != "vm":
+            return None, None
+        return await build.create_session_disk(image, name), None
+    caller_disk = Path(disk)
+    if build.has_build_work(image):
+        return await build.create_session_disk(image, name, base_disk=caller_disk), caller_disk
+    session = build.session_overlay_path(name)
+    overlay = session.with_stem(f"{session.stem}-{uuid.uuid4().hex}")
+    try:
+        build.create_overlay(caller_disk, overlay)
+    except BaseException:
+        overlay.unlink(missing_ok=True)
+        raise
+    return overlay, caller_disk
+
+
+def _is_build_disk(disk: Path, name: str) -> bool:
+    """Whether ``disk`` is one the image builder made for its build VM ``name``.
+
+    The builder works on an overlay in a private directory that exists only for
+    that build: ``<images>/<os>-<version>-<hash>-<random>.partial/disk.qcow2``.
+    A finished image, an imported base and any disk of a caller are elsewhere.
+    """
+    from cua_sandbox.builder.overlay import images_dir
+
+    prefix = "cua-build-"
+    build_hash = name.removeprefix(prefix)
+    if not name.startswith(prefix) or not build_hash or disk.is_symlink():
+        return False
+    try:
+        path = disk.resolve(strict=True)
+        root = images_dir().resolve(strict=True)
+    except OSError:
+        return False
+    staging = path.parent
+    return (
+        staging.parent == root
+        and path.name == "disk.qcow2"
+        and staging.name.endswith(".partial")
+        and f"-{build_hash}-" in staging.name
+        and _read_disk_header(path).backing is not None
+    )
+
+
+def _sidecar_varstore(caller_disk: Optional[Path]) -> Optional[Path]:
+    """The UEFI variable store next to the caller's disk, to be copied for the overlay."""
+    if caller_disk is None:
+        return None
+    sidecar = caller_disk.with_suffix(".efivars.fd")
+    return sidecar if sidecar.is_file() else None
+
+
 def _get_native_runtime(owner: Any) -> NativeQEMURuntime:
     """Return the cached ``NativeQEMURuntime`` for a QEMU wrapper runtime."""
     native = getattr(owner, "_native", None)
@@ -318,6 +526,63 @@ def _close_process(proc: subprocess.Popen) -> None:
                     stream.close()
                 except OSError:
                     pass
+
+
+def _daemonizes() -> bool:
+    """Whether QEMU is started with ``-daemonize`` here.
+
+    Windows has none. On macOS it forks without exec, and Apple's hypervisor
+    framework aborts such a process when it saves the interrupt controller, so
+    suspend() would crash the VM.
+    """
+    return _plat.system() not in ("Windows", "Darwin")
+
+
+def _spawn(cmd: list[str]) -> subprocess.Popen:
+    """Start a QEMU that does not daemonize itself. It outlives this process."""
+    if _plat.system() == "Windows":
+        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    # A file: QEMU would block on a full pipe that nobody reads.
+    errors = tempfile.TemporaryFile()
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=errors,
+            start_new_session=True,
+        )
+    except BaseException:
+        errors.close()
+        raise
+    proc.stderr = errors  # _launch_error() reads it, _close_process() closes it
+    return proc
+
+
+async def _wait_until_started(proc: subprocess.Popen, qmp_port: int, timeout: float = 30) -> None:
+    """Wait until a spawned QEMU has exited or runs; the caller tells which."""
+    if _plat.system() == "Windows":
+        time.sleep(2)
+        return
+    # QEMU answers on QMP only once the whole machine is set up.
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None:
+        try:
+            async with await _QmpSession.open("localhost", qmp_port):
+                return
+        except (OSError, asyncio.TimeoutError):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"QEMU did not start in {timeout}s") from None
+        await asyncio.sleep(0.05)
+
+
+def _launch_error(proc: subprocess.Popen) -> str:
+    """What a spawned QEMU that exited wrote to stderr."""
+    if proc.stderr is None:
+        return ""
+    if proc.stderr.seekable():
+        proc.stderr.seek(0)
+    return proc.stderr.read().decode()
 
 
 def _stop_failed_launch(processes: QemuProcesses, name: str, pidfile: str) -> bool:
@@ -668,6 +933,29 @@ def _locate_uefi_firmware_in(exists: Callable[[str], bool]) -> tuple[Optional[st
     return None, None
 
 
+@dataclass(frozen=True)
+class _Machine:
+    """What a VM is built from. A snapshot only loads into the machine it was saved
+    in, so start() and resume() both make their command line from this."""
+
+    name: str
+    os_type: str
+    disk: AdmittedDisk
+    memory_mb: int
+    cpu_count: int
+    vnc_display: int
+    api_port: int
+    guest_port: int
+    #: guest port -> host port
+    exposed_ports: dict[int, int]
+    restrict: bool
+    enable_kvm: bool
+    firmware: Optional[Path]
+    efivars: Optional[Path]
+    iso_path: Optional[str]
+    extra_args: tuple[str, ...]
+
+
 class QEMUBaremetalRuntime(Runtime):
     """Bare-metal QEMU — launches qemu-system-* directly on the host.
 
@@ -676,6 +964,9 @@ class QEMUBaremetalRuntime(Runtime):
       - A disk image (self-contained qcow2, or raw) with computer-server pre-installed,
         provided via Image.from_file('/path/to/disk.qcow2')
     """
+
+    #: start() writes the whole state file of a persistent VM, which resume() needs.
+    _persists_state = True
 
     def __init__(
         self,
@@ -696,6 +987,8 @@ class QEMUBaremetalRuntime(Runtime):
 
         ``qmp_port`` is unused and kept for compatibility: QMP listens on a
         private UNIX socket, never on TCP, where the guest could reach it."""
+        # "In place" holds for the builder's own disks only (_is_build_disk). Any other
+        # disk is booted through an overlay by this launcher too.
         self.api_port = api_port
         self.vnc_display = vnc_display
         self.memory_mb = memory_mb
@@ -725,21 +1018,24 @@ class QEMUBaremetalRuntime(Runtime):
 
     @staticmethod
     def _create_disk_for_iso(name: str, size_gb: int = 32) -> Path:
-        """Create a qcow2 disk image for ISO-based installations.
+        """Create a qcow2 disk image for one ISO-based installation.
 
-        The disk is stored alongside other QEMU storage and reused across sessions.
+        Every launch gets a disk of its own: a sandbox that reuses a name never
+        boots, or overwrites, what an earlier one installed.
         """
+        from cua_sandbox.builder.overlay import _qemu_img
+
         disk_dir = _qemu_storage_root() / validate_sandbox_name(name)
         disk_dir.mkdir(parents=True, exist_ok=True)
-        disk_path = disk_dir / "disk.qcow2"
-        if not disk_path.exists():
-            result = subprocess.run(
-                ["qemu-img", "create", "-f", "qcow2", str(disk_path.absolute()), f"{size_gb}G"],
-                capture_output=True,
-                text=True,
-            )
-            if result.returncode != 0:
-                raise RuntimeError(f"qemu-img create failed: {result.stderr}")
+        disk_path = disk_dir / f"disk-{uuid.uuid4().hex}.qcow2"
+        result = subprocess.run(
+            [_qemu_img(), "create", "-f", "qcow2", str(disk_path.absolute()), f"{size_gb}G"],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            disk_path.unlink(missing_ok=True)
+            raise RuntimeError(f"qemu-img create failed: {result.stderr}")
         return disk_path
 
     def _check_arch(self, image: Image) -> None:
@@ -769,6 +1065,33 @@ class QEMUBaremetalRuntime(Runtime):
             _set_vm_backend(self, name, native=True)
             return info
 
+        disk = opts.get("disk_path") or image._disk_path
+        # The image builder starts its build VM through start().
+        if self.use_sdk is False and disk and _is_build_disk(Path(disk), name):
+            return await self._start_build_vm(image, name, **opts)
+        return await self._launch(image, name, ephemeral=ephemeral, **opts)
+
+    async def _start_build_vm(self, image: Image, name: str, **opts) -> RuntimeInfo:
+        """Boot the image builder's own disk in place, so that it keeps what the VM writes.
+
+        Refuses every other disk: those are booted through an overlay.
+        """
+        disk = Path(opts.get("disk_path") or image._disk_path or "")
+        if not _is_build_disk(disk, name):
+            raise ValueError(
+                f"Refusing to boot {disk} in place: it is not a disk the image builder made for {name}"
+            )
+        return await self._launch(image, name, ephemeral=True, build_disk=disk, **opts)
+
+    async def _launch(
+        self,
+        image: Image,
+        name: str,
+        *,
+        ephemeral: bool,
+        build_disk: Optional[Path] = None,
+        **opts,
+    ) -> RuntimeInfo:
         self._check_arch(image)
 
         # The SDK-backed path above takes the readiness budget; this one waits
@@ -779,21 +1102,21 @@ class QEMUBaremetalRuntime(Runtime):
         # network="none" adds restrict=on, which keeps the loopback forwards.
         restrict = opts.pop("network", None) == "none"
 
-        from cua_sandbox.builder.build import create_session_disk, has_build_work
-
-        # If image has build work or no direct disk path, use the builder to resolve
+        requested = opts.get("disk_path") or image._disk_path
+        iso: Optional[str] = None
         overlay: Optional[Path] = None
         caller_disk: Optional[Path] = None
-        if not opts.get("disk_path") and not image._disk_path and image.kind == "vm":
-            overlay = await create_session_disk(image, name)
+        if build_disk is not None:
+            disk_path: Optional[str] = str(build_disk)
+        elif requested and Path(requested).suffix.lower() == ".iso":
+            # Attached as a CD-ROM; the install goes to a disk of its own.
+            iso = str(admit_iso(requested).path)
+            overlay = self._create_disk_for_iso(name, opts.get("disk_size_gb", 32))
             disk_path = str(overlay)
-        elif has_build_work(image) and (image._disk_path or opts.get("disk_path")):
-            # Has a base disk AND user layers/env/files — build user image + session overlay
-            caller_disk = Path(opts.get("disk_path") or image._disk_path)
-            overlay = await create_session_disk(image, name, base_disk=caller_disk)
-            disk_path = str(overlay)
+            logger.info(f"Created qcow2 disk for ISO install: {disk_path}")
         else:
-            disk_path = opts.get("disk_path") or image._disk_path
+            overlay, caller_disk = await _create_session_overlay(image, name, requested)
+            disk_path = str(overlay) if overlay is not None else None
 
         created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
         created_efivars: Optional[Path] = None
@@ -809,13 +1132,6 @@ class QEMUBaremetalRuntime(Runtime):
                     "Bare-metal QEMU requires a disk image path. "
                     "Use Image.from_file('/path/to/disk.qcow2') or pass disk_path='...'"
                 )
-
-            # Handle ISO files - create a qcow2 disk and boot from ISO as CD-ROM
-            self._iso_path: Optional[str] = None
-            if Path(disk_path).suffix.lower() == ".iso":
-                self._iso_path = str(admit_iso(disk_path).path)
-                disk_path = str(self._create_disk_for_iso(name, opts.get("disk_size_gb", 32)))
-                logger.info(f"Created qcow2 disk for ISO install: {disk_path}")
 
             from cua_sandbox.runtime.docker import _find_free_port
 
@@ -833,8 +1149,7 @@ class QEMUBaremetalRuntime(Runtime):
 
             # Image.expose() ports. Without these the port is silently unreachable
             # from the host: the guest listens, nothing forwards, and nothing errors.
-            exposed_ports: dict = {}
-            extra_hostfwd = ""
+            exposed_ports: dict[int, int] = {}
             for exposed in dict.fromkeys(int(port) for port in image._ports):
                 if exposed == guest_port:
                     # already forwarded as the guest agent port
@@ -844,24 +1159,16 @@ class QEMUBaremetalRuntime(Runtime):
                 while host_port in exposed_ports.values() or host_port == hostfwd_port:
                     host_port = _find_free_port(host_port + 1)
                 exposed_ports[exposed] = host_port
-                extra_hostfwd += f",hostfwd=tcp:127.0.0.1:{host_port}-:{exposed}"
             if exposed_ports:
                 logger.info(f"Forwarding exposed ports (guest -> host): {exposed_ports}")
 
             # The header decides the format; QEMU opens exactly the file checked.
             disk = _admit_boot_disk(disk_path)
 
-            # Locate UEFI firmware: every aarch64 guest needs it, and x86_64 Windows
-            qemu_dir = Path(self._qemu_bin()).parent
             is_aarch64 = self.arch == "aarch64"
-            if is_aarch64:
-                ovmf_code, vars_template = _require_aarch64_firmware(qemu_dir)
-            elif image.os_type == "windows":
-                ovmf_code, vars_template = _locate_uefi_firmware(qemu_dir)
-            else:
-                ovmf_code, vars_template = None, None
+            firmware, vars_template = self._uefi_firmware(image.os_type)
             # aarch64 firmware without a vars template boots with -bios
-            needs_efivars = ovmf_code and not (is_aarch64 and vars_template is None)
+            needs_efivars = firmware is not None and not (is_aarch64 and vars_template is None)
 
             # EFI vars - one pflash file per VM, named after its disk. A single shared
             # sessions/efivars.fd would be mapped writable into every concurrent UEFI
@@ -873,7 +1180,13 @@ class QEMUBaremetalRuntime(Runtime):
                     and Path(os.path.abspath(disk_path)) == created_overlay
                 ):
                     created_efivars = Path(os.path.abspath(efivars))
-                if is_aarch64 and vars_template is not None:
+                sidecar = _sidecar_varstore(caller_disk)
+                if sidecar is not None:
+                    # Boot entries that belong to the caller's disk: a copy, never the file.
+                    if is_aarch64:
+                        _admit_qcow2_efivars(sidecar)
+                    shutil.copyfile(sidecar, efivars)
+                elif is_aarch64 and vars_template is not None:
                     _create_qcow2_efivars(vars_template, efivars)
                 elif vars_template is not None:
                     shutil.copy2(vars_template, efivars)
@@ -885,91 +1198,26 @@ class QEMUBaremetalRuntime(Runtime):
             # QMP - always enabled for VM management (suspend/resume)
             qmp_port, qmp_socket = _qmp.allocate(name, _find_free_port)
 
-            # Build QEMU command - Android gets different machine/device config
             is_android = image.os_type == "android"
-
-            if is_android:
-                cmd = self._build_android_cmd(
-                    name,
-                    str(disk.path),
-                    disk.format,
-                    memory,
-                    cpus,
-                    hostfwd_port,
-                    vnc_display,
-                    enable_kvm,
-                    qmp_socket,
-                    restrict=restrict,
-                )
-            else:
-                # WHPX has MMIO bugs with OVMF pflash - use TCG for UEFI VMs
-                hw_accel, accel_args = _accel_args(
-                    self.arch, enable=enable_kvm, allow_whpx=not ovmf_code
-                )
-                cmd = [
-                    self._qemu_bin(),
-                    "-name",
-                    name,
-                    *_machine_args(self.arch, hw_accel),
-                    "-m",
-                    str(memory),
-                    "-smp",
-                    str(cpus),
-                ]
-
-                if is_aarch64:
-                    cmd += _aarch64_firmware_args(ovmf_code, efivars if needs_efivars else None)
-                    cmd += _aarch64_device_args(
-                        disk.path, disk.format, os_type=image.os_type, iso_path=self._iso_path
-                    )
-                elif ovmf_code:
-                    cmd += [
-                        "-drive",
-                        f"if=pflash,format=raw,readonly=on,file={opt_value(ovmf_code)}",
-                        "-drive",
-                        f"if=pflash,format=raw,file={opt_value(efivars.absolute())}",
-                    ]
-
-                if not is_aarch64:
-                    cmd += [
-                        "-drive",
-                        f"file={opt_value(disk.path)},format={disk.format},if=virtio",
-                    ]
-
-                cmd += [
-                    "-netdev",
-                    _netdev(
-                        f"hostfwd=tcp:127.0.0.1:{hostfwd_port}-:{guest_port}{extra_hostfwd}",
-                        restrict=restrict,
-                    ),
-                    "-device",
-                    "virtio-net-pci,netdev=net0,mac=52:55:00:d1:55:01",
-                    *vnc_args(vnc_display),
-                    *NO_MONITOR,
-                ]
-
-                # -daemonize not supported on Windows
-                if _plat.system() != "Windows":
-                    cmd.append("-daemonize")
-
-                cmd += accel_args
-
-                cmd += _qmp.qmp_args(qmp_socket)
-
-            # Attach ISO as CD-ROM if booting from an ISO file (aarch64 attached it above)
-            if self._iso_path and not is_aarch64:
-                # What -cdrom does, but without letting QEMU guess the format.
-                cmd += [
-                    "-drive",
-                    f"file={opt_value(self._iso_path)},if=ide,index=2,media=cdrom,"
-                    "format=raw,readonly=on",
-                    "-boot",
-                    "d",
-                ]
-
+            machine = _Machine(
+                name=name,
+                os_type=image.os_type,
+                disk=disk,
+                memory_mb=memory,
+                cpu_count=cpus,
+                vnc_display=vnc_display,
+                api_port=hostfwd_port,
+                guest_port=guest_port,
+                exposed_ports=exposed_ports,
+                restrict=restrict,
+                enable_kvm=enable_kvm,
+                firmware=firmware,
+                efivars=efivars if needs_efivars else None,
+                iso_path=iso,
+                extra_args=tuple(self.extra_args),
+            )
             pidfile = processes.new_pidfile(name)
-            cmd += ["-pidfile", pidfile]
-            cmd.extend(self.extra_args)
+            cmd = self._machine_cmd(machine, qmp_socket, pidfile)
 
             logger.info(f"Starting bare-metal QEMU: {' '.join(cmd)}")
             if "-daemonize" in cmd:
@@ -979,14 +1227,13 @@ class QEMUBaremetalRuntime(Runtime):
                     raise RuntimeError(f"QEMU launch failed: {result.stderr}")
                 daemonized = True
             else:
-                # Popen mode: keep reference to the process (Windows, or when -daemonize removed)
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                import time
-
-                time.sleep(2)
+                # Popen mode: keep reference to the process
+                proc = _spawn(cmd)
+                await _wait_until_started(proc, qmp_port)
                 if proc.poll() is not None:
-                    stderr = proc.stderr.read().decode() if proc.stderr else ""
-                    raise RuntimeError(f"QEMU launch failed (exit {proc.returncode}): {stderr}")
+                    raise RuntimeError(
+                        f"QEMU launch failed (exit {proc.returncode}): {_launch_error(proc)}"
+                    )
 
             use_qmp = is_android or self.use_qmp_transport
             info = RuntimeInfo(
@@ -1002,7 +1249,7 @@ class QEMUBaremetalRuntime(Runtime):
             )
 
             # For ISO boots, send Enter key via QMP to skip GRUB countdown
-            if self._iso_path and use_qmp:
+            if iso and use_qmp:
                 await self._send_boot_key(info)
 
             # Windows and Android need much longer to boot (3-10 min)
@@ -1020,9 +1267,10 @@ class QEMUBaremetalRuntime(Runtime):
                     api_port=hostfwd_port,
                     exposed_ports=exposed_ports or None,
                     vnc_port=5900 + vnc_display,
-                    qmp_port=qmp_port,
-                    disk_path=str(disk_path) if disk_path else None,
-                    iso_path=str(self._iso_path) if self._iso_path else None,
+                    # Only what clients may fall back to; suspend() finds the socket itself.
+                    qmp_port=info.qmp_port,
+                    disk_path=str(disk_path),
+                    iso_path=iso,
                     os_type=image.os_type,
                     vnc_display=vnc_display,
                     memory_mb=memory,
@@ -1030,6 +1278,14 @@ class QEMUBaremetalRuntime(Runtime):
                     arch=self.arch,
                     network="none" if restrict else "default",
                     status="running",
+                )
+                # The rest of the machine, for resume().
+                sandbox_state.update(
+                    name,
+                    enable_kvm=enable_kvm,
+                    use_qmp_transport=self.use_qmp_transport,
+                    uefi_firmware=str(firmware) if firmware else None,
+                    extra_args=list(self.extra_args),
                 )
 
         except BaseException:
@@ -1060,6 +1316,98 @@ class QEMUBaremetalRuntime(Runtime):
         )
         _set_vm_backend(self, name, native=False)
         return info
+
+    def _uefi_firmware(self, os_type: str) -> tuple[Optional[Path], Optional[Path]]:
+        """``(code, vars template)``: every aarch64 guest needs UEFI, and x86_64 Windows."""
+        qemu_dir = Path(self._qemu_bin()).parent
+        if self.arch == "aarch64":
+            return _require_aarch64_firmware(qemu_dir)
+        if os_type == "windows":
+            return _locate_uefi_firmware(qemu_dir)
+        return None, None
+
+    def _machine_cmd(self, machine: _Machine, qmp_socket: str | Path, pidfile: str) -> list[str]:
+        """The QEMU command line of ``machine``."""
+        disk = machine.disk
+        is_aarch64 = self.arch == "aarch64"
+        if machine.os_type == "android":
+            cmd = self._build_android_cmd(
+                machine.name,
+                str(disk.path),
+                disk.format,
+                machine.memory_mb,
+                machine.cpu_count,
+                machine.api_port,
+                machine.vnc_display,
+                machine.enable_kvm,
+                qmp_socket,
+                restrict=machine.restrict,
+            )
+        else:
+            # WHPX has MMIO bugs with OVMF pflash - use TCG for UEFI VMs
+            hw_accel, accel_args = _accel_args(
+                self.arch, enable=machine.enable_kvm, allow_whpx=not machine.firmware
+            )
+            cmd = [
+                self._qemu_bin(),
+                "-name",
+                machine.name,
+                *_machine_args(self.arch, hw_accel),
+                "-m",
+                str(machine.memory_mb),
+                "-smp",
+                str(machine.cpu_count),
+            ]
+
+            if is_aarch64:
+                assert machine.firmware is not None  # _require_aarch64_firmware
+                cmd += _aarch64_firmware_args(machine.firmware, machine.efivars)
+                cmd += _aarch64_device_args(
+                    disk.path, disk.format, os_type=machine.os_type, iso_path=machine.iso_path
+                )
+            else:
+                if machine.firmware and machine.efivars:
+                    cmd += [
+                        "-drive",
+                        f"if=pflash,format=raw,readonly=on,file={opt_value(machine.firmware)}",
+                        "-drive",
+                        f"if=pflash,format=raw,file={opt_value(machine.efivars.absolute())}",
+                    ]
+                cmd += ["-drive", f"file={opt_value(disk.path)},format={disk.format},if=virtio"]
+
+            forwards = [f"hostfwd=tcp:127.0.0.1:{machine.api_port}-:{machine.guest_port}"]
+            forwards += [
+                f"hostfwd=tcp:127.0.0.1:{host}-:{guest}"
+                for guest, host in machine.exposed_ports.items()
+                if guest != machine.guest_port
+            ]
+            cmd += [
+                "-netdev",
+                _netdev(",".join(forwards), restrict=machine.restrict),
+                "-device",
+                "virtio-net-pci,netdev=net0,mac=52:55:00:d1:55:01",
+                *vnc_args(machine.vnc_display),
+                *NO_MONITOR,
+            ]
+
+            if _daemonizes():
+                cmd.append("-daemonize")
+
+            cmd += accel_args
+            cmd += _qmp.qmp_args(qmp_socket)
+
+        # Attach ISO as CD-ROM if booting from an ISO file (aarch64 attached it above)
+        if machine.iso_path and not is_aarch64:
+            # What -cdrom does, but without letting QEMU guess the format.
+            cmd += [
+                "-drive",
+                f"file={opt_value(machine.iso_path)},if=ide,index=2,media=cdrom,"
+                "format=raw,readonly=on",
+                "-boot",
+                "d",
+            ]
+
+        return [*cmd, "-pidfile", pidfile, *machine.extra_args]
 
     async def _send_boot_key(self, info: RuntimeInfo) -> None:
         """Send Enter key via QMP repeatedly to skip GRUB/bootloader countdown.
@@ -1168,8 +1516,7 @@ class QEMUBaremetalRuntime(Runtime):
         # QMP for direct VM control (mouse/keyboard/screenshot without guest agent)
         cmd += _qmp.qmp_args(qmp_socket)
 
-        # Daemonize on Unix
-        if _plat.system() != "Windows":
+        if _daemonizes():
             cmd.append("-daemonize")
 
         return cmd
@@ -1269,19 +1616,63 @@ class QEMUBaremetalRuntime(Runtime):
             qmp_port = state.get("qmp_port") if state.get("status") == "running" else None
         if not qmp_port:
             raise RuntimeError(f"Cannot suspend '{name}': no running QEMU to control")
+        if sandbox_state.load(name) is None:
+            # Nothing would know how to resume it.
+            raise RuntimeError(f"Cannot suspend '{name}': it is ephemeral and has no saved state")
+
+        paused = False
         try:
-            await _qmp_command("localhost", qmp_port, "stop")
-            await _qmp_command("localhost", qmp_port, "savevm", {"name": "cua-snapshot"})
-            await _qmp_command("localhost", qmp_port, "quit")
-        except Exception as e:
-            logger.warning(f"QMP savevm failed for {name}: {e}")
+            async with await _QmpSession.open("localhost", qmp_port) as qmp:
+                nodes = _snapshot_nodes(await _query_block(qmp))
+                status = (await qmp.execute("query-status")).get("return") or {}
+                paused = bool(status.get("running", True))
+                await qmp.execute("stop")
+                await _save_snapshot(qmp, nodes)
+                try:
+                    await qmp.execute("quit")
+                except ConnectionError:
+                    pass  # QEMU may exit before it answers.
+        except BaseException as exc:
+            # Nothing was lost so far: the guest goes on, and its state stays "running".
+            logger.warning(f"Could not suspend {name}: {exc}")
+            if paused:
+                await self._continue_guest(name, qmp_port, exc)
             raise
         # First the state: a released number is just a free TCP port.
         sandbox_state.update(name, qmp_port=None, status="suspended")
+        await asyncio.to_thread(self._wait_for_exit, name)
         _qmp.release_sandbox(name)
+
+    @staticmethod
+    async def _continue_guest(name: str, qmp_port: int, cause: BaseException) -> None:
+        """Let a guest run again that suspend() paused but could not save."""
+        try:
+            # QEMU does not even greet while it is still busy with the snapshot.
+            busy = _SNAPSHOT_TIMEOUT
+            async with await _QmpSession.open("localhost", qmp_port, timeout=busy) as qmp:
+                await qmp.execute("cont", timeout=busy)
+        except Exception as exc:
+            logger.error(f"Could not continue {name} after a failed suspend: {exc}")
+            cause.add_note(f"The VM was paused and could not be continued: {exc}")
+
+    def _wait_for_exit(self, name: str, timeout: float = 30) -> None:
+        """Wait until the QEMU of ``name`` is gone, and with it its lock on the disk and ports."""
+        deadline = time.monotonic() + timeout
+        proc = self._processes.get(name)
+        while time.monotonic() < deadline:
+            if (proc is None or proc.poll() is not None) and not self._qemu_processes().alive(name):
+                break
+            time.sleep(0.1)
+        if proc is not None:
+            _close_process(proc)
+            self._processes.pop(name, None)
+        # Removes the pidfile. Its snapshot is safe, so a QEMU that hangs is stopped.
+        self._stop_daemonized(name)
 
     async def resume(self, image: "Image", name: str, **opts) -> RuntimeInfo:
         """Relaunch QEMU with -loadvm to restore saved state."""
+        # Not literally: -loadvm refuses a VM with a raw UEFI variable store, so QEMU
+        # starts paused and loads the snapshot over QMP.
         from cua_sandbox import sandbox_state
 
         validate_sandbox_name(name)
@@ -1291,112 +1682,137 @@ class QEMUBaremetalRuntime(Runtime):
         state = sandbox_state.load(name)
         if state is None:
             raise ValueError(f"No state file found for sandbox '{name}'. Cannot resume.")
-
-        # Reconstruct runtime params from state
-        disk_path = state.get("disk_path")
-        if not disk_path:
-            raise ValueError(
-                f"State for '{name}' has no disk_path — cannot resume bare-metal QEMU."
+        if state.get("status") != "suspended":
+            raise RuntimeError(
+                f"Cannot resume '{name}': it is {state.get('status')}, not suspended"
             )
 
-        disk = _admit_boot_disk(disk_path)
-
-        api_port = int(state.get("api_port", self.api_port))
-        vnc_display = int(state.get("vnc_display", self.vnc_display))
-        memory = state.get("memory_mb", self.memory_mb)
-        cpus = state.get("cpu_count", self.cpu_count)
-
-        # Rebuild minimal QEMU command with -loadvm
-        qemu_binary = self._qemu_bin()
-        hw_accel, accel_args = _accel_args(self.arch, allow_whpx=False)
-        cmd = [
-            qemu_binary,
-            "-name",
-            name,
-            *_machine_args(self.arch, hw_accel),
-            "-m",
-            str(memory),
-            "-smp",
-            str(cpus),
-        ]
-
-        guest_port = SPACESD_PORT
-
-        if self.arch == "aarch64":
-            # The snapshot only loads into the machine start() built.
-            code, vars_template = _require_aarch64_firmware(Path(qemu_binary).parent)
-            efivars = Path(disk_path).with_suffix(".efivars.fd") if vars_template else None
-            if efivars is not None and not efivars.exists():
-                raise RuntimeError(
-                    f"Cannot resume '{name}': its UEFI variable store {efivars} is missing."
-                )
-            if efivars is not None:
-                efivars = _admit_qcow2_efivars(efivars)
-            iso_path = state.get("iso_path")
-            if iso_path:
-                iso_path = str(admit_iso(iso_path).path)
-            cmd += _aarch64_firmware_args(code, efivars)
-            cmd += _aarch64_device_args(
-                disk.path, disk.format, os_type=image.os_type, iso_path=iso_path
-            )
-        else:
-            cmd += ["-drive", f"file={opt_value(disk.path)},format={disk.format},if=virtio"]
-
-        cmd += [
-            "-netdev",
-            _netdev(
-                f"hostfwd=tcp:127.0.0.1:{api_port}-:{guest_port}",
-                restrict=state.get("network") == "none",
-            ),
-            "-device",
-            "virtio-net-pci,netdev=net0,mac=52:55:00:d1:55:01",
-            *vnc_args(vnc_display),
-            *NO_MONITOR,
-            "-pidfile",
-            self._qemu_processes().new_pidfile(name),
-            "-loadvm",
-            "cua-snapshot",
-        ]
-
-        if _plat.system() != "Windows":
-            cmd.append("-daemonize")
-
-        cmd += accel_args
+        machine = self._saved_machine(image, name, state)
+        use_qmp = image.os_type == "android" or bool(
+            state.get("use_qmp_transport", self.use_qmp_transport)
+        )
 
         from cua_sandbox.runtime.docker import _find_free_port
 
+        processes = self._qemu_processes()
+        pidfile = processes.new_pidfile(name)
         qmp_port, qmp_socket = _qmp.allocate(name, _find_free_port)
-        cmd += _qmp.qmp_args(qmp_socket)
+        # -S: the guest runs nothing before its snapshot is loaded.
+        cmd = [*self._machine_cmd(machine, qmp_socket, pidfile), "-S"]
 
         logger.info(f"Resuming bare-metal QEMU from snapshot: {' '.join(cmd)}")
+        proc: Optional[subprocess.Popen] = None
+        daemonized = False
         try:
             if "-daemonize" in cmd:
                 result = subprocess.run(cmd, capture_output=True, text=True)
                 if result.returncode != 0:
                     raise RuntimeError(f"QEMU resume failed: {result.stderr}")
+                daemonized = True
             else:
-                proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                self._processes[name] = proc
-                import time
-
-                time.sleep(2)
+                proc = _spawn(cmd)
+                await _wait_until_started(proc, qmp_port)
                 if proc.poll() is not None:
-                    stderr = proc.stderr.read().decode() if proc.stderr else ""
-                    raise RuntimeError(f"QEMU resume failed (exit {proc.returncode}): {stderr}")
-        except Exception:
-            # QEMU did not start. (An interrupt says nothing about it: stop() cleans up.)
-            _qmp.release(qmp_port)
+                    raise RuntimeError(
+                        f"QEMU resume failed (exit {proc.returncode}): {_launch_error(proc)}"
+                    )
+            await self._restore_snapshot(name, qmp_port)
+        except BaseException:
+            # The state stays "suspended" and the snapshot in the disks: it can be retried.
+            if proc is not None:
+                _close_process(proc)
+            if not daemonized or _stop_failed_launch(processes, name, pidfile):
+                _qmp.release(qmp_port)
             raise
 
+        if proc is not None:
+            self._processes[name] = proc
         info = RuntimeInfo(
             host="localhost",
-            api_port=api_port,
-            vnc_port=5900 + vnc_display,
+            api_port=machine.api_port,
+            exposed_ports=machine.exposed_ports or None,
+            vnc_port=5900 + machine.vnc_display,
             name=name,
+            qmp_port=qmp_port if use_qmp else None,
+            environment=image.os_type if use_qmp else None,
+            agent_type=image._agent_type,
+            guest_server_port=machine.guest_port if image.os_type != "android" else 8000,
         )
+        sandbox_state.update(
+            name,
+            qmp_port=info.qmp_port,
+            vnc_port=info.vnc_port,
+            vnc_display=machine.vnc_display,
+            status="running",
+        )
+        _set_vm_backend(self, name, native=False)
+        await self._drop_snapshot(name, qmp_port)
         await self.is_ready(info)
-        sandbox_state.update(name, qmp_port=qmp_port, status="running")
         return info
+
+    def _saved_machine(self, image: Image, name: str, state: dict) -> _Machine:
+        """The machine start() built for ``name``, from its state file."""
+        disk_path = state.get("disk_path")
+        if not disk_path:
+            raise ValueError(
+                f"State for '{name}' has no disk_path - cannot resume bare-metal QEMU."
+            )
+        if "uefi_firmware" in state:
+            saved = state["uefi_firmware"]
+            firmware = Path(saved) if saved else None
+            if firmware is not None and not firmware.exists():
+                raise RuntimeError(f"Cannot resume '{name}': its UEFI firmware {saved} is missing.")
+        else:
+            firmware = self._uefi_firmware(image.os_type)[0]
+        efivars: Optional[Path] = None
+        if firmware is not None:
+            efivars = Path(disk_path).with_suffix(".efivars.fd")
+            if not efivars.exists():
+                if self.arch == "aarch64" and self._uefi_firmware(image.os_type)[1] is None:
+                    efivars = None  # It booted with -bios.
+                else:
+                    raise RuntimeError(
+                        f"Cannot resume '{name}': its UEFI variable store {efivars} is missing."
+                    )
+            elif self.arch == "aarch64":
+                efivars = _admit_qcow2_efivars(efivars)
+        iso_path = state.get("iso_path")
+        ports = state.get("exposed_ports") or {}
+        return _Machine(
+            name=name,
+            os_type=image.os_type,
+            disk=_admit_boot_disk(disk_path),
+            memory_mb=state.get("memory_mb") or self.memory_mb,
+            cpu_count=state.get("cpu_count") or self.cpu_count,
+            # Not part of the machine: another VM may have taken it meanwhile.
+            vnc_display=_find_free_vnc_display(int(state.get("vnc_display") or 0)),
+            api_port=int(state.get("api_port") or self.api_port),
+            guest_port=5000 if image._agent_type == "osworld" else SPACESD_PORT,
+            exposed_ports={int(guest): int(host) for guest, host in ports.items()},
+            restrict=state.get("network") == "none",
+            enable_kvm=state.get("enable_kvm", True),
+            firmware=firmware,
+            efivars=efivars,
+            iso_path=str(admit_iso(iso_path).path) if iso_path else None,
+            extra_args=tuple(state.get("extra_args", self.extra_args)),
+        )
+
+    async def _restore_snapshot(self, name: str, qmp_port: int) -> None:
+        """Load the snapshot of the paused VM ``name`` and let it run."""
+        info = RuntimeInfo(host="localhost", api_port=0, name=name, qmp_port=qmp_port)
+        await self._is_ready_qmp(info, timeout=30)
+        async with await _QmpSession.open("localhost", qmp_port) as qmp:
+            await _load_snapshot(qmp)
+
+    @staticmethod
+    async def _drop_snapshot(name: str, qmp_port: int) -> None:
+        """Delete the snapshot a resumed VM no longer needs; it is as large as its memory."""
+        try:
+            async with await _QmpSession.open("localhost", qmp_port) as qmp:
+                nodes = _snapshot_nodes(await _query_block(qmp))
+                await qmp.run_job("snapshot-delete", {"tag": _SNAPSHOT_TAG, "devices": nodes})
+        except Exception as exc:
+            logger.warning(f"Could not delete the used snapshot of {name}: {exc}")
 
     async def list(self) -> list[dict]:
         """List known bare-metal QEMU sandboxes from state files, checking if alive."""
@@ -1568,20 +1984,8 @@ class QEMUWSL2Runtime(Runtime):
                 "use mode='bare-metal'"
             )
 
-        from cua_sandbox.builder.build import create_session_disk, has_build_work
-
-        # Resolve disk path
-        overlay: Optional[Path] = None
-        caller_disk: Optional[Path] = None
-        if not opts.get("disk_path") and not image._disk_path and image.kind == "vm":
-            overlay = await create_session_disk(image, name)
-            disk_path = str(overlay)
-        elif has_build_work(image) and (image._disk_path or opts.get("disk_path")):
-            caller_disk = Path(opts.get("disk_path") or image._disk_path)
-            overlay = await create_session_disk(image, name, base_disk=caller_disk)
-            disk_path = str(overlay)
-        else:
-            disk_path = opts.get("disk_path") or image._disk_path
+        overlay, caller_disk = await _create_session_overlay(image, name, opts.get("disk_path"))
+        disk_path = str(overlay) if overlay is not None else None
 
         created_overlay = _owned_overlay_path(overlay, caller_disk) if ephemeral else None
         created_efivars: Optional[Path] = None
@@ -1631,7 +2035,12 @@ class QEMUWSL2Runtime(Runtime):
                     and Path(os.path.abspath(disk_path)) == created_overlay
                 ):
                     created_efivars = Path(os.path.abspath(efivars_win))
-                self._wsl(["cp", "--", vars_template, wsl_efivars])
+                sidecar = _sidecar_varstore(caller_disk)
+                if sidecar is not None:
+                    # Boot entries that belong to the caller's disk: a copy, never the file.
+                    shutil.copyfile(sidecar, efivars_win)
+                else:
+                    self._wsl(["cp", "--", vars_template, wsl_efivars])
 
             # Build QEMU command (runs inside WSL, without a shell)
             pidfile = processes.new_pidfile(name)

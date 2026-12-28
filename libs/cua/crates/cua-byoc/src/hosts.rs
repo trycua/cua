@@ -34,6 +34,7 @@ use cua_sandbox_core::byoc::{AddHost, CloudHost, HostTypeOffer};
 
 use crate::api::{CloudApi, Result};
 use crate::audit;
+use crate::bootstrap::{sh_quote, sh_word};
 use crate::model::{self, Connection, HostType, ProvisionSpec, ROLE_HOST, Resource, Supplies};
 use crate::relay::RelayAccess;
 use crate::state::Store;
@@ -235,8 +236,11 @@ fn nested_kvm_when(on: bool, provider: &str, machine_type: &str) -> bool {
     on && provider == "aws" && supports_nested_virtualization(machine_type)
 }
 
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
+/// Whether `k` can be exported by a shell.
+fn is_env_name(k: &str) -> bool {
+    !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 /// The host's first-boot script (cloud-init runs it once as root).
@@ -260,8 +264,9 @@ pub fn user_data(b: &HostBoot<'_>) -> String {
     let env: String = b
         .env
         .iter()
-        .filter(|kv| kv.contains('=') && !kv.contains('\'') && !kv.contains('\n'))
-        .map(|kv| format!("export {kv}\n"))
+        .filter_map(|kv| kv.split_once('='))
+        .filter(|(k, _)| is_env_name(k))
+        .map(|(k, v)| format!("export {k}={}\n", sh_word(v)))
         .collect();
     let qemu = if b.nested_virtualization {
         " qemu-system-x86 qemu-utils ovmf"
@@ -933,7 +938,7 @@ impl Hosts {
             }
         };
         let created = model::now();
-        let expires = created + ttl;
+        let expires = created.saturating_add(ttl);
         let mut tags = model::tags(&owner, &format!("host:{name}"), "", expires);
         tags.insert(model::tag::ROLE.into(), ROLE_HOST.into());
         for (k, v) in &opts.extra_tags {
@@ -980,7 +985,11 @@ impl Hosts {
         };
         // Recorded before the cloud call: a create that dies half way is
         // still found (`cua cloud sweep`); the name is taken from here on.
-        self.store.record(pending.clone()).map_err(Self::io)?;
+        if let Err(e) = self.store.record(pending.clone()) {
+            // Nothing will use the code, and the relay caps unused ones.
+            let _ = relay.revoke_pairing_code(&code_id).await;
+            return Err(Self::io(e));
+        }
         self.audit(
             "host_recorded",
             &pending,
@@ -1416,6 +1425,16 @@ mod tests {
             expires: 1_800_000_000,
             prepull: &[],
         }
+    }
+
+    #[test]
+    fn a_setting_never_runs_as_a_command() {
+        let env = ["A=x; touch /tmp/owned", "B=it's", "C;id=1", "D=ok"].map(String::from);
+        let ud = user_data(&boot(&Source::Release, &env));
+        assert!(ud.contains("export A='x; touch /tmp/owned'\n"));
+        assert!(ud.contains("export B='it'\\''s'\n"));
+        assert!(ud.contains("export D=ok\n"));
+        assert!(!ud.contains("C;id"));
     }
 
     #[test]

@@ -367,31 +367,9 @@ impl Store {
         self.path.with_file_name("state.lock")
     }
 
-    /// Waits for the exclusive lock on [`Store::lock_path`]; released when
-    /// the returned file is dropped, or by the system when the process ends.
-    fn exclusive(&self) -> std::io::Result<std::fs::File> {
-        let path = self.lock_path();
-        std::fs::create_dir_all(path.parent().expect("state dir"))?;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            o.mode(0o600);
-        }
-        let f = o.open(&path)?;
-        loop {
-            match f.lock() {
-                Ok(()) => return Ok(f),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
     fn update<T>(&self, f: impl FnOnce(&mut State) -> T) -> std::io::Result<T> {
         let _g = self.lock.lock().expect("cloud state lock");
-        let _file = self.exclusive()?;
+        let _file = crate::files::exclusive(&self.lock_path())?;
         let mut s = self.read()?;
         let out = f(&mut s);
         self.write(&s)?;

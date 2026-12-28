@@ -375,6 +375,43 @@ async fn an_automatic_pass_leaves_a_running_machine_that_lost_its_record() {
 }
 
 #[tokio::test]
+async fn a_runtime_the_cloud_lacks_is_refused_before_anything_is_made() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let mut o = create("odd");
+    o.runtime = cua_sandbox_core::placement::Runtime::Firecracker;
+    w.sandboxes.create(o).await.unwrap_err();
+    let store = Store::new(w.dir.path());
+    assert!(store.resources().unwrap().is_empty(), "no record is left");
+    assert_eq!(w.relay.register_calls(), 0, "no relay machine is left");
+    assert!(inventory(&w).is_empty());
+}
+
+#[tokio::test]
+async fn a_space_that_cannot_be_recorded_leaves_no_relay_machine() {
+    let w = world().await;
+    let clouds = w.sandboxes.clouds().unwrap();
+    clouds.connect(&aws(), false, None).await.unwrap();
+    let store = Store::new(w.dir.path());
+    // Written before the first create; from here on nothing can be.
+    store.owner_id().unwrap();
+    let blocker = store
+        .path()
+        .with_file_name(format!(".state.json.{}.tmp", std::process::id()));
+    std::fs::create_dir_all(&blocker).unwrap();
+    w.sandboxes.create(create("full-disk")).await.unwrap_err();
+    assert!(inventory(&w).is_empty());
+    let access = RelayAccess::new(
+        w.relay.url.clone(),
+        Arc::new(cua_host::relay::StaticToken(TOKEN.into())),
+    );
+    assert_eq!(w.relay.register_calls(), 1);
+    assert!(access.machine_states().await.unwrap().is_empty());
+    std::fs::remove_dir(&blocker).unwrap();
+}
+
+#[tokio::test]
 async fn a_space_whose_record_cannot_be_saved_fails_and_keeps_its_pending_record() {
     let w = world().await;
     let clouds = w.sandboxes.clouds().unwrap();

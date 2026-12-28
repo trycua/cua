@@ -523,7 +523,7 @@ async fn removed_peers_are_cut() {
     roundtrip(&mut s, 1024).await;
     // The machine revokes the client; the next map drops it and its
     // connection ends.
-    assert!(machine.revoke(&client.node_key()));
+    assert!(machine.revoke(&client.node_key()).unwrap());
     coord.restart().await; // a fresh map is pushed on reconnect
     machine.wait_ready(READY).await.unwrap();
     tokio::time::sleep(Duration::from_secs(1)).await;

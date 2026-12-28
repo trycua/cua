@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bootstrap::sh_quote;
 use crate::model::tag;
 
 /// The `cua-role` of a share edge's parts.
@@ -208,10 +209,6 @@ pub fn plan(inp: &EdgeInputs<'_>) -> EdgePlan {
         image,
         user_data,
     }
-}
-
-fn sh_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', r"'\''"))
 }
 
 /// The edge's first-boot script: unattended upgrades, Docker, Caddy in

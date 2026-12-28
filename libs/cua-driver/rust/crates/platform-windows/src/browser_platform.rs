@@ -25,7 +25,9 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SW_SHOWNOACTIVATE};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_SHOWNOACTIVATE,
+};
 
 /// How long a starting browser may not take the foreground.
 const LAUNCH_GUARD: Duration = Duration::from_secs(3);
@@ -77,6 +79,51 @@ fn loopback_ports(table: &[u32], pid: u32) -> Vec<u16> {
         .filter(|row| row[5] == pid && row[1].to_ne_bytes()[0] == 127)
         .map(|row| u16::from_be(row[2] as u16))
         .collect()
+}
+
+// Window activity is not a click. Keep the indicator near the top of the
+// browser, using physical coordinates throughout, even on a scaled display
+// whose origin is negative or falls beyond a differently scaled monitor.
+fn indicator(rect: RECT) -> Option<(f64, f64)> {
+    let (left, top) = (f64::from(rect.left), f64::from(rect.top));
+    let (width, height) = (f64::from(rect.right) - left, f64::from(rect.bottom) - top);
+    (width > 0.0 && height > 0.0).then(|| (left + width / 2.0, top + (height / 2.0).min(64.0)))
+}
+
+pub(crate) fn anchor(pid: i64, window: u64) -> Option<(f64, f64)> {
+    let hwnd = HWND(window as *mut _);
+    let mut owner = 0;
+    let mut rect = RECT::default();
+    // SAFETY: these queries borrow only local output buffers. A closed or
+    // recycled HWND cannot establish a matching visible browser window.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        GetWindowRect(hwnd, &mut rect).ok()?;
+        if GetWindowThreadProcessId(hwnd, Some(&mut owner)) == 0 || i64::from(owner) != pid {
+            return None;
+        }
+    }
+    indicator(rect)
+}
+
+pub(crate) fn indicate(
+    cursors: &cursor_overlay::CursorRegistry,
+    session: &str,
+    pid: i64,
+    window: u64,
+) {
+    use cursor_overlay::{OverlayCommand, OVERLAY};
+    if !OVERLAY.is_enabled(session) || !cursor_overlay::draws_cursor(session) {
+        return;
+    }
+    let Some((x, y)) = anchor(pid, window) else {
+        return;
+    };
+    if OVERLAY.send(session, OverlayCommand::BrowserAim { pid, window, x, y }) {
+        cursors.update_position(session, x, y);
+    }
 }
 
 /// A window's outer rectangle in the unscaled pixels Chromium reports.
@@ -229,6 +276,25 @@ impl BrowserPlatform for WindowsBrowserPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_indicator_uses_physical_window_coordinates() {
+        let mut rect = RECT {
+            left: 3840,
+            top: -400,
+            right: 5440,
+            bottom: 800,
+        };
+        assert_eq!(indicator(rect), Some((4640.0, -336.0)));
+        rect = RECT {
+            left: -1600,
+            top: 0,
+            right: 0,
+            bottom: 100,
+        };
+        assert_eq!(indicator(rect), Some((-800.0, 50.0)));
+        assert_eq!(indicator(RECT::default()), None);
+    }
 
     #[test]
     fn only_this_process_loopback_listeners_count() {

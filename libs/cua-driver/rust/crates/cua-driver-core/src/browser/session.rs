@@ -237,7 +237,12 @@ impl BrowserSession {
     }
 }
 
+/// Visual feedback for the native window, independent of any one tab's
+/// viewport. A display backend must never activate the window or send input.
+type WindowCursor = dyn Fn(&str, i64, u64) + Send + Sync;
+
 pub struct BrowserEngine {
+    cursor: OnceLock<Box<WindowCursor>>,
     pub(super) platform: Arc<dyn BrowserPlatform>,
     broker: Arc<ApprovalBroker>,
     owned: Arc<ProtectedResourceOwnershipStore>,
@@ -311,6 +316,7 @@ impl BrowserEngine {
             owned,
             sessions: Default::default(),
             dialing: Default::default(),
+            cursor: OnceLock::new(),
             session_end: OnceLock::new(),
             grant_change: OnceLock::new(),
             #[cfg(test)]
@@ -339,6 +345,27 @@ impl BrowserEngine {
         };
         let _ = engine.grant_change.set(grant_hook);
         engine
+    }
+
+    /// Install the runtime's optional window activity indicator.
+    pub fn set_window_cursor(&self, cursor: impl Fn(&str, i64, u64) + Send + Sync + 'static) {
+        let _ = self.cursor.set(Box::new(cursor));
+    }
+
+    fn point_at(&self, session: &str, pid: i64, window_id: u64) {
+        if let Some(cursor) = self
+            .cursor
+            .get()
+            .filter(|_| crate::desktop_state::Dispatch::draw_cursor())
+        {
+            cursor(session, pid, window_id);
+        }
+    }
+
+    pub(super) fn indicate(&self, window: &Window) {
+        if !window.embedded && !window.cdp.is_closed() {
+            self.point_at(&window.session, window.pid, window.window_id);
+        }
     }
 
     fn has_any_active_grant(&self, kind: &str) -> bool {
@@ -631,7 +658,12 @@ impl BrowserEngine {
             Some(child),
         );
         let window = match self.only_window(pid, true).await {
-            Some(id) => self.ready_window(caller, pid, id).await,
+            Some(id) => {
+                // The driver owns this process and it has just one window.
+                // Do not wait for tab discovery to give the cursor a position.
+                self.point_at(&caller.session, pid, id);
+                self.ready_window(caller, pid, id).await
+            }
             None => None,
         };
         let launched = Prepared::Launched {

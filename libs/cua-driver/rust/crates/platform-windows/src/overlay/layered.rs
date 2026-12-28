@@ -154,6 +154,10 @@ impl LayeredSurface {
 }
 
 impl OverlaySurface for LayeredSurface {
+    fn browser_at(&self, pid: i64, window: u64, point: (f64, f64)) -> bool {
+        crate::browser_platform::anchor(pid, window) == Some(point)
+    }
+
     fn sync_displays(&mut self) -> Result<Vec<Display>, SurfaceLost> {
         let displays = crate::dpi::monitors().into_iter().map(|monitor| {
             let (left, top, right, bottom) = monitor.bounds;

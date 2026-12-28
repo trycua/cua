@@ -13,19 +13,12 @@
  */
 import type { GroupDelivery, GroupMessenger } from "@trycua/cua/spaces/groups"
 import { memoryStorage, routineTurnText, type Routine, type RoutineFiring, type RoutineRunner, type RoutineStorage } from "@trycua/cua/spaces/routines"
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { routineFileStorage } from "@trycua/cua/spaces/routines-file"
 import { SETTLED, type BotStore, type BotThread } from "./app.js"
 
-/** A JSON file (written whole, then renamed), or memory when `path` is unset. */
+/** A JSON file (the SDK's: replaced whole, private), or memory when `path` is unset. */
 export function jsonStorage(path: string | undefined): RoutineStorage {
-  if (!path) return memoryStorage()
-  return {
-    load: () => (existsSync(path) ? readFileSync(path, "utf8") : undefined),
-    save: (text) => {
-      writeFileSync(`${path}.tmp`, text)
-      renameSync(`${path}.tmp`, path)
-    },
-  }
+  return path ? routineFileStorage(path) : memoryStorage()
 }
 
 /**

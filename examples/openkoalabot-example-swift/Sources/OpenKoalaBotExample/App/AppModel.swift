@@ -187,7 +187,7 @@ final class AppModel: ObservableObject {
     /// the app attaches to a Space it does not own.
     func shutDown() async {
         routines.stopScheduler()
-        _ = routines.save()
+        try? routines.save()
         _ = store.saveRosterIdentities()
         store.stopPolling()
         pip.popIn()

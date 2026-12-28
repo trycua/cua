@@ -90,15 +90,15 @@ import Testing
 
     /// A scheduler that slept through six slots must fire **once** on waking,
     /// not six times into one Bot.
-    @Test func testAMissedBacklogCollapsesToASingleFiring() async {
+    @Test func testAMissedBacklogCollapsesToASingleFiring() async throws {
         let store = RoutineStore(fileURL: file)
         let runner = RecordingRunner()
         store.attach(runner: runner)
         let start = date("2026-09-19T08:00:00Z")
-        var r = store.create(botID: "cos", title: "Hourly", prompt: "check",
+        var r = try store.create(botID: "cos", title: "Hourly", prompt: "check",
                              schedule: .everyMinutes(60), now: start)
         r.lastFiredAt = start
-        store.update(r)
+        try store.update(r)
 
         let sixHoursLater = start.addingTimeInterval(6 * 3600)
         let fired = await store.tick(now: sixHoursLater)
@@ -109,9 +109,9 @@ import Testing
     // MARK: - Persistence
 
     /// The defining property: a routine survives the app being killed.
-    @Test func testARoutineSurvivesARestart() {
+    @Test func testARoutineSurvivesARestart() throws {
         let first = RoutineStore(fileURL: file)
-        let created = first.create(botID: "inbox", title: "8am triage",
+        let created = try first.create(botID: "inbox", title: "8am triage",
                                    prompt: "Triage the inbox and draft replies.",
                                    schedule: .dailyAt(hour: 8, minute: 0))
 
@@ -128,10 +128,10 @@ import Testing
 
     @Test func testEveryScheduleShapeRoundTripsThroughDisk() throws {
         let store = RoutineStore(fileURL: file)
-        store.create(botID: "cos", title: "a", prompt: "p", schedule: .everyMinutes(7))
-        store.create(botID: "cos", title: "b", prompt: "p",
+        try store.create(botID: "cos", title: "a", prompt: "p", schedule: .everyMinutes(7))
+        try store.create(botID: "cos", title: "b", prompt: "p",
                      schedule: .dailyAt(hour: 6, minute: 45))
-        store.create(botID: "cos", title: "c", prompt: "p",
+        try store.create(botID: "cos", title: "c", prompt: "p",
                      schedule: .weeklyOn(weekday: 6, hour: 17, minute: 0))
 
         let reloaded = RoutineStore(fileURL: file)
@@ -140,11 +140,11 @@ import Testing
                         .weeklyOn(weekday: 6, hour: 17, minute: 0)])
     }
 
-    @Test func testFiringHistorySurvivesARestartSoAReopenDoesNotRefireThePast() async {
+    @Test func testFiringHistorySurvivesARestartSoAReopenDoesNotRefireThePast() async throws {
         let store = RoutineStore(fileURL: file)
         let runner = RecordingRunner()
         store.attach(runner: runner)
-        let r = store.create(botID: "cos", title: "Hourly", prompt: "p",
+        let r = try store.create(botID: "cos", title: "Hourly", prompt: "p",
                              schedule: .everyMinutes(60),
                              now: date("2026-09-19T07:00:00Z"))
         await store.fire(r, now: date("2026-09-19T08:00:00Z"))
@@ -158,19 +158,19 @@ import Testing
         XCTAssertEqual(reopened.due(at: date("2026-09-19T09:30:00Z")).count, 1)
     }
 
-    @Test func testDeleteRemovesItFromDiskToo() {
+    @Test func testDeleteRemovesItFromDiskToo() throws {
         let store = RoutineStore(fileURL: file)
-        let r = store.create(botID: "cos", title: "x", prompt: "p", schedule: .everyMinutes(5))
-        store.delete(r.id)
+        let r = try store.create(botID: "cos", title: "x", prompt: "p", schedule: .everyMinutes(5))
+        try store.delete(r.id)
         XCTAssertTrue(RoutineStore(fileURL: file).routines.isEmpty)
     }
 
-    @Test func testDisablingPersistsAndKeepsHistory() async {
+    @Test func testDisablingPersistsAndKeepsHistory() async throws {
         let store = RoutineStore(fileURL: file)
         store.attach(runner: RecordingRunner())
-        let r = store.create(botID: "cos", title: "x", prompt: "p", schedule: .everyMinutes(5))
+        let r = try store.create(botID: "cos", title: "x", prompt: "p", schedule: .everyMinutes(5))
         await store.fire(r, now: date("2026-09-19T08:00:00Z"))
-        store.setEnabled(false, for: r.id)
+        try store.setEnabled(false, for: r.id)
 
         let reloaded = RoutineStore(fileURL: file)
         XCTAssertEqual(reloaded.routines.first?.isEnabled, false)
@@ -181,14 +181,14 @@ import Testing
 
     // MARK: - Firing
 
-    @Test func testTickFiresOnlyWhatIsDue() async {
+    @Test func testTickFiresOnlyWhatIsDue() async throws {
         let store = RoutineStore(fileURL: file)
         let runner = RecordingRunner()
         store.attach(runner: runner)
         let start = date("2026-09-19T08:00:00Z")
-        store.create(botID: "cos", title: "soon", prompt: "p",
+        try store.create(botID: "cos", title: "soon", prompt: "p",
                      schedule: .everyMinutes(5), now: start)
-        store.create(botID: "ea", title: "later", prompt: "p",
+        try store.create(botID: "ea", title: "later", prompt: "p",
                      schedule: .everyMinutes(600), now: start)
 
         let fired = await store.tick(now: start.addingTimeInterval(6 * 60))
@@ -198,13 +198,13 @@ import Testing
 
     /// A refusal is recorded as a refusal, not laundered into a success and
     /// not dropped. `FRICTION.md` #24 is the reason this matters.
-    @Test func testARefusedFiringIsRecordedAndDoesNotRetryEveryTick() async {
+    @Test func testARefusedFiringIsRecordedAndDoesNotRetryEveryTick() async throws {
         let store = RoutineStore(fileURL: file)
         let runner = RecordingRunner()
         runner.answer = { _ in .refused(reason: "mid-turn") }
         store.attach(runner: runner)
         let start = date("2026-09-19T08:00:00Z")
-        store.create(botID: "cos", title: "busy", prompt: "p",
+        try store.create(botID: "cos", title: "busy", prompt: "p",
                      schedule: .everyMinutes(60), now: start)
 
         let fired = await store.tick(now: start.addingTimeInterval(3700))
@@ -219,9 +219,9 @@ import Testing
         XCTAssertTrue(again.isEmpty)
     }
 
-    @Test func testFiringWithNoRunnerFailsLoudlyRatherThanSilently() async {
+    @Test func testFiringWithNoRunnerFailsLoudlyRatherThanSilently() async throws {
         let store = RoutineStore(fileURL: file)
-        let r = store.create(botID: "cos", title: "x", prompt: "p", schedule: .everyMinutes(1))
+        let r = try store.create(botID: "cos", title: "x", prompt: "p", schedule: .everyMinutes(1))
         let record = await store.fire(r)
         guard case .failed(let reason) = record.firing else {
             return XCTFail("expected a failure, got \(record.firing)")

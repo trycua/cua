@@ -95,7 +95,7 @@ pub enum Source {
 }
 
 /// A sandbox to make.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CreateSpec {
     pub name: String,
     pub source: Source,
@@ -156,6 +156,19 @@ pub enum Liveness {
     Running,
     Suspended,
     Gone,
+}
+
+impl std::fmt::Debug for CreateSpec {
+    /// The environment may hold secrets: its names only.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateSpec")
+            .field("name", &self.name)
+            .field("source", &self.source)
+            .field("env", &self.env.keys())
+            .field("internet", &self.internet)
+            .field("place", &self.place)
+            .finish()
+    }
 }
 
 /// What a create may ask for beyond [`CreateSpec`] (Daytona's disk size,

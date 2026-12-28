@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// A validated `CreateSandbox`.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct CreateReq {
     pub name: Option<String>,
     pub snapshot: Option<String>,
@@ -503,6 +503,17 @@ async fn make(d: &Arc<Daytona>, key: &KeyEntry, req: CreateReq) -> Response<Body
     match api::finish_create(d, key, r, &mounts, req.kvm).await {
         Ok(r) => ok_json(sandbox_dto(d, &r)),
         Err(resp) => resp,
+    }
+}
+
+impl std::fmt::Debug for CreateReq {
+    /// Without what may hold credentials (environment, proxy URL).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateReq")
+            .field("name", &self.name)
+            .field("snapshot", &self.snapshot)
+            .field("env", &self.env.keys())
+            .finish_non_exhaustive()
     }
 }
 

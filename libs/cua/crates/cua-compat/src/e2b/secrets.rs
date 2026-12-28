@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SecretRec {
     pub id: String,
     pub name: String,
@@ -29,6 +29,17 @@ pub struct SecretRec {
     pub metadata: BTreeMap<String, String>,
     pub created_ms: u64,
     pub updated_ms: u64,
+}
+
+impl std::fmt::Debug for SecretRec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretRec")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("key_id", &self.key_id)
+            .field("values", &format_args!("<{} redacted>", self.values.len()))
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -45,11 +56,7 @@ pub struct Secrets {
 impl Secrets {
     pub fn open(path: Option<PathBuf>) -> std::io::Result<Arc<Self>> {
         let file: File = match &path {
-            Some(p) => match std::fs::read(p) {
-                Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::default(),
-                Err(e) => return Err(e),
-            },
+            Some(p) => crate::tls::read_json(p)?,
             None => File::default(),
         };
         Ok(Arc::new(Self {
@@ -228,11 +235,10 @@ pub async fn list(
         .map(|s| secret_json(s))
         .collect();
     let mut resp = json_ok(Value::Array(page));
-    if start + limit < mine.len() {
-        resp.headers_mut().insert(
-            "x-next-token",
-            (start + limit).to_string().parse().expect("header"),
-        );
+    let next = start.saturating_add(limit);
+    if next < mine.len() {
+        resp.headers_mut()
+            .insert("x-next-token", http::HeaderValue::from(next));
     }
     resp
 }
@@ -310,5 +316,20 @@ pub async fn destroy(
                 .expect("response")
         }
         None => not_found(&id),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_shows_no_secret_values() {
+        let r: SecretRec = serde_json::from_value(json!({
+            "id": "s", "name": "TOKEN", "key_id": "k", "values": ["hunter2"],
+            "metadata": {}, "created_ms": 0, "updated_ms": 0,
+        }))
+        .unwrap();
+        assert!(!format!("{r:?}").contains("hunter2"));
     }
 }

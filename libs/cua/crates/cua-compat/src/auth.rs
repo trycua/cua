@@ -57,16 +57,9 @@ impl Keys {
     /// Loads `path`, creating it with one new key (`<prefix><40 hex>`) when
     /// it does not exist.
     pub fn load_or_create(path: &Path, prefix: &str) -> std::io::Result<Keys> {
-        if let Ok(bytes) = std::fs::read(path) {
-            let keys: Keys = serde_json::from_slice(&bytes).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("{}: {e}", path.display()),
-                )
-            })?;
-            if !keys.keys.is_empty() {
-                return Ok(keys);
-            }
+        let found: Keys = crate::tls::read_json(path)?;
+        if !found.keys.is_empty() {
+            return Ok(found);
         }
         let keys = Keys {
             keys: vec![KeyEntry {
@@ -76,15 +69,31 @@ impl Keys {
                 token: None,
             }],
         };
-        keys.save(path)?;
-        Ok(keys)
+        if path.exists() {
+            // A key file without a key: this one is its first.
+            keys.save(path)?;
+            return Ok(keys);
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        match crate::tls::write_new_file(path, &keys.json(), 0o600) {
+            Ok(()) => Ok(keys),
+            // Another process made the file meanwhile: its key is the key.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => crate::tls::read_json(path),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn json(&self) -> Vec<u8> {
+        serde_json::to_vec_pretty(self).expect("keys")
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        crate::tls::write_file(path, &serde_json::to_vec_pretty(self).expect("keys"), 0o600)
+        crate::tls::write_file(path, &self.json(), 0o600)
     }
 
     /// The entry for a presented key (constant-time comparison).
@@ -128,6 +137,51 @@ pub fn provider_dir(name: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Processes that start together on a fresh directory agree on one key.
+    #[test]
+    fn a_first_start_race_ends_with_one_key() {
+        for _ in 0..20 {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("keys.json");
+            let gate = std::sync::Barrier::new(8);
+            let got: Vec<String> = std::thread::scope(|s| {
+                let all: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            gate.wait();
+                            Keys::load_or_create(&p, "e2b_").unwrap().keys[0]
+                                .key
+                                .clone()
+                        })
+                    })
+                    .collect();
+                all.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert!(got.iter().all(|k| *k == got[0]), "{got:?}");
+        }
+    }
+
+    /// Keys that cannot be read are an error, not replaced by a new key.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_key_file_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("keys.json");
+        let keys = Keys::load_or_create(&p, "e2b_").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&p).is_ok() {
+            return; // root reads anything
+        }
+        assert!(Keys::load_or_create(&p, "e2b_").is_err());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            Keys::load_or_create(&p, "e2b_").unwrap().keys,
+            keys.keys,
+            "the keys are still there"
+        );
+    }
 
     #[test]
     fn creates_one_key_in_e2b_format_with_0600() {

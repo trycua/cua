@@ -265,7 +265,9 @@ async fn list_paged(
     };
     let total = all.len();
     let items: Vec<Value> = all.iter().skip(start).take(limit).map(dto).collect();
-    let next = (start + limit < total).then(|| format!("o:{}", start + limit));
+    let next = Some(start.saturating_add(limit))
+        .filter(|n| *n < total)
+        .map(|n| format!("o:{n}"));
     ok_json(json!({"items": items, "total": total, "nextCursor": next}))
 }
 

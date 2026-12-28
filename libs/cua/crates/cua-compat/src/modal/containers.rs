@@ -150,17 +150,13 @@ impl ContainerRuntime for SpaceRuntime {
             )
             .await
             .map_err(|e| e.to_string())?;
-        let cleanup = |m: Arc<Modal>, who: crate::backend::Identity, name: String| async move {
-            let _ = m.backend.delete(&who, &name).await;
-        };
-        let client = match m.backend.spacesd(&who, &created.name).await {
-            Ok(c) => c,
-            Err(e) => {
-                cleanup(m.clone(), who, created.name).await;
-                return Err(e.to_string());
-            }
-        };
-        let r = async {
+        // Whatever fails from here on, the Space goes again.
+        let started = async {
+            let client = m
+                .backend
+                .spacesd(&who, &created.name)
+                .await
+                .map_err(|e| e.to_string())?;
             let driver = m.live.drivers.of(&created.name, &client).await;
             for (path, data, mode) in &spec.files {
                 m.put_file_as_root(&client, &driver, path, data.clone(), *mode)
@@ -195,61 +191,62 @@ impl ContainerRuntime for SpaceRuntime {
                 &driver,
             )
             .await?;
-            Ok::<_, String>(driver)
+            let mut env = spec.env.clone();
+            env.insert(
+                "MODAL_CONTAINER_ARGUMENTS_PATH".into(),
+                "/__modal/container-arguments.bin".into(),
+            );
+            let python = m.python_of(&spec.image);
+            let argv: Vec<String> = vec![
+                "python3".into(),
+                "/__modal/_cua_bridge.py".into(),
+                "--port".into(),
+                spec.server_port.to_string(),
+                "--".into(),
+                python,
+                "-m".into(),
+                "modal._container_entrypoint".into(),
+            ];
+            let (program, args, user, cwd) = crate::guest::as_user_in(
+                &driver,
+                "root",
+                argv[0].clone(),
+                argv[1..].to_vec(),
+                "/root".into(),
+            );
+            let mut cmd = cua_spacesd_client::Command::new(program)
+                .args(args)
+                .stdin(true);
+            for (k, v) in &env {
+                cmd = cmd.env(k, v);
+            }
+            if !user.is_empty() {
+                cmd = cmd.user(user);
+            }
+            if !cwd.is_empty() {
+                cmd = cmd.cwd(cwd);
+            }
+            let handle = client
+                .spawn(cmd)
+                .await
+                .map_err(|e| format!("starting the container runtime: {e}"))?;
+            Ok::<_, String>((client, handle))
         }
         .await;
-        let driver = match r {
+        let (client, handle) = match started {
             Ok(x) => x,
             Err(e) => {
-                cleanup(m.clone(), who, created.name).await;
+                m.volsync_stop(&spec.task_id).await;
+                let _ = m.backend.delete(&who, &created.name).await;
+                m.live.drivers.forget(&created.name).await;
                 return Err(e);
             }
         };
-        let mut env = spec.env.clone();
-        env.insert(
-            "MODAL_CONTAINER_ARGUMENTS_PATH".into(),
-            "/__modal/container-arguments.bin".into(),
-        );
-        let python = m.python_of(&spec.image);
-        let argv: Vec<String> = vec![
-            "python3".into(),
-            "/__modal/_cua_bridge.py".into(),
-            "--port".into(),
-            spec.server_port.to_string(),
-            "--".into(),
-            python,
-            "-m".into(),
-            "modal._container_entrypoint".into(),
-        ];
-        let (program, args, user, cwd) = crate::guest::as_user_in(
-            &driver,
-            "root",
-            argv[0].clone(),
-            argv[1..].to_vec(),
-            "/root".into(),
-        );
-        let mut cmd = cua_spacesd_client::Command::new(program)
-            .args(args)
-            .stdin(true);
-        for (k, v) in &env {
-            cmd = cmd.env(k, v);
-        }
-        if !user.is_empty() {
-            cmd = cmd.user(user);
-        }
-        if !cwd.is_empty() {
-            cmd = cmd.cwd(cwd);
-        }
-        let handle = client
-            .spawn(cmd)
-            .await
-            .map_err(|e| format!("starting the container runtime: {e}"))?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         // The gateway as the container reaches it: through the bridge, to this API address.
         let api = spec.api_addr.clone();
-        let bridged = client.clone();
         tokio::spawn(async move {
-            let code = crate::modal::bridge::run(bridged, handle, api, logs).await;
+            let code = crate::modal::bridge::run(client, handle, api, logs).await;
             let _ = tx.send(code);
         });
         Ok(Box::new(SpaceContainer {
@@ -353,8 +350,9 @@ impl Modal {
                 tail.join("\n")
             ));
         }
-        sp.checkpoint_as(&cp).await?;
+        let saved = sp.checkpoint_as(&cp).await;
         sp.discard().await;
+        saved?;
         Ok(Built {
             checkpoint: Some(cp),
             image: None,
@@ -406,6 +404,14 @@ fn scaledown() -> Duration {
     )
 }
 
+/// How long a container may take to end once asked: it hears of it within its
+/// 10 s poll, and its exit handlers have 30 s.
+const STOP_GRACE: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(60)
+};
+
 fn max_containers_default() -> u32 {
     std::env::var("CUA_MODAL_MAX_CONTAINERS")
         .ok()
@@ -428,7 +434,7 @@ pub async fn autoscaler(weak: Weak<Modal>) {
 impl Modal {
     async fn scale(self: &Arc<Self>) {
         let mut to_start: Vec<(String, u32)> = Vec::new();
-        let mut failed: Vec<(String, String)> = Vec::new();
+        let mut failed: Vec<(String, i32, String)> = Vec::new();
         let now = Instant::now();
         {
             let mut g = self.fns.lock().expect("fns");
@@ -453,6 +459,22 @@ impl Modal {
                     .map(|s| Duration::from_secs(u64::from(s)))
                     .unwrap_or_else(scaledown);
                 let q = g.queues.get_mut(&fid).expect("queue");
+                // A stopped App runs nothing more. (The one-use container of
+                // an image build ends with the build.)
+                let stopped = !def.is_builder_function
+                    && self
+                        .db
+                        .read(|d| d.apps.get(&f.app_id).is_some_and(|a| a.stopped));
+                if stopped {
+                    for c in q.containers.values_mut() {
+                        c.stop = true;
+                        c.terminate_on_cancel = true;
+                    }
+                    if !q.pending.is_empty() {
+                        failed.push((fid.clone(), 3, "the App was stopped".into()));
+                    }
+                    continue;
+                }
                 let running: usize = q.containers.values().map(|c| c.running_inputs).sum();
                 let demand = q.pending.len() + running;
                 let want = demand.div_ceil(per).max(min as usize).min(max as usize);
@@ -469,6 +491,8 @@ impl Modal {
                 {
                     failed.push((
                         fid.clone(),
+                        // INIT_FAILURE: no container got as far as running it.
+                        5,
                         q.last_error
                             .clone()
                             .unwrap_or_else(|| "the container did not start".into()),
@@ -534,8 +558,8 @@ impl Modal {
                 );
             }
         }
-        for (fid, msg) in failed {
-            self.fail_pending(&fid, &msg);
+        for (fid, status, msg) in failed {
+            self.fail_pending(&fid, status, &msg);
         }
         for (fid, n) in to_start {
             for _ in 0..n {
@@ -546,8 +570,8 @@ impl Modal {
         }
     }
 
-    /// Fails every waiting input of a function whose containers will not start.
-    fn fail_pending(self: &Arc<Self>, fid: &str, msg: &str) {
+    /// Ends every waiting input of a function that no container will run.
+    fn fail_pending(self: &Arc<Self>, fid: &str, status: i32, msg: &str) {
         let waiting: Vec<(String, String)> = {
             let mut g = self.fns.lock().expect("fns");
             g.queues
@@ -556,8 +580,7 @@ impl Modal {
                 .unwrap_or_default()
         };
         for (call, input) in waiting {
-            // INIT_FAILURE: the container never got as far as running the input.
-            self.finish_input(&call, &input, Self::failure_item(5, msg), false);
+            self.finish_input(&call, &input, Self::failure_item(status, msg), false);
         }
     }
 
@@ -600,9 +623,37 @@ impl Modal {
             );
         }
         self.fn_changed();
-        let code = handle.wait().await;
+        let code = tokio::select! {
+            code = handle.wait() => code,
+            _ = self.overstayed(&fid, &task_id) => {
+                tracing::warn!("compat: modal container {task_id} did not stop when asked; ending it");
+                None
+            }
+        };
         handle.kill().await;
         self.container_exited(&fid, &task_id, code);
+    }
+
+    /// Resolves when the container was asked to end [`STOP_GRACE`] ago and is
+    /// still there: code that ignores the request does not keep its Space.
+    async fn overstayed(&self, fid: &str, task_id: &str) {
+        let mut asked: Option<Instant> = None;
+        let mut rx = self.fn_events.subscribe();
+        loop {
+            let ending = {
+                let g = self.fns.lock().expect("fns");
+                g.queues
+                    .get(fid)
+                    .and_then(|q| q.containers.get(task_id))
+                    .is_none_or(|c| c.terminate_on_cancel || (c.stop && c.running_inputs == 0))
+            };
+            if !ending {
+                asked = None;
+            } else if asked.get_or_insert_with(Instant::now).elapsed() >= STOP_GRACE {
+                return;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), rx.changed()).await;
+        }
     }
 
     fn container_exited(self: &Arc<Self>, fid: &str, task_id: &str, code: Option<i32>) {
@@ -663,7 +714,7 @@ impl Modal {
         // Files of the function's mounts.
         let mut files = Vec::new();
         for mid in &def.mount_ids {
-            let Some(m) = self.db.read(|d| d.mounts.get(mid).cloned()) else {
+            let Some(m) = self.mount_of_key(&f.key_id, mid) else {
                 continue;
             };
             for file in &m.files {
@@ -683,7 +734,7 @@ impl Modal {
         }
         let mut env: BTreeMap<String, String> = image.env.clone();
         for sid in &def.secret_ids {
-            if let Some(s) = self.db.read(|d| d.secrets.get(sid).cloned()) {
+            if let Some(s) = self.secret_of_key(&f.key_id, sid) {
                 env.extend(s.env);
             }
         }
@@ -782,7 +833,7 @@ impl Modal {
             if !seen.insert(id.to_string()) {
                 return;
             }
-            objects.push(self.object_for(id));
+            objects.push(self.object_for(&f.key_id, id));
         };
         // What the client published for the App (`AppPublish`), else what
         // was created.
@@ -831,17 +882,22 @@ impl Modal {
         }
     }
 
-    pub fn object_for(&self, id: &str) -> pb::Object {
+    /// An object as `key_id` sees it: another key's has no metadata.
+    pub fn object_for(&self, key_id: &str, id: &str) -> pb::Object {
         use pb::object::HandleMetadataOneof as H;
         let handle = if id.starts_with("fu-") {
             self.function(id)
+                .filter(|f| f.key_id == key_id)
                 .map(|f| H::FunctionHandleMetadata(self.function_handle(&f)))
         } else if id.starts_with("cs-") {
             self.db
-                .read(|d| d.classes.get(id).cloned())
+                .read(|d| d.classes.get(id).filter(|c| c.key_id == key_id).cloned())
                 .map(|c| H::ClassHandleMetadata(self.class_handle(&c)))
         } else if id.starts_with("vo-") {
-            self.db.read(|d| d.volumes.get(id).cloned()).map(|v| {
+            let volume = self
+                .db
+                .read(|d| d.volumes.get(id).filter(|v| v.key_id == key_id).cloned());
+            volume.map(|v| {
                 H::VolumeMetadata(pb::VolumeMetadata {
                     version: pb::VolumeFsVersion::V1 as i32,
                     name: v.name.unwrap_or_default(),

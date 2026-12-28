@@ -26,11 +26,9 @@ fn all_entry_points_use_the_same_snapshot_and_retire_it_together() {
         let id = store.publish(42, 7, Payload(vec![3, 5]));
         let args = serde_json::json!({"element_token": token_for(id, 1)});
         let handle = format_snapshot_id(id);
-        let owner = store.token_pid_resolver();
-        let window = store.snapshot_window_resolver();
-        assert_eq!(window(42, &handle), Some(7));
+        assert_eq!(store.snapshot_window(42, &handle), Some(7));
         assert_eq!(store.target_pid(&args).unwrap(), 42);
-        assert!(owner(&args).live);
+        assert!(store.token_owner(&args).live);
         assert_eq!(
             recorded_element(&store, 42, &args, false, |_, _, _| panic!("no geometry")),
             Some((7, None))
@@ -43,8 +41,8 @@ fn all_entry_points_use_the_same_snapshot_and_retire_it_together() {
             Some((7, Some((1.0, 5.0))))
         );
         store.publish(42, 7, Payload(vec![6, 7]));
-        assert_eq!(window(42, &handle), None);
-        assert!(!owner(&args).live);
+        assert_eq!(store.snapshot_window(42, &handle), None);
+        assert!(!store.token_owner(&args).live);
         assert!(store.target_pid(&args).is_err());
         assert_eq!(
             recorded_element(&store, 42, &args, true, |_, _, _| panic!("retired")),

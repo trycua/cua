@@ -2016,12 +2016,7 @@ async fn recorded_click_session(
     dir: &Path,
     state_budget: Option<StateCaptureBudget>,
 ) -> (Arc<crate::driver::Session<ClickOs>>, Value) {
-    use crate::{
-        command::Pixels,
-        driver::Driver,
-        os::{Operation, Os},
-        wire::Bound,
-    };
+    use crate::{command::Pixels, driver::Driver, os::Os, wire::Bound, wire::Operation};
     let mut driver = Driver::new(os, Default::default());
     for op in [Operation::Window, Operation::Click] {
         driver.services.describe(op.definition(ClickOs::PLATFORM));

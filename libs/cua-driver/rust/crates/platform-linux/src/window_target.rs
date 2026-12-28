@@ -3,10 +3,7 @@
 
 //! Which window of a process a call means when it names only the pid.
 
-use cua_driver_core::window_target::{
-    DesktopPointWindowResolver, PidFallbackWindowResolver, WindowTargetCandidate,
-};
-use std::sync::Arc;
+use cua_driver_core::window_target::WindowTargetCandidate;
 
 fn window_target_candidates_for_pid(
     windows: impl IntoIterator<Item = crate::x11::WindowInfo>,
@@ -35,15 +32,13 @@ pub(crate) fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidat
 }
 
 /// Topmost on-screen window of `pid` covering a desktop-frame point.
-pub(crate) fn desktop_point_window_resolver() -> DesktopPointWindowResolver {
-    Arc::new(move |pid, x, y| {
-        let pid = u32::try_from(pid).ok()?;
-        let (x, y) = match crate::wayland::ipc_layout().ok()? {
-            Some(layout) => (x + f64::from(layout.frame.x), y + f64::from(layout.frame.y)),
-            None => (x, y),
-        };
-        topmost_window_at(&crate::wayland::list_windows_dispatch(Some(pid)), pid, x, y)
-    })
+pub(crate) fn at_point(pid: i64, x: f64, y: f64) -> Option<u64> {
+    let pid = u32::try_from(pid).ok()?;
+    let (x, y) = match crate::wayland::ipc_layout().ok()? {
+        Some(layout) => (x + f64::from(layout.frame.x), y + f64::from(layout.frame.y)),
+        None => (x, y),
+    };
+    topmost_window_at(&crate::wayland::list_windows_dispatch(Some(pid)), pid, x, y)
 }
 
 /// The pid's topmost on-screen window containing screen point `(sx, sy)`:
@@ -75,29 +70,27 @@ fn topmost_window_at(
 /// toplevel (see [`crate::x11::pick_pid_window`]). A dialog the app just
 /// opened therefore receives the following `type_text` / `press_key` even
 /// while the main window is still the WM's active window.
-pub(crate) fn pid_fallback_window_resolver() -> PidFallbackWindowResolver {
-    Arc::new(|pid| {
-        let pid = u32::try_from(pid).ok()?;
-        if let Some(window) = crate::wayland::compositor::window_in_use(pid) {
-            return window;
-        }
-        // A tooltip stacks highest but never takes the keyboard.
-        let windows: Vec<crate::x11::WindowInfo> =
-            crate::wayland::without_popups(crate::wayland::list_windows_dispatch(Some(pid)))
-                .into_iter()
-                .filter(|w| w.pid == Some(pid))
-                .collect();
-        if crate::wayland::is_wayland() {
-            return topmost_on_screen_window(&windows);
-        }
-        let ids: Vec<u64> = windows.iter().map(|w| w.xid).collect();
-        crate::x11::pick_pid_window(
-            &windows,
-            crate::x11::focused_window_among(&ids),
-            crate::x11::transient_for,
-            crate::x11::active_window(),
-        )
-    })
+pub(crate) fn fallback(pid: i64, _keyboard: bool) -> Option<u64> {
+    let pid = u32::try_from(pid).ok()?;
+    if let Some(window) = crate::wayland::compositor::window_in_use(pid) {
+        return window;
+    }
+    // A tooltip stacks highest but never takes the keyboard.
+    let windows: Vec<crate::x11::WindowInfo> =
+        crate::wayland::without_popups(crate::wayland::list_windows_dispatch(Some(pid)))
+            .into_iter()
+            .filter(|w| w.pid == Some(pid))
+            .collect();
+    if crate::wayland::is_wayland() {
+        return topmost_on_screen_window(&windows);
+    }
+    let ids: Vec<u64> = windows.iter().map(|w| w.xid).collect();
+    crate::x11::pick_pid_window(
+        &windows,
+        crate::x11::focused_window_among(&ids),
+        crate::x11::transient_for,
+        crate::x11::active_window(),
+    )
 }
 
 /// The only on-screen window, else the highest stacking position. Without one,

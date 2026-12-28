@@ -181,9 +181,24 @@ impl<B: Os> Session<B> {
                 "cannot target the authorization process",
             ));
         }
-        let candidate = match operation.and_then(|op| self.os.resolver(op)) {
-            Some(resolve) => resolve.resolve(&mut args).await?,
-            None => None,
+        use crate::wire::Operation::*;
+        let candidate = match (operation, B::TARGETS) {
+            (
+                Some(
+                    op
+                    @ (Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll),
+                ),
+                Some(lookups),
+            ) => {
+                lookups
+                    .resolve(
+                        &mut args,
+                        &self.snapshots.rows,
+                        matches!(op, TypeText | PressKey),
+                    )
+                    .await?
+            }
+            _ => None,
         };
         let mut call = Call::decode(
             &args,
@@ -360,7 +375,7 @@ pub(crate) fn encode<S: crate::observations::SnapshotPayload>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{action_record::RequestedDelivery, lanes, os::Operation, screen_lock::LockScope};
+    use crate::{action_record::RequestedDelivery, lanes, screen_lock::LockScope, wire::Operation};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 

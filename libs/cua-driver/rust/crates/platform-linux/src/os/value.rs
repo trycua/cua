@@ -33,9 +33,7 @@ use crate::{
     wayland::is_wayland,
 };
 use anyhow::Error;
-use cua_driver_core::{
-    os::{act, Sent},
-};
+use cua_driver_core::os::{act, Sent};
 use cua_driver_core::{
     action_record::{ActionTransport, EvidenceKind},
     desktop_state::{spawn_blocking, Window},

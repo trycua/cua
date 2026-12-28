@@ -59,7 +59,7 @@ impl Window {
 /// context menu the caller wants to read), else its focused, dialog, active
 /// or largest window.
 pub(crate) fn window_of(pid: u32) -> PidWindow {
-    let in_use = || crate::window_target::pid_fallback_window_resolver()(i64::from(pid));
+    let in_use = || crate::window_target::fallback(i64::from(pid), false);
     // A KWin handle first: X11's popup and focus reads can't choose among
     // them. Other compositors, and one that doesn't let this executable
     // enumerate, keep the existing choice.

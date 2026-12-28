@@ -22,10 +22,9 @@ use cua_driver_core::{
     config_tools::DriverConfig,
     os::{
         ActivateWindow, Activation, AppList, CursorAnswer, CursorCommand, Display, Extra,
-        ExtraAnswer, FrameReadback, Launch, Launched, Operation, Os, OsCapabilities,
-        PermissionReport, PermissionRequest, Pid, Pointer, RawDesktop, RawTree, Rect, Refusal,
-        ShotRead, ShotRequest, Terminated, TreeWalk, WindowFacts, WindowInventory, WindowScope,
-        WindowTarget,
+        ExtraAnswer, FrameReadback, Launch, Launched, Os, OsCapabilities, PermissionReport,
+        PermissionRequest, Pid, Pointer, RawDesktop, RawTree, Rect, Refusal, ShotRead, ShotRequest,
+        Terminated, TreeWalk, WindowFacts, WindowInventory, WindowScope, WindowTarget,
     },
 };
 use cursor_overlay::CursorRegistry;
@@ -76,7 +75,10 @@ impl Native {
         }
     }
 
-    pub(super) fn tool(&self, operation: Operation) -> cua_driver_core::wire::TestOperation<Self> {
+    pub(super) fn tool(
+        &self,
+        operation: cua_driver_core::wire::Operation,
+    ) -> cua_driver_core::wire::TestOperation<Self> {
         cua_driver_core::wire::TestOperation::new(self.clone(), operation)
     }
 }
@@ -96,17 +98,23 @@ impl Os for Native {
             host: self.host.clone(),
         }
     }
-    fn resolver(
-        &self,
-        op: cua_driver_core::os::Operation,
-    ) -> Option<cua_driver_core::window_target::TargetResolver> {
-        crate::registry::native::resolver(op, self.state.snapshots.token_pid_resolver())
-    }
+    const TARGETS: Option<cua_driver_core::window_target::TargetResolver> =
+        Some(cua_driver_core::window_target::TargetResolver {
+            candidates: crate::registry::native::pid_window_target_candidates,
+            window_owner: Some(crate::win32::window_owner_pid),
+            point: None,
+            fallback: None,
+            not_found_note: None,
+            token_owner: true,
+            snapshot_window: false,
+        });
     fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
     }
-    fn processes(&self) -> Option<&dyn BrowserPlatform> {
-        Some(&crate::browser_platform::WindowsBrowserPlatform)
+    async fn processes(&self, pid: i64) -> Option<cua_driver_core::browser::ProcessFingerprint> {
+        crate::browser_platform::WindowsBrowserPlatform
+            .process_fingerprint(pid)
+            .await
     }
     fn capabilities(&self) -> OsCapabilities {
         OsCapabilities::WINDOWS
@@ -226,9 +234,6 @@ impl Os for Native {
     }
     async fn permissions(&self, _request: PermissionRequest) -> PermissionReport {
         permissions::read(self.host.clone()).await
-    }
-    fn extension(&self) -> Option<(Operation, Operation)> {
-        Some((Operation::Menu, Operation::WindowReport))
     }
     async fn extra(&self, extra: Extra) -> Result<ExtraAnswer, Refusal> {
         match extra {

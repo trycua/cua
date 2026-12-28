@@ -108,8 +108,8 @@ pub(crate) fn register_all_with_overlay_reason(
 mod security_prompt_target_tests {
     use super::*;
     use crate::security_prompt::fixture::{PromptShown, PROMPT_PID};
-    use cua_driver_core::os::Operation;
     use cua_driver_core::security_prompt::{PromptInput, SECURITY_PROMPT_PROTECTED};
+    use cua_driver_core::wire::Operation;
 
     fn tools() -> Vec<(
         &'static str,
@@ -212,7 +212,7 @@ mod security_prompt_target_tests {
 mod cursor_overlay_facility_tests {
     use super::*;
     use cua_driver_core::agent_cursor::OverlayUnavailableReason;
-    use cua_driver_core::os::Operation;
+    use cua_driver_core::wire::Operation;
     use serde_json::json;
 
     #[tokio::test]

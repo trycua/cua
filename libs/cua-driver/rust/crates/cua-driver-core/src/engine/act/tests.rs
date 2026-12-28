@@ -13,7 +13,11 @@ use crate::{
     engine::observe::window::tests::{Desktop as Screen, Fake},
     os::*,
 };
-use crate::{drag_path::DragPath, engine::NativeCommand, wire::TestOperation};
+use crate::{
+    drag_path::DragPath,
+    engine::NativeCommand,
+    wire::{Operation, TestOperation},
+};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 

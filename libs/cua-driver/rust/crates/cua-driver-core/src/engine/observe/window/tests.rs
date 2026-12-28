@@ -16,6 +16,7 @@ use crate::{
     screen_lock::{admit, LockScope, LockState},
     snapshot_test_support::Payload,
     walk_budget::WalkOutcome,
+    wire::Operation,
 };
 use crate::{protocol::ToolResult, walk_defaults::WalkLimits};
 use async_trait::async_trait;
@@ -231,7 +232,7 @@ impl<const OS: char> Os for Fake<OS> {
         }
     }
 
-    async fn fingerprint(&self, pid: i64) -> Option<crate::browser::ProcessFingerprint> {
+    async fn processes(&self, pid: i64) -> Option<crate::browser::ProcessFingerprint> {
         Some(crate::browser::ProcessFingerprint {
             pid,
             start_time: Some(self.0.generation.load(std::sync::atomic::Ordering::Acquire)),

@@ -1,51 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::os::{DisplayAnswer, DisplayCommand, DisplayInfo};
 use crate::{protocol::ToolResult, tool_args::ArgsExt, wire::ToolDef};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
-
-/// Virtual displays, which agents use to keep windows off the user's screen.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DisplayCommand {
-    Create {
-        width: u32,
-        height: u32,
-        name: String,
-        /// The display goes when this session ends.
-        session: String,
-    },
-    List,
-    Remove(u32),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct DisplayInfo {
-    pub display_id: u32,
-    pub x: f64,
-    pub y: f64,
-    pub width: f64,
-    pub height: f64,
-}
-
-/// A window an agent moved to a virtual display.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ParkedWindow {
-    pub display_id: u32,
-    pub pid: i32,
-    pub window_id: u32,
-    /// Where it goes back to, if that display is still there.
-    pub returns_to: Option<DisplayInfo>,
-}
-
-pub enum DisplayAnswer {
-    Created(DisplayInfo),
-    Listed {
-        displays: Vec<DisplayInfo>,
-        parked: Vec<ParkedWindow>,
-    },
-    Removed(u32),
-}
 
 pub(super) fn definition() -> ToolDef {
     ToolDef {

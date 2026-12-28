@@ -22,7 +22,6 @@ use crate::{
     os::*,
     protocol::ToolResult,
     recording::DispatchClick,
-    wire::extra,
 };
 use observe::{window::WindowRead, DesktopRead};
 use std::sync::Arc;
@@ -113,8 +112,11 @@ pub(crate) async fn execute<B: Os>(
             .of(Ok(sent))?
         }
         N::Extra(c) => {
-            let (n, answer) = extra::run(os, c).await?;
-            Outcome::Extra(n, answer)
+            let count = match &c {
+                Extra::ParallelDrag(d) => d.drags.len(),
+                _ => 0,
+            };
+            Outcome::Extra(count, os.extra(c).await?)
         }
         N::Cursor(c) => Outcome::Cursor(os.cursor(c).await?),
         N::Permissions(r) => Outcome::Permissions(os.permissions(r).await),

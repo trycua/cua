@@ -11,7 +11,6 @@ use crate::{
     config_tools::Settings,
     driver::{Driver, Life},
     health_report::{HealthCheckProvider, HealthReportTool},
-    os::Operation,
     os::Os,
     perception_client::PerceptionClientHandle,
     perception_tools::Perception,
@@ -414,7 +413,11 @@ impl Wire {
         wire.provider = self.provider.take();
         wire.recording.observe_with(Arc::new(os.clone()));
         wire.clipboard = Some(clipboard);
-        let mut extension = os.extension();
+        let (after, extension) = match B::PLATFORM {
+            cua_driver_contract::Platform::Linux => (Drag, ParallelDrag),
+            cua_driver_contract::Platform::Macos => (Kill, AgentDisplay),
+            cua_driver_contract::Platform::Windows => (Menu, WindowReport),
+        };
         for op in [
             ListApps,
             ListWindows,
@@ -440,11 +443,7 @@ impl Wire {
                 wire.contract("clipboard_read");
                 wire.contract("clipboard_write")
             }
-            for item in std::iter::once(op).chain(
-                extension
-                    .take_if(|(after, _)| *after == op)
-                    .map(|(_, native)| native),
-            ) {
+            for item in std::iter::once(op).chain((op == after).then_some(extension)) {
                 wire.operations.insert(item.name().into(), item);
                 wire.describe(item.definition(B::PLATFORM));
             }

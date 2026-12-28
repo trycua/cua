@@ -45,7 +45,7 @@ fn inventory<B: Os>(os: &B, filter: &WindowFilter) -> Result<WindowInventory, Re
             return true;
         };
         let mut names = names.borrow_mut();
-        let known = names.entry(pid).or_insert_with(|| os.app_names(pid));
+        let known = names.entry(pid).or_insert_with(|| os.app_bundle(pid));
         let named: Vec<_> = std::iter::once(app)
             .chain(known.names.iter().map(String::as_str))
             .collect();

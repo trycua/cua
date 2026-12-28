@@ -4,10 +4,37 @@
 //! One registry for the desktop. Only platform features and their help text
 //! vary. Delivery, session state and operator grants never select a schema.
 
-use crate::os::Operation::{self, *};
 use crate::{image_utils::MAX_JPEG_QUALITY, tool_schema as schema, wire::ToolDef};
 use cua_driver_contract::Platform::{self, *};
 use serde_json::{json, Value};
+use Operation::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Click,
+    Hover,
+    PressKey,
+    TypeText,
+    Scroll,
+    Drag,
+    SetValue,
+    Window,
+    Desktop,
+    ListWindows,
+    Activate,
+    ListApps,
+    Launch,
+    Kill,
+    SetFrame,
+    Menu,
+    SetCursor,
+    CursorState,
+    Permissions,
+    /// The tools of one OS.
+    AgentDisplay,
+    ParallelDrag,
+    WindowReport,
+}
 
 impl Operation {
     pub fn name(self) -> &'static str {

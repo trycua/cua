@@ -26,10 +26,10 @@ use cua_driver_core::{
     desktop_state::spawn_blocking,
     os::{
         ActivateWindow, Activation, AppList, CursorAnswer, CursorCommand, Display, Extra,
-        ExtraAnswer, FrameReadback, Launch, Launched, Operation, Os, OsCapabilities,
-        PermissionReport, PermissionRequest, PidWindow, Pointer, RawDesktop, RawTree, Rect,
-        Refusal, RefusalCode, ShotRead, ShotRequest, Terminated, TreeWalk, WindowFacts,
-        WindowInventory, WindowScope, WindowTarget, FOCUS_CLICK_SETTLE,
+        ExtraAnswer, FrameReadback, Launch, Launched, Os, OsCapabilities, PermissionReport,
+        PermissionRequest, PidWindow, Pointer, RawDesktop, RawTree, Rect, Refusal, RefusalCode,
+        ShotRead, ShotRequest, Terminated, TreeWalk, WindowFacts, WindowInventory, WindowScope,
+        WindowTarget, FOCUS_CLICK_SETTLE,
     },
     screen_lock::LockScope,
 };
@@ -53,23 +53,31 @@ impl Os for Native {
             state: Arc::new(state),
         }
     }
-    fn resolver(&self, op: Operation) -> Option<cua_driver_core::window_target::TargetResolver> {
-        crate::registry::resolver(&self.state.snapshots, op)
-    }
+    const TARGETS: Option<cua_driver_core::window_target::TargetResolver> =
+        Some(cua_driver_core::window_target::TargetResolver {
+            candidates: crate::window_target::pid_window_target_candidates,
+            point: Some(crate::window_target::at_point),
+            fallback: Some(crate::window_target::fallback),
+            not_found_note: Some(|pid| {
+                crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
+            }),
+            window_owner: None,
+            token_owner: true,
+            snapshot_window: true,
+        });
     fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
     }
-    fn processes(&self) -> Option<&dyn BrowserPlatform> {
-        Some(&crate::browser_platform::LinuxBrowserPlatform)
+    async fn processes(&self, pid: i64) -> Option<cua_driver_core::browser::ProcessFingerprint> {
+        crate::browser_platform::LinuxBrowserPlatform
+            .process_fingerprint(pid)
+            .await
     }
     async fn cursor(&self, command: CursorCommand) -> Result<CursorAnswer, Refusal> {
         cursor::sessions(&self.state).apply(command).await
     }
     async fn permissions(&self, _request: PermissionRequest) -> PermissionReport {
         permissions::read().await
-    }
-    fn extension(&self) -> Option<(Operation, Operation)> {
-        Some((Operation::Drag, Operation::ParallelDrag))
     }
     async fn extra(&self, command: Extra) -> Result<ExtraAnswer, Refusal> {
         let Extra::ParallelDrag(drags) = command else {

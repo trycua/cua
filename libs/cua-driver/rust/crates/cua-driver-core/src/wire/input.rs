@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+#[cfg(test)]
+use crate::wire::Operation;
 use crate::{
     command::Call,
     element_token::ResolvedElement,

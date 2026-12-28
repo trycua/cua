@@ -11,12 +11,8 @@ use {
     crate::{
         atspi::Snapshots,
         os::{backend::Native, observe::WALK_LIMITS},
-        window_target,
     },
-    cua_driver_core::{
-        capture_runtime::CaptureService, config_tools::DriverConfig, os::Operation,
-        window_target::TargetResolver,
-    },
+    cua_driver_core::{capture_runtime::CaptureService, config_tools::DriverConfig},
     cursor_overlay::{CursorRegistry, OVERLAY},
     std::sync::{Arc, RwLock},
 };
@@ -82,33 +78,13 @@ impl ToolState {
     #[cfg(test)]
     pub(crate) fn tool(
         self: &Arc<Self>,
-        operation: Operation,
+        operation: cua_driver_core::wire::Operation,
     ) -> cua_driver_core::wire::TestOperation<Native> {
         let state = self.clone();
         cua_driver_core::wire::TestOperation::new(Native { state }, operation)
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn resolver(snapshots: &Arc<Snapshots>, op: Operation) -> Option<TargetResolver> {
-    use Operation::*;
-    if !matches!(
-        op,
-        Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll
-    ) {
-        return None;
-    }
-    Some(
-        TargetResolver::new(Arc::new(window_target::pid_window_target_candidates))
-            .with_point_resolver(window_target::desktop_point_window_resolver())
-            .with_fallback_resolver(window_target::pid_fallback_window_resolver())
-            .with_snapshot_resolver(snapshots.snapshot_window_resolver())
-            .with_token_pid_resolver(snapshots.token_pid_resolver())
-            .with_not_found_note(Arc::new(|pid| {
-                crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
-            })),
-    )
-}
 #[cfg(target_os = "linux")]
 pub(crate) fn build_registry_with_provider_and_overlay(
     provider: ConsentProvider,

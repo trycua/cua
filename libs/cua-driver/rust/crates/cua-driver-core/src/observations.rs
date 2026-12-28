@@ -821,19 +821,8 @@ impl<S: SnapshotPayload> Observations<S> {
             .ok_or_else(|| ToolResult::error("Missing required integer field: pid. Pass pid, or pass an element_token from the current get_window_state (a token names its own pid)."))
     }
 
-    pub fn token_pid_resolver(self: &Arc<Self>) -> crate::window_target::TokenPidResolver {
-        let store = self.clone();
-        Arc::new(move |args| store.token_owner(args))
-    }
-
-    pub fn snapshot_window_resolver(
-        self: &Arc<Self>,
-    ) -> crate::window_target::SnapshotWindowResolver {
-        let store = self.clone();
-        Arc::new(move |pid, handle| {
-            let id = parse_snapshot_handle(handle)?;
-            store.window_for_snapshot(i32::try_from(pid).ok()?, id)
-        })
+    pub(crate) fn snapshot_window(&self, pid: i64, handle: &str) -> Option<u64> {
+        self.window_for_snapshot(i32::try_from(pid).ok()?, parse_snapshot_handle(handle)?)
     }
 
     pub fn resolve(

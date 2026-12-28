@@ -7,32 +7,13 @@
 mod agent_display;
 mod parallel_drag;
 mod window_report;
-pub use agent_display::*;
-pub use parallel_drag::*;
-pub use window_report::*;
-
 use crate::{
-    action_record::ActionTransport,
-    os::{Operation, Os},
+    os::{Extra, ExtraAnswer},
     protocol::ToolResult,
+    wire::Operation,
     wire::ToolDef,
 };
 use serde_json::Value;
-
-/// What such a tool asks of the adapter.
-pub enum Extra {
-    AgentDisplay(DisplayCommand),
-    ParallelDrag(ParallelDrag),
-    WindowReport { pid: u32 },
-}
-
-/// What the adapter did or found.
-pub enum ExtraAnswer {
-    AgentDisplay(DisplayAnswer),
-    /// The gestures went out by this route.
-    ParallelDrag(ActionTransport),
-    WindowReport(Box<WindowReport>),
-}
 
 pub(crate) fn definition(operation: Operation) -> Option<ToolDef> {
     Some(match operation {
@@ -50,26 +31,12 @@ pub(crate) fn parse(
 ) -> Result<Extra, ToolResult> {
     let command = match operation {
         Operation::AgentDisplay => Extra::AgentDisplay(agent_display::parse(args, session)?),
-        Operation::ParallelDrag => {
-            let drags = parallel_drag::parse(args)?;
-
-            Extra::ParallelDrag(drags)
-        }
+        Operation::ParallelDrag => Extra::ParallelDrag(parallel_drag::parse(args)?),
         _ => Extra::WindowReport {
             pid: window_report::parse(args)?,
         },
     };
     Ok(command)
-}
-pub(crate) async fn run<B: Os>(
-    os: &B,
-    command: Extra,
-) -> Result<(usize, ExtraAnswer), crate::os::Refusal> {
-    let count = match &command {
-        Extra::ParallelDrag(d) => d.drags.len(),
-        _ => 0,
-    };
-    Ok((count, os.extra(command).await?))
 }
 pub(crate) fn answer(count: usize, answer: ExtraAnswer) -> ToolResult {
     match answer {

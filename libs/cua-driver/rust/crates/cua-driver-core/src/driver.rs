@@ -8,15 +8,12 @@ use crate::{
     capture_runtime::CaptureService,
     command::{Call, Target},
     observations::{Observations, SnapshotPayload},
-    os::{
-        CursorAnswer, DeliveryOutcome, Did, Launched, Operation, PermissionReport, Pid, Place,
-        Terminated,
-    },
+    os::{CursorAnswer, DeliveryOutcome, Did, Launched, PermissionReport, Pid, Place, Terminated},
     protocol::ToolResult,
     recording::{DispatchClick, StopBy},
     restrictions::{Arguments, Decision, Evidence, PermissionMode, Restrictions},
     session::{self, SessionEndReason},
-    wire::{self, protected_refusal, ConsentRequest, Services},
+    wire::{self, protected_refusal, ConsentRequest, Operation, Services},
 };
 use crate::{
     engine::NativeCommand,
@@ -493,7 +490,7 @@ impl<O: Os> Session<O> {
         let kill = name == "kill_app";
         let process = match pid {
             Some(pid) if kill || self.restrictions.bounded() || attach => {
-                self.os.fingerprint(pid).await
+                self.os.processes(pid).await
             }
             _ => None,
         };
@@ -523,7 +520,7 @@ impl<O: Os> Session<O> {
             return Err(Refusal::Denied("cannot identify process instance".into()));
         }
         let bundle = if self.restrictions.bounded() {
-            pid.and_then(|p| self.os.app_bundle(p as u32))
+            pid.and_then(|p| self.os.app_bundle(p as u32).bundle_id)
         } else {
             None
         };
@@ -746,7 +743,7 @@ impl<O: Os> Session<O> {
                         if !before.contains(&i64::from(pid)) {
                             if let Some(p) = self
                                 .os
-                                .fingerprint(pid.into())
+                                .processes(pid.into())
                                 .await
                                 .filter(|p| p.start_time.is_some())
                             {

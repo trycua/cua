@@ -22,10 +22,9 @@ use cua_driver_core::{
     element_token::ResolvedElement,
     os::{
         ActivateWindow, Activation, AppList, AppNames, CursorAnswer, CursorCommand, Display, Extra,
-        ExtraAnswer, FrameReadback, Input, Launch, Launched, Operation, Os, OsCapabilities,
-        PermissionReport, PermissionRequest, Pointer, RawDesktop, RawTree, Rect, Refusal, ShotRead,
-        ShotRequest, Terminated, TreeWalk, WindowFacts, WindowId, WindowInventory, WindowScope,
-        WindowTarget,
+        ExtraAnswer, FrameReadback, Input, Launch, Launched, Os, OsCapabilities, PermissionReport,
+        PermissionRequest, Pointer, RawDesktop, RawTree, Rect, Refusal, ShotRead, ShotRequest,
+        Terminated, TreeWalk, WindowFacts, WindowId, WindowInventory, WindowScope, WindowTarget,
     },
     walk_defaults::WalkLimits,
 };
@@ -160,7 +159,7 @@ impl Native {
 impl State {
     pub(crate) fn tool(
         self: &Arc<Self>,
-        operation: Operation,
+        operation: cua_driver_core::wire::Operation,
     ) -> cua_driver_core::wire::TestOperation<Native> {
         let state = self.clone();
         cua_driver_core::wire::TestOperation::new(Native { state }, operation)
@@ -183,20 +182,22 @@ impl Os for Native {
             state: Arc::new(state),
         }
     }
-    fn resolver(&self, op: Operation) -> Option<cua_driver_core::window_target::TargetResolver> {
-        use super::window_target::{pid_focused_window, pid_window_target_candidates};
-        use Operation::*;
-        let resolver = cua_driver_core::window_target::TargetResolver::new(Arc::new(
-            pid_window_target_candidates,
-        ));
-        match op {
-            TypeText | PressKey => {
-                Some(resolver.with_fallback_resolver(Arc::new(pid_focused_window)))
-            }
-            Activate | Click | Hover | Drag | SetValue | Scroll => Some(resolver),
-            _ => None,
-        }
-    }
+    const TARGETS: Option<cua_driver_core::window_target::TargetResolver> =
+        Some(cua_driver_core::window_target::TargetResolver {
+            candidates: super::window_target::pid_window_target_candidates,
+            point: None,
+            fallback: Some(|pid, keyboard| {
+                if keyboard {
+                    super::window_target::pid_focused_window(pid)
+                } else {
+                    None
+                }
+            }),
+            window_owner: None,
+            not_found_note: None,
+            token_owner: false,
+            snapshot_window: false,
+        });
     fn admit_pid(
         &self,
         pid: u32,
@@ -204,8 +205,10 @@ impl Os for Native {
     ) -> Result<(), Refusal> {
         crate::security_prompt::refuse_pid(prompt, pid as i32)
     }
-    fn processes(&self) -> Option<&dyn BrowserPlatform> {
-        Some(&crate::browser::MacOsBrowserPlatform)
+    async fn processes(&self, pid: i64) -> Option<cua_driver_core::browser::ProcessFingerprint> {
+        crate::browser::MacOsBrowserPlatform
+            .process_fingerprint(pid)
+            .await
     }
     async fn cursor(&self, command: CursorCommand) -> Result<CursorAnswer, Refusal> {
         let _invalidate = matches!(command, CursorCommand::Set { .. })
@@ -225,9 +228,6 @@ impl Os for Native {
     }
     async fn permissions(&self, request: PermissionRequest) -> PermissionReport {
         report::permissions(&self.state, request).await
-    }
-    fn extension(&self) -> Option<(Operation, Operation)> {
-        Some((Operation::Kill, Operation::AgentDisplay))
     }
     async fn extra(&self, command: Extra) -> Result<ExtraAnswer, Refusal> {
         match command {
@@ -305,7 +305,7 @@ impl Os for Native {
     fn windows(&self, scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
         Ok(windows::list(scope))
     }
-    fn app_names(&self, pid: u32) -> AppNames {
+    fn app_bundle(&self, pid: u32) -> AppNames {
         windows::app_names(pid)
     }
     async fn bring_forward(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {

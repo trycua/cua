@@ -500,7 +500,7 @@ async fn a_late_x11_drag_press_is_followed_by_its_release() {
 #[cfg(test)]
 #[tokio::test]
 async fn a_foreground_gesture_with_modifiers_is_refused_while_an_action_runs() {
-    use cua_driver_core::os::Operation;
+    use cua_driver_core::wire::Operation;
     use serde_json::json;
     let pid = u32::MAX - 40;
     let (end, ended) = tokio::sync::oneshot::channel::<()>();

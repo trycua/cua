@@ -581,7 +581,7 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::{observations::SnapshotPayload, os::Operation, protocol::ToolResult};
+    use cua_driver_core::{observations::SnapshotPayload, protocol::ToolResult, wire::Operation};
     use serde_json::{json, Value};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

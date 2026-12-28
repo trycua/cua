@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 mod activate;
 pub(crate) mod decode;
 mod desktop;
+pub use desktop::Operation;
 pub(crate) mod extra;
 mod headless;
 mod input;

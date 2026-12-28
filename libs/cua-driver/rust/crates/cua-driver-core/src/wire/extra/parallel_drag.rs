@@ -1,43 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::os::{DragShape, ParallelDrag, PointerDrag};
 use crate::{
     action_record::ActionTransport, os::DeliveryOutcome, protocol::ToolResult, tool_args::ArgsExt,
     wire::ToolDef,
 };
 use serde_json::{json, Value};
-
-/// Drags that run at the same time, each with a pointer of its own.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParallelDrag {
-    pub drags: Vec<PointerDrag>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct PointerDrag {
-    /// The session whose cursor makes the drag.
-    pub session: Option<String>,
-    pub window: u64,
-    pub path: DragShape,
-    /// `left`, `middle` or `right`.
-    pub button: String,
-    pub duration_ms: u64,
-    /// `None` leaves it to the length of the path.
-    pub steps: Option<usize>,
-}
-
-/// Window-local pixels, pressed at the first and released at the last.
-#[derive(Clone, Debug, PartialEq)]
-pub enum DragShape {
-    Points(Vec<(f64, f64)>),
-    /// `y(x)`, sampled.
-    Function {
-        expression: String,
-        from: f64,
-        to: f64,
-        samples: u64,
-    },
-}
 
 pub(super) fn definition() -> ToolDef {
     ToolDef {

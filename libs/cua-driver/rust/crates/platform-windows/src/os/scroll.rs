@@ -300,7 +300,7 @@ fn post_scrollbar(
 #[cfg(test)]
 mod element_refusal_tests {
     use super::super::backend::{live_uia_root_snapshot, Native};
-    use cua_driver_core::os::Operation;
+    use cua_driver_core::wire::Operation;
 
     #[tokio::test]
     #[ignore = "needs a live UIA root (interactive desktop); drives the per-process gate"]

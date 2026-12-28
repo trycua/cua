@@ -37,9 +37,10 @@ pub use crate::engine::{
     },
     windows::{ActivateWindow, Menu},
 };
-pub use crate::wire::extra::*;
+mod extra;
 pub(crate) use effect::with_foreground;
 pub use effect::{wait_for_effect, AfterRelease, FeedSignal, Signal};
+pub use extra::*;
 pub use native::{
     AppList, AppNames, DesktopDetail, Display, Distorted, LaunchBy, Monitor, Monitors,
     OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated, WindowDetail,
@@ -59,7 +60,6 @@ pub use types::{Pid, WindowId, WindowTarget};
 use crate::{
     action_record::ActionTransport,
     background_input::{BackgroundAction, BackgroundTargetFacts},
-    browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
     recording::EvidenceSource,
     security_prompt::PromptInput,
@@ -67,33 +67,6 @@ use crate::{
 use async_trait::async_trait;
 use cua_driver_contract::Platform;
 use std::{sync::Arc, time::Instant};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Operation {
-    Click,
-    Hover,
-    PressKey,
-    TypeText,
-    Scroll,
-    Drag,
-    SetValue,
-    Window,
-    Desktop,
-    ListWindows,
-    Activate,
-    ListApps,
-    Launch,
-    Kill,
-    SetFrame,
-    Menu,
-    SetCursor,
-    CursorState,
-    Permissions,
-    /// The tools of one OS.
-    AgentDisplay,
-    ParallelDrag,
-    WindowReport,
-}
 
 /// A clone shares the native session, snapshot store and capture service.
 /// No native handles cross the platform boundary. As an [`EvidenceSource`] it
@@ -113,9 +86,7 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     ) -> Self {
         self.clone()
     }
-    fn resolver(&self, _op: Operation) -> Option<crate::window_target::TargetResolver> {
-        None
-    }
+    const TARGETS: Option<crate::window_target::TargetResolver> = None;
     fn capabilities(&self) -> OsCapabilities;
 
     /// Refuse a process that input may not reach, before anything about the
@@ -124,14 +95,8 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
         Ok(())
     }
 
-    fn processes(&self) -> Option<&dyn BrowserPlatform> {
+    async fn processes(&self, _pid: i64) -> Option<crate::browser::ProcessFingerprint> {
         None
-    }
-    async fn fingerprint(&self, pid: i64) -> Option<crate::browser::ProcessFingerprint> {
-        self.processes()?.process_fingerprint(pid).await
-    }
-    fn app_bundle(&self, pid: u32) -> Option<String> {
-        self.app_names(pid).bundle_id
     }
     fn has_independent_input_lane(&self, name: &str) -> bool {
         name == "drag" && self.capabilities().independent_drag
@@ -149,7 +114,7 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// asked about as 0.
     fn windows(&self, scope: WindowScope<'_>) -> Result<WindowInventory, Refusal>;
     /// What else `pid` is called.
-    fn app_names(&self, _pid: u32) -> AppNames {
+    fn app_bundle(&self, _pid: u32) -> AppNames {
         AppNames::default()
     }
     /// The app that has the foreground.
@@ -269,11 +234,6 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// What the OS lets this process do. Ask the user for it only when the
     /// request says so and the host leaves its prompts to the driver.
     async fn permissions(&self, request: PermissionRequest) -> PermissionReport;
-    /// A tool only this OS has, and the one it is listed after.
-    fn extension(&self) -> Option<(Operation, Operation)> {
-        None
-    }
-    /// Do what [`Self::extension`] names.
     async fn extra(&self, _command: Extra) -> Result<ExtraAnswer, Refusal> {
         Err(Refusal::failed("This OS has no such tool."))
     }

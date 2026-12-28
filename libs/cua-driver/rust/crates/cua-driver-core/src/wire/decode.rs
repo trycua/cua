@@ -22,7 +22,7 @@ use crate::{
     tool_schema,
     walk_defaults::{self, WalkLimits},
     window_state_view::{self, ViewKey, ViewOptions},
-    wire::extra,
+    wire::{extra, Operation},
 };
 use cua_driver_contract::{InvokeMenuInput, SetAgentCursorInput, ToolInput};
 use serde_json::{json, Value};

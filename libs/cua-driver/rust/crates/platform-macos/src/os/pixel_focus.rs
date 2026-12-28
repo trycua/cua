@@ -298,8 +298,8 @@ mod tests {
     };
     use cua_driver_core::{
         command::{Call, Pixels},
-        os::Operation,
         protocol::ToolResult,
+        wire::Operation,
     };
     use serde_json::json;
     use std::sync::Arc;

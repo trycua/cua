@@ -20,7 +20,7 @@ pub(crate) async fn kill<B: Os>(
     expected: Option<crate::browser::ProcessFingerprint>,
 ) -> Result<crate::os::Terminated, ToolResult> {
     if let Some(expected) = expected {
-        let current = os.fingerprint(pid.into()).await;
+        let current = os.processes(pid.into()).await;
         if expected.start_time.is_none() || !current.is_some_and(|p| expected.matches(&p)) {
             return Err(crate::wire::protected_refusal(
                 "protected_resource_scope_stale",

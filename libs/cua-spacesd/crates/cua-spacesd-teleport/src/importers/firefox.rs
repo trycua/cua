@@ -19,7 +19,7 @@ use cua_teleport_bundle::layout::firefox::{
 };
 use cua_teleport_bundle::{LaunchSpec, Platform, WindowRestore};
 
-use super::write_entry;
+use super::{tab_urls, write_entry};
 use crate::{ImportProvider, ImportRecord, Result};
 
 /// The Firefox importer.
@@ -62,7 +62,7 @@ impl ImportProvider for FirefoxImporter {
         record.create_dir_all(&profile_dir)?;
 
         let mut reader = BundleReader::open_with_limit(bundle, self.max_total_bytes)?;
-        let mut tab_urls: Vec<String> = Vec::new();
+        let mut tabs: Vec<String> = Vec::new();
         let (mut cookies, mut local_storage, mut logins) = (None, None, None);
         while let Some(entry) = reader.next_entry()? {
             // Items from the Keyvault go into the profile's own stores below.
@@ -82,7 +82,7 @@ impl ImportProvider for FirefoxImporter {
                 _ => {}
             }
             if entry.rel_path == TABS_JSON {
-                tab_urls = serde_json::from_slice(&entry.bytes).unwrap_or_default();
+                tabs = tab_urls(&entry.bytes, record);
                 continue;
             }
             // Firefox keeps its own key database (key4.db); a keychain entry
@@ -90,7 +90,7 @@ impl ImportProvider for FirefoxImporter {
             let Some(within) = entry.rel_path.strip_prefix(&format!("{BUNDLE_PREFIX}/")) else {
                 continue;
             };
-            write_entry(&profile_dir.join(within), &entry, false, record)?;
+            write_entry(&profile_dir.join(within), &entry, record)?;
         }
 
         if let Some(b) = cookies {
@@ -152,7 +152,7 @@ impl ImportProvider for FirefoxImporter {
             profile_dir.to_string_lossy().into_owned(),
             "--no-remote".to_string(),
         ];
-        args.extend(tab_urls.iter().cloned());
+        args.extend(tabs.iter().cloned());
 
         Ok(LaunchSpec {
             program: launch_program_for(platform),
@@ -161,7 +161,7 @@ impl ImportProvider for FirefoxImporter {
             cwd: None,
             restore_windows: vec![WindowRestore {
                 title: None,
-                urls: tab_urls,
+                urls: tabs,
             }],
         })
     }

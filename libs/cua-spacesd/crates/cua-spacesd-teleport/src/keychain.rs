@@ -383,6 +383,8 @@ fn install_into(
     let team = item
         .trust_app
         .as_deref()
+        // The bundle names it: anything but a path could be an option.
+        .filter(|app| app.starts_with('/'))
         .and_then(|app| team_identifier(host, app))
         .or_else(|| known_team_id(&item.service).map(str::to_string));
     let authorized = set_partition_list(
@@ -418,7 +420,10 @@ pub fn install_all_recorded(
     items
         .iter()
         .filter(|item| {
-            let ok = match install_generic_noted(host, item, &mut record.notices) {
+            let installed = record
+                .installing_keychain(&item.service, &item.account)
+                .and_then(|()| install_generic_noted(host, item, &mut record.notices));
+            let ok = match installed {
                 Ok(()) => true,
                 Err(e) => {
                     eprintln!(

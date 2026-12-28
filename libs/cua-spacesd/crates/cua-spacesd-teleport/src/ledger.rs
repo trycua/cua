@@ -180,7 +180,7 @@ pub struct FirefoxItemRef {
 }
 
 /// One item an import merged into a store that is not its own file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemRef {
     /// A cookie.
@@ -241,7 +241,19 @@ pub struct ImportRecord {
 impl ImportRecord {
     /// `std::fs::create_dir_all`, recording each directory that did not
     /// exist before.
+    ///
+    /// They are for their owner only (0700), so what a browser or a database
+    /// adds to them beside the imported files is too.
     pub fn create_dir_all(&mut self, dir: &Path) -> io::Result<()> {
+        self.create_dirs(dir, 0o700)
+    }
+
+    /// [`Self::create_dir_all`] for directories that others may look into.
+    pub(crate) fn create_shared_dir_all(&mut self, dir: &Path) -> io::Result<()> {
+        self.create_dirs(dir, 0o755)
+    }
+
+    fn create_dirs(&mut self, dir: &Path, mode: u32) -> io::Result<()> {
         if self.vault.as_ref().is_none_or(|v| v.home != dir) {
             self.guard(dir)?;
         }
@@ -256,10 +268,10 @@ impl ImportRecord {
         }
         if let Some(vault) = &self.vault {
             for path in missing.iter().rev() {
-                vault.journal(&JournalLine::Directory(path.clone()), false)?;
+                vault.journal(&[JournalLine::Directory(path.clone())], false)?;
             }
         }
-        std::fs::create_dir_all(dir)?;
+        dir_builder(mode).create(dir)?;
         for path in missing.into_iter().rev() {
             if !self.created_dirs.contains(&path) {
                 self.created_dirs.push(path);
@@ -363,7 +375,7 @@ impl ImportRecord {
         if let Some(vault) = &self.vault {
             // The journal names a kept file before that file changes.
             let durable = file.origin != FileOrigin::Created;
-            vault.journal(&JournalLine::File(file.clone()), durable)?;
+            vault.journal(&[JournalLine::File(file.clone())], durable)?;
         }
         self.files.push(file);
         Ok(())
@@ -394,63 +406,56 @@ impl ImportRecord {
         }
     }
 
-    /// Records a cookie row written into an existing `Cookies` database
-    /// (`db`), identified the same way Chromium's own unique index does.
-    pub fn cookie_row_written(&mut self, db: &Path, host_key: &str, name: &str, path: &str) {
-        let row = CookieRowRef {
-            db: db.to_path_buf(),
-            host_key: host_key.to_owned(),
-            name: name.to_owned(),
-            path: path.to_owned(),
+    /// Notes in the journal that a Keychain item is about to be installed, so an
+    /// import that is cut off does not leave it behind.
+    pub(crate) fn installing_keychain(&self, service: &str, account: &str) -> io::Result<()> {
+        let Some(vault) = &self.vault else {
+            return Ok(());
         };
-        if !self.cookie_rows.contains(&row) {
-            self.cookie_rows.push(row);
-        }
+        let item = KeychainRef {
+            service: service.to_owned(),
+            account: account.to_owned(),
+        };
+        vault.journal(&[JournalLine::Keychain(item)], true)
     }
 
-    /// Records a saved login written into an existing `Login Data` database.
-    pub fn login_row_written(
-        &mut self,
-        db: &Path,
-        origin_url: &str,
-        username_value: &str,
-        signon_realm: &str,
-    ) {
-        let row = LoginRowRef {
-            db: db.to_path_buf(),
-            origin_url: origin_url.to_owned(),
-            username_value: username_value.to_owned(),
-            signon_realm: signon_realm.to_owned(),
-        };
-        if !self.login_rows.contains(&row) {
-            self.login_rows.push(row);
+    /// Records items this import merges into stores that are not its own. To be
+    /// called before they are committed there: they are in the journal once
+    /// this returns, so an import that is cut off can still be undone.
+    pub(crate) fn merging(&mut self, items: Vec<ItemRef>) -> io::Result<()> {
+        if let Some(vault) = &self.vault {
+            let lines: Vec<_> = items.iter().cloned().map(JournalLine::Item).collect();
+            vault.journal(&lines, true)?;
         }
+        // Not one by one through `add_item`: a browser has thousands of cookies.
+        let mut known: HashSet<ItemRef> = self.clone().take_items().into_iter().collect();
+        for item in items {
+            if !known.insert(item.clone()) {
+                continue;
+            }
+            match item {
+                ItemRef::Cookie(r) => self.cookie_rows.push(r),
+                ItemRef::Login(r) => self.login_rows.push(r),
+                ItemRef::Firefox(r) => self.firefox_items.push(r),
+                storage @ ItemRef::Storage(_) => self.add_item(storage),
+            }
+        }
+        Ok(())
     }
 
     /// Records localStorage keys written into the LevelDB at `db`.
-    pub fn local_storage_written(&mut self, db: &Path, written: &cua_chromium_storage::Written) {
-        let keys: Vec<String> = written
-            .keys
-            .iter()
-            .chain(&written.meta_keys)
-            .map(hex::encode)
-            .collect();
+    pub fn local_storage_written(
+        &mut self,
+        db: &Path,
+        written: &cua_chromium_storage::Written,
+    ) -> io::Result<()> {
+        let keys = written.keys.iter().chain(&written.meta_keys);
+        let keys: Vec<String> = keys.map(hex::encode).collect();
         if keys.is_empty() {
-            return;
+            return Ok(());
         }
-        match self.local_storage.iter_mut().find(|r| r.db == db) {
-            Some(r) => {
-                for k in keys {
-                    if !r.keys.contains(&k) {
-                        r.keys.push(k);
-                    }
-                }
-            }
-            None => self.local_storage.push(StorageKeysRef {
-                db: db.to_path_buf(),
-                keys,
-            }),
-        }
+        let db = db.to_path_buf();
+        self.merging(vec![ItemRef::Storage(StorageKeysRef { db, keys })])
     }
 
     /// Adds an item merged into a store, unless it is here already.
@@ -1068,13 +1073,23 @@ fn access(
     }
 }
 
+/// Opens an existing database so that what is deleted from it is overwritten:
+/// SQLite otherwise leaves a deleted row's content in the file, where a wiped
+/// session could still be read.
+fn open_for_wipe(db: &Path) -> rusqlite::Result<rusqlite::Connection> {
+    let conn =
+        rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(()))?;
+    Ok(conn)
+}
+
 /// Deletes exactly one row from `db`'s `cookies` table, by the same
 /// (`host_key`, `name`, `path`) uniqueness [`crate::cookies::install_cookies`]
 /// inserts with. A row that is not there (already gone, or never written --
 /// a retried wipe) is not an error: the goal state is "this row is absent"
 /// either way.
 fn delete_cookie_row(db: &Path, host_key: &str, name: &str, path: &str) -> rusqlite::Result<usize> {
-    let conn = rusqlite::Connection::open(db)?;
+    let conn = open_for_wipe(db)?;
     // A Firefox `cookies.sqlite` names its table and columns differently.
     let firefox: bool = conn
         .query_row(
@@ -1099,7 +1114,7 @@ fn delete_cookie_row(db: &Path, host_key: &str, name: &str, path: &str) -> rusql
 /// Deletes exactly one saved login from a `Login Data` database. A row that
 /// is not there is not an error.
 fn delete_login_row(row: &LoginRowRef) -> rusqlite::Result<usize> {
-    let conn = rusqlite::Connection::open(&row.db)?;
+    let conn = open_for_wipe(&row.db)?;
     conn.execute(
         "DELETE FROM logins WHERE origin_url = ?1 AND username_value = ?2 AND signon_realm = ?3",
         rusqlite::params![row.origin_url, row.username_value, row.signon_realm],
@@ -1680,6 +1695,10 @@ impl LedgerStore {
                 } => begin = Some((import_id, provider)),
                 JournalLine::File(file) => record.files.push(file),
                 JournalLine::Directory(dir) => record.created_dirs.push(dir),
+                JournalLine::Item(item) => record.add_item(item),
+                JournalLine::Keychain(item) => {
+                    record.keychain_installed(&item.service, &item.account)
+                }
             }
         }
         let Some((import_id, provider)) = begin else {
@@ -1809,6 +1828,17 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Makes sure there is a file at `path` for a database, created 0600 when it is
+/// missing. SQLite would create it readable by everyone, and whoever opened it
+/// before its permissions changed could read all that is written to it later.
+/// SQLite's journals take their permissions from it.
+pub(crate) fn ensure_private_db(path: &Path) -> io::Result<()> {
+    match create_new_private(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Creates `path` with `O_EXCL` and mode 0600.
 pub fn create_new_private(path: &Path) -> io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
@@ -1929,15 +1959,23 @@ fn keep_owner(path: &Path, new: &std::fs::File) -> io::Result<()> {
 /// `create_dir_all` whose new directories are 0700, and `dir` itself set to
 /// 0700 even if it existed.
 pub fn create_private_dir_all(dir: &Path) -> io::Result<()> {
+    dir_builder(0o700).create(dir)?;
+    set_mode(dir, 0o700)
+}
+
+/// Creates a directory and its missing parents with permission bits `mode`
+/// (Unix), less the umask.
+fn dir_builder(mode: u32) -> std::fs::DirBuilder {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+        builder.mode(mode);
     }
-    builder.create(dir)?;
-    set_mode(dir, 0o700)
+    #[cfg(not(unix))]
+    let _ = mode;
+    builder
 }
 
 fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
@@ -2177,7 +2215,14 @@ mod tests {
         drop(conn);
 
         let mut record = ImportRecord::default();
-        record.cookie_row_written(&db, ".github.com", "user_session", "/");
+        record
+            .merging(vec![ItemRef::Cookie(CookieRowRef {
+                db: db.clone(),
+                host_key: ".github.com".into(),
+                name: "user_session".into(),
+                path: "/".into(),
+            })])
+            .unwrap();
         let l = Ledger::new("x", "chrome", &record, 0, 1);
         let report = wipe(&l, h, &FakeHost::new());
         assert!(report.refused.is_empty(), "{:?}", report.refused);
@@ -2381,6 +2426,66 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
         store.wipe_and_forget("i", h, &FakeHost::new()).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+    }
+
+    /// Cut off after its cookies were committed: they are the session itself,
+    /// and no ledger names them.
+    #[test]
+    fn cookies_of_an_import_that_was_cut_off_are_undone() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let profile = home.path().join("Default");
+        let store = LedgerStore::new(state.path().join("ledger"));
+        let mut record = store.begin(home.path(), "i", "chrome").unwrap();
+        let cookie = cua_teleport_bundle::cookies::CookieItem {
+            host_key: ".github.com".into(),
+            name: "user_session".into(),
+            value: b"secret".to_vec(),
+            path: "/".into(),
+            expires_utc: 0,
+            is_secure: true,
+            is_httponly: true,
+            samesite: 1,
+            extra: Default::default(),
+        };
+        crate::cookies::install_cookies(
+            &FakeHost::new(),
+            &profile,
+            "Chrome Safe Storage",
+            cua_teleport_bundle::Platform::Linux,
+            &[cookie],
+            &mut record,
+        )
+        .unwrap();
+        drop(record);
+
+        store.sweep_expired(0, home.path(), &FakeHost::new());
+        for db in ["Network/Cookies", "Cookies"] {
+            let conn = rusqlite::Connection::open(profile.join(db)).unwrap();
+            let left: i64 = conn
+                .query_row("SELECT count(*) FROM cookies", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "{db}");
+        }
+    }
+
+    /// The item is named before it is installed, so it goes too.
+    #[test]
+    fn a_keychain_item_of_an_import_that_was_cut_off_is_undone() {
+        let home = tempfile::tempdir().unwrap();
+        let store = LedgerStore::new(home.path().join("ledger"));
+        let record = store.begin(home.path(), "i", "slack").unwrap();
+        record.installing_keychain("svc", "acct").unwrap();
+        let lines = backups::read_journal(&store.backups(), record.seq);
+        let lines = lines.unwrap().unwrap();
+        assert!(
+            matches!(&lines[..], [JournalLine::Begin { .. }, JournalLine::Keychain(k)]
+                if k.service == "svc" && k.account == "acct"),
+            "{lines:?}"
+        );
+        let (wiped, unreadable) = store.sweep_expired(0, home.path(), &FakeHost::new());
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(wiped.len(), 1);
     }
 
     /// A crashed delivery over an active one must be recovered before wiping

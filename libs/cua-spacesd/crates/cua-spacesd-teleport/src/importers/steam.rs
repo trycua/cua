@@ -71,7 +71,7 @@ impl ImportProvider for SteamImporter {
                 continue;
             };
             if let Ok(within) = Path::new(&rel).strip_prefix(root_for(platform)) {
-                write_entry(&root.join(within), &entry, false, record)?;
+                write_entry(&root.join(within), &entry, record)?;
             }
         }
         Ok(launch_spec_for(platform))

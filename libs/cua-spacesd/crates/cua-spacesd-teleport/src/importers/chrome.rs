@@ -20,13 +20,13 @@ use cua_teleport_bundle::local_storage::LOCAL_STORAGE_ENTRY;
 use cua_teleport_bundle::logins::LOGINS_ENTRY;
 use cua_teleport_bundle::{LaunchSpec, Platform, WindowRestore};
 
-use super::write_entry;
+use super::{tab_urls, write_entry};
 use crate::host::{default_host, HostEffects};
 use crate::{ImportProvider, ImportRecord, Result};
 
-/// `pgrep -f` pattern for every process of the destination's Google Chrome
-/// (the main process and its helpers all live inside the bundle).
-const MACOS_PROCESS_PATTERN: &str = "Google Chrome.app/Contents/";
+/// Part of the executable path of every process of the destination's Google
+/// Chrome (the main process and its helpers all live inside the bundle).
+const MACOS_EXECUTABLES: &str = "/Google Chrome.app/Contents/";
 
 /// Where, relative to the home, an import leaves a note that a signed-in
 /// browser is available, for agents and people to find.
@@ -155,8 +155,7 @@ pub(crate) fn write_local_storage(
         }
     }
     let written = written.map_err(|e| crate::TeleportError::Provider(e.to_string()))?;
-    record.local_storage_written(&store, &written);
-    Ok(())
+    Ok(record.local_storage_written(&store, &written)?)
 }
 
 /// Records "a signed-in browser is available: chromium, profile Default" in
@@ -179,7 +178,10 @@ fn note_signed_in_browser(
         "launch": format!("{} --user-data-dir={:?}", target.program, user_data_dir.display().to_string()),
     });
     let path = dest_home.join(SIGNED_IN_BROWSER_NOTE);
-    // Readable by the agents and people it is for.
+    // Readable by the agents and people it is for, directories included.
+    if let Some(dir) = path.parent() {
+        record.create_shared_dir_all(dir)?;
+    }
     record.write_file(
         &path,
         0o644,
@@ -218,18 +220,20 @@ impl ImportProvider for ChromeImporter {
         // an app that is already running. Quitting it makes the teleport land,
         // and the relaunch read the key this import installed.
         if platform == Platform::MacOS {
-            super::terminate_running(&*self.host, MACOS_PROCESS_PATTERN);
+            super::terminate_running(&*self.host, dest_home, &|p| {
+                p.executable.contains(MACOS_EXECUTABLES)
+            });
         }
         let target = self.target(platform);
         let mut source_profile: Option<String> = None;
-        let mut tab_urls: Vec<String> = Vec::new();
+        let mut tabs: Vec<String> = Vec::new();
         let mut cookies_entry: Option<Vec<u8>> = None;
         let mut local_storage_entry: Option<Vec<u8>> = None;
         let mut logins_entry: Option<Vec<u8>> = None;
 
         while let Some(entry) = reader.next_entry()? {
             if entry.rel_path == TABS_JSON {
-                tab_urls = serde_json::from_slice(&entry.bytes).unwrap_or_default();
+                tabs = tab_urls(&entry.bytes, record);
                 continue;
             }
             // Decrypted cookies (from the Keyvault): re-encrypted under this
@@ -261,7 +265,7 @@ impl ImportProvider for ChromeImporter {
                 source_profile = profile.map(str::to_string);
             }
             let dest = dest_home.join(landed);
-            write_entry(&dest, &entry, false, record)?;
+            write_entry(&dest, &entry, record)?;
         }
 
         let user_data_dir = dest_home.join(target.user_data_dir);
@@ -311,10 +315,10 @@ impl ImportProvider for ChromeImporter {
             "--no-first-run".to_string(),
             "--no-default-browser-check".to_string(),
         ];
-        if tab_urls.is_empty() {
+        if tabs.is_empty() {
             args.push("--restore-last-session".to_string());
         } else {
-            args.extend(tab_urls.iter().cloned());
+            args.extend(tabs.iter().cloned());
         }
 
         note_signed_in_browser(
@@ -331,7 +335,7 @@ impl ImportProvider for ChromeImporter {
             cwd: None,
             restore_windows: vec![WindowRestore {
                 title: None,
-                urls: tab_urls,
+                urls: tabs,
             }],
         })
     }

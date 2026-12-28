@@ -81,6 +81,16 @@ struct RawOutput {
     logical_size: OutputSize,
 }
 
+impl RawOutput {
+    fn scale(&self) -> f64 {
+        if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RawWindow {
     id: String,
@@ -191,14 +201,15 @@ fn parse_windows_with_outputs(
 ) -> Result<Vec<Window>> {
     let raw_windows: Vec<RawWindow> =
         serde_json::from_value(windows_val).context("invalid Umbriel windows payload")?;
-    let output_rects: HashMap<String, Rect> = outputs_val
+    let outputs: HashMap<String, (Rect, f64)> = outputs_val
         .and_then(|v| serde_json::from_value::<Vec<RawOutput>>(v).ok())
         .unwrap_or_default()
         .into_iter()
         .filter(|o| o.enabled && o.logical_size.width > 0 && o.logical_size.height > 0)
         .map(|o| {
-            let (at, size) = (o.position, o.logical_size);
-            (o.name, layout_rect(at.x, at.y, size.width, size.height))
+            let (at, size, scale) = (o.position, o.logical_size, o.scale());
+            let rect = layout_rect(at.x, at.y, size.width, size.height);
+            (o.name, (rect, scale))
         })
         .collect();
 
@@ -215,9 +226,8 @@ fn parse_windows_with_outputs(
             continue;
         };
         let rect = layout_rect(raw.x, raw.y, raw.w, raw.h);
-        let in_output = output_rects
-            .get(&raw.output)
-            .is_none_or(|output| rect.intersects(output));
+        let output = outputs.get(&raw.output);
+        let in_output = output.is_none_or(|(output, _)| rect.intersects(output));
         let visible = raw.visible
             && !raw.minimized
             && !raw.tab_hidden
@@ -227,7 +237,10 @@ fn parse_windows_with_outputs(
             && in_output;
         out.push(Window {
             id,
-            surface: Surface::Umbriel { identifier: raw.id },
+            surface: Surface::Umbriel {
+                identifier: raw.id,
+                scale: output.map_or(1.0, |&(_, scale)| scale),
+            },
             pid,
             title: raw.title,
             app_id: raw.app_id,
@@ -263,13 +276,8 @@ fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<DesktopFrame>
         if width == 0 || height == 0 {
             continue;
         }
-        let out_scale = if raw.scale.is_finite() && raw.scale > 0.0 {
-            raw.scale
-        } else {
-            1.0
-        };
         outputs.push(FrameOutput {
-            scale: out_scale,
+            scale: raw.scale(),
             name: raw.name.clone(),
             x: raw.position.x,
             y: raw.position.y,
@@ -378,7 +386,7 @@ fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
             window.pid
         );
     }
-    let Surface::Umbriel { identifier } = window.surface else {
+    let Surface::Umbriel { identifier, .. } = window.surface else {
         bail!("not an Umbriel window");
     };
     let payload = serde_json::json!({
@@ -395,15 +403,15 @@ fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
     Ok(())
 }
 
-fn fit_captured_window(frame: RgbaFrame, window: &Window) -> Result<RgbaFrame> {
-    if window.width == 0 || window.height == 0 {
-        return Ok(frame);
-    }
-    fit_window(
-        frame,
-        (window.width, window.height),
-        image::imageops::FilterType::Triangle,
-    )
+/// A copied toplevel in logical pixels. Umbriel copies the window together with
+/// any popup that reaches past it, at the output scale rounded up, so the copy
+/// can be larger than the window and is divided by the scale instead of being
+/// fitted to the window's size.
+fn logical_capture(frame: RgbaFrame, scale: f64) -> Result<RgbaFrame> {
+    // The tolerance keeps an inexact quotient from losing a whole pixel.
+    let logical = |pixels: u32| ((f64::from(pixels) / scale + 1e-3) as u32).max(1);
+    let size = (logical(frame.width), logical(frame.height));
+    fit_window(frame, size, image::imageops::FilterType::Triangle)
 }
 
 /// Umbriel as a [`WaylandCompositor`]: exact ids, layout and focus over IPC,
@@ -490,16 +498,13 @@ impl WaylandCompositor for Adapter {
                 return exact_toplevel(id, Err(error));
             }
         }
-        match window {
-            Some(window) => match window.surface {
-                Surface::Umbriel { ref identifier } => exact_toplevel(
-                    id,
-                    super::ext_screencopy::screenshot_toplevel(identifier)
-                        .and_then(|frame| fit_captured_window(frame, &window)),
-                ),
-                _ => Outcome::NotApplicable,
-            },
-            None => Outcome::NotApplicable,
+        match window.map(|window| window.surface) {
+            Some(Surface::Umbriel { identifier, scale }) => exact_toplevel(
+                id,
+                super::ext_screencopy::screenshot_toplevel(&identifier)
+                    .and_then(|frame| logical_capture(frame, scale)),
+            ),
+            _ => Outcome::NotApplicable,
         }
     }
 
@@ -735,64 +740,46 @@ mod tests {
         handle.join().expect("server thread");
     }
 
-    #[test]
-    fn fits_hidpi_window_capture_to_logical_bounds() {
-        let windows = json!([
-            {
-                "id": "c40ed41387f0e7ced340116ce3340689",
-                "pid": 101,
-                "app_id": "electron",
-                "title": "App",
-                "x": 22, "y": 6, "w": 820, "h": 712,
-                "visible": true
-            }
-        ]);
-        let parsed = parse_windows_with_outputs(windows, None).expect("parse");
-        let window = &parsed[0];
-        let physical = RgbaFrame {
-            rgba: vec![0x44u8; 1230 * 1068 * 4],
-            width: 1230,
-            height: 1068,
+    fn captured(scale: f64, (width, height): (u32, u32)) -> (u32, u32) {
+        let outputs = json!([{
+            "name": "eDP-1", "enabled": true, "scale": scale,
+            "logical_size": {"width": 1280, "height": 720}
+        }]);
+        let windows = json!([{
+            "id": "c40ed41387f0e7ced340116ce3340689", "pid": 101, "output": "eDP-1",
+            "x": 22, "y": 6, "w": 820, "h": 712, "visible": true
+        }]);
+        let parsed = parse_windows_with_outputs(windows, Some(outputs)).expect("parse");
+        let Surface::Umbriel { scale, .. } = parsed[0].surface else {
+            panic!("not an Umbriel window");
         };
-        let fitted = fit_captured_window(physical, window).expect("fit HiDPI capture");
-        assert_eq!((fitted.width, fitted.height), (820, 712));
-        assert_eq!(fitted.rgba.len(), 820 * 712 * 4);
-        assert_eq!(&fitted.rgba[..4], &[0x44, 0x44, 0x44, 0x44]);
+        let frame = RgbaFrame {
+            rgba: vec![0x44; width as usize * height as usize * 4],
+            width,
+            height,
+        };
+        let fitted = logical_capture(frame, scale).expect("fit capture");
+        assert_eq!(&fitted.rgba[..4], &[0x44; 4]);
+        (fitted.width, fitted.height)
     }
 
     #[test]
-    fn keeps_window_capture_when_already_logical_or_unsized() {
-        let windows = json!([
-            {
-                "id": "c40ed41387f0e7ced340116ce3340689",
-                "pid": 101,
-                "app_id": "electron",
-                "title": "App",
-                "x": 22, "y": 6, "w": 820, "h": 712,
-                "visible": true
-            }
-        ]);
-        let mut window = parse_windows_with_outputs(windows, None)
-            .expect("parse")
-            .pop()
-            .expect("window");
+    fn window_capture_is_divided_by_its_output_scale() {
+        // Umbriel rounds the scaled size up.
+        for (scale, physical) in [
+            (1.0, (820, 712)),
+            (1.25, (1025, 890)),
+            (1.5, (1230, 1068)),
+            (1.600000023841858, (1313, 1140)),
+        ] {
+            assert_eq!(captured(scale, physical), (820, 712), "scale {scale}");
+        }
+    }
 
-        let exact = RgbaFrame {
-            rgba: vec![0x22u8; 820 * 712 * 4],
-            width: 820,
-            height: 712,
-        };
-        let unchanged = fit_captured_window(exact, &window).expect("already logical");
-        assert_eq!((unchanged.width, unchanged.height), (820, 712));
-        assert_eq!(&unchanged.rgba[..4], &[0x22, 0x22, 0x22, 0x22]);
-
-        window.width = 0;
-        let physical = RgbaFrame {
-            rgba: vec![0x33u8; 120 * 90 * 4],
-            width: 120,
-            height: 90,
-        };
-        let zero_sized = fit_captured_window(physical, &window).expect("zero logical width");
-        assert_eq!((zero_sized.width, zero_sized.height), (120, 90));
+    #[test]
+    fn popup_past_the_window_edge_does_not_squeeze_the_capture() {
+        // The same window with a menu that ends 100 pixels below it.
+        assert_eq!(captured(1.0, (820, 812)), (820, 812));
+        assert_eq!(captured(1.5, (1230, 1218)), (820, 812));
     }
 }

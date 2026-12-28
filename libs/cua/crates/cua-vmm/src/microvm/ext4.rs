@@ -698,11 +698,19 @@ mod tests {
         );
     }
 
+    /// Whether a build left something it had not published in `dir`.
+    fn left_partial(dir: &Path) -> bool {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("partial"))
+    }
+
     fn build(dir: &Path, layers: Vec<Layer>) -> BTreeMap<Vec<u8>, Read4> {
         let out = dir.join("rootfs.ext4");
         build_ext4(&save(dir, layers), &out).unwrap();
         check(&out);
-        assert!(!out.with_extension("partial").exists());
+        assert!(!left_partial(dir));
         read_back(&out)
     }
 
@@ -1001,7 +1009,7 @@ mod tests {
                 let two = save(d.path(), vec![lower, upper()]);
                 let out = d.path().join("rootfs");
                 assert!(build(&two, &out).is_err(), "{name} {i}");
-                assert!(!out.exists() && !out.with_extension("partial").exists());
+                assert!(!out.exists() && !left_partial(d.path()));
                 outside.assert_untouched();
             }
         }

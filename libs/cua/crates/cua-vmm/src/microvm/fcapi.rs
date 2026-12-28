@@ -134,9 +134,10 @@ impl FcApi {
         .map(drop)
     }
 
-    /// Loads a snapshot into this (fresh) VMM and resumes it, tracking
-    /// the pages the guest writes (for diff snapshots). The memory file is
-    /// mapped private: VMs restored from one file share its pages.
+    /// Loads a snapshot into this (fresh) VMM, tracking the pages the guest
+    /// writes (for diff snapshots). The VM stays paused until
+    /// [`FcApi::resume`]. The memory file is mapped private: VMs restored
+    /// from one file share its pages.
     pub async fn load(&self, vmstate: &Path, mem: &Path) -> Result<()> {
         self.call(
             "PUT",
@@ -145,7 +146,7 @@ impl FcApi {
                 "snapshot_path": vmstate,
                 "mem_backend": {"backend_type": "File", "backend_path": mem},
                 "track_dirty_pages": true,
-                "resume_vm": true,
+                "resume_vm": false,
             })),
         )
         .await

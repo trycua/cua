@@ -15,7 +15,7 @@ use crate::error::{Result, VmmError};
 /// for Windows yet: the socket is made with Winsock and wrapped as a TCP
 /// stream, which only ever sends and receives).
 #[cfg(windows)]
-fn connect_unix(path: &Path) -> std::io::Result<tokio::net::TcpStream> {
+pub(super) fn connect_unix(path: &Path) -> std::io::Result<tokio::net::TcpStream> {
     use std::os::windows::io::{FromRawSocket, RawSocket};
     use windows_sys::Win32::Networking::WinSock::{
         AF_UNIX, INVALID_SOCKET, SOCK_STREAM, SOCKADDR, SOCKADDR_UN, WSADATA, WSAStartup,

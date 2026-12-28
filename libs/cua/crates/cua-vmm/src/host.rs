@@ -193,8 +193,8 @@ fn write_atomic_with_mode(
 
 /// Makes a rename to `path` durable by syncing its directory. A file system
 /// that cannot sync a directory is no error; Windows has no such call.
-#[cfg(all(feature = "lume", unix))]
-fn sync_parent(path: &Path) -> std::io::Result<()> {
+#[cfg(all(any(feature = "lume", feature = "microvm"), unix))]
+pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
@@ -212,9 +212,30 @@ fn sync_parent(path: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(all(feature = "lume", not(unix)))]
-fn sync_parent(_path: &Path) -> std::io::Result<()> {
+#[cfg(all(any(feature = "lume", feature = "microvm"), not(unix)))]
+pub(crate) fn sync_parent(_path: &Path) -> std::io::Result<()> {
     Ok(())
+}
+
+/// Puts file `path`'s contents and size on disk.
+#[cfg(feature = "microvm")]
+pub(crate) fn sync_file(path: &Path) -> std::io::Result<()> {
+    // Windows flushes only a handle that may write.
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)?
+        .sync_all()
+}
+
+/// Moves the finished file `tmp` to `path` so that it survives a power loss:
+/// its contents are on disk before the rename makes them visible, and the
+/// rename before this returns. For files too large for [`write_durable`].
+#[cfg(feature = "microvm")]
+pub(crate) fn publish_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    sync_file(tmp)?;
+    std::fs::rename(tmp, path)?;
+    sync_parent(path)
 }
 
 /// Writes `data` to `path` via a unique sibling temp file and atomic rename.
@@ -226,7 +247,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// are on disk before the rename makes them visible, and the rename before
 /// this returns. `path` holds its old contents or the new ones, never an
 /// empty or cut-off file.
-#[cfg(feature = "lume")]
+#[cfg(any(feature = "lume", feature = "microvm"))]
 pub(crate) fn write_durable(path: &Path, data: &[u8]) -> std::io::Result<()> {
     write_atomic_with_mode(path, data, false, true)?;
     sync_parent(path)

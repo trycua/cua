@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::layers::{Item, Kind, MAX_META_BYTES, Node, Tree};
+use super::publish::Staged;
+#[cfg(target_os = "macos")]
+use super::publish::blocking;
 use crate::error::{Result, VmmError};
 
 /// Bytes of an image as a path to hand to an archive writer (never to open).
@@ -140,8 +143,7 @@ fn build_squashfs_with(sqfstar: &Path, layers: &[PathBuf], out: &Path) -> Result
     // An image's own xattrs list is never kept: the guest init would apply it
     // at boot, while `sqfstar` stores real extended attributes natively.
     tree.remove_root_entry(cua_microvm_init::XATTRS_FILE.as_bytes());
-    let partial = out.with_extension("partial");
-    let _ = std::fs::remove_file(&partial);
+    let staged = Staged::file(out);
     let mut child = Command::new(sqfstar)
         .args([
             "-quiet",
@@ -157,7 +159,7 @@ fn build_squashfs_with(sqfstar: &Path, layers: &[PathBuf], out: &Path) -> Result
             "-root-mode",
             "0755",
         ])
-        .arg(&partial)
+        .arg(staged.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -165,12 +167,8 @@ fn build_squashfs_with(sqfstar: &Path, layers: &[PathBuf], out: &Path) -> Result
     let stdin = child.stdin.take().expect("piped");
     let merged = write_tar(&tree, std::io::BufWriter::with_capacity(1 << 20, stdin));
     let out_status = child.wait_with_output()?;
-    if let Err(e) = merged {
-        let _ = std::fs::remove_file(&partial);
-        return Err(e);
-    }
+    merged?;
     if !out_status.status.success() {
-        let _ = std::fs::remove_file(&partial);
         return Err(VmmError::Command {
             cmd: "sqfstar".into(),
             code: out_status.status.code(),
@@ -179,7 +177,7 @@ fn build_squashfs_with(sqfstar: &Path, layers: &[PathBuf], out: &Path) -> Result
                 .to_string(),
         });
     }
-    std::fs::rename(&partial, out)?;
+    staged.publish(out)?;
     Ok(())
 }
 
@@ -272,15 +270,15 @@ pub fn build_squashfs_native(layers: &[PathBuf], out: &Path) -> Result<()> {
     use backhand::compression::Compressor;
     use backhand::{FilesystemCompressor, FilesystemWriter, NodeHeader};
 
-    let spool = out.with_extension("data.partial");
-    let partial = out.with_extension("partial");
-    let _ = std::fs::remove_file(&partial);
-    let result = (|| -> Result<()> {
+    let spool = Staged::file(&out.with_extension("data"));
+    let staged = Staged::file(out);
+    {
         let mut tree = Tree::read(layers)?;
         list_xattrs(&mut tree)?;
         let mut offsets = vec![0u64; tree.capacity()];
         let mut end = 0;
-        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&spool)?);
+        let mut w =
+            std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(spool.path())?);
         tree.for_each_file(|id, size, r| {
             offsets[id] = end;
             end += size;
@@ -289,7 +287,7 @@ pub fn build_squashfs_native(layers: &[PathBuf], out: &Path) -> Result<()> {
         })?;
         w.flush()?;
         drop(w);
-        let shared = std::sync::Arc::new(spool.clone());
+        let shared = std::sync::Arc::new(spool.path().to_path_buf());
         let mut fs = FilesystemWriter::default();
         fs.set_compressor(
             FilesystemCompressor::new(Compressor::Zstd, None)
@@ -333,19 +331,14 @@ pub fn build_squashfs_native(layers: &[PathBuf], out: &Path) -> Result<()> {
             }
             .map_err(|e| bad(&path, e))?;
         }
-        let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&partial)?);
+        let mut w =
+            std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(staged.path())?);
         fs.write(&mut w)
             .map_err(|e| VmmError::other(format!("squashfs: {e}")))?;
         w.flush()?;
-        drop(w);
-        std::fs::rename(&partial, out)?;
-        Ok(())
-    })();
-    let _ = std::fs::remove_file(&spool);
-    if result.is_err() {
-        let _ = std::fs::remove_file(&partial);
     }
-    result
+    staged.publish(out)?;
+    Ok(())
 }
 
 /// Marks `f` sparse (NTFS allocates nothing for a hole): a 16 GiB scratch
@@ -389,15 +382,13 @@ pub fn expand_template(template: &[u8], dest: &Path, size: u64) -> Result<()> {
     if body.len() % (8 + 4096) != 0 {
         return Err(bad());
     }
-    let partial = dest.with_extension("partial");
-    let _ = std::fs::remove_file(&partial);
-    let f = std::fs::File::create(&partial)?;
+    let staged = Staged::file(dest);
+    let f = std::fs::File::create(staged.path())?;
     make_sparse(&f);
     f.set_len(size.max(image))?;
     for rec in body.chunks_exact(8 + 4096) {
         let off = u64::from_le_bytes(rec[..8].try_into().map_err(|_| bad())?);
         if off + 4096 > image {
-            let _ = std::fs::remove_file(&partial);
             return Err(bad());
         }
         let mut data = &rec[8..];
@@ -408,9 +399,8 @@ pub fn expand_template(template: &[u8], dest: &Path, size: u64) -> Result<()> {
             at += n as u64;
         }
     }
-    f.sync_all()?;
     drop(f);
-    std::fs::rename(&partial, dest)?;
+    staged.publish(dest)?;
     Ok(())
 }
 
@@ -443,21 +433,18 @@ pub fn expand_template(template: &[u8], dest: &Path, size: u64) -> Result<()> {
     if body.len() % (8 + 4096) != 0 {
         return Err(bad());
     }
-    let partial = dest.with_extension("partial");
-    let _ = std::fs::remove_file(&partial);
-    let f = std::fs::File::create(&partial)?;
+    let staged = Staged::file(dest);
+    let f = std::fs::File::create(staged.path())?;
     f.set_len(size.max(image))?;
     for rec in body.chunks_exact(8 + 4096) {
         let off = u64::from_le_bytes(rec[..8].try_into().map_err(|_| bad())?);
         if off + 4096 > image {
-            let _ = std::fs::remove_file(&partial);
             return Err(bad());
         }
         f.write_all_at(&rec[8..], off)?;
     }
-    f.sync_all()?;
     drop(f);
-    std::fs::rename(&partial, dest)?;
+    staged.publish(dest)?;
     Ok(())
 }
 
@@ -471,14 +458,10 @@ pub fn build_ext4(layers: &[PathBuf], out: &Path) -> Result<()> {
     list_xattrs(&mut tree)?;
     // Every ext4 has one; `e2fsck` asks for it.
     tree.ensure_root_dir(b"lost+found", 0o700);
-    let partial = out.with_extension("partial");
-    let _ = std::fs::remove_file(&partial);
-    let built = super::ext4::write(&tree, &partial)
-        .and_then(|()| std::fs::rename(&partial, out).map_err(Into::into));
-    if built.is_err() {
-        let _ = std::fs::remove_file(&partial);
-    }
-    built
+    let staged = Staged::file(out);
+    super::ext4::write(&tree, staged.path())?;
+    staged.publish(out)?;
+    Ok(())
 }
 
 pub use crate::elf::interpreter as elf_interpreter;
@@ -538,9 +521,8 @@ pub fn make_ext4(path: &Path, gib: u32) -> Result<()> {
             "install e2fsprogs (sudo apt-get install e2fsprogs)",
         )
     })?;
-    let partial = path.with_extension("partial");
-    let _ = std::fs::remove_file(&partial);
-    let f = std::fs::File::create(&partial)?;
+    let staged = Staged::file(path);
+    let f = std::fs::File::create(staged.path())?;
     f.set_len(u64::from(gib) << 30)?;
     drop(f);
     let out = Command::new(mkfs)
@@ -552,54 +534,55 @@ pub fn make_ext4(path: &Path, gib: u32) -> Result<()> {
             "-E",
             "lazy_itable_init=1,lazy_journal_init=1",
         ])
-        .arg(&partial)
+        .arg(staged.path())
         .stdin(Stdio::null())
         .output()?;
     if !out.status.success() {
-        let _ = std::fs::remove_file(&partial);
         return Err(VmmError::Command {
             cmd: "mkfs.ext4".into(),
             code: out.status.code(),
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         });
     }
-    std::fs::rename(&partial, path)?;
+    staged.publish(path)?;
     Ok(())
 }
 
-/// Copies a (sparse) disk file: a reflink where the filesystem has them,
-/// else a sparse copy. Holes stay holes either way. On macOS an APFS
-/// clone (`clonefile`): instant, and blocks are shared until written.
+/// Copies a (sparse) disk file to `to`, whole and durable or not at all
+/// (see [`clone_sparse`]).
 pub async fn copy_sparse(from: &Path, to: &Path) -> Result<()> {
-    let partial = to.with_extension("partial");
-    let _ = tokio::fs::remove_file(&partial).await;
+    let staged = Staged::file(to);
+    clone_sparse(from, staged.path()).await?;
+    staged.publish_async(to).await
+}
+
+/// Copies a (sparse) disk file to `to`, which must not exist and may be cut
+/// off when this fails (a file in a directory still being written): a
+/// reflink where the filesystem has them, else a sparse copy. Holes stay
+/// holes either way. On macOS an APFS clone (`clonefile`): instant, and
+/// blocks are shared until written.
+pub async fn clone_sparse(from: &Path, to: &Path) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
-        let (src, dst) = (from.to_path_buf(), partial.clone());
-        tokio::task::spawn_blocking(move || clone_file(&src, &dst))
-            .await
-            .map_err(|e| VmmError::other(e.to_string()))??;
-        tokio::fs::rename(&partial, to).await?;
-        Ok(())
+        let (src, dst) = (from.to_path_buf(), to.to_path_buf());
+        blocking(move || clone_file(&src, &dst)).await
     }
     #[cfg(not(target_os = "macos"))]
     {
         let out = tokio::process::Command::new("cp")
             .args(["--reflink=auto", "--sparse=always"])
             .arg(from)
-            .arg(&partial)
+            .arg(to)
             .stdin(Stdio::null())
             .output()
             .await?;
         if !out.status.success() {
-            let _ = tokio::fs::remove_file(&partial).await;
             return Err(VmmError::Command {
                 cmd: format!("cp {}", from.display()),
                 code: out.status.code(),
                 stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
             });
         }
-        tokio::fs::rename(&partial, to).await?;
         Ok(())
     }
 }
@@ -893,7 +876,10 @@ mod tests {
         let out = dir.path().join("rootfs.sqfs");
         build_squashfs_native(&[layer], &out).unwrap();
         assert!(
-            !out.with_extension("data.partial").exists(),
+            std::fs::read_dir(out.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().contains("partial")),
             "the spool is removed"
         );
 

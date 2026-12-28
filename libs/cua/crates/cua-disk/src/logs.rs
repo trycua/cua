@@ -2,12 +2,12 @@
 //!
 //! The daemon writes its own log through a self-rotating file
 //! (`cua_vmm::disk::logs::RotatingFile`). These logs are written by
-//! something else (launchd/systemd service stdout, `lume serve`, QEMU), so
-//! they are capped from outside: copied to `<log>.1` and truncated in place,
-//! which is safe for writers that append. A stopped VM's console log is cut
-//! to its tail.
+//! something else (launchd/systemd service stdout, `lume serve`, QEMU,
+//! microVM monitors), so they are capped from outside: copied to `<log>.1`
+//! and truncated in place, which is safe for writers that append. A stopped
+//! VM's console log is cut to its tail.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cua_vmm::disk::logs;
 
@@ -78,6 +78,35 @@ pub fn rotate_all_with(layout: &Layout, lume_daemon_logs: &[PathBuf]) -> Vec<Pat
             }
         }
     }
+    // microVM instances: every log there is appended to, by the monitor, its
+    // network and its helpers (`cua_vmm::microvm::console`). They bound a
+    // console themselves; this also covers VMs an older cua started. One
+    // whose state cannot be read may be running: never replace its files.
+    let microvm = layout.home().join("vmm").join("microvm");
+    if let Ok(rd) = std::fs::read_dir(microvm.join("instances")) {
+        for dir in rd.flatten().map(|e| e.path()) {
+            let stopped = std::fs::read(dir.join("state.json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<cua_vmm::microvm::VmState>(&b).ok())
+                .is_some_and(|s| !s.fc_pid.is_some_and(cua_vmm::host::pid_alive));
+            for p in log_files(&dir) {
+                let trimmed = if stopped {
+                    logs::trim_tail(&p, MAX_BYTES, CONSOLE_TAIL)
+                } else {
+                    logs::copy_truncate(&p, MAX_BYTES, 1)
+                };
+                if trimmed.unwrap_or(false) {
+                    done.push(p);
+                }
+            }
+        }
+    }
+    // The consoles kept from creates that failed.
+    for p in log_files(&microvm.join("logs")) {
+        if logs::trim_tail(&p, CONSOLE_TAIL, CONSOLE_TAIL).unwrap_or(false) {
+            done.push(p);
+        }
+    }
     // Lume Linux VMs' run logs (lume writes them while the VM runs).
     if let Ok(rd) = std::fs::read_dir(layout.lume()) {
         for e in rd.flatten() {
@@ -88,6 +117,17 @@ pub fn rotate_all_with(layout: &Layout, lume_daemon_logs: &[PathBuf]) -> Vec<Pat
         }
     }
     done
+}
+
+/// The `*.log` files in `dir`.
+fn log_files(dir: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "log"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -122,6 +162,58 @@ mod tests {
             CONSOLE_TAIL
         );
         assert_eq!(std::fs::read(vm.join("qemu.log")).unwrap(), b"small");
+    }
+
+    #[test]
+    fn microvm_consoles_are_capped_whether_running_or_not() {
+        use std::io::Write;
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout::new(d.path());
+        let root = l.home().join("vmm").join("microvm");
+        let big = vec![b'c'; (MAX_BYTES + 10) as usize];
+        let vm = |name: &str, state: Option<serde_json::Value>| {
+            let dir = root.join("instances").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(s) = state {
+                std::fs::write(dir.join("state.json"), s.to_string()).unwrap();
+            }
+            std::fs::write(dir.join("console.log"), &big).unwrap();
+            std::fs::write(dir.join("scratch.ext4"), &big).unwrap();
+            dir
+        };
+        let state = |pid: Option<u32>| {
+            Some(serde_json::json!({
+                "name": "vm", "kind": "instance", "image": "i", "base": "b", "cpus": 1,
+                "memory_mb": 256, "disk_gb": 1, "boot": {"argv": []}, "fc_pid": pid,
+                "created_at": 0,
+            }))
+        };
+        let running = vm("running", state(Some(std::process::id())));
+        let stopped = vm("stopped", state(None));
+        let unknown = vm("unknown", None);
+        std::fs::create_dir_all(root.join("logs")).unwrap();
+        let failed = root.join("logs").join("failed.log");
+        std::fs::write(&failed, &big).unwrap();
+        // The monitor holds its console open, in append mode.
+        let mut held = std::fs::OpenOptions::new()
+            .append(true)
+            .open(running.join("console.log"))
+            .unwrap();
+
+        assert_eq!(rotate_all(&l).len(), 4);
+        held.write_all(b"after").unwrap();
+        assert_eq!(
+            std::fs::read(running.join("console.log")).unwrap(),
+            b"after"
+        );
+        let len = |p: &Path| std::fs::metadata(p).unwrap().len();
+        assert_eq!(len(&running.join("console.log.1")), MAX_BYTES);
+        assert_eq!(len(&stopped.join("console.log")), CONSOLE_TAIL);
+        assert_eq!(len(&unknown.join("console.log")), 0);
+        assert_eq!(len(&failed), CONSOLE_TAIL);
+        // Only logs.
+        assert_eq!(len(&running.join("scratch.ext4")), big.len() as u64);
+        assert!(rotate_all(&l).is_empty(), "nothing left to cap");
     }
 
     #[test]

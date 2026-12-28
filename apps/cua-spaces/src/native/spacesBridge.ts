@@ -294,6 +294,10 @@ export interface SpacesBridge {
   setWindowStream(space: ViewerWindowRequest, enabled: boolean): Promise<void>;
   /** Resize the CURRENT stream window's inner area (single mode). */
   resizeStreamWindow(width: number, height: number): Promise<void>;
+  /** Close the CURRENT stream window (single mode only). */
+  closeOwnStreamWindow(): Promise<void>;
+  /** Title the CURRENT stream window (single mode only). */
+  setOwnStreamWindowTitle(title: string): Promise<void>;
   /** Open a URL in the user's default browser. */
   openExternal(url: string): Promise<void>;
   /**
@@ -349,6 +353,8 @@ export function createFallbackSpacesBridge(): SpacesBridge {
     setPipAspect: async () => {},
     setWindowStream: async () => {},
     resizeStreamWindow: async () => {},
+    closeOwnStreamWindow: async () => {},
+    setOwnStreamWindowTitle: async () => {},
     openExternal: async () => {},
     beginSignIn: unavailable,
     signOut: async () => {},
@@ -421,6 +427,8 @@ export function createTauriSpacesBridge(): SpacesBridge {
     setPipAspect: (spaceId, width, height) => invoke<void>("set_pip_aspect", { spaceId, width, height }),
     setWindowStream: (space, enabled) => invoke<void>("set_window_stream", { space, enabled }),
     resizeStreamWindow: (width, height) => invoke<void>("resize_stream_window", { width, height }),
+    closeOwnStreamWindow: () => invoke<void>("close_own_stream_window"),
+    setOwnStreamWindowTitle: (title) => invoke<void>("set_own_stream_window_title", { title }),
     openExternal: (url) => invoke<void>("open_external", { url }),
     beginSignIn: () => invoke<SignInStart>("begin_sign_in"),
     signOut: () => invoke<void>("sign_out"),

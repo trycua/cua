@@ -986,6 +986,35 @@ pub fn resize_stream_window(window: WebviewWindow, width: f64, height: f64) -> R
         .map_err(|e| e.to_string())
 }
 
+/// Whether `label` is a dedicated stream window's ([`winone_window_label_at`]).
+fn is_dedicated_stream_label(label: &str) -> bool {
+    label.starts_with("winone-")
+}
+
+/// Refuses a caller that is not a dedicated stream window. The two commands
+/// below take no label: they act on the window that called and no other.
+fn own_stream_window(label: &str) -> Result<(), String> {
+    if is_dedicated_stream_label(label) {
+        Ok(())
+    } else {
+        Err(format!("{label} is not a window stream"))
+    }
+}
+
+/// Closes the calling stream window: its remote window went away.
+#[tauri::command]
+pub fn close_own_stream_window(window: WebviewWindow) -> Result<(), String> {
+    own_stream_window(window.label())?;
+    window.close().map_err(|e| e.to_string())
+}
+
+/// Titles the calling stream window (its live media session id is appended).
+#[tauri::command]
+pub fn set_own_stream_window_title(window: WebviewWindow, title: String) -> Result<(), String> {
+    own_stream_window(window.label())?;
+    window.set_title(&title).map_err(|e| e.to_string())
+}
+
 /// Pin a small view-only mirror of one Space in the bottom-right corner.
 #[tauri::command]
 pub fn pin_space_pip(
@@ -1670,6 +1699,30 @@ mod tests {
         assert_eq!(some, ["desktop", "w-1"]);
         assert!(is_stream_panel_label(&pip_window_label("x")));
         assert!(!is_stream_panel_label(&space_window_label("x")));
+    }
+
+    #[test]
+    fn only_a_dedicated_stream_window_closes_or_titles_itself() {
+        let space = "relay:ns/claim-1";
+        for instance in 1..=WINONE_MAX_INSTANCES {
+            let label = winone_window_label_at(space, "0x1f/2", instance);
+            assert_eq!(own_stream_window(&label), Ok(()));
+        }
+        for label in [
+            crate::PORTAL_LABEL.to_string(),
+            MAIN_LABEL.into(),
+            TELEPORT_PICKER_LABEL.into(),
+            space_window_label(space),
+            pip_window_label(space),
+            window_stream_label(space),
+            // A Space whose id spells the prefix does not pass for one.
+            space_window_label("winone-x"),
+        ] {
+            assert!(own_stream_window(&label).is_err(), "{label}");
+        }
+        // The caller is the only window either command can name.
+        let _: fn(WebviewWindow) -> Result<(), String> = close_own_stream_window;
+        let _: fn(WebviewWindow, String) -> Result<(), String> = set_own_stream_window_title;
     }
 
     #[test]

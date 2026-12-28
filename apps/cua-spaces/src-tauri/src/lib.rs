@@ -507,6 +507,8 @@ pub fn run() {
             viewer_windows::set_window_stream,
             viewer_windows::stream_remote_windows,
             viewer_windows::resize_stream_window,
+            viewer_windows::close_own_stream_window,
+            viewer_windows::set_own_stream_window_title,
             viewer_windows::open_teleport_picker,
             viewer_windows::close_teleport_picker,
             viewer_windows::teleport_picker_config,

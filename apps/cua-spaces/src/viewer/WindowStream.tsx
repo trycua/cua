@@ -315,14 +315,17 @@ function SingleWindowStream({ bridge, config }: { bridge: SpacesBridge; config: 
               if (opened.geometry) sizeHostTo(opened.geometry.width_px, opened.geometry.height_px, scale);
               console.info(`[Cua Spaces] stream window attached to media session ${opened.session_id}`);
               void (async () => {
+                let title: string;
                 try {
-                  const win = await currentWindow();
-                  // Append rather than replace; strip an id stamped earlier.
-                  const base = (await win.title()).split(SESSION_TITLE_SEP)[0];
-                  await win.setTitle(`${base}${SESSION_TITLE_SEP}${opened.session_id}`);
+                  title = await (await currentWindow()).title();
                 } catch {
-                  // not inside the Tauri shell
+                  return; // not inside the Tauri shell
                 }
+                // Append rather than replace; strip an id stamped earlier.
+                const base = title.split(SESSION_TITLE_SEP)[0];
+                await bridge
+                  .setOwnStreamWindowTitle(`${base}${SESSION_TITLE_SEP}${opened.session_id}`)
+                  .catch((error: unknown) => console.error("[Cua Spaces] title stream window failed", error));
               })();
             }}
             onGeometry={(w, h) => {
@@ -331,9 +334,9 @@ function SingleWindowStream({ bridge, config }: { bridge: SpacesBridge; config: 
             }}
             onGone={() => {
               // The dedicated remote window closed: close this OS window too.
-              void currentWindow()
-                .then((win) => win.close())
-                .catch(() => {});
+              void bridge
+                .closeOwnStreamWindow()
+                .catch((error: unknown) => console.error("[Cua Spaces] close stream window failed", error));
             }}
           />
           <PresenceOverlay

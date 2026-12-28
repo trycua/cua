@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.46.20](https://github.com/trycua/cua/compare/cua-spaces-v0.46.19...cua-spaces-v0.46.20) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-auth:** keep sign-out and account switches from being undone ([#10899](https://github.com/trycua/cua/issues/10899)) ([d6a5123](https://github.com/trycua/cua/commit/d6a5123fb73c6eb791e74caa8e7fa19a28c855e6))
+* **cua-cli:** confirm AWS host teardown and keep the captioning key off argv ([#10885](https://github.com/trycua/cua/issues/10885)) ([4b9e058](https://github.com/trycua/cua/commit/4b9e0583a15e83a24357357cc03155fcae0d6085))
+* **cua-compat:** pin tsx and the Modal client runtime to locked hashes ([#10890](https://github.com/trycua/cua/issues/10890)) ([4e95e99](https://github.com/trycua/cua/commit/4e95e9960d8307a71fa80ce154c0aa3daca0c1e3))
+* **cua-netgw:** make allowed names work under none, recheck dials and cap flows ([#10896](https://github.com/trycua/cua/issues/10896)) ([6b9b9d4](https://github.com/trycua/cua/commit/6b9b9d4df06ab3c565018aeff6742e851b3cd323))
+* **cua-repo-cache:** keep the repo cache read-only and apart from job caches ([#10882](https://github.com/trycua/cua/issues/10882)) ([f606d05](https://github.com/trycua/cua/commit/f606d053e96049c3f6bd264fbe8cbf04d5d677c1))
+* **cua-spaces-web:** read Markdown in linear time and keep local data per account ([#10906](https://github.com/trycua/cua/issues/10906)) ([938efb2](https://github.com/trycua/cua/commit/938efb2f9284af7754e22ea5c706eade161bcebd))
+* **cua-vmm:** pin the SSH host key of the Hyper-V runtime VM ([#10898](https://github.com/trycua/cua/issues/10898)) ([5a93df0](https://github.com/trycua/cua/commit/5a93df019961964fe4c13b0be6969e2d396388c8))
+* **cua-vmm:** verify who serves the Windows engine pipe and cap dockerd.log ([#10902](https://github.com/trycua/cua/issues/10902)) ([8eeb261](https://github.com/trycua/cua/commit/8eeb2612100091bc714c9cf92549a77b93dd995f))
+* **cua:** never delete QEMU disk layers a VM may still need ([#10894](https://github.com/trycua/cua/issues/10894)) ([5850612](https://github.com/trycua/cua/commit/5850612f8c3ee4379161f4c646c53a7c7aadd639))
+* **cua:** verify downloaded tools against pinned SHA-256 digests ([#10886](https://github.com/trycua/cua/issues/10886)) ([38eedc1](https://github.com/trycua/cua/commit/38eedc11aeeb2b870ff61cf58d74f39b6cf59aaf))
+* **cua:** verify the host service, gVisor, Lume and CI installs against pinned identities ([#10887](https://github.com/trycua/cua/issues/10887)) ([c3195c3](https://github.com/trycua/cua/commit/c3195c3a26f2623a7849e0ab8f87fc22c7384488))
+
 ## [0.46.19](https://github.com/trycua/cua/compare/cua-spaces-v0.46.18...cua-spaces-v0.46.19) (2026-12-28)
 
 

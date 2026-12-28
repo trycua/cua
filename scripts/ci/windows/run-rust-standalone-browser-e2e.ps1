@@ -191,6 +191,7 @@ $tests = @(
     "standalone_browser_multi_tab",
     "standalone_browser_prepare_isolated",
     "standalone_browser_roundtrip",
+    "standalone_browser_state_snapshot",
     "standalone_browser_same_title_tabs",
     "standalone_browser_window_collision"
 )

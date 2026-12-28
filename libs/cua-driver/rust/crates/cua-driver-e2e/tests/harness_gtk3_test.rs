@@ -1376,106 +1376,363 @@ fn harness_gtk3_ax_tree() {
     );
 }
 
-// Keep the same operation and expected state for both delivery modes.
-// Each route remains a separate, selectable harness test.
-macro_rules! catalog_tests {
-    ($action:literal, $targeting:ident, $operation:expr;
-        $($name:ident: $delivery:ident => $route:ident),+ $(,)?) => {
-        $(
-            #[test]
-            #[ignore]
-            fn $name() {
-                run_catalog_row(CatalogRow {
-                    action: $action,
-                    targeting: Targeting::$targeting,
-                    delivery: Delivery::$delivery,
-                    route: DriverRoute::$route,
-                    operation: $operation,
-                });
-            }
-        )+
+// Every invocation begins with its Rust test name so the ignored-test
+// inventory can enumerate both routes without running a GUI.
+type Scenario = (&'static str, Targeting, Operation);
+
+macro_rules! catalog_test {
+    ($name:ident, $scenario:ident, $delivery:ident, $route:ident) => {
+        #[test]
+        #[ignore]
+        fn $name() {
+            let (action, targeting, operation) = $scenario;
+            run_catalog_row(CatalogRow {
+                action,
+                targeting,
+                operation,
+                delivery: Delivery::$delivery,
+                route: DriverRoute::$route,
+            });
+        }
     };
 }
 
-catalog_tests! {
-    "left_click", Ax, Operation::AxClick { target: "btn-increment", expected: "counter=1" };
-    harness_gtk3_left_click_ax_background: Background => LinuxAtSpiAction,
-    harness_gtk3_left_click_ax_foreground: Foreground => LinuxAtSpiAction
-}
-catalog_tests! {
-    "left_click", Px, Operation::PxClick { target: "btn-clicktarget", button: "left", count: 1, expected: "last_action=click  clicks=1" };
-    harness_gtk3_left_click_px_background: Background => LinuxAtSpiAction,
-    harness_gtk3_left_click_px_foreground: Foreground => LinuxXTest
-}
-catalog_tests! {
-    "right_click", Px, Operation::PxClick { target: "btn-clicktarget", button: "right", count: 1, expected: "last_action=right_click  clicks=0" };
-    harness_gtk3_right_click_px_background: Background => LinuxXSendEvent,
-    harness_gtk3_right_click_px_foreground: Foreground => LinuxXTest
-}
-catalog_tests! {
-    "double_click", Px, Operation::PxClick { target: "btn-clicktarget", button: "left", count: 2, expected: "last_action=double_click  clicks=2" };
-    harness_gtk3_double_click_px_background: Background => LinuxXSendEvent,
-    harness_gtk3_double_click_px_foreground: Foreground => LinuxXTest
-}
-catalog_tests! {
-    "type_text", Ax, Operation::AxTypeText { target: "txt-input", text: "ax-typed", expected: "mirror=ax-typed" };
-    harness_gtk3_type_text_ax_background: Background => LinuxAtSpiValue
-}
-// InsertText takes a byte length. A shorter unit would truncate this value.
-catalog_tests! {
-    "type_text", Ax, Operation::AxTypeText { target: "txt-input", text: "ax-ñ🙂-typed", expected: "mirror=ax-ñ🙂-typed" };
-    harness_gtk3_type_text_ax_foreground: Foreground => LinuxAtSpiValue
-}
-catalog_tests! {
-    "type_text", Px, Operation::PxTypeText { target: "txt-input", text: "px-typed", expected: "mirror=px-typed" };
-    harness_gtk3_type_text_px_background: Background => LinuxXSendEvent,
-    harness_gtk3_type_text_px_foreground: Foreground => LinuxXTest
-}
-catalog_tests! {
-    "set_value", Ax, Operation::AxSetValue { target: "txt-input", value: "set-value", expected: "mirror=set-value" };
-    harness_gtk3_set_value_ax_background: Background => LinuxAtSpiValue,
-    harness_gtk3_set_value_ax_foreground: Foreground => LinuxAtSpiValue
-}
-catalog_tests! {
-    "checkbox_toggle", Ax, Operation::AxClick { target: "chk-agree", expected: "agreed=True" };
-    harness_gtk3_check_ax_background: Background => LinuxAtSpiAction,
-    harness_gtk3_check_ax_foreground: Foreground => LinuxAtSpiAction
-}
-catalog_tests! {
-    "slider_set_value", Ax, Operation::AxSetValue { target: "sld-value", value: "64", expected: "slider_value=64" };
-    harness_gtk3_slider_set_value_ax_background: Background => LinuxAtSpiValue,
-    harness_gtk3_slider_set_value_ax_foreground: Foreground => LinuxAtSpiValue
-}
-catalog_tests! {
-    "press_key", Px, Operation::PressKey { key: "f5", expected: "last_key=f5  key_presses=1" };
-    harness_gtk3_press_key_px_background: Background => LinuxXSendEvent,
-    harness_gtk3_press_key_px_foreground: Foreground => LinuxXTest
-}
-catalog_tests! {
-    "hotkey", Px, Operation::Hotkey { expected: "last_hotkey=ctrl+shift+k  hotkeys=1" };
-    harness_gtk3_hotkey_px_background: Background => LinuxXSendEvent,
-    harness_gtk3_hotkey_px_foreground: Foreground => LinuxXTest
-}
-catalog_tests! {
-    "scroll", Ax, Operation::Scroll { target: "scroll-tall-vertical", pixel: false, state_key: "scroll_offset=" };
-    harness_gtk3_scroll_ax_background: Background => LinuxAtSpiAction,
-    harness_gtk3_scroll_ax_foreground: Foreground => LinuxAtSpiAction
-}
-catalog_tests! {
-    "scroll", Px, Operation::Scroll { target: "scroll-tall-viewport", pixel: true, state_key: "scroll_offset=" };
-    harness_gtk3_scroll_px_background: Background => LinuxXSendEvent,
-    harness_gtk3_scroll_px_foreground: Foreground => LinuxXTest
-}
-catalog_tests! {
-    "drag", Px, Operation::Drag { target: "sld-value", state_key: "slider_value=" };
-    harness_gtk3_drag_px_background: Background => LinuxXSendEvent,
-    harness_gtk3_drag_px_foreground: Foreground => LinuxXTest
-}
-catalog_tests! {
-    "child_window", Ax, Operation::Popover { target: "btn-open-popover", expected: "popover_open=True" };
-    harness_gtk3_child_window_ax_background: Background => LinuxAtSpiAction,
-    harness_gtk3_child_window_ax_foreground: Foreground => LinuxAtSpiAction
-}
+const LEFT_CLICK_AX: Scenario = (
+    "left_click",
+    Targeting::Ax,
+    Operation::AxClick {
+        target: "btn-increment",
+        expected: "counter=1",
+    },
+);
+catalog_test!(
+    harness_gtk3_left_click_ax_background,
+    LEFT_CLICK_AX,
+    Background,
+    LinuxAtSpiAction
+);
+catalog_test!(
+    harness_gtk3_left_click_ax_foreground,
+    LEFT_CLICK_AX,
+    Foreground,
+    LinuxAtSpiAction
+);
+
+const LEFT_CLICK_PX: Scenario = (
+    "left_click",
+    Targeting::Px,
+    Operation::PxClick {
+        target: "btn-clicktarget",
+        button: "left",
+        count: 1,
+        expected: "last_action=click  clicks=1",
+    },
+);
+catalog_test!(
+    harness_gtk3_left_click_px_background,
+    LEFT_CLICK_PX,
+    Background,
+    LinuxAtSpiAction
+);
+catalog_test!(
+    harness_gtk3_left_click_px_foreground,
+    LEFT_CLICK_PX,
+    Foreground,
+    LinuxXTest
+);
+
+const RIGHT_CLICK_PX: Scenario = (
+    "right_click",
+    Targeting::Px,
+    Operation::PxClick {
+        target: "btn-clicktarget",
+        button: "right",
+        count: 1,
+        expected: "last_action=right_click  clicks=0",
+    },
+);
+catalog_test!(
+    harness_gtk3_right_click_px_background,
+    RIGHT_CLICK_PX,
+    Background,
+    LinuxXSendEvent
+);
+catalog_test!(
+    harness_gtk3_right_click_px_foreground,
+    RIGHT_CLICK_PX,
+    Foreground,
+    LinuxXTest
+);
+
+const DOUBLE_CLICK_PX: Scenario = (
+    "double_click",
+    Targeting::Px,
+    Operation::PxClick {
+        target: "btn-clicktarget",
+        button: "left",
+        count: 2,
+        expected: "last_action=double_click  clicks=2",
+    },
+);
+catalog_test!(
+    harness_gtk3_double_click_px_background,
+    DOUBLE_CLICK_PX,
+    Background,
+    LinuxXSendEvent
+);
+catalog_test!(
+    harness_gtk3_double_click_px_foreground,
+    DOUBLE_CLICK_PX,
+    Foreground,
+    LinuxXTest
+);
+
+const TYPE_TEXT_AX: Scenario = (
+    "type_text",
+    Targeting::Ax,
+    Operation::AxTypeText {
+        target: "txt-input",
+        text: "ax-typed",
+        expected: "mirror=ax-typed",
+    },
+);
+catalog_test!(
+    harness_gtk3_type_text_ax_background,
+    TYPE_TEXT_AX,
+    Background,
+    LinuxAtSpiValue
+);
+
+// An incorrect byte length passed to InsertText would truncate this value.
+const TYPE_TEXT_AX_UNICODE: Scenario = (
+    "type_text",
+    Targeting::Ax,
+    Operation::AxTypeText {
+        target: "txt-input",
+        text: "ax-ñ🙂-typed",
+        expected: "mirror=ax-ñ🙂-typed",
+    },
+);
+catalog_test!(
+    harness_gtk3_type_text_ax_foreground,
+    TYPE_TEXT_AX_UNICODE,
+    Foreground,
+    LinuxAtSpiValue
+);
+
+const TYPE_TEXT_PX: Scenario = (
+    "type_text",
+    Targeting::Px,
+    Operation::PxTypeText {
+        target: "txt-input",
+        text: "px-typed",
+        expected: "mirror=px-typed",
+    },
+);
+catalog_test!(
+    harness_gtk3_type_text_px_background,
+    TYPE_TEXT_PX,
+    Background,
+    LinuxXSendEvent
+);
+catalog_test!(
+    harness_gtk3_type_text_px_foreground,
+    TYPE_TEXT_PX,
+    Foreground,
+    LinuxXTest
+);
+
+const SET_VALUE_AX: Scenario = (
+    "set_value",
+    Targeting::Ax,
+    Operation::AxSetValue {
+        target: "txt-input",
+        value: "set-value",
+        expected: "mirror=set-value",
+    },
+);
+catalog_test!(
+    harness_gtk3_set_value_ax_background,
+    SET_VALUE_AX,
+    Background,
+    LinuxAtSpiValue
+);
+catalog_test!(
+    harness_gtk3_set_value_ax_foreground,
+    SET_VALUE_AX,
+    Foreground,
+    LinuxAtSpiValue
+);
+
+const CHECKBOX_TOGGLE_AX: Scenario = (
+    "checkbox_toggle",
+    Targeting::Ax,
+    Operation::AxClick {
+        target: "chk-agree",
+        expected: "agreed=True",
+    },
+);
+catalog_test!(
+    harness_gtk3_check_ax_background,
+    CHECKBOX_TOGGLE_AX,
+    Background,
+    LinuxAtSpiAction
+);
+catalog_test!(
+    harness_gtk3_check_ax_foreground,
+    CHECKBOX_TOGGLE_AX,
+    Foreground,
+    LinuxAtSpiAction
+);
+
+const SLIDER_SET_VALUE_AX: Scenario = (
+    "slider_set_value",
+    Targeting::Ax,
+    Operation::AxSetValue {
+        target: "sld-value",
+        value: "64",
+        expected: "slider_value=64",
+    },
+);
+catalog_test!(
+    harness_gtk3_slider_set_value_ax_background,
+    SLIDER_SET_VALUE_AX,
+    Background,
+    LinuxAtSpiValue
+);
+catalog_test!(
+    harness_gtk3_slider_set_value_ax_foreground,
+    SLIDER_SET_VALUE_AX,
+    Foreground,
+    LinuxAtSpiValue
+);
+
+const PRESS_KEY_PX: Scenario = (
+    "press_key",
+    Targeting::Px,
+    Operation::PressKey {
+        key: "f5",
+        expected: "last_key=f5  key_presses=1",
+    },
+);
+catalog_test!(
+    harness_gtk3_press_key_px_background,
+    PRESS_KEY_PX,
+    Background,
+    LinuxXSendEvent
+);
+catalog_test!(
+    harness_gtk3_press_key_px_foreground,
+    PRESS_KEY_PX,
+    Foreground,
+    LinuxXTest
+);
+
+const HOTKEY_PX: Scenario = (
+    "hotkey",
+    Targeting::Px,
+    Operation::Hotkey {
+        expected: "last_hotkey=ctrl+shift+k  hotkeys=1",
+    },
+);
+catalog_test!(
+    harness_gtk3_hotkey_px_background,
+    HOTKEY_PX,
+    Background,
+    LinuxXSendEvent
+);
+catalog_test!(
+    harness_gtk3_hotkey_px_foreground,
+    HOTKEY_PX,
+    Foreground,
+    LinuxXTest
+);
+
+const SCROLL_AX: Scenario = (
+    "scroll",
+    Targeting::Ax,
+    Operation::Scroll {
+        target: "scroll-tall-vertical",
+        pixel: false,
+        state_key: "scroll_offset=",
+    },
+);
+catalog_test!(
+    harness_gtk3_scroll_ax_background,
+    SCROLL_AX,
+    Background,
+    LinuxAtSpiAction
+);
+catalog_test!(
+    harness_gtk3_scroll_ax_foreground,
+    SCROLL_AX,
+    Foreground,
+    LinuxAtSpiAction
+);
+
+const SCROLL_PX: Scenario = (
+    "scroll",
+    Targeting::Px,
+    Operation::Scroll {
+        target: "scroll-tall-viewport",
+        pixel: true,
+        state_key: "scroll_offset=",
+    },
+);
+catalog_test!(
+    harness_gtk3_scroll_px_background,
+    SCROLL_PX,
+    Background,
+    LinuxXSendEvent
+);
+catalog_test!(
+    harness_gtk3_scroll_px_foreground,
+    SCROLL_PX,
+    Foreground,
+    LinuxXTest
+);
+
+const DRAG_PX: Scenario = (
+    "drag",
+    Targeting::Px,
+    Operation::Drag {
+        target: "sld-value",
+        state_key: "slider_value=",
+    },
+);
+catalog_test!(
+    harness_gtk3_drag_px_background,
+    DRAG_PX,
+    Background,
+    LinuxXSendEvent
+);
+catalog_test!(
+    harness_gtk3_drag_px_foreground,
+    DRAG_PX,
+    Foreground,
+    LinuxXTest
+);
+
+const CHILD_WINDOW_AX: Scenario = (
+    "child_window",
+    Targeting::Ax,
+    Operation::Popover {
+        target: "btn-open-popover",
+        expected: "popover_open=True",
+    },
+);
+catalog_test!(
+    harness_gtk3_child_window_ax_background,
+    CHILD_WINDOW_AX,
+    Background,
+    LinuxAtSpiAction
+);
+catalog_test!(
+    harness_gtk3_child_window_ax_foreground,
+    CHILD_WINDOW_AX,
+    Foreground,
+    LinuxAtSpiAction
+);
 
 #[test]
 #[ignore]

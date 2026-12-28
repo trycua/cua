@@ -99,14 +99,13 @@ where
     T: Serialize + for<'de> Deserialize<'de>,
 {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        cua_home::create_private_dir(dir)?;
     }
     cua_home::guard_write(path)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path.with_extension("lock"))?;
+    let lock = cua_home::open_private(
+        &path.with_extension("lock"),
+        OpenOptions::new().create(true).truncate(false).write(true),
+    )?;
     lock.lock()?;
     let mut items: Vec<T> = read_json(path)?;
     let r = f(&mut items);
@@ -522,7 +521,7 @@ pub(crate) struct Live {
     agents: HashMap<String, Agents>,
     /// Spaces whose runs did not answer a status read, and when: not asked again for a while.
     unreachable: HashMap<String, std::time::Instant>,
-    bridges: HashMap<String, bridge::BridgeState>,
+    bridges: HashMap<String, Arc<tokio::sync::Mutex<bridge::BridgeState>>>,
     routines: Option<Arc<tokio::sync::Mutex<RoutineStore>>>,
     routines_mtime: Option<std::time::SystemTime>,
     supervising: Option<std::fs::File>,
@@ -2034,7 +2033,7 @@ impl Persistent {
             }
             return Ok(store);
         }
-        std::fs::create_dir_all(&self.dir)?;
+        cua_home::create_private_dir(&self.dir)?;
         let mut store = RoutineStore::new(Box::new(FileStorage(path)));
         store.load()?;
         store.attach(Arc::new(Runner(self.clone())));
@@ -2261,14 +2260,13 @@ impl Persistent {
         if live.supervising.is_some() {
             return Ok(true);
         }
-        std::fs::create_dir_all(&self.dir)?;
+        cua_home::create_private_dir(&self.dir)?;
         let path = self.dir.join("supervisor.lock");
         cua_home::guard_write(&path)?;
-        let f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)?;
+        let f = cua_home::open_private(
+            &path,
+            OpenOptions::new().create(true).truncate(false).write(true),
+        )?;
         match f.try_lock() {
             Ok(()) => {
                 live.supervising = Some(f);
@@ -2974,16 +2972,18 @@ impl Persistent {
         // The bridge first: an agent may be waiting on it mid-turn.
         let run_dir = agents.run_dir(&run);
         let server = bridge::server(&self.spaces, self.clone(), &rec, &run);
-        let mut state = self
+        // Shared, not taken out: a pass that times out here must leave what it
+        // read behind, or the next one runs the same calls again.
+        let state = self
             .live
             .lock()
             .await
             .bridges
-            .remove(&run)
-            .unwrap_or_default();
-        let bridged = bridge::pump(agents.guest(), &run_dir, &mut state, &server).await;
-        self.live.lock().await.bridges.insert(run.clone(), state);
-        report.bridged += bridged?;
+            .entry(run.clone())
+            .or_default()
+            .clone();
+        report.bridged +=
+            bridge::pump(agents.guest(), &run_dir, &mut *state.lock().await, &server).await?;
         // A durable run: ship its journal, re-drive it after a crash.
         if rec.policy.durable && !rec.relaunch && !self.tick_durable(&rec, &agents, report).await? {
             return Ok(());

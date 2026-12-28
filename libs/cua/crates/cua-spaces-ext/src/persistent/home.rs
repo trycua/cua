@@ -22,7 +22,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cua_spacesd_client::{Command, SpacesdClient, UploadOptions, pb};
+use cua_spacesd_client::{Command, DownloadOptions, SpacesdClient, UploadOptions, pb};
 use cua_volume::sync::{self, FileState};
 use serde::{Deserialize, Serialize};
 
@@ -93,7 +93,7 @@ impl Restored {
         let path = Self::path(dir, name);
         cua_home::guard_write(&path)?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            cua_home::create_private_dir(parent)?;
         }
         let list = Restored {
             id: id.to_string(),
@@ -203,6 +203,12 @@ pub async fn probe_mounted(guest: &SpacesdClient, dir: &str, timeout: Duration) 
     }
 }
 
+/// What the files of `m` add up to. The sizes are the Space's word: a sum past
+/// the end of a `u64` stays there instead of wrapping to a small one.
+fn total_size(m: &BTreeMap<String, FileState>) -> u64 {
+    m.values().fold(0, |n, s| n.saturating_add(s.size))
+}
+
 /// Every file under `dir` in the guest with its SHA-256 and size (relative
 /// `/` paths; ignored files left out). A `dir` that is not there is an
 /// error, never an empty home.
@@ -264,7 +270,10 @@ fn parse_manifest(out: &[u8]) -> Result<BTreeMap<String, FileState>> {
         if line.starts_with('\\') || line.len() < 67 {
             continue;
         }
-        let (h, p) = line.split_at(64);
+        // The Space wrote this: byte 64 may be inside a character.
+        let Some((h, p)) = line.split_at_checked(64) else {
+            continue;
+        };
         let rel = p
             .trim_start_matches(' ')
             .trim_start_matches('*')
@@ -382,10 +391,59 @@ fn archive_list(paths: &[String]) -> String {
         .join("\n")
 }
 
+/// The most the archive of `paths` may weigh: a home's worth of bytes, and
+/// for each file its headers (a long name has some of its own) and padding.
+fn archive_limit(paths: &[String]) -> u64 {
+    paths.iter().fold(MAX_HOME_BYTES + 64 * 1024, |n, p| {
+        n + 4096 + 2 * p.len() as u64
+    })
+}
+
+/// Reads the archive at `path` in the guest, at most `limit` bytes: how big it
+/// is depends on what the Space made of the list, not on the sizes it gave.
+async fn download_archive(guest: &SpacesdClient, path: &str, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let opts = DownloadOptions {
+        // One byte over: enough to know it is too big.
+        length: limit + 1,
+        ..Default::default()
+    };
+    guest
+        .download_with(path, opts, &mut bytes)
+        .await
+        .map_err(Error::Env)?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::Transfer(format!(
+            "the home was not saved: its archive is over {limit} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// The files `wanted` in the archive `tarball`. All of them, whole: an
 /// archive cut short at a block boundary still reads as a valid one, and a
 /// file recorded as saved without its bytes is lost.
 fn unpack(tarball: &[u8], wanted: &[String]) -> Result<BTreeMap<String, Vec<u8>>> {
+    unpack_within(tarball, wanted, MAX_HOME_BYTES)
+}
+
+/// [`unpack`], holding at most `limit` bytes: a link in the archive is a few
+/// bytes that stand for a whole copy of its file.
+fn unpack_within(
+    tarball: &[u8],
+    wanted: &[String],
+    limit: u64,
+) -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut left = limit;
+    let mut hold = |bytes: &[u8]| match left.checked_sub(bytes.len() as u64) {
+        Some(n) => {
+            left = n;
+            Ok(())
+        }
+        None => Err(Error::Transfer(format!(
+            "the home was not saved: its files are over {limit} bytes"
+        ))),
+    };
     let bad = |e: std::io::Error| Error::Transfer(format!("read home archive: {e}"));
     let name = |p: &Path| p.to_string_lossy().trim_start_matches("./").to_string();
     let wanted: BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
@@ -400,13 +458,15 @@ fn unpack(tarball: &[u8], wanted: &[String]) -> Result<BTreeMap<String, Vec<u8>>
         if kind.is_hard_link() {
             // A second name of a file archived before it.
             let first = entry.link_name().map_err(bad)?.map(|p| name(&p));
-            if let Some(bytes) = first.and_then(|f| files.get(&f)).cloned() {
-                files.insert(rel, bytes);
+            if let Some(bytes) = first.and_then(|f| files.get(&f)) {
+                hold(bytes)?;
+                files.insert(rel, bytes.clone());
             }
         } else if kind.is_file() {
             let mut buf = Vec::new();
             entry.read_to_end(&mut buf).map_err(bad)?;
             if buf.len() as u64 == entry.size() {
+                hold(&buf)?;
                 files.insert(rel, buf);
             }
         }
@@ -433,7 +493,7 @@ pub async fn save(
     let t0 = Instant::now();
     let prefix = cua_volume::path::agent_home(name).drive()?;
     let local = guest_manifest(guest, dir).await?;
-    let total: u64 = local.values().map(|s| s.size).sum();
+    let total = total_size(&local);
     if total > MAX_HOME_BYTES {
         return Err(Error::invalid(format!(
             "agent home {name} is {total} bytes; the limit per transfer is {MAX_HOME_BYTES}"
@@ -470,7 +530,7 @@ pub async fn save(
             Duration::from_secs(300),
         )
         .await?;
-        let bytes = guest.download(&tarball).await.map_err(Error::Env);
+        let bytes = download_archive(guest, &tarball, archive_limit(&changed)).await;
         let _ = sh(
             guest,
             &format!("rm -f -- {} {}", quote(&tarball), quote(&list)),

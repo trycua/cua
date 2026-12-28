@@ -345,6 +345,47 @@ pub fn open_no_follow(path: &Path, opts: &mut std::fs::OpenOptions) -> io::Resul
     opts.open(path)
 }
 
+/// Opens `path` to write with `opts` (which say whether to create, truncate
+/// or append), as a file only its owner reads: created 0600 on Unix, and an
+/// existing one that others can read is made so. A symlink, or anything that
+/// is not a regular file, is an error.
+pub fn open_private(path: &Path, opts: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let f = open_no_follow(path, opts)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if meta.permissions().mode() & 0o077 != 0 {
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(f)
+}
+
+/// Creates `dir` and its missing parents for their owner only (0700 on Unix).
+/// A folder that exists keeps its mode.
+pub fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        b.mode(0o700);
+    }
+    b.create(dir)
+}
+
 /// Renames `from` over `to`, briefly retrying transient Windows sharing /
 /// access violations (e.g., an antivirus scan or concurrent reader).
 fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
@@ -370,6 +411,31 @@ fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_private_is_owner_only_and_refuses_what_is_not_a_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let open = |p: &Path| {
+            open_private(p, std::fs::OpenOptions::new().create(true).append(true)).map(drop)
+        };
+        let dir = d.path().join("a/b");
+        create_private_dir(&dir).unwrap();
+        assert_eq!((mode(&d.path().join("a")), mode(&dir)), (0o700, 0o700));
+        let f = dir.join("log");
+        open(&f).unwrap();
+        assert_eq!(mode(&f), 0o600);
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open(&f).unwrap();
+        assert_eq!(mode(&f), 0o600, "an older, looser file is tightened");
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(d.path().join("elsewhere"), &link).unwrap();
+        assert!(open(&link).is_err());
+        assert!(!d.path().join("elsewhere").exists());
+        assert!(open(&dir).is_err());
+    }
 
     #[cfg(unix)]
     #[test]

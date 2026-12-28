@@ -135,7 +135,7 @@ fn load(store: &ThreadStore) -> Result<Vec<Grant>> {
 }
 
 fn save(store: &ThreadStore, all: &[Grant]) -> Result<()> {
-    std::fs::create_dir_all(store.dir())?;
+    cua_home::create_private_dir(store.dir())?;
     cua_home::write_private(&path(store), &serde_json::to_vec_pretty(all)?).map_err(Error::from)
 }
 

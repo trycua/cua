@@ -1142,13 +1142,8 @@ pub async fn push_bundle(
         if !pem.ends_with('\n') {
             pem.push('\n');
         }
-        std::fs::write(&key, pem)?;
         // ssh refuses a key others can read (the folder is private to this push already on Windows).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
-        }
+        cua_home::write_private(&key, pem.as_bytes())?;
         let known = tmp.path().join("known_hosts");
         std::fs::write(&known, GITHUB_HOST_KEY)?;
         ssh_command = Some(format!(

@@ -220,3 +220,56 @@ fn an_archive_cut_at_any_block_is_an_error() {
         );
     }
 }
+
+#[test]
+fn a_listing_line_cut_inside_a_character_is_skipped() {
+    let hash = "a".repeat(64);
+    // Byte 64 of the first line is the second byte of its last letter.
+    let listing = format!(
+        "3\ta.md\n{RS}{}\u{e9}  x.md\n{hash}  a.md\n\n{END}\n",
+        "a".repeat(63)
+    );
+    let manifest = parse_manifest(listing.as_bytes()).unwrap();
+    assert_eq!(manifest.keys().collect::<Vec<_>>(), ["a.md"]);
+}
+
+#[test]
+fn links_in_an_archive_count_as_the_copies_they_stand_for() {
+    let mut ar = tar::Builder::new(Vec::new());
+    let names: Vec<String> = (0..10).map(|i| format!("{i}.md")).collect();
+    for n in &names {
+        let mut h = tar::Header::new_gnu();
+        h.set_mode(0o600);
+        if n == "0.md" {
+            h.set_size(700);
+            ar.append_data(&mut h, n, [7u8; 700].as_slice()).unwrap();
+        } else {
+            h.set_size(0);
+            h.set_entry_type(tar::EntryType::Link);
+            ar.append_link(&mut h, n, "0.md").unwrap();
+        }
+    }
+    let tarball = ar.into_inner().unwrap();
+    assert_eq!(unpack_within(&tarball, &names, 7000).unwrap().len(), 10);
+    let e = unpack_within(&tarball, &names, 6999).unwrap_err();
+    assert!(e.to_string().contains("over 6999 bytes"), "{e}");
+}
+
+#[tokio::test]
+async fn an_archive_larger_than_expected_is_refused() {
+    use cua_spacesd_client::testing::{MockAuth, MockServer};
+    let srv = MockServer::start(MockAuth::default()).await;
+    let home = tempfile::tempdir().unwrap();
+    let spaces = cua_spaces::Spaces::builder().home(home.path()).build();
+    let info = spaces
+        .add(&format!("http://{}", srv.addr), None, Some("room".into()))
+        .await
+        .unwrap();
+    let space = spaces.space(&info.id).await.unwrap();
+    let guest = space.spacesd().unwrap();
+    srv.state.put_file("/home/cua/a.tar", vec![7; 100_000]);
+    let get = |limit| download_archive(guest, "/home/cua/a.tar", limit);
+    assert_eq!(get(100_000).await.unwrap().len(), 100_000);
+    let e = get(99_999).await.unwrap_err();
+    assert!(e.to_string().contains("over 99999 bytes"), "{e}");
+}

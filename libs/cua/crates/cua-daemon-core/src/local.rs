@@ -1281,10 +1281,10 @@ impl VmmLocal {
             return None;
         }
         let root = cua_sandbox_core::repo_cache::current().mount_source()?;
-        // The built-in runtime's VM shares only cua's job directories (the
-        // cache lives in one), and not before it booted sharing them.
+        // The built-in runtime's VM shares the cache read-only, from its
+        // first boot under a version that does.
         if let Ok(Engine::Builtin(_)) = self.engine().await
-            && !(managed::is_shared(&root) && (!managed::running() || managed::shares_job_dirs()))
+            && !(managed::is_shared(&root) && (!managed::running() || managed::shares_now(&root)))
         {
             return None;
         }

@@ -46,10 +46,11 @@ fn append(root: &Path, line: &Line) {
     if std::fs::metadata(&p).is_ok_and(|m| m.len() > TRIM_AT) {
         trim(root);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&p)
+    let mut open = std::fs::OpenOptions::new();
+    open.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW);
+    if let Ok(mut f) = open.open(&p)
         && let Ok(mut s) = serde_json::to_string(line)
     {
         s.push('\n');

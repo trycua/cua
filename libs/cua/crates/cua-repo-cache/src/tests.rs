@@ -566,3 +566,216 @@ async fn an_object_written_in_one_clone_is_in_no_other_clone_and_not_in_the_mirr
         "the mirror has it"
     );
 }
+
+/// A refresh uses the cache's own settings only: it runs no hook and no
+/// configured command that a mirror names.
+#[tokio::test]
+async fn a_refresh_runs_no_program_a_mirror_names() {
+    let (t, src, root) = dirs();
+    let repo = source(&src, "a", 2, 16);
+    let c = cache(&root, Some(1 << 30));
+    assert!(matches!(c.ensure(&repo).await, Outcome::Filled { .. }));
+    let mirror = store::mirror_dir(&root, &repo.key);
+    assert!(
+        !mirror.join("hooks").exists(),
+        "a mirror is made without hooks"
+    );
+
+    let ran = t.path().join("ran");
+    let program = t.path().join("program");
+    let write_program = |p: &Path| {
+        std::fs::write(p, format!("#!/bin/sh\necho x >>'{}'\n", ran.display())).unwrap();
+        store::set_mode(p, 0o755).unwrap();
+    };
+    write_program(&program);
+    let hooks = t.path().join("other-hooks");
+    let names = [
+        "reference-transaction",
+        "post-update",
+        "pre-auto-gc",
+        "post-index-change",
+    ];
+    let add_programs = |config_hooks: bool| {
+        for dir in [mirror.join("hooks"), hooks.clone()] {
+            std::fs::create_dir_all(&dir).unwrap();
+            for n in names {
+                write_program(&dir.join(n));
+            }
+        }
+        let mut config = format!(
+            "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\
+             \tfsmonitor = {p}\n\tsshCommand = {p}\n\talternateRefsCommand = {p}\n\
+             [credential]\n\thelper = {p}\n\
+             [gc]\n\trecentObjectsHook = {p}\n",
+            p = program.display()
+        );
+        if config_hooks {
+            config.push_str(&format!("[core]\n\thooksPath = {}\n", hooks.display()));
+        }
+        std::fs::write(mirror.join("config"), config).unwrap();
+    };
+
+    // The hooks do run for a git that is not the cache's own: the test
+    // would notice.
+    for config_hooks in [false, true] {
+        add_programs(config_hooks);
+        git(&mirror, &["update-ref", "refs/heads/probe", "HEAD"]);
+        assert!(ran.exists(), "the hook works with a plain git");
+        std::fs::remove_file(&ran).unwrap();
+        git(&mirror, &["update-ref", "-d", "refs/heads/probe"]);
+        std::fs::remove_file(&ran).unwrap();
+    }
+
+    for (i, config_hooks) in [false, true].into_iter().enumerate() {
+        // A refresh with something to fetch updates refs and checks.
+        add_commit(&src.join("a"), 60 + i, 16);
+        std::fs::write(store::side(&root, &repo.key, "fresh"), "1\n").unwrap();
+        add_programs(config_hooks);
+        assert_eq!(c.ensure(&repo).await, Outcome::Refreshed { changed: true });
+        assert!(!ran.exists(), "a refresh ran a program the mirror names");
+        assert!(!mirror.join("hooks").exists());
+        assert!(
+            !std::fs::read_to_string(mirror.join("config"))
+                .unwrap()
+                .contains("program")
+        );
+        assert_eq!(
+            c.entries()[0].head,
+            git(&src.join("a"), &["rev-parse", "HEAD"])
+        );
+    }
+}
+
+/// The command line alone keeps a repository's hooks and commands from
+/// running, before anything in the repository is cleaned.
+#[tokio::test]
+async fn the_git_command_alone_runs_no_hook() {
+    let (t, src, _root) = dirs();
+    source(&src, "a", 1, 1);
+    let dir = src.join("a");
+    let ran = t.path().join("ran");
+    let hook = dir.join(".git/hooks/reference-transaction");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, format!("#!/bin/sh\necho x >>'{}'\n", ran.display())).unwrap();
+    store::set_mode(&hook, 0o755).unwrap();
+    git(&dir, &["config", "core.hooksPath", ".git/hooks"]);
+    git(&dir, &["update-ref", "refs/heads/probe", "HEAD"]);
+    assert!(ran.exists(), "the hook works with a plain git");
+    std::fs::remove_file(&ran).unwrap();
+
+    let bin = crate::git::binary().unwrap();
+    let mut cmd = crate::git::command(&bin, t.path(), "https");
+    cmd.current_dir(&dir)
+        .args(["update-ref", "refs/heads/probe2", "HEAD"]);
+    let r = crate::git::run(cmd, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(r.ok, "{r:?}");
+    assert!(!ran.exists(), "the cache's git ran a hook");
+    // And it reads no repository but an `https` one.
+    let mut cmd = crate::git::command(&bin, t.path(), "https");
+    cmd.args(["ls-remote", &repo_url(&dir).url]);
+    let r = crate::git::run(cmd, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert!(!r.ok && r.stderr.contains("not allowed"), "{r:?}");
+}
+
+#[test]
+fn a_write_replaces_a_link_and_never_goes_through_one() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("d");
+    std::fs::create_dir(&dir).unwrap();
+    let outside = t.path().join("outside");
+    std::fs::write(&outside, "kept").unwrap();
+    let path = dir.join("k.json");
+    symlink(&outside, &path).unwrap();
+    // The name an older version used for its temporary file.
+    let old_tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    symlink(&outside, &old_tmp).unwrap();
+    store::write_atomic(&path, b"new").unwrap();
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "kept");
+    let meta = std::fs::symlink_metadata(&path).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o644);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    // No temporary file is left, after a write that failed either.
+    std::fs::remove_file(&old_tmp).unwrap();
+    let taken = dir.join("taken");
+    std::fs::create_dir(&taken).unwrap();
+    assert!(store::write_atomic(&taken, b"x").is_err());
+    let mut left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["k.json", "taken"]);
+}
+
+#[test]
+fn the_cache_directories_are_real_and_only_this_user_writes_to_them() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let (t, _src, root) = dirs();
+    std::fs::create_dir(&root).unwrap();
+    store::set_mode(&root, 0o777).unwrap();
+    cache(&root, None).prepare().unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    for d in [root.clone(), root.join("m"), root.join("bin")] {
+        assert_eq!(mode(&d), 0o755, "{}", d.display());
+    }
+    for d in ["tmp", "trash", "home"] {
+        assert_eq!(mode(&root.join(d)), 0o700, "{d}");
+    }
+    // A link where a directory of the cache goes turns the cache off
+    // instead of filling what it names.
+    let elsewhere = t.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let linked = t.path().join("linked");
+    symlink(&elsewhere, &linked).unwrap();
+    assert!(cache(&linked, None).mount_source().is_none());
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
+#[test]
+fn the_cache_has_a_directory_of_its_own_and_drops_what_an_older_version_kept() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let home = t.path().join("home");
+    let jobs = home.join("job-cache");
+    let root = RepoCache::root_in(&home);
+    assert!(!root.starts_with(&jobs) && !jobs.starts_with(&root));
+    assert_eq!(root.parent(), Some(home.as_path()));
+
+    let outside = t.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::write(outside.join("kept"), "x").unwrap();
+    let kept = || assert!(outside.join("kept").is_file());
+    let legacy = jobs.join("repos");
+    std::fs::create_dir_all(legacy.join("m/0123456789abcdef.git")).unwrap();
+    std::fs::write(legacy.join("gitconfig"), "old").unwrap();
+    symlink(&outside, legacy.join("m/link")).unwrap();
+    std::fs::create_dir_all(jobs.join("uv")).unwrap();
+    let c = RepoCache::in_home(&home, Config::default());
+    assert_eq!(c.root(), root);
+    c.prepare().unwrap();
+    let empty = || {
+        assert!(std::fs::symlink_metadata(&legacy).unwrap().is_dir());
+        assert_eq!(std::fs::read_dir(&legacy).unwrap().count(), 0);
+    };
+    empty();
+    kept();
+    assert!(c.entries().is_empty(), "nothing is taken over");
+    assert!(jobs.join("uv").is_dir(), "the tool caches stay");
+
+    // A link in its place goes; what it names stays.
+    std::fs::remove_dir(&legacy).unwrap();
+    symlink(&outside, &legacy).unwrap();
+    store::retire_legacy(&legacy).unwrap();
+    empty();
+    kept();
+    // Without one, none is made.
+    std::fs::remove_dir(&legacy).unwrap();
+    store::retire_legacy(&legacy).unwrap();
+    assert!(!legacy.exists());
+}

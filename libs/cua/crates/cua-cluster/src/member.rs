@@ -35,7 +35,7 @@ pub struct GuestPaths {
     pub work: String,
     /// The run's data directory.
     pub data: String,
-    /// The caches (`uv/`, `python/`, `hf/` in it).
+    /// The caches ([`GuestPaths::tool_caches`] in it).
     pub cache: String,
     /// The directory with `uv` (first on `PATH`).
     pub tools: String,
@@ -59,6 +59,17 @@ impl GuestPaths {
             path: path.into(),
             python_installs: None,
         }
+    }
+
+    /// The directories in [`GuestPaths::cache`] that [`member_env`] points
+    /// the member's tools at (each one of [`jobdir::TOOL_CACHES`]).
+    pub fn tool_caches(&self) -> [&'static str; 3] {
+        let python = if self.python_installs.is_some() {
+            "python-downloads"
+        } else {
+            "python"
+        };
+        ["uv", python, "hf"]
     }
 }
 
@@ -786,7 +797,20 @@ mod tests {
             "/private/tmp/cua/cache/python-downloads"
         );
         assert_eq!(env["CUA_PEERS"], "10.0.0.1:47010,10.0.0.2:47010");
+        // The caches a member's Space gets are the ones its tools use.
+        for (g, env) in [
+            (&guest, member_env(&job, &guest, "container", None)),
+            (&mac, env),
+        ] {
+            let used: std::collections::BTreeSet<&str> = env
+                .values()
+                .filter_map(|v| v.strip_prefix(&format!("{}/", g.cache)))
+                .collect();
+            assert_eq!(used, g.tool_caches().into_iter().collect());
+            assert!(used.iter().all(|c| jobdir::TOOL_CACHES.contains(c)));
+        }
     }
+
     #[test]
     fn a_windows_member_joins_its_path_with_a_semicolon_and_the_others_with_a_colon() {
         assert_eq!(path_separator(r"C:\cua\tools"), ';');

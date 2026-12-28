@@ -34,6 +34,7 @@
 //! of a Space here, and run data and caches of its account's own.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -353,48 +354,26 @@ impl SpacesExecutor {
         let work = self.dirs.work_dir(&job.job_id, job.attempt);
         let data = self.dirs.data_dir_of(job);
         let cache = self.dirs.cache_dir_of(job);
-        let host_dirs = [(work, false), (data, false), (cache, false), (tools, true)];
-        let (mounts, guest, links) = if macos {
-            let shares: Vec<String> = host_dirs
-                .iter()
-                .map(|(h, _)| cua_vmm::lume::macos_share_path(h))
-                .collect();
-            let names = ["job", "data", "cache", "tools"];
-            let links: Vec<(String, String)> = names
-                .iter()
-                .zip(&shares)
-                .map(|(n, s)| (format!("{MACOS_LINKS}/{n}"), s.clone()))
-                .collect();
-            let mounts = host_dirs
-                .iter()
-                .zip(&shares)
-                .map(|((h, ro), g)| cua_vmm::Mount {
-                    host: h.clone(),
-                    guest: g.clone(),
-                    read_only: *ro,
-                })
-                .collect::<Vec<_>>();
+        let guest = if macos {
             // A shared folder cannot `fsync`, which uv does for a Python
             // install: installs go on the VM's own disk.
-            let guest = GuestPaths {
+            GuestPaths {
                 python_installs: Some(MACOS_PYTHON.into()),
                 ..GuestPaths::under(MACOS_LINKS, member::MACOS_PATH)
-            };
-            (mounts, guest, links)
+            }
         } else {
-            let guest = GuestPaths::under("/cua", member::LINUX_PATH);
-            let at = [&guest.work, &guest.data, &guest.cache, &guest.tools];
-            let mounts = host_dirs
-                .iter()
-                .zip(at)
-                .map(|((h, ro), g)| cua_vmm::Mount {
-                    host: h.clone(),
-                    guest: g.clone(),
-                    read_only: *ro,
-                })
-                .collect::<Vec<_>>();
-            (mounts, guest, Vec::new())
+            GuestPaths::under("/cua", member::LINUX_PATH)
         };
+        let mut mounts = member_mounts(&guest, work, data, &cache, tools);
+        // A macOS guest sees a shared directory where macOS mounts it, and a
+        // link where its paths say.
+        let mut links = Vec::new();
+        if macos {
+            for m in &mut mounts {
+                let share = cua_vmm::lume::macos_share_path(&m.host);
+                links.push((std::mem::replace(&mut m.guest, share.clone()), share));
+            }
+        }
         // Services with slow one-time work (the compat gateway's image pull
         // and first boot) start it now, beside the member Space's own.
         #[cfg(feature = "spaces-hotspot")]
@@ -780,6 +759,37 @@ pub fn job_image(job: &JobSpec) -> String {
     }
 }
 
+/// The directories of this host a member's Space gets, at the paths of
+/// `guest`: its work directory, its run's data and the caches of its tools,
+/// each by itself, and `uv` read-only. Never a directory that holds anything
+/// else (the caches' own directory, the cua home).
+fn member_mounts(
+    guest: &GuestPaths,
+    work: PathBuf,
+    data: PathBuf,
+    cache: &Path,
+    tools: PathBuf,
+) -> Vec<cua_vmm::Mount> {
+    let mount = |host: PathBuf, guest: String, read_only: bool| cua_vmm::Mount {
+        host,
+        guest,
+        read_only,
+    };
+    let mut mounts = vec![
+        mount(work, guest.work.clone(), false),
+        mount(data, guest.data.clone(), false),
+    ];
+    for tool in guest.tool_caches() {
+        mounts.push(mount(
+            cache.join(tool),
+            format!("{}/{tool}", guest.cache),
+            false,
+        ));
+    }
+    mounts.push(mount(tools, guest.tools.clone(), true));
+    mounts
+}
+
 /// Makes a macOS member's links to its shared directories (waiting for
 /// macOS to mount them).
 async fn link_shares(client: &SpacesdClient, links: &[(String, String)]) -> Result<(), String> {
@@ -793,7 +803,8 @@ async fn link_shares(client: &SpacesdClient, links: &[(String, String)]) -> Resu
         .arg("-c")
         .arg(script)
         .arg("sh")
-        .arg(MACOS_LINKS)
+        // The parent of the caches' links, and so of every link.
+        .arg(format!("{MACOS_LINKS}/cache"))
         .timeout(Duration::from_secs(150));
     for (link, target) in links {
         cmd = cmd.arg(link.clone()).arg(target.clone());

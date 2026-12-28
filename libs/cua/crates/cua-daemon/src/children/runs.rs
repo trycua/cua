@@ -67,12 +67,21 @@ impl Ledger {
         home.join("spawn").join("runs.json")
     }
 
-    /// Loads it (empty when missing or unreadable).
+    /// Reads it (empty when there is none).
+    fn read(home: &Path) -> std::io::Result<Self> {
+        match std::fs::read(Self::path(home)) {
+            Ok(b) => Ok(serde_json::from_slice(&b)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Loads it to look at (empty when it cannot be read: no tree sees a run).
     pub fn load(home: &Path) -> Self {
-        std::fs::read(Self::path(home))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        Self::read(home).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the runs of the Spaces' trees");
+            Self::default()
+        })
     }
 
     fn save(&self, home: &Path) -> std::io::Result<()> {
@@ -81,31 +90,36 @@ impl Ledger {
             super::ensure_spawn_dir(d)?;
         }
         let tmp = p.with_extension("tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap_or_default())?;
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
         std::fs::rename(tmp, p)
     }
 
-    /// Runs `f` on the stored ledger and keeps what it changed.
-    pub fn update<T>(home: &Path, f: impl FnOnce(&mut Ledger) -> T) -> T {
+    /// Runs `f` on the stored ledger and keeps what it changed. One that
+    /// cannot be read is never written over: every run in it would lose its
+    /// owner, and with it the one that cancels it.
+    pub fn update<T>(home: &Path, f: impl FnOnce(&mut Ledger) -> T) -> std::io::Result<T> {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut l = Self::load(home);
-        let out = f(&mut l);
-        if let Err(e) = l.save(home) {
-            tracing::warn!(error = %e, "could not save the runs of the Spaces' trees");
+        let saved = Self::read(home).and_then(|mut l| {
+            let out = f(&mut l);
+            l.save(home)?;
+            Ok(out)
+        });
+        if let Err(e) = &saved {
+            tracing::warn!(error = %e, "could not update the runs of the Spaces' trees");
         }
-        out
+        saved
     }
 
     /// Who a run of the tree under `root` says submitted it. Two computers of
     /// one account may have Spaces of one name, so the computer is part of it.
-    pub fn submitter(home: &Path, root: &str) -> String {
+    pub fn submitter(home: &Path, root: &str) -> std::io::Result<String> {
         let issuer = Self::update(home, |l| {
             if l.issuer.is_empty() {
                 l.issuer = format!("{:032x}", rand::random::<u128>());
             }
             l.issuer.clone()
-        });
-        format!("{issuer}:{root}")
+        })?;
+        Ok(format!("{issuer}:{root}"))
     }
 
     /// Records `run` as sent to the pool and not taken yet: this submit's
@@ -964,16 +978,29 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         Ledger::update(d.path(), |l| {
             l.confirm("p-9", of("local:a", "local:r"));
-        });
+        })
+        .unwrap();
         assert!(Ledger::load(d.path()).visible("p-9", "local:r"));
         Ledger::update(d.path(), |l| {
             l.runs.remove("p-9");
-        });
+        })
+        .unwrap();
         assert!(Ledger::load(d.path()).runs.is_empty());
         // This computer's word stays the same, and differs from another's.
-        let me = Ledger::submitter(d.path(), "local:r");
-        assert_eq!(me, Ledger::submitter(d.path(), "local:r"));
+        let me = Ledger::submitter(d.path(), "local:r").unwrap();
+        assert_eq!(me, Ledger::submitter(d.path(), "local:r").unwrap());
         let other = tempfile::tempdir().unwrap();
-        assert_ne!(me, Ledger::submitter(other.path(), "local:r"));
+        assert_ne!(me, Ledger::submitter(other.path(), "local:r").unwrap());
+    }
+
+    #[test]
+    fn a_ledger_that_does_not_read_is_never_written_over() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Ledger::path(d.path());
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, b"{\"runs\": {\"p-1\"").unwrap();
+        let _ = Ledger::update(d.path(), |l| l.confirm("p-9", of("local:a", "local:r")));
+        let _ = Ledger::submitter(d.path(), "local:r");
+        assert_eq!(std::fs::read(&p).unwrap(), b"{\"runs\": {\"p-1\"");
     }
 }

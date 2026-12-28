@@ -691,6 +691,37 @@ impl Drop for DaemonHandle {
     }
 }
 
+/// Clears the way for a daemon's socket at `path`: a socket nothing listens
+/// on is removed. Anything else there stays, and is an error.
+#[cfg(unix)]
+async fn remove_dead_socket(path: &std::path::Path) -> Result<()> {
+    use std::io::ErrorKind;
+    if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        return Ok(());
+    }
+    if !crate::is_socket_file(path) {
+        return Err(Error::InvalidArgument(format!(
+            "{} is not a socket; move it away or use another socket path",
+            path.display()
+        )));
+    }
+    match tokio::net::UnixStream::connect(path).await {
+        // `WouldBlock` on a non-blocking Unix connect indicates a full
+        // listen backlog on a live (possibly stopped) listener, never a
+        // stale socket file.
+        Err(e) if e.kind() != ErrorKind::WouldBlock => match e.kind() {
+            ErrorKind::NotFound => Ok(()),
+            ErrorKind::ConnectionRefused => Ok(std::fs::remove_file(path)?),
+            // Out of files, not allowed: says nothing about who listens.
+            _ => Err(e.into()),
+        },
+        _ => Err(Error::InvalidArgument(format!(
+            "a daemon is already listening on {}",
+            path.display()
+        ))),
+    }
+}
+
 /// Starts the daemon listeners and returns once they accept connections.
 pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandle> {
     cua_spacesd_client::transport::ensure_crypto_provider();
@@ -919,6 +950,12 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
 
     let mut loopback_url = None;
     if let Some(addr) = config.loopback {
+        if config.token.is_empty() {
+            return Err(Error::InvalidArgument(
+                "the loopback listener needs a token: every user of this computer reaches it"
+                    .into(),
+            ));
+        }
         if !addr.ip().is_loopback() {
             return Err(Error::InvalidArgument(format!(
                 "refusing to listen on non-loopback address {addr}"
@@ -940,26 +977,19 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
     #[cfg(unix)]
     if let Some(path) = &config.socket_path {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
         }
-        if path.exists() {
-            // `WouldBlock` on a non-blocking Unix connect indicates a full
-            // listen backlog on a live (possibly stopped) listener, never a
-            // stale socket file.
-            let busy = match tokio::net::UnixStream::connect(path).await {
-                Ok(_) => true,
-                Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
-            };
-            if busy {
-                return Err(Error::InvalidArgument(format!(
-                    "a daemon is already listening on {}",
-                    path.display()
-                )));
-            }
-            std::fs::remove_file(path)?;
-        }
-        let listener = tokio::net::UnixListener::bind(path)?;
+        remove_dead_socket(path).await?;
+        // Its owner's alone before it accepts anything: a bound socket
+        // refuses every connection until it listens.
+        let socket = tokio::net::UnixSocket::new_stream()?;
+        socket.bind(path)?;
         crate::restrict_permissions(path)?;
+        let listener = socket.listen(1024)?;
         socket_id = crate::file_id(path);
         shared.info.lock().unwrap().socket_path = path.display().to_string();
         socket_path = Some(path.clone());
@@ -1277,6 +1307,11 @@ impl Accept for tokio::net::UnixListener {
     }
 }
 
+/// How long the daemon waits after an accept that failed (out of file
+/// descriptors, say): the connection still waits, so trying again at once
+/// fails again at once.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
 async fn accept_loop<L: Accept>(listener: L, app: BoxedApp, mut shutdown: watch::Receiver<bool>) {
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
@@ -1288,7 +1323,16 @@ async fn accept_loop<L: Accept>(listener: L, app: BoxedApp, mut shutdown: watch:
         tokio::select! {
             _ = shutdown.changed() => break,
             accepted = listener.accept_io() => {
-                let Ok(stream) = accepted else { continue };
+                let stream = match accepted {
+                    Ok(stream) => stream,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not accept a connection");
+                        tokio::select! {
+                            _ = shutdown.changed() => break,
+                            _ = tokio::time::sleep(ACCEPT_RETRY) => continue,
+                        }
+                    }
+                };
                 let svc = TowerToHyperService::new(app.clone());
                 conns.spawn(async move {
                     let mut builder = Builder::new(TokioExecutor::new());
@@ -2364,6 +2408,47 @@ impl Shared {
             inflight: Default::default(),
             last_activity: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+}
+
+#[cfg(all(test, feature = "spaces"))]
+mod accept_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A listener of a process out of file descriptors.
+    struct Full(Arc<AtomicUsize>);
+
+    impl Accept for Full {
+        type Io = tokio::io::DuplexStream;
+        async fn accept_io(&self) -> std::io::Result<Self::Io> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Err(std::io::Error::other("too many open files"))
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accept_that_keeps_failing_does_not_spin() {
+        let home = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(crate::RuntimeConfig {
+            state_dir: Some(home.path().join("sandboxes")),
+            spaces_home: Some(home.path().to_path_buf()),
+            ..Default::default()
+        })
+        .unwrap();
+        let shared = Shared::for_tests(runtime);
+        let tries = Arc::new(AtomicUsize::new(0));
+        let (stop, rx) = watch::channel(false);
+        let task = tokio::spawn(accept_loop(Full(tries.clone()), app(shared, false), rx));
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let tries = tries.load(Ordering::SeqCst);
+        assert!((1..=5).contains(&tries), "{tries} tries in 350 ms");
     }
 }
 

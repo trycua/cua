@@ -87,6 +87,9 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --bind-address)
+            if [[ $# -lt 2 ]]; then
+                log_error_exit "--bind-address requires an IP address argument"
+            fi
             bind_address="$2"
             shift 2
             ;;
@@ -165,6 +168,95 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+is_valid_ipv4() {
+    local ip="$1"
+    local re='^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$'
+    [[ "$ip" != *$'\n'* && "$ip" =~ $re ]] || return 1
+    local IFS='.'
+    local -a octets
+    read -r -a octets <<< "$ip"
+    (( ${#octets[@]} == 4 && 10#${octets[0]} <= 255 && 10#${octets[1]} <= 255 && 10#${octets[2]} <= 255 && 10#${octets[3]} <= 255 ))
+}
+
+is_valid_ipv6() {
+    local ip="$1"
+    local allowed='^[0-9A-Fa-f:.]+$'
+    [[ -n "$ip" && "$ip" != *$'\n'* && "$ip" == *:* && "$ip" =~ $allowed ]] || return 1
+    [[ "$ip" != *:::* ]] || return 1
+    if [[ "$ip" == :* && "$ip" != ::* ]]; then
+        return 1
+    fi
+    if [[ "$ip" == *: && "$ip" != *:: ]]; then
+        return 1
+    fi
+
+    local without_cc="${ip#*::}"
+    local has_cc=0
+    local left="$ip"
+    local right=""
+    if [[ "$without_cc" != "$ip" ]]; then
+        [[ "$without_cc" != *::* ]] || return 1
+        has_cc=1
+        left="${ip%%::*}"
+        right="$without_cc"
+    fi
+
+    local hex_re='^[0-9A-Fa-f]{1,4}$'
+    local count=0
+    local side_idx side is_last_side i part
+    for side_idx in 0 1; do
+        if (( side_idx == 0 )); then
+            side="$left"
+            is_last_side=$(( has_cc == 0 ))
+        else
+            side="$right"
+            is_last_side=1
+        fi
+        [[ -z "$side" ]] && continue
+        local IFS=':'
+        local -a parts
+        read -r -a parts <<< "$side"
+        for (( i = 0; i < ${#parts[@]}; i++ )); do
+            part="${parts[$i]}"
+            if [[ "$part" == *.* ]]; then
+                if (( ! is_last_side || i != ${#parts[@]} - 1 )); then
+                    return 1
+                fi
+                is_valid_ipv4 "$part" || return 1
+                count=$(( count + 2 ))
+            else
+                [[ "$part" =~ $hex_re ]] || return 1
+                count=$(( count + 1 ))
+            fi
+        done
+    done
+
+    if (( has_cc )); then
+        (( count < 8 ))
+    else
+        (( count == 8 ))
+    fi
+}
+
+if [[ -z "$bind_address" ]]; then
+    log_error_exit "--bind-address cannot be empty; pass an IPv4 or IPv6 address (default: 127.0.0.1)"
+elif is_valid_ipv4 "$bind_address"; then
+    bind_host="$bind_address"
+    bind_is_loopback=false
+    if [[ "$bind_address" == 127.* ]]; then
+        bind_is_loopback=true
+    fi
+elif is_valid_ipv6 "$bind_address"; then
+    bind_host="[${bind_address}]"
+    bind_is_loopback=false
+    ipv6_loopback_re='^[0:]*:0*1$'
+    if [[ "$bind_address" =~ $ipv6_loopback_re ]]; then
+        bind_is_loopback=true
+    fi
+else
+    log_error_exit "--bind-address must be a valid IPv4 or IPv6 address, got: $bind_address"
+fi
 
 # Keys given as options win as a set; otherwise they come from the environment
 if [[ -n "$openai_api_key" || -n "$azure_api_key" || -n "$azure_endpoint" ]]; then
@@ -250,9 +342,13 @@ invoke_docker_container() {
     # Ensure the container is removed after it exits
     docker_args+=(--rm)
 
+    if [ "$bind_is_loopback" != true ]; then
+        echo "Warning: publishing the VM desktop and RDP on ${bind_address}. They have no password; anyone who can reach this address controls the VM."
+    fi
+
     # Map ports from the container to the host
-    docker_args+=(-p "${bind_address}:${browser_port}:8006")
-    docker_args+=(-p "${bind_address}:${rdp_port}:3389")
+    docker_args+=(-p "${bind_host}:${browser_port}:8006")
+    docker_args+=(-p "${bind_host}:${rdp_port}:3389")
 
     # Set the container name
     docker_args+=(--name "$container_name")

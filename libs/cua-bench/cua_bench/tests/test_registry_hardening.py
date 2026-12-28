@@ -109,6 +109,11 @@ def test_commit_must_be_a_full_hash(make, commit, no_git, tmp_path):
         ".",
         "./",
         "-x",
+        "./--stdin",
+        "./--cone",
+        "./-x",
+        "a/-x",
+        ".//-x",
         "a\\..\\b",
         "C:/x",
         ".git/hooks",
@@ -122,10 +127,9 @@ def test_path_must_stay_inside(make, path, no_git, tmp_path):
 
 
 @pytest.mark.parametrize("name", ["..", ".", ""])
-def test_task_name_cannot_be_a_dot_path(name, upstream, tmp_path):
-    commit = upstream({"t/main.py": "x"})
+def test_task_name_cannot_be_a_dot_path(name, no_git, tmp_path):
     with pytest.raises(RegistryError, match="invalid name"):
-        registry.materialize(_harbor(name=name, git_commit_id=commit), root=tmp_path / "cache")
+        registry.materialize(_harbor(name=name), root=tmp_path / "cache")
 
 
 @pytest.mark.parametrize("make", [_entry, _harbor])
@@ -141,6 +145,47 @@ def test_task_that_is_an_escaping_symlink_is_rejected(upstream, tmp_path):
     commit = upstream({"set/ok/main.py": "x"}, {"set/evil": "../../../../.."})
     with pytest.raises(RegistryError, match="outside the dataset checkout"):
         registry.materialize(_entry(path="set", git_commit_id=commit), root=tmp_path / "cache")
+
+
+@pytest.mark.parametrize("is_dir", [False, True], ids=["file", "dir"])
+def test_nested_symlink_escaping_checkout_is_rejected(is_dir, upstream, tmp_path):
+    outside = tmp_path / "outside"
+    if is_dir:
+        outside.mkdir()
+    else:
+        outside.write_text("secret")
+    commit = upstream({"set/ok/keep.py": "x"}, {"set/ok/main.py": str(outside)})
+    with pytest.raises(RegistryError, match="outside the dataset checkout"):
+        registry.materialize(_entry(path="set", git_commit_id=commit), root=tmp_path / "cache")
+
+
+def test_harbor_inner_symlink_escaping_checkout_is_rejected(upstream, tmp_path):
+    outside = tmp_path / "outside"
+    outside.write_text("secret")
+    commit = upstream({"t/keep.txt": "x"}, {"t/task.toml": str(outside)})
+    with pytest.raises(RegistryError, match="outside the dataset checkout"):
+        registry.materialize(_harbor(path="t", git_commit_id=commit), root=tmp_path / "cache")
+
+
+@pytest.mark.parametrize(
+    ("make", "path", "link", "target"),
+    [
+        (_entry, "set", "set/gitlink", "../.git"),
+        (_entry, "set", "set/ok/gitcfg", "../../.git/config"),
+        (_harbor, "t", "t/gitlink", "../.git"),
+        (_harbor, "t", "t/sub/gitcfg", "../../.git/config"),
+    ],
+)
+def test_symlink_into_git_metadata_is_rejected(make, path, link, target, upstream, tmp_path):
+    commit = upstream({f"{path}/keep.txt": "x"}, {link: target})
+    with pytest.raises(RegistryError, match=r"\.git"):
+        registry.materialize(make(path=path, git_commit_id=commit), root=tmp_path / "cache")
+
+
+def test_harbor_task_path_must_be_a_directory(upstream, tmp_path):
+    commit = upstream({"t": "not a directory"})
+    with pytest.raises(RegistryError, match="is not in"):
+        registry.materialize(_harbor(path="t", git_commit_id=commit), root=tmp_path / "cache")
 
 
 @pytest.mark.parametrize("make", [_entry, _harbor])
@@ -171,16 +216,64 @@ def test_cache_key_covers_url_commit_and_path():
 
 
 def test_served_commit_must_be_the_pinned_one(monkeypatch, tmp_path):
-    monkeypatch.setattr(registry, "_git", lambda args, cwd=None: "f" * 40)
+    calls = []
+
+    def fake_git(args, cwd=None):
+        calls.append(args)
+        return "f" * 40
+
+    monkeypatch.setattr(registry, "_git", fake_git)
     with pytest.raises(RegistryError, match="for the pinned commit"):
         registry.fetch_pinned(URL, COMMIT, ["t"], tmp_path / "repo")
     assert not (tmp_path / "repo").exists()
+    assert not any("checkout" in call for call in calls)
+
+
+def test_fetch_pinned_passes_option_terminator_to_git(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_git(args, cwd=None):
+        calls.append(args)
+        return COMMIT if args[0] == "rev-parse" else ""
+
+    monkeypatch.setattr(registry, "_git", fake_git)
+    registry.fetch_pinned(URL, COMMIT, ["datasets/mini"], tmp_path / "repo")
+    assert ["remote", "add", "--", "origin", URL] in calls
+    assert ["sparse-checkout", "set", "--no-cone", "--", "datasets/mini"] in calls
+    assert calls.index(["rev-parse", "FETCH_HEAD"]) < next(
+        i for i, call in enumerate(calls) if "checkout" in call
+    )
+
+
+def test_git_isolates_config_and_disables_prompts(monkeypatch):
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"] = cmd
+        seen["env"] = kwargs["env"]
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert registry._git(["status"]) == "ok"
+    assert seen["cmd"][:7] == [
+        "git",
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]
+    assert seen["cmd"][7:] == ["status"]
+    assert seen["env"]["GIT_ALLOW_PROTOCOL"] == "https"
+    assert seen["env"]["GIT_TERMINAL_PROMPT"] == "0"
 
 
 def test_git_refuses_other_transports(tmp_path):
     """Also after a redirect or an insteadOf rewrite in the user's git config."""
-    with pytest.raises(RegistryError, match="not allowed"):
-        registry._git(["ls-remote", tmp_path.as_uri()])
+    for target in (tmp_path.as_uri(), "ssh://example.test/repo.git"):
+        with pytest.raises(RegistryError, match="not allowed"):
+            registry._git(["ls-remote", target])
 
 
 @pytest.mark.parametrize(

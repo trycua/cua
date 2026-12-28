@@ -48,9 +48,16 @@ from typing import Any, Optional
 
 BUNDLED_INDEX = Path(__file__).resolve().parent / "registry.json"
 GIT_TIMEOUT_S = 300
-#: Transports git may use, redirects included. ssh is here only for a user's own
-#: ``url.<base>.insteadOf`` rewrite; index URLs are https (:func:`_https_url`).
-GIT_PROTOCOLS = "https:ssh"
+#: Transports git may use, redirects and ``insteadOf`` rewrites included.
+GIT_PROTOCOLS = "https"
+_GIT_SAFE_CONFIG = (
+    "-c",
+    "submodule.recurse=false",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+)
 
 
 class RegistryError(RuntimeError):
@@ -203,12 +210,16 @@ def find_entry(ref: str, entries: list[DatasetEntry]) -> Optional[DatasetEntry]:
 def _git(args: list[str], cwd: Optional[Path] = None) -> str:
     try:
         out = subprocess.run(
-            ["git", *args],
+            ["git", *_GIT_SAFE_CONFIG, *args],
             cwd=cwd,
             capture_output=True,
             text=True,
             timeout=GIT_TIMEOUT_S,
-            env={**os.environ, "GIT_ALLOW_PROTOCOL": GIT_PROTOCOLS},
+            env={
+                **os.environ,
+                "GIT_ALLOW_PROTOCOL": GIT_PROTOCOLS,
+                "GIT_TERMINAL_PROMPT": "0",
+            },
         )
     except FileNotFoundError as error:
         raise RegistryError("git is not installed") from error
@@ -234,7 +245,7 @@ def _repo_path(path: Any) -> str:
         not parts
         or text.startswith(("/", "-"))
         or re.search(r"[\x00-\x1f\x7f\\:]", text)
-        or any(part == ".." or part.lower() == ".git" for part in parts)
+        or any(part == ".." or part.lower() == ".git" or part.startswith("-") for part in parts)
     ):
         raise RegistryError(f"path must stay inside the repository, got {text!r}")
     return "/".join(parts)
@@ -245,7 +256,18 @@ def _inside(repo: Path, path: Path) -> Path:
     root, target = repo.resolve(), path.resolve()
     if target == root or not target.is_relative_to(root):
         raise RegistryError(f"{path.name} resolves outside the dataset checkout")
+    if any(part.lower() == ".git" for part in target.relative_to(root).parts):
+        raise RegistryError(f"{path.name} resolves into .git")
     return path
+
+
+def _validate_tree(repo: Path, tree: Path) -> None:
+    """Ensure ``tree`` and every directory or file inside it stay inside ``repo``."""
+    _inside(repo, tree)
+    for dirpath, dirnames, filenames in os.walk(tree, followlinks=False):
+        parent = Path(dirpath)
+        for name in (*dirnames, *filenames):
+            _inside(repo, parent / name)
 
 
 def fetch_pinned(git_url: str, commit: str, paths: list[str], dest: Path) -> Path:
@@ -260,9 +282,12 @@ def fetch_pinned(git_url: str, commit: str, paths: list[str], dest: Path) -> Pat
     tmp.mkdir(parents=True)
     try:
         _git(["init", "-q"], tmp)
-        _git(["remote", "add", "origin", git_url], tmp)
-        _git(["sparse-checkout", "set", "--no-cone", *paths], tmp)
+        _git(["remote", "add", "--", "origin", git_url], tmp)
+        _git(["sparse-checkout", "set", "--no-cone", "--", *paths], tmp)
         _git(["fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", commit], tmp)
+        fetched = _git(["rev-parse", "FETCH_HEAD"], tmp)
+        if fetched != commit:
+            raise RegistryError(f"{git_url} served {fetched} for the pinned commit {commit}")
         _git(["-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"], tmp)
         head = _git(["rev-parse", "HEAD"], tmp)
         if head != commit:
@@ -290,7 +315,9 @@ def _cache_key(ref: str, tasks: list[TaskRef]) -> str:
     return f"{_safe(ref)}-{digest[:20]}"
 
 
-def _validated(task: TaskRef) -> TaskRef:
+def _validated(task: TaskRef, *, require_name: bool = False) -> TaskRef:
+    if require_name or task.name:
+        _safe(task.name)
     return TaskRef(
         name=task.name,
         git_url=_https_url(task.git_url, "git_url"),
@@ -311,19 +338,17 @@ def materialize(entry: DatasetEntry, root: Optional[Path] = None) -> Path:
         else list(entry.tasks)
     )
     try:
-        pins = [_validated(pin) for pin in pins]
+        pins = [_validated(pin, require_name=not entry.path) for pin in pins]
     except RegistryError as error:
         raise RegistryError(f"{entry.ref}: {error}") from error
     base = (root or cache_root()) / _cache_key(entry.ref, pins)
     if entry.path:
         pin = pins[0]
         repo = fetch_pinned(pin.git_url, pin.git_commit_id, [pin.path], base / "repo")
-        dataset = repo / pin.path
+        dataset = _inside(repo, repo / pin.path)
         if not dataset.is_dir():
             raise RegistryError(f"{entry.ref}: {pin.path} is not in {pin.git_url}")
-        _inside(repo, dataset)
-        for child in dataset.iterdir():
-            _inside(repo, child)
+        _validate_tree(repo, dataset)
         return dataset
     groups: dict[tuple[str, str], list[TaskRef]] = {}
     for task in pins:
@@ -334,6 +359,9 @@ def materialize(entry: DatasetEntry, root: Optional[Path] = None) -> Path:
         repo = fetch_pinned(url, commit, [t.path for t in tasks], base / f"repo{index}")
         for task in tasks:
             target = _inside(repo, repo / task.path)
+            if not target.is_dir():
+                raise RegistryError(f"{entry.ref}: {task.path} is not in {url}")
+            _validate_tree(repo, target)
             link = tasks_dir / _safe(task.name)
             if not link.exists():
                 if link.is_symlink():

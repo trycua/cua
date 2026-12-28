@@ -88,7 +88,8 @@ class _TraceHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Vary", "Origin")
         origin = self.server.viewer_origin
-        if origin and self.headers.get("Origin") == origin:
+        origins = self.headers.get_all("Origin") or []
+        if status != 403 and origin and origins == [origin]:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Authorization")
@@ -99,8 +100,10 @@ class _TraceHandler(BaseHTTPRequestHandler):
         hosts = self.headers.get_all("Host") or []
         if len(hosts) != 1 or not self.server.is_local_host(hosts[0]):
             return False
-        origin = self.headers.get("Origin")
-        return origin is None or origin == self.server.viewer_origin
+        origins = self.headers.get_all("Origin") or []
+        if len(origins) > 1:
+            return False
+        return not origins or origins[0] == self.server.viewer_origin
 
     def _has_token(self, query: str) -> bool:
         scheme, _, bearer = (self.headers.get("Authorization") or "").partition(" ")
@@ -528,9 +531,14 @@ def cmd_traj(args) -> int:
         for task_name, session_dir in sessions:
             zip_name = f"{task_name}__{session_dir.name}.zip"
             zip_path = tmp_dir / zip_name
+            session_root = session_dir.resolve()
             with _zipfile.ZipFile(zip_path, "w", _zipfile.ZIP_DEFLATED) as zf:
                 for child in sorted(session_dir.rglob("*")):
-                    if child.is_file():
+                    if (
+                        not child.is_symlink()
+                        and child.is_file()
+                        and child.resolve().is_relative_to(session_root)
+                    ):
                         zf.write(child, child.relative_to(session_dir))
             zip_entries.append((task_name, session_dir.name, zip_name))
 

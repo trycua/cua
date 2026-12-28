@@ -133,6 +133,7 @@ def run_script(tmp_path):
     stub.chmod(0o755)
 
     def run(*args, script="run.sh", env=None, config=None):
+        record.unlink(missing_ok=True)
         if config is not None:
             (root / "config.json").write_text(json.dumps(config))
         out = subprocess.run(
@@ -143,7 +144,11 @@ def run_script(tmp_path):
             text=True,
             stdin=subprocess.DEVNULL,
         )
-        calls = [json.loads(line) for line in record.read_text().splitlines()]
+        calls = (
+            [json.loads(line) for line in record.read_text().splitlines()]
+            if record.exists()
+            else []
+        )
         launched = [c for c in calls if c[0][0] in ("run", "exec")]
         return out, *(launched[-1] if launched else (None, None))
 
@@ -155,6 +160,7 @@ def test_run_sh_defaults(run_script):
     out, argv, _ = run_script("--prepare-image", "true", env={"OPENAI_API_KEY": SECRET})
     assert out.returncode == 0, out.stderr
     assert _values(argv, "-p") == ["127.0.0.1:8006:8006", "127.0.0.1:3390:3389"]
+    assert "Warning" not in out.stdout + out.stderr
     mounts = {m.rsplit("/.:", 1)[1] for m in _values(argv, "-v")}
     assert mounts == {"/storage", "/shared:ro", "/client"}
     assert all("in fra/src/" in m for m in _values(argv, "-v"))
@@ -201,11 +207,68 @@ def test_run_sh_does_not_evaluate_values(run_script, tmp_path):
 
 @needs_bash
 def test_run_sh_bind_address_and_interactive(run_script):
-    _, argv, _ = run_script(
+    out, argv, _ = run_script(
         *("--bind-address", "0.0.0.0", "--interactive", "true"), env={"OPENAI_API_KEY": "k"}
     )
+    assert out.returncode == 0, out.stderr
     assert _values(argv, "-p") == ["0.0.0.0:8006:8006", "0.0.0.0:3390:3389"]
+    assert "no password" in out.stdout
     assert argv[-1] == IMAGE
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "address",
+    [
+        "",
+        "   ",
+        "localhost",
+        "not-an-ip",
+        "256.0.0.1",
+        "01.02.03.04",
+        "127.0.0",
+        "127.0.0.1.",
+        "0.0.0.0:80 --privileged",
+        "[::1]",
+        "1::2::3",
+        ":::1",
+        ":1",
+        "1:",
+        "1:2:3:4:5:6:7::8",
+        "fe80::1%eth0",
+        "127.0.0.1\n",
+    ],
+)
+def test_run_sh_rejects_empty_and_invalid_bind_address(run_script, address):
+    out, argv, _ = run_script("--bind-address", address, env={"OPENAI_API_KEY": "k"})
+    assert out.returncode != 0 and argv is None
+
+
+@needs_bash
+def test_run_sh_rejects_missing_bind_address_value(run_script):
+    out, argv, _ = run_script("--bind-address", env={"OPENAI_API_KEY": "k"})
+    assert out.returncode != 0 and argv is None
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    ("address", "is_loopback"),
+    [
+        ("::1", True),
+        ("0:0:0:0:0:0:0:1", True),
+        ("2001:db8::1", False),
+        ("::", False),
+    ],
+)
+def test_run_sh_brackets_ipv6_bind_address(run_script, address, is_loopback):
+    out, argv, _ = run_script("--bind-address", address, env={"OPENAI_API_KEY": "k"})
+    assert out.returncode == 0, out.stderr
+    assert _values(argv, "-p") == [f"[{address}]:8006:8006", f"[{address}]:3390:3389"]
+    combined = out.stdout + out.stderr
+    if is_loopback:
+        assert "Warning" not in combined
+    else:
+        assert "Warning" in combined and "no password" in combined
 
 
 @needs_bash
@@ -244,3 +307,6 @@ def test_guest_does_not_log_to_the_read_only_share():
     text = (CLI_PATH.parent / "infra/vm/setup/install.bat").read_text()
     log = next(line for line in text.splitlines() if line.startswith("SET LogFile="))
     assert "ScriptFolder" not in log and "host.lan" not in log
+    psm1 = (CLI_PATH.parent / "infra/vm/setup/setup-tools.psm1").read_text()
+    assert r"Out-File 'C:\Users\Public\$($TaskName)_Log.txt'" in psm1
+    assert "Out-File $($TaskName)_Log.txt" not in psm1

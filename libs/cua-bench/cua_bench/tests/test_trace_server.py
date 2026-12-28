@@ -109,6 +109,34 @@ def test_other_origins_are_rejected(server, origin, method):
     assert headers["Access-Control-Allow-Origin"] is None
 
 
+@pytest.mark.parametrize(
+    "origins",
+    [(VIEWER, "https://evil.test"), ("https://evil.test", VIEWER), (VIEWER, VIEWER)],
+)
+@pytest.mark.parametrize("method", ["GET", "OPTIONS"])
+def test_two_origin_headers_are_rejected(server, origins, method):
+    status, headers, body = _request(
+        server, _target(server), method=method, headers=[("Origin", o) for o in origins]
+    )
+    assert status == 403 and b"recording" not in body
+    assert headers["Access-Control-Allow-Origin"] is None
+
+
+@pytest.mark.parametrize("method", ["GET", "OPTIONS"])
+def test_forbidden_response_suppresses_cors_headers(server, method):
+    status, headers, body = _request(
+        server,
+        _target(server),
+        method=method,
+        host=f"evil.test:{server.port}",
+        headers=[("Origin", VIEWER)],
+    )
+    assert status == 403 and b"recording" not in body
+    assert headers["Access-Control-Allow-Origin"] is None
+    assert headers["Access-Control-Allow-Methods"] is None
+    assert headers["Access-Control-Allow-Headers"] is None
+
+
 def test_preflight_from_the_viewer(server):
     status, headers, _ = _request(
         server, "/a%20b.zip", method="OPTIONS", headers=[("Origin", VIEWER)]
@@ -186,3 +214,35 @@ def test_traj_index_links_work_when_the_port_is_taken(monkeypatch, tmp_path, cap
         _run_traj(monkeypatch, tmp_path, capsys, ["s1", "s2"], port=taken.port)
     finally:
         taken.server_close()
+
+
+def test_traj_skips_symlinks_when_zipping(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    secret = outside / "secret.txt"
+    secret.write_text("top-secret")
+    session = tmp_path / "cua-bench/runs/run1/task_v0/task_0_agent_logs/trajectories/s1"
+    session.mkdir(parents=True)
+    (session / "log.txt").write_text("ok")
+    (session / "leak.txt").symlink_to(secret)
+    (session / "dir_link").symlink_to(outside, target_is_directory=True)
+    opened = []
+    monkeypatch.setattr(trace.webbrowser, "open", opened.append)
+    seen = {}
+
+    def while_serving(*args):
+        zipped = urllib.parse.parse_qs(urllib.parse.urlsplit(opened[0]).query)["zip"][0]
+        parts = urllib.parse.urlsplit(zipped)
+        conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+        conn.request("GET", f"{parts.path}?{parts.query}", headers={"Origin": VIEWER})
+        reply = conn.getresponse()
+        seen["status"], seen["body"] = reply.status, reply.read()
+        conn.close()
+        return ""
+
+    monkeypatch.setattr("builtins.input", while_serving)
+    assert trace.cmd_traj(SimpleNamespace(identifier="run1", port=0)) == 0
+    assert seen["status"] == 200
+    with zipfile.ZipFile(io.BytesIO(seen["body"])) as zf:
+        assert zf.namelist() == ["log.txt"]

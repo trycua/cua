@@ -494,9 +494,10 @@ impl Settings {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(err)?;
         }
-        let tmp = self.path.with_extension("toml.tmp");
-        std::fs::write(&tmp, self.doc.to_string()).map_err(err)?;
-        std::fs::rename(&tmp, &self.path).map_err(err)
+        // Every process that loads the settings may write them (the legacy
+        // names), so each writer needs a temporary file of its own.
+        crate::state::write_private(&self.path, self.doc.to_string().as_bytes())
+            .map_err(|e| SettingsError(format!("{}: {e}", self.path.display())))
     }
 
     fn parsed<T>(
@@ -864,6 +865,26 @@ mod tests {
         let list = s.list();
         assert_eq!(list.len(), KEYS.len());
         assert!(list.iter().all(|e| e.source == Source::Default));
+    }
+
+    /// Two commands (or a command and the daemon) saving at once: each save
+    /// succeeds, and no reader sees half a file.
+    #[test]
+    fn concurrent_saves_do_not_break_each_other() {
+        let d = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for on in ["local", "aws", "gcp", "modal"] {
+                let dir = d.path();
+                s.spawn(move || {
+                    for _ in 0..25 {
+                        settings(dir, &[])
+                            .set(key("default.on").unwrap(), on)
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
     }
 
     /// The repo cache is on by default with an automatic size; the words and

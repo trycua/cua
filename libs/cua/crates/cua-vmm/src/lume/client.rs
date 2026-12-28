@@ -244,20 +244,38 @@ pub fn pull_registry(reference: &str) -> Result<String> {
         .to_string())
 }
 
-/// The one HTTP client every [`LumeClient`] uses. Building a client reads
-/// the operating system's root store (expensive on macOS), and the resource
-/// sampler makes a `LumeClient` on every tick (F53).
-fn shared_http() -> reqwest::Client {
-    static HTTP: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    HTTP.get_or_init(|| {
+/// How long `lume serve` may take to answer a request that sets no time of
+/// its own (it answers those from memory): one that hangs must not hang cua.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Whether `base` is a server on this computer.
+fn is_loopback(base: &str) -> bool {
+    reqwest::Url::parse(base)
+        .ok()
+        .and_then(|u| Some(matches!(u.host_str()?, "localhost" | "127.0.0.1" | "[::1]")))
+        .unwrap_or(false)
+}
+
+/// The HTTP client every [`LumeClient`] of a server at `base` uses. Building
+/// a client reads the operating system's root store (expensive on macOS), and
+/// the resource sampler makes a `LumeClient` on every tick (F53).
+///
+/// A server on this computer is reached directly: through `HTTP_PROXY` the
+/// proxy would get its API token, and could not reach it anyway.
+fn shared_http(base: &str) -> reqwest::Client {
+    static DIRECT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    static PROXIED: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let direct = is_loopback(base);
+    let http = if direct { &DIRECT } else { &PROXIED };
+    http.get_or_init(|| {
         // lume's HTTP server closes connections after each response
         // without saying so; reusing a pooled connection then fails with
         // "error sending request". One connection per request.
-        reqwest::Client::builder()
+        let http = reqwest::Client::builder()
             .pool_max_idle_per_host(0)
-            .connect_timeout(Duration::from_secs(3))
-            .build()
-            .expect("reqwest client")
+            .connect_timeout(Duration::from_secs(3));
+        let http = if direct { http.no_proxy() } else { http };
+        http.build().expect("reqwest client")
     })
     .clone()
 }
@@ -265,7 +283,6 @@ fn shared_http() -> reqwest::Client {
 /// Client for one `lume serve` instance.
 #[derive(Clone)]
 pub struct LumeClient {
-    http: reqwest::Client,
     /// Shared by every clone, so moving to another `lume serve`
     /// ([`Self::set_base`]) moves them all.
     base: std::sync::Arc<std::sync::RwLock<String>>,
@@ -286,8 +303,7 @@ fn api_token(base: &str, given: Option<&str>, dirs: &[std::path::PathBuf]) -> Op
     if let Some(token) = given.map(str::trim).filter(|t| !t.is_empty()) {
         return Some(token.to_string());
     }
-    let url = reqwest::Url::parse(base).ok()?;
-    if !matches!(url.host_str()?, "localhost" | "127.0.0.1" | "[::1]") {
+    if !is_loopback(base) {
         return None;
     }
     dirs.iter().find_map(|dir| {
@@ -317,7 +333,6 @@ impl LumeClient {
     /// A client that sends the API token of `channel`'s Lume.
     pub fn for_channel(base: impl Into<String>, channel: CuaChannel) -> Self {
         Self {
-            http: shared_http(),
             base: std::sync::Arc::new(std::sync::RwLock::new(
                 base.into().trim_end_matches('/').to_string(),
             )),
@@ -336,16 +351,16 @@ impl LumeClient {
             base.trim_end_matches('/').to_string();
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}{}", self.base(), path)
-    }
-
     /// A request to `path` carrying the API token. The token is read each
-    /// time: a `lume serve` started since may just have created it.
+    /// time: a `lume serve` started since may just have created it. It ends
+    /// after [`REQUEST_TIMEOUT`] unless the caller sets another time.
     fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
-        let request = self.http.request(method, self.url(path));
+        let base = self.base();
+        let request = shared_http(&base)
+            .request(method, format!("{base}{path}"))
+            .timeout(REQUEST_TIMEOUT);
         let given = std::env::var(API_TOKEN_VAR).ok();
-        match api_token(&self.base(), given.as_deref(), &self.token_dirs) {
+        match api_token(&base, given.as_deref(), &self.token_dirs) {
             Some(token) => request.bearer_auth(token),
             None => request,
         }
@@ -482,6 +497,8 @@ impl LumeClient {
         let r = self
             .request(Method::POST, "/lume/vms")
             .json(req)
+            // Lume makes the disk before it answers.
+            .timeout(Duration::from_secs(600))
             .send()
             .await
             .map_err(|e| self.net_err(e))?;
@@ -1061,6 +1078,31 @@ pub(crate) mod tests {
             }
         });
         (LumeClient::new(url), seen)
+    }
+
+    /// A `lume serve` that hangs: it takes the request and never answers.
+    /// Time is simulated: it moves on when everything here waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_hung_lume_serve_does_not_hang_its_callers() {
+        temp_home();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = LumeClient::new(format!("http://{}", l.local_addr().unwrap()));
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(c) = l.accept().await {
+                held.push(c);
+            }
+        });
+        let calls = async {
+            assert!(client.get("vm").await.is_err());
+            assert!(client.list().await.is_err());
+            assert!(client.host_status().await.is_err());
+            assert!(client.locations().await.is_err());
+            assert!(client.stop_for_delete("vm").await.is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(3600), calls)
+            .await
+            .expect("every call gives up by itself");
     }
 
     fn pulling(pct: f64, bytes: Option<(u64, u64)>) -> (u16, String) {

@@ -580,14 +580,11 @@ impl ContainerizationRuntime {
         let staged = dir.join("cua-spacesd");
         if !staged.is_file() {
             std::fs::create_dir_all(&dir)?;
-            let tmp = dir.join("cua-spacesd.partial");
-            std::fs::copy(binary, &tmp)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))?;
-            }
-            std::fs::rename(&tmp, &staged)?;
+            let from = binary.to_path_buf();
+            let to = staged.clone();
+            tokio::task::spawn_blocking(move || stage_binary(&from, &to))
+                .await
+                .map_err(|e| VmmError::other(e.to_string()))??;
         }
         // The image's own command, user and working directory: pulled, then
         // read back from the image store.
@@ -822,6 +819,25 @@ impl ContainerizationRuntime {
 /// Why a Space on Apple's Containerization starts only with No protection
 /// (the support table's words, [`crate::network::WHY_CONTAINERIZATION`]).
 pub const NO_PROTECTION_WHY: &str = crate::network::WHY_CONTAINERIZATION;
+
+/// Puts an executable copy of `binary` at `to`. Two creates may do it at once:
+/// each writes a file of its own, and `to` is always a whole one.
+fn stage_binary(binary: &Path, to: &Path) -> std::io::Result<()> {
+    let tmp = to.with_file_name(format!(".cua-spacesd.{}", crate::host::unique_suffix()));
+    let staged = (|| {
+        std::fs::copy(binary, &tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))?;
+        }
+        std::fs::rename(&tmp, to)
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    staged
+}
 
 /// What a person can do when `image` needs a registry sign-in: the reason
 /// the shared puller gave when it was asked first (the registry's own words),
@@ -1298,5 +1314,32 @@ impl GuestExec for ContainerizationExec {
             sink,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creates_at_once_each_stage_a_whole_binary() {
+        let d = tempfile::tempdir().unwrap();
+        let from = d.path().join("built");
+        let whole = vec![7u8; 1 << 20];
+        std::fs::write(&from, &whole).unwrap();
+        let dir = d.path().join("staged");
+        std::fs::create_dir(&dir).unwrap();
+        let to = dir.join("cua-spacesd");
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..25 {
+                        stage_binary(&from, &to).unwrap();
+                        assert!(std::fs::read(&to).unwrap() == whole);
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     }
 }

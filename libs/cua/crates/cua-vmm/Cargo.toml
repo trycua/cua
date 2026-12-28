@@ -95,7 +95,7 @@ windows-sys = { version = "0.61", features = ["Wdk_System_Threading", "Win32_Fou
 # Opt-in QEMU test: the SDK client checks the guest accepts the delivered token.
 cua-spacesd-client.workspace = true
 tempfile = "3"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 # Reads Local's `config.yaml` back with a real YAML parser (same version as cua-agent-setup).
 serde_yaml_ng = "0.10"
 # Property tests of the network model (fail closed, tree intersection).

@@ -445,6 +445,7 @@ pub fn no_window_async(cmd: &mut tokio::process::Command) -> &mut tokio::process
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Run a host command to completion and return stdout; errors carry stderr.
+/// A caller that gives up (a timeout, a cancelled create) ends the command.
 pub async fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<String> {
     let program = program.as_ref();
     let out = no_window_async(&mut tokio::process::Command::new(program))
@@ -452,6 +453,7 @@ pub async fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| {
@@ -683,6 +685,37 @@ pub fn pid_command(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_ends_with_the_caller_that_gave_up_on_it() {
+        let d = tempfile::tempdir().unwrap();
+        let pid_file = d.path().join("pid");
+        let script = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
+        let args = ["-c", script.as_str()];
+        let pid = async {
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|t| t.trim().parse::<u32>().ok())
+                {
+                    return pid;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        };
+        let pid = tokio::select! {
+            r = run("/bin/sh", &args) => panic!("ended by itself: {r:?}"),
+            pid = pid => pid,
+        };
+        for _ in 0..250 {
+            if !pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("the command outlived its caller");
+    }
 
     /// A write that cannot finish keeps the old contents and leaves no
     /// temporary file; one that can replaces them whole.

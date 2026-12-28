@@ -230,7 +230,8 @@ impl EgressVia {
             return Ok(Some(EgressVia::Socks5(w.to_string())));
         }
         Err(PolicyError(format!(
-            "exit {w:?}: internet, this-computer, space:<name> or socks5://host:port"
+            "exit {:?}: internet, this-computer, space:<name> or socks5://host:port",
+            without_login(w)
         )))
     }
 
@@ -272,9 +273,25 @@ pub struct Socks5Target {
     pub remote_dns: bool,
 }
 
+/// `url` as an error may show it: without the user and password in it.
+fn without_login(url: &str) -> String {
+    let Some((before, host)) = url.rsplit_once('@') else {
+        return url.to_string();
+    };
+    match before.split_once("://") {
+        Some((scheme, _)) => format!("{scheme}://***@{host}"),
+        None => format!("***@{host}"),
+    }
+}
+
 /// Parses `socks5://[user:pass@]host:port`.
 pub fn socks5_target(url: &str) -> Result<Socks5Target, PolicyError> {
-    let bad = || PolicyError(format!("{url:?}: socks5://[user:pass@]host:port"));
+    let bad = || {
+        PolicyError(format!(
+            "{:?}: socks5://[user:pass@]host:port",
+            without_login(url)
+        ))
+    };
     let (scheme, rest) = url.split_once("://").ok_or_else(bad)?;
     let remote_dns = match scheme.to_ascii_lowercase().as_str() {
         "socks5" => false,

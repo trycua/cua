@@ -338,9 +338,7 @@ pub fn write_rules(dir: &Path, r: &Rules) -> Result<()> {
 /// [`write_rules`] with rules by name ([`rules_named`]).
 pub fn write_rules_named(dir: &Path, r: &Rules, domains: &crate::egress::Domains) -> Result<()> {
     let path = dir.join(RULES_FILE);
-    let tmp = dir.join(format!("{RULES_FILE}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(&rules_named(r, domains))?)?;
-    std::fs::rename(&tmp, &path)
+    crate::host::write_atomic(&path, &serde_json::to_vec_pretty(&rules_named(r, domains))?)
         .map_err(|e| VmmError::other(format!("write the network rules {}: {e}", path.display())))?;
     // The gateway also looks for a change every quarter second; telling it
     // makes the new rules hold for the very next connection.
@@ -651,6 +649,25 @@ mod tests {
             serde_json::from_slice(&std::fs::read(dir.path().join(RULES_FILE)).unwrap()).unwrap();
         assert_eq!(v["rules"][0]["net"], "192.168.0.0/16");
         assert!(!dir.path().join(format!("{RULES_FILE}.tmp")).exists());
+    }
+
+    /// The daemon and a command change one VM's rules at once: both writes
+    /// succeed, and the gateway never reads half a file.
+    #[test]
+    fn rules_written_at_once_do_not_break_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        write_rules(dir.path(), &Rules::default()).unwrap();
+                        let read = std::fs::read(dir.path().join(RULES_FILE)).unwrap();
+                        serde_json::from_slice::<Value>(&read).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

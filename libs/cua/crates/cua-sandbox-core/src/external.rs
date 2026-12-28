@@ -84,6 +84,15 @@ pub const START_MARGIN: Duration = Duration::from_secs(60);
 
 /// How many stderr lines an error message carries.
 const STDERR_TAIL: usize = 20;
+/// The most a call may answer on stdout: a guest command's collected output
+/// ([`cua_vmm::exec::MAX_COLLECTED_OUTPUT`]) in base64, with room to spare.
+const MAX_ANSWER: usize = 128 << 20;
+/// How much of the end of a call's stderr is kept.
+const MAX_STDERR: usize = 64 << 10;
+/// How long a finished call's output may still arrive. Written before the
+/// exit, it is in the pipes already; what holds them open longer is a process
+/// the provider left running (`start` may leave the VM's own).
+const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
 /// The guest port cua-spacesd listens on unless a provider says otherwise.
 const DEFAULT_SPACESD_PORT: u16 = crate::ENV_PORT;
@@ -580,7 +589,7 @@ fn check_manifest(name: &str, m: Manifest) -> Result<(Manifest, Kind), String> {
 /// Runs `info` synchronously (discovery is synchronous: it backs the
 /// placement checks), with [`INFO_TIMEOUT`].
 fn info_blocking(path: &Path) -> Result<Manifest, String> {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::process::{Command, Stdio};
     let mut child = Command::new(path)
         .arg("info")
@@ -593,39 +602,29 @@ fn info_blocking(path: &Path) -> Result<Manifest, String> {
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(b"{}");
     }
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let out_reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        if let Some(o) = stdout.as_mut() {
-            let _ = o.read_to_end(&mut s);
-        }
-        s
-    });
-    let err_reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        if let Some(e) = stderr.as_mut() {
-            let _ = e.read_to_end(&mut s);
-        }
-        s
-    });
+    let out = PipeReader::spawn(child.stdout.take(), MAX_INFO);
+    let err = PipeReader::spawn(child.stderr.take(), MAX_INFO);
     let deadline = std::time::Instant::now() + INFO_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
             Ok(None) => {
+                let why = if out.overflowed() || err.overflowed() {
+                    format!("info answered more than {MAX_INFO} bytes")
+                } else if std::time::Instant::now() >= deadline {
+                    format!("info timed out after {}s", INFO_TIMEOUT.as_secs())
+                } else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("info timed out after {}s", INFO_TIMEOUT.as_secs()));
+                return Err(why);
             }
             Err(e) => return Err(format!("info: {e}")),
         }
     };
-    let out = out_reader.join().unwrap_or_default();
-    let err = err_reader.join().unwrap_or_default();
+    let (out, err) = (out.finish(), err.finish());
     let tail = stderr_tail(&String::from_utf8_lossy(&err));
     if !status.success() {
         let why = protocol_error(&out)
@@ -634,6 +633,73 @@ fn info_blocking(path: &Path) -> Result<Manifest, String> {
         return Err(with_tail(format!("info failed: {why}"), &tail));
     }
     serde_json::from_slice(&out).map_err(|e| with_tail(format!("info answered {e}"), &tail))
+}
+
+/// The most `info` may print on stdout, and on stderr.
+const MAX_INFO: usize = 4 << 20;
+
+/// Reads a child's pipe on a thread of its own, up to a limit. The thread ends
+/// with the pipe, which a process the child left running can hold open: it is
+/// never joined.
+struct PipeReader {
+    read: Arc<std::sync::Mutex<Vec<u8>>>,
+    limit: usize,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl PipeReader {
+    fn spawn(pipe: Option<impl std::io::Read + Send + 'static>, limit: usize) -> Self {
+        let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (end, ended) = std::sync::mpsc::channel();
+        let into = read.clone();
+        std::thread::spawn(move || {
+            // Dropped with the thread, which tells `finish`.
+            let _end = end;
+            let Some(mut pipe) = pipe else { return };
+            let mut buf = [0u8; 16 * 1024];
+            while let Ok(n) = pipe.read(&mut buf) {
+                let mut v = into.lock().unwrap_or_else(|e| e.into_inner());
+                if n == 0 || v.len() > limit {
+                    return;
+                }
+                v.extend_from_slice(&buf[..n]);
+            }
+        });
+        Self { read, limit, ended }
+    }
+
+    fn overflowed(&self) -> bool {
+        self.read.lock().unwrap_or_else(|e| e.into_inner()).len() > self.limit
+    }
+
+    /// What the ended child printed.
+    fn finish(self) -> Vec<u8> {
+        let _ = self.ended.recv_timeout(DRAIN_GRACE);
+        std::mem::take(&mut *self.read.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+/// Reads `pipe` to its end into `into`. Past `limit` bytes it fails, or, for a
+/// `tail`, forgets the oldest.
+async fn read_pipe(
+    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+    into: &mut Vec<u8>,
+    limit: usize,
+    tail: bool,
+) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut pipe) = pipe else { return Ok(()) };
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Ok(n @ 1..) = pipe.read(&mut buf).await {
+        into.extend_from_slice(&buf[..n]);
+        if into.len() > limit {
+            if !tail {
+                return Err(format!("its answer is too large (more than {limit} bytes)"));
+            }
+            into.drain(..into.len() - limit);
+        }
+    }
+    Ok(())
 }
 
 fn stderr_tail(s: &str) -> Vec<String> {
@@ -785,7 +851,7 @@ impl ExternalRuntime {
         timeout: Duration,
         instance: Option<&str>,
     ) -> RuntimeResult<Vec<u8>> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let name = self.name().to_string();
         // Never log the request: `start` may carry registry credentials.
         tracing::debug!(provider = %name, verb, "external runtime call");
@@ -802,8 +868,8 @@ impl ExternalRuntime {
             })?;
         let body = serde_json::to_vec(request).map_err(|e| RuntimeError::Other(e.to_string()))?;
         let mut stdin = child.stdin.take();
-        let mut stdout = child.stdout.take();
-        let mut stderr = child.stderr.take();
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
         let run = async {
             let write = async {
                 if let Some(mut s) = stdin.take() {
@@ -813,26 +879,36 @@ impl ExternalRuntime {
                     let _ = s.shutdown().await;
                 }
             };
-            let read_out = async {
-                let mut v = Vec::new();
-                if let Some(o) = stdout.as_mut() {
-                    let _ = o.read_to_end(&mut v).await;
-                }
-                v
+            let pipes = async {
+                let ((), out, err) = tokio::join!(
+                    write,
+                    read_pipe(stdout, &mut out, MAX_ANSWER, false),
+                    read_pipe(stderr, &mut err, MAX_STDERR, true),
+                );
+                out.and(err)
             };
-            let read_err = async {
-                let mut v = Vec::new();
-                if let Some(e) = stderr.as_mut() {
-                    let _ = e.read_to_end(&mut v).await;
+            tokio::pin!(pipes);
+            // The call ends with the provider, not with its pipes: a process
+            // it left running may hold those open for as long as it lives.
+            tokio::select! {
+                read = &mut pipes => {
+                    read?;
+                    Ok::<_, String>(child.wait().await)
                 }
-                v
-            };
-            let ((), out, err) = tokio::join!(write, read_out, read_err);
-            let status = child.wait().await;
-            (status, out, err)
+                status = child.wait() => {
+                    if let Ok(read) = tokio::time::timeout(DRAIN_GRACE, &mut pipes).await {
+                        read?;
+                    }
+                    Ok(status)
+                }
+            }
         };
-        let (status, out, err) = match tokio::time::timeout(timeout, run).await {
-            Ok(r) => r,
+        let status = match tokio::time::timeout(timeout, run).await {
+            Ok(Ok(status)) => status,
+            // The child is killed when `child` drops (kill_on_drop).
+            Ok(Err(e)) => {
+                return Err(RuntimeError::Other(format!("runtime {name}: {verb}: {e}")));
+            }
             Err(_) => {
                 // The child is killed when `child` drops (kill_on_drop).
                 return Err(RuntimeError::Other(format!(

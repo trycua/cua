@@ -3656,7 +3656,7 @@ fn create_body(
             runtime: Some(runtime),
             port_bindings: Some(bindings),
             nano_cpus: Some(i64::from(spec.cpus) * 1_000_000_000),
-            memory: Some((spec.memory_mb as i64) * 1024 * 1024),
+            memory: Some(memory_bytes(spec.memory_mb)),
             shm_size: Some(shm_size_bytes(spec.memory_mb)),
             extra_hosts: sidecar_hosts(spec),
             device_requests: gpu_requests(spec),
@@ -3769,9 +3769,17 @@ fn cap_nano_cpus(requested: i64, engine_cpus: i64) -> i64 {
     }
 }
 
+/// `mb` MiB in bytes, as Docker takes a limit. One too large to say is the
+/// largest there is: wrapped around it could be 0, which means no limit.
+fn memory_bytes(mb: u64) -> i64 {
+    i64::try_from(mb)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1 << 20)
+}
+
 pub fn shm_size_bytes(memory_mb: u64) -> i64 {
     const MIB: i64 = 1024 * 1024;
-    let half = (memory_mb as i64).saturating_mul(MIB) / 2;
+    let half = memory_bytes(memory_mb) / 2;
     half.clamp(64 * MIB, 2048 * MIB)
 }
 
@@ -4506,6 +4514,17 @@ mod tests {
         assert_eq!(cap_nano_cpus(4_000_000_000, 2), 2_000_000_000);
         assert_eq!(cap_nano_cpus(1_000_000_000, 2), 1_000_000_000);
         assert_eq!(cap_nano_cpus(4_000_000_000, 0), 4_000_000_000);
+    }
+
+    #[test]
+    fn a_memory_limit_never_wraps_into_no_limit() {
+        // 2^44 MiB is 2^64 bytes: 0 to Docker, which means unlimited.
+        let mut spec = StartSpec::new("s", ImageSource::oci("img"));
+        for mb in [1 << 44, u64::MAX] {
+            spec.memory_mb = mb;
+            let body = create_body("s", "img", &spec, HashMap::new(), "runc".into());
+            assert_eq!(body.host_config.unwrap().memory, Some(i64::MAX));
+        }
     }
 
     #[test]

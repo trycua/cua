@@ -3959,14 +3959,14 @@ impl Sandbox {
                 .mgr
                 .inner
                 .http
-                .request("GET", &ep.url_for(path), &ep.headers, None, per_try)
+                .get_status(&ep.url_for(path), &ep.headers, per_try)
                 .await;
             let passed = match (resp, want) {
                 // Through the provider's proxy a TCP probe means the port's
                 // server answers (the proxy's own errors are 5xx).
-                (Ok(r), None) => r.status < 500,
-                (Ok(r), Some(Some(s))) => r.status == s,
-                (Ok(r), Some(None)) => (200..300).contains(&r.status),
+                (Ok(got), None) => got < 500,
+                (Ok(got), Some(Some(s))) => got == s,
+                (Ok(got), Some(None)) => (200..300).contains(&got),
                 (Err(_), _) => false,
             };
             return passed.into();
@@ -3978,19 +3978,19 @@ impl Sandbox {
                     .unwrap_or(ProbeTry::NotYet);
             }
             (Probe::Tcp(_), Ok(PortTarget::Url(url))) => self
-                .http_get(&url, per_try)
+                .http_status(&url, per_try)
                 .await
-                .is_ok_and(|r| r.status < 500),
+                .is_ok_and(|got| got < 500),
             (Probe::Http { path, status, .. }, Ok(target)) => {
                 let base = match target {
                     PortTarget::Addr { host, port } => format!("http://{}", host_port(&host, port)),
                     PortTarget::Url(u) => u,
                 };
                 let url = format!("{}{}", base.trim_end_matches('/'), path);
-                match self.http_get(&url, per_try).await {
-                    Ok(r) => match status {
-                        Some(s) => r.status == *s,
-                        None => (200..300).contains(&r.status),
+                match self.http_status(&url, per_try).await {
+                    Ok(got) => match status {
+                        Some(s) => got == *s,
+                        None => (200..300).contains(&got),
                     },
                     Err(_) => false,
                 }
@@ -4000,12 +4000,8 @@ impl Sandbox {
         passed.into()
     }
 
-    async fn http_get(&self, url: &str, timeout: Duration) -> Result<HttpResponse> {
-        self.mgr
-            .inner
-            .http
-            .request("GET", url, &[], None, timeout)
-            .await
+    async fn http_status(&self, url: &str, timeout: Duration) -> Result<u16> {
+        self.mgr.inner.http.get_status(url, &[], timeout).await
     }
 
     /// Status from the provider.

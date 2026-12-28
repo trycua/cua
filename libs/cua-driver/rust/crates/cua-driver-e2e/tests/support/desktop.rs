@@ -72,7 +72,8 @@ pub fn marker_value(state: &ToolResponse, marker: &str) -> Option<u64> {
 /// The fixture exposes its counter in tree text even when an AXStaticText
 /// label doesn't propagate to the structured element.
 pub fn counter(state: &ToolResponse) -> Option<u64> {
-    marker_value(state, "counter=")
+    let marker = if cfg!(windows) { "clicks=" } else { "counter=" };
+    marker_value(state, marker)
 }
 
 #[cfg(not(windows))]
@@ -93,7 +94,7 @@ pub fn center(
         })
 }
 
-/// Wait for a live increment button before grounding the desktop click.
+/// Locate the fixture control and read its counter in the same snapshot.
 pub fn increment(driver: &mut McpDriver, session: &str, pid: u32, wid: u64) -> (i64, i64, u64) {
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
@@ -107,14 +108,15 @@ pub fn increment(driver: &mut McpDriver, session: &str, pid: u32, wid: u64) -> (
         });
         #[cfg(target_os = "linux")]
         let point = super::element_center_containing(&state, "btn-increment");
+        // WPF's increment button is below the viewport on a 1024×768 desktop.
         #[cfg(windows)]
-        let point = Some(super::element_center(&state, "btn-increment"));
+        let point = Some(super::element_center(&state, "border-click-target"));
         if let (Some((x, y)), Some(n)) = (point, counter(&state)) {
             return (x, y, n);
         }
         assert!(
             Instant::now() < deadline,
-            "no increment control or counter: {}",
+            "no click target or counter: {}",
             state.tree_text()
         );
         sleep(Duration::from_millis(400));

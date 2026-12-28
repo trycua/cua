@@ -148,6 +148,8 @@ core-foundation = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
+# Paused time (the control server's backoff).
+tokio = { version = "1", features = ["test-util"] }
 libc = "0.2"
 # The live harness (tests/live_docker.rs) attaches to the returned ticket
 # URLs exactly as the webview does: a plain WebSocket, no headers.

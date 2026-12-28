@@ -30,6 +30,7 @@ pub mod devices;
 pub mod geometry;
 pub mod host;
 pub mod host_backend;
+pub mod hotspot;
 pub mod installer;
 pub mod keyvault;
 pub mod login_item;
@@ -407,8 +408,8 @@ fn context() -> tauri::Context {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let config = core::CoreConfig::from_env();
-    telemetry::init(&config.home);
+    let mut config = core::CoreConfig::from_env();
+    config.usage = Some(telemetry::init(&config.home));
     let core = core::AppCore::new(config);
 
     tauri::Builder::default()
@@ -681,7 +682,10 @@ pub fn run() {
 
             // Loopback control server: `cua daemon mcp` asks the app to pin,
             // open or window-stream a Space through it.
-            control::spawn(app.handle().clone(), core.clone());
+            app.manage(control::spawn(app.handle().clone(), core.clone()));
+
+            // `hotspot:changed`, also when the tunnel drops on its own.
+            commands::forward_hotspot(app.handle().clone(), core.clone());
 
             // Connect to (or start) `cua daemon` in the background, so CLI and
             // MCP clients share Spaces with the app. A failure is only logged.
@@ -882,6 +886,9 @@ pub fn run() {
         .expect("error while building Cua Spaces")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(server) = app.try_state::<control::ControlServer>() {
+                    server.shutdown();
+                }
                 // Flush queued usage events briefly; the rest are spooled.
                 telemetry::shutdown();
             }
@@ -900,7 +907,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod open_web_url_tests {
-    use super::{checked_support_mailto, checked_web_url};
+    use super::checked_web_url;
 
     #[test]
     fn only_plain_web_urls_reach_the_opener() {

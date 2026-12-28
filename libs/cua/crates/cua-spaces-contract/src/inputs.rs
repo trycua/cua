@@ -2025,7 +2025,8 @@ pub struct CloudPlan {
     /// Only the user's own devices.
     #[serde(default)]
     pub devices_only: Option<bool>,
-    /// A $/hour cap for this plan (default: the budget's).
+    /// A lower $/hour cap for this plan (default: the budget's, which it
+    /// never raises).
     #[serde(default)]
     pub max_usd_per_hour: Option<f64>,
     /// Add the machines the plan needs (they join the pool; create the
@@ -2064,10 +2065,16 @@ pub struct CloudRemoveHost {
     pub names: Vec<String>,
 }
 
-/// `cloud_budget`: the elastic pool's caps and switches; reads them, and
-/// sets those given.
+/// `cloud_budget`: reads the elastic pool's caps and switches, and the
+/// spend. It takes no arguments: [`CloudBudgetSet`] changes them.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-pub struct CloudBudget {
+pub struct CloudBudget {}
+
+/// `cloud_budget_set`: a person sets the elastic pool's caps and switches;
+/// those not given stay.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CloudBudgetSet {
     /// Most USD per hour your clouds may cost at once.
     #[serde(default)]
     pub max_usd_per_hour: Option<f64>,

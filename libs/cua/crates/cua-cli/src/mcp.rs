@@ -2442,10 +2442,18 @@ mod tests {
 
     #[test]
     fn no_permission_grants_a_person_only_tool() {
-        for group in ["all", "spaces:all", "spaces:cloud_approve"] {
+        for group in [
+            "all",
+            "spaces:all",
+            "spaces:cloud_approve",
+            "spaces:cloud_budget_set",
+        ] {
             let p = parse_permissions(group);
-            assert!(!p.contains("spaces:cloud_approve"), "{group}: {p:?}");
+            for tool in cua_spaces::contract::PERSON_ONLY_TOOLS {
+                assert!(!p.contains(&format!("spaces:{tool}")), "{group}: {p:?}");
+            }
         }
+        assert!(parse_permissions("spaces:readonly").contains("spaces:cloud_budget"));
     }
 
     #[test]

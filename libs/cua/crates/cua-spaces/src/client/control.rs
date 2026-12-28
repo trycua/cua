@@ -547,10 +547,10 @@ impl Connection {
         self.call_object("cloud_remove_host", json!({ "names": names }))
     }
 
-    /// `cloud_budget`: reads the elastic pool's budget, setting the fields
-    /// given.
-    pub fn cloud_budget(&self, update: Value) -> Result<Map<String, Value>> {
-        self.call_object("cloud_budget", update)
+    /// `cloud_budget`: reads the elastic pool's budget. Only a person
+    /// changes it (`cua cloud budget`).
+    pub fn cloud_budget(&self) -> Result<Map<String, Value>> {
+        self.call_object("cloud_budget", json!({}))
     }
 
     /// `prewarm`: keep Spaces of one shape ready (`args` as the tool takes

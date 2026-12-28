@@ -203,6 +203,9 @@ import Testing
         XCTAssertEqual(pool.first?.name, "hetzner-1")
         let budget = try await connection.cloud.budget()                     // cloud_budget
         XCTAssertEqual(budget.hosts, 1)
+        let capped = try await connection.cloud.budget(
+            ElasticBudgetUpdate(maxUsdPerHour: 1.5))                         // cloud_budget_set
+        XCTAssertEqual(capped.maxUsdPerHour, 1.5)
         let plan = try await connection.cloud.plan(ElasticPlanRequest(count: 32)) // cloud_plan
         XCTAssertEqual(plan.newHosts.first?.typeName, "cax41")
         let added = try await connection.cloud.addHost(

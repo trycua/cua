@@ -17898,7 +17898,7 @@
        "aliases": [],
        "default_value": null,
        "env": null,
-       "help": "A $/hour cap for this plan",
+       "help": "A $/hour cap for this plan, below the budget's",
        "hidden": false,
        "is_optional": true,
        "multiple_values": false,
@@ -18068,7 +18068,7 @@
      "usage": "cua cloud hosts [OPTIONS] <COMMAND>"
     },
     {
-     "abstract": "The elastic pool's budget: a $/hour cap, a monthly cap, the autoscale switch. Without flags, shows them and what the clouds cost now",
+     "abstract": "The elastic pool's budget: a $/hour cap, a monthly cap, the autoscale switch. Without flags, shows them and what the clouds cost now. Only a person can change them: in an agent's shell it only shows them",
      "after_help": "Examples:\n  cua cloud budget\n  cua cloud budget --max-per-hour 2 --monthly 40\n  cua cloud budget --autoscale off",
      "aliases": [],
      "arguments": [],

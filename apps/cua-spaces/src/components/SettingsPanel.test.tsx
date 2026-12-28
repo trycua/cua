@@ -3,6 +3,7 @@
 
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useLayoutEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as appCore from "../core";
@@ -242,6 +243,35 @@ describe("SettingsPanel device-flow sign-in", () => {
     await user.click(screen.getByRole("button", { name: "Sign in to Cua" }));
     expect(screen.getByRole("alert")).toHaveTextContent("access denied");
     expect(screen.queryByText("WXYZ-1234")).toBeNull();
+  });
+
+  it("changes the account in the same paint as the window around it", () => {
+    const { auth } = mockAuth();
+    const painted: string[] = [];
+    let changeAccount: (identity?: string) => void = () => {};
+    function Window() {
+      const [identity, setIdentity] = useState<string | undefined>("user@cua.ai");
+      changeAccount = setIdentity;
+      // Runs once this account is in the DOM, before the browser paints it.
+      useLayoutEffect(() => {
+        const account = within(screen.getByRole("region", { name: "Account" }));
+        painted.push(`${identity}: ${account.queryByText("user@cua.ai") ? "signed in" : "signed out"}`);
+      }, [identity]);
+      return (
+        <SettingsPanel
+          menuBar={false}
+          onMenuBarMode={vi.fn()}
+          onOpenExternal={vi.fn()}
+          onClose={vi.fn()}
+          auth={auth}
+          signedInIdentity={identity}
+        />
+      );
+    }
+    render(<Window />);
+    act(() => changeAccount(undefined));
+    act(() => changeAccount("user@cua.ai"));
+    expect(painted).toEqual(["user@cua.ai: signed in", "undefined: signed out", "user@cua.ai: signed in"]);
   });
 
   it("drops a subscription that is ready only after the panel closed", async () => {

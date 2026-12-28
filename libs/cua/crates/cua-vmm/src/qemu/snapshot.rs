@@ -70,6 +70,7 @@ use super::{Boot, QemuRuntime, QemuState, QmpClient, img};
 use crate::disk_image::AdmittedDisk;
 use crate::error::{Result, VmmError};
 use crate::host;
+use crate::process::{ProcId, Signal};
 use crate::types::*;
 
 /// The snapshot waits (bounded) for the end of cloud-init, so a restored VM
@@ -520,6 +521,7 @@ impl QemuRuntime {
             qmp_socket: None,
             vnc_password: None,
             pid: None,
+            process_id: None,
             snapshots: vec![],
             paused: false,
             restore_from: None,
@@ -639,13 +641,13 @@ impl QemuRuntime {
                 .await?;
             q.migrate_to_file(&tmp.join(STATE), MIGRATE_TIMEOUT).await?;
             let _ = q.quit().await;
-            if let Some(pid) = tpl.pid
-                && !Self::wait_exit(pid, Duration::from_secs(10)).await
+            if let Some(vm) = tpl.process_id.clone()
+                && !Self::wait_exit(&vm, Duration::from_secs(10)).await
             {
-                host::signal(pid, "KILL");
-                Self::wait_exit(pid, Duration::from_secs(5)).await;
+                vm.signal(Signal::Kill);
+                Self::wait_exit(&vm, Duration::from_secs(5)).await;
             }
-            tpl.pid = None;
+            tpl.set_process(None);
             Self::end_netns(&mut tpl, &self.cfg.root, &tmp).await;
             let _ = std::fs::remove_file(tmp.join("seed.iso"));
             std::fs::write(
@@ -698,17 +700,18 @@ impl QemuRuntime {
         for p in stale_dirs {
             let pidfile = p.join("qemu.pid");
             let mut parent_pasta = None;
-            if let Some(pid) = std::fs::read_to_string(&pidfile)
+            if let Some(vm) = std::fs::read_to_string(&pidfile)
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok())
-                .filter(|pid| host::pid_alive(*pid))
+                .and_then(ProcId::of)
                 // Only the template VM itself (a pid may have been reused).
-                .filter(|pid| {
-                    host::pid_command(*pid).is_some_and(|c| c.contains(&p.display().to_string()))
+                .filter(|vm| {
+                    crate::process::argv(vm.pid)
+                        .is_some_and(|a| super::is_qemu_of(&a, vm.pid, qemu_root, &p))
                 })
             {
-                parent_pasta = crate::pasta::parent_qemu_pasta(pid, qemu_root);
-                host::signal(pid, "KILL");
+                parent_pasta = crate::pasta::parent_qemu_pasta(vm.pid, qemu_root);
+                vm.signal(Signal::Kill);
             }
             #[cfg(unix)]
             crate::nsfwd::stop(&p);
@@ -753,8 +756,8 @@ impl QemuRuntime {
         _hold: GoldenLock,
     ) -> Result<()> {
         let dir = self.dir(&st.name);
-        let _ = std::fs::remove_file(&st.disk);
-        img::create_overlay(&self.admitted_disk(&snap.disk())?, &st.disk).await?;
+        self.replace_disk(&self.admitted_disk(&snap.disk())?, &st.disk, None)
+            .await?;
         if let super::Firmware::UefiPflash { vars, .. } = &st.firmware {
             let golden = snap.dir.join("efivars.qcow2");
             if golden.exists() {
@@ -775,6 +778,25 @@ impl QemuRuntime {
             private_key: key,
             password: None,
         })
+    }
+
+    /// Lets a restored VM run (`resume`), once its state on disk says that
+    /// the snapshot is used. The guest then writes to its disk, and the
+    /// snapshot's memory no longer matches it: loading that memory again
+    /// would corrupt the disk. So whatever interrupts a start from here on,
+    /// the next one boots from the disk.
+    pub(super) async fn run_restored(
+        &self,
+        st: &mut QemuState,
+        resume: impl AsyncFnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let snap = st.restore_from.take();
+        if let Err(e) = self.save_durable(st) {
+            // Nothing ran: still to be restored.
+            st.restore_from = snap;
+            return Err(e);
+        }
+        resume().await
     }
 
     /// Restores `snap` into stopped instance `st` (whose disk already sits
@@ -842,7 +864,12 @@ impl QemuRuntime {
         q.set_migrate_capabilities(&[("x-ignore-shared", snap.ram_file.is_some())])
             .await?;
         q.migrate_from_file(&snap.state(), MIGRATE_TIMEOUT).await?;
-        q.cont().await?;
+        let ran = self.run_restored(st, async || q.cont().await).await;
+        // Read in full, and never again.
+        if snap.one_shot && st.restore_from.is_none() {
+            let _ = std::fs::remove_file(snap.state());
+        }
+        ran?;
         let t_load = started.elapsed();
         let ep = self.endpoints_of(st);
         let token = spec
@@ -861,10 +888,6 @@ impl QemuRuntime {
         let dir = self.dir(&st.name);
         self.record_guest_token(&dir, Some(token.as_deref().unwrap_or(&current)))?;
         let t_identity = started.elapsed();
-        if snap.one_shot {
-            let _ = std::fs::remove_file(snap.state());
-        }
-        st.restore_from = None;
         st.last_start = Some(if snap.golden { "warm" } else { "restore" }.into());
         self.save(st)?;
         tracing::info!(
@@ -888,6 +911,7 @@ impl QemuRuntime {
         target: &Path,
         one_shot: bool,
     ) -> Result<(MemorySnapshot, super::Firmware, Option<SshAccess>)> {
+        self.has_run(st).await?;
         // A fork's one-time snapshot keeps its disk layer; a checkpoint's
         // goes to the layer store its forks share.
         let disk = if one_shot {
@@ -1033,6 +1057,7 @@ impl QemuRuntime {
     /// (the user-mode network's) are gone. A VM that cannot be moved is
     /// left stopped, never running outside its policy.
     pub(crate) async fn relaunch(&self, st: &mut QemuState) -> Result<()> {
+        self.has_run(st).await?;
         let was_paused = st.paused;
         let dir = self.dir(&st.name);
         let state =
@@ -1150,6 +1175,7 @@ impl QemuRuntime {
             qmp_socket: None,
             vnc_password: None,
             pid: None,
+            process_id: None,
             snapshots: vec![],
             paused: false,
             restore_from: None,
@@ -1196,13 +1222,13 @@ impl QemuRuntime {
                 .await?;
             q.migrate_to_file(&out, MIGRATE_TIMEOUT).await?;
             let _ = q.quit().await;
-            if let Some(pid) = helper.pid
-                && !Self::wait_exit(pid, Duration::from_secs(10)).await
+            if let Some(vm) = helper.process_id.clone()
+                && !Self::wait_exit(&vm, Duration::from_secs(10)).await
             {
-                host::signal(pid, "KILL");
-                Self::wait_exit(pid, Duration::from_secs(5)).await;
+                vm.signal(Signal::Kill);
+                Self::wait_exit(&vm, Duration::from_secs(5)).await;
             }
-            helper.pid = None;
+            helper.set_process(None);
             std::fs::rename(&out, snap.dir.join(STATE))?;
             Ok(())
         }
@@ -1317,6 +1343,7 @@ mod tests {
             qmp_socket: None,
             vnc_password: None,
             pid: None,
+            process_id: None,
             accel: String::new(),
             ssh: None,
             restrict_network: false,

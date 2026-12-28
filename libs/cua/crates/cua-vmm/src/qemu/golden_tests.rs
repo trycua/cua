@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::super::{EntryKind, FORK_OVERLAY, QemuConfig, QemuState, test_instance_state};
 use super::*;
 use crate::disk_image::testing::Qcow2;
+use crate::process::ProcId;
 use crate::runtime::Runtime as _;
 
 const DISK: &[u8] = b"the golden disk's clusters";
@@ -400,7 +401,7 @@ async fn forks_and_claims_take_the_lock() {
     overlay(&layer, &r.dir("ck").join(FORK_OVERLAY));
     // A running member (its process is this one).
     let mut member = vm(&r, "member", &snap.disk());
-    member.pid = Some(std::process::id());
+    member.set_process(ProcId::of(std::process::id()));
     r.save(&member).unwrap();
 
     let lock = r.lock_goldens().unwrap().expect("free");

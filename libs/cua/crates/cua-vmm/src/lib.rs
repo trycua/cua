@@ -62,6 +62,7 @@ pub mod nsfwd;
 pub mod pasta;
 pub mod preflight;
 pub mod probe;
+pub mod process;
 pub mod progress;
 #[cfg(feature = "qemu")]
 pub mod qemu;

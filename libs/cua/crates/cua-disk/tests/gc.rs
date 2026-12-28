@@ -83,6 +83,7 @@ fn qemu_sandbox(l: &Layout, name: &str, backing: &Path) {
         qmp_socket: None,
         vnc_password: None,
         pid: None,
+        process_id: None,
         accel: String::new(),
         ssh: None,
         restrict_network: false,

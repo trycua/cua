@@ -255,6 +255,16 @@ type Window = tokio::task::JoinHandle<Result<(Vec<u8>, u64)>>;
 /// Windows a transfer keeps in flight (bounded by the lane's slots).
 const DEPTH: usize = 3;
 
+/// Outcome of a bulk-lane download attempt.
+pub(crate) enum BulkPullOutcome {
+    /// All requested bytes were written to the sink.
+    Done,
+    /// The bulk lane stopped after writing `*received` bytes; continue over the network.
+    Fallback,
+    /// The caller's sink failed; propagate the error instead of falling back.
+    SinkError(Error),
+}
+
 impl SpacesdClient {
     /// Looks for a bulk lane to the guest at `path`: the file the machine
     /// hosting this guest shares with it (a Linux VM's `bulk.img`). Returns
@@ -364,9 +374,10 @@ impl SpacesdClient {
     }
 
     /// Downloads through the lane from `options.offset`, feeding `sink` and
-    /// `total`. Returns `Ok(true)` when the whole range arrived. On `Err`
-    /// (or `Ok(false)`) the first `received` bytes were delivered and the
-    /// caller continues over the network from there.
+    /// `total`. Returns [`BulkPullOutcome::Done`] when the whole range arrived,
+    /// [`BulkPullOutcome::Fallback`] when the lane stopped after writing
+    /// `*received` bytes so the caller can continue over the network, or
+    /// [`BulkPullOutcome::SinkError`] when writing to `sink` failed.
     // The caller's running state (hash, byte count, size hint) is passed
     // piece by piece: the network path below continues from it on failure.
     #[allow(clippy::too_many_arguments)]
@@ -379,14 +390,14 @@ impl SpacesdClient {
         total: &mut Sha256,
         received: &mut u64,
         sized: &mut bool,
-    ) -> Result<bool> {
+    ) -> BulkPullOutcome {
         let window = lane.header.slot_bytes;
         let end_limit = (options.length > 0).then(|| options.offset + options.length);
         let mut size_end: Option<u64> = None;
         let mut next = options.offset + *received;
         let mut inflight: VecDeque<Window> = VecDeque::new();
         let mut asked = 0u64;
-        let result = loop {
+        let outcome = loop {
             // The file's size is known after the first window: until then
             // one request is in flight.
             while inflight.len() < DEPTH.min(lane.header.slots as usize)
@@ -411,12 +422,12 @@ impl SpacesdClient {
                 asked += len;
             }
             let Some(handle) = inflight.pop_front() else {
-                break Ok(true);
+                break Ok(());
             };
             let (data, size) = match handle.await {
                 Ok(Ok(w)) => w,
-                Ok(Err(e)) => break Err(e),
-                Err(e) => break Err(Error::Protocol(e.to_string())),
+                Ok(Err(e)) => break Err((e, false)),
+                Err(e) => break Err((Error::Protocol(e.to_string()), false)),
             };
             if !*sized {
                 *sized = true;
@@ -425,17 +436,18 @@ impl SpacesdClient {
             }
             size_end = Some(size);
             let short = (data.len() as u64) < window.min(asked);
-            total.update(&data);
-            *received += data.len() as u64;
+            let chunk = Bytes::from(data);
+            if let Err(e) = sink.write(chunk.clone()).await {
+                break Err((e, true));
+            }
+            total.update(&chunk);
+            *received += chunk.len() as u64;
             if let Some(p) = &options.progress {
                 p.store(*received, Ordering::Relaxed);
             }
-            if let Err(e) = sink.write(Bytes::from(data)).await {
-                break Err(e);
-            }
             // A window shorter than asked is the end of the file.
             if short && inflight.is_empty() {
-                break Ok(true);
+                break Ok(());
             }
         };
         for h in inflight {
@@ -443,13 +455,17 @@ impl SpacesdClient {
         }
         // The delivered prefix is exact only for in-order windows; a failed
         // window ends the pull with everything before it written.
-        if let Err(e) = &result {
-            tracing::debug!(error = %e, received = *received, "bulk download stopped; continuing over the network");
-            if is_no_lane(e) {
-                self.drop_bulk();
+        match outcome {
+            Ok(()) => BulkPullOutcome::Done,
+            Err((e, true)) => BulkPullOutcome::SinkError(e),
+            Err((e, false)) => {
+                tracing::debug!(error = %e, received = *received, "bulk download stopped; continuing over the network");
+                if is_no_lane(&e) {
+                    self.drop_bulk();
+                }
+                BulkPullOutcome::Fallback
             }
         }
-        result
     }
 
     /// Uploads through the lane. `Ok(None)`: the lane could not carry it

@@ -274,3 +274,32 @@ async fn a_restored_guest_with_a_blank_file_gets_a_new_identity() {
     srv.state.put_file("/f", body.to_vec());
     assert_eq!(env.download("/f").await.unwrap(), body);
 }
+
+#[tokio::test]
+async fn a_sink_write_error_during_bulk_download_is_propagated() {
+    struct FailingSink;
+
+    impl cua_spacesd_client::DownloadSink for FailingSink {
+        async fn write(&mut self, _chunk: Bytes) -> cua_spacesd_client::Result<()> {
+            Err(cua_spacesd_client::Error::Io(std::io::Error::other(
+                "disk full",
+            )))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (srv, env, _) = with_lane(dir.path()).await;
+    // >= 2 MiB triggers the bulk lane in a single 16 MiB window.
+    let body = data(4 * 1024 * 1024, 11);
+    srv.state.put_file("/full.bin", body.to_vec());
+
+    let mut sink = FailingSink;
+    let err = env
+        .download_with("/full.bin", DownloadOptions::default(), &mut sink)
+        .await
+        .expect_err("sink write error must not be swallowed as a bulk fallback");
+    assert!(
+        matches!(err, cua_spacesd_client::Error::Io(_)),
+        "expected Io error from sink, got: {err:?}"
+    );
+}

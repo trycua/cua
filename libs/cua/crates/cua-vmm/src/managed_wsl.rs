@@ -49,6 +49,7 @@ use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 
 use super::Pin;
+use super::hyperv::Backend;
 #[cfg(feature = "lume")]
 use super::setup::Next;
 use super::setup::{Record, State};
@@ -1011,7 +1012,7 @@ pub type Dial = Arc<dyn Fn() -> tokio::process::Command + Send + Sync>;
 
 /// [`serve_pipe_with`] for this home's WSL distribution.
 pub fn serve_pipe() -> Result<()> {
-    serve_pipe_with(wsl_dial(distro()))
+    serve_pipe_with(Backend::Wsl, wsl_dial(distro()))
 }
 
 /// Every client of the pipe is a `socat` in `distro` against Docker's socket.
@@ -1029,14 +1030,19 @@ pub fn wsl_dial(distro: String) -> Dial {
     })
 }
 
-/// Serves the engine's pipe from this process until it ends: every
-/// connection runs `dial`'s command against Docker's socket. Another process
-/// of this user already serving it is fine; anyone else holding it is an error.
+/// Serves the pipe of `engine` from this process until it ends or the runtime moves
+/// to the other engine (whichever process moves it): every connection runs `dial`'s
+/// command against Docker's socket. Nothing is served for an engine the runtime is
+/// not on. Another process of this user already serving it is fine; anyone else
+/// holding it is an error.
 #[cfg_attr(not(windows), allow(unused_variables))]
-pub fn serve_pipe_with(dial: Dial) -> Result<()> {
+pub fn serve_pipe_with(engine: Backend, dial: Dial) -> Result<()> {
     #[cfg(windows)]
     {
         use crate::winpipe::{claim_server, create_server};
+        if super::is_superseded(engine, &super::root()) {
+            return Ok(());
+        }
         let mut slot = SERVING.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|h| !h.is_finished()) {
             return Ok(());
@@ -1052,7 +1058,7 @@ pub fn serve_pipe_with(dial: Dial) -> Result<()> {
                 )));
             }
         };
-        *slot = Some(tokio::spawn(async move {
+        let serve = async move {
             let mut server = first;
             loop {
                 if server.connect().await.is_err() {
@@ -1067,6 +1073,12 @@ pub fn serve_pipe_with(dial: Dial) -> Result<()> {
                     }
                 };
                 tokio::spawn(bridge(client, dial()));
+            }
+        };
+        *slot = Some(tokio::spawn(async move {
+            tokio::select! {
+                () = serve => {}
+                () = super::superseded(engine) => {}
             }
         }));
         Ok(())

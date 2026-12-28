@@ -6,11 +6,15 @@
 
 mod facts;
 
-use super::timing::Steps;
+use super::{px_frame, timing::Steps};
 use crate::{
     ax::{
         bindings::AXUIElementRef,
-        exact_target::{in_parentless_menu, AxWindowId, GATE_PHASE_AX, GATE_PHASE_SESSION_LOCK},
+        exact_target::{
+            assemble_background_facts, ax_frame_matches_bounds, gather_ax_background_facts_within,
+            in_parentless_menu, AxGatherOutcome, AxWindowId, GATE_PHASE_AX,
+            GATE_PHASE_SESSION_LOCK, GATE_PHASE_WINDOWSERVER,
+        },
         snapshot::RetainedElement,
     },
     windows::{ActionWindowSnapshot, WindowDescription},
@@ -22,7 +26,7 @@ use cua_driver_core::{
         refusal_codes, BackgroundAction, BackgroundInputDecision, BackgroundRefusal,
         BackgroundTargetFacts, ElementAncestry, ExactWindowTarget, RetryPolicy,
     },
-    desktop_state::desktop,
+    desktop_state::{desktop, DesktopSnapshot},
     os_backend::{Refusal, RefusalCode},
 };
 use facts::{LiveFacts, Probe};
@@ -89,6 +93,64 @@ pub(crate) struct Asked {
     pub(crate) action: BackgroundAction,
     /// Keys may go out while the session is locked.
     pub(crate) locked_input: bool,
+    /// Reuse a fresh observer-backed `WindowDescriptionCache` entry on the
+    /// first gather when live AX confirms ownership under unchanged epochs and
+    /// cache invalidation token.
+    pub(crate) allow_cached_window: bool,
+}
+
+/// Verified outcome of the observer-backed speculative pixel-click fast path.
+pub(crate) struct SpeculativeClickHit {
+    pub(crate) frame: px_frame::WindowPxFrame,
+    pub(crate) source: &'static str,
+    pub(crate) window: WindowDescription,
+    pub(crate) focused_window: Option<AxWindowId>,
+    pub(crate) px_ms: u64,
+    pub(crate) gate_ms: u64,
+    pub(crate) ax_ms: u64,
+    pub(crate) lock_ms: u64,
+}
+
+/// Result of [`Asked::admit_speculative_pixel_click`].
+pub(crate) enum SpeculativeClickOutcome {
+    Accepted(Box<SpeculativeClickHit>),
+    Fallback,
+    TimedOut(Refusal),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn speculative_click_accepted(
+    target: ExactWindowTarget,
+    desc: &WindowDescription,
+    outcome: &AxGatherOutcome,
+    before: &DesktopSnapshot,
+    after: &DesktopSnapshot,
+    expected_obs_gen: u64,
+    after_obs_gen: Option<u64>,
+    expected_token: (u64, u64),
+    after_token: (u64, u64),
+) -> bool {
+    if !(outcome.ax.ax_window_present
+        && outcome.ax_target_exact
+        && outcome.ax.target_minimized == Some(false)
+        && outcome.ax.app_hidden == Some(false)
+        && !outcome.ax.app_unresponsive
+        && !outcome.ax.screen_locked
+        && !outcome.lock_probe_timed_out
+        && outcome.ipc_stop.is_none()
+        && outcome
+            .target_frame
+            .is_some_and(|frame| ax_frame_matches_bounds(frame, &desc.bounds))
+        && after.connected
+        && after.epoch == before.epoch
+        && after.windows_epoch == before.windows_epoch
+        && after_obs_gen == Some(expected_obs_gen)
+        && after_token == expected_token)
+    {
+        return false;
+    }
+    let assembled = assemble_background_facts(desc.pid, Some(desc), outcome.ax.clone());
+    decide_background_input(target, &assembled, BackgroundAction::WindowPointer).is_execute()
 }
 
 impl Asked {
@@ -98,6 +160,7 @@ impl Asked {
             window_id,
             action,
             locked_input: false,
+            allow_cached_window: false,
         }
     }
 
@@ -236,6 +299,108 @@ impl Asked {
         });
         ran.wall_ms = started.elapsed().as_millis() as u64;
         (answer, ran)
+    }
+
+    /// Observer-backed speculative fast path for background window-pixel clicks
+    /// (zero `CGWindowList*` IPC on hit). Resolves the frame without capturing,
+    /// batches `AXMinimized`/`AXPosition`/`AXSize` in one AX round trip, and
+    /// accepts only when the live AX frame matches `desc.bounds` within `0.5 pt`
+    /// while desktop epochs, geometry observer generation, and cache
+    /// invalidation token all stayed unchanged.
+    pub(crate) async fn admit_speculative_pixel_click(
+        self,
+        desc: WindowDescription,
+        snap_before: DesktopSnapshot,
+        obs_gen: u64,
+        token: (u64, u64),
+    ) -> SpeculativeClickOutcome {
+        let started = Instant::now();
+        let worker_desc = desc.clone();
+        let ran = within(HARD_DEADLINE, move |probe| {
+            if probe.cancelled() {
+                return None;
+            }
+            probe
+                .phase
+                .store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
+            let frame_started = Instant::now();
+            let (frame, source) = px_frame::try_resolve_frame_without_capture(&worker_desc)?;
+            let frame_ms = frame_started.elapsed().as_millis() as u64;
+            if probe.cancelled() {
+                return None;
+            }
+            let coop_deadline = started + COOPERATIVE_BUDGET;
+            if Instant::now() >= coop_deadline {
+                return None;
+            }
+            let outcome = gather_ax_background_facts_within(
+                self.pid,
+                self.window_id,
+                None,
+                false,
+                false,
+                Some(coop_deadline),
+                Some(&probe.cancel),
+                Some(&probe.phase),
+                true,
+            );
+            if outcome.ax.app_unresponsive {
+                probe.unresponsive.store(true, Ordering::Release);
+            }
+            let after = desktop().snapshot();
+            let after_obs_gen = crate::events::active_geometry_observer_generation(self.pid as u32);
+            let after_token = crate::windows::window_description_invalidation_token(self.window_id);
+            Some((
+                frame,
+                source,
+                frame_ms,
+                outcome,
+                after,
+                after_obs_gen,
+                after_token,
+            ))
+        })
+        .await;
+        let wall_ms = started.elapsed().as_millis() as u64;
+        match ran {
+            Ok(Some((frame, source, frame_ms, outcome, after, after_obs_gen, after_token)))
+                if speculative_click_accepted(
+                    self.target(),
+                    &desc,
+                    &outcome,
+                    &snap_before,
+                    &after,
+                    obs_gen,
+                    after_obs_gen,
+                    token,
+                    after_token,
+                ) =>
+            {
+                let px_ms = frame_ms.min(wall_ms);
+                let gate_ms = wall_ms.saturating_sub(px_ms);
+                SpeculativeClickOutcome::Accepted(Box::new(SpeculativeClickHit {
+                    frame,
+                    source,
+                    window: desc,
+                    focused_window: outcome.focused_window,
+                    px_ms,
+                    gate_ms,
+                    ax_ms: outcome.ax_ms,
+                    lock_ms: outcome.lock_ms,
+                }))
+            }
+            Ok(_) => SpeculativeClickOutcome::Fallback,
+            Err(stalled) => {
+                let stop = stalled.label();
+                tracing::debug!(
+                    self.pid,
+                    self.window_id,
+                    stop,
+                    "the speculative gate never answered"
+                );
+                SpeculativeClickOutcome::TimedOut(self.refused(timed_out(stalled)))
+            }
+        }
     }
 
     /// The gate and the `lookup` of its window at the same time. The answer counts only through
@@ -479,7 +644,7 @@ fn decide_with_open_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ax::exact_target::GATE_PHASE_WINDOWSERVER, windows::fixture};
+    use crate::windows::fixture;
     use cua_driver_core::background_input::WindowServerOwnership;
 
     fn asked(action: BackgroundAction) -> Asked {
@@ -686,5 +851,114 @@ mod tests {
         }
         let crashed: Result<(), _> = within(HARD_DEADLINE, |_| panic!("the worker failed")).await;
         assert_eq!(crashed, Err(Stalled::Worker));
+    }
+
+    #[test]
+    fn speculative_click_accepted_requires_ax_half_point_frame_and_matching_fences() {
+        use crate::ax::exact_target::AxBackgroundFacts;
+        let target = ExactWindowTarget {
+            pid: 42,
+            window_id: 7,
+        };
+        let desc = fixture(7, 42, 0, [10.0, 20.0, 400.0, 300.0]);
+        let before = DesktopSnapshot {
+            connected: true,
+            epoch: 3,
+            windows_epoch: 5,
+            ..DesktopSnapshot::default()
+        };
+        let base = || AxGatherOutcome {
+            ax: AxBackgroundFacts {
+                ax_window_present: true,
+                target_minimized: Some(false),
+                app_hidden: Some(false),
+                competing_keyboard_destinations: 0,
+                element: ElementAncestry::NotAddressed,
+                screen_locked: false,
+                locked_on_screen_siblings: None,
+                app_unresponsive: false,
+            },
+            focused_window: None,
+            ax_target_exact: true,
+            target_frame: Some([10.4, 19.6, 400.5, 299.5]),
+            ipc_stop: None,
+            lock_probe_timed_out: false,
+            ax_ms: 1,
+            lock_ms: 0,
+        };
+        assert!(speculative_click_accepted(
+            target,
+            &desc,
+            &base(),
+            &before,
+            &before,
+            9,
+            Some(9),
+            (1, 2),
+            (1, 2),
+        ));
+        // Frame drifted beyond 0.5 pt -> rejected.
+        let mut drifted = base();
+        drifted.target_frame = Some([10.6, 20.0, 400.0, 300.0]);
+        assert!(!speculative_click_accepted(
+            target,
+            &desc,
+            &drifted,
+            &before,
+            &before,
+            9,
+            Some(9),
+            (1, 2),
+            (1, 2),
+        ));
+        // Non-exact AX target -> rejected.
+        let mut inexact = base();
+        inexact.ax_target_exact = false;
+        assert!(!speculative_click_accepted(
+            target,
+            &desc,
+            &inexact,
+            &before,
+            &before,
+            9,
+            Some(9),
+            (1, 2),
+            (1, 2),
+        ));
+        // Epoch, observer generation, or cache token mismatch -> rejected.
+        let after_epoch = DesktopSnapshot { epoch: 4, ..before };
+        assert!(!speculative_click_accepted(
+            target,
+            &desc,
+            &base(),
+            &before,
+            &after_epoch,
+            9,
+            Some(9),
+            (1, 2),
+            (1, 2),
+        ));
+        assert!(!speculative_click_accepted(
+            target,
+            &desc,
+            &base(),
+            &before,
+            &before,
+            9,
+            Some(10),
+            (1, 2),
+            (1, 2),
+        ));
+        assert!(!speculative_click_accepted(
+            target,
+            &desc,
+            &base(),
+            &before,
+            &before,
+            9,
+            Some(9),
+            (1, 2),
+            (1, 3),
+        ));
     }
 }

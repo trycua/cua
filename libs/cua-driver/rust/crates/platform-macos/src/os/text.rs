@@ -81,6 +81,7 @@ impl Perform<Text> for Native {
     type Aim = TextAim;
 
     async fn on_screen(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let Text { text, delay_ms, .. } = input.action;
         let delay_ms = delay_ms.unwrap_or(DEFAULT_DELAY_MS).min(200);
         synthesis_budget(false, text.chars().count(), delay_ms)?;
@@ -95,6 +96,7 @@ impl Perform<Text> for Native {
     /// A background insert into a window proves its delivery before any input, a focus click
     /// included.
     async fn aim(&self, input: &Input<Self, Text>) -> Result<TextAim, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let pid = input.pid as i32;
         let foreground = input.call.delivery.is_foreground();
         let (index, window, element) = self.target(input)?;
@@ -215,6 +217,7 @@ impl Types for Native {
         &self,
         Aimed { input, aim }: &mut Aimed<Self, Text>,
     ) -> Result<Attempt, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let pid = input.pid as i32;
         let kitty = aim.terminal
             && crate::terminal::takes_ax_value_input(&bundle_id_of(pid), &input.action.text);
@@ -275,6 +278,7 @@ impl Types for Native {
         &self,
         Aimed { input, mut aim }: Aimed<Self, Text>,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         // The process-scoped keys could reach a sibling window.
         if let Some(refusal) = aim.no_keys.take() {
             return Err(refusal);
@@ -323,6 +327,7 @@ impl Types for Native {
         front: &Guard,
         Aimed { input, aim }: &Aimed<Self, Text>,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let typed = type_in_front(front, aim, input).map_err(|error| aim.failed(input, error))?;
         aim.outcome(input, typed)
     }
@@ -615,6 +620,7 @@ async fn keys_allowed(
         // is not ambiguous.
         action: window_keyboard_action(BackgroundAction::InsertText),
         locked_input,
+        allow_cached_window: false,
     };
     match asked.admit_or_facts(element, None).await {
         Ok(admitted) => Ok((None, admitted.under_lock)),

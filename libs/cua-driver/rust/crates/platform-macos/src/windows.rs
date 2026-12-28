@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Windows as WindowServer describes them now. Every answer is one read of the
-//! CGWindowList; nothing is kept between calls.
+//! Windows as WindowServer describes them, backed by a generation-fenced
+//! process-local description cache and single-flight coalescing.
 
 mod action;
+mod cache;
 mod covering;
 mod services;
 
 pub(crate) use action::{ActionWindowSnapshot, FocusedElementStamp, OnScreenWindows};
+pub(crate) use cache::{
+    cached_descriptions_for_pid, cached_window_description, describe_window_coalesced,
+    invalidate_window_description, invalidate_window_description_cache,
+    observer_backed_cached_window_description, try_cached_preflight_window_owner,
+    window_description_invalidation_token, InvalidateWindowCacheGuard,
+};
+#[cfg(test)]
+pub(crate) use cache::{
+    record_window_description_for_test, reset_thread_ipc_counters_for_test,
+    thread_ipc_counters_for_test, thread_presence_lookups_for_test, WINDOW_CACHE_TEST_LOCK,
+};
 pub(crate) use covering::{
     same_app_surface_over_in, same_app_surface_over_targeted, window_covering, Cover,
     TargetedPopupCheck,
@@ -170,13 +182,25 @@ fn parse_list(raw: CFArrayRef) -> Option<Vec<WindowDescription>> {
 /// does not answer. The list of all windows does not follow a raise (#3471);
 /// the one of on-screen windows does.
 fn read_list(on_screen_only: bool) -> Option<Vec<WindowDescription>> {
+    cache::ensure_window_description_observers();
+    let cache_fence = cache::window_description_cache_fence();
+    #[cfg(test)]
+    cache::note_full_window_list_call();
     let on_screen = if on_screen_only {
         kCGWindowListOptionOnScreenOnly
     } else {
         0
     };
     let options = kCGWindowListExcludeDesktopElements | on_screen;
-    parse_list(unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) })
+    let list = parse_list(unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) })?;
+    let full_snapshot_ids = (!on_screen_only).then(|| {
+        list.iter()
+            .filter(|window| cache::is_cacheable_description(window))
+            .map(|window| window.window_id)
+            .collect()
+    });
+    cache::record_window_descriptions(list.clone(), cache_fence, full_snapshot_ids.as_ref());
+    Some(list)
 }
 
 /// The windows `ids`, read in one lookup however many are asked about. It
@@ -286,6 +310,8 @@ pub(crate) fn windows_present_in_window_server(ids: &[u32]) -> Option<HashSet<u3
     if asked.is_empty() {
         return Some(asked);
     }
+    #[cfg(test)]
+    cache::note_presence_lookup();
     let found = read_ids(asked.iter().copied())?;
     let ids = found.iter().map(|window| window.window_id);
     Some(ids.filter(|id| asked.contains(id)).collect())
@@ -310,9 +336,25 @@ pub(crate) fn describe_window(window_id: u32) -> Option<WindowDescription> {
     if window_id == kCGNullWindowID {
         return None;
     }
+    cache::ensure_window_description_observers();
+    let cache_fence = cache::window_description_cache_fence();
+    #[cfg(test)]
+    cache::note_describe_window_call();
     let is_it = |window: &WindowDescription| window.window_id == window_id;
-    let window = read_ids([window_id])?.into_iter().find(is_it)?;
-    (window.layer >= 0 || all_descriptions().iter().any(is_it)).then_some(window)
+    let Some(window) = read_ids([window_id]).and_then(|rows| rows.into_iter().find(is_it)) else {
+        invalidate_window_description(window_id);
+        return None;
+    };
+    if window.layer >= 0 {
+        if cache::has_valid_bounds(&window) {
+            cache::record_window_description(&window, cache_fence);
+        } else {
+            invalidate_window_description(window_id);
+        }
+        return Some(window);
+    }
+    invalidate_window_description(window_id);
+    all_descriptions().iter().any(is_it).then_some(window)
 }
 
 /// `kCGModalPanelWindowLevel`: the layer of an app's alerts, open and save

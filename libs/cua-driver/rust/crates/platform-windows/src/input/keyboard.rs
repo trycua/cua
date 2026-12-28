@@ -42,6 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GWL_STYLE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
+use crate::keyboard_turn::{build_chord, finish_turn, insert_symmetric, Sent};
 use crate::unfocused_text::UnfocusedTextProbe;
 use crate::win32::edit::{is_edit_class, ES_READONLY};
 use cua_driver_core::pacing;
@@ -802,52 +803,45 @@ pub(crate) fn send_key(
             return send_text(front, &ch.to_string(), pacing::DEFAULT_DELAY_MS, focus)
         }
     };
-    // Each event carries the scancode + EXTENDEDKEY flag where appropriate so
-    // apps that read scancodes (not virtual keys) work too.
-    let (mut events, releases) = modifier_hold_inputs(modifiers);
-    events.push(scanned_key_input(key_vk, key_scan, false));
-    events.push(scanned_key_input(key_vk, key_scan, true));
-    events.extend(releases);
+    let events = chord_inputs(modifiers, key_vk, key_scan);
     turn(front, focus, |_, sent| insert_all(&events, sent))
 }
 
-/// What became of the input of one turn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sent {
-    Nothing,
-    /// The target's thread read every event, or had time to.
-    Read,
-    /// Events may still be unread, and whichever window is foreground when
-    /// they are read gets them (#4477). A late keystroke in the user's window
-    /// can't be undone; a target left in front costs one click. The rule is
-    /// modelled in
-    /// `.cursor/skills/formally-verify-cua-driver/models/windows_typing.tla`.
-    Unread,
-    /// Another window took the foreground between text units.
-    Lost,
-}
-
-impl Sent {
-    /// Why the front may not go back to the previous window.
-    fn keeps_front(self) -> Option<&'static str> {
-        match self {
-            Self::Nothing | Self::Read => None,
-            Self::Unread => Some("the target may still read the input that was sent"),
-            Self::Lost => Some("another window took the foreground during the call"),
-        }
-    }
+/// Build the single-batch `SendInput` sequence for a chord: modifiers down in
+/// order, `key_vk` down then up, then modifiers up in reverse order. Each event
+/// carries the scancode and `KEYEVENTF_EXTENDEDKEY` where applicable so apps
+/// reading scancodes work too, and resolving each modifier's scancode once keeps
+/// its press and release symmetric.
+fn chord_inputs(modifiers: &[String], key_vk: VIRTUAL_KEY, key_scan: u32) -> Vec<INPUT> {
+    let mod_keys: Vec<(VIRTUAL_KEY, u32)> = modifiers
+        .iter()
+        .filter_map(|m| modifier_vk(m))
+        .map(|vk| (vk, unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) }))
+        .collect();
+    build_chord(&mod_keys, (key_vk, key_scan), |(vk, scan), up| {
+        scanned_key_input(vk, scan, up)
+    })
 }
 
 fn insert_all(events: &[INPUT], sent: &mut Sent) -> Result<()> {
     Dispatch::current().admit()?;
-    let inserted = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) };
-    if inserted > 0 {
-        *sent = Sent::Unread;
-    }
-    if inserted as usize == events.len() {
+    if events.is_empty() {
         return Ok(());
     }
-    Err(blocked(inserted, events.len()).into())
+    let send =
+        |batch: &[INPUT]| unsafe { SendInput(batch, std::mem::size_of::<INPUT>() as i32) as usize };
+    match insert_symmetric(events, send) {
+        Ok(()) => {
+            *sent = Sent::Unread;
+            Ok(())
+        }
+        Err(inserted) => {
+            if inserted > 0 {
+                *sent = Sent::Unread;
+            }
+            Err(blocked(inserted as u32, events.len()).into())
+        }
+    }
 }
 
 /// Windows inserted only some events: the input desktop is locked or shows a
@@ -970,30 +964,29 @@ fn turn(
     front.confirm(actual, true)?;
     let queue = InputQueueAttachment::attach(actual);
     let mut sent = Sent::Nothing;
-    let mut result = body(queue.as_ref(), &mut sent);
-    if DesktopMode::foreground() {
-        // No pending handback can redirect a queued event.
-        return Ok(result?);
-    }
-    if result.is_ok() && sent == Sent::Unread {
-        match &queue {
-            Some(queue) if queue.wait_for_drain(READ_LIMIT) => sent = Sent::Read,
+    let result = body(queue.as_ref(), &mut sent);
+    // Keep the target's queue attached until it has read every inserted event:
+    // detaching resets the shared key state, so an unread chord loses its
+    // modifiers in foreground mode too, and restoring earlier in background
+    // mode hands the unread tail to another window (#4477, #10691).
+    finish_turn(
+        queue,
+        sent,
+        result,
+        DesktopMode::foreground(),
+        |attached| match attached {
+            Some(queue) if queue.wait_for_drain(READ_LIMIT) => Ok(()),
             Some(queue) => {
                 queue.log_stall(actual);
-                result = Err(stalled(front, "input_delivery_stalled", "the input").into());
+                Err(stalled(front, "input_delivery_stalled", "the input"))
             }
             None => {
                 sleep(Duration::from_millis(40));
-                sent = Sent::Read;
+                Ok(())
             }
-        }
-    }
-    drop(queue);
-    let Some(why) = sent.keeps_front() else {
-        return Ok(result?);
-    };
-    front.stay(why);
-    result.map_err(|error| Refusal::from(error).beside(format!("the target stays in front: {why}")))
+        },
+        |why| front.stay(why),
+    )
 }
 
 /// Unassigned virtual key used as a harmless input-drain sentinel (the same
@@ -1709,19 +1702,57 @@ mod punctuation_chord_layout_tests {
 }
 
 #[cfg(test)]
-mod turn_tests {
-    use super::Sent;
+mod chord_input_tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_A, VK_CONTROL, VK_DELETE, VK_LWIN, VK_SHIFT, VK_Z,
+    };
+
+    fn key_fields(input: &INPUT) -> (u16, u16, u32) {
+        let ki = unsafe { input.Anonymous.ki };
+        (ki.wVk.0, ki.wScan, ki.dwFlags.0)
+    }
 
     #[test]
-    fn the_front_goes_back_only_when_no_unread_input_can_follow_it() {
-        for (sent, stays) in [
-            (Sent::Nothing, false),
-            (Sent::Read, false),
-            (Sent::Unread, true),
-            (Sent::Lost, true),
-        ] {
-            assert_eq!(sent.keeps_front().is_some(), stays, "{sent:?}");
-        }
+    fn chord_inputs_preserve_symmetric_order_and_key_flags() {
+        let mods: Vec<String> = ["ctrl", "shift"].into_iter().map(str::to_owned).collect();
+        let events = chord_inputs(&mods, VK_Z, 0x2C);
+        let expected = [
+            key_input(VK_CONTROL, false),
+            key_input(VK_SHIFT, false),
+            scanned_key_input(VK_Z, 0x2C, false),
+            scanned_key_input(VK_Z, 0x2C, true),
+            key_input(VK_SHIFT, true),
+            key_input(VK_CONTROL, true),
+        ];
+        assert_eq!(
+            events.iter().map(key_fields).collect::<Vec<_>>(),
+            expected.iter().map(key_fields).collect::<Vec<_>>(),
+        );
+
+        let plain = chord_inputs(&[], VK_A, 0x1E);
+        assert_eq!(
+            plain.iter().map(key_fields).collect::<Vec<_>>(),
+            vec![
+                key_fields(&scanned_key_input(VK_A, 0x1E, false)),
+                key_fields(&scanned_key_input(VK_A, 0x1E, true)),
+            ],
+        );
+
+        let ctrl_del = chord_inputs(&["ctrl".to_owned(), "unknown".to_owned()], VK_DELETE, 0x53);
+        assert_eq!(ctrl_del.len(), 4);
+        assert_eq!(key_fields(&ctrl_del[0]).2 & KEYEVENTF_EXTENDEDKEY.0, 0);
+        assert_ne!(key_fields(&ctrl_del[1]).2 & KEYEVENTF_EXTENDEDKEY.0, 0);
+        assert_ne!(key_fields(&ctrl_del[2]).2 & KEYEVENTF_EXTENDEDKEY.0, 0);
+        assert_ne!(key_fields(&ctrl_del[3]).2 & KEYEVENTF_KEYUP.0, 0);
+
+        let win_a = chord_inputs(&["win".to_owned()], VK_A, 0x1E);
+        assert_eq!(
+            key_fields(&win_a[0]),
+            key_fields(&key_input(VK_LWIN, false))
+        );
+        assert_ne!(key_fields(&win_a[0]).2 & KEYEVENTF_EXTENDEDKEY.0, 0);
+        assert_ne!(key_fields(&win_a[3]).2 & KEYEVENTF_EXTENDEDKEY.0, 0);
     }
 }
 

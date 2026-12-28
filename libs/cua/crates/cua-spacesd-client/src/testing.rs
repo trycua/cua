@@ -1,7 +1,8 @@
 //! In-process mock cua-spacesd for tests (feature `testing`).
 //!
 //! Implements the generated `System`, `Process`, `Filesystem`, `Computer`,
-//! `Windows`, `Accessibility`, `Stream`, `Teleport` (session import only) and
+//! `Windows`, `Accessibility`, `Stream`, `Teleport` (session import, and file
+//! transfers into the in-memory files that keep both on a conflict) and
 //! `Tunnel` (`Forward` plus the ticketed `/tunnel` WebSocket, which relays to
 //! a real loopback port; advertise `tunnel.forward` to expose it) server traits with in-memory state, served over native gRPC
 //! and gRPC-Web on one loopback port (like the real driver). Processes are
@@ -373,6 +374,8 @@ pub struct MockState {
     /// In-progress teleport imports by id.
     teleport_uploads: Mutex<HashMap<String, TeleportUpload>>,
     teleport_imports: Mutex<Vec<TeleportImport>>,
+    /// In-progress file transfers by id.
+    transfers: Mutex<HashMap<String, FileTransfer>>,
     /// `TeleportService.WipeImport` requests, in order.
     teleport_wipes: Mutex<Vec<pb::WipeImportRequest>>,
     /// The relay this mock was attached to (`SystemService.AttachRelay`),
@@ -405,6 +408,18 @@ pub struct MockState {
     /// Answers a `sh -c LINE` process before the simulated programs do, for
     /// tests that need a script's real effect ([`ScriptHandler`]).
     pub script_handler: Mutex<Option<ScriptHandler>>,
+}
+
+/// A `BeginReceiveFiles` transfer: its Downloads subdirectory, its entries
+/// and the bytes received for each.
+struct FileTransfer {
+    subdir: String,
+    entries: Vec<pb::TransferEntry>,
+    data: Vec<Vec<u8>>,
+}
+
+fn no_transfer(id: &str) -> Status {
+    Status::not_found(format!("unknown transfer {id:?}"))
 }
 
 #[derive(Clone)]
@@ -3391,30 +3406,108 @@ impl TeleportService for Svc {
 
     async fn begin_receive_files(
         &self,
-        _: tonic::Request<pb::BeginReceiveFilesRequest>,
+        req: tonic::Request<pb::BeginReceiveFilesRequest>,
     ) -> Result<tonic::Response<pb::BeginReceiveFilesResponse>, Status> {
-        Err(Status::unimplemented("mock: file transfers"))
+        let req = req.into_inner();
+        if req.conflict_policy() != pb::ConflictPolicy::Rename {
+            return Err(Status::unimplemented("mock: transfers only keep both"));
+        }
+        self.0.transfers.lock().unwrap().insert(
+            req.transfer_id.clone(),
+            FileTransfer {
+                subdir: req.destination_subdir,
+                data: vec![vec![]; req.entries.len()],
+                entries: req.entries.clone(),
+            },
+        );
+        Ok(tonic::Response::new(pb::BeginReceiveFilesResponse {
+            transfer_id: req.transfer_id,
+            accepted: req.entries,
+            ..Default::default()
+        }))
     }
 
     async fn receive_files_chunk(
         &self,
-        _: tonic::Request<pb::ReceiveFilesChunkRequest>,
+        req: tonic::Request<pb::ReceiveFilesChunkRequest>,
     ) -> Result<tonic::Response<pb::ReceiveFilesChunkResponse>, Status> {
-        Err(Status::unimplemented("mock: file transfers"))
+        let req = req.into_inner();
+        let mut transfers = self.0.transfers.lock().unwrap();
+        let data = transfers
+            .get_mut(&req.transfer_id)
+            .and_then(|t| t.data.get_mut(req.index as usize))
+            .ok_or_else(|| no_transfer(&req.transfer_id))?;
+        if req.offset != data.len() as u64 {
+            return Err(Status::failed_precondition("offset"));
+        }
+        data.extend_from_slice(&req.data);
+        Ok(tonic::Response::new(pb::ReceiveFilesChunkResponse {
+            received_bytes: data.len() as u64,
+            duplicate: false,
+        }))
     }
 
     async fn commit_receive_files(
         &self,
-        _: tonic::Request<pb::CommitReceiveFilesRequest>,
+        req: tonic::Request<pb::CommitReceiveFilesRequest>,
     ) -> Result<tonic::Response<pb::CommitReceiveFilesResponse>, Status> {
-        Err(Status::unimplemented("mock: file transfers"))
+        let id = req.into_inner().transfer_id;
+        let t = self
+            .0
+            .transfers
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .ok_or_else(|| no_transfer(&id))?;
+        let destination = format!("{}/Downloads/{}", home_of(&self.0.agent_user()), t.subdir);
+        let destination = destination.trim_end_matches('/').to_string();
+        let mut files = vec![];
+        for (e, data) in t.entries.iter().zip(t.data) {
+            if e.directory {
+                continue;
+            }
+            let sha256 = hex::encode(Sha256::digest(&data));
+            if sha256 != e.sha256 {
+                return Err(Status::failed_precondition("checksum"));
+            }
+            // `name (n).ext` beside a file that exists, like the real one.
+            let (dir, name) = e
+                .relative_path
+                .rsplit_once('/')
+                .unwrap_or(("", &e.relative_path));
+            let dir = format!("{destination}/{dir}");
+            let dir = dir.trim_end_matches('/');
+            let (stem, ext) = match name.rfind('.') {
+                Some(i) if i > 0 => name.split_at(i),
+                _ => (name, ""),
+            };
+            let mut path = format!("{dir}/{name}");
+            let mut n = 0;
+            while self.0.file(&path).is_some() {
+                n += 1;
+                path = format!("{dir}/{stem} ({n}){ext}");
+            }
+            files.push(pb::ReceivedFile {
+                path: path.clone(),
+                size: data.len() as u64,
+                sha256,
+            });
+            self.0.put_file(&path, data);
+        }
+        Ok(tonic::Response::new(pb::CommitReceiveFilesResponse {
+            destination,
+            files,
+            skipped: vec![],
+        }))
     }
 
     async fn abort_receive_files(
         &self,
-        _: tonic::Request<pb::AbortReceiveFilesRequest>,
+        req: tonic::Request<pb::AbortReceiveFilesRequest>,
     ) -> Result<tonic::Response<pb::AbortReceiveFilesResponse>, Status> {
-        Err(Status::unimplemented("mock: file transfers"))
+        let id = req.into_inner().transfer_id;
+        self.0.transfers.lock().unwrap().remove(&id);
+        Ok(tonic::Response::new(pb::AbortReceiveFilesResponse {}))
     }
 }
 

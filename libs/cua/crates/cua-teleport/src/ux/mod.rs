@@ -45,7 +45,7 @@ pub use plan::{
     ApprovedPlan, Consent, ConsentItem, ConsentKind, FileStat, PlanOptions, PlanStep, SpaceFacts,
     TeleportPlan,
 };
-pub use run::{RunEvent, RunPhase, RunReport};
+pub use run::{RunEvent, RunPhase, RunReport, SentItem};
 
 use crate::{ExportRegistry, Platform};
 

@@ -30,6 +30,7 @@
 //! handled here and goes the normal way.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -241,6 +242,9 @@ struct Inner {
     failures: HashMap<String, (Instant, u32)>,
     /// Device enrollment calls per account: (window start, calls).
     device_calls: HashMap<String, (Instant, u32)>,
+    /// Pairing codes tried without a match, per account: (window start,
+    /// misses).
+    code_misses: HashMap<String, (Instant, u32)>,
 }
 
 /// The limits of the unauthenticated viewer path and of header tickets that
@@ -256,7 +260,67 @@ pub const DEVICE_CALLS_PER_WINDOW: u32 = 40;
 /// The window of [`DEVICE_CALLS_PER_WINDOW`].
 pub const DEVICE_CALL_WINDOW: Duration = Duration::from_secs(60);
 
+/// Pairing codes that match nothing, per account, before further ones are
+/// refused for the rest of [`CODE_MISS_WINDOW`].
+pub const CODE_MISSES_PER_WINDOW: u32 = 10;
+/// The window of [`CODE_MISSES_PER_WINDOW`].
+pub const CODE_MISS_WINDOW: Duration = Duration::from_secs(60);
+/// Accounts counted at once.
+const CODE_MISS_KEYS: usize = 20_000;
+
+/// The network a client address stands for: the address itself, or the /64 of
+/// an IPv6 one (a single host has a whole /64 to pick addresses from).
+pub fn client_network(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+    }
+}
+
 impl ViewerLimits {
+    /// Counts one try of a pairing code by `account` as a miss, before it is
+    /// compared, so tries made at once cannot slip past the limit; a match
+    /// takes it back ([`Self::code_matched`]). `Err(wait)` when the account
+    /// has used up its misses. The client's address does not count: the web
+    /// app calls for everyone from a few shared addresses, and a code only
+    /// ever matches the caller's own account.
+    pub fn code_try(&self, account: &str) -> Result<(), Duration> {
+        let now = Instant::now();
+        let mut g = self.inner.lock().expect("viewer limits");
+        let misses = &mut g.code_misses;
+        let age = |at: Instant| now.saturating_duration_since(at);
+        if !misses.contains_key(account) && misses.len() >= CODE_MISS_KEYS {
+            misses.retain(|_, (at, _)| age(*at) < CODE_MISS_WINDOW);
+            // Still full of live entries: refuse rather than stop counting.
+            if misses.len() >= CODE_MISS_KEYS {
+                return Err(CODE_MISS_WINDOW);
+            }
+        }
+        let slot = misses.entry(account.to_owned()).or_insert((now, 0));
+        if age(slot.0) >= CODE_MISS_WINDOW {
+            *slot = (now, 0);
+        }
+        if slot.1 >= CODE_MISSES_PER_WINDOW {
+            return Err(CODE_MISS_WINDOW.saturating_sub(age(slot.0)));
+        }
+        slot.1 += 1;
+        Ok(())
+    }
+
+    /// Takes back the miss [`Self::code_try`] counted: the code matched.
+    pub fn code_matched(&self, account: &str) {
+        let mut g = self.inner.lock().expect("viewer limits");
+        if let Some(slot) = g.code_misses.get_mut(account) {
+            slot.1 = slot.1.saturating_sub(1);
+        }
+    }
+
     /// Counts a device enrollment call of `account`; `Err(wait)` when it made
     /// more than [`DEVICE_CALLS_PER_WINDOW`] in the window.
     pub fn device_call(&self, account: &str) -> Result<(), Duration> {
@@ -507,6 +571,45 @@ mod tests {
         }
         assert!(l.ticket_blocked("a").is_some());
         assert!(l.ticket_blocked("b").is_none());
+    }
+
+    #[test]
+    fn code_misses_block_only_their_account_and_matches_do_not_count() {
+        let l = ViewerLimits::default();
+        for _ in 0..50 {
+            l.code_try("ada").unwrap();
+            l.code_matched("ada");
+        }
+        for _ in 0..CODE_MISSES_PER_WINDOW {
+            l.code_try("ada").unwrap();
+        }
+        let wait = l.code_try("ada").unwrap_err();
+        assert!(wait > Duration::ZERO && wait <= CODE_MISS_WINDOW);
+        for _ in 0..CODE_MISSES_PER_WINDOW {
+            l.code_try("bob").unwrap();
+        }
+        assert!(l.code_try("bob").is_err());
+    }
+
+    #[test]
+    fn code_misses_are_bounded() {
+        let l = ViewerLimits::default();
+        for i in 0..CODE_MISS_KEYS {
+            l.code_try(&format!("a{i}")).unwrap();
+        }
+        assert!(l.code_try("new").is_err());
+        assert!(l.code_try("a0").is_ok(), "already counted");
+        let held = l.inner.lock().unwrap().code_misses.len();
+        assert_eq!(held, CODE_MISS_KEYS);
+    }
+
+    #[test]
+    fn a_client_network_is_an_ipv4_address_or_an_ipv6_64() {
+        let net = |s: &str| client_network(s.parse().unwrap());
+        assert_eq!(net("203.0.113.7"), "203.0.113.7");
+        assert_eq!(net("::ffff:203.0.113.7"), "203.0.113.7");
+        assert_eq!(net("2001:db8:1:2::1"), net("2001:db8:1:2:ffff::9"));
+        assert_ne!(net("2001:db8:1:2::1"), net("2001:db8:1:3::1"));
     }
 
     #[test]

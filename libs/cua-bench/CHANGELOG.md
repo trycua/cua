@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.53](https://github.com/trycua/cua/compare/bench-v0.4.52...bench-v0.4.53) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** harden KiCad submission packaging, run process cleanup, calibration, and remote sync ([#10811](https://github.com/trycua/cua/issues/10811)) ([3b2f6ae](https://github.com/trycua/cua/commit/3b2f6ae7ea634e25c4d1e204c167407a8581e427))
+
 ## [0.4.52](https://github.com/trycua/cua/compare/bench-v0.4.51...bench-v0.4.52) (2026-12-28)
 
 

@@ -206,6 +206,11 @@ impl Order {
     fn is_live(&self, now: Instant) -> bool {
         self.actions > 0 || now < self.until
     }
+
+    /// Whether the order of its target below `front` is being kept.
+    fn is_kept(&self, front: i32, now: Instant) -> bool {
+        self.front == front && self.raises && self.is_live(now) && self.undo.is_armed()
+    }
 }
 
 impl Rights {
@@ -216,8 +221,7 @@ impl Rights {
     /// Whether the order of `target` below `front` is being kept. A transient
     /// raise from an earlier step is not the user's resting window order.
     pub(super) fn restores(&mut self, target: i32, front: i32, now: Instant) -> bool {
-        self.order(target)
-            .is_some_and(|o| o.front == front && o.raises && o.is_live(now) && o.undo.is_armed())
+        self.order(target).is_some_and(|o| o.is_kept(front, now))
     }
 
     /// The windows to put back above `target`, if `stack` shows it over one it
@@ -230,7 +234,7 @@ impl Rights {
         stack: &WindowStack,
     ) -> Option<Vec<StackedWindow>> {
         let now = Instant::now();
-        let kept = |o: &Order| o.front == front && o.raises && o.is_live(now) && o.undo.is_armed();
+        let kept = |o: &Order| o.is_kept(front, now);
         let disturbed =
             |o: &Order| stack.raised(o.target, front) || stack.displaced(o.target, &o.covering);
         let orders = || self.orders.iter().filter(|o| kept(o));
@@ -285,7 +289,7 @@ impl Rights {
                 .map(|o| o.covering.clone())
                 .unwrap_or(covering)
         } else {
-            covering
+            self.settled(target, front, now, covering)
         };
         let mut order = Order {
             target,
@@ -307,6 +311,31 @@ impl Rights {
         }
         let watched = std::mem::replace(known, order).watched;
         (raises, !watched)
+    }
+
+    /// `covering` without the windows that another kept order had below
+    /// `target`. They are above it only until that order is restored.
+    fn settled(
+        &self,
+        target: i32,
+        front: i32,
+        now: Instant,
+        mut covering: Vec<StackedWindow>,
+    ) -> Vec<StackedWindow> {
+        for order in &self.orders {
+            if order.target == target || !order.is_kept(front, now) {
+                continue;
+            }
+            let Some(rest) = order.covering.iter().rposition(|w| w.pid == target) else {
+                continue;
+            };
+            let below = &order.covering[rest + 1..];
+            covering.retain(|w| {
+                let of_target = w.pid == order.target && !order.covering.contains(w);
+                !of_target && !below.contains(w)
+            });
+        }
+        covering
     }
 
     /// An action on `target` ended, and its tail begins. Whether the caller
@@ -938,6 +967,50 @@ mod tests {
         assert!(!guard.restore_order(OTHER, USER, None));
         assert!(guard.restore_order(TARGET, USER, None));
         assert_eq!(fake.desk().stack, resting);
+    }
+
+    #[test]
+    fn an_action_on_a_covering_app_does_not_keep_an_order_that_is_being_restored() {
+        const OTHER: i32 = -73;
+        const THIRD: i32 = -74;
+        let resting = stack(&[
+            win(USER, true, 5),
+            win(OTHER, true, 4),
+            win(THIRD, true, 8),
+            win(TARGET, true, 3),
+        ]);
+        // The user's window alone is back, then one more of the others.
+        for partly in [
+            [
+                win(USER, true, 5),
+                win(TARGET, true, 3),
+                win(OTHER, true, 4),
+                win(THIRD, true, 8),
+            ],
+            [
+                win(THIRD, true, 8),
+                win(USER, true, 5),
+                win(TARGET, true, 3),
+                win(OTHER, true, 4),
+            ],
+        ] {
+            let (fake, guard) = desk();
+            ordered(guard, &resting);
+            let partly = stack(&partly);
+            fake.desk().stack = partly.clone();
+            let undo = armed(guard.desktop());
+            let covering = partly.covering(OTHER);
+            let now = Instant::now();
+            let begin = |rights: &mut Rights| {
+                rights.begin_with_covering(OTHER, USER, true, undo, now, covering)
+            };
+            begin(&mut guard.state().lock().rights);
+            for _ in 0..MAX_RESTORES {
+                guard.restore_order(TARGET, USER, None);
+                guard.restore_order(OTHER, USER, None);
+                assert_eq!(fake.desk().stack, resting);
+            }
+        }
     }
 
     /// An action, and the release of a key-focus theft, put back the user's

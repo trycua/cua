@@ -4034,16 +4034,11 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
         && !public_share
         && account_token(request.headers()).is_none()
         // A ticket in a header, the query (`ticket=`, `sig=`) or a WebSocket
-        // subprotocol: one account of failures per client and machine, so
-        // one client's forged tickets for one machine cannot lock out anyone
-        // else, or the same client's other machines.
+        // subprotocol: one account of failures per client and machine.
         && (!crate::grants::tickets_in(request.uri(), request.headers()).is_empty()
             || request.uri().query().is_some_and(|q| q.split('&').any(|p| p.starts_with("sig=")))))
     .then(|| {
-        format!(
-            "{}|{id}",
-            client_ip(&relay.config.trusted_proxies, &request)
-        )
+        crate::viewer::ticket_client(&client_ip(&relay.config.trusted_proxies, &request), &id)
     });
     if let Some(client) = &ticket_client {
         if let Some(wait) = relay.viewer_limits().ticket_blocked(client) {

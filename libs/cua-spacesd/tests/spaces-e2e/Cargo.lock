@@ -2575,6 +2575,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "socket2",
  "subtle",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",

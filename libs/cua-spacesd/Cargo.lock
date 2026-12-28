@@ -1609,6 +1609,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "socket2",
  "subtle",
  "tempfile",
  "tikv-jemalloc-ctl",

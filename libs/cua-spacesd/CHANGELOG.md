@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.1...cua-spacesd-v0.27.2) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** harden teleport imports and the PID 1 supervisor ([#10983](https://github.com/trycua/cua/issues/10983)) ([2744761](https://github.com/trycua/cua/commit/274476101b6142e1f8bffb68f3a88933affda7d1))
+
 ## [0.27.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.0...cua-spacesd-v0.27.1) (2026-12-28)
 
 

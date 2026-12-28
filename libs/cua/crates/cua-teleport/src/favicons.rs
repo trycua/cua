@@ -32,36 +32,6 @@ pub fn favicons_db(profile_dir: &Path) -> PathBuf {
     profile_dir.join("Favicons")
 }
 
-struct TempDir(PathBuf);
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn private_copy(src: &Path) -> Result<(TempDir, PathBuf), TeleportError> {
-    let dir = std::env::temp_dir().join(format!("cua-favicons-{:016x}", rand::random::<u64>()));
-    std::fs::create_dir(&dir)
-        .map_err(|e| TeleportError::Provider(format!("temp dir for Favicons: {e}")))?;
-    let guard = TempDir(dir.clone());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let dst = dir.join("Favicons");
-    crate::plain_copy::copy_named("Favicons", src, &dst)?;
-    // Recent commits live in the sidecars of a WAL or journal database.
-    for ext in ["-wal", "-shm", "-journal"] {
-        let mut from = src.as_os_str().to_owned();
-        from.push(ext);
-        let mut to = dst.as_os_str().to_owned();
-        to.push(ext);
-        let _ = crate::plain_copy::copy_data_only(Path::new(&from), Path::new(&to));
-    }
-    Ok((guard, dst))
-}
-
 fn is_png(b: &[u8]) -> bool {
     b.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a])
 }
@@ -76,11 +46,12 @@ pub fn read_favicons(db: &Path, sites: &[String]) -> Result<Vec<Favicon>, Telepo
             db.display()
         )));
     }
-    let (_guard, copy) = private_copy(db)?;
+    let copy = crate::plain_copy::PrivateCopy::of("Favicons", db)?;
     let run = || -> rusqlite::Result<Vec<Favicon>> {
         let conn = rusqlite::Connection::open_with_flags(
-            &copy,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            copy.path(),
+            // Writable: SQLite must be able to roll back a copied journal.
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         let mut stmt = conn.prepare(
             "SELECT b.image_data FROM icon_mapping m \

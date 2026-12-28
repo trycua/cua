@@ -315,10 +315,24 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// Whether a manifest key is the browser's cookie store.
+fn key_name(key: &str) -> &str {
+    key.rsplit('/').next().unwrap_or(key)
+}
+
+/// Whether a manifest key is the browser's cookie store (Chromium's, Firefox's).
 fn is_cookie_key(key: &str) -> bool {
-    let name = key.rsplit('/').next().unwrap_or(key);
-    name.eq_ignore_ascii_case("cookies")
+    let name = key_name(key);
+    name.eq_ignore_ascii_case("cookies") || name == "cookies.sqlite"
+}
+
+/// Whether a manifest key is a Firefox session file. It holds the session
+/// cookies of every site in one compressed blob, so it cannot be narrowed to
+/// the chosen ones.
+fn is_session_store_key(key: &str) -> bool {
+    matches!(
+        key_name(key),
+        "sessionstore.jsonlz4" | "sessionstore-backups"
+    )
 }
 
 /// Consent, as a UI collects it.
@@ -530,18 +544,18 @@ impl TeleportPlan {
             .map(|c| c.key.clone())
             .collect();
         // What the user turned off in the review leaves the plan: first the
-        // items they excluded, then, when they chose domains, the cookie
+        // items they excluded, then, when they chose domains, the session
+        // files (every site's cookies, whatever was chosen) and the cookie
         // store itself if no domain was chosen (nothing to read).
         let mut drop_keys: Vec<String> = consent.exclude.clone();
-        if consent
-            .cookie_domains
-            .as_ref()
-            .is_some_and(|d| d.is_empty())
-        {
+        if let Some(domains) = &consent.cookie_domains {
             drop_keys.extend(
                 self.consent
                     .iter()
-                    .filter(|c| is_cookie_key(&c.key))
+                    .filter(|c| {
+                        is_session_store_key(&c.key)
+                            || (domains.is_empty() && is_cookie_key(&c.key))
+                    })
                     .map(|c| c.key.clone()),
             );
         }
@@ -1361,6 +1375,55 @@ mod tests {
             Some(&["i1".to_string()][..])
         );
         assert!(p.approve(ok).unwrap().plan().from_vault.is_none());
+    }
+
+    /// Firefox: choosing sites never sends another site's session, and
+    /// choosing none sends no cookies at all.
+    #[test]
+    fn a_choice_of_sites_holds_for_firefox_too() {
+        let mut m = chrome_manifest();
+        m.provider_id = "firefox".into();
+        m.items = [
+            ("firefox/tabs.json", false),
+            ("firefox/cookies.sqlite", true),
+            ("firefox/sessionstore.jsonlz4", true),
+            ("firefox/sessionstore-backups", true),
+        ]
+        .map(|(rel, sensitive)| ManifestItem {
+            label: rel.into(),
+            rel_path: rel.into(),
+            est_bytes: 1,
+            sensitive,
+            default_checked: !sensitive,
+            count: None,
+            count_noun: None,
+        })
+        .to_vec();
+        let mut o = PlanOptions::new(MoveKind::AppWithState);
+        o.sensitive_groups = vec![SensitiveGroup::SignIns];
+        let sent = |cookie_domains: Option<Vec<String>>| {
+            build(
+                &entry("Firefox", "org.mozilla.firefox"),
+                &facts("aarch64"),
+                &o,
+                Some(&m),
+                &[],
+            )
+            .unwrap()
+            .approve(Consent {
+                cookie_domains,
+                ..ok()
+            })
+            .unwrap()
+            .plan()
+            .consented(ConsentKind::is_state)
+        };
+        assert_eq!(sent(None).len(), 4);
+        assert_eq!(
+            sent(Some(vec!["github.com".into()])),
+            ["firefox/tabs.json", "firefox/cookies.sqlite"]
+        );
+        assert_eq!(sent(Some(vec![])), ["firefox/tabs.json"]);
     }
 
     fn ok() -> Consent {

@@ -215,6 +215,9 @@ pub const OPT_IN_ITEMS: &[(&str, &str, SensitiveGroup)] = &[
     (chrome::ID, "Login Data", SensitiveGroup::Passwords),
     (chrome::ID, "History", SensitiveGroup::History),
     (firefox::ID, "cookies.sqlite", SensitiveGroup::SignIns),
+    // Firefox's session files hold the session cookies of every site.
+    (firefox::ID, "sessionstore.jsonlz4", SensitiveGroup::SignIns),
+    (firefox::ID, "sessionstore-backups", SensitiveGroup::SignIns),
     (firefox::ID, "logins.json", SensitiveGroup::Passwords),
     (firefox::ID, "key4.db", SensitiveGroup::Passwords),
     (firefox::ID, "places.sqlite", SensitiveGroup::History),

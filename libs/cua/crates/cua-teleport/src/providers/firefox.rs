@@ -152,9 +152,6 @@ impl ExportProvider for FirefoxProvider {
             && let Some(dir) = &profile
         {
             for (name, sensitive) in PROFILE_FILES {
-                if *name == "sessionstore.jsonlz4" {
-                    continue; // already added above
-                }
                 let disk = dir.join(name);
                 if !disk.is_file() {
                     continue;
@@ -184,8 +181,10 @@ impl ExportProvider for FirefoxProvider {
                 let bytes = dir_len(&disk);
                 total += bytes;
                 // Site storage carries logged-in web-app state → checked;
-                // extensions default off (bulky, optional).
-                let checked = *name == "storage" || *name == "sessionstore-backups";
+                // extensions default off (bulky, optional). The session
+                // backups hold session cookies, so they are an opt-in like
+                // the cookies; the open tabs travel as their own item.
+                let checked = *name == "storage";
                 items.push(item(
                     &format!("{}/", pretty_dir(name)),
                     &format!("{BUNDLE_PREFIX}/{name}"),
@@ -481,6 +480,7 @@ fn describe_file(name: &str, disk: &Path) -> (&'static str, Option<(u64, &'stati
         "cert9.db" => ("Certificates", None),
         "permissions.sqlite" => ("Site permissions", None),
         "webappsstore.sqlite" => ("Local storage", None),
+        "sessionstore.jsonlz4" => ("Last session, with its session cookies", None),
         _ => ("Profile data", None),
     }
 }
@@ -488,7 +488,7 @@ fn describe_file(name: &str, disk: &Path) -> (&'static str, Option<(u64, &'stati
 fn pretty_dir(name: &str) -> &str {
     match name {
         "storage" => "Site data",
-        "sessionstore-backups" => "Session backups",
+        "sessionstore-backups" => "Session backups, with session cookies",
         "extensions" => "Extensions",
         "browser-extension-data" => "Extension data",
         other => other,
@@ -592,10 +592,19 @@ fn mozlz4_decode(bytes: &[u8]) -> Option<Vec<u8>> {
     lz4_block_decompress(&bytes[MAGIC.len() + 4..], size)
 }
 
-/// Decompress one raw LZ4 block into an output of exactly `dest_size` bytes.
+/// Largest session store decoded.
+const MAX_SESSION_BYTES: usize = 256 * 1024 * 1024;
+
+/// Decompress one raw LZ4 block into an output of at most `dest_size` bytes.
 /// A compact, dependency-free implementation of the LZ4 block format.
+/// `dest_size` is the file's own claim: more than [`MAX_SESSION_BYTES`], or a
+/// block that expands past it, is refused.
 fn lz4_block_decompress(src: &[u8], dest_size: usize) -> Option<Vec<u8>> {
-    let mut out: Vec<u8> = Vec::with_capacity(dest_size);
+    if dest_size > MAX_SESSION_BYTES {
+        return None;
+    }
+    // Grows with what is decoded: a size is a claim, not a reservation.
+    let mut out: Vec<u8> = Vec::new();
     let mut i = 0usize;
     // A varlength field: sum 0xFF bytes until a non-0xFF terminator.
     let read_len = |src: &[u8], i: &mut usize, mut len: usize| -> Option<usize> {
@@ -616,7 +625,7 @@ fn lz4_block_decompress(src: &[u8], dest_size: usize) -> Option<Vec<u8>> {
         if lit == 15 {
             lit = read_len(src, &mut i, lit)?;
         }
-        if i + lit > src.len() {
+        if lit > src.len() - i || lit > dest_size - out.len() {
             return None;
         }
         out.extend_from_slice(&src[i..i + lit]);
@@ -635,19 +644,18 @@ fn lz4_block_decompress(src: &[u8], dest_size: usize) -> Option<Vec<u8>> {
             mlen = read_len(src, &mut i, mlen)?;
         }
         mlen += 4; // minmatch
+        if mlen > dest_size - out.len() {
+            return None;
+        }
         let start = out.len() - offset;
         for k in 0..mlen {
             let byte = out[start + k]; // overlapping copies are intentional
             out.push(byte);
         }
     }
-    if out.len() == dest_size {
-        Some(out)
-    } else {
-        // A truncated/oversized decode still yields usable JSON up to a point;
-        // accept it so a slightly-off size hint doesn't drop the whole session.
-        Some(out)
-    }
+    // Shorter than claimed is accepted, so a slightly-off size hint doesn't drop
+    // the whole session.
+    Some(out)
 }
 
 /// Count saved logins in a `logins.json`.
@@ -696,6 +704,12 @@ mod tests {
         let p = dir.path().join("Profiles").join("abc.default-release");
         std::fs::create_dir_all(p.join("storage/default/https+++example.com")).unwrap();
         std::fs::write(p.join("sessionstore.jsonlz4"), b"mozLz40\0fake").unwrap();
+        std::fs::create_dir_all(p.join("sessionstore-backups")).unwrap();
+        std::fs::write(
+            p.join("sessionstore-backups/recovery.jsonlz4"),
+            b"mozLz40\0fake",
+        )
+        .unwrap();
         std::fs::write(p.join("cookies.sqlite"), b"SQLite format 3\0cookies").unwrap();
         std::fs::write(p.join("key4.db"), b"SQLite format 3\0key").unwrap();
         std::fs::write(
@@ -781,7 +795,17 @@ mod tests {
             "firefox/logins.json",
             "firefox/key4.db",
             "firefox/places.sqlite",
+            // Both hold the live session cookies.
+            "firefox/sessionstore.jsonlz4",
+            "firefox/sessionstore-backups",
         ] {
+            assert!(
+                manifest
+                    .items
+                    .iter()
+                    .any(|i| i.rel_path == withheld && i.sensitive),
+                "{withheld} is not listed as sensitive"
+            );
             assert!(
                 !checked.contains(&withheld),
                 "{withheld} is checked: {checked:?}"
@@ -974,6 +998,20 @@ mod tests {
         assert_eq!(
             tabs_from_sessionstore(&value),
             vec!["https://x/".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_session_store_cannot_expand_past_what_it_claims() {
+        // One literal, then a match of it: 1 + 4 + 15 + 255 + 1 = 276 bytes.
+        let block = [0x1f, b'x', 1, 0, 255, 1];
+        assert_eq!(lz4_block_decompress(&block, 276).unwrap().len(), 276);
+        assert!(lz4_block_decompress(&block, 275).is_none());
+        let blob = |size: u32| [&b"mozLz40\0"[..], &size.to_le_bytes(), &block].concat();
+        assert!(mozlz4_decode(&blob(276)).is_some());
+        assert!(
+            mozlz4_decode(&blob(u32::MAX)).is_none(),
+            "a 4 GiB claim is refused"
         );
     }
 

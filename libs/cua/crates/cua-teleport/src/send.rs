@@ -296,8 +296,9 @@ impl std::fmt::Debug for SendOptions {
     }
 }
 
-/// A captured, not yet uploaded, bundle.
-#[derive(Clone, Debug)]
+/// A captured, not yet uploaded, bundle. `Debug` prints the size, never the
+/// session itself.
+#[derive(Clone)]
 pub struct ExportedBundle {
     /// Provider id (the receiver's importer).
     pub provider_id: String,
@@ -311,6 +312,19 @@ pub struct ExportedBundle {
     pub selected: Vec<ManifestItem>,
     /// Manifest items that were not (default selection only).
     pub withheld: Vec<ManifestItem>,
+}
+
+impl std::fmt::Debug for ExportedBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExportedBundle")
+            .field("provider_id", &self.provider_id)
+            .field("scope", &self.scope)
+            .field("bytes_len", &self.bytes.len())
+            .field("sha256", &self.sha256)
+            .field("selected", &self.selected)
+            .field("withheld", &self.withheld)
+            .finish()
+    }
 }
 
 /// The result of a completed send.
@@ -806,6 +820,25 @@ mod tests {
             sensitive,
             default_checked,
         }
+    }
+
+    #[test]
+    fn debug_never_prints_the_captured_session() {
+        let text = format!(
+            "{:?}",
+            ExportedBundle {
+                provider_id: "p".into(),
+                scope: TransferScope::FullProfile,
+                bytes: b"AB".to_vec(),
+                sha256: "00".into(),
+                selected: vec![],
+                withheld: vec![],
+            }
+        );
+        assert!(
+            text.contains("bytes_len: 2") && !text.contains("65, 66"),
+            "{text}"
+        );
     }
 
     fn manifest() -> TransferManifest {

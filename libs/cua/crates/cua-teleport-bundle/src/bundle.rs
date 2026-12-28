@@ -48,6 +48,9 @@ pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 /// Size of a tar header, and the alignment of entry data.
 const TAR_BLOCK_BYTES: u64 = 512;
 
+/// The permission bits an entry may carry: never setuid, setgid or sticky.
+const MODE_BITS: u32 = 0o777;
+
 /// A single file described in the bundle header.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BundleEntry {
@@ -191,7 +194,7 @@ impl<W: Write> BundleWriter<W> {
         }
         self.entries.push(BundleEntry {
             rel_path,
-            mode,
+            mode: mode & MODE_BITS,
             byte_len: bytes.len() as u64,
             sha256: hex_sha256(bytes),
         });
@@ -315,12 +318,23 @@ fn header_path<R: Read>(entry: &tar::Entry<'_, R>) -> String {
     String::from_utf8_lossy(&entry.path_bytes()).into_owned()
 }
 
-/// A verified entry yielded by [`BundleReader`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A verified entry yielded by [`BundleReader`]. `Debug` prints the size, never
+/// the content: it can be a cookie store or a credential.
+#[derive(Clone, PartialEq, Eq)]
 pub struct VerifiedEntry {
     pub rel_path: String,
     pub mode: u32,
     pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for VerifiedEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedEntry")
+            .field("rel_path", &self.rel_path)
+            .field("mode", &format_args!("{:o}", self.mode))
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
 }
 
 /// Reads and verifies a [`SessionBundle`] tar stream. Construct with
@@ -416,7 +430,15 @@ impl BundleReader {
                     declared.rel_path
                 )));
             }
-            let mode = entry.header().mode().unwrap_or(0o644);
+            // The manifest is what was agreed; a tar header that says
+            // otherwise is not a bundle this format writes.
+            let mode = entry.header().mode().map_err(TeleportError::Io)?;
+            if mode != declared.mode || mode & !MODE_BITS != 0 {
+                return Err(TeleportError::InvalidBundle(format!(
+                    "entry {rel_path:?} has mode {mode:o}, the manifest declares {:o}",
+                    declared.mode
+                )));
+            }
             let (bytes, next) = read_regular(&mut entry, &rel_path, declared.byte_len)?;
             if bytes.len() as u64 != declared.byte_len {
                 return Err(TeleportError::InvalidBundle(format!(
@@ -538,6 +560,60 @@ mod tests {
         assert_eq!(second.rel_path, "profile/Preferences");
         assert_eq!(second.mode & 0o777, 0o600);
         assert!(reader.next_entry().unwrap().is_none());
+    }
+
+    #[test]
+    fn debug_never_prints_an_entry_s_content() {
+        let entry = VerifiedEntry {
+            rel_path: "cookies.json".into(),
+            mode: 0o600,
+            bytes: b"AB".to_vec(),
+        };
+        let text = format!("{entry:?}");
+        assert!(
+            text.contains("cookies.json") && !text.contains("65, 66"),
+            "{text}"
+        );
+    }
+
+    /// A one-file bundle whose manifest and tar header state these modes.
+    fn with_modes(declared: u32, in_tar: u32) -> Vec<u8> {
+        let header = BundleHeader {
+            provider_id: "p".into(),
+            app_display_name: "P".into(),
+            scope: TransferScope::FullProfile,
+            entries: vec![BundleEntry {
+                rel_path: "key".into(),
+                mode: declared,
+                byte_len: 1,
+                sha256: hex_sha256(b"k"),
+            }],
+        };
+        let mut builder = Builder::new(Vec::new());
+        let manifest = serde_json::to_vec(&header).unwrap();
+        write_tar_file(&mut builder, MANIFEST_ENTRY, 0o644, &manifest).unwrap();
+        write_tar_file(&mut builder, "key", in_tar, b"k").unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn a_mode_is_the_declared_permission_bits_or_an_error() {
+        let open = |bytes: Vec<u8>| BundleReader::open(Cursor::new(bytes));
+        assert!(open(with_modes(0o600, 0o600)).is_ok());
+        for (declared, in_tar) in [(0o600, 0o666), (0o755, 0o4755), (0o4755, 0o4755)] {
+            assert!(
+                matches!(
+                    open(with_modes(declared, in_tar)),
+                    Err(TeleportError::InvalidBundle(_))
+                ),
+                "{declared:o} {in_tar:o}"
+            );
+        }
+        // The writer strips special bits instead of producing such a bundle.
+        let mut writer = BundleWriter::new(Vec::new(), "p", "P", TransferScope::FullProfile);
+        writer.add_bytes("tool", 0o6755, b"x").unwrap();
+        let entries = open(writer.finish().unwrap()).unwrap().read_all().unwrap();
+        assert_eq!(entries[0].mode, 0o755);
     }
 
     #[test]

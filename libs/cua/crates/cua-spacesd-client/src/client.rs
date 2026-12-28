@@ -475,12 +475,21 @@ impl SpacesdClient {
 
     /// This guest's long-term X25519 public key for sealed delivery (S1),
     /// if it reports one (`GetCapabilitiesResponse::machine_seal_public_key`,
-    /// empty from a guest image that predates this). `Ok(None)` for an
-    /// empty or wrong-length field rather than an error: an older guest is
-    /// an expected, common case, not a protocol failure.
+    /// empty from a guest image that predates this). `Ok(None)` only for an
+    /// empty field: an older guest is an expected, common case. A key of any
+    /// other length than 32 bytes is a protocol error, never "no key".
     pub async fn machine_seal_public_key(&self) -> Result<Option<[u8; 32]>> {
         let caps = self.capabilities().await?;
-        Ok(caps.machine_seal_public_key.as_slice().try_into().ok())
+        let key = caps.machine_seal_public_key.as_slice();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        key.try_into().map(Some).map_err(|_| {
+            Error::Protocol(format!(
+                "the Space reports a sealed-delivery key of {} bytes, not 32",
+                key.len()
+            ))
+        })
     }
 
     /// Whether the guest advertises `feature` as supported.

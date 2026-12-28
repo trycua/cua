@@ -72,6 +72,16 @@ enum LayerDownload {
         }
 
         func urlSession(
+            _ session: URLSession, task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(
+                CredentialRedirectGuard.redirected(
+                    request, from: response.url, originalURL: task.originalRequest?.url))
+        }
+
+        func urlSession(
             _ session: URLSession, downloadTask: URLSessionDownloadTask,
             didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
             totalBytesExpectedToWrite: Int64

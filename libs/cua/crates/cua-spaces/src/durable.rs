@@ -369,7 +369,12 @@ impl Spaces {
         let space = self.durable_of(name).map(|(_, s)| s);
         self.remember_durable(name, "");
         if let Some(s) = space {
+            let instance = self.inner.registry.meta(&s).map(|m| m.instance_id);
             let _ = self.inner.registry.remove(&s);
+            if let Some(instance) = instance.filter(|i| !i.is_empty()) {
+                self.retire_instance(&s, &instance, crate::instance::SpaceEnd::Deleted)
+                    .await;
+            }
             let _ = self.relay_machines().await;
         }
         Ok(format!(

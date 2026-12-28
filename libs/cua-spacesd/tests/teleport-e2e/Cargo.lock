@@ -1644,11 +1644,13 @@ dependencies = [
  "cua-teleport-bundle",
  "hex",
  "ignore",
+ "libc",
  "rand 0.8.8",
  "rusqlite",
  "serde",
  "serde_json",
  "sha2",
+ "xattr",
  "zeroize",
 ]
 

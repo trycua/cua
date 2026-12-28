@@ -28,5 +28,11 @@ zeroize = "1"
 # Writing the destination's real `Cookies` database (`cookies.rs`).
 rusqlite = { version = "0.40.1", default-features = false, features = ["bundled"] }
 
+[target.'cfg(unix)'.dependencies]
+# Reading a file an import replaces without following a symlink, and keeping
+# its extended attributes (`backups.rs`).
+libc = "0.2"
+xattr = "1.6"
+
 [dev-dependencies]
 tempfile.workspace = true

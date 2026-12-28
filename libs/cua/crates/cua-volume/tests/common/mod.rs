@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use cua_volume::backend::{Backend, Condition};
 use cua_volume::fs::FsBackend;
 use cua_volume::replica::simnet::{Impair, SimNet};
-use cua_volume::replica::{Config, Facts, Member, ReplicaNode, ReplicatedBackend};
+use cua_volume::replica::{Config, Facts, Member, ReplicaNode, ReplicatedBackend, Role};
 
 pub struct M {
     #[allow(dead_code)]
@@ -261,7 +261,8 @@ pub async fn group_ready(sim: &Sim, owner: &str) {
         true
     })
     .await;
-    // Everyone agrees on the owner, is connected, and believes the others are up.
+    // Everyone agrees on the owner, is connected, believes the others are up,
+    // and the machines that keep a copy have all of it.
     eventually_explained("the machines are connected and up", 15, || async {
         let mut issues = vec![];
         for m in sim.m.values() {
@@ -269,7 +270,13 @@ pub async fn group_ready(sim: &Sim, owner: &str) {
             if s.owner != owner {
                 issues.push(format!("{}: owner={}", m.id, s.owner));
             }
+            if s.role == Role::Replica && !(s.copy_complete && s.pending.is_empty()) {
+                issues.push(format!("{}: still copying", m.id));
+            }
             for p in &s.peers {
+                if p.role == Role::Replica && !p.copy_complete {
+                    issues.push(format!("{}->{}: still copying", m.id, p.id));
+                }
                 if !p.connected || p.health != "up" {
                     issues.push(format!(
                         "{}->{}: connected={} health={}",

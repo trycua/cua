@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use common::{Home, Out};
 use cua_keyvault::broker::{
-    Backend, BrokerConfig, Captured, DeliveryOutcome, FakePresence, ImportSpec, Inventory,
+    Backend, BrokerConfig, Captured, DeliveryOutcome, FakePresence, ImportSpec, Inventory, Target,
 };
 use cua_keyvault::model::PayloadEntry;
 use cua_keyvault::record::{self, CookieRecord};
@@ -28,6 +28,10 @@ struct NoBackend;
 
 #[async_trait::async_trait]
 impl Backend for NoBackend {
+    fn resolve_target(&self, name: &str) -> cua_keyvault::Result<String> {
+        Ok(format!("instance-of-{name}"))
+    }
+
     fn inventory(&self, _: &str, _: Option<&str>) -> cua_keyvault::Result<Inventory> {
         Err(cua_keyvault::Error::Unsupported("test".into()))
     }
@@ -36,7 +40,7 @@ impl Backend for NoBackend {
     }
     async fn deliver(
         &self,
-        _: &str,
+        _: &Target,
         _: &str,
         _: &str,
         _: Vec<PayloadEntry>,
@@ -44,7 +48,7 @@ impl Backend for NoBackend {
     ) -> cua_keyvault::Result<DeliveryOutcome> {
         Err(cua_keyvault::Error::Unsupported("test".into()))
     }
-    async fn wipe(&self, _: &str, _: &str) -> cua_keyvault::Result<Vec<String>> {
+    async fn wipe(&self, _: &str, _: Option<&str>, _: &str) -> cua_keyvault::Result<Vec<String>> {
         Ok(vec![])
     }
 }
@@ -87,6 +91,10 @@ fn fake_captured(app: &str, site: Option<&str>) -> Captured {
 
 #[async_trait::async_trait]
 impl Backend for FakeImportBackend {
+    fn resolve_target(&self, name: &str) -> cua_keyvault::Result<String> {
+        Ok(format!("instance-of-{name}"))
+    }
+
     fn inventory(&self, _: &str, _: Option<&str>) -> cua_keyvault::Result<Inventory> {
         Err(cua_keyvault::Error::Unsupported("test".into()))
     }
@@ -104,7 +112,7 @@ impl Backend for FakeImportBackend {
     }
     async fn deliver(
         &self,
-        _: &str,
+        _: &Target,
         _: &str,
         _: &str,
         _: Vec<PayloadEntry>,
@@ -112,7 +120,7 @@ impl Backend for FakeImportBackend {
     ) -> cua_keyvault::Result<DeliveryOutcome> {
         Err(cua_keyvault::Error::Unsupported("test".into()))
     }
-    async fn wipe(&self, _: &str, _: &str) -> cua_keyvault::Result<Vec<String>> {
+    async fn wipe(&self, _: &str, _: Option<&str>, _: &str) -> cua_keyvault::Result<Vec<String>> {
         Ok(vec![])
     }
 }

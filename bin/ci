@@ -346,7 +346,7 @@ def color(text: str, code: str) -> str:
 
 
 def pinned_rust_channel() -> Optional[str]:
-    """The toolchain CI pins (dtolnay/rust-toolchain@1.97.1 and rust-toolchain.toml)."""
+    """The toolchain CI pins (the `toolchain:` of dtolnay/rust-toolchain and rust-toolchain.toml)."""
     for p in (ROOT / "libs/cua/rust-toolchain.toml", ROOT / "libs/cua-driver/rust/rust-toolchain.toml"):
         if p.exists():
             m = re.search(r'^channel\s*=\s*"([^"]+)"', p.read_text(), re.M)

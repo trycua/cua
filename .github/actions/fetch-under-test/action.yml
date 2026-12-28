@@ -28,17 +28,17 @@ runs:
   using: composite
   steps:
     - if: contains(inputs.components, 'cua-spacesd')
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         name: under-test-cua-spacesd
         path: libs/cua-spacesd/target/release
     - if: contains(inputs.components, 'cua-driver')
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         name: under-test-cua-driver
         path: libs/cua-driver/rust/target/release
     - if: contains(format(' {0} ', inputs.components), ' cua ')
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       with:
         name: under-test-cua
         path: libs/cua/target/debug

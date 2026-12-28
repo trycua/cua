@@ -286,7 +286,9 @@ jobs:
         with:
           packages: >-
             protobuf-compiler libprotobuf-dev
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
@@ -317,7 +319,9 @@ jobs:
         with:
           packages: >-
             build-essential pkg-config libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev libxkbcommon-dev
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua-driver/rust
@@ -743,7 +747,9 @@ jobs:
           stamp="$(jq -r .stamp "$ev/summary-amd64.json")"
           [[ "$stamp" =~ ^[0-9]{8}-[0-9a-f]{7}$ ]] || { echo "no stamp in that run's evidence" >&2; exit 1; }
           echo "STAMP=$stamp" >>"$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.97.1
       - name: Tools and the cua CLI
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends protobuf-compiler libprotobuf-dev

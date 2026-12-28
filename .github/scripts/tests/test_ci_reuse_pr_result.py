@@ -213,7 +213,7 @@ def test_parse_mode():
 
 
 def test_a_new_toolchain_since_the_pr_run_reuses_nothing():
-    # dtolnay/rust-toolchain@stable moved between the PR run and the merge.
+    # The stable Rust toolchain moved between the PR run and the merge.
     reused, flags, why, *_ = decide(fp=OTHER_FP, subsets={"s": ["Generated contract and SDK bindings"]})
     assert reused == [] and flags == {"s": False}
     assert "runner image or a floating tool version changed" in why
@@ -478,7 +478,7 @@ def test_floating_inputs_are_fingerprinted(filename):
     assert flags == FLOATING[filename]
     assert flags <= set(reuse.FLOATS)
     # Anything the workflow installs from a moving spec has to be in the list.
-    if "dtolnay/rust-toolchain@stable" in text:
+    if "toolchain: stable" in text:
         assert "rust-stable" in flags
     if 'node-version: "22"' in text:
         assert "node-22" in flags

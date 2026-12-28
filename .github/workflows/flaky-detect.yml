@@ -35,7 +35,7 @@ jobs:
         run: python3 .github/scripts/flaky/flaky.py detect --out "$RUNNER_TEMP/flaky-results" --since-hours 26
       - name: Write the job summary
         run: python3 .github/scripts/flaky/flaky.py record --dir "$RUNNER_TEMP/flaky-results"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: flaky-jobscan
           path: ${{ runner.temp }}/flaky-results/

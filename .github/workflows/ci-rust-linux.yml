@@ -89,13 +89,14 @@ jobs:
       - uses: ./.github/actions/linux-rust-prep
         with:
           install-deps: "false"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: Verify shared fixture scroll journal
         run: node --test libs/cua-driver/tests/fixtures/shared/web/journal.test.cjs
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy
       - uses: ./.github/actions/rust-cache
         with:

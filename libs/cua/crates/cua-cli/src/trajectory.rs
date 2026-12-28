@@ -972,6 +972,8 @@ mod tests {
 
     /// A server over one archive, with files beside it that must stay private.
     struct Served {
+        // Keeps the TempDir alive on non-Unix; Unix tests inspect `.dir`.
+        #[cfg_attr(not(unix), allow(dead_code))]
         dir: tempfile::TempDir,
         port: u16,
         task: tokio::task::JoinHandle<Result<(), CuaError>>,

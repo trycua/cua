@@ -138,7 +138,20 @@ impl Restrictions {
 }
 impl Resources {
     pub(super) fn status(&self, policy: &Restrictions) -> Value {
-        serde_json::json!({"version":self.version,"sha256":self.digest,"expires_unix_ms":self.expires,"idle_timeout_seconds":self.idle.map(|d|d.as_secs()),"expired":policy.is_expired(),"idle_expired":false,"allow_count":policy.rules.len()-1,"deny_count":policy.disabled_tools.len(),"ask_count":0})
+        let count = |kind| {
+            policy
+                .rules
+                .iter()
+                .filter(|r| matches!(r,Rule::Tool{decision,..} if *decision==kind))
+                .count()
+        };
+        serde_json::json!({
+           "version":self.version,"sha256":self.digest,
+           "expires_unix_ms":self.expires,"idle_timeout_seconds":self.idle.map(|d|d.as_secs()),
+           "expired":policy.is_expired(),"idle_expired":false,
+           "allow_count":count(Decision::Allow),"deny_count":policy.disabled_tools.len()+count(Decision::Deny),
+           "ask_count":count(Decision::Ask)
+        })
     }
     pub(super) fn denied(&self, path: &Path) -> bool {
         entries(&self.data["files"]["deny"]).any(|v| {
@@ -162,7 +175,10 @@ impl Resources {
                 let (Some(parent), Some(file)) = (path.parent(), path.file_name()) else {
                     return false;
                 };
-                if path.is_symlink() {
+                // A missing target is writable only if the directory entry itself
+                // is absent. A dangling link also fails canonicalization.
+                if !matches!(path.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+                {
                     return false;
                 }
                 let Ok(parent) = parent.canonicalize() else {
@@ -331,6 +347,47 @@ impl Resources {
                 })
             }),
             _ => true,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn file_rules_reject_escapes_and_are_immutable_after_loading() {
+        let temp = tempfile::tempdir().unwrap();
+        let output = temp.path().join("shots");
+        std::fs::create_dir(&output).unwrap();
+        let document = temp.path().join("capabilities.json");
+        std::fs::write(&document,json!({
+          "version":3,"allow":["get_desktop_state"],"ask":["list_apps"],
+          "resources":{"desktop":{"display":true},"files":{"write":[{"dir":output,"recursive":true}]}}
+        }).to_string()).unwrap();
+        let policy = Restrictions::from_manifest_file(&document).unwrap();
+        std::fs::remove_file(document).unwrap();
+        let write = |name: &str| {
+            policy.decision(
+                "get_desktop_state",
+                &json!({"screenshot_out_file":output.join(name)}),
+            )
+        };
+        assert_eq!(write("screen.png"), Decision::Allow);
+        assert_eq!(write("../screen.png"), Decision::Deny);
+        assert_eq!(policy.decision("list_apps", &json!({})), Decision::Ask);
+        assert_eq!(
+            policy.decision("clipboard_read", &json!({})),
+            Decision::Deny
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(temp.path().join("outside"), output.join("dangling"))
+                .unwrap();
+            assert_eq!(write("dangling"), Decision::Deny);
+            std::os::unix::fs::symlink(temp.path(), output.join("alias")).unwrap();
+            assert_eq!(write("alias/screen.png"), Decision::Deny);
         }
     }
 }

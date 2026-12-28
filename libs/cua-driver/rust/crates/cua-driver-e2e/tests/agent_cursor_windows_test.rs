@@ -22,7 +22,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GetCursorPos, GetForegroundWindow, GetPropW, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TOPMOST,
+    GetWindowRect, IsWindowVisible, GWL_EXSTYLE, GW_HWNDPREV, WS_EX_TOPMOST,
 };
 
 #[test]
@@ -328,6 +328,138 @@ fn agent_cursor_move_does_not_leak_input() {
         assert_required_background_oracles(&passed);
         Observation::delivered(passed, Evidence::default())
     });
+}
+
+#[test]
+#[ignore]
+fn browser_actions_alone_show_the_session_cursor_on_the_browser_window() {
+    let label = "windows-desktop-agent-cursor-browser-only";
+    let case = CaseSpec::delivered(
+        label,
+        "desktop",
+        "win32",
+        "agent_cursor",
+        Targeting::Page,
+        Delivery::NotApplicable,
+        Scope::Window,
+        DriverRoute::WindowsOverlay,
+        vec![OracleKind::Focus, OracleKind::ZOrder, OracleKind::Cursor],
+    );
+    execute_case(case, |evidence| {
+        let mut driver = McpDriver::spawn_named_with_overlay_and_env(
+            label,
+            &[
+                cua_driver_testkit::SHARE_HOST_STATE,
+                ("CUA_DRIVER_PERMISSION_MODE", "unrestricted"),
+                ("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", "1"),
+            ],
+        )
+        .expect("required source-built driver with cursor overlay did not start");
+        *evidence = recording_evidence(driver.recording_dir());
+        let session = "windows-agent-cursor-browser-only";
+        let started = driver.call("start_session", serde_json::json!({"session": session}));
+        assert!(!started.is_error(), "{}", started.text());
+        let prepared = driver.call(
+            "browser_prepare",
+            serde_json::json!({
+                "session": session,
+                "allow_launch": true,
+                "profile": {"mode": "isolated_new"},
+            }),
+        );
+        assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
+        let pid = prepared.structured()["prepared_pid"].as_u64().unwrap() as u32;
+        let (window_id, bound) = bind_browser(&mut driver, session, pid);
+        let browser = HWND(window_id as *mut _);
+
+        assert_session_cursor_inside(&mut driver, session, browser);
+        let overlay = wait_for_overlay();
+        wait_until(Duration::from_secs(2), "cursor above the browser", || {
+            unsafe { IsWindowVisible(overlay) }.as_bool() && window_is_above(overlay, browser)
+        });
+
+        let front = launch_wpf_window(&mut driver);
+        bring_to_front(&mut driver, front);
+        let front = HWND(front.native_id as *mut _);
+        driver.start_behavior_recording();
+        let real_cursor_before = real_cursor_position();
+        let evaluated = driver.call(
+            "browser_cdp",
+            serde_json::json!({
+                "session": session,
+                "target_id": bound["target_id"],
+                "tab_id": bound["tabs"][0]["tab_id"],
+                "method": "Runtime.evaluate",
+                "params": {"expression": "1 + 1", "returnByValue": true},
+            }),
+        );
+        assert_eq!(
+            evaluated.structured()["result"]["result"]["value"],
+            2,
+            "{}",
+            evaluated.raw
+        );
+        assert_session_cursor_inside(&mut driver, session, browser);
+        wait_until(
+            Duration::from_secs(2),
+            "cursor between the front window and the browser",
+            || {
+                unsafe { IsWindowVisible(overlay) }.as_bool()
+                    && window_is_above(overlay, browser)
+                    && window_is_above(front, overlay)
+            },
+        );
+        assert_eq!(unsafe { GetForegroundWindow() }, front);
+        assert_eq!(real_cursor_position(), real_cursor_before);
+
+        let ended = driver.call("end_session", serde_json::json!({"session": session}));
+        assert!(!ended.is_error(), "{}", ended.text());
+        Observation::delivered(
+            vec![OracleKind::Focus, OracleKind::ZOrder, OracleKind::Cursor],
+            Evidence::default(),
+        )
+    });
+}
+
+fn bind_browser(driver: &mut McpDriver, session: &str, pid: u32) -> (u64, serde_json::Value) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let windows = driver.call("list_windows", serde_json::json!({"pid": pid}));
+        let ids = windows.structured()["windows"].as_array().into_iter();
+        for id in ids.flatten().filter_map(|w| w["window_id"].as_u64()) {
+            let state = driver.call(
+                "get_browser_state",
+                serde_json::json!({"session": session, "pid": pid, "window_id": id}),
+            );
+            if state.structured()["tabs"][0]["tab_id"].is_string() {
+                return (id, state.structured().clone());
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "browser window did not bind: {}",
+            windows.raw
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn assert_session_cursor_inside(driver: &mut McpDriver, session: &str, window: HWND) {
+    let state = driver.call(
+        "get_agent_cursor_state",
+        serde_json::json!({"session": session}),
+    );
+    let position = &state.structured()["position"];
+    let (Some(x), Some(y)) = (position["x"].as_f64(), position["y"].as_f64()) else {
+        panic!("the session has no cursor position: {}", state.raw);
+    };
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut rect) }.expect("read browser window bounds");
+    assert!(
+        (f64::from(rect.left)..f64::from(rect.right)).contains(&x)
+            && (f64::from(rect.top)..f64::from(rect.bottom)).contains(&y),
+        "session cursor ({x}, {y}) is outside the browser window {rect:?}"
+    );
 }
 
 fn window_state(driver: &mut McpDriver, target: TargetWindow) -> cua_driver_testkit::ToolResponse {

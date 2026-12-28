@@ -1,7 +1,6 @@
 import Foundation
 import NIOCore
 import NIOPosix
-import NIOHTTP1
 
 // MARK: - Error Types
 
@@ -13,96 +12,6 @@ enum PortError: Error, LocalizedError {
         case .alreadyInUse(let port):
             return "Port \(port) is already in use by another process"
         }
-    }
-}
-
-// MARK: - NIO Channel Handler
-
-/// Accumulates HTTP/1.1 request parts delivered by NIOHTTP1's decoder (which
-/// already handles Content-Length / chunked-encoding reassembly), then
-/// dispatches the complete request to the Server's route handlers.
-private final class HTTPChannelHandler: ChannelInboundHandler, @unchecked Sendable {
-    typealias InboundIn = HTTPServerRequestPart
-    typealias OutboundOut = HTTPServerResponsePart
-
-    private var requestHead: HTTPRequestHead?
-    private var bodyBuffer: ByteBuffer = ByteBuffer()
-    private let server: Server
-
-    init(server: Server) {
-        self.server = server
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        switch unwrapInboundIn(data) {
-        case .head(let head):
-            requestHead = head
-            bodyBuffer.clear()
-        case .body(var buf):
-            bodyBuffer.writeBuffer(&buf)
-        case .end:
-            guard let head = requestHead else { return }
-            let bodyData: Data? =
-                bodyBuffer.readableBytes > 0 ? Data(bodyBuffer.readableBytesView) : nil
-            var headers: [String: String] = [:]
-            for (name, value) in head.headers {
-                headers[name] = headers[name].map { "\($0), \(value)" } ?? value
-            }
-            let request = HTTPRequest(
-                method: head.method.rawValue,
-                path: head.uri,
-                headers: headers,
-                body: bodyData
-            )
-            // Bridge to Swift concurrency via an EventLoopPromise so that
-            // ChannelHandlerContext (non-Sendable) is only ever accessed on
-            // the event loop — never sent across actor boundaries.
-            let promise = context.eventLoop.makePromise(of: HTTPResponse.self)
-            let srv = server
-            Task {
-                do {
-                    let response = try await srv.handleRequest(request)
-                    promise.succeed(response)
-                } catch {
-                    promise.succeed(srv.errorResponse(error))
-                }
-            }
-            promise.futureResult.whenComplete { result in
-                let response: HTTPResponse
-                switch result {
-                case .success(let r): response = r
-                case .failure(let e): response = srv.errorResponse(e)
-                }
-                HTTPChannelHandler.writeResponse(response, to: context)
-            }
-        }
-    }
-
-    private static func writeResponse(_ response: HTTPResponse, to context: ChannelHandlerContext) {
-        var nioHeaders = HTTPHeaders()
-        for (k, v) in response.headers {
-            nioHeaders.add(name: k, value: v)
-        }
-        if let body = response.body {
-            nioHeaders.replaceOrAdd(name: "Content-Length", value: "\(body.count)")
-        }
-        let status = HTTPResponseStatus(statusCode: response.statusCode.rawValue)
-        let head = HTTPResponseHead(version: .http1_1, status: status, headers: nioHeaders)
-
-        context.eventLoop.execute {
-            context.write(NIOAny(HTTPServerResponsePart.head(head)), promise: nil)
-            if let body = response.body {
-                var buf = context.channel.allocator.buffer(capacity: body.count)
-                buf.writeBytes(body)
-                context.write(NIOAny(HTTPServerResponsePart.body(.byteBuffer(buf))), promise: nil)
-            }
-            context.writeAndFlush(NIOAny(HTTPServerResponsePart.end(nil)), promise: nil)
-        }
-    }
-
-    func errorCaught(context: ChannelHandlerContext, error: Error) {
-        Logger.error("Channel error", metadata: ["error": error.localizedDescription])
-        context.close(promise: nil)
     }
 }
 
@@ -121,7 +30,7 @@ final class Server: @unchecked Sendable {
             if method != request.method { return false }
 
             let routeParts = path.split(separator: "/")
-            let requestParts = request.path.split(separator: "/")
+            let requestParts = request.pathWithoutQuery.split(separator: "/")
 
             if routeParts.count != requestParts.count { return false }
 
@@ -136,8 +45,7 @@ final class Server: @unchecked Sendable {
         func extractParams(_ request: HTTPRequest) -> [String: String] {
             var params: [String: String] = [:]
             let routeParts = path.split(separator: "/")
-            let requestPathOnly = request.path.split(separator: "?", maxSplits: 1)[0]
-            let requestParts = requestPathOnly.split(separator: "/")
+            let requestParts = request.pathWithoutQuery.split(separator: "/")
 
             for (routePart, requestPart) in zip(routeParts, requestParts) {
                 if routePart.hasPrefix(":") {
@@ -266,21 +174,21 @@ final class Server: @unchecked Sendable {
                     var force = false
                     var timeout = VM.defaultStopTimeout
                     if let bodyData = request.body, !bodyData.isEmpty {
-                        do {
-                            if let json = try JSONSerialization.jsonObject(with: bodyData)
+                        // Without its storage, the request would stop the VM of
+                        // that name in the default one.
+                        guard
+                            let json = try? JSONSerialization.jsonObject(with: bodyData)
                                 as? [String: Any]
-                            {
-                                if let bodyStorage = json["storage"] as? String {
-                                    storage = bodyStorage
-                                }
-                                if let bodyForce = json["force"] as? Bool {
-                                    force = bodyForce
-                                }
-                                if let bodyTimeout = json["timeout"] as? NSNumber {
-                                    timeout = max(bodyTimeout.doubleValue, 0)
-                                }
-                            }
-                        } catch {}
+                        else { return .badRequest(message: "Invalid request body") }
+                        if let bodyStorage = json["storage"] as? String {
+                            storage = bodyStorage
+                        }
+                        if let bodyForce = json["force"] as? Bool {
+                            force = bodyForce
+                        }
+                        if let bodyTimeout = json["timeout"] as? NSNumber {
+                            timeout = max(bodyTimeout.doubleValue, 0)
+                        }
                     }
                     return try await self.handleStopVM(
                         name: name, storage: storage, force: force, timeout: timeout)
@@ -394,8 +302,13 @@ final class Server: @unchecked Sendable {
                 handler: { [weak self] request in
                     guard let self else { throw HTTPError.internalError }
                     let type = self.extractQueryParam(request: request, name: "type")
-                    let linesParam = self.extractQueryParam(request: request, name: "lines")
-                    let lines = linesParam.flatMap { Int($0) }
+                    var lines: Int?
+                    if let value = self.extractQueryParam(request: request, name: "lines") {
+                        guard let count = Int(value), count >= 0 else {
+                            return .badRequest(message: "'lines' must be a non-negative integer")
+                        }
+                        lines = count
+                    }
                     return try await self.handleGetLogs(type: type, lines: lines)
                 }),
             Route(
@@ -433,7 +346,9 @@ final class Server: @unchecked Sendable {
         if let urlComponents = URLComponents(string: "http://placeholder.com?" + queryString),
             let queryItems = urlComponents.queryItems
         {
-            return queryItems.first(where: { $0.name == name })?.value?.removingPercentEncoding
+            // Already decoded; decoding again would turn a value such as "50%"
+            // into nil, and the request would act on the default storage.
+            return queryItems.first(where: { $0.name == name })?.value
         }
         return nil
     }
@@ -441,8 +356,7 @@ final class Server: @unchecked Sendable {
     private func extractPathParams(pattern: String, from request: HTTPRequest) -> [String: String] {
         var params: [String: String] = [:]
         let routeParts = pattern.split(separator: "/")
-        let requestPathOnly = request.path.split(separator: "?", maxSplits: 1)[0]
-        let requestParts = requestPathOnly.split(separator: "/")
+        let requestParts = request.pathWithoutQuery.split(separator: "/")
         for (routePart, requestPart) in zip(routeParts, requestParts) {
             if routePart.hasPrefix(":") {
                 params[String(routePart.dropFirst())] = String(requestPart)
@@ -456,15 +370,17 @@ final class Server: @unchecked Sendable {
     func start() async throws {
         let group = MultiThreadedEventLoopGroup(numberOfThreads: System.coreCount)
         eventLoopGroup = group
-        let srv = self
+        let limits = HTTPLimits()
+        let connections = HTTPConnectionCounter(limit: limits.maxConnections)
 
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(ChannelOptions.backlog, value: 256)
             .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
             .childChannelInitializer { channel in
-                channel.pipeline.configureHTTPServerPipeline().flatMap {
-                    channel.pipeline.addHandler(HTTPChannelHandler(server: srv))
-                }
+                channel.eventLoop.makeCompletedFuture(withResultOf: {
+                    try HTTPChannelHandler.configure(
+                        channel, limits: limits, connections: connections, respond: self.respond(to:))
+                })
             }
 
         do {
@@ -538,7 +454,7 @@ final class Server: @unchecked Sendable {
     static func logMetadata(for request: HTTPRequest) -> Logger.Metadata {
         [
             "method": request.method,
-            "path": String(request.path.prefix { $0 != "?" }),
+            "path": request.pathWithoutQuery,
             "bodyBytes": "\(request.body?.count ?? 0)",
         ]
     }
@@ -548,6 +464,15 @@ final class Server: @unchecked Sendable {
             "statusCode": "\(response.statusCode.rawValue)",
             "bodyBytes": "\(response.body?.count ?? 0)",
         ]
+    }
+
+    /// Answers a request, turning an error a route throws into a 500.
+    @Sendable func respond(to request: HTTPRequest) async -> HTTPResponse {
+        do {
+            return try await handleRequest(request)
+        } catch {
+            return errorResponse(error)
+        }
     }
 
     /// The one way into the routes: every request passes the guard first.

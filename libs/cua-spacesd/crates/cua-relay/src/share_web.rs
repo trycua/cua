@@ -10,8 +10,8 @@
 //! one DNS label under the host domain:
 //!
 //! - `s<16 hex>-<machine hex>.<domain>`: a private or team share. The 16 hex
-//!   are the share id; the machine hex is a prefix (12 or more characters)
-//!   of the id of the machine that serves it.
+//!   are the share id; the machine hex is the share label of the machine
+//!   that serves it ([`crate::directory::MachineRecord::share_label`]).
 //! - `p<40 hex>-<machine hex>.<domain>`: a public share. The 40 hex are its
 //!   token (160 bits), so the origin is itself the unguessable link.
 //!
@@ -123,8 +123,26 @@ pub struct ShareLabel {
     pub kind: ShareKind,
     /// The share id (private) or token (public), lowercase hex.
     pub sid: String,
-    /// A prefix of the serving machine's id.
-    pub machine_prefix: String,
+    /// The serving machine's share label.
+    pub machine_label: String,
+}
+
+fn is_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `label` can be a machine's share label: 12 to 16 lowercase hex
+/// characters, so every share origin fits in one DNS label.
+pub fn is_machine_label(label: &str) -> bool {
+    (12..=16).contains(&label.len()) && is_hex(label)
+}
+
+/// The share label clients that predate relay-issued labels derive from a
+/// machine id: its first 16 characters. `None` when those are not a label.
+pub fn derived_label(machine_id: &str) -> Option<String> {
+    let label: String = machine_id.chars().take(16).collect();
+    is_machine_label(&label).then_some(label)
 }
 
 /// Parses `s<16 hex>-<machine hex>` / `p<40 hex>-<machine hex>`.
@@ -139,14 +157,12 @@ pub fn parse_label(label: &str) -> Option<ShareLabel> {
     };
     let rest = &label[1..];
     let (sid, machine) = rest.split_once('-')?;
-    let hex = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    };
-    (sid.len() == sid_len && hex(sid) && machine.len() >= 12 && hex(machine)).then(|| ShareLabel {
-        kind,
-        sid: sid.to_owned(),
-        machine_prefix: machine.to_owned(),
+    (sid.len() == sid_len && is_hex(sid) && machine.len() >= 12 && is_hex(machine)).then(|| {
+        ShareLabel {
+            kind,
+            sid: sid.to_owned(),
+            machine_label: machine.to_owned(),
+        }
     })
 }
 
@@ -474,17 +490,17 @@ impl Relay {
     }
 
     /// The share label a request's `Host` names, with the machine it
-    /// resolves to. `None`: not a share origin, or the machine prefix names
-    /// none or several machines.
+    /// resolves to: the registered one that holds exactly that share label,
+    /// else the one connected with a static relay token (which has no
+    /// directory record) whose id derives it. `None`: not a share origin, or
+    /// the label names no machine.
     pub(crate) fn share_origin(&self, host: &str) -> Option<(ShareLabel, String)> {
         let label = parse_label(&self.host_label(host)?)?;
-        let mut ids: std::collections::BTreeSet<String> = self.machine_ids().into_iter().collect();
-        ids.extend(self.directory.all().into_iter().map(|m| m.id));
-        let mut matches = ids
-            .into_iter()
-            .filter(|i| i.starts_with(&label.machine_prefix));
-        let id = matches.next()?;
-        matches.next().is_none().then_some((label, id))
+        let id = self
+            .directory
+            .id_for_share_label(&label.machine_label)
+            .or_else(|| self.static_id_for_share_label(&label.machine_label))?;
+        Some((label, id))
     }
 
     /// True when `host` is syntactically a share origin of this relay
@@ -905,7 +921,7 @@ mod tests {
         let private = format!("s{}-{}", "a".repeat(16), &MACHINE[..12]);
         let l = parse_label(&private).unwrap();
         assert_eq!(l.kind, ShareKind::Private);
-        assert_eq!(l.machine_prefix, &MACHINE[..12]);
+        assert_eq!(l.machine_label, &MACHINE[..12]);
         assert_eq!(
             machine_path(&l, "/app/x", Some("q=1")),
             format!("/share/{}/app/x?q=1", "a".repeat(16))
@@ -921,7 +937,7 @@ mod tests {
             machine_path(&l, "/", None),
             format!("/share/pub/{}/", "b".repeat(40))
         );
-        // Wrong lengths, kinds, characters, too-short machine prefixes, and
+        // Wrong lengths, kinds, characters, too-short machine labels, and
         // labels past the DNS limit are not share labels.
         for bad in [
             format!("s{}-{}", "a".repeat(15), &MACHINE[..12]),
@@ -934,6 +950,19 @@ mod tests {
         ] {
             assert!(parse_label(&bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn machine_labels_are_the_hex_start_of_an_id() {
+        assert_eq!(derived_label(MACHINE).as_deref(), Some(&MACHINE[..16]));
+        assert_eq!(
+            derived_label(&MACHINE[..12]).as_deref(),
+            Some(&MACHINE[..12])
+        );
+        for none in [&MACHINE[..11], "space-0123456789abcdef", "0123456789ab-mac"] {
+            assert_eq!(derived_label(none), None, "{none}");
+        }
+        assert!(!is_machine_label(MACHINE), "too long for a public share");
     }
 
     #[test]

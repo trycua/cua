@@ -89,6 +89,10 @@ pub struct MachineView {
     pub connected_at: Option<u64>,
     /// Client URL: `<public_url>/m/<id>`.
     pub url: String,
+    /// [`MachineRecord::share_label`]: names the machine in the origins of
+    /// its share links (`<s|p><key>-<share label>.<host domain>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_label: Option<String>,
     /// Allowlist (owner view only).
     pub allow: Vec<String>,
     /// View-only accounts (owner view only).
@@ -430,6 +434,7 @@ fn view(relay: &Relay, headers: &HeaderMap, record: &MachineRecord, role: Role) 
                 .unwrap_or(0)
         }),
         url: relay.machine_url(headers, &record.id),
+        share_label: Some(record.share_label.clone()).filter(|l| !l.is_empty()),
         allow: if role == Role::Owner {
             record.allow.clone()
         } else {
@@ -949,6 +954,7 @@ fn locked_view(relay: &Relay, record: &MachineRecord, role: Role) -> MachineView
         version: String::new(),
         connected_at: None,
         url: String::new(),
+        share_label: None,
         allow: Vec::new(),
         viewers: Vec::new(),
         clients: Vec::new(),

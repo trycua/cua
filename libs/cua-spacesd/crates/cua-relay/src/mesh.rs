@@ -3402,6 +3402,7 @@ mod tests {
     ) -> crate::directory::MachineRecord {
         crate::directory::MachineRecord {
             id: id.into(),
+            share_label: String::new(),
             name: format!("{id} name"),
             owner: crate::directory::Owner {
                 id: owner.into(),

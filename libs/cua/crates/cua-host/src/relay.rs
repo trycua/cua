@@ -157,6 +157,11 @@ pub struct Machine {
     /// `<relay>/m/<id>`. `<relay>/m/<id>` works on the hosted relay too.
     #[serde(default)]
     pub url: String,
+    /// The label that names the machine in its share links' origins
+    /// (`<s|p><key>-<share label>.<host domain>`). Absent from relays that
+    /// predate it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_label: Option<String>,
     /// Allowlist (owner view only): accounts with full use (editors).
     #[serde(default)]
     pub allow: Vec<String>,

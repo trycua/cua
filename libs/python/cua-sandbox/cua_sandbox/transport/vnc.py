@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import tempfile
-from pathlib import Path
 from typing import Any, Dict, Optional
 
-from cua_sandbox.transport.base import Transport
+from cua_sandbox.transport import _vnc
+from cua_sandbox.transport.base import Transport, convert_screenshot
 
 logger = logging.getLogger(__name__)
 
@@ -34,16 +33,7 @@ class VNCTransport(Transport):
         self._client: Any = None
 
     async def connect(self) -> None:
-        from vncdotool import api as vnc_api
-
-        loop = asyncio.get_event_loop()
-        self._client = await loop.run_in_executor(
-            None,
-            lambda: vnc_api.connect(
-                f"{self._host}::{self._port}",
-                password=self._password,
-            ),
-        )
+        self._client = await asyncio.to_thread(_vnc.connect, self._host, self._port, self._password)
         logger.info(f"VNC connected to {self._host}:{self._port}")
 
     async def get_display_url(self, *, share: bool = False) -> str:
@@ -52,27 +42,12 @@ class VNCTransport(Transport):
         return f"vnc://{self._host}:{self._port}"
 
     async def disconnect(self) -> None:
-        if self._client:
+        client, self._client = self._client, None
+        if client:
             try:
-                loop = asyncio.get_event_loop()
-                await asyncio.wait_for(
-                    loop.run_in_executor(None, self._client.disconnect),
-                    timeout=5,
-                )
+                await asyncio.to_thread(_vnc.close, client)
             except Exception:
-                pass
-            self._client = None
-            # Shut down the Twisted reactor thread used by vncdotool
-            try:
-                from vncdotool import api as vnc_api
-
-                loop = asyncio.get_event_loop()
-                await asyncio.wait_for(
-                    loop.run_in_executor(None, vnc_api.shutdown),
-                    timeout=5,
-                )
-            except Exception:
-                pass
+                logger.debug("Closing the VNC connection failed", exc_info=True)
 
     async def send(self, action: str, **params: Any) -> Any:
         if action == "shell":
@@ -83,25 +58,13 @@ class VNCTransport(Transport):
         if not self._client:
             raise RuntimeError("VNC not connected")
 
-        loop = asyncio.get_event_loop()
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
-            tmp_path = tmp.name
-
-        await loop.run_in_executor(None, self._client.captureScreen, tmp_path)
-        data = Path(tmp_path).read_bytes()
-        Path(tmp_path).unlink(missing_ok=True)
-        from cua_sandbox.transport.base import convert_screenshot
-
+        data = await asyncio.to_thread(_vnc.capture, self._client)
         return convert_screenshot(data, format, quality)
 
     async def get_screen_size(self) -> Dict[str, int]:
         if not self._client:
             raise RuntimeError("VNC not connected")
-        # vncdotool exposes screen dimensions via the client
-        return {
-            "width": self._client.screen.width,
-            "height": self._client.screen.height,
-        }
+        return await asyncio.to_thread(_vnc.screen_size, self._client)
 
     async def get_environment(self) -> str:
         return self._environment

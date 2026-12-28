@@ -29,7 +29,7 @@ class RuntimeInfo:
     host: str
     api_port: int
     vnc_port: Optional[int] = None
-    api_key: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
     container_id: Optional[str] = None
     name: Optional[str] = None
     # Set when QMP transport should be used. It names a private UNIX socket
@@ -43,12 +43,12 @@ class RuntimeInfo:
     exposed_ports: Optional[dict] = None
     ssh_port: Optional[int] = None  # SSH port on the guest
     ssh_username: Optional[str] = None
-    ssh_password: Optional[str] = None
+    ssh_password: Optional[str] = field(default=None, repr=False)
     ssh_key_filename: Optional[str] = None
     # Where this VM's SSH host key is pinned on the first connection.
     ssh_host_key_file: Optional[str] = None
     vnc_host: Optional[str] = None  # VNC host (if different from host, e.g. localhost for Tart)
-    vnc_password: Optional[str] = None
+    vnc_password: Optional[str] = field(default=None, repr=False)
     grpc_port: Optional[int] = (
         None  # Set when gRPC transport should be used (emulator gRPC service)
     )
@@ -57,7 +57,7 @@ class RuntimeInfo:
     # How long the first interface call waits for cua-spacesd to answer.
     env_ready_timeout: Optional[float] = None
     # spacesd token, when the runtime configured one.
-    env_token: Optional[str] = None
+    env_token: Optional[str] = field(default=None, repr=False)
 
 
 class Runtime(ABC):

@@ -9,10 +9,12 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import urllib.request
 from pathlib import Path
 from typing import Optional
 
 from cua_sandbox._atomic import atomic_file, sha256_file
+from cua_sandbox._download import STALL_TIMEOUT, save_response
 from cua_sandbox._paths import cua_home
 
 logger = logging.getLogger(__name__)
@@ -47,6 +49,12 @@ WINDOWS_ISOS = {
 }
 
 
+def _retrieve(url: str, path: str) -> None:
+    """Download ``url`` to ``path``; a stalled or shortened download raises."""
+    with urllib.request.urlopen(url, timeout=STALL_TIMEOUT) as response:
+        save_response(response, Path(path))
+
+
 def download_file(url: str, dest: Path, description: str = "", *, sha256: str) -> Path:
     """Download a file, skipping if ``dest`` already has the content ``sha256``.
 
@@ -64,11 +72,8 @@ def download_file(url: str, dest: Path, description: str = "", *, sha256: str) -
             f"(expected {sha256}, got {got}); re-downloading"
         )
     logger.info(f"Downloading {description or url} → {dest}")
-    import urllib.request
-
     with atomic_file(dest) as partial:
-        # Raises ContentTooShortError when the connection ends early.
-        urllib.request.urlretrieve(url, str(partial))
+        _retrieve(url, str(partial))
         if (got := sha256_file(partial)) != sha256:
             raise RuntimeError(
                 f"{description or url} does not match the pinned release "

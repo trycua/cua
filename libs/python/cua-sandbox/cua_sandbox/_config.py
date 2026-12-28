@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 _DEFAULT_BASE_URL = "https://api.cua.ai"
@@ -11,7 +11,7 @@ _DEFAULT_BASE_URL = "https://api.cua.ai"
 
 @dataclass
 class _Config:
-    api_key: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
     base_url: str = _DEFAULT_BASE_URL
 
 

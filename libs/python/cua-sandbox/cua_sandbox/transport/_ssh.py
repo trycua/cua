@@ -14,8 +14,10 @@ import ipaddress
 import os
 import secrets
 import stat
+import threading
+from contextlib import suppress
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import paramiko
 from cua_sandbox._atomic import _fsync_dir
@@ -162,3 +164,59 @@ def connect_ssh(
         client.close()
         raise
     return client
+
+
+def run_command(
+    client: paramiko.SSHClient, command: str, timeout: Optional[float]
+) -> Dict[str, Any]:
+    """Run ``command`` and return its output and exit status.
+
+    Raises ``TimeoutError`` when it has not finished after ``timeout`` seconds
+    in total, however much it prints meanwhile.
+    """
+    transport = client.get_transport()
+    if transport is None:
+        raise paramiko.SSHException("SSH session not active")
+    channel = transport.open_session(timeout=timeout)
+    expired = threading.Event()
+
+    def close() -> None:
+        with suppress(Exception):  # telling a server that is gone fails
+            channel.close()
+
+    def expire() -> None:
+        expired.set()
+        close()  # ends every blocking call below
+
+    timer = threading.Timer(timeout, expire) if timeout is not None else None
+    output: Dict[str, bytes] = {"stderr": b""}
+
+    def read_stderr() -> None:
+        output["stderr"] = channel.makefile_stderr("rb").read()
+
+    # The server stops sending when either stream is full, so both are read at once.
+    reader = threading.Thread(target=read_stderr, name="ssh-stderr", daemon=True)
+    try:
+        if timer:
+            timer.daemon = True
+            timer.start()
+        try:
+            channel.exec_command(command)
+            reader.start()
+            stdout = channel.makefile("rb").read()
+            reader.join()
+            returncode = channel.recv_exit_status()
+        except Exception:
+            if not expired.is_set():
+                raise
+        if expired.is_set():
+            raise TimeoutError(f"The SSH command did not finish within {timeout:g}s")
+    finally:
+        if timer:
+            timer.cancel()
+        close()
+    return {
+        "stdout": stdout.decode(errors="replace"),
+        "stderr": output["stderr"].decode(errors="replace"),
+        "returncode": returncode,
+    }

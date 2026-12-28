@@ -664,6 +664,14 @@ def _record_sandbox_create(
     record_event("sandbox_create", props)
 
 
+async def _release(runtime: Any, name: str, *, ephemeral: bool) -> None:
+    """Delete an ephemeral sandbox, or stop a persistent one."""
+    if ephemeral and hasattr(runtime, "delete"):
+        await runtime.delete(name)
+    else:
+        await runtime.stop(name)
+
+
 class Sandbox:
     """A sandboxed computer environment.
 
@@ -913,10 +921,7 @@ class Sandbox:
         if self._runtime and self._runtime_info:
             vm_name = self._runtime_info.name or self.name or "cua-sandbox"
             try:
-                if self._ephemeral and hasattr(self._runtime, "delete"):
-                    await self._runtime.delete(vm_name)
-                else:
-                    await self._runtime.stop(vm_name)
+                await _release(self._runtime, vm_name, ephemeral=bool(self._ephemeral))
             except Exception:
                 logger.warning("Failed to stop/delete runtime for sandbox %r", self.name)
 
@@ -1749,7 +1754,6 @@ class Sandbox:
         if ephemeral is None:
             ephemeral = bool(image)
 
-        rt_info = None
         if image and image.kind is None and local:
             # The one resolver (native cua_image): short refs are docker.io,
             # containerDisks run on QEMU, rootfs images as containers.
@@ -1871,90 +1875,128 @@ class Sandbox:
                 # gets the runtime's 900 s default whatever time_to_start says.
                 start_opts["ready_timeout"] = float(time_to_start)
             rt_info = await runtime.start(image, sb_name, ephemeral=bool(ephemeral), **start_opts)
-            if rt_info.environment == "android" and not rt_info.qmp_port:
-                if rt_info.grpc_port:
-                    from cua_sandbox.transport.grpc_emulator import (
-                        GRPCEmulatorTransport,
-                    )
-
-                    adb_serial = f"emulator-{rt_info.api_port - 1}"
-                    sdk_root = None
-                    if hasattr(runtime, "_sdk") and runtime._sdk:
-                        sdk_root = str(runtime._sdk)
-                    transport = GRPCEmulatorTransport(
-                        host=rt_info.host,
-                        grpc_port=rt_info.grpc_port,
-                        serial=adb_serial,
-                        sdk_root=sdk_root,
-                    )
-                else:
-                    from cua_sandbox.transport.adb import ADBTransport
-
-                    adb_serial = f"emulator-{rt_info.api_port - 1}"
-                    sdk_root = None
-                    if hasattr(runtime, "_sdk") and runtime._sdk:
-                        sdk_root = str(runtime._sdk)
-                    transport = ADBTransport(serial=adb_serial, sdk_root=sdk_root)
-            elif rt_info.agent_type == "osworld":
-                from cua_sandbox.transport.osworld import OSWorldTransport
-
-                transport = OSWorldTransport(
-                    f"http://{rt_info.host}:{rt_info.api_port}",
+            # Nobody can reach the sandbox until this returns, so an ephemeral one that
+            # fails here has to be deleted here. A persistent one is on record and
+            # stays for Sandbox.delete().
+            try:
+                sb = await cls._attach(
+                    image,
+                    runtime,
+                    rt_info,
+                    name=sb_name,
+                    ephemeral=bool(ephemeral),
+                    token=token,
+                    telemetry_enabled=telemetry_enabled,
                 )
-            elif rt_info.vnc_port and rt_info.ssh_port:
-                from cua_sandbox.transport.vncssh import VNCSSHTransport
+            except BaseException:
+                if ephemeral:
+                    try:
+                        await _release(runtime, rt_info.name or sb_name, ephemeral=True)
+                    except Exception as error:  # noqa: BLE001 - keep the first error
+                        logger.warning("Failed to delete sandbox %r: %s", sb_name, error)
+                raise
+            _record_sandbox_create(
+                sb, image=image, local=local, ephemeral=bool(ephemeral), t_start=_t_start
+            )
+            return sb
+        if ws_url:
+            raise ValueError(
+                "ws_url= spoke the computer-server WebSocket protocol, which was removed. "
+                "Connect to the sandbox's cua-spacesd instead: "
+                "Sandbox.connect(url='http://host:3211', token=...)"
+            )
+        raise ValueError("a sandbox needs an image, a name or a url")
 
-                await runtime.is_ready(rt_info)
-                transport = VNCSSHTransport(
-                    ssh_host=rt_info.host,
-                    ssh_port=rt_info.ssh_port,
-                    ssh_username=rt_info.ssh_username or "admin",
-                    ssh_password=rt_info.ssh_password or "admin",
-                    ssh_key_filename=rt_info.ssh_key_filename,
-                    ssh_host_key_file=rt_info.ssh_host_key_file,
-                    vnc_host=rt_info.vnc_host or rt_info.host,
-                    vnc_port=rt_info.vnc_port,
-                    vnc_password=rt_info.vnc_password,
-                    environment=rt_info.environment or image.os_type,
+    @classmethod
+    async def _attach(
+        cls,
+        image: Image,
+        runtime: "Runtime",
+        rt_info: "RuntimeInfo",
+        *,
+        name: str,
+        ephemeral: bool,
+        token: Optional[str],
+        telemetry_enabled: bool,
+    ) -> "Sandbox":
+        """Record what ``runtime`` has just started and connect to it."""
+        transport: Transport
+        if rt_info.environment == "android" and not rt_info.qmp_port:
+            if rt_info.grpc_port:
+                from cua_sandbox.transport.grpc_emulator import (
+                    GRPCEmulatorTransport,
                 )
-            elif rt_info.native is None and not rt_info.api_port and rt_info.vnc_port:
-                # VNC-only: a VM with no guest agent port at all.
-                from cua_sandbox.transport.vnc import VNCTransport
 
-                transport = VNCTransport(
+                adb_serial = f"emulator-{rt_info.api_port - 1}"
+                sdk_root = None
+                if hasattr(runtime, "_sdk") and runtime._sdk:
+                    sdk_root = str(runtime._sdk)
+                transport = GRPCEmulatorTransport(
                     host=rt_info.host,
-                    port=rt_info.vnc_port,
-                    environment=rt_info.environment or image.os_type,
-                )
-            elif rt_info.native is None and rt_info.qmp_port and rt_info.environment:
-                # QMP-driven VM (use_qmp_transport / Android-x86): agentless.
-                from cua_sandbox.transport.qmp import QMPTransport
-
-                transport = QMPTransport(
-                    qmp_host=rt_info.host,
-                    qmp_port=rt_info.qmp_port,
-                    environment=rt_info.environment or image.os_type,
+                    grpc_port=rt_info.grpc_port,
+                    serial=adb_serial,
+                    sdk_root=sdk_root,
                 )
             else:
-                # cua-spacesd when the image has it; QMP/VNC otherwise.
-                transport = _env_transport(
-                    rt_info, environment=rt_info.environment or image.os_type, token=token
-                )
+                from cua_sandbox.transport.adb import ADBTransport
+
+                adb_serial = f"emulator-{rt_info.api_port - 1}"
+                sdk_root = None
+                if hasattr(runtime, "_sdk") and runtime._sdk:
+                    sdk_root = str(runtime._sdk)
+                transport = ADBTransport(serial=adb_serial, sdk_root=sdk_root)
+        elif rt_info.agent_type == "osworld":
+            from cua_sandbox.transport.osworld import OSWorldTransport
+
+            transport = OSWorldTransport(
+                f"http://{rt_info.host}:{rt_info.api_port}",
+            )
+        elif rt_info.vnc_port and rt_info.ssh_port:
+            from cua_sandbox.transport.vncssh import VNCSSHTransport
+
+            await runtime.is_ready(rt_info)
+            transport = VNCSSHTransport(
+                ssh_host=rt_info.host,
+                ssh_port=rt_info.ssh_port,
+                ssh_username=rt_info.ssh_username or "admin",
+                ssh_password=rt_info.ssh_password or "admin",
+                ssh_key_filename=rt_info.ssh_key_filename,
+                ssh_host_key_file=rt_info.ssh_host_key_file,
+                vnc_host=rt_info.vnc_host or rt_info.host,
+                vnc_port=rt_info.vnc_port,
+                vnc_password=rt_info.vnc_password,
+                environment=rt_info.environment or image.os_type,
+            )
+        elif rt_info.native is None and not rt_info.api_port and rt_info.vnc_port:
+            # VNC-only: a VM with no guest agent port at all.
+            from cua_sandbox.transport.vnc import VNCTransport
+
+            transport = VNCTransport(
+                host=rt_info.vnc_host or rt_info.host,
+                port=rt_info.vnc_port,
+                password=rt_info.vnc_password,
+                environment=rt_info.environment or image.os_type,
+            )
+        elif rt_info.native is None and rt_info.qmp_port and rt_info.environment:
+            # QMP-driven VM (use_qmp_transport / Android-x86): agentless.
+            from cua_sandbox.transport.qmp import QMPTransport
+
+            transport = QMPTransport(
+                qmp_host=rt_info.host,
+                qmp_port=rt_info.qmp_port,
+                environment=rt_info.environment or image.os_type,
+            )
         else:
-            if ws_url:
-                raise ValueError(
-                    "ws_url= spoke the computer-server WebSocket protocol, which was removed. "
-                    "Connect to the sandbox's cua-spacesd instead: "
-                    "Sandbox.connect(url='http://host:3211', token=...)"
-                )
-            raise ValueError("a sandbox needs an image, a name or a url")
+            # cua-spacesd when the image has it; QMP/VNC otherwise.
+            transport = _env_transport(
+                rt_info, environment=rt_info.environment or image.os_type, token=token
+            )
         # Write persistent state for local (non-ephemeral) sandboxes. Runtimes
         # on the cua SDK persisted it themselves, in the same format, and so did
         # bare-metal QEMU: replacing its file would lose the disk and the machine
         # that resume() needs.
         if (
             not ephemeral
-            and rt_info
             and rt_info.native is None
             and not getattr(runtime, "_persists_state", False)
         ):
@@ -1977,7 +2019,7 @@ class Sandbox:
                 if hasattr(runtime, "_sdk") and runtime._sdk:
                     _sdk_root = str(runtime._sdk)
             sandbox_state.save(
-                sb_name,
+                name,
                 runtime_type=rt_key,
                 image=image.to_dict(),
                 host=rt_info.host,
@@ -1992,7 +2034,7 @@ class Sandbox:
                 status="running",
             )
 
-        resolved_name = (rt_info.name if rt_info else None) or name
+        resolved_name = rt_info.name or name
         sb = cls(
             transport,
             name=resolved_name,
@@ -2001,11 +2043,15 @@ class Sandbox:
             _ephemeral=ephemeral,
             _telemetry_enabled=telemetry_enabled,
         )
-        sb._image_info_fallback = getattr(image, "_resolved", None) if image else None
-        await sb._connect()
-        _record_sandbox_create(
-            sb, image=image, local=local, ephemeral=bool(ephemeral), t_start=_t_start
-        )
+        sb._image_info_fallback = getattr(image, "_resolved", None)
+        try:
+            await sb._connect()
+        except BaseException:
+            try:
+                await sb.disconnect()
+            except Exception:
+                logger.debug("Disconnecting sandbox %r failed", name, exc_info=True)
+            raise
         return sb
 
     def __repr__(self) -> str:

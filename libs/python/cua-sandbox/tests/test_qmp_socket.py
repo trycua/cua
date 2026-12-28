@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -56,7 +57,8 @@ class QmpServer:
                 return
             requests: list[dict] = []
             self.connections.append(requests)
-            with conn, conn.makefile("rwb") as stream:
+            # A client that leaves with unread data resets the connection.
+            with suppress(ConnectionError), conn, conn.makefile("rwb") as stream:
 
                 def send(message: dict) -> None:
                     stream.write(json.dumps(message).encode() + b"\r\n")

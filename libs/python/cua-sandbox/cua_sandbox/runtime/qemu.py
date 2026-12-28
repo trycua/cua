@@ -540,8 +540,6 @@ def _daemonizes() -> bool:
 
 def _spawn(cmd: list[str]) -> subprocess.Popen:
     """Start a QEMU that does not daemonize itself. It outlives this process."""
-    if _plat.system() == "Windows":
-        return subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     # A file: QEMU would block on a full pipe that nobody reads.
     errors = tempfile.TemporaryFile()
     try:
@@ -562,7 +560,7 @@ def _spawn(cmd: list[str]) -> subprocess.Popen:
 async def _wait_until_started(proc: subprocess.Popen, qmp_port: int, timeout: float = 30) -> None:
     """Wait until a spawned QEMU has exited or runs; the caller tells which."""
     if _plat.system() == "Windows":
-        time.sleep(2)
+        await asyncio.sleep(2)
         return
     # QEMU answers on QMP only once the whole machine is set up.
     deadline = time.monotonic() + timeout
@@ -582,7 +580,7 @@ def _launch_error(proc: subprocess.Popen) -> str:
         return ""
     if proc.stderr.seekable():
         proc.stderr.seek(0)
-    return proc.stderr.read().decode()
+    return proc.stderr.read().decode(errors="replace")
 
 
 def _stop_failed_launch(processes: QemuProcesses, name: str, pidfile: str) -> bool:
@@ -1582,7 +1580,8 @@ class QEMUBaremetalRuntime(Runtime):
         # OSWorld images serve their Flask agent; wait for its screenshot route.
         url = f"http://{info.host}:{info.api_port}/screenshot"
         deadline = asyncio.get_event_loop().time() + timeout
-        async with httpx.AsyncClient(timeout=10) as client:
+        # The VM is on this machine: a proxy from the environment cannot reach it.
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
             while asyncio.get_event_loop().time() < deadline:
                 try:
                     resp = await client.get(url)

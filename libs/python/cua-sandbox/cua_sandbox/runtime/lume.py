@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import plistlib
+import shlex
 import sys
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Iterable, Optional
@@ -93,6 +94,9 @@ def _lume_path() -> str | None:
     return None
 
 
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
+
+
 def _api_token(host: str) -> str | None:
     """The token ``lume serve`` at *host* requires, or None if there is none.
 
@@ -102,7 +106,7 @@ def _api_token(host: str) -> str | None:
     token = os.environ.get("LUME_API_TOKEN", "").strip()
     if token:
         return token
-    if host not in ("localhost", "127.0.0.1", "::1", "[::1]"):
+    if host not in _LOOPBACK_HOSTS:
         return None
     lume_home = os.environ.get("LUME_HOME", "")
     for home in ([lume_home] if lume_home.strip() else []) + ["~/.lume"]:
@@ -204,7 +208,10 @@ class LumeRuntime(NativeRuntime):
         """An HTTP client that sends Lume's API token with every request."""
         token = _api_token(self.lume_host)
         headers = {"Authorization": f"Bearer {token}"} if token else {}
-        return httpx.AsyncClient(timeout=timeout, headers=headers)
+        # A proxy from the environment would receive the token for this Mac's Lume.
+        return httpx.AsyncClient(
+            timeout=timeout, headers=headers, trust_env=self.lume_host not in _LOOPBACK_HOSTS
+        )
 
     def _is_local_lume(self) -> bool:
         """Whether this runtime targets the local default Lume server."""
@@ -703,7 +710,7 @@ class LumeRuntime(NativeRuntime):
                 if not m:
                     return
                 password, port = m.group(1), m.group(2)
-            vnc_env = f"VNC_PORT={port}\\nVNC_PASSWORD={password}"
+            vnc_env = shlex.quote(f"VNC_PORT={port}\nVNC_PASSWORD={password}")
             # Write vnc.env and kill websockify so supervisord revives it with
             # the new config.  launchctl/supervisorctl restarts are unreliable
             # from a non-GUI SSH session, so pkill is more reliable.
@@ -712,12 +719,18 @@ class LumeRuntime(NativeRuntime):
                 "ssh",
                 name,
                 "--",
-                f"printf '{vnc_env}' > ~/.vnc.env && "
+                f"printf %s {vnc_env} > ~/.vnc.env && "
                 "pkill -f 'python.*websockify' 2>/dev/null || true",
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(proc.wait(), timeout=30)
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=30)
+            except BaseException:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                raise
             logger.info(f"Delivered VNC config to '{name}' (port {port})")
         except Exception as exc:
             logger.debug(f"VNC config delivery skipped for '{name}': {exc}")

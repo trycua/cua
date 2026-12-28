@@ -111,7 +111,7 @@ class BuildClient:
     """Stands where e2b passes its authenticated API client. There is no
     remote API here; the connection options are kept for reference."""
 
-    api_params: Dict[str, Any] = field(default_factory=dict)
+    api_params: Dict[str, Any] = field(default_factory=dict, repr=False)  # holds the API key
     _follow_redirects: bool = True
     _proxy: Any = None
 
@@ -681,7 +681,12 @@ async def _vm_build(build: _Build, spec: TemplateType, log) -> str:
         except Exception as e:  # noqa: BLE001
             raise _StepFailed(f"could not save the template: {e}", "finalize") from e
     finally:
-        await sb.kill()
+        # Neither a saved template nor the error of a step is undone by this. The
+        # builder's lifetime ends it otherwise.
+        try:
+            await sb.kill()
+        except Exception as e:  # noqa: BLE001
+            log("warn", f"could not delete the builder VM {sb.sandbox_id}: {e}")
     return snapshot
 
 

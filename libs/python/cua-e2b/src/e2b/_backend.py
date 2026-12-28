@@ -46,7 +46,16 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Callable, Dict, List, Optional, Protocol, Tuple, TypeVar
+from typing import (
+    AsyncIterator,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    Tuple,
+    TypeVar,
+)
 
 from e2b.exceptions import SandboxException
 
@@ -727,18 +736,23 @@ class CuaMachine:
                 raise
             made = await self._missing_dirs(posixpath.dirname(path))
             stage = self._stage()
-            await put(stage)
-            await self._as(
-                "root",
-                [
-                    "sh",
-                    "-c",
-                    'mkdir -p -- "$(dirname -- "$1")" && mv -f -- "$2" "$1"',
-                    "_",
-                    path,
-                    stage,
-                ],
-            )
+            try:
+                await put(stage)
+                await self._as(
+                    "root",
+                    [
+                        "sh",
+                        "-c",
+                        'mkdir -p -- "$(dirname -- "$1")" && mv -f -- "$2" "$1"',
+                        "_",
+                        path,
+                        stage,
+                    ],
+                )
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await self._env.remove(stage, False)
+                raise
             other = other or await self.driver_user()
         if other:
             await self._chown(other, [*made, path])
@@ -1607,6 +1621,25 @@ class CuaBackend:
         except Exception:  # noqa: BLE001 - a location without checkpoints
             return set()
 
+    @contextlib.asynccontextmanager
+    async def _deleted_on_failure(self, name: str) -> AsyncIterator[List[str]]:
+        """Deletes the new sandbox `name` when the block fails: the caller
+        never gets a handle on it, so nobody else would. The block adds the id
+        of its Space to the list it gets, once it knows it: `kill` finds a
+        sandbox by its record, which may be what could not be saved."""
+        space_ids: List[str] = []
+        try:
+            yield space_ids
+        except BaseException:
+            try:
+                if space_ids:
+                    await (await self.client()).spaces().delete(space_ids[0])
+                else:
+                    await self.kill(name)
+            except Exception as e:  # noqa: BLE001 - keep the first error
+                logger.warning("could not delete the sandbox %s after a failure: %s", name, e)
+            raise
+
     async def create(
         self,
         template: Optional[str],
@@ -1643,14 +1676,15 @@ class CuaBackend:
                 raise
             with self._guard:
                 self._direct[name] = (info.id, url)
-            _save_record(
-                name,
-                {
-                    "template": template,
-                    "space_id": info.id,
-                    "started_at": datetime.now(timezone.utc).isoformat(),
-                },
-            )
+            async with self._deleted_on_failure(name):
+                _save_record(
+                    name,
+                    {
+                        "template": template,
+                        "space_id": info.id,
+                        "started_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
             m = CuaMachine(
                 c,
                 name,
@@ -1688,50 +1722,55 @@ class CuaBackend:
                 "before the sandbox runs",
                 "Upgrade `cua`, or use allow_internet_access=False alone for no network",
             )
-        if checkpoint:
-            # A fork keeps its checkpoint's network: a world baked offline
-            # stays offline. With copy-on-write forks (Spaces.fork) the new
-            # sandbox is a Space like any other; older SDKs fork a sandbox.
-            if _HAS_SPACE_FORK:
-                space = await c.spaces().fork(source, name)
-                info = space.info()
+        async with self._deleted_on_failure(name) as space_ids:
+            if checkpoint:
+                # A fork keeps its checkpoint's network: a world baked offline
+                # stays offline. With copy-on-write forks (Spaces.fork) the new
+                # sandbox is a Space like any other; older SDKs fork a sandbox.
+                if _HAS_SPACE_FORK:
+                    space = await c.spaces().fork(source, name)
+                    info = space.info()
+                    space_ids.append(info.id)
+                    m = CuaMachine(
+                        c, info.name, space.spacesd(), space_id=info.id, embedded=self._embedded
+                    )
+                else:
+                    sb = await c.sandboxes().fork(source, name)
+                    env = await sb.spacesd(None)
+                    m = CuaMachine(c, sb.name(), env, sandbox=sb, embedded=self._embedded)
+                if _load_records().get(f"snapshot/{source}", {}).get("cold"):
+                    await m.reboot()  # a filesystem-only snapshot: a cold boot
+            else:
+                created = await c.spaces().create(
+                    cua.SpaceCreateOptions(
+                        image=source,
+                        on=on,
+                        kind=os.environ.get("CUA_E2B_KIND", "vm").strip() or "vm",
+                        name=name,
+                        cpus=_size("CUA_E2B_CPUS", "cpus"),
+                        memory_mb=_size("CUA_E2B_MEMORY_MB", "memory_mb"),
+                        disk_gb=_env_int("CUA_E2B_DISK_GB"),
+                        wait=True,
+                        network=network,
+                        **({"forkable": _forkable()} if _HAS_SPACE_FORK else {}),
+                        **_core_create_options(egress),
+                    )
+                )
+                info = created.space
+                space_ids.append(info.id)
+                space = await c.spaces().space(info.id)
                 m = CuaMachine(
                     c, info.name, space.spacesd(), space_id=info.id, embedded=self._embedded
                 )
-            else:
-                sb = await c.sandboxes().fork(source, name)
-                env = await sb.spacesd(None)
-                m = CuaMachine(c, sb.name(), env, sandbox=sb, embedded=self._embedded)
-            if _load_records().get(f"snapshot/{source}", {}).get("cold"):
-                await m.reboot()  # a filesystem-only snapshot: a cold boot
-        else:
-            created = await c.spaces().create(
-                cua.SpaceCreateOptions(
-                    image=source,
-                    on=on,
-                    kind=os.environ.get("CUA_E2B_KIND", "vm").strip() or "vm",
-                    name=name,
-                    cpus=_size("CUA_E2B_CPUS", "cpus"),
-                    memory_mb=_size("CUA_E2B_MEMORY_MB", "memory_mb"),
-                    disk_gb=_env_int("CUA_E2B_DISK_GB"),
-                    wait=True,
-                    network=network,
-                    **({"forkable": _forkable()} if _HAS_SPACE_FORK else {}),
-                    **_core_create_options(egress),
-                )
+            m.network_inherited = forked
+            _save_record(
+                m.sandbox_id,
+                {
+                    "template": template,
+                    "space_id": m._space_id,
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                },
             )
-            info = created.space
-            space = await c.spaces().space(info.id)
-            m = CuaMachine(c, info.name, space.spacesd(), space_id=info.id, embedded=self._embedded)
-        m.network_inherited = forked
-        _save_record(
-            m.sandbox_id,
-            {
-                "template": template,
-                "space_id": m._space_id,
-                "started_at": datetime.now(timezone.utc).isoformat(),
-            },
-        )
         return m
 
     # templates (e2b's `Template.build`): a recipe kept under a name

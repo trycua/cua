@@ -19,7 +19,8 @@ from typing import Any
 
 from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, query
 
-from ..schema import app_id_of
+from ..downloads import check_install_script, download_block, pinned_download
+from ..schema import PinnedDownload, app_id_of
 from .sandbox_tools import make_sandbox_tools
 
 logger = logging.getLogger(__name__)
@@ -390,6 +391,7 @@ def _make_submit_tool(
     sandbox_registry: dict[str, Any] | None = None,
     target_os: str = "linux",
     strict_install_verify: bool = True,
+    pin: PinnedDownload | None = None,
 ):
     """MCP tool that verifies the screenshot before accepting the submission."""
     from claude_agent_sdk import tool
@@ -526,6 +528,11 @@ def _make_submit_tool(
         # a clean sandbox. Catches cases where the agent debugged interactively
         # under a different filename then submitted a subtly different text.
         install_script = result.get("install_script", "")
+        if pin:
+            try:
+                check_install_script(install_script, pin, target_os)
+            except ValueError as e:
+                failures.append(f"install_script PINNED DOWNLOAD: {e}")
         # Static lints — cheap, always run, catch error-masking & missing
         # fail-fast pragmas before we burn a fresh sandbox on a broken script.
         if install_script and target_os != "windows":
@@ -691,11 +698,12 @@ async def create_app_installer(
     """Run a creator agent for one app x OS pair.
 
     Returns the result dict, or None on failure. Always cleans up sandboxes.
-    Raises ValueError, before anything is written, if the app ID is not a slug
-    or its directory is outside ``apps_dir``.
+    Raises ValueError, before anything is written, if the app ID is not a slug,
+    its directory is outside ``apps_dir`` or its download_hash is not usable.
     """
     app_name = app_entry.get("name", "unknown")
     app_id = app_id_of(app_entry)
+    pin = pinned_download(app_entry, target_os)
 
     # All output for this app×OS goes in one directory
     app_os_dir = _path_inside(apps_dir, app_id, target_os)
@@ -726,6 +734,7 @@ async def create_app_installer(
         sandbox_registry=my_sandboxes,
         target_os=target_os,
         strict_install_verify=strict_install_verify,
+        pin=pin,
     )
 
     all_tools = sandbox_tools + [submit_tool]
@@ -753,6 +762,13 @@ async def create_app_installer(
         f"The submit_result tool will verify the screenshot — if the app isn't visibly open "
         f"it will reject and you must keep trying. Remember to delete the sandbox when done."
     )
+    if pin:
+        prompt += (
+            "\n\nThe download of this app is pinned. The install script must contain the "
+            "block below unchanged, then call its function on a line of its own (after "
+            "installing curl if needed) and install the file it sets. It must not fetch "
+            f"the file in any other way.\n\n{download_block(pin, target_os)}"
+        )
 
     # Suppress noisy httpx request logging from sandbox HTTP calls
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -812,6 +828,13 @@ async def create_app_installer(
         # Write scripts to disk
         install_script = result.get("install_script", "")
         launch_script = result.get("launch_script", "")
+
+        if pin and install_script:
+            try:
+                check_install_script(install_script, pin, target_os)
+            except ValueError as e:
+                logger.error("Not saving the installer of %s/%s: %s", app_id, target_os, e)
+                return None
 
         ext = ".ps1" if target_os == "windows" else ".sh"
         if install_script:

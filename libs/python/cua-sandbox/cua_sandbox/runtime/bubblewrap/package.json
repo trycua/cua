@@ -1,0 +1,8 @@
+{
+  "name": "cua-bubblewrap",
+  "private": true,
+  "dependencies": {
+    "@bubblewrap/cli": "1.28.1",
+    "@bubblewrap/core": "1.28.1"
+  }
+}

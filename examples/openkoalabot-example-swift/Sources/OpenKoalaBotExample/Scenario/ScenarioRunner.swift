@@ -598,7 +598,7 @@ enum ScenarioRunner {
                                                 from: JSONSerialization.data(withJSONObject: sched))
         let createdAgo = Double(step["createdAgoMs"] as? Int ?? 61_000) / 1000
         let created = Date().addingTimeInterval(-createdAgo)
-        let routine = routines.create(botID: bot.id, title: fill(spec_["title"] as? String ?? "", [:]),
+        let routine = try routines.create(botID: bot.id, title: fill(spec_["title"] as? String ?? "", [:]),
                                       prompt: fill(spec_["prompt"] as? String ?? "", [:]),
                                       schedule: schedule, now: created)
         defer { routines.stopScheduler() }

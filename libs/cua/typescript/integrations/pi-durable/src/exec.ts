@@ -25,10 +25,12 @@ import {
   EVENT_PTY,
   EVENT_STDERR,
   EVENT_STDOUT,
+  fencingEpoch,
   type SpacesdCommandLike,
   type SpacesdLike,
   isStaleEpoch,
   killGroup,
+  staleFromMessage,
 } from "./spacesd.js"
 
 const MAX_TIMEOUT_MS = 2_147_483_647
@@ -42,7 +44,7 @@ export interface ExecRequest {
   shell: readonly string[]
   /** Idempotency key, or undefined for an unrecorded command. */
   requestId: string | undefined
-  /** Fencing epoch (0 = unfenced). */
+  /** Fencing epoch: positive, since an unfenced command would outlive this driver's session. */
   epoch: number
   /** Writes the complete output to a temporary file in the guest once a spill threshold is crossed. */
   spillTo: (() => Promise<string>) | undefined
@@ -88,15 +90,17 @@ export async function execOnSpacesd(
   const args = argv(request)
   if (args instanceof ExecutionError) return err(args)
   const [program, ...rest] = args as [string, ...string[]]
-  const tag = request.requestId ? `pi:${request.requestId}` : `pi:${randomUUID()}`
+  const epoch = fencingEpoch(request.epoch)
+  // Signals go by tag and carry no epoch, so the tag does: a superseded driver that
+  // aborts a call cannot kill the newer driver's run of the same call.
+  const tag = `pi:${request.requestId ?? randomUUID()}#${epoch}`
   const env = new Map<string, string>()
   if (options?.inheritEnv ?? true) {
     for (const [key, value] of Object.entries(options?.env ?? {})) if (value !== undefined) env.set(key, value)
   }
-  const command: SpacesdCommandLike = { program, args: rest, env, cwd: request.cwd, tag, stdin: false }
+  const command: SpacesdCommandLike = { program, args: rest, env, cwd: request.cwd, tag, stdin: false, epoch }
   if (timeout !== undefined) command.timeoutMs = Math.max(1, Math.round(timeout * 1000))
   if (request.requestId) command.requestId = request.requestId
-  if (request.epoch > 0) command.epoch = BigInt(request.epoch)
 
   let process
   try {
@@ -122,6 +126,7 @@ export async function execOnSpacesd(
   const spill = options?.spill
   let bytes = 0
   let lines = 0
+  let spilling = false
   let spillPath: string | undefined
   let spillQueue: Promise<void> = Promise.resolve()
   const held: Uint8Array[] = []
@@ -135,24 +140,46 @@ export async function execOnSpacesd(
       void killGroup(spacesd, tag)
     }
   }
+  let spillFailure: string | undefined
+  /**
+   * Appends to the spill file, in order. A failure (a full disk) is settled right
+   * here: it ends the saving, never the command, and is reported at the end.
+   */
+  const save = (work: () => Promise<void>) => {
+    spillQueue = spillQueue.then(async () => {
+      if (spillFailure !== undefined) return
+      try {
+        await work()
+      } catch (error) {
+        spillFailure = error instanceof Error ? error.message : String(error)
+      }
+    })
+  }
   const record = (chunk: Uint8Array) => {
-    if (spill === undefined || request.spillTo === undefined) return
+    if (spill === undefined || request.spillTo === undefined || spillFailure !== undefined) return
+    if (spilling) {
+      save(() => request.append(spillPath!, chunk))
+      return
+    }
     bytes += chunk.length
     for (const byte of chunk) if (byte === 0x0a) lines++
-    if (spillPath === undefined) {
-      held.push(chunk)
-      if (bytes > spill.afterBytes || lines > spill.afterLines) {
-        const pending = held.splice(0)
-        const spillTo = request.spillTo
-        spillQueue = spillQueue.then(async () => {
-          spillPath = await spillTo()
-          for (const part of pending) await request.append(spillPath, part)
-        })
-        spillPath = "" // set by the queue; marks that spilling started
-      }
-    } else {
-      spillQueue = spillQueue.then(() => request.append(spillPath!, chunk))
+    held.push(chunk)
+    if (bytes > spill.afterBytes || lines > spill.afterLines) {
+      spilling = true
+      const pending = held.splice(0)
+      const spillTo = request.spillTo
+      save(async () => {
+        spillPath = await spillTo()
+        for (const part of pending) await request.append(spillPath, part)
+      })
     }
+  }
+  /** Waits for the spill file; an incomplete one is reported instead of being offered as the full output. */
+  const settleSpill = async () => {
+    await spillQueue
+    if (spillFailure === undefined) return
+    spillPath = undefined
+    deliver("stderr", `\n[full output could not be saved: ${spillFailure}]\n`)
   }
 
   try {
@@ -162,11 +189,7 @@ export async function execOnSpacesd(
       if (event.kind === EVENT_EXIT) {
         deliver("stdout", decoders.stdout.decode())
         deliver("stderr", decoders.stderr.decode())
-        try {
-          await spillQueue
-        } catch {
-          spillPath = undefined
-        }
+        await settleSpill()
         const exit = event.exit
         const spilled = spillPath ? { spillPath } : {}
         if (callbackError) return err(callbackError)
@@ -208,12 +231,6 @@ export async function execOnSpacesd(
     request.running.delete(tag)
     void process.detach().catch(() => {})
   }
-}
-
-/** A `StaleEpochError` for cua-spacesd's "epoch N is older than the Space's current epoch M" refusal. */
-export function staleFromMessage(epoch: number, message: string): StaleEpochError {
-  const floor = /current epoch (\d+)/i.exec(message)?.[1]
-  return new StaleEpochError(epoch, floor === undefined ? 0 : Number(floor), "space", { cause: new Error(message) })
 }
 
 const SIGNALS: Record<string, number> = { hup: 1, int: 2, quit: 3, kill: 9, usr1: 10, usr2: 12, term: 15 }

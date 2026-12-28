@@ -100,7 +100,7 @@ impl Describe for Hover {
 impl Describe for Drag {
     fn did(&self) -> Did {
         Did::Drag {
-            to: self.to,
+            to: self.end(),
             button: self.button.clone(),
             modifiers: self.modifiers.clone(),
         }

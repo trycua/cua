@@ -660,7 +660,7 @@
    "read_only": false
   },
   {
-   "description": "Drag between window screenshot points. Modifiers stay held. Increase duration_ms and steps for a slower, smoother drag.\n\nBackground window drags leave the physical pointer and frontmost window in place. Electron uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag session returns background_unavailable (drag_and_drop_session). For an already bound browser tab use browser_cdp with Input.dispatchMouseEvent. Check the image or AX tree before retrying. Retry in foreground only if nothing changed. This fronts the window and moves the physical pointer.",
+   "description": "Drag between window screenshot points (straight from_x/from_y to to_x/to_y, or a continuous multi-point `path` of [[x, y], ...] waypoints). Modifiers stay held. Increase duration_ms and steps for a slower, smoother drag.\n\nBackground window drags leave the physical pointer and frontmost window in place. Electron uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag session returns background_unavailable (drag_and_drop_session). For an already bound browser tab use browser_cdp with Input.dispatchMouseEvent. Check the image or AX tree before retrying. Retry in foreground only if nothing changed. This fronts the window and moves the physical pointer.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -723,6 +723,20 @@
       "items": {
        "type": "string"
       },
+      "type": "array"
+     },
+     "path": {
+      "description": "Ordered waypoints [[x, y], ...] (2–400 points, same coordinate frame as from_x/from_y). Presses once at the first point, drags continuously through every waypoint, and releases once at the last. Alternative to from_x/from_y/to_x/to_y.",
+      "items": {
+       "items": {
+        "type": "number"
+       },
+       "maxItems": 2,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 400,
+      "minItems": 2,
       "type": "array"
      },
      "pid": {
@@ -802,12 +816,7 @@
       "type": "integer"
      }
     },
-    "required": [
-     "from_x",
-     "from_y",
-     "to_x",
-     "to_y"
-    ],
+    "required": [],
     "type": "object"
    },
    "name": "drag",

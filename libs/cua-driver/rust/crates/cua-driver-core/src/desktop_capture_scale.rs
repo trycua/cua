@@ -25,10 +25,21 @@ fn has_capture_id(args: &Value) -> bool {
 }
 
 fn has_desktop_coords(args: &Value) -> bool {
-    X_KEYS
+    let has_scalar = X_KEYS
         .iter()
         .chain(Y_KEYS.iter())
-        .any(|key| args.get(*key).is_some_and(Value::is_number))
+        .any(|key| args.get(*key).is_some_and(Value::is_number));
+    let has_path = args
+        .get("path")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.as_array()
+                    .filter(|pair| pair.len() == 2)
+                    .is_some_and(|pair| pair[0].is_number() && pair[1].is_number())
+            })
+        });
+    has_scalar || has_path
 }
 
 pub(crate) fn factor(structured: Option<&Value>) -> Option<(f64, f64)> {
@@ -85,6 +96,16 @@ pub(crate) fn map_desktop_args(args: &mut Value, scale: Option<(f64, f64)>) -> O
                 }
             }
         }
+        if let Some(path) = args.get_mut("path").and_then(Value::as_array_mut) {
+            for point in path.iter_mut() {
+                let Some(pair) = point.as_array().filter(|pair| pair.len() == 2) else {
+                    continue;
+                };
+                if let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) {
+                    *point = json!([x * fx, y * fy]);
+                }
+            }
+        }
     }
     Some(DesktopRead::Mapped)
 }
@@ -113,5 +134,32 @@ pub fn require_desktop_state(tool: &'static str, call: &Call) -> Result<(), Refu
             let refusal = ObservationRefusal::capture(code, message, hint);
             Err(refusal.because(missing.as_str()).into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_drag_maps_each_waypoint_once_and_skips_capture_bound_pixels() {
+        let mut drag = json!({"scope":"desktop", "path":[[10,20],[15,25],[30,40]]});
+        let mut bound = drag.clone();
+        bound["capture_id"] = json!("capture");
+        let scale = Some((2.0, 2.0));
+        assert_eq!(map_desktop_args(&mut bound, scale), None);
+        assert_eq!(bound["path"], drag["path"]);
+        assert_eq!(
+            map_desktop_args(&mut drag, None),
+            Some(DesktopRead::NeverRead)
+        );
+        assert_eq!(
+            map_desktop_args(&mut drag, scale),
+            Some(DesktopRead::Mapped)
+        );
+        assert_eq!(
+            drag["path"],
+            json!([[20.0, 40.0], [30.0, 50.0], [60.0, 80.0]])
+        );
     }
 }

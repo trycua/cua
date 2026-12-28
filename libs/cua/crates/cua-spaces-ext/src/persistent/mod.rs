@@ -847,7 +847,7 @@ impl Persistent {
         {
             let mut s = store.lock().await;
             for r in s.routines_for(name) {
-                s.delete(&r.id);
+                s.delete(&r.id)?;
             }
         }
         locked_json(&self.agents_path(), |all: &mut Vec<AgentRecord>| {
@@ -931,11 +931,16 @@ impl Persistent {
                 tracing::warn!(agent = %name, "open tasks not closed: {e}");
             }
             self.release_lease(&name).await;
-            if let Ok(store) = self.routine_store().await {
-                let mut s = store.lock().await;
-                for r in s.routines_for(&name) {
-                    s.delete(&r.id);
+            match self.routine_store().await {
+                Ok(store) => {
+                    let mut s = store.lock().await;
+                    for r in s.routines_for(&name) {
+                        if let Err(e) = s.delete(&r.id) {
+                            tracing::warn!(agent = %name, "routine not removed: {e}");
+                        }
+                    }
                 }
+                Err(e) => tracing::warn!(agent = %name, "routines not removed: {e}"),
             }
             let why = format!(
                 "its Space {} was deleted; its home stays in the Cua Volume (`agent rm {name}` forgets the agent)",
@@ -2024,14 +2029,14 @@ impl Persistent {
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         if let Some(store) = live.routines.clone() {
             if live.routines_mtime != mtime {
-                store.lock().await.load();
+                store.lock().await.load()?;
                 live.routines_mtime = mtime;
             }
             return Ok(store);
         }
         std::fs::create_dir_all(&self.dir)?;
         let mut store = RoutineStore::new(Box::new(FileStorage(path)));
-        store.load();
+        store.load()?;
         store.attach(Arc::new(Runner(self.clone())));
         let store = Arc::new(tokio::sync::Mutex::new(store));
         live.routines = Some(store.clone());
@@ -2063,7 +2068,7 @@ impl Persistent {
         let r = store
             .lock()
             .await
-            .create(agent, title, prompt, schedule, enabled, Utc::now());
+            .create(agent, title, prompt, schedule, enabled, Utc::now())?;
         self.after_routine_write().await;
         Ok(r)
     }
@@ -2093,7 +2098,7 @@ impl Persistent {
         if s.routine(id).is_none() {
             return Err(Error::NotFound(format!("routine {id}")));
         }
-        s.delete(id);
+        s.delete(id)?;
         drop(s);
         self.after_routine_write().await;
         Ok(())
@@ -2106,7 +2111,7 @@ impl Persistent {
         if s.routine(id).is_none() {
             return Err(Error::NotFound(format!("routine {id}")));
         }
-        s.set_enabled(id, enabled);
+        s.set_enabled(id, enabled)?;
         let r = s.routine(id).cloned().expect("present");
         drop(s);
         self.after_routine_write().await;
@@ -3384,8 +3389,14 @@ impl RoutineRunner for Runner {
             }
         }
         // A task in the agent's Space thread, delivered at once (a busy
-        // agent skips the slot).
-        match self.0.fire_schedule(routine).await {
+        // agent skips the slot). On a task of its own: past the routine's time
+        // limit the scheduler stops waiting, but a delivery must not stop
+        // between posting the task and recording who has it.
+        let (agents, routine) = (self.0.clone(), routine.clone());
+        let fired = tokio::spawn(async move { agents.fire_schedule(&routine).await })
+            .await
+            .unwrap_or_else(|e| Err(Error::Agent(format!("the delivery stopped: {e}"))));
+        match fired {
             Ok(Ok(d)) => RoutineFiring::Started { run_id: d.run_id },
             Ok(Err(reason)) => RoutineFiring::Refused { reason },
             Err(Error::Agent(m)) if m.contains("middle of a turn") => {

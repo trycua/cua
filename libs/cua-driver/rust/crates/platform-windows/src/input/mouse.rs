@@ -401,7 +401,7 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
 /// client space. Endpoints are given in **screen** coordinates.
 pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
     let root = HWND(root as *mut _);
-    let [from, to] = [path.at(0.0), path.at(1.0)].map(whole);
+    let from = whole(path.start());
     let (target, from) = deepest_child(
         root,
         POINT {
@@ -409,10 +409,6 @@ pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
             y: from.1,
         },
     );
-    let mut end = POINT { x: to.0, y: to.1 };
-    unsafe {
-        let _ = ScreenToClient(target, &mut end);
-    }
     refuse_uipi(target.0 as u64)?;
     let _worker = focus::behind(root)?;
     let (down, up, flag) = match drag.button.as_str() {
@@ -426,8 +422,14 @@ pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
     dispatch.admit()?;
     post(WM_MOUSEMOVE, 0, last)?;
     post(down, flag as usize, last)?;
-    let ends = |point: POINT| (f64::from(point.x), f64::from(point.y));
-    let path = DragPath::new(ends(from), ends(end), drag.steps);
+    let path = path.map_points(|point| {
+        let (x, y) = whole(point);
+        let mut client = POINT { x, y };
+        unsafe {
+            let _ = ScreenToClient(target, &mut client);
+        }
+        (f64::from(client.x), f64::from(client.y))
+    });
     let pause = path.pause(Duration::from_millis(drag.duration_ms));
     let result = (|| -> Result<()> {
         sleep(pacing::click_gap());
@@ -1013,7 +1015,11 @@ fn drag_along(path: &DragPath, drag: &Drag) -> Result<()> {
         bail!("SendInput did not press the button");
     }
     let mut moved = true;
-    for point in path.past((slop(SM_CXDRAG), slop(SM_CYDRAG))).points() {
+    for point in path
+        .clone()
+        .past((slop(SM_CXDRAG), slop(SM_CYDRAG)))
+        .points()
+    {
         if dispatch.admit().is_err() || !insert(&[at_point(whole(point), MOUSEEVENTF_MOVE)]) {
             moved = false;
             break;

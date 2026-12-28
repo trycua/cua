@@ -109,19 +109,20 @@ pub(super) fn libei_move_absolute(req: Request<'_>, x: i32, y: i32) -> anyhow::R
 
 pub(super) fn libei_drag(
     req: Request<'_>,
-    (from_x, from_y): (i32, i32),
-    (to_x, to_y): (i32, i32),
+    points: &[(i32, i32)],
     steps: u32,
     duration_ms: u64,
     button: u8,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(points.len() >= 2, "libei drag requires at least 2 points");
     // ei_button exposes separate Press/Released states, so the libei worker can
     // hold the button across the interpolated motion — a genuine
     // press→move→release drag.
     let btn = PointerButton::from(button);
+    let path: Vec<(f64, f64)> = points.iter().map(|&(x, y)| (x as f64, y as f64)).collect();
+    let (to_x, to_y) = *points.last().expect("points has at least 2 entries");
     libei::Input::Drag {
-        from: (from_x as f64, from_y as f64),
-        to: (to_x as f64, to_y as f64),
+        path,
         steps,
         duration_ms,
         button: btn,
@@ -249,8 +250,7 @@ mod tests {
             let (result, events) = record(|| {
                 libei_drag(
                     crate::input::Request::default(),
-                    (0, 0),
-                    (6237, 1014),
+                    &[(0, 0), (6237, 1014)],
                     2,
                     0,
                     1,

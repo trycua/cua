@@ -183,15 +183,18 @@ impl Operation {
                     forward.\n`amount` is wheel notches (targeted) or key repetitions (keystroke).",
             },
             Drag => match platform {
-                Linux => "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds \
+                Linux => "Drag between window screenshot points (straight from_x/from_y to to_x/to_y, or a continuous \
+                    multi-point `path` of [[x, y], ...] waypoints). The X11 background virtual pointer (mpx_pointer) holds \
                     the button through the path. A covering app causes target_occluded. A dialog in this app can \
                     receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported \
                     background input returns background_unavailable.",
-                Windows => "Drag between window screenshot points. Background title-bar moves, border resizes and modified \
+                Windows => "Drag between window screenshot points (straight from_x/from_y to to_x/to_y, or a continuous \
+                    multi-point `path` of [[x, y], ...] waypoints). Background title-bar moves, border resizes and modified \
                     drags return background_unavailable. Foreground activates the window and refuses with \
                     foreground_unavailable if the start is still covered. Foreground and desktop drags use SendInput \
                     to hold modifiers through release.",
-                Macos => "Drag between window screenshot points. Modifiers stay held. Increase duration_ms and steps for \
+                Macos => "Drag between window screenshot points (straight from_x/from_y to to_x/to_y, or a continuous \
+                    multi-point `path` of [[x, y], ...] waypoints). Modifiers stay held. Increase duration_ms and steps for \
                     a slower, smoother drag.\n\nBackground window drags leave the physical pointer and frontmost \
                     window in place. Electron uses the app’s main process for pointer capture and HTML5 drops. An \
                     unresolved native drag session returns background_unavailable (drag_and_drop_session). For an \
@@ -813,6 +816,20 @@ impl Operation {
                     Linux => "Drag end Y (same frame as from_x).",
                     Windows | Macos => "Drag-end Y in window-local screenshot pixels.",
                 })},
+                "path": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": crate::os_backend::MAX_DRAG_WAYPOINTS,
+                    "items": {
+                        "type": "array",
+                        "minItems": 2,
+                        "maxItems": 2,
+                        "items": {"type": "number"}
+                    },
+                    "description": "Ordered waypoints [[x, y], ...] (2–400 points, same coordinate frame as \
+                        from_x/from_y). Presses once at the first point, drags continuously through every waypoint, \
+                        and releases once at the last. Alternative to from_x/from_y/to_x/to_y."
+                },
                 "duration_ms": (match platform {
                     Linux => json!({"type": "integer", "minimum": 0, "maximum": 10000, "description": "Total drag duration. Default: 500."}),
                     Windows => json!({"type": "integer", "minimum": 0, "maximum": 10000, "description": "Wall-clock duration of drag path. Default: 500."}),
@@ -1130,7 +1147,7 @@ impl Operation {
             PressKey => &["key"],
             TypeText => &["text"],
             Scroll => &["direction"],
-            Drag => &["from_x", "from_y", "to_x", "to_y"],
+            Drag => &[],
             SetValue => &["value"],
             Window if platform != Linux => &["pid", "window_id"],
             Window | Activate | Kill => &["pid"],

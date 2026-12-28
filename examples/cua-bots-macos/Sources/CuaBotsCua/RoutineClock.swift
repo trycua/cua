@@ -4,6 +4,7 @@
 import CuaBotsCore
 import CuaSpaces
 import Foundation
+import os
 
 /// "Works on its own": a bot's scheduled tasks run on the SDK's routine clock
 /// (`CuaSpaces.RoutineStore`). Each scheduled task is one routine whose prompt
@@ -27,12 +28,13 @@ public final class RoutineClock: RoutineRunner {
     }
 
     /// Mirror one bot's scheduled tasks into the routine list, keeping each
-    /// routine's firing history.
+    /// routine's firing history. A change that cannot be
+    /// saved is logged and made again at the next sync.
     public func sync(bot: Bot, tasks: [BotTask]) {
         let scheduled = tasks.filter { $0.schedule != nil }
         let existing = routines.routines(for: bot.id)
         for r in existing where !scheduled.contains(where: { $0.id == r.prompt }) {
-            routines.delete(r.id)
+            save { try routines.delete(r.id) }
         }
         for task in scheduled {
             guard let schedule = task.schedule.map(Self.routineSchedule) else { continue }
@@ -42,12 +44,20 @@ public final class RoutineClock: RoutineRunner {
                     r.schedule = schedule
                     r.isEnabled = enabled
                     r.title = task.title
-                    routines.update(r)
+                    save { try routines.update(r) }
                 }
             } else {
-                routines.create(botID: bot.id, title: task.title, prompt: task.id, schedule: schedule,
-                                enabled: enabled)
+                save {
+                    try routines.create(botID: bot.id, title: task.title, prompt: task.id, schedule: schedule,
+                                        enabled: enabled)
+                }
             }
+        }
+    }
+
+    private func save(_ change: () throws -> Void) {
+        do { try change() } catch {
+            Logger(subsystem: "CuaBots", category: "routines").error("\(error.localizedDescription, privacy: .public)")
         }
     }
 

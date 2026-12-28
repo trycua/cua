@@ -13,12 +13,14 @@
  * interface.
  */
 
-import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises"
+import { createHash, randomBytes } from "node:crypto"
+import { link, open, readdir, readFile, rename, rm, stat } from "node:fs/promises"
 import { join } from "node:path"
-import { type SpacesdLike, quote, sh } from "./spacesd.js"
+import { isMissing, PRIVATE_FILE, privateDir, privateFileIfPresent } from "./private-files.js"
+import { fileState, fencingEpoch, type SpacesdLike, probe, quote, sh, StagedUploads } from "./spacesd.js"
 
 export interface SpaceProvider {
-  /** Whether the Space `name` exists. */
+  /** Whether the Space `name` exists. Throws when that cannot be told: only `false` lets a Space be built again. */
   exists(name: string): Promise<boolean>
   /** Create `name` from the provider's base image when it does not exist. Idempotent. */
   ensure(name: string): Promise<void>
@@ -36,23 +38,63 @@ export interface SpaceProvider {
   kind?(name: string): Promise<string | undefined>
 }
 
+/**
+ * The driver on whose behalf a provider changes a Space. Every change carries
+ * `epoch`, so the Space refuses it once a newer driver raised its epoch.
+ */
+export interface SpaceWriter {
+  /** The driver's fencing epoch (positive). */
+  readonly epoch: number
+  /**
+   * Throws when this driver no longer owns the session or the Space belongs to
+   * another log. A provider calls it right before an operation its runtime
+   * cannot fence with the epoch, such as deleting and recreating the machine.
+   */
+  verify?(): Promise<void>
+}
+
+/**
+ * The checkpoint does not exist anywhere the provider keeps checkpoints, so
+ * trying again cannot help. A provider throws this only when it knows; a
+ * checkpoint that could not be read is any other error, and is retried.
+ */
+export class CheckpointNotFoundError extends Error {
+  override readonly name = "CheckpointNotFoundError"
+  readonly id: string
+  constructor(id: string, message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.id = id
+  }
+}
+
+/** The checkpoint label is taken by different content; the existing checkpoint is left alone. */
+export class CheckpointConflictError extends Error {
+  override readonly name = "CheckpointConflictError"
+  readonly id: string
+  constructor(id: string, message: string) {
+    super(message)
+    this.id = id
+  }
+}
+
 export interface SnapshotProvider {
   /**
    * Capture the current state of `space` as checkpoint `label` and return its
-   * id. Idempotent by label: an existing checkpoint is kept and returned. The
-   * caller guarantees nothing mutates the Space meanwhile.
+   * id. Idempotent by label: this Space's existing checkpoint is kept and
+   * returned; a label taken by other content is a `CheckpointConflictError`.
+   * The caller guarantees nothing mutates the Space meanwhile.
    */
-  checkpoint(space: string, label: string): Promise<string>
-  /** Replace the state of `space` with checkpoint `id`. Idempotent. */
-  restore(space: string, id: string): Promise<void>
+  checkpoint(space: string, label: string, writer: SpaceWriter): Promise<string>
+  /** Replace the state of `space` with checkpoint `id` (`CheckpointNotFoundError` when there is none). Idempotent. */
+  restore(space: string, id: string, writer: SpaceWriter): Promise<void>
   /**
    * Create Space `target` from checkpoint `id` taken of `source`. Afterwards
    * `restore(target, id)` must work too. Idempotent: calling it again
    * (for example after a crash halfway) leaves `target` in that state.
    */
-  fork(id: string, source: string, target: string): Promise<void>
-  /** Delete checkpoint `id` of `space`. */
-  remove?(space: string, id: string): Promise<void>
+  fork(id: string, source: string, target: string, writer: SpaceWriter): Promise<void>
+  /** Delete the checkpoint of `space` with this id (or label). One that does not exist is not an error. */
+  remove?(space: string, id: string, writer: SpaceWriter): Promise<void>
   /**
    * True when a checkpoint captures the whole machine (disk and, on a microVM,
    * memory and processes), as `SandboxSnapshots` does. `mode: "auto"` keeps
@@ -61,15 +103,33 @@ export interface SnapshotProvider {
   readonly wholeMachine?: boolean
 }
 
-/** Checkpoint labels: lowercase letters, digits, `-`, at most 64 characters. */
-export function checkpointLabel(...parts: string[]): string {
-  return parts
-    .join("-")
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "")
-    .slice(0, 64)
+/** Longest checkpoint name a cua daemon accepts. */
+const MAX_LABEL = 63
+const LABEL = /^[a-z0-9][a-z0-9-]{0,62}$/
+
+/**
+ * The checkpoint label of `call` in `space`: a fixed-length hash of both, then
+ * a readable part that is cut to fit. The hash comes first, so names of any
+ * length that differ only near the end still get different labels.
+ */
+export function checkpointLabel(space: string, call: string): string {
+  const digest = createHash("sha256").update(JSON.stringify([space, call])).digest("hex").slice(0, 32)
+  const readable = `${space}-${call}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-/, "")
+  return `${digest}-${readable}`.slice(0, MAX_LABEL).replace(/-+$/, "")
+}
+
+/** `label` as a checkpoint id: itself when it is one, otherwise hashed into one. */
+function idOf(space: string, label: string): string {
+  return LABEL.test(label) ? label : checkpointLabel(space, label)
+}
+
+function archiveName(id: string): string {
+  if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) throw new Error(`invalid checkpoint id ${JSON.stringify(id)}`)
+  return `${id}.tar`
+}
+
+function sha256(bytes: Uint8Array | ArrayBuffer): string {
+  return createHash("sha256").update(bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes).digest("hex")
 }
 
 /**
@@ -77,56 +137,97 @@ export function checkpointLabel(...parts: string[]): string {
  * resume on another Space (another machine) after its own is lost.
  */
 export interface CheckpointStore {
-  /** Whether `id` is stored. */
+  /** Whether `id` is stored. Throws when that cannot be told. */
   has(id: string): Promise<boolean>
-  /** Store `bytes` as `id`, durably, before resolving. Idempotent. */
+  /** Store `bytes` as `id`, durably, before resolving. Idempotent; other bytes under a stored `id` are a `CheckpointConflictError`. */
   put(id: string, bytes: Uint8Array): Promise<void>
-  /** The archive `id`, or undefined. */
+  /** The archive `id`, or undefined when it is not stored. Throws when it cannot be read. */
   get(id: string): Promise<Uint8Array | undefined>
   remove?(id: string): Promise<void>
 }
 
-/** A `CheckpointStore` in a local directory (a mounted volume or synced folder makes it shared). */
+/**
+ * A `CheckpointStore` in a local directory (a mounted volume or synced folder
+ * makes it shared). The directory and the archives are private to this user.
+ */
 export class DirectoryCheckpointStore implements CheckpointStore {
   readonly #dir: string
+  #opened: Promise<void> | undefined
 
   constructor(dir: string) {
     this.#dir = dir
   }
 
   #path(id: string): string {
-    if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) throw new Error(`invalid checkpoint id ${JSON.stringify(id)}`)
-    return join(this.#dir, `${id}.tar`)
+    return join(this.#dir, archiveName(id))
+  }
+
+  /** Creates the directory, or tightens what an earlier version left readable by others. */
+  #open(): Promise<void> {
+    if (this.#opened === undefined) {
+      const opening = (async () => {
+        privateDir(this.#dir)
+        for (const name of await readdir(this.#dir)) if (/\.(tar|tmp)$/.test(name)) privateFileIfPresent(join(this.#dir, name))
+      })()
+      this.#opened = opening
+      opening.catch(() => {
+        if (this.#opened === opening) this.#opened = undefined
+      })
+    }
+    return this.#opened
   }
 
   async has(id: string): Promise<boolean> {
+    const path = this.#path(id)
+    await this.#open()
     try {
-      await stat(this.#path(id))
+      await stat(path)
       return true
-    } catch {
-      return false
+    } catch (error) {
+      if (isMissing(error)) return false
+      throw error
     }
   }
 
   async put(id: string, bytes: Uint8Array): Promise<void> {
-    await mkdir(this.#dir, { recursive: true })
     const path = this.#path(id)
-    const staging = `${path}.${process.pid}.tmp`
-    const file = await open(staging, "w")
+    await this.#open()
+    const staging = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`
     try {
-      await file.writeFile(bytes)
-      await file.sync()
+      const file = await open(staging, "wx", PRIVATE_FILE)
+      try {
+        await file.writeFile(bytes)
+        await file.sync()
+      } finally {
+        await file.close()
+      }
+      try {
+        // Unlike a rename, a link never replaces an archive that is already there.
+        await link(staging, path)
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code ?? ""
+        const linkless = ["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"].includes(code)
+        if (code !== "EEXIST" && !linkless) throw error
+        const existing = await this.get(id)
+        if (existing === undefined) {
+          await rename(staging, path)
+        } else if (!Buffer.from(existing).equals(bytes)) {
+          throw new CheckpointConflictError(id, `checkpoint ${id} is already stored with different content`)
+        }
+      }
     } finally {
-      await file.close()
+      await rm(staging, { force: true })
     }
-    await rename(staging, path)
   }
 
   async get(id: string): Promise<Uint8Array | undefined> {
+    const path = this.#path(id)
+    await this.#open()
     try {
-      return new Uint8Array(await readFile(this.#path(id)))
-    } catch {
-      return undefined
+      return new Uint8Array(await readFile(path))
+    } catch (error) {
+      if (isMissing(error)) return undefined
+      throw error
     }
   }
 
@@ -149,11 +250,6 @@ export interface WorkspaceSnapshotsOptions {
   store?: CheckpointStore
 }
 
-function bytesOf(data: ArrayBuffer | Uint8Array): ArrayBuffer {
-  if (data instanceof ArrayBuffer) return data
-  return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer
-}
-
 /**
  * Checkpoints of one directory tree (`root`), stored as tar archives inside
  * the Space (and optionally copied to a `CheckpointStore`), taken through
@@ -167,6 +263,8 @@ export class WorkspaceSnapshots implements SnapshotProvider {
   readonly #root: string
   readonly #guestDir: string
   readonly #store: CheckpointStore | undefined
+  /** Clients whose checkpoint directory this process has already made private. */
+  readonly #secured = new WeakSet<SpacesdLike>()
 
   constructor(options: WorkspaceSnapshotsOptions) {
     this.#spaces = options.spaces
@@ -176,92 +274,142 @@ export class WorkspaceSnapshots implements SnapshotProvider {
   }
 
   #archive(id: string): string {
-    if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) throw new Error(`invalid checkpoint id ${JSON.stringify(id)}`)
-    return `${this.#guestDir}/${id}.tar`
+    return `${this.#guestDir}/${archiveName(id)}`
   }
 
-  async #run(spacesd: SpacesdLike, script: string, what: string): Promise<void> {
-    const result = await sh(spacesd, `set -e\n${script}`)
+  async #run(spacesd: SpacesdLike, script: string, writer: SpaceWriter, what: string): Promise<void> {
+    const result = await sh(spacesd, `set -e\n${script}`, { epoch: writer.epoch })
     if (result.code !== 0) {
       throw new Error(`${what} failed (${result.code ?? result.error}): ${result.stderr.trim().slice(-500)}`)
     }
   }
 
-  /** Puts the archive `id` into the Space from `bytes`. */
-  async #place(spacesd: SpacesdLike, id: string, bytes: ArrayBuffer | Uint8Array, space: string): Promise<void> {
-    const archive = quote(this.#archive(id))
-    // A staging name of its own: a stale driver and its successor can both be placing the same archive.
-    const staging = `${this.#archive(id)}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`
-    await this.#run(spacesd, `mkdir -p ${quote(this.#guestDir)}`, `prepare ${space}`)
-    await spacesd.upload(staging, bytesOf(bytes), {
-      createNew: false,
-      append: false,
-      permissions: 0o644,
-      createParents: true,
-    })
-    await this.#run(spacesd, `mv -f ${quote(staging)} ${archive}`, `store ${id} in ${space}`)
-  }
-
-  async checkpoint(space: string, label: string): Promise<string> {
-    const id = checkpointLabel(label)
-    const archive = quote(this.#archive(id))
-    const spacesd = await this.#spaces.spacesd(space)
+  /** Makes the checkpoint directory private: it holds copies of the workspace. */
+  async #secure(spacesd: SpacesdLike, writer: SpaceWriter, space: string): Promise<void> {
+    if (this.#secured.has(spacesd)) return
+    const dir = quote(this.#guestDir)
     await this.#run(
       spacesd,
-      `mkdir -p ${quote(this.#guestDir)} ${quote(this.#root)}
-if [ -f ${archive} ]; then exit 0; fi
+      `umask 077
+mkdir -p ${dir}
+chmod 700 ${dir}
+find ${dir}/. -maxdepth 1 -type f -name '*.tar*' ! -perm 600 -exec chmod 600 {} +`,
+      writer,
+      `prepare ${space}`,
+    )
+    this.#secured.add(spacesd)
+  }
+
+  /** Puts the archive `id` into the Space from `bytes`. */
+  async #place(spacesd: SpacesdLike, id: string, bytes: ArrayBuffer | Uint8Array, space: string, writer: SpaceWriter): Promise<void> {
+    await this.#secure(spacesd, writer, space)
+    await new StagedUploads(spacesd, writer.epoch, `${this.#guestDir}/staging`).write(this.#archive(id), bytes, 0o600)
+  }
+
+  async checkpoint(space: string, label: string, writer: SpaceWriter): Promise<string> {
+    const id = idOf(space, label)
+    const path = this.#archive(id)
+    const spacesd = await this.#spaces.spacesd(space)
+    await this.#secure(spacesd, writer, space)
+    await this.#run(
+      spacesd,
+      `mkdir -p ${quote(this.#root)}
+if [ -f ${quote(path)} ]; then exit 0; fi
+umask 077
 # Staged under a name of its own ($$): a stale driver and its successor can checkpoint at once.
-tmp=${archive}.$$.tmp
+tmp=${quote(path)}.$$.tmp
 tar -C ${quote(this.#root)} -cf "$tmp" .
 sync "$tmp" 2>/dev/null || sync
-mv -f "$tmp" ${archive}`,
+mv -f "$tmp" ${quote(path)}`,
+      writer,
       `checkpoint ${id} of ${space}`,
     )
-    if (this.#store && !(await this.#store.has(id))) {
-      await this.#store.put(id, new Uint8Array(await spacesd.download(this.#archive(id))))
-    }
+    // The store refuses `id` when it already holds other content.
+    if (this.#store) await this.#copyOut(spacesd, id, this.#store)
     return id
   }
 
-  async restore(space: string, id: string): Promise<void> {
+  async #copyOut(spacesd: SpacesdLike, id: string, store: CheckpointStore): Promise<void> {
+    if (await store.has(id)) {
+      const stored = await store.get(id)
+      const here = await probe(spacesd, `sha256sum ${quote(this.#archive(id))}`)
+      if (stored !== undefined && here.code === 0) {
+        if (here.stdout.slice(0, 64) === sha256(stored)) return
+        throw new CheckpointConflictError(id, `checkpoint ${id} is already stored with different content`)
+      }
+    }
+    await store.put(id, new Uint8Array(await spacesd.download(this.#archive(id))))
+  }
+
+  async #present(spacesd: SpacesdLike, id: string): Promise<boolean> {
+    return (await fileState(spacesd, this.#archive(id))) === "present"
+  }
+
+  async restore(space: string, id: string, writer: SpaceWriter): Promise<void> {
     const archive = quote(this.#archive(id))
     const root = quote(this.#root)
     const spacesd = await this.#spaces.spacesd(space)
-    if (this.#store) {
-      const present = await sh(spacesd, `test -f ${archive}`)
-      if (present.code !== 0) {
-        const bytes = await this.#store.get(id)
-        if (bytes === undefined) throw new Error(`checkpoint ${id} is neither in ${space} nor in the store`)
-        await this.#place(spacesd, id, bytes, space)
+    if (!(await this.#present(spacesd, id))) {
+      const bytes = await this.#store?.get(id)
+      if (bytes === undefined) {
+        throw new CheckpointNotFoundError(id, `checkpoint ${id} is not in ${space}${this.#store ? " or in the store" : ""}`)
       }
+      await this.#place(spacesd, id, bytes, space, writer)
     }
     await this.#run(
       spacesd,
-      `test -f ${archive}
+      // The archive is read through before anything is deleted: a damaged one leaves the tree as it is.
+      `tar -tf ${archive} >/dev/null
 mkdir -p ${root}
-find ${root} -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+find ${root}/. -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 tar -C ${root} -xpf ${archive}
 sync`,
+      writer,
       `restore ${id} into ${space}`,
     )
   }
 
-  async fork(id: string, source: string, target: string): Promise<void> {
+  async fork(id: string, source: string, target: string, writer: SpaceWriter): Promise<void> {
     // Idempotent: a fork cut off halfway is completed, not skipped.
     await this.#spaces.ensure(target)
     const to = await this.#spaces.spacesd(target)
-    if ((await sh(to, `test -f ${quote(this.#archive(id))}`)).code !== 0) {
-      const stored = this.#store ? await this.#store.get(id) : undefined
-      const bytes = stored ?? (await (await this.#spaces.spacesd(source)).download(this.#archive(id)))
-      await this.#place(to, id, bytes, target)
+    if (!(await this.#present(to, id))) {
+      const bytes = (await this.#store?.get(id)) ?? (source === target ? undefined : await this.#read(source, id))
+      if (bytes === undefined) {
+        throw new CheckpointNotFoundError(id, `checkpoint ${id} is not in ${source}${this.#store ? " or in the store" : ""}`)
+      }
+      await this.#place(to, id, bytes, target, writer)
     }
-    await this.restore(target, id)
+    await this.restore(target, id, writer)
   }
 
-  async remove(space: string, id: string): Promise<void> {
+  /** The archive `id` from another Space, or undefined when that Space or the archive does not exist. */
+  async #read(space: string, id: string): Promise<ArrayBuffer | undefined> {
+    if (!(await this.#spaces.exists(space))) return undefined
     const spacesd = await this.#spaces.spacesd(space)
-    await this.#run(spacesd, `rm -f ${quote(this.#archive(id))}`, `remove ${id}`)
+    return (await this.#present(spacesd, id)) ? spacesd.download(this.#archive(id)) : undefined
+  }
+
+  async remove(space: string, id: string, writer: SpaceWriter): Promise<void> {
+    const spacesd = await this.#spaces.spacesd(space)
+    await this.#run(spacesd, `rm -f -- ${quote(this.#archive(id))}`, writer, `remove ${id}`)
     await this.#store?.remove?.(id)
+  }
+}
+
+/** Whether `error` is the cua SDK's typed "there is none"; anything else says nothing about existence. */
+function isNotFound(error: unknown): boolean {
+  const tag = (error as { tag?: unknown } | undefined)?.tag
+  return tag === "NotFound" || tag === "SandboxNotFound"
+}
+
+async function sandboxExists(sandboxes: { get(name: string): Promise<unknown> }, name: string): Promise<boolean> {
+  try {
+    await sandboxes.get(name)
+    return true
+  } catch (error) {
+    if (isNotFound(error)) return false
+    throw error
   }
 }
 
@@ -289,16 +437,8 @@ export class CuaSandboxSpaces implements SpaceProvider {
     this.#options = options
   }
 
-  async exists(name: string): Promise<boolean> {
-    try {
-      await this.#options.sandboxes.get(name)
-      return true
-    } catch (error) {
-      if (/not ?found|NotFound|no such|unknown sandbox/i.test(String((error as Error)?.message ?? error))) return false
-      const tag = (error as { tag?: string })?.tag
-      if (tag === "NotFound" || tag === "SandboxNotFound") return false
-      throw error
-    }
+  exists(name: string): Promise<boolean> {
+    return sandboxExists(this.#options.sandboxes, name)
   }
 
   async ensure(name: string): Promise<void> {
@@ -363,7 +503,7 @@ export class CuaSandboxSpaces implements SpaceProvider {
 export interface CuaCheckpointsLike {
   checkpoint(name: string, checkpoint: string): Promise<unknown>
   fork(source: string, name: string): Promise<unknown>
-  checkpoints(): Promise<Array<{ name: string }>>
+  checkpoints(): Promise<Array<{ name: string; source?: string }>>
   deleteCheckpoint(name: string): Promise<void>
   get(name: string): Promise<unknown>
   delete_(name: string): Promise<void>
@@ -384,48 +524,66 @@ export class SandboxSnapshots implements SnapshotProvider {
     this.#sandboxes = options.sandboxes
   }
 
-  async #has(id: string): Promise<boolean> {
-    return (await this.#sandboxes.checkpoints()).some((c) => c.name === id)
+  async #find(id: string): Promise<{ name: string; source?: string } | undefined> {
+    return (await this.#sandboxes.checkpoints()).find((c) => c.name === id)
   }
 
-  async #exists(name: string): Promise<boolean> {
-    try {
-      await this.#sandboxes.get(name)
-      return true
-    } catch {
-      return false
+  /** Whether checkpoint `id` of `space` exists; one taken of another sandbox is a conflict. */
+  async #taken(id: string, space: string): Promise<boolean> {
+    const found = await this.#find(id)
+    if (found?.source !== undefined && found.source !== space) {
+      throw new CheckpointConflictError(id, `checkpoint ${id} was taken of ${found.source}, not of ${space}`)
     }
+    return found !== undefined
   }
 
-  async checkpoint(space: string, label: string): Promise<string> {
-    const id = checkpointLabel(label)
-    if (await this.#has(id)) return id
+  /** The cua daemon does not check an epoch on machine operations, so the driver is checked right before each. */
+  async #verify(writer: SpaceWriter): Promise<void> {
+    fencingEpoch(writer.epoch)
+    await writer.verify?.()
+  }
+
+  async checkpoint(space: string, label: string, writer: SpaceWriter): Promise<string> {
+    const id = idOf(space, label)
+    if (await this.#taken(id, space)) return id
+    await this.#verify(writer)
     try {
       await this.#sandboxes.checkpoint(space, id)
     } catch (error) {
       // A concurrent or interrupted attempt that finished.
-      if (!(await this.#has(id))) throw error
+      if (!(await this.#taken(id, space))) throw error
     }
     return id
   }
 
-  async restore(space: string, id: string): Promise<void> {
-    if (!(await this.#has(id))) throw new Error(`no checkpoint ${id}`)
-    if (await this.#exists(space)) await this.#sandboxes.delete_(space)
+  async restore(space: string, id: string, writer: SpaceWriter): Promise<void> {
+    if ((await this.#find(id)) === undefined) throw new CheckpointNotFoundError(id, `no checkpoint ${id}`)
+    if (await sandboxExists(this.#sandboxes, space)) {
+      await this.#verify(writer)
+      await this.#sandboxes.delete_(space)
+    }
+    await this.#verify(writer)
     await this.#sandboxes.fork(id, space)
   }
 
-  async fork(id: string, source: string, target: string): Promise<void> {
+  async fork(id: string, source: string, target: string, writer: SpaceWriter): Promise<void> {
     if (source === target) {
       // Rebuilding a lost Space: whatever is left under the name is replaced.
-      await this.restore(target, id)
+      await this.restore(target, id, writer)
       return
     }
-    if (await this.#exists(target)) return
+    if (await sandboxExists(this.#sandboxes, target)) return
+    if ((await this.#find(id)) === undefined) throw new CheckpointNotFoundError(id, `no checkpoint ${id}`)
+    await this.#verify(writer)
     await this.#sandboxes.fork(id, target)
   }
 
-  async remove(_space: string, id: string): Promise<void> {
-    await this.#sandboxes.deleteCheckpoint(id)
+  async remove(_space: string, id: string, writer: SpaceWriter): Promise<void> {
+    await this.#verify(writer)
+    try {
+      await this.#sandboxes.deleteCheckpoint(id)
+    } catch (error) {
+      if (!isNotFound(error)) throw error
+    }
   }
 }

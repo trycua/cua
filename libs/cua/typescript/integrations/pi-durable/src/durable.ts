@@ -36,6 +36,11 @@
  * for small workspaces and falls back to checkpoint mode, permanently, when a
  * limit is crossed.
  *
+ * A Space belongs to one log. Each log gets a random id, kept in its
+ * `cua.space.identity` document; default Space names derive from it, and a
+ * marker in the Space names the log that owns it. A Space that belongs to
+ * another log is refused before anything in it changes.
+ *
  * Both modes are fenced by the session epoch (`epoch`, or `CUA_SESSION_EPOCH`):
  * commands carry at least that epoch, the Space is advanced to it when first
  * used, and a refusal by the Space or the log as stale halts the driver with
@@ -44,6 +49,7 @@
 
 import { createHash, randomUUID } from "node:crypto"
 import type { Context, JsonValue } from "@earendil-works/chord"
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context"
 import {
   type ConversationId,
   defineDoc,
@@ -51,6 +57,7 @@ import {
   type EnvTarget,
   type Extension,
   type HarnessOptions,
+  type Session,
   type ToolExecutionApi,
   type ToolExecutionResult,
   type ToolRegistration,
@@ -58,17 +65,25 @@ import {
 } from "@earendil-works/pi-durable"
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env"
 import { SpacesExecutionEnv, type SpacesExecutionEnvOptions } from "./env.js"
-import { staleFromMessage } from "./exec.js"
 import { type Fence, HaltError, haltOf, type StaleEpochError, staleEpochOf } from "./fence.js"
-import { checkpointLabel, type SnapshotProvider, type SpaceProvider } from "./providers.js"
-import { advanceEpoch, getExecRecord, isStaleEpoch, quote, sh } from "./spacesd.js"
+import {
+  CheckpointConflictError,
+  checkpointLabel,
+  CheckpointNotFoundError,
+  type SnapshotProvider,
+  type SpaceProvider,
+  type SpaceWriter,
+} from "./providers.js"
+import { advanceEpoch, getExecRecord, isStaleEpoch, quote, readLines, sh, staleFromMessage } from "./spacesd.js"
 import {
   applyDiff,
   backgroundProcesses,
   capture,
   DEFAULT_TRANSACTIONAL_LIMITS,
   diff,
+  filesOf,
   type ImageState,
+  type Manifest,
   reconcile,
   scan,
   type TransactionalLimits,
@@ -128,6 +143,40 @@ export const ImageDoc = defineDoc<ImageState>({
   initial: () => ({}),
 })
 
+/**
+ * The log's identity: random, generated once, first writer wins. Conversation
+ * ids start at the same number in every log, so they cannot tell logs apart.
+ */
+export const IdentityDoc = defineDoc<{ id?: string }>({
+  kind: "cua.space.identity",
+  version: 1,
+  scope: "session",
+  initial: () => ({}),
+})
+
+/** A checkpoint some Space holds. */
+type HeldCheckpoint = { space: string; id: string }
+
+/**
+ * Checkpoints to account for besides the recorded ones: `pending` are being
+ * taken (noted before they are, so a crash cannot leak one), `garbage` are no
+ * longer referenced and stay listed until the provider has deleted them.
+ */
+type CheckpointLedger = {
+  pending?: Array<HeldCheckpoint & { conversation: number }>
+  garbage?: HeldCheckpoint[]
+}
+
+const LedgerDoc = defineDoc<CheckpointLedger>({
+  kind: "cua.space.checkpoints",
+  version: 1,
+  scope: "session",
+  initial: () => ({}),
+})
+
+/** What durable Spaces need of the log outside a tool call. */
+type SpaceLog = Pick<Session, "snapshot"> & Partial<Pick<Session, "commit">>
+
 /** Per tool call: whether effects started, and the outcome once known. Retired with the task. */
 type CallState = {
   /** Effects may have started, under this epoch, in this incarnation of the Space. */
@@ -169,10 +218,22 @@ export interface DurableSpacesOptions {
   snapshots: SnapshotProvider
   /** Working directory in each Space (and the default agent `cwd`). */
   cwd: string
-  /** The Space of a conversation. Default `pi-<hash of the conversation id and namespace>`. */
+  /**
+   * The Space of a conversation. Default `pi-<hash of the log's random id, the
+   * namespace and the conversation id>`, which no other log uses. A conversation
+   * that already recorded its Space keeps that name.
+   */
   spaceName?: (conversationId: ConversationId) => string
-  /** Separates Space names of different Harness storages. Default `"default"`. */
+  /** Separates the default Space names of several `durableSpaces()` on one log. Default `"default"`. */
   namespace?: string
+  /**
+   * Who may use a Space. Default `"exclusive"`: the first log to use a Space owns
+   * it for good, and any other log is refused with a permanent `HaltError`.
+   * `"leased"` is for a coordinator that leases one durable Space to one session
+   * at a time: a session with a newer epoch takes the Space over from the log
+   * that had it. Needs a session epoch.
+   */
+  spaceOwnership?: "exclusive" | "leased"
   /** Tools to wrap. Default `["bash", "write", "edit"]`. */
   tools?: readonly string[]
   /**
@@ -225,7 +286,19 @@ export interface DurableSpacesOptions {
    * does from this callback.
    */
   onHalt?: (error: HaltError) => void
-  /** Where a Space records which life it is in. Default `/var/tmp/cua-pi-durable/incarnation`. */
+  /**
+   * How many of a conversation's newest checkpoints to keep; older ones are
+   * deleted once no conversation of the log refers to them. Rewinding or forking
+   * to an entry whose checkpoint was deleted then fails. Default: keep every
+   * recorded checkpoint, since the history can still reach it. Checkpoints that
+   * were taken but never recorded are always deleted.
+   */
+  checkpointRetention?: number
+  /**
+   * Where a Space records which life it is in. Default
+   * `/var/tmp/cua-pi-durable/incarnation`. The Space's owner marker and the
+   * upload staging directory are kept next to it.
+   */
   incarnationMarker?: string
   /** Observes recovery decisions (for logs and tests). */
   onRecovery?: (event: RecoveryEvent) => void
@@ -300,9 +373,12 @@ export interface DurableSpaces {
    * epoch now (not at first use), cutting off older drivers' processes at
    * once. A Space already at or above the epoch is left alone; no-op when the
    * Space does not exist or no session epoch is configured. Throws
-   * `StaleEpochError` if the Space refuses the epoch as stale.
+   * `StaleEpochError` if the Space refuses the epoch as stale. `log` (the
+   * Harness) tells whose log this is: without it, a Space that already has an
+   * owner is left for the first use, which checks the owner first (unless
+   * `spaceOwnership` is `"leased"`).
    */
-  raiseEpoch(name: string): Promise<void>
+  raiseEpoch(name: string, log?: Pick<Session, "snapshot" | "commit">, context?: Context): Promise<void>
   /**
    * Makes the Space of `conversationId` exist and match the log now, without
    * a tool call: a lost Space is rebuilt from the conversation's newest
@@ -312,7 +388,7 @@ export interface DurableSpaces {
    * is the Harness (or any `Session`).
    */
   ensureSpace(
-    reader: Pick<import("@earendil-works/pi-durable").Session, "snapshot">,
+    reader: Pick<Session, "snapshot" | "commit">,
     conversationId: ConversationId,
     context: Context,
   ): Promise<void>
@@ -323,7 +399,11 @@ export interface DurableSpaces {
 }
 
 function hash(text: string): string {
-  return createHash("sha256").update(text).digest("hex").slice(0, 16)
+  return createHash("sha256").update(text).digest("hex").slice(0, 32)
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 function message(error: unknown): string {
@@ -341,6 +421,15 @@ function sessionEpochFromEnv(): number | undefined {
 /** How often streamed output re-reads the log's fence. */
 const FENCE_INTERVAL_MS = 200
 
+/** Pauses between attempts of a checkpoint operation that failed for a reason that may pass. */
+const RETRY_DELAYS_MS = [100, 400, 1600]
+
+/** Checkpoint records kept in the document itself; older ones stay readable through its history. */
+const MAX_RECORDS = 64
+
+/** Most unreferenced checkpoints deleted after one call. */
+const SWEEP = 8
+
 /** Builds the environment factory and the extension that keep Spaces consistent with the log. */
 export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
   const mode = options.mode ?? "auto"
@@ -349,7 +438,24 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
     ...Object.fromEntries(Object.entries(options.transactional ?? {}).filter(([, v]) => v !== undefined)),
   }
   const sessionEpoch = options.epoch ?? sessionEpochFromEnv()
+  const leased = options.spaceOwnership === "leased"
+  if (leased && sessionEpoch === undefined) {
+    throw new TypeError('spaceOwnership "leased" needs a session epoch (`epoch` or CUA_SESSION_EPOCH)')
+  }
+  const retention = options.checkpointRetention
+  if (retention !== undefined && (!Number.isSafeInteger(retention) || retention < 1)) {
+    throw new TypeError(`checkpointRetention must be a positive integer, got ${retention}`)
+  }
+  /**
+   * Where a Space records which life it is in. A Space without one is new:
+   * just created, or rebuilt (or forked) by a process that did not finish.
+   * It is written only after the Space holds its checkpoint's state.
+   */
   const marker = options.incarnationMarker ?? "/var/tmp/cua-pi-durable/incarnation"
+  const markerDir = marker.slice(0, Math.max(1, marker.lastIndexOf("/")))
+  /** Which log owns the Space. */
+  const ownerMarker = `${markerDir}/owner`
+  const staging = `${markerDir}/staging`
   let reportedStale = false
   const reportStale = (error: StaleEpochError) => {
     if (reportedStale) return
@@ -373,7 +479,8 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
   const emit = (event: EventBody, in_: "checkpoint" | "transactional" = "checkpoint") =>
     options.onRecovery?.({ ...event, mode: in_ } as RecoveryEvent)
   const namespace = options.namespace ?? "default"
-  const spaceName = options.spaceName ?? ((id: ConversationId) => `pi-${hash(`${namespace}:${id}`)}`)
+  const spaceName = (log: string, id: ConversationId) =>
+    options.spaceName?.(id) ?? `pi-${hash(JSON.stringify([log, namespace, id]))}`
   const wrapped = new Set(options.tools ?? ["bash", "write", "edit"])
   const rerun = new Set(options.rerun ?? ["write", "edit"])
   // After transactional mode's undo the workspace is exactly as before the call, so
@@ -382,8 +489,35 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
   const bindings = new Map<number, Promise<Binding>>()
   const names = new Map<number, string>()
 
+  let identity: Promise<string> | undefined
+  /** The log's id, generated and committed on first use. */
+  const identify = (log: SpaceLog, context: Context): Promise<string> => {
+    if (identity === undefined) {
+      const reading = (async () => {
+        const known = (await log.snapshot(IdentityDoc, context))?.id
+        if (known !== undefined) return known
+        if (typeof log.commit !== "function") {
+          throw new Error("durableSpaces: this log has no Space identity yet and cannot be written here; pass the Harness")
+        }
+        let id: string = randomUUID()
+        await log.commit(async (tx) => {
+          const doc = await tx.doc(IdentityDoc)
+          if (doc.id === undefined) doc.id = id
+          else id = doc.id
+        }, context)
+        return id
+      })()
+      identity = reading
+      reading.catch(() => {
+        if (identity === reading) identity = undefined
+      })
+    }
+    return identity
+  }
+
   const makeEnv = (name: string) => (binding: Binding) =>
     new SpacesExecutionEnv({
+      stagingDir: staging,
       ...options.env,
       spacesd: () => options.spaces.spacesd(name),
       id: `cua-space:${name}`,
@@ -396,11 +530,16 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
     })
 
   /** The Space of `conversationId`, created or forked on first use. */
-  const bind = (conversationId: ConversationId, state: Readonly<SpaceState> | undefined): Promise<Binding> => {
+  const bind = (
+    conversationId: ConversationId,
+    state: Readonly<SpaceState> | undefined,
+    log: SpaceLog,
+    context: Context,
+  ): Promise<Binding> => {
     const key = conversationId as number
     let binding = bindings.get(key)
     if (binding === undefined) {
-      binding = open(conversationId, state)
+      binding = open(conversationId, state, log, context)
       bindings.set(key, binding)
       binding.catch(() => bindings.delete(key))
     }
@@ -410,97 +549,202 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
     })
   }
 
-  /**
-   * Where a Space records which life it is in. A Space without one is new:
-   * just created, or rebuilt (or forked) by a process that did not finish.
-   * It is written only after the Space holds its checkpoint's state.
-   */
-  const MARKER = marker
+  const epochOf = async (name: string): Promise<number> =>
+    (await getExecRecord(await options.spaces.spacesd(name), "epoch-probe")).epoch
 
-  const open = async (conversationId: ConversationId, state: Readonly<SpaceState> | undefined): Promise<Binding> => {
+  const staleSpace = (epoch: number, current: number): StaleEpochError => {
+    const stale = staleFromMessage(epoch, `epoch ${epoch} is older than the Space's current epoch ${current}`)
+    reportStale(stale)
+    return stale
+  }
+
+  /** Stops the driver: `permanent` when a new attempt cannot help. */
+  const halting = (text: string, permanent: boolean, cause?: unknown): HaltError => {
+    const halt = new HaltError(text, permanent, cause === undefined ? undefined : { cause })
+    reportHalt(halt)
+    return halt
+  }
+
+  const foreign = (name: string, owner: string): HaltError =>
+    halting(
+      `Space ${name} belongs to another conversation log (${owner}); nothing in it was changed. Give each log its own Space, or, when a coordinator leases one Space to one session at a time, set spaceOwnership: "leased"`,
+      true,
+    )
+
+  /** Throws when a newer driver owns the log. */
+  const verifyLog = async () => {
+    try {
+      await options.fence?.check()
+    } catch (error) {
+      const refused = staleEpochOf(error)
+      if (refused) reportStale(refused)
+      throw error
+    }
+  }
+
+  /** Throws when this driver may no longer change the Space `name`: it is stale, or the Space is another log's. */
+  const verify = async (name: string, epoch: number, log: string) => {
+    await verifyLog()
+    if (!(await options.spaces.exists(name))) return
+    const current = await epochOf(name)
+    if (current > epoch) throw staleSpace(epoch, current)
+    if (leased) return // The epoch decides who holds a leased Space.
+    const [owner] = await readLines(await options.spaces.spacesd(name), [ownerMarker])
+    if (owner !== undefined && owner !== log) throw foreign(name, owner)
+  }
+
+  const writerFor = (name: string, epoch: number, log: string): SpaceWriter => ({
+    epoch,
+    verify: () => verify(name, epoch, log),
+  })
+  const writer = async (binding: Binding): Promise<SpaceWriter> => writerFor(binding.name, binding.epoch, await identity!)
+
+  /**
+   * Runs a checkpoint operation, again after a pause when it failed for a reason
+   * that may pass (a store that could not be read). A checkpoint that is known not
+   * to exist ends the session for good; one that stays unreachable halts this
+   * attempt only, and nothing is recorded as the call's result.
+   */
+  const durably = async <T>(what: string, work: () => Promise<T>, missing: (error: CheckpointNotFoundError) => string): Promise<T> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await work()
+      } catch (error) {
+        const refused = staleEpochOf(error)
+        if (refused) {
+          reportStale(refused)
+          throw error
+        }
+        if (haltOf(error) || error instanceof CheckpointConflictError) throw error
+        if (error instanceof CheckpointNotFoundError) {
+          if (sessionEpoch === undefined) throw new Error(missing(error), { cause: error })
+          throw halting(missing(error), true, error)
+        }
+        if (attempt >= RETRY_DELAYS_MS.length) {
+          const text = `${what} failed: ${message(error)}`
+          if (sessionEpoch === undefined) throw new Error(text, { cause: error })
+          throw halting(text, false, error)
+        }
+        await sleep(RETRY_DELAYS_MS[attempt]!)
+      }
+    }
+  }
+
+  /**
+   * Claims the Space for this log and, once it holds its state, records which
+   * life it is in. The claim is one atomic step (a hard link never replaces an
+   * existing marker), so of two logs racing for a Space exactly one gets it.
+   */
+  const mark = async (name: string, epoch: number, log: string, incarnation: string) => {
+    const owner = quote(ownerMarker)
+    const life = quote(marker)
+    const done = await sh(
+      await options.spaces.spacesd(name),
+      `set -e
+# The working directory exists before anything (the file daemon) starts in it.
+mkdir -p ${quote(options.cwd)}
+umask 077
+mkdir -p ${quote(markerDir)}
+if [ "$(cat ${owner} 2>/dev/null || :)" != ${log} ]; then
+  printf '%s\\n' ${log} > ${owner}.$$.tmp
+  sync
+  ${leased ? `mv -f ${owner}.$$.tmp ${owner}` : `ln ${owner}.$$.tmp ${owner} 2>/dev/null || [ -e ${owner} ] || { echo "cannot create the owner marker" >&2; exit 1; }
+  rm -f ${owner}.$$.tmp`}
+fi
+now=$(cat ${owner})
+if [ "$now" != ${log} ]; then printf '%s\\n' "$now"; exit 30; fi
+if [ "$(cat ${life} 2>/dev/null || :)" != ${quote(incarnation)} ]; then
+  printf '%s\\n' ${quote(incarnation)} > ${life}.$$.tmp
+  sync
+  mv -f ${life}.$$.tmp ${life}
+fi
+sync`,
+      { epoch },
+    )
+    if (done.code === 30) throw foreign(name, done.stdout.trim())
+    if (done.code !== 0) throw new Error(`Space ${name}: recording its owner failed: ${done.stderr || done.error || done.code}`)
+  }
+
+  const open = async (
+    conversationId: ConversationId,
+    state: Readonly<SpaceState> | undefined,
+    source: SpaceLog,
+    context: Context,
+  ): Promise<Binding> => {
+    const log = await identify(source, context)
     const own = state?.owner === (conversationId as number) && state.space !== undefined
-    const name = own ? state.space! : spaceName(conversationId)
+    const name = own ? state.space! : spaceName(log, conversationId)
+    names.set(conversationId as number, name)
     const last = state?.checkpoints?.at(-1)
     // A fork's record is its parent's, as of the fork entry.
     const forked = !own && last !== undefined && state?.space !== undefined && state.space !== name
-    let incarnation: string | undefined
-    if (await options.spaces.exists(name)) {
-      const read = await sh(await options.spaces.spacesd(name), `cat ${MARKER} 2>/dev/null`)
-      if (read.code === 0 && read.stdout.trim() !== "") incarnation = read.stdout.trim()
+
+    // Look first, change nothing: which epoch the Space is at, whose it is, which life it is in.
+    const exists = await options.spaces.exists(name)
+    const current = exists ? await epochOf(name) : 0
+    const recorded = own ? (state?.epoch ?? 0) : 0
+    let epoch: number
+    if (sessionEpoch === undefined) {
+      // Epoch 0 would be unfenced: a conversation's commands carry at least 1, and what the Space is at.
+      epoch = Math.max(1, state?.epoch ?? 0, current)
+    } else {
+      // Never below the session epoch; above it only to stay ahead of a bump an earlier
+      // driver of this session made (a restore), so its processes are fenced as well.
+      epoch = recorded >= sessionEpoch ? recorded + 1 : sessionEpoch
+      // The Space may already stand at exactly this epoch without this log having raised it: an
+      // earlier session's driver on a shared durable Space bumped itself past its session epoch (a
+      // restore or revert), or an earlier driver of this session died before recording its bump.
+      // Running at the same epoch would not fence that driver's processes, and the keys of this
+      // log's commands (conversation:call:n@epoch) could meet the other log's, so the Space would
+      // replay its results instead of running them.
+      if (recorded < sessionEpoch && current === epoch) epoch = current + 1
+      if (current > epoch) throw staleSpace(epoch, current)
     }
+    let incarnation: string | undefined
+    if (exists) {
+      const [owner, life] = await readLines(await options.spaces.spacesd(name), [ownerMarker, marker])
+      if (owner !== undefined && owner !== log && !leased) throw foreign(name, owner)
+      incarnation = life
+      await fenceSpace(name, epoch)
+    }
+
     if (incarnation === undefined) {
+      const by = () => writerFor(name, epoch, log)
       if (forked) {
-        await options.snapshots.fork(last!.id, state!.space!, name)
-        emit({ kind: "forked", conversationId: conversationId as number, space: name, from: last!.id })
+        await durably(
+          `forking Space ${name} from checkpoint ${last.id}`,
+          () => options.snapshots.fork(last.id, state!.space!, name, by()),
+          (error) => `Space ${name} cannot be forked from ${state!.space}: checkpoint ${last.id} no longer exists (${error.message})`,
+        )
+        emit({ kind: "forked", conversationId: conversationId as number, space: name, from: last.id })
       } else if (last) {
         // This conversation's Space is gone (or its rebuild was cut off):
         // build it again from the newest checkpoint, which only a provider
         // that keeps checkpoints outside the Space can do.
-        try {
-          await options.snapshots.fork(last.id, name, name)
-        } catch (error) {
-          const text = message(error)
-          // The checkpoint is not anywhere: it was kept only inside the Space that was lost (no
-          // CheckpointStore). Trying again cannot bring it back, so a session driver stops for good
-          // with the reason; any other failure (an unreachable store) may pass and stays a crash.
-          const gone = /not.?found|no such file|path not found|does not exist/i.test(text)
-          const failure = gone
-            ? `its checkpoints were kept only inside Space ${name}, which was lost: use a CheckpointStore or mode "transactional" (checkpoint ${last.id}: ${text})`
-            : `Space ${name} was lost and checkpoint ${last.id} cannot be restored: ${text}`
-          if (gone && sessionEpoch !== undefined) {
-            const halt = new HaltError(failure, true, { cause: error })
-            reportHalt(halt)
-            throw halt
-          }
-          throw new Error(failure)
-        }
-        options.spaces.invalidate?.(name)
+        await durably(
+          `Space ${name} was lost and restoring checkpoint ${last.id}`,
+          () => options.snapshots.fork(last.id, name, name, by()),
+          (error) =>
+            `its checkpoints were kept only inside Space ${name}, which was lost: use a CheckpointStore or mode "transactional" (checkpoint ${last.id}: ${error.message})`,
+        )
         emit({ kind: "rebuilt", conversationId: conversationId as number, space: name, from: last.id })
       } else {
         await options.spaces.ensure(name)
       }
-      incarnation = randomUUID()
-      const written = await sh(
-        await options.spaces.spacesd(name),
-        // The working directory exists before anything (the file daemon) starts in it.
-        `mkdir -p ${quote(options.cwd)} ${MARKER.slice(0, MARKER.lastIndexOf("/"))} && echo ${incarnation} > ${MARKER}.tmp && sync && mv -f ${MARKER}.tmp ${MARKER} && sync`,
-      )
-      if (written.code !== 0) throw new Error(`Space ${name}: recording its incarnation failed: ${written.stderr}`)
-    }
-    names.set(conversationId as number, name)
-    // Epoch 0 would be unfenced: a conversation's commands carry at least 1.
-    let epoch = Math.max(1, state?.epoch ?? 0)
-    if (sessionEpoch !== undefined) {
-      // Never below the session epoch; above it only to stay ahead of a bump an earlier
-      // driver of this session made (a restore), so its processes are fenced as well.
-      const recorded = own ? (state?.epoch ?? 0) : 0
-      epoch = recorded >= sessionEpoch ? recorded + 1 : sessionEpoch
-      if (recorded < sessionEpoch) {
-        // The Space may already stand at exactly this epoch without this log having raised it: an
-        // earlier session's driver on a shared durable Space bumped itself past its session epoch (a
-        // restore or revert), or an earlier driver of this session died before recording its bump.
-        // Running at the same epoch would not fence that driver's processes, and the keys of this
-        // log's commands (conversation:call:n@epoch) could meet the other log's, so the Space would
-        // replay its results instead of running them. A Space that is already past it is left to
-        // the fence below, which refuses a stale driver.
-        try {
-          const current = (await getExecRecord(await options.spaces.spacesd(name), "bind-probe")).epoch
-          if (current === epoch) epoch = current + 1
-        } catch {
-          // Unreachable: the fence below reports it.
-        }
+      options.spaces.invalidate?.(name)
+      // A machine built from a checkpoint comes with the epoch it was checkpointed at (for a fork, its
+      // parent's), and with the processes of that time. Go above it, unless a newer driver put it there.
+      const inherited = await epochOf(name)
+      if (inherited > epoch || (inherited === epoch && last !== undefined && options.snapshots.wholeMachine === true)) {
+        await verifyLog()
+        if (inherited > epoch && sessionEpoch !== undefined && !forked && options.fence === undefined) throw staleSpace(epoch, inherited)
+        epoch = inherited + 1
       }
-    }
-    const binding = new Binding(name, epoch, incarnation, makeEnv(name))
-    if (sessionEpoch !== undefined) {
       await fenceSpace(name, epoch)
-    } else {
-      // Fail fast, before any call: restores later raise the epoch, so the Space and SDK
-      // must support it. Re-asserting the current epoch changes nothing.
-      const current = (await getExecRecord(await options.spaces.spacesd(name), "capability-probe")).epoch
-      await fenceSpace(name, Math.max(1, current))
+      incarnation = randomUUID()
     }
-    return binding
+    await mark(name, epoch, log, incarnation)
+    return new Binding(name, epoch, incarnation, makeEnv(name))
   }
 
   /** Raises the Space's epoch to `epoch`, cutting off older drivers; a Space that is ahead means this driver is stale. */
@@ -536,15 +780,13 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
   const probeSpace = async (name: string, epoch: number): Promise<{ ahead?: StaleEpochError; unreachable?: string }> => {
     if (sessionEpoch === undefined) return {}
     try {
-      const current = (await getExecRecord(await options.spaces.spacesd(name), "stale-probe")).epoch
+      const current = await epochOf(name)
       if (current > epoch) return { ahead: staleFromMessage(epoch, `epoch ${epoch} is older than the Space's current epoch ${current}`) }
     } catch (error) {
       return { unreachable: message(error) }
     }
     return {}
   }
-  const spaceIsAhead = async (binding: Binding): Promise<StaleEpochError | undefined> => (await probeSpace(binding.name, binding.epoch)).ahead
-
   /**
    * A call failed and the Space cannot be reached: it is gone or its host is down. That is not
    * a tool result the model should see (it would only see transport errors for every later call
@@ -554,20 +796,112 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
   const haltIfUnreachable = async (name: string, epoch: number) => {
     const { unreachable } = await probeSpace(name, epoch)
     if (unreachable === undefined) return
-    const halt = new HaltError(`the Space ${name} cannot be reached (${unreachable}); the session is resumed when it is back`, false)
-    reportHalt(halt)
-    throw halt
+    throw halting(`the Space ${name} cannot be reached (${unreachable}); the session is resumed when it is back`, false)
   }
 
   const env = async (target: EnvTarget, context: Context): Promise<ExecutionEnv> => {
     const state = await target.read.snapshot(SpaceDoc, target.conversationId, context)
-    const binding = await bind(target.conversationId, state)
+    // At run time the reader is the Harness, which can also commit: the log's identity is written on first use.
+    const binding = await bind(target.conversationId, state, target.read as SpaceLog, context)
     if (target.cwd !== undefined) binding.env.cwd = target.cwd
     return binding.env
   }
 
+  /** Labels are unique per log, Space, life of the Space and call, so a label is never taken by another state. */
+  const labelOf = async (binding: Binding, conversation: number, call: string): Promise<string> =>
+    checkpointLabel(binding.name, `${conversation}-${call}-${binding.incarnation}-${await identity!}`)
+
+  /** Notes (in a commit) that the checkpoint `id` of the conversation is about to be taken. */
+  const expect = (ledger: CheckpointLedger, held: HeldCheckpoint, conversation: number) => {
+    const same = (other: HeldCheckpoint) => other.space === held.space && other.id === held.id
+    ledger.garbage = (ledger.garbage ?? []).filter((other) => !same(other))
+    ledger.pending = (ledger.pending ?? []).filter((other) => !same(other))
+    ledger.pending.push({ ...held, conversation })
+  }
+
+  /** Takes checkpoint `label` of the Space as it is now; returns its id. */
+  const takeCheckpoint = async (api: ToolExecutionApi, binding: Binding, label: string, context: Context): Promise<string> => {
+    const take = async (as: string) =>
+      durably(
+        `checkpointing Space ${binding.name}`,
+        async () => options.snapshots.checkpoint(binding.name, as, await writer(binding)),
+        (error) => message(error),
+      )
+    try {
+      return await take(label)
+    } catch (error) {
+      if (!(error instanceof CheckpointConflictError)) throw error
+      // The label holds another state, which is not ours to replace: use a new one.
+      const fresh = checkpointLabel(binding.name, randomUUID())
+      const conversation = api.conversationId as number
+      await api.commit(async (tx) => {
+        const ledger = await tx.doc(LedgerDoc)
+        ledger.pending = (ledger.pending ?? []).filter((held) => held.id !== label || held.space !== binding.name)
+        expect(ledger, { space: binding.name, id: fresh }, conversation)
+      }, context)
+      return take(fresh)
+    }
+  }
+
+  /**
+   * Deletes checkpoints of this Space that nothing refers to any more. One whose
+   * deletion fails stays listed and is tried again after a later call.
+   */
+  const sweep = async (api: ToolExecutionApi, binding: Binding, context: Context) => {
+    const remove = options.snapshots.remove?.bind(options.snapshots)
+    if (remove === undefined) return
+    const garbage = (await api.snapshot(LedgerDoc, context))?.garbage?.filter((held) => held.space === binding.name) ?? []
+    if (garbage.length === 0) return
+    const conversations: ConversationId[] = []
+    await api.commit(async (tx) => {
+      conversations.length = 0
+      let cursor: Parameters<typeof tx.scanConversations>[2]
+      do {
+        const page = await tx.scanConversations({}, 100, cursor)
+        conversations.push(...page.items.map((item) => item.id))
+        cursor = page.next
+      } while (cursor !== undefined)
+    }, context)
+    const live = new Set((await api.snapshot(LedgerDoc, context))?.pending?.map((held) => held.id))
+    for (const id of conversations) {
+      const state = await api.snapshot(SpaceDoc, id, context)
+      for (const checkpoint of state?.checkpoints ?? []) live.add(checkpoint.id)
+      if (state?.restoring) live.add(state.restoring.to)
+    }
+    const deleted: string[] = []
+    const failed: string[] = []
+    try {
+      const by = await writer(binding)
+      for (const held of garbage.filter((g) => !live.has(g.id)).slice(0, SWEEP)) {
+        try {
+          await remove(binding.name, held.id, by)
+          deleted.push(held.id)
+        } catch (error) {
+          const refused = staleEpochOf(error)
+          if (refused) {
+            reportStale(refused)
+            throw error
+          }
+          if (haltOf(error)) throw error
+          failed.push(held.id)
+        }
+      }
+    } finally {
+      if (deleted.length > 0 || failed.length > 0) {
+        await api.commit(async (tx) => {
+          const ledger = await tx.doc(LedgerDoc)
+          const among = (ids: string[]) => (g: HeldCheckpoint) => g.space === binding.name && ids.includes(g.id)
+          const left = (ledger.garbage ?? []).filter((g) => !among(deleted)(g)).map((g) => ({ ...g }))
+          // Failed ones go last, so that they cannot keep the others from being deleted.
+          ledger.garbage = [...left.filter((g) => !among(failed)(g)), ...left.filter(among(failed))]
+        }, context)
+      }
+    }
+  }
+
   /** Records a checkpoint taken after `api`'s call and fills the previous record's result entry. */
   const record = async (api: ToolExecutionApi, binding: Binding, checkpoint: CheckpointRecord, context: Context) => {
+    const conversation = api.conversationId as number
     const state = await api.snapshot(SpaceDoc, api.conversationId, context)
     const previous = state?.checkpoints?.at(-1)
     let entryId: number | undefined
@@ -578,7 +912,7 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
     }
     await api.commit(async (tx) => {
       const doc = await tx.doc(SpaceDoc, api.conversationId)
-      doc.owner = api.conversationId as number
+      doc.owner = conversation
       doc.space = binding.name
       doc.epoch = binding.epoch
       if (doc.checkpoints === undefined) doc.checkpoints = []
@@ -587,9 +921,30 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
       if (!doc.checkpoints.some((c) => c.id === checkpoint.id && c.callId === checkpoint.callId)) {
         doc.checkpoints.push(checkpoint)
       }
-      // Bounded: older records stay readable through the document's history.
-      while (doc.checkpoints.length > 64) doc.checkpoints.shift()
+      const dropped: HeldCheckpoint[] = []
+      while (doc.checkpoints.length > (retention ?? MAX_RECORDS)) {
+        const { id } = doc.checkpoints.shift()!
+        // Without a retention the document's history still leads to it.
+        if (retention !== undefined) dropped.push({ space: binding.name, id })
+      }
+      const ledger = await tx.doc(LedgerDoc)
+      const pending = ledger.pending ?? []
+      // Calls of a conversation run one at a time, so its other pending checkpoints were
+      // taken by calls that were cut off and will never be recorded.
+      for (const held of pending) {
+        if (held.conversation === conversation && held.id !== checkpoint.id) dropped.push({ space: held.space, id: held.id })
+      }
+      if (pending.some((held) => held.conversation === conversation)) {
+        ledger.pending = pending.filter((held) => held.conversation !== conversation)
+      }
+      const kept = new Set(doc.checkpoints.map((c) => c.id))
+      const garbage = [...(ledger.garbage ?? [])]
+      for (const held of dropped) {
+        if (!kept.has(held.id) && !garbage.some((g) => g.space === held.space && g.id === held.id)) garbage.push(held)
+      }
+      if (garbage.length > (ledger.garbage?.length ?? 0)) ledger.garbage = garbage
     }, context)
+    await sweep(api, binding, context)
   }
 
   /** Make the conversation own its Space record, redo a pending restore, and take the base checkpoint. */
@@ -618,7 +973,9 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
       state = (await api.snapshot(SpaceDoc, api.conversationId, context)) ?? {}
     }
     if ((state.checkpoints ?? []).length === 0) {
-      const id = await options.snapshots.checkpoint(binding.name, checkpointLabel(binding.name, "base"))
+      const label = await labelOf(binding, conversation, "base")
+      await api.commit(async (tx) => expect(await tx.doc(LedgerDoc), { space: binding.name, id: label }, conversation), context)
+      const id = await takeCheckpoint(api, binding, label, context)
       await record(api, binding, { id }, context)
       state = (await api.snapshot(SpaceDoc, api.conversationId, context)) ?? {}
     }
@@ -648,12 +1005,18 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
     if (await options.spaces.exists(binding.name)) {
       await fenceSpace(binding.name, epoch)
     }
-    await options.snapshots.restore(binding.name, checkpoint)
+    await durably(
+      `restoring Space ${binding.name} to checkpoint ${checkpoint}`,
+      async () => options.snapshots.restore(binding.name, checkpoint, await writer(binding)),
+      (error) => `Space ${binding.name} cannot be restored: checkpoint ${checkpoint} no longer exists (${error.message})`,
+    )
     // A whole-machine restore is a new machine: new connection, and the
     // checkpoint's own (older) epoch, raised again before anything runs.
     options.spaces.invalidate?.(binding.name)
     await binding.env.reconnect()
     await fenceSpace(binding.name, epoch)
+    // It also has the markers of the time it was checkpointed.
+    await mark(binding.name, epoch, await identity!, binding.incarnation)
     await api.commit(async (tx) => {
       const doc = await tx.doc(SpaceDoc, api.conversationId)
       delete doc.restoring
@@ -758,13 +1121,7 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
       }
       if (probe.unreachable !== undefined) await haltIfUnreachable(binding.name, binding.epoch)
     }
-    try {
-      await options.fence?.check()
-    } catch (error) {
-      const refused = staleEpochOf(error)
-      if (refused) reportStale(refused)
-      throw error
-    }
+    await verifyLog()
   }
 
   /**
@@ -886,7 +1243,7 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
 
     /** Makes the Space equal the image. */
     const revert = async (why: "reverted" | "reimaged") => {
-      const done = await reconcile(await spacesd(), root, image, limits)
+      const done = await reconcile(await spacesd(), root, image, limits, { epoch: binding.epoch, staging })
       if (why === "reverted") {
         event({ kind: "reverted", conversationId: conversation, callId: api.callId, files: done.written + done.deleted, epoch: binding.epoch })
       } else {
@@ -970,12 +1327,12 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
     // so the image the call's own diff is taken against is the workspace before the call.
     if (!started) {
       const sp = await spacesd()
-      let before: Awaited<ReturnType<typeof scan>> | undefined
+      let before: Manifest
       try {
         if (!here && image.files !== undefined) {
           // A Space the image does not describe (replaced, rebuilt, forked): the image wins.
           await revert("reimaged")
-          before = image.files
+          before = filesOf(image)
         } else {
           before = await scan(sp, root, limits)
         }
@@ -987,7 +1344,7 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
         }
         throw error
       }
-      const drift = diff(image.files, before)
+      const drift = diff(filesOf(image), before)
       const blobs = await capture(sp, root, before, drift.upsert, new Set(Object.keys(image.blobs ?? {})))
       await api.commit(async (tx) => {
         const space = await tx.doc(SpaceDoc, api.conversationId)
@@ -1024,7 +1381,7 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
 
     // 5. The call's diff and its outcome, in one commit.
     const sp = await spacesd()
-    let after: Awaited<ReturnType<typeof scan>> | undefined
+    let after: Manifest | undefined
     let leaving: string | undefined
     try {
       after = await scan(sp, root, limits)
@@ -1038,7 +1395,7 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
     }
     const recorded = capturing.record(thrown !== undefined ? { thrown } : { result: result as unknown as JsonValue })
     if (after !== undefined && leaving === undefined) {
-      const changes = diff(image.files, after)
+      const changes = diff(filesOf(image), after)
       const blobs = await capture(sp, root, after, changes.upsert, new Set(Object.keys(image.blobs ?? {})))
       trace("diffed")
       await api.commit(async (tx) => {
@@ -1061,11 +1418,12 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
         const space = await tx.doc(SpaceDoc, api.conversationId)
         space.mode = "checkpoint"
         space.modeReason = leaving!
+        expect(await tx.doc(LedgerDoc), { space: binding.name, id: label }, conversation)
         ;(await tx.doc(CallDoc, api.taskId)).outcome = recorded
       }, context)
       trace("outcome")
       emit({ kind: "mode", conversationId: conversation, callId: api.callId, to: "checkpoint", reason: leaving! }, "transactional")
-      const id = await options.snapshots.checkpoint(binding.name, label)
+      const id = await takeCheckpoint(api, binding, label, context)
       trace("checkpointed")
       await record(api, binding, { id, callId: api.callId, taskId: api.taskId as number }, context)
       trace("recorded")
@@ -1082,28 +1440,16 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
   ): Promise<ToolExecutionResult> => {
     const conversation = api.conversationId as number
     // A stale driver must not even open the Space.
-    try {
-      await options.fence?.check()
-    } catch (error) {
-      const refused = staleEpochOf(error)
-      if (refused) reportStale(refused)
-      throw error
-    }
-    const binding = await bind(api.conversationId, await api.snapshot(SpaceDoc, api.conversationId, context))
+    await verifyLog()
+    const binding = await bind(api.conversationId, await api.snapshot(SpaceDoc, api.conversationId, context), api, context)
     return binding.serialize(async () => {
       const trace = (point: string) => options.trace?.(point, api.callId)
       trace("call")
       // A newer driver owns the session: stop before touching anything.
-      try {
-        await options.fence?.check()
-      } catch (error) {
-        const refused = staleEpochOf(error)
-        if (refused) reportStale(refused)
-        throw error
-      }
+      await verifyLog()
       if (binding.stale) throw binding.stale
       const call = (await api.snapshot(CallDoc, api.taskId, context)) ?? {}
-      const label = checkpointLabel(binding.name, hash(`${conversation}:${api.callId}`))
+      const label = await labelOf(binding, conversation, `${api.callId}-${api.taskId}`)
 
       if (mode !== "checkpoint") {
         const used = await chooseMode(binding, api, context)
@@ -1131,8 +1477,9 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
         await api.commit(async (tx) => {
           const doc = await tx.doc(CallDoc, api.taskId)
           doc.outcome = outcome
+          if (at === undefined) expect(await tx.doc(LedgerDoc), { space: binding.name, id: label }, conversation)
         }, context)
-        const id = at ?? (await options.snapshots.checkpoint(binding.name, label))
+        const id = at ?? (await takeCheckpoint(api, binding, label, context))
         await record(api, binding, { id, callId: api.callId, taskId: api.taskId as number }, context)
         return replay(outcome)
       }
@@ -1141,18 +1488,21 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
       // was never recorded: the Space was rebuilt from an older checkpoint,
       // so the call's effects are gone.
       const recorded = (await api.snapshot(SpaceDoc, api.conversationId, context))?.checkpoints ?? []
+      const checkpointed = recorded.some((c) => c.callId === api.callId && c.taskId === (api.taskId as number))
       const lostWithSpace =
         (call.outcome?.incarnation !== undefined || call.started?.incarnation !== undefined) &&
         (call.outcome?.incarnation ?? call.started?.incarnation) !== binding.incarnation &&
-        !recorded.some((c) => c.callId === api.callId)
+        !checkpointed
 
       // 1. Outcome already recorded: adopt it.
       if (call.outcome !== undefined && !lostWithSpace) {
         emit({ kind: "adopted", conversationId: conversation, callId: api.callId, via: "result" })
-        // Checkpoints are idempotent by label: this takes the one the crash
-        // may have prevented, or finds it.
-        const id = await options.snapshots.checkpoint(binding.name, label)
-        await record(api, binding, { id, callId: api.callId, taskId: api.taskId as number }, context)
+        if (!checkpointed) {
+          // Checkpoints are idempotent by label: this takes the one the crash
+          // may have prevented, or finds it.
+          const id = await takeCheckpoint(api, binding, label, context)
+          await record(api, binding, { id, callId: api.callId, taskId: api.taskId as number }, context)
+        }
         return replay(call.outcome)
       }
 
@@ -1216,9 +1566,10 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
         const recorded = capturing.record(outcome)
         await api.commit(async (tx) => {
           ;(await tx.doc(CallDoc, api.taskId)).outcome = recorded
+          expect(await tx.doc(LedgerDoc), { space: binding.name, id: label }, conversation)
         }, context)
         trace("outcome")
-        const id = await options.snapshots.checkpoint(binding.name, label)
+        const id = await takeCheckpoint(api, binding, label, context)
         trace("checkpointed")
         await record(api, binding, { id, callId: api.callId, taskId: api.taskId as number }, context)
         trace("recorded")
@@ -1252,10 +1603,19 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
           try {
             return await execute(tool, args, api, context)
           } catch (error) {
-            // A failure before or around the tool (binding, scanning, checkpointing) on a Space that is gone.
-            if (sessionEpoch !== undefined && !staleEpochOf(error) && !haltOf(error) && !context.abortSignal?.aborted) {
-              const conversation = api.conversationId as number
-              await haltIfUnreachable(names.get(conversation) ?? spaceName(api.conversationId), Math.max(1, sessionEpoch))
+            const refused = staleEpochOf(error)
+            if (refused) reportStale(refused)
+            // A failure before or around the tool (binding, scanning, checkpointing): the Space may be
+            // gone, or a newer driver raised its epoch, which kills what this one was running there.
+            const name = names.get(api.conversationId as number)
+            if (sessionEpoch !== undefined && name !== undefined && !refused && !haltOf(error) && !context.abortSignal?.aborted) {
+              const bound = await bindings.get(api.conversationId as number)?.catch(() => undefined)
+              const { ahead, unreachable } = await probeSpace(name, bound?.epoch ?? sessionEpoch)
+              if (ahead && bound) {
+                reportStale(ahead)
+                throw ahead
+              }
+              if (unreachable !== undefined) await haltIfUnreachable(name, sessionEpoch)
             }
             throw error
           }
@@ -1270,19 +1630,29 @@ export function durableSpaces(options: DurableSpacesOptions): DurableSpaces {
     async ensureSpace(reader, conversationId, context) {
       const state = await reader.snapshot(SpaceDoc, conversationId, context)
       if (state?.space === undefined) return // never used a Space
-      const binding = await bind(conversationId, state)
+      const binding = await bind(conversationId, state, reader, context)
       const image = await reader.snapshot(ImageDoc, conversationId, context)
       if (image?.files !== undefined && state.mode !== "checkpoint" && image.incarnation !== binding.incarnation) {
         await binding.serialize(async () => {
-          const done = await reconcile(await options.spaces.spacesd(binding.name), options.cwd, image as ImageState, limits)
+          const done = await reconcile(await options.spaces.spacesd(binding.name), options.cwd, image as ImageState, limits, {
+            epoch: binding.epoch,
+            staging,
+          })
           emit({ kind: "reimaged", conversationId: conversationId as number, callId: "", files: done.written + done.deleted }, "transactional")
         })
       }
     },
-    async raiseEpoch(name) {
+    async raiseEpoch(name, log, context) {
       if (sessionEpoch === undefined || !(await options.spaces.exists(name))) return
-      const { epoch } = await getExecRecord(await options.spaces.spacesd(name), "raise-probe")
-      if (epoch < sessionEpoch) await fenceSpace(name, sessionEpoch)
+      if (!leased) {
+        const [owner] = await readLines(await options.spaces.spacesd(name), [ownerMarker])
+        if (owner !== undefined) {
+          const id = log ? await identify(log, context ?? BACKGROUND_CONTEXT) : await identity
+          if (id === undefined) return // Whose Space it is shows at first use.
+          if (owner !== id) throw foreign(name, owner)
+        }
+      }
+      if ((await epochOf(name)) < sessionEpoch) await fenceSpace(name, sessionEpoch)
     },
     spaceOf(conversationId) {
       return names.get(conversationId as number)

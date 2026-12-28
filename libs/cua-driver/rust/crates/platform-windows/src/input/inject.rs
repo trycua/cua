@@ -665,7 +665,7 @@ fn stroke(
     interval: Duration,
 ) -> Result<()> {
     let whole = |(x, y): (f64, f64)| (x.round() as i32, y.round() as i32);
-    let path = DragPath::new(path.at(0.0), path.at(1.0), steps);
+    let path = path.with_steps(steps);
     let dispatch = Dispatch::current();
     let held = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
     let mut last = whole(path.at(0.0));
@@ -717,7 +717,12 @@ fn touch_stroke(path: &DragPath, steps: usize) -> Result<()> {
     let send = |flags, at| unsafe {
         InjectSyntheticPointerInput(touch, &[packet(PT_TOUCH, false, flags, at)])
     };
-    let sent = stroke(send, path, steps.clamp(1, 3), Duration::from_millis(2));
+    let steps = if path.waypoints().len() > 2 {
+        steps.max(path.waypoints().len() - 1)
+    } else {
+        steps.clamp(1, 3)
+    };
+    let sent = stroke(send, path, steps, Duration::from_millis(2));
     if known {
         // The OS processes the promoted mouse messages slightly after the
         // injection, so a late move can overrun the first restore.

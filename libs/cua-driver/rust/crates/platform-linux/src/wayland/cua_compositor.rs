@@ -133,19 +133,16 @@ pub(super) fn inject_scroll_desktop(
     inject_send(req, &inject_scroll_desktop_lines(x, y, direction, amount)?)
 }
 
-/// Desktop drag lines for the nested compositor: move to `from`, press,
-/// `steps` motions toward `to` ending on it, release there. The compositor
-/// hit-tests the press like a desktop click and keeps the motions and the
-/// release on the pressed surface.
-fn inject_drag_desktop_lines(
-    from: (i32, i32),
-    to: (i32, i32),
-    steps: u32,
-    btn: u32,
-) -> Vec<String> {
+/// Desktop drag lines for the nested compositor: move to the first waypoint,
+/// press, drag continuously through every waypoint ending on the last, release
+/// there. The compositor hit-tests the press like a desktop click and keeps the
+/// motions and the release on the pressed surface.
+fn inject_drag_desktop_lines(waypoints: &[(i32, i32)], steps: u32, btn: u32) -> Vec<String> {
     let exact = |(x, y): (i32, i32)| (f64::from(x), f64::from(y));
     let steps = steps.clamp(1, MAX_DRAG_STEPS) as usize;
-    let path = DragPath::new(exact(from), exact(to), steps);
+    let path = DragPath::through(waypoints.iter().copied().map(exact).collect(), steps);
+    let from = (path.start().0.round() as i64, path.start().1.round() as i64);
+    let to = (path.end().0.round() as i64, path.end().1.round() as i64);
     let mut lines = vec![
         format!("n {} {}", from.0, from.1),
         format!("p {} {} {btn} 1", from.0, from.1),
@@ -162,13 +159,12 @@ fn inject_drag_desktop_lines(
 /// line after the press still sends the release, so no button stays held.
 pub(super) fn inject_drag_desktop(
     req: Request<'_>,
-    from: (i32, i32),
-    to: (i32, i32),
+    waypoints: &[(i32, i32)],
     steps: u32,
     duration_ms: u64,
     btn: u32,
 ) -> anyhow::Result<()> {
-    let lines = inject_drag_desktop_lines(from, to, steps, btn);
+    let lines = inject_drag_desktop_lines(waypoints, steps, btn);
     let [start, press, motions @ .., release] = lines.as_slice() else {
         unreachable!()
     };
@@ -658,7 +654,7 @@ pub struct InjectDrag {
 fn drag_schedule(drags: &[InjectDrag]) -> Vec<(Duration, usize, usize)> {
     let mut motions = Vec::new();
     for (i, d) in drags.iter().enumerate() {
-        let steps = d.steps.max(1);
+        let steps = d.steps.max(d.path.len().saturating_sub(1)).max(1);
         let duration = Duration::from_millis(d.duration_ms);
         motions.extend((1..=steps).map(|s| (duration.mul_f64(s as f64 / steps as f64), s, i)));
     }
@@ -682,9 +678,15 @@ fn run_drags(
     socket: InjectSocket<'_>,
     drags: &[InjectDrag],
 ) -> anyhow::Result<()> {
-    let paths = drags
+    let samples: Vec<Vec<(f64, f64)>> = drags
         .iter()
-        .map(|d| crate::input::Polyline::new(&d.path))
+        .map(|d| {
+            // Validate non-empty finite coordinates before starting any press.
+            crate::input::Polyline::new(&d.path)?;
+            Ok(DragPath::through(d.path.clone(), d.steps)
+                .points()
+                .collect())
+        })
         .collect::<anyhow::Result<Vec<_>>>()?;
     let schedule = drag_schedule(drags);
     let longest = schedule.last().map(|&(due, ..)| due).unwrap_or_default();
@@ -705,7 +707,7 @@ fn run_drags(
         for (due, step, i) in schedule {
             req.pause(due.saturating_sub(pressed.elapsed()));
             let d = &drags[i];
-            let (x, y) = paths[i].at(step as f64 / d.steps.max(1) as f64);
+            let (x, y) = samples[i][step - 1];
             socket.send(&format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx))?;
         }
         Ok(())
@@ -716,8 +718,7 @@ fn run_drags(
 pub fn inject_drag(
     req: Request<'_>,
     target_pid: u32,
-    from: (f64, f64),
-    to: (f64, f64),
+    path: Vec<(f64, f64)>,
     duration_ms: u64,
     steps: usize,
     x_button: u8,
@@ -729,7 +730,7 @@ pub fn inject_drag(
             app_id,
             idx: 0,
             x_button,
-            path: vec![from, to],
+            path,
             duration_ms,
             steps,
         }],
@@ -922,7 +923,7 @@ mod tests {
     #[test]
     fn desktop_drag_sends_press_motions_and_release_at_the_endpoints() {
         assert_eq!(
-            inject_drag_desktop_lines((10, 20), (50, -20), 4, 272),
+            inject_drag_desktop_lines(&[(10, 20), (50, -20)], 4, 272),
             vec![
                 "n 10 20",
                 "p 10 20 272 1",
@@ -935,8 +936,13 @@ mod tests {
         );
         // Zero steps still reaches the endpoint before the release.
         assert_eq!(
-            inject_drag_desktop_lines((1, 2), (3, 4), 0, 273),
+            inject_drag_desktop_lines(&[(1, 2), (3, 4)], 0, 273),
             vec!["n 1 2", "p 1 2 273 1", "n 3 4", "p 3 4 273 0"]
+        );
+        // Multi-point drags press once, visit every interior waypoint, and release once.
+        assert_eq!(
+            inject_drag_desktop_lines(&[(0, 0), (10, 0), (10, 10)], 2, 272),
+            vec!["n 0 0", "p 0 0 272 1", "n 10 0", "n 10 10", "p 10 10 272 0",]
         );
     }
 

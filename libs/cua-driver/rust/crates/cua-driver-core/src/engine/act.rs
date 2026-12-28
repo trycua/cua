@@ -110,12 +110,11 @@ pub(crate) async fn drag<B: Drags>(os: &B, input: Input<B, Drag>) -> Sent {
         return os.on_screen(input).await;
     }
     let act = aimed(os, input).await?;
-    let [from, to] = os.drag_ends(&act);
-    let path = DragPath::new(from, to, act.input.action.steps);
+    let path = DragPath::through(os.drag_waypoints(&act), act.input.action.steps);
     let Some(front) = front(os, &act) else {
         return os.bg_drag(act, &path).await;
     };
-    let follow = os.follow(&act, path);
+    let follow = os.follow(&act, path.clone());
     let send = held(os, front, move |os, guard| os.fg_drag(guard, &act, &path));
     tokio::join!(send, follow).0
 }

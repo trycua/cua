@@ -7,7 +7,7 @@ use crate::util::{self, hint_line, internal, line};
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -52,6 +52,18 @@ fn sanitize(s: &str) -> String {
     } else {
         s
     }
+}
+
+/// Validates a `--machine` filter before turning it into a directory under
+/// [`root`], rejecting empty, dot, and separator inputs instead of letting
+/// [`sanitize`] alias them to `"unknown"` or another directory.
+fn validate_machine(m: &str) -> Result<String, CuaError> {
+    if m.is_empty() || m == "." || m == ".." || m.contains(['/', '\\', ':', '\0']) {
+        return Err(CuaError::InvalidArgument(format!(
+            "invalid machine name: {m:?}"
+        )));
+    }
+    Ok(sanitize(m))
 }
 
 fn next_turn(session: &Path) -> u32 {
@@ -159,7 +171,16 @@ fn sorted_dirs(p: &Path) -> Vec<PathBuf> {
 /// Sessions, oldest first (optionally of one machine).
 pub fn list(machine: Option<&str>) -> Vec<Session> {
     let machines = match machine {
-        Some(m) => vec![root().join(sanitize(m))],
+        Some(m) => {
+            let Ok(name) = validate_machine(m) else {
+                return vec![];
+            };
+            let dir = root().join(name);
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|md| md.is_dir()) {
+                return vec![];
+            }
+            vec![dir]
+        }
         None => sorted_dirs(&root()),
     };
     let mut out = vec![];
@@ -194,8 +215,17 @@ pub fn list(machine: Option<&str>) -> Vec<Session> {
 // -------------------------------------------------------------------- zip
 
 /// Zips a session directory next to it (`<session>.zip`, deflate, readable
-/// by this user only). Symlinks inside the session are left out.
+/// by this user only). The session root cannot be a symlink, and symlinks
+/// inside it are left out.
 pub fn zip_session(session: &Path) -> Result<PathBuf, CuaError> {
+    if !std::fs::symlink_metadata(session)
+        .map_err(internal)?
+        .is_dir()
+    {
+        return Err(CuaError::InvalidArgument(
+            "session path must be a directory".into(),
+        ));
+    }
     let name = session
         .file_name()
         .ok_or_else(|| CuaError::InvalidArgument("bad session path".into()))?;
@@ -209,8 +239,11 @@ pub fn zip_session(session: &Path) -> Result<PathBuf, CuaError> {
         w.add(&rel.to_string_lossy().replace('\\', "/"), &data)?;
     }
     // Renamed into place: a symlink planted at `zip` is replaced, not followed.
-    let mut tmp = tempfile::NamedTempFile::new_in(zip.parent().unwrap_or(Path::new(".")))
-        .map_err(internal)?;
+    let parent = zip
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(internal)?;
     tmp.write_all(&w.finish()).map_err(internal)?;
     tmp.persist(&zip).map_err(internal)?;
     Ok(zip)
@@ -309,6 +342,9 @@ impl ZipWriter {
 
 /// `cua trajectory ls`.
 pub fn cmd_ls(machine: Option<String>, json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
+    if let Some(m) = machine.as_deref() {
+        validate_machine(m)?;
+    }
     let sessions = list(machine.as_deref());
     if json {
         util::json_line(out, &serde_json::to_value(&sessions)?);
@@ -626,8 +662,11 @@ async fn guard(State(server): State<Arc<ArchiveServer>>, request: Request, next:
     let preflight = from_viewer
         && request.method() == Method::OPTIONS
         && headers.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
-    let private_network =
-        preflight && headers.contains_key("access-control-request-private-network");
+    let private_network = preflight
+        && single(
+            headers,
+            &HeaderName::from_static("access-control-request-private-network"),
+        ) == Ok(Some(b"true"));
     let allowed = match origin {
         // Browsers send a preflight without credentials; it reveals nothing.
         Ok(_) if preflight => Ok(()),
@@ -707,10 +746,23 @@ async fn send_archive(State(server): State<Arc<ArchiveServer>>, request: Request
 
 /// Reads `path` unless it is a symlink or another special file.
 async fn read_regular(path: &Path) -> std::io::Result<Vec<u8>> {
-    if !tokio::fs::symlink_metadata(path).await?.is_file() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    }
-    tokio::fs::read(path).await
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        // Uses `O_NOFOLLOW | O_NONBLOCK` on Unix (refusing symlinks and
+        // avoiding FIFO blocking) and opens reparse points unfollowed on
+        // Windows, so the type check runs on the opened handle with no TOCTOU
+        // gap.
+        let mut file = cua_home::open_no_follow(&path, std::fs::OpenOptions::new().read(true))?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        Ok(data)
+    })
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// `cua trajectory clean`.
@@ -720,6 +772,9 @@ pub fn cmd_clean(
     yes: bool,
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
+    if let Some(m) = machine.as_deref() {
+        validate_machine(m)?;
+    }
     let mut sessions = list(machine.as_deref());
     if sessions.is_empty() {
         line(out, "No trajectory sessions to clean.");
@@ -818,6 +873,98 @@ mod tests {
         let zip = zip_session(&s).unwrap();
         assert!(std::fs::symlink_metadata(&zip).unwrap().is_file());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_session_refuses_symlink_root() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join("target");
+        std::fs::create_dir_all(target.join("turn_001")).unwrap();
+        std::fs::write(target.join("turn_001/a.json"), "{}").unwrap();
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = zip_session(&link).unwrap_err();
+        assert!(matches!(err, CuaError::InvalidArgument(_)), "{err:?}");
+        assert!(!d.path().join("link.zip").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn list_and_clean_skip_symlinked_machine_dir() {
+        let _env = util::test_env::isolated();
+        let outside = tempfile::tempdir().unwrap();
+        let target_session = outside.path().join("20260101-000000/turn_001");
+        std::fs::create_dir_all(&target_session).unwrap();
+        let keep = target_session.join("a.json");
+        std::fs::write(&keep, "{}").unwrap();
+        let target_zip = outside.path().join("20260101-000000.zip");
+        std::fs::write(&target_zip, "PK").unwrap();
+
+        let traj = root();
+        std::fs::create_dir_all(traj.join("box/20260101-000000/turn_001")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), traj.join("link")).unwrap();
+
+        assert!(list(Some("link")).is_empty());
+        assert_eq!(list(Some("box")).len(), 1);
+        let mut out = Vec::new();
+        assert_eq!(
+            cmd_clean(None, Some("link".into()), true, &mut out).unwrap(),
+            0
+        );
+        assert!(keep.exists());
+        assert!(target_zip.exists());
+    }
+
+    #[test]
+    fn traversal_machine_names_are_rejected_without_touching_unknown() {
+        let _env = util::test_env::isolated();
+        let keep = root().join("unknown/20260101-000000/turn_001/a.json");
+        std::fs::create_dir_all(keep.parent().unwrap()).unwrap();
+        std::fs::write(&keep, "{}").unwrap();
+        let keep_alias = root().join("C_x/20260101-000000/turn_001/a.json");
+        std::fs::create_dir_all(keep_alias.parent().unwrap()).unwrap();
+        std::fs::write(&keep_alias, "{}").unwrap();
+
+        for bad in [
+            "", "..", ".", "../x", "..\\x", "C:\\x", "C:x", "a/b", "a\0b",
+        ] {
+            assert!(
+                matches!(validate_machine(bad), Err(CuaError::InvalidArgument(_))),
+                "{bad:?}"
+            );
+            assert!(list(Some(bad)).is_empty(), "{bad:?}");
+            let mut out = Vec::new();
+            assert!(
+                matches!(
+                    cmd_ls(Some(bad.into()), false, &mut out),
+                    Err(CuaError::InvalidArgument(_))
+                ),
+                "{bad:?}"
+            );
+            assert!(
+                matches!(
+                    cmd_ls(Some(bad.into()), true, &mut out),
+                    Err(CuaError::InvalidArgument(_))
+                ),
+                "{bad:?}"
+            );
+            assert!(
+                matches!(
+                    cmd_clean(None, Some(bad.into()), true, &mut out),
+                    Err(CuaError::InvalidArgument(_))
+                ),
+                "{bad:?}"
+            );
+            assert!(out.is_empty(), "{bad:?}");
+        }
+
+        assert!(keep.exists());
+        assert!(keep_alias.exists());
+        assert_eq!(validate_machine("unknown").unwrap(), "unknown");
+        assert_eq!(list(Some("unknown")).len(), 1);
+        assert_eq!(validate_machine("my box").unwrap(), "my_box");
     }
 
     const TOKEN: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
@@ -1041,6 +1188,23 @@ mod tests {
             assert!(r.head.contains(h), "{h} missing: {}", r.head);
         }
         assert_private(&r);
+        for pna in [
+            &["Access-Control-Request-Private-Network: false"][..],
+            &["Access-Control-Request-Private-Network: TRUE"],
+            &[
+                "Access-Control-Request-Private-Network: true",
+                "Access-Control-Request-Private-Network: true",
+            ],
+        ] {
+            let headers = [&[HOST, VIEWER, "Access-Control-Request-Method: GET"], pna].concat();
+            let r = s.raw(&format!("OPTIONS {ZIP}"), &headers).await;
+            assert_eq!(r.status, 204, "{pna:?}: {}", r.head);
+            assert!(
+                !r.head.contains("access-control-allow-private-network"),
+                "{pna:?}: {}",
+                r.head
+            );
+        }
         let r = s
             .raw(&format!("POST {ZIP}?token={TOKEN}"), &[HOST, VIEWER])
             .await;
@@ -1078,6 +1242,22 @@ mod tests {
         assert_refused(&s.get(&[HOST]).await, 404);
         std::os::unix::fs::symlink(s.dir.path().join("other.zip"), &archive).unwrap();
         assert_refused(&s.get(&[HOST]).await, 404);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_in_place_of_the_archive_is_refused() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let s = Served::new().await;
+        let archive = s.dir.path().join("20260101-000000.zip");
+        std::fs::remove_file(&archive).unwrap();
+        let cpath = std::ffi::CString::new(archive.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `cpath` is a valid NUL-terminated path for the duration of the call.
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(2), s.get(&[HOST]))
+            .await
+            .expect("fifo must not block");
+        assert_refused(&r, 404);
     }
 
     #[tokio::test]

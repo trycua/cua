@@ -1190,13 +1190,11 @@ pub trait Tool: Send + Sync {
     }
 }
 
-struct RuntimeCleanup(Option<Box<dyn FnOnce() + Send + Sync>>);
+struct RuntimeCleanup(Box<dyn Fn() + Send + Sync>);
 
 impl Drop for RuntimeCleanup {
     fn drop(&mut self) {
-        if let Some(cleanup) = self.0.take() {
-            cleanup();
-        }
+        (self.0)();
     }
 }
 
@@ -1704,9 +1702,19 @@ impl ToolRegistry {
         self.hooks.push(registration);
     }
 
-    pub fn retain_runtime_cleanup(&mut self, cleanup: impl FnOnce() + Send + Sync + 'static) {
+    /// Release what this runtime holds in the process, at shutdown and again
+    /// when the registry drops.
+    pub fn retain_runtime_cleanup(&mut self, cleanup: impl Fn() + Send + Sync + 'static) {
         self.runtime_cleanups
-            .push(RuntimeCleanup(Some(Box::new(cleanup))));
+            .push(RuntimeCleanup(Box::new(cleanup)));
+    }
+
+    pub(crate) fn run_runtime_cleanups(&self) {
+        // They stay registered: input still running when its call was cancelled
+        // can bring a resource back, and the registry's drop releases it.
+        for cleanup in &self.runtime_cleanups {
+            (cleanup.0)();
+        }
     }
 
     /// Register the platform-independent recording tools.

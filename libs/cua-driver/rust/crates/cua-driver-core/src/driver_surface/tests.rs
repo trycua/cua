@@ -7,6 +7,10 @@ use crate::session_authorization::SessionModeCeiling;
 use serde_json::json;
 
 fn surface() -> Arc<DriverSurface> {
+    surface_with_registry(registry)
+}
+
+fn surface_with_registry(build: impl FnOnce() -> ToolRegistry) -> Arc<DriverSurface> {
     let ceiling = SessionModeCeiling::for_trusted_sessions(
         [PermissionMode::Standard],
         false,
@@ -18,7 +22,7 @@ fn surface() -> Arc<DriverSurface> {
     let context = authorization
         .compatibility_context(PermissionMode::Standard, None)
         .unwrap();
-    DriverSurface::open(authorization, context, None, registry)
+    DriverSurface::open(authorization, context, None, build)
 }
 
 fn registry() -> ToolRegistry {
@@ -223,6 +227,20 @@ async fn shutdown_stops_maintenance() {
     );
 }
 
+#[tokio::test]
+async fn shutdown_finalizes_a_recording_no_session_owns() {
+    let runtime = surface();
+    let output = tempfile::tempdir().unwrap();
+    let recording = &runtime.registry.recording;
+    recording
+        .start(output.path().to_str().unwrap(), false, None)
+        .unwrap();
+
+    runtime.shutdown().await;
+
+    assert!(!recording.current_state().enabled);
+}
+
 async fn assert_idle_eviction_runs_async_cleanup(public: &str, create_outside_runtime: bool) {
     let runtime = if create_outside_runtime {
         std::thread::spawn(surface).join().unwrap()
@@ -319,4 +337,27 @@ async fn a_process_surface_dispatches_in_the_process_scope_and_leaves_it_running
         .invoke("end_session", json!({"session": public}))
         .await;
     assert_ne!(ended.is_error, Some(true));
+}
+
+#[tokio::test]
+async fn runtime_cleanups_run_at_shutdown_and_again_at_the_last_drop() {
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let runtime = surface_with_registry(|| {
+        let mut registry = registry();
+        let held = Arc::clone(&held);
+        registry.retain_runtime_cleanup(move || held.store(false, Ordering::Relaxed));
+        registry
+    });
+    let retained_registry = Arc::clone(runtime.registry());
+
+    assert!(held.load(Ordering::Relaxed));
+    runtime.shutdown().await;
+    assert!(!held.load(Ordering::Relaxed));
+
+    // Input that outlived its cancelled call brings the resource back.
+    held.store(true, Ordering::Relaxed);
+    drop(runtime);
+    assert!(held.load(Ordering::Relaxed));
+    drop(retained_registry);
+    assert!(!held.load(Ordering::Relaxed));
 }

@@ -182,6 +182,13 @@ bumps both. `packaging/release/package.sh` lists the assets and which installer
 uses each. `packaging/release/build-linux-docker.sh` reproduces the Linux job
 locally in debian:11.
 
+Every asset has a keyless Sigstore bundle (`<asset>.sigstore.json`) whose
+identity is that workflow at the release tag. The `cua` CLI and the Spaces app
+bundle the static Linux build only after
+`.github/scripts/fetch_static_spacesd.sh` verifies it, so a manual rebuild of
+a release must run at its tag
+(`gh workflow run cd-cua-spacesd.yml --ref cua-spacesd-v<version> -f version=<version> -f dry_run=false`).
+
 The `cua` CLI bakes `VERSION` and `cua host setup` downloads that release, so
 publish cua-spacesd before releasing Cua Spaces or the cua SDK:
 `cd-cua-spaces.yml`, `cd-cua-sdk.yml` and the Release Please PR check

@@ -46,7 +46,7 @@ export class Cache {
   }
 
   async loadThread(spaceId: string): Promise<CachedThread | null> {
-    const raw = await this.store.get(slotOf(spaceId));
+    const raw = await this.store.get(slotOf(spaceId)).catch(() => null);
     if (!raw) return null;
     try {
       const t = JSON.parse(raw) as CachedThread;
@@ -94,7 +94,7 @@ export class Cache {
   }
 
   async loadSpaces(): Promise<CachedSpaces | null> {
-    const raw = await this.store.get(SPACES);
+    const raw = await this.store.get(SPACES).catch(() => null);
     if (!raw) return null;
     try {
       const c = JSON.parse(raw) as CachedSpaces;

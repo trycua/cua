@@ -32,6 +32,8 @@ export function StoresProvider({
     () => ({ outbox: new OutboxDriver({ store, backend: () => backend, me, now, newId }), cache: new Cache(store, now) }),
     [store, backend, me, now, newId],
   );
+  // This account's driver ends with its screens: a retry timer that outlived them would send as whoever signs in next.
+  useEffect(() => () => stores.outbox.close(), [stores]);
   // Coming to the foreground retries what is due; going to the background saves what was about to be.
   useEffect(() => {
     if (foreground) stores.outbox.tick();

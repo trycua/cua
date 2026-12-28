@@ -6,13 +6,13 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Alert, Linking, Pressable, ScrollView, Switch, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { ensureUnlocked, lockAvailable } from "../../auth/lock";
+import { askUnlock, ensureUnlocked, lockAvailable } from "../../auth/lock";
 import { core } from "../../core";
 import { pushSettingsView } from "../../core/phone";
 import { useApp } from "../../state/app";
 import { usePrefs } from "../../state/prefs";
 import { askPermission, permissionState } from "../../notifications";
-import { syncPush, usePushState, withdrawPush } from "../../notifications/push";
+import { syncPush, usePushState } from "../../notifications/push";
 import { useTheme } from "../../theme/theme";
 import { Text } from "../../ui/Text";
 
@@ -106,6 +106,11 @@ export function SettingsScreen({ onClose }: { onClose(): void }) {
     registered: push.registered && push.configured,
     pushAvailable: !push.unavailable && push.configured,
   });
+  /** Turning the lock off always asks, however recent the last unlock: whoever holds an open phone must not be able to. */
+  const requireUnlock = async (on: boolean) => {
+    if (!on && (await askUnlock("Turn off the lock for Cua Spaces")) === "cancelled") return;
+    prefs.set({ requireUnlock: on });
+  };
   const doAction = async (a: "allow" | "open-settings") => {
     if (a === "open-settings") await Linking.openSettings();
     else {
@@ -141,8 +146,7 @@ export function SettingsScreen({ onClose }: { onClose(): void }) {
                 onPress={async () => {
                   if (!(await ensureUnlocked("Sign out of Cua Spaces", prefs.requireUnlock))) return;
                   onClose();
-                  if (backend) void withdrawPush(backend);
-                  signOut();
+                  void signOut();
                 }}
                 last
               />
@@ -188,7 +192,7 @@ export function SettingsScreen({ onClose }: { onClose(): void }) {
                   const n = await backend.removeAllPhones!();
                   Alert.alert(n === 1 ? "1 phone removed" : `${n} phones removed`, "Sign in again on the ones you keep.");
                   onClose();
-                  signOut();
+                  void signOut();
                 } catch (e) {
                   Alert.alert("Could not remove the phones", e instanceof Error ? e.message : String(e));
                 }
@@ -210,7 +214,7 @@ export function SettingsScreen({ onClose }: { onClose(): void }) {
               right={
                 <Switch
                   value={prefs.requireUnlock}
-                  onValueChange={(v) => prefs.set({ requireUnlock: v })}
+                  onValueChange={(v) => void requireUnlock(v)}
                   accessibilityLabel="Require Face ID or passcode"
                   testID="switch-lock"
                 />

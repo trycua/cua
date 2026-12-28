@@ -60,7 +60,25 @@ export interface SyncInput {
  * Makes the relay's registration match what this phone wants: registered once with the current switches, withdrawn
  * when it no longer wants push. A relay that refuses is remembered as "not set up" (the app keeps its local alerts).
  */
-export async function syncPush(i: SyncInput): Promise<"registered" | "unregistered" | "unchanged" | "unavailable"> {
+export function syncPush(i: SyncInput): Promise<PushOutcome> {
+  return inTurn(() => syncNow(i));
+}
+
+type PushOutcome = "registered" | "unregistered" | "unchanged" | "unavailable";
+
+let last: Promise<unknown> = Promise.resolve();
+
+/**
+ * Registering and withdrawing go one at a time, in the order they were asked for. Two at once could reach the relay the
+ * other way round, and alerts that were just turned off (or an account that just signed out) would be registered again.
+ */
+function inTurn<T>(work: () => Promise<T>): Promise<T> {
+  const mine = last.then(work, work);
+  last = mine.catch(() => {});
+  return mine;
+}
+
+async function syncNow(i: SyncInput): Promise<PushOutcome> {
   const push = i.backend.push;
   if (!push || !i.backend.capabilities.push) {
     usePushState.getState().set({ registered: false, unavailable: true });
@@ -112,14 +130,36 @@ export async function syncPush(i: SyncInput): Promise<"registered" | "unregister
 }
 
 /** Sign-out: the relay stops pushing to this phone. */
-export async function withdrawPush(backend: Backend, storage: Pick<typeof AsyncStorage, "removeItem"> = AsyncStorage): Promise<void> {
-  try {
-    await backend.push?.unregister();
-  } catch {
-    /* the relay forgets a phone whose session ended */
-  }
+export function withdrawPush(backend: Backend, storage: Pick<typeof AsyncStorage, "removeItem"> = AsyncStorage): Promise<void> {
+  return inTurn(async () => {
+    try {
+      await backend.push?.unregister();
+    } catch {
+      /* not reachable: `forgetPush` ends the phone's own token, so nothing arrives either way */
+    }
+    await forgetRegistration(storage);
+  });
+}
+
+/** The registration is made again the next time, whatever was registered before (another account, a removed phone). */
+async function forgetRegistration(storage: Pick<typeof AsyncStorage, "removeItem">): Promise<void> {
   await storage.removeItem(FINGERPRINT_KEY).catch(() => {});
   usePushState.getState().set({ registered: false });
+}
+
+export const forgetPushRegistration = (storage: Pick<typeof AsyncStorage, "removeItem"> = AsyncStorage): Promise<void> =>
+  inTurn(() => forgetRegistration(storage));
+
+/**
+ * An account left this phone, however its session ended. Its alerts go from the lock screen (they carry its agents'
+ * words and an Allow button), and the phone's push token ends, so what the relay may still send reaches nobody. Neither
+ * waits its turn: a relay that does not answer must not keep them on the phone.
+ */
+export async function forgetPush(storage: Pick<typeof AsyncStorage, "removeItem"> = AsyncStorage): Promise<void> {
+  const forgotten = forgetPushRegistration(storage);
+  await Notifications.dismissAllNotificationsAsync().catch(() => {});
+  if (Platform.OS === "ios") await Notifications.unregisterForNotificationsAsync().catch(() => {});
+  await forgotten;
 }
 
 /** Where a tap on a push goes: the approval or the thread it is about, else Home. */

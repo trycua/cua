@@ -101,6 +101,17 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
     return () => subs.forEach((s) => s.remove());
   }, [native, write, refresh]);
 
+  // The microphone never outlives the box it writes into: leaving the thread, or the lock screen over it, ends listening.
+  const gone = useRef(false);
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+      if (native && base.current) void native.stop().catch(() => {});
+      base.current = null;
+    };
+  }, [native]);
+
   const start = useCallback(async () => {
     if (!native) return;
     setError(null);
@@ -119,6 +130,8 @@ export function useDictation(read: () => DictationBox, write: (text: string, cur
     base.current = read();
     try {
       await native.start(null);
+      // Left while it was starting: the stop above came too early to end it.
+      if (gone.current) return void (await native.stop());
       setListening(true);
     } catch {
       base.current = null;

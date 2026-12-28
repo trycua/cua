@@ -29,7 +29,7 @@ import {
 } from "../core/phone";
 import type { Backend, TaskResult, ThreadEntry } from "../data/types";
 import { errorText, isNetworkError } from "./network";
-import type { SealedStore } from "./sealed";
+import { readPatiently, type SealedStore } from "./sealed";
 
 const SLOT = "outbox";
 
@@ -77,7 +77,10 @@ export class OutboxDriver {
   private readonly listeners = new Set<() => void>();
   private readonly deliveredListeners = new Set<(d: Delivered) => void>();
   private readonly waiters = new Map<string, { resolve(d: Delivered): void; reject(e: Error): void }>();
-  private readonly results = new Map<string, Delivered>();
+  /** This driver is finished (sign-out, another account): it posts, saves and wakes nothing any more. */
+  private closed = false;
+  /** The saved outbox could not be read, so it is left as it is for the next launch rather than written over. */
+  private unread = false;
   private persisting: Promise<void> = Promise.resolve();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private timerAt = 0;
@@ -131,6 +134,11 @@ export class OutboxDriver {
     const done = new Promise<Delivered>((resolve, reject) => this.waiters.set(id, { resolve, reject }));
     // A caller that never awaits `done` must not raise an unhandled rejection when the message is later deleted.
     done.catch(() => {});
+    if (this.closed) {
+      this.waiters.get(id)!.reject(new Error("Signed out."));
+      this.waiters.delete(id);
+      return { id, done };
+    }
     if (!this.state) {
       // No state machine: straight to the backend.
       void this.deliverDirect(id, { ...input, kind });
@@ -171,15 +179,17 @@ export class OutboxDriver {
     this.apply({ type: "tick", nowMs: this.now() });
   }
 
-  /** Sign-out: forget everything, on disk too. */
-  async clear(): Promise<void> {
-    this.state = outboxInitial();
-    for (const w of this.waiters.values()) w.reject(new Error("Signed out."));
-    this.waiters.clear();
+  /**
+   * The account (or the screen tree) this driver belongs to is gone. What it was posting is not taken back, but nothing
+   * else is sent, no timer fires and nothing is saved: the messages were this account's, never the next one's.
+   */
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
-    this.bump();
-    await this.deps.store.remove(SLOT);
+    for (const w of this.waiters.values()) w.reject(new Error("Signed out."));
+    this.waiters.clear();
   }
 
   /* ---- the state machine ---- */
@@ -187,14 +197,18 @@ export class OutboxDriver {
   private async load(): Promise<void> {
     if (!this.state) return;
     try {
-      const raw = await this.deps.store.get(SLOT);
+      const raw = await readPatiently(this.deps.store, SLOT).catch(() => {
+        this.unread = true;
+        return null;
+      });
       if (raw) {
         const saved = JSON.parse(raw) as OutboxState;
         if (saved && saved.schema === this.state.schema && Array.isArray(saved.messages)) this.state = { ...saved, online: true, lost: 0 };
       }
     } catch {
-      /* an unreadable saved outbox is dropped; nothing is posted from a guess */
+      /* a saved outbox that makes no sense is dropped; nothing is posted from a guess */
     }
+    if (this.closed) return;
     // Whatever was being posted when the app quit is looked for in its thread, never posted blindly.
     this.apply({ type: "resume", nowMs: this.now() });
     // A new launch is a fresh chance: what waited out a lost connection last time (and its backoff) goes now.
@@ -202,7 +216,7 @@ export class OutboxDriver {
   }
 
   private apply(action: OutboxAction): void {
-    if (!this.state) return;
+    if (!this.state || this.closed) return;
     const r = outboxReduce(this.state, action);
     if (!r) return;
     this.state = r.state;
@@ -213,6 +227,7 @@ export class OutboxDriver {
   }
 
   private persist(): void {
+    if (this.unread) return;
     const snapshot = JSON.stringify(this.state);
     this.persisting = this.persisting.then(() => this.deps.store.set(SLOT, snapshot)).catch(() => {});
   }
@@ -236,6 +251,9 @@ export class OutboxDriver {
   private async run(e: OutboxEffect): Promise<void> {
     if (e.type === "wakeAt") return this.wake(e.atMs);
     if (e.type === "verifyDelivery") return this.verify(e.id, e.space);
+    // The claim is on disk before the post leaves, so a quit in between is looked up in the thread, not posted blindly.
+    await this.persisting;
+    if (this.closed) return;
     return this.deliver(e.id);
   }
 
@@ -259,7 +277,9 @@ export class OutboxDriver {
     const extra = m.extra ?? {};
     if (m.kind === "task") {
       if (!backend.startTask) throw new Error(backend.capabilities.why.startTask ?? "This account cannot start a task from the phone yet.");
-      const task = await backend.startTask(extra.request as never);
+      const task = await (typeof extra.host === "string"
+        ? backend.startTask(extra.request as never, { host: extra.host })
+        : backend.startTask(extra.request as never));
       return { id: m.id, space: task.space, kind: m.kind, entry: null, task };
     }
     if (m.kind === "answer") {
@@ -286,7 +306,6 @@ export class OutboxDriver {
     if (!backend) return this.apply({ type: "deliveryFailed", nowMs: this.now(), id, network: true, error: "" });
     try {
       const d = await this.post(backend, m);
-      this.results.set(id, d);
       this.apply({ type: "delivered", nowMs: this.now(), id });
       for (const l of this.deliveredListeners) l(d);
       this.waiters.get(id)?.resolve(d);
@@ -323,7 +342,7 @@ export class OutboxDriver {
 
   /** A message that was being posted when the app quit: is it already in the thread? */
   private async verify(id: string, space: string): Promise<void> {
-    if (this.verifying.has(id)) return;
+    if (this.closed || this.verifying.has(id)) return;
     const m = this.message(id);
     if (!m) return;
     // A task has no thread yet to look in; the daemon takes the same client id as the same task, so it goes again.

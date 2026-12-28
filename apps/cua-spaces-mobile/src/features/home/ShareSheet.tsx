@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: FSL-1.1-MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Modal, Pressable, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -20,7 +20,11 @@ export function ShareSheet({ space, onClose }: { space: SpaceSummary | null; onC
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [done, setDone] = useState(false);
+  // Counts the times the sheet closed: an answer that comes after is about a sheet that is gone, not the next one.
+  const turn = useRef(0);
   const reset = () => {
+    turn.current++;
+    setBusy(false);
     setEmail("");
     setError(null);
     setDone(false);
@@ -80,15 +84,16 @@ export function ShareSheet({ space, onClose }: { space: SpaceSummary | null; onC
             <Pressable
               disabled={!valid || busy}
               onPress={async () => {
+                const mine = turn.current;
                 setBusy(true);
                 setError(null);
                 try {
                   await backend.share(space!.id, email.trim(), role);
-                  setDone(true);
+                  if (mine === turn.current) setDone(true);
                 } catch (e) {
-                  setError(e instanceof Error ? e.message : String(e));
+                  if (mine === turn.current) setError(e instanceof Error ? e.message : String(e));
                 } finally {
-                  setBusy(false);
+                  if (mine === turn.current) setBusy(false);
                 }
               }}
               accessibilityRole="button"

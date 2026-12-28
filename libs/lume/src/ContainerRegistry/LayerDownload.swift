@@ -131,7 +131,8 @@ enum LayerDownload {
                 {
                     continuation.resume(throwing: CancellationError())
                 } else {
-                    continuation.resume(throwing: error)
+                    // A redirect may have led to a presigned URL.
+                    continuation.resume(throwing: RegistryURL.redacted(error))
                 }
                 return
             }

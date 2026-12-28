@@ -87,6 +87,7 @@ struct ActiveObserver {
     deminiaturized_registered: bool,
     main_window_registered: bool,
     menus_registered: bool,
+    geometry_registered: bool,
     focused_element_registered: bool,
 }
 
@@ -144,6 +145,29 @@ pub(crate) fn active_primed_observer_generation(pid: u32) -> Option<u64> {
                 && is_current_generation(active.generation)
         })
         .map(|active| active.generation)
+}
+
+/// `(pid, generation)` of the currently active, attached, subscribed
+/// `AXObserver` when it registered both `AXMoved` and `AXResized`, or `None`
+/// otherwise.
+pub(crate) fn current_geometry_observer() -> Option<(u32, u64)> {
+    let guard = ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .filter(|active| {
+            active.subscribed
+                && active.attached
+                && active.geometry_registered
+                && is_current_generation(active.generation)
+        })
+        .map(|active| (active.pid, active.generation))
+}
+
+/// Generation of the active, attached, subscribed `AXObserver` for `pid` when
+/// it registered both `AXMoved` and `AXResized`, or `None` otherwise.
+pub(crate) fn active_geometry_observer_generation(pid: u32) -> Option<u64> {
+    current_geometry_observer()
+        .filter(|&(active_pid, _)| active_pid == pid)
+        .map(|(_, generation)| generation)
 }
 
 /// `(observer_generation, focused_ui_element_epoch)` for `pid` when its active,
@@ -382,6 +406,7 @@ fn dispatch_sender() -> Option<&'static mpsc::SyncSender<RawAxEvent>> {
                 .spawn(move || {
                     run_dispatch_loop(rx, &DISPATCH_OVERFLOW_DROPPED, handle_raw_event, || {
                         invalidate_focused_ui_element_epoch();
+                        crate::windows::invalidate_window_description_cache();
                         crate::input::skylight::invalidate_primed_key_windows();
                         desktop().notice(Event::WindowList, None);
                     });
@@ -452,6 +477,32 @@ pub(crate) fn adopt_observed_window(info: &crate::windows::WindowDescription) {
     }
 }
 
+fn invalidate_cache_for_ax_notification(name: &str, window_id: u64, is_non_window_role: bool) {
+    match name {
+        "AXMoved"
+        | "AXResized"
+        | "AXWindowMiniaturized"
+        | "AXWindowDeminiaturized"
+        | "AXUIElementDestroyed"
+        | "AXWindowCreated" => {
+            if is_non_window_role {
+                return;
+            }
+            if let Ok(wid) = u32::try_from(window_id) {
+                if wid != 0 {
+                    crate::windows::invalidate_window_description(wid);
+                } else {
+                    crate::windows::invalidate_window_description_cache();
+                }
+            }
+        }
+        "AXSheetCreated" => {
+            crate::windows::invalidate_window_description_cache();
+        }
+        _ => {}
+    }
+}
+
 type Callback = unsafe extern "C" fn(CFTypeRef, AXUIElementRef, CFStringRef, *mut c_void);
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -501,10 +552,12 @@ unsafe extern "C" fn changed(
         if let Some(tx) = dispatch_sender() {
             try_enqueue_event(tx, event, &DISPATCH_OVERFLOW_DROPPED, || {
                 invalidate_focused_ui_element_epoch();
+                crate::windows::invalidate_window_description_cache();
                 crate::input::skylight::invalidate_primed_key_windows();
             });
         } else {
             invalidate_focused_ui_element_epoch();
+            crate::windows::invalidate_window_description_cache();
             crate::input::skylight::invalidate_primed_key_windows();
         }
     }));
@@ -618,6 +671,7 @@ fn handle_raw_event(raw: RawAxEvent) {
             Event::Configure(Window { pid, id: 0 })
         }
         "AXWindowMiniaturized" | "AXWindowDeminiaturized" => {
+            invalidate_cache_for_ax_notification(raw.name.as_str(), id, false);
             crate::input::skylight::invalidate_primed_key_windows();
             crate::cursor::overlay::request_repin();
             Event::Configure(window)
@@ -627,6 +681,7 @@ fn handle_raw_event(raw: RawAxEvent) {
         // and Chromium can emit spurious AXMoved/AXResized notifications on
         // the window itself without changing its WindowServer bounds.
         "AXMoved" | "AXResized" if id != 0 && is_window() => {
+            invalidate_cache_for_ax_notification(raw.name.as_str(), id, false);
             let bounds = window_bounds(id);
             if is_current_generation(raw.generation) {
                 desktop().notice(Event::Configure(window), bounds);
@@ -641,6 +696,7 @@ fn handle_raw_event(raw: RawAxEvent) {
         // modal windows still publish Event::Modal and unreadable AXModal
         // fails closed into Event::Open.
         "AXWindowCreated" => {
+            invalidate_cache_for_ax_notification("AXWindowCreated", id, false);
             let ax_modal = element
                 .as_deref()
                 .and_then(|el| unsafe { bindings::copy_bool_attr(*el, "AXModal") });
@@ -692,6 +748,7 @@ fn handle_raw_event(raw: RawAxEvent) {
                 return;
             }
             if id != 0 {
+                invalidate_cache_for_ax_notification("AXUIElementDestroyed", id, false);
                 let exists = u32::try_from(id)
                     .ok()
                     .and_then(crate::windows::describe_window)
@@ -733,6 +790,7 @@ fn handle_raw_event(raw: RawAxEvent) {
         // unpaired Modal/Open (AXUIElementDestroyed drops non-AXWindow roles)
         // or revoking an active focus loan.
         "AXSheetCreated" => {
+            invalidate_cache_for_ax_notification("AXSheetCreated", id, false);
             crate::input::skylight::invalidate_primed_key_windows();
             crate::cursor::overlay::request_repin();
             Event::WindowList
@@ -795,10 +853,14 @@ fn apply_id_less_destroy(pid: u32, outcome: IdLessDestroy, publish: impl Fn(Wind
         IdLessDestroy::Vanished(ids) => {
             crate::input::skylight::invalidate_primed_key_windows();
             for id in ids {
+                if let Ok(window_id) = u32::try_from(id) {
+                    crate::windows::invalidate_window_description(window_id);
+                }
                 publish(Window { pid, id });
             }
         }
         IdLessDestroy::Unresolved => {
+            crate::windows::invalidate_window_description_cache();
             crate::input::skylight::invalidate_primed_key_windows();
             publish(Window { pid, id: 0 });
         }
@@ -823,12 +885,30 @@ fn seed_open_windows(
     }));
 }
 
+fn seed_and_adopt_from_cache(
+    target_desktop: &cua_driver_core::desktop_state::DesktopState,
+    target: Window,
+) {
+    let on_screen: Vec<_> = crate::windows::cached_descriptions_for_pid(target.pid as i32)
+        .into_iter()
+        .filter(|w| w.is_on_screen)
+        .collect();
+    seed_open_windows(target_desktop, target, &on_screen);
+    if target.id != 0 {
+        let cached = crate::windows::cached_window_description(target.id as u32)
+            .as_ref()
+            .and_then(rounded_bounds);
+        target_desktop.adopt(target, cached);
+    }
+}
+
+/// Attach `AXObserver` for `target.pid` and seed/adopt strictly from the
+/// process-local window description cache with zero WindowServer IPC on both
+/// the caller thread and `cua-ax-events`.
 fn watch_on_desktop(
     target_desktop: &'static cua_driver_core::desktop_state::DesktopState,
     target: Window,
     has_main_queue: fn() -> bool,
-    on_screen: fn() -> Vec<crate::windows::WindowDescription>,
-    bounds_of: fn(u64) -> Option<Bounds>,
     run_subscribe: fn(u32, Ready),
 ) {
     let pid = target.pid;
@@ -837,11 +917,14 @@ fn watch_on_desktop(
             return;
         }
         crate::input::skylight::invalidate_primed_key_windows();
-        seed_open_windows(target_desktop, target, &on_screen());
+        seed_and_adopt_from_cache(target_desktop, target);
         run_subscribe(pid, ready);
     });
     if target.id != 0 {
-        target_desktop.adopt(target, bounds_of(target.id));
+        let cached = crate::windows::cached_window_description(target.id as u32)
+            .as_ref()
+            .and_then(rounded_bounds);
+        target_desktop.adopt(target, cached);
     }
 }
 
@@ -856,14 +939,7 @@ pub fn watch(target: Window) {
     if pid == 0 || pid > i32::MAX as u32 || !unsafe { bindings::AXIsProcessTrusted() } {
         return;
     }
-    watch_on_desktop(
-        desktop(),
-        target,
-        main_queue_available,
-        crate::windows::on_screen_descriptions,
-        window_bounds,
-        subscribe,
-    );
+    watch_on_desktop(desktop(), target, main_queue_available, subscribe);
 }
 
 fn remove_notifications(observer: &OwnedObserver, app: &Ax, registered: &[&'static str]) {
@@ -972,6 +1048,8 @@ fn subscribe(pid: u32, ready: Ready) {
     let mut main_window_registered = false;
     let mut menu_opened_registered = false;
     let mut menu_closed_registered = false;
+    let mut moved_registered = false;
+    let mut resized_registered = false;
     let mut focused_element_registered = false;
     let mut registered = Vec::with_capacity(NOTIFICATIONS.len());
     {
@@ -995,6 +1073,8 @@ fn subscribe(pid: u32, ready: Ready) {
                     "AXMainWindowChanged" => main_window_registered = true,
                     "AXMenuOpened" => menu_opened_registered = true,
                     "AXMenuClosed" => menu_closed_registered = true,
+                    "AXMoved" => moved_registered = true,
+                    "AXResized" => resized_registered = true,
                     "AXFocusedUIElementChanged" => focused_element_registered = true,
                     _ => {}
                 }
@@ -1039,6 +1119,7 @@ fn subscribe(pid: u32, ready: Ready) {
         deminiaturized_registered,
         main_window_registered,
         menus_registered: menu_opened_registered && menu_closed_registered,
+        geometry_registered: moved_registered && resized_registered,
         focused_element_registered,
     });
     invalidate_focused_ui_element_epoch();
@@ -1179,6 +1260,9 @@ mod tests {
 
         let published = Mutex::new(Vec::new());
         let publish = |w: Window| published.lock().unwrap().push(w);
+        let _guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         apply_id_less_destroy(pid, IdLessDestroy::Vanished(vec![302]), publish);
         apply_id_less_destroy(pid, IdLessDestroy::Unresolved, publish);
         assert_eq!(
@@ -1208,6 +1292,9 @@ mod tests {
     /// and a failed lookup fails closed.
     #[test]
     fn id_less_destroy_checks_all_windows_in_one_lookup() {
+        let _guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let calls = std::cell::Cell::new(0);
         let tracked = candidates(&[5, 3, 9, 7, 1], false);
         let outcome = resolve_id_less_destroy(tracked.clone(), |ids| {
@@ -1222,7 +1309,13 @@ mod tests {
             tracked.ids.len()
         );
 
+        let token = crate::windows::window_description_invalidation_token(5);
         apply_id_less_destroy(4242, outcome, |_| panic!("churn closes nothing"));
+        assert_eq!(
+            crate::windows::window_description_invalidation_token(5),
+            token,
+            "churn must not invalidate the description cache"
+        );
 
         calls.set(0);
         let outcome = resolve_id_less_destroy(tracked, |_| {
@@ -1234,6 +1327,21 @@ mod tests {
         let published = Mutex::new(Vec::new());
         apply_id_less_destroy(4242, outcome, |w| published.lock().unwrap().push(w));
         assert_eq!(*published.lock().unwrap(), [Window { pid: 4242, id: 0 }]);
+        assert_ne!(
+            crate::windows::window_description_invalidation_token(5),
+            token,
+            "a failed lookup invalidates the cache"
+        );
+    }
+
+    #[test]
+    fn windows_present_in_window_server_skips_the_lookup_for_no_ids() {
+        let before = crate::windows::thread_presence_lookups_for_test();
+        assert_eq!(
+            crate::windows::windows_present_in_window_server(&[0]),
+            Some(HashSet::new())
+        );
+        assert_eq!(crate::windows::thread_presence_lookups_for_test(), before);
     }
 
     /// A web view destroys DOM elements while it handles a double click,
@@ -1314,6 +1422,7 @@ mod tests {
             deminiaturized_registered: false,
             main_window_registered: false,
             menus_registered: false,
+            geometry_registered: false,
             focused_element_registered: false,
         };
         *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(expected);
@@ -1461,18 +1570,22 @@ mod tests {
     #[test]
     fn a_watch_adopts_its_window_and_does_not_wait_for_a_stalled_setup() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cache_guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::windows::invalidate_window_description_cache();
         let desktop: &'static DesktopState = Box::leak(Box::default());
         let watch = |target| {
             watch_on_desktop(
                 desktop,
                 target,
                 || false,
-                || panic!("nothing is read without a main queue"),
-                |_| None,
                 |_, _| panic!("nothing is observed without a main queue"),
             )
         };
+        crate::windows::reset_thread_ipc_counters_for_test();
         watch(Window { pid: 56, id: 299 });
+        assert_eq!(crate::windows::thread_ipc_counters_for_test(), (0, 0));
         assert!(desktop.is_open(299));
 
         let (release, released) = mpsc::sync_channel::<()>(1);
@@ -1489,6 +1602,127 @@ mod tests {
     }
 
     #[test]
+    fn watch_seeds_from_cache_without_windowserver_ipc_or_blocking_on_stalled_prior() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _cache_guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::windows::invalidate_window_description_cache();
+        crate::windows::record_window_description_for_test(described(0x7FFF_0201, 55));
+        crate::windows::record_window_description_for_test(described(0x7FFF_0202, 99));
+
+        static WORKER_COUNTERS: OnceLock<Mutex<Option<(usize, usize)>>> = OnceLock::new();
+        static SUB_ENTERED: OnceLock<mpsc::SyncSender<()>> = OnceLock::new();
+        static SUB_RELEASE: OnceLock<Mutex<Option<mpsc::Receiver<()>>>> = OnceLock::new();
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let _ = WORKER_COUNTERS.set(Mutex::new(None));
+        let _ = SUB_ENTERED.set(entered_tx);
+        let _ = SUB_RELEASE.set(Mutex::new(Some(release_rx)));
+
+        fn always_true() -> bool {
+            crate::windows::reset_thread_ipc_counters_for_test();
+            true
+        }
+        fn fake_subscribe(_pid: u32, ready: Ready) {
+            let counters = crate::windows::thread_ipc_counters_for_test();
+            *WORKER_COUNTERS.get().unwrap().lock().unwrap() = Some(counters);
+            let _ = ready.up(true, || {
+                if let Some(tx) = SUB_ENTERED.get() {
+                    let _ = tx.try_send(());
+                }
+            });
+            let _ = SUB_ENTERED.get().unwrap().try_send(());
+            if let Some(rx) = SUB_RELEASE.get().unwrap().lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
+
+        let machine: &'static DesktopState = Box::leak(Box::default());
+        crate::windows::reset_thread_ipc_counters_for_test();
+        watch_on_desktop(
+            machine,
+            Window {
+                pid: 55,
+                id: 0x7FFF_0201,
+            },
+            always_true,
+            fake_subscribe,
+        );
+        assert_eq!(
+            crate::windows::thread_ipc_counters_for_test(),
+            (0, 0),
+            "watch caller thread must not invoke WindowServer IPC"
+        );
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            *WORKER_COUNTERS.get().unwrap().lock().unwrap(),
+            Some((0, 0)),
+            "cua-ax-events thread must not invoke WindowServer IPC"
+        );
+        assert!(machine.is_open(0x7FFF_0201));
+        assert!(!machine.is_open(0x7FFF_0202));
+        let epoch_before = machine.snapshot().epoch;
+        machine.notice(
+            Event::Configure(Window {
+                pid: 55,
+                id: 0x7FFF_0201,
+            }),
+            Some((12, 34, 640, 480)),
+        );
+        assert_eq!(machine.snapshot().epoch, epoch_before);
+        machine.notice(
+            Event::Configure(Window {
+                pid: 55,
+                id: 0x7FFF_0201,
+            }),
+            Some((13, 34, 640, 480)),
+        );
+        assert!(machine.snapshot().epoch > epoch_before);
+        release_tx.send(()).unwrap();
+        let _ = machine.feed("drain", 0, Duration::from_secs(2), |_| {});
+    }
+
+    #[test]
+    fn ax_notifications_invalidate_window_description_cache() {
+        let _cache_guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let seed = |id: u32| {
+            crate::windows::record_window_description_for_test(described(id, 123));
+        };
+
+        seed(0x7FFF_0301);
+        invalidate_cache_for_ax_notification("AXUIElementDestroyed", 0x7FFF_0301, true);
+        assert!(crate::windows::cached_window_description(0x7FFF_0301).is_some());
+
+        for name in [
+            "AXMoved",
+            "AXResized",
+            "AXWindowMiniaturized",
+            "AXWindowDeminiaturized",
+            "AXUIElementDestroyed",
+            "AXWindowCreated",
+        ] {
+            seed(0x7FFF_0301);
+            seed(0x7FFF_0302);
+            invalidate_cache_for_ax_notification(name, 0x7FFF_0301, false);
+            assert!(
+                crate::windows::cached_window_description(0x7FFF_0301).is_none(),
+                "{name} must evict matching window"
+            );
+            assert!(
+                crate::windows::cached_window_description(0x7FFF_0302).is_some(),
+                "{name} should leave unrelated window cached"
+            );
+        }
+
+        seed(0x7FFF_0302);
+        invalidate_cache_for_ax_notification("AXSheetCreated", 0x7FFF_0302, false);
+        assert!(crate::windows::cached_window_description(0x7FFF_0302).is_none());
+    }
+
+    #[test]
     fn overlay_and_own_pid_ax_events_are_ignored() {
         let own_pid = std::process::id();
         assert!(should_ignore_overlay_ax_event(own_pid, 0, |_| false));
@@ -1500,6 +1734,9 @@ mod tests {
 
     #[test]
     fn id_less_destroy_invalidates_primed_key_windows_only_on_vanished_or_unresolved() {
+        let _cache_guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let before = crate::input::skylight::thread_primed_invalidations_for_test();
         apply_id_less_destroy(42, IdLessDestroy::Churn, |_| {});
         assert_eq!(
@@ -1539,6 +1776,7 @@ mod tests {
             deminiaturized_registered: true,
             main_window_registered: true,
             menus_registered: true,
+            geometry_registered: true,
             focused_element_registered: true,
         };
 
@@ -1548,7 +1786,9 @@ mod tests {
             ..full
         });
         assert_eq!(active_primed_observer_generation(42), None);
+        assert_eq!(active_geometry_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
+        assert_eq!(current_geometry_observer(), None);
 
         // Unsubscribed stays None even after mark_active_observer_attached.
         *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
@@ -1568,6 +1808,8 @@ mod tests {
         mark_active_observer_attached(1, generation);
         assert_eq!(active_primed_observer_generation(42), Some(generation));
         assert_eq!(active_primed_observer_generation(43), None);
+        assert_eq!(active_geometry_observer_generation(42), Some(generation));
+        assert_eq!(current_geometry_observer(), Some((42, generation)));
         let (obs_gen, focus_epoch_0) =
             active_focused_element_observer_state(42).expect("focused element observer active");
         assert_eq!(obs_gen, generation);
@@ -1604,6 +1846,13 @@ mod tests {
         }
 
         *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
+            geometry_registered: false,
+            ..full
+        });
+        assert_eq!(active_geometry_observer_generation(42), None);
+        assert_eq!(active_primed_observer_generation(42), Some(generation));
+
+        *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveObserver {
             focused_element_registered: false,
             ..full
         });
@@ -1620,6 +1869,7 @@ mod tests {
         // Advancing CURRENT_GENERATION invalidates all three helpers immediately.
         CURRENT_GENERATION.fetch_add(1, Ordering::AcqRel);
         assert_eq!(active_primed_observer_generation(42), None);
+        assert_eq!(active_geometry_observer_generation(42), None);
         assert_eq!(active_focused_element_observer_state(42), None);
 
         *ACTIVE_OBSERVER.lock().unwrap_or_else(|e| e.into_inner()) = prev;
@@ -1645,6 +1895,7 @@ mod tests {
             deminiaturized_registered: true,
             main_window_registered: true,
             menus_registered: true,
+            geometry_registered: true,
             focused_element_registered: true,
         });
 

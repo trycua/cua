@@ -185,6 +185,8 @@ impl OsBackend for Native {
         &crate::browser::MacOsBrowserPlatform
     }
     async fn cursor(&self, command: CursorCommand) -> Result<CursorAnswer, Refusal> {
+        let _invalidate = matches!(command, CursorCommand::Set { .. })
+            .then(crate::windows::InvalidateWindowCacheGuard::new);
         cursor::controls(&self.state).apply(command).await
     }
     /// The focus click already read the focused element back.
@@ -228,6 +230,7 @@ impl OsBackend for Native {
     }
     const FRAME_ROUTE: ActionTransport = ActionTransport::MacosAxWindowFrame;
     fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         frame::set(window, to)
     }
     fn has_web_renderer(&self, window: &observe::Window) -> bool {
@@ -274,11 +277,13 @@ impl OsBackend for Native {
         windows::app_names(pid)
     }
     async fn bring_forward(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         front::bring_forward(target).await
     }
     type Front = foreground::Front;
     type ForegroundGuard = foreground::Guard;
     fn acquire_foreground(&self, front: Self::Front) -> Result<Self::ForegroundGuard, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         foreground::acquire(front)
     }
     fn applications(&self) -> AppList {
@@ -302,9 +307,11 @@ impl OsBackend for Native {
             .collect()
     }
     async fn launch(&self, launch: Launch) -> Result<Launched, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         launch::launch(launch).await
     }
     fn terminate(&self, pid: u32) -> Result<Terminated, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         process::terminate(pid)
     }
     fn default_window(&self, pid: u32) -> Option<u64> {

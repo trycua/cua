@@ -46,6 +46,7 @@ impl Perform<Hover> for Native {
     type Aim = HoverAim;
 
     async fn on_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (x, y) = input.point.ok_or_else(no_point)?;
         let (x, y) = desktop_screenshot_point(x, y);
         cover::check("hover", &input.call, vec![(x, y)]).await?;
@@ -58,6 +59,7 @@ impl Perform<Hover> for Native {
     }
 
     async fn aim(&self, input: &Input<Self, Hover>) -> Result<HoverAim, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (x, y) = input.point.ok_or_else(no_point)?;
         let Some(id) = native_window_id(input.window_id)? else {
             if !self.state.cursor_overlay_available {
@@ -104,6 +106,7 @@ impl Hovers for Native {
         &self,
         Aimed { input, aim }: Aimed<Self, Hover>,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let HoverAim::Window {
             id, screen, local, ..
         } = aim
@@ -162,6 +165,7 @@ impl Hovers for Native {
         _front: &Guard,
         Aimed { input, aim }: &Aimed<Self, Hover>,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let HoverAim::Window {
             id,
             screen,

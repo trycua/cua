@@ -75,6 +75,7 @@ impl Perform<String> for Native {
     }
 
     async fn aim(&self, input: &Input<Self, String>) -> Result<ValueAim, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (index, window, element) = self.target(input)?;
         let (Some(index), Some(window), Some(element)) = (index, window, element) else {
             return Err(needs_element());
@@ -145,6 +146,7 @@ impl Values for Native {
         &self,
         Aimed { input, aim }: &mut Aimed<Self, String>,
     ) -> Result<Written, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (field, value) = (aim.field.clone(), input.action.clone());
         let pid = field.pid;
         let sent = match &aim.route {

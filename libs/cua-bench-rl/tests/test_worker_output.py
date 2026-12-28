@@ -69,7 +69,7 @@ async def test_worker_keeps_draining_when_forwarding_fails(monkeypatch):
     monkeypatch.setattr(sys, "stderr", stderr)
     await test_worker_keeps_answering_past_pipe_buffer()
     assert stderr.failed
-    assert any(line.startswith("[w0] INFO:     Uvicorn running on") for line in stderr.lines)
+    assert any("[w0] INFO:     Application startup complete" in line for line in stderr.lines)
     health_lines = [line for line in stderr.lines if '"GET /health HTTP/1.1" 200' in line]
     assert len(health_lines) >= N_REQUESTS
 

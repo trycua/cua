@@ -25,6 +25,7 @@ from typing import Optional
 
 from cua_sandbox._atomic import publish, staging_dir
 from cua_sandbox.builder import build_guest, cache
+from cua_sandbox.builder._downloads import FETCH_VERIFIED_SH
 from cua_sandbox.builder.overlay import (
     backing_file,
     base_image_path,
@@ -37,10 +38,15 @@ from cua_sandbox.image import Image
 
 logger = logging.getLogger(__name__)
 
-# cua-spacesd release artifacts. The Linux name matches
-# libs/cua-spacesd/packaging/install.sh; the Windows name is a placeholder
-# until the release workflow publishes a Windows build.
+# cua-spacesd release artifacts, installed only when their SHA-256 is the one
+# pinned here. The digests are those of the release's SHA256SUMS, whose Sigstore
+# bundle names cd-cua-spacesd.yml at the release tag; update them with the version.
 SPACESD_VERSION = "0.1.0"
+SPACESD_SHA256 = {
+    "x86_64-unknown-linux-gnu": "d149f36cbc8a453794700d4ba4377eacfe2e9275cdced63719de3a7818dfb820",
+    "aarch64-unknown-linux-gnu": "a00431c866ded68c0add722a05a630a2b74a2423ddd36197d2a7a055c8d917e1",
+    "x86_64-pc-windows-msvc": "fe2d1df18d5b5e9d7fdeedb7dbce5968c37214e1f4a90c8e42c13c254d8122b7",
+}
 SPACESD_PORT = 3211
 SPACESD_RELEASE_URL = (
     "https://github.com/trycua/cua/releases/download/"
@@ -63,16 +69,30 @@ $InstallDir = 'C:\Program Files\cua-spacesd'
 $DataDir = 'C:\ProgramData\cua'
 $TokenFile = Join-Path $DataDir 'env-token'
 $Url = '__WINDOWS_URL__'
+$Sha256 = '__WINDOWS_SHA256__'
 
-New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir | Out-Null
-$zip = Join-Path $env:TEMP 'cua-spacesd.zip'
-for ($i = 1; $i -le 5; $i++) {
-    try {
-        Invoke-WebRequest -Uri $Url -OutFile $zip -UseBasicParsing
-        Expand-Archive -Path $zip -DestinationPath $InstallDir -Force
-        break
-    } catch { Start-Sleep -Seconds ($i * 5) }
+if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
+    throw "no cua-spacesd is pinned for Windows on $env:PROCESSOR_ARCHITECTURE"
 }
+New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir | Out-Null
+$work = Join-Path $env:TEMP "cua-spacesd-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $work -ErrorAction Stop | Out-Null
+$zip = Join-Path $work 'cua-spacesd.zip'
+$installed = $false
+for ($i = 1; $i -le 5 -and -not $installed; $i++) {
+    try {
+        Invoke-WebRequest -Uri $Url -OutFile $zip -UseBasicParsing -ErrorAction Stop
+        $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256 -ErrorAction Stop).Hash
+        if ($actual -ne $Sha256) { throw "${Url}: SHA-256 $actual is not the pinned $Sha256" }
+        Expand-Archive -LiteralPath $zip -DestinationPath $InstallDir -Force -ErrorAction Stop
+        $installed = $true
+    } catch {
+        Write-Warning "cua-spacesd attempt ${i}: $_"
+        Start-Sleep -Seconds ($i * 5)
+    }
+}
+Remove-Item -LiteralPath $work -Recurse -Force
+if (-not $installed) { throw "cua-spacesd $Version was not installed" }
 $Exe = Join-Path $InstallDir 'cua-spacesd.exe'
 
 if (!(Test-Path $TokenFile)) {
@@ -143,22 +163,34 @@ Write-Host "cua-spacesd setup complete"
             version=SPACESD_VERSION, target="x86_64-pc-windows-msvc", ext="zip"
         ),
     )
+    .replace("__WINDOWS_SHA256__", SPACESD_SHA256["x86_64-pc-windows-msvc"])
 )
 
 # Linux equivalent: install the release tarball and a systemd unit on :3211.
-SETUP_SPACESD_SH = r"""#!/bin/bash
+# Another version than the pinned one needs its digest in CUA_SPACESD_SHA256.
+SETUP_SPACESD_SH = (
+    r"""#!/bin/bash
 set -e
 
+"""
+    + FETCH_VERIFIED_SH
+    + r"""
 VERSION="${CUA_SPACESD_VERSION:-${CUA_GUESTD_VERSION:-${CUA_ENV_DRIVER_VERSION:-__VERSION__}}}"
 PORT="${CUA_ENV_PORT:-__PORT__}"
 case "$(uname -m)" in
-    x86_64|amd64) ARCH=x86_64 ;;
-    aarch64|arm64) ARCH=aarch64 ;;
+    x86_64|amd64) ARCH=x86_64 SHA256=__SHA256_X86_64__ ;;
+    aarch64|arm64) ARCH=aarch64 SHA256=__SHA256_AARCH64__ ;;
     *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
 esac
+if [ "$VERSION" != "__VERSION__" ]; then
+    SHA256="${CUA_SPACESD_SHA256:?set it to the SHA-256 of the cua-spacesd $VERSION tarball for $ARCH}"
+fi
 URL="https://github.com/trycua/cua/releases/download/cua-spacesd-v${VERSION}/cua-spacesd-${ARCH}-unknown-linux-gnu.tar.gz"
-curl -fsSL "$URL" | sudo tar -xz -C /usr/local/bin cua-spacesd
-sudo chmod 0755 /usr/local/bin/cua-spacesd
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/cua-spacesd.XXXXXX")"
+trap 'rm -rf "${WORK:?}"' EXIT
+fetch_verified "$URL" "$SHA256" "$WORK/cua-spacesd.tar.gz"
+tar -xzf "$WORK/cua-spacesd.tar.gz" -C "$WORK" cua-spacesd
+sudo install -o root -g root -m 0755 "$WORK/cua-spacesd" /usr/local/bin/cua-spacesd
 sudo ln -sfn cua-spacesd /usr/local/bin/cua-guestd  # older names, one release
 sudo ln -sfn cua-spacesd /usr/local/bin/cua-env-driver
 
@@ -191,7 +223,11 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now cua-spacesd
 
 echo "cua-spacesd setup complete"
-""".replace("__VERSION__", SPACESD_VERSION).replace("__PORT__", str(SPACESD_PORT))
+""".replace("__VERSION__", SPACESD_VERSION)
+    .replace("__PORT__", str(SPACESD_PORT))
+    .replace("__SHA256_X86_64__", SPACESD_SHA256["x86_64-unknown-linux-gnu"])
+    .replace("__SHA256_AARCH64__", SPACESD_SHA256["aarch64-unknown-linux-gnu"])
+)
 
 
 async def ensure_base_image(

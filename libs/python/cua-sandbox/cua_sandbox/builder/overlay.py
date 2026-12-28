@@ -1,7 +1,7 @@
 """QEMU qcow2 overlay (backing file) management.
 
 Provides the 3-layer chain:
-  Layer 0 (base):    windows-11-base-v2        - unattend + cua-spacesd
+  Layer 0 (base):    windows-11-base-v3        - unattend + cua-spacesd
   Layer 1 (user):    windows-11-{key}          - user's .winget_install()/.run() etc
   Layer 2 (session): session-{uuid}.qcow2       - ephemeral sandbox runtime
 """
@@ -186,7 +186,7 @@ def rebase_standalone(disk: Path) -> None:
 
 #: Bump it when the setup of the base changes (``build.SETUP_SPACESD_PS1``). Older
 #: bases keep their own path, because the overlays on them still need them.
-BASE_REVISION = "v2"
+BASE_REVISION = "v3"
 
 
 def base_image_path(os_type: str, version: str) -> Path:

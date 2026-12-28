@@ -55,9 +55,10 @@ This workspace is preconfigured with Swift language support, build tasks, and de
 | Files | `~/.local/share/lume` | `~/.local/share/lume-local` |
 | LaunchAgent | `com.trycua.lume_daemon` | `com.trycua.lume_daemon.local` |
 | Port | 7777 | 7787 |
+| API token | `~/.lume/server.token` | `~/.lume-local/server.token` |
 | Home and VMs | `~/.lume` | `~/.lume-local` |
 | Settings | `~/.config/lume/config.yaml` | `~/.lume-local/config.yaml` |
-| Daemon logs | `/tmp/lume_daemon.log` | `/tmp/lume_daemon.local.log` (or `$LUME_LOCAL_LOG_DIR`) |
+| Daemon logs | `~/Library/Logs/lume/lume_daemon.log` | `/tmp/lume_daemon.local.log` (or `$LUME_LOCAL_LOG_DIR`) |
 | `run --detach` logs | `~/Library/Logs/lume/<vm>.log` | `~/Library/Logs/lume-local/<vm>.log` |
 
 ```bash

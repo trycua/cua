@@ -13,7 +13,7 @@ set -e
 #   port            7777                          7787
 #   home and VMs    ~/.lume                       ~/.lume-local
 #   release channel ~/.lume/release-channel       ~/.lume-local/release-channel
-#   daemon logs     /tmp/lume_daemon.log          /tmp/lume_daemon.local.log
+#   daemon logs     ~/Library/Logs/lume           /tmp/lume_daemon.local.log
 #
 # This script never writes a path in the left column. The released Lume is
 # installed by install.sh, which this script does not call or change.
@@ -440,7 +440,7 @@ EOF
   # Set permissions
   chmod 644 "$PLIST_PATH"
   touch "$LOG_FILE" "$ERROR_LOG_FILE"
-  chmod 644 "$LOG_FILE" "$ERROR_LOG_FILE"
+  chmod 600 "$LOG_FILE" "$ERROR_LOG_FILE"
 
   # Load the LaunchAgent
   echo "Loading LaunchAgent..."

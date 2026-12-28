@@ -22,8 +22,12 @@ struct LumeChannelTests {
         #expect(c.lumeAPI == "http://127.0.0.1:7777")
         #expect(c.lumeDir(userHome: fakeHome).path == "/Users/dev/.lume")
         #expect(c.lumeDaemonLabel == "com.trycua.lume_daemon")
-        #expect(c.lumeDaemonLogPath(environment: [:]) == "/tmp/lume_daemon.log")
-        #expect(c.lumeDaemonErrorLogPath(environment: [:]) == "/tmp/lume_daemon.error.log")
+        #expect(
+                c.lumeDaemonLogPath(environment: [:], userHome: fakeHome)
+                    == fakeHome.path + "/Library/Logs/lume/lume_daemon.log")
+        #expect(
+                c.lumeDaemonErrorLogPath(environment: [:], userHome: fakeHome)
+                    == fakeHome.path + "/Library/Logs/lume/lume_daemon.error.log")
         #expect(c.lumeLogDir(userHome: fakeHome).path == "/Users/dev/Library/Logs/lume")
         #expect(c.supportsSelfUpdate)
     }
@@ -49,8 +53,8 @@ struct LumeChannelTests {
                 c.lumeBinName,
                 c.lumeDir(userHome: fakeHome).path,
                 c.lumeDaemonLabel,
-                c.lumeDaemonLogPath(environment: [:]),
-                c.lumeDaemonErrorLogPath(environment: [:]),
+                c.lumeDaemonLogPath(environment: [:], userHome: fakeHome),
+                c.lumeDaemonErrorLogPath(environment: [:], userHome: fakeHome),
                 c.lumeLogDir(userHome: fakeHome).path,
                 String(c.lumePort),
                 LumeLayout.resolve(channel: c, environment: [:], userHome: fakeHome)
@@ -264,10 +268,10 @@ struct LumeChannelTests {
             if let value { e["LUME_LOCAL_LOG_DIR"] = value }
             #expect(LumeChannel.local.lumeDaemonLogDir(environment: e) == "/tmp")
         }
-        // Stable's logs do not move.
-        #expect(LumeChannel.stable.lumeDaemonLogDir(environment: env) == "/tmp")
-        #expect(LumeChannel.stable.lumeDaemonLogPath(environment: env) == "/tmp/lume_daemon.log")
-        #expect(LumeChannel.stable.lumeDaemonErrorLogPath(environment: env) == "/tmp/lume_daemon.error.log")
+        // Stable's logs do not move, and stay out of the shared /tmp.
+        #expect(
+            LumeChannel.stable.lumeDaemonLogDir(environment: env, userHome: fakeHome)
+                == fakeHome.path + "/Library/Logs/lume")
     }
 
     @Test("The logs readers (API and CLI) follow a custom Local log directory")

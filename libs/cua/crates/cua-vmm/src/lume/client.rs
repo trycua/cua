@@ -5,8 +5,11 @@
 
 use std::time::Duration;
 
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use cua_home::channel::CuaChannel;
 
 use crate::error::{Result, VmmError};
 
@@ -227,15 +230,59 @@ pub struct LumeClient {
     /// Shared by every clone, so moving to another `lume serve`
     /// ([`Self::set_base`]) moves them all.
     base: std::sync::Arc<std::sync::RwLock<String>>,
+    /// Where the server's API token may be ([`token_dirs`]).
+    token_dirs: Vec<std::path::PathBuf>,
+}
+
+/// Overrides the token file of a `lume serve` this process cannot read.
+pub const API_TOKEN_VAR: &str = "LUME_API_TOKEN";
+/// The file `lume serve` keeps its API token in, inside the Lume home
+/// (`ServerAuth.swift`).
+const TOKEN_FILE: &str = "server.token";
+
+/// The API token to send to the `lume serve` at `base`: `given`
+/// ([`API_TOKEN_VAR`]), else the first token file in `dirs`. The files hold
+/// this Mac's token, so they are used for loopback addresses only.
+fn api_token(base: &str, given: Option<&str>, dirs: &[std::path::PathBuf]) -> Option<String> {
+    if let Some(token) = given.map(str::trim).filter(|t| !t.is_empty()) {
+        return Some(token.to_string());
+    }
+    let url = reqwest::Url::parse(base).ok()?;
+    if !matches!(url.host_str()?, "localhost" | "127.0.0.1" | "[::1]") {
+        return None;
+    }
+    dirs.iter().find_map(|dir| {
+        let token = std::fs::read_to_string(dir.join(TOKEN_FILE)).ok()?;
+        let token = token.trim();
+        (!token.is_empty()).then(|| token.to_string())
+    })
+}
+
+/// Where `channel`'s `lume serve` may keep its token: `$LUME_HOME`, else the
+/// channel's own Lume directory.
+fn token_dirs(channel: CuaChannel) -> Vec<std::path::PathBuf> {
+    let own = crate::storage::default_lume_dir(channel, &crate::host::home_dir(), None);
+    crate::storage::lume_home_env()
+        .map(|h| crate::storage::expand_home(&h, &crate::host::home_dir()))
+        .into_iter()
+        .chain([own])
+        .collect()
 }
 
 impl LumeClient {
+    /// A client for this process's channel.
     pub fn new(base: impl Into<String>) -> Self {
+        Self::for_channel(base, CuaChannel::current())
+    }
+
+    /// A client that sends the API token of `channel`'s Lume.
+    pub fn for_channel(base: impl Into<String>, channel: CuaChannel) -> Self {
         Self {
             http: shared_http(),
             base: std::sync::Arc::new(std::sync::RwLock::new(
                 base.into().trim_end_matches('/').to_string(),
             )),
+            token_dirs: token_dirs(channel),
         }
     }
 
@@ -252,6 +299,17 @@ impl LumeClient {
 
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base(), path)
+    }
+
+    /// A request to `path` carrying the API token. The token is read each
+    /// time: a `lume serve` started since may just have created it.
+    fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        let request = self.http.request(method, self.url(path));
+        let given = std::env::var(API_TOKEN_VAR).ok();
+        match api_token(&self.base(), given.as_deref(), &self.token_dirs) {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
     }
 
     async fn check(resp: reqwest::Response) -> Result<reqwest::Response> {
@@ -312,8 +370,7 @@ impl LumeClient {
 
     /// Whether the server answers at all.
     pub async fn reachable(&self) -> bool {
-        self.http
-            .get(self.url("/lume/host/status"))
+        self.request(Method::GET, "/lume/host/status")
             .timeout(Duration::from_secs(3))
             .send()
             .await
@@ -324,8 +381,7 @@ impl LumeClient {
     /// means something ([`super::builtin::reported_version`]).
     pub async fn reported_version(&self) -> Option<String> {
         let status: Value = self
-            .http
-            .get(self.url("/lume/host/status"))
+            .request(Method::GET, "/lume/host/status")
             .timeout(Duration::from_secs(3))
             .send()
             .await
@@ -339,8 +395,7 @@ impl LumeClient {
     /// `GET /lume/host/status`.
     pub async fn host_status(&self) -> Result<Value> {
         let r = self
-            .http
-            .get(self.url("/lume/host/status"))
+            .request(Method::GET, "/lume/host/status")
             .send()
             .await
             .map_err(|e| self.net_err(e))?;
@@ -353,8 +408,7 @@ impl LumeClient {
 
     pub async fn list(&self) -> Result<Vec<VmDetails>> {
         let r = self
-            .http
-            .get(self.url("/lume/vms"))
+            .request(Method::GET, "/lume/vms")
             .send()
             .await
             .map_err(|e| self.net_err(e))?;
@@ -374,8 +428,7 @@ impl LumeClient {
     /// `GET /lume/vms/:name`; `Ok(None)` when it does not exist.
     pub async fn get(&self, name: &str) -> Result<Option<VmDetails>> {
         let r = self
-            .http
-            .get(self.url(&format!("/lume/vms/{name}")))
+            .request(Method::GET, &format!("/lume/vms/{name}"))
             .send()
             .await
             .map_err(|e| self.net_err(e))?;
@@ -388,8 +441,7 @@ impl LumeClient {
 
     pub async fn create(&self, req: &CreateVm) -> Result<()> {
         let r = self
-            .http
-            .post(self.url("/lume/vms"))
+            .request(Method::POST, "/lume/vms")
             .json(req)
             .send()
             .await
@@ -399,8 +451,7 @@ impl LumeClient {
 
     pub async fn clone_vm(&self, name: &str, new_name: &str) -> Result<()> {
         let r = self
-            .http
-            .post(self.url("/lume/vms/clone"))
+            .request(Method::POST, "/lume/vms/clone")
             .json(&json!({ "name": name, "newName": new_name }))
             .timeout(Duration::from_secs(600))
             .send()
@@ -415,8 +466,7 @@ impl LumeClient {
     /// first run resumes the saved guest. Needs a Lume with saved states ([`Self::suspend`]).
     pub async fn clone_vm_with_state(&self, name: &str, new_name: &str) -> Result<()> {
         let r = self
-            .http
-            .post(self.url("/lume/vms/clone"))
+            .request(Method::POST, "/lume/vms/clone")
             .json(&json!({ "name": name, "newName": new_name, "withSavedState": true }))
             .timeout(Duration::from_secs(600))
             .send()
@@ -430,8 +480,7 @@ impl LumeClient {
     /// [`VmmError::Unsupported`].
     pub async fn rename(&self, name: &str, new_name: &str) -> Result<()> {
         let r = self
-            .http
-            .post(self.url(&format!("/lume/vms/{name}/rename")))
+            .request(Method::POST, &format!("/lume/vms/{name}/rename"))
             .json(&json!({ "newName": new_name }))
             .timeout(Duration::from_secs(60))
             .send()
@@ -456,8 +505,7 @@ impl LumeClient {
     /// A Lume without saved states answers [`VmmError::Unsupported`].
     pub async fn suspend(&self, name: &str) -> Result<()> {
         let r = self
-            .http
-            .post(self.url(&format!("/lume/vms/{name}/suspend")))
+            .request(Method::POST, &format!("/lume/vms/{name}/suspend"))
             .json(&json!({}))
             .timeout(Duration::from_secs(600))
             .send()
@@ -482,8 +530,7 @@ impl LumeClient {
     /// minutes, hence the long timeout.
     pub async fn set(&self, name: &str, req: &SetVm) -> Result<()> {
         let r = self
-            .http
-            .patch(self.url(&format!("/lume/vms/{name}")))
+            .request(Method::PATCH, &format!("/lume/vms/{name}"))
             .json(req)
             .timeout(Duration::from_secs(1800))
             .send()
@@ -494,8 +541,7 @@ impl LumeClient {
 
     pub async fn run(&self, name: &str, req: &RunVm) -> Result<()> {
         let r = self
-            .http
-            .post(self.url(&format!("/lume/vms/{name}/run")))
+            .request(Method::POST, &format!("/lume/vms/{name}/run"))
             .json(req)
             .timeout(Duration::from_secs(120))
             .send()
@@ -545,8 +591,7 @@ impl LumeClient {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
             match self
-                .http
-                .post(self.url(&format!("/lume/vms/{name}/stop")))
+                .request(Method::POST, &format!("/lume/vms/{name}/stop"))
                 .json(&json!({}))
                 .timeout(timeout)
                 .send()
@@ -570,8 +615,7 @@ impl LumeClient {
 
     pub async fn delete(&self, name: &str) -> Result<()> {
         let r = self
-            .http
-            .delete(self.url(&format!("/lume/vms/{name}")))
+            .request(Method::DELETE, &format!("/lume/vms/{name}"))
             .timeout(Duration::from_secs(120))
             .send()
             .await
@@ -584,8 +628,7 @@ impl LumeClient {
     /// `GET /lume/config/locations` → `(name, path)` with `~` expanded.
     pub async fn locations(&self) -> Result<Vec<(String, std::path::PathBuf)>> {
         let r = self
-            .http
-            .get(self.url("/lume/config/locations"))
+            .request(Method::GET, "/lume/config/locations")
             .send()
             .await
             .map_err(|e| self.net_err(e))?;
@@ -629,8 +672,7 @@ impl LumeClient {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             match self
-                .http
-                .post(self.url("/lume/pull/start"))
+                .request(Method::POST, "/lume/pull/start")
                 .json(&body)
                 .send()
                 .await
@@ -662,8 +704,7 @@ impl LumeClient {
             None => {}
         }
         let r = self
-            .http
-            .post(self.url("/lume/pull"))
+            .request(Method::POST, "/lume/pull")
             .json(&body)
             .timeout(timeout)
             .send()
@@ -792,8 +833,7 @@ impl LumeClient {
     /// later pull resumes. `Ok(false)` when nothing was pulling.
     pub async fn cancel_pull(&self, name: &str) -> Result<bool> {
         let r = self
-            .http
-            .post(self.url("/lume/pull/cancel"))
+            .request(Method::POST, "/lume/pull/cancel")
             .json(&json!({ "name": name }))
             .timeout(Duration::from_secs(60))
             .send()
@@ -1168,6 +1208,61 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(matches!(err, VmmError::Refused(_)), "{err}");
         assert!(!err.to_string().contains("Try again"), "{err}");
+    }
+
+    #[test]
+    fn the_api_token_comes_from_the_variable_then_the_lume_home() {
+        let d = tempfile::tempdir().unwrap();
+        let (moved, own) = (d.path().join("moved"), d.path().join("own"));
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let dirs = [moved.clone(), own.clone()];
+        let local = "http://127.0.0.1:7777";
+        assert_eq!(api_token(local, None, &dirs), None);
+        std::fs::write(own.join(TOKEN_FILE), "own-token\n").unwrap();
+        assert_eq!(api_token(local, None, &dirs).as_deref(), Some("own-token"));
+        std::fs::write(moved.join(TOKEN_FILE), "moved-token").unwrap();
+        for base in [local, "http://localhost:7787", "http://[::1]:7777"] {
+            assert_eq!(api_token(base, None, &dirs).as_deref(), Some("moved-token"));
+        }
+        assert_eq!(
+            api_token(local, Some(" given "), &dirs).as_deref(),
+            Some("given")
+        );
+        assert_eq!(
+            api_token(local, Some(" "), &dirs).as_deref(),
+            Some("moved-token")
+        );
+        // This Mac's token never goes to another host; a given one does.
+        for base in [
+            "http://mac.example:7777",
+            "http://127.0.0.1.example",
+            "nope",
+        ] {
+            assert_eq!(api_token(base, None, &dirs), None, "{base}");
+            assert_eq!(
+                api_token(base, Some("given"), &dirs).as_deref(),
+                Some("given")
+            );
+        }
+    }
+
+    #[test]
+    fn requests_carry_the_token_and_json() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(TOKEN_FILE), "file-token\n").unwrap();
+        let mut client = LumeClient::for_channel("http://127.0.0.1:7777/", CuaChannel::Local);
+        client.token_dirs = vec![dir.path().to_path_buf()];
+        let sent = client
+            .request(Method::POST, "/lume/vms/clone")
+            .json(&json!({}))
+            .build()
+            .unwrap();
+        assert_eq!(sent.url().as_str(), "http://127.0.0.1:7777/lume/vms/clone");
+        assert_eq!(sent.headers()["authorization"], "Bearer file-token");
+        assert_eq!(sent.headers()["content-type"], "application/json");
+        let read = client.request(Method::GET, "/lume/vms").build().unwrap();
+        assert_eq!(read.headers()["authorization"], "Bearer file-token");
     }
 
     #[test]

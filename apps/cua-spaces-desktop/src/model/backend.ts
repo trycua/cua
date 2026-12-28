@@ -5,6 +5,9 @@
 // app's SpacesBackend.swift). Every decision about what they mean (names,
 // status, grouping, what is allowed) is the app core's; this only moves
 // data. Bounded where the app waits on it.
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import type { Native } from "../native/load";
 import type {
   AppCreateSpaceArgs,
@@ -495,6 +498,28 @@ export function runningMacosVms(vms: unknown): number | null {
   }).length;
 }
 
+/**
+ * The headers `lume serve` at `base` requires: its API token, from
+ * `$LUME_API_TOKEN`, else `server.token` in the Lume home. The file holds this
+ * Mac's token, so it goes to loopback addresses only.
+ */
+export function lumeAuthHeaders(base: string, env: NodeJS.ProcessEnv, home: string = homedir()): Record<string, string> {
+  const bearer = (token: string) => ({ Authorization: `Bearer ${token}` });
+  const given = env.LUME_API_TOKEN?.trim();
+  if (given) return bearer(given);
+  if (!URL.canParse(base) || !["localhost", "127.0.0.1", "[::1]"].includes(new URL(base).hostname)) return {};
+  for (const dir of [env.LUME_HOME?.trim(), join(home, ".lume")]) {
+    if (!dir) continue;
+    try {
+      const token = readFileSync(join(dir, "server.token"), "utf8").trim();
+      if (token) return bearer(token);
+    } catch {
+      // No token there: a Lume that has not started yet, or an older one.
+    }
+  }
+  return {};
+}
+
 /** The live backend: the cua SDK in this process, on this app's daemon when it runs, else embedded. */
 export class LiveSpacesBackend implements SpacesBackend {
   private readonly hostnames = new Map<string, string>();
@@ -905,7 +930,10 @@ export class LiveSpacesBackend implements SpacesBackend {
     if (process.platform !== "darwin") return null;
     const base = (this.env.LUME_API ?? "http://127.0.0.1:7777").replace(/\/+$/, "");
     const answer = await bounded(PROBE_SECONDS, async () => {
-      const r = await this.fetchImpl(`${base}/lume/vms`, { signal: AbortSignal.timeout(PROBE_SECONDS * 1000) });
+      const r = await this.fetchImpl(`${base}/lume/vms`, {
+        headers: lumeAuthHeaders(base, this.env),
+        signal: AbortSignal.timeout(PROBE_SECONDS * 1000),
+      });
       return r.ok ? ((await r.json()) as unknown) : null;
     });
     return runningMacosVms(answer);

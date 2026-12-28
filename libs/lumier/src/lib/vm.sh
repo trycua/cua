@@ -3,6 +3,23 @@
 # Initialize global flags
 export PULL_IN_PROGRESS=0
 
+# curl for the Lume API. The server accepts loopback Host names only, and
+# requires its API token: LUME_API_TOKEN, or the host's server.token mounted
+# at LUME_API_TOKEN_FILE.
+lume_curl() {
+    local token="${LUME_API_TOKEN:-}"
+    local token_file="${LUME_API_TOKEN_FILE:-/run/lume/server.token}"
+    if [ -z "$token" ] && [ -r "$token_file" ]; then
+        token=$(tr -d '[:space:]' < "$token_file")
+    fi
+    if [ -z "$token" ]; then
+        echo "Warning: no Lume API token. Mount ~/.lume/server.token at $token_file or set LUME_API_TOKEN." >&2
+    fi
+    # Passed as a config file, so the token is not in the process arguments.
+    curl -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
+      -H "Host: localhost:${LUME_API_PORT:-7777}" "$@"
+}
+
 start_vm() {
     # Determine storage path for VM
     STORAGE_PATH="$HOST_STORAGE_PATH"
@@ -151,7 +168,7 @@ lume_get() {
     fi
     
     # Make the API call
-    local response=$(curl --connect-timeout 6000 \
+    local response=$(lume_curl --connect-timeout 6000 \
       --max-time 5000 \
       -s \
       "$api_url")
@@ -192,7 +209,7 @@ lume_set() {
     fi
     
     # Store response to conditionally show based on debug mode
-    local response=$(curl --connect-timeout 6000 \
+    local response=$(lume_curl --connect-timeout 6000 \
       --max-time 5000 \
       -s \
       -X PATCH \
@@ -269,7 +286,7 @@ lume_stop() {
     local response
     if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
         # Show output in debug mode
-        response=$(curl --connect-timeout 6000 \
+        response=$(lume_curl --connect-timeout 6000 \
           --max-time 5000 \
           -X POST \
           -H "Content-Type: application/json" \
@@ -278,7 +295,7 @@ lume_stop() {
         echo "$response"
     else
         # Run silently in normal mode
-        response=$(curl --connect-timeout 6000 \
+        response=$(lume_curl --connect-timeout 6000 \
           --max-time 5000 \
           -s \
           -X POST \
@@ -316,7 +333,7 @@ lume_pull() {
     local response
     if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
         # Show full response in debug mode - no timeout limits
-        response=$(curl \
+        response=$(lume_curl \
           -X POST \
           -H "Content-Type: application/json" \
           -d "{
@@ -330,7 +347,7 @@ lume_pull() {
         echo "$response"
     else
         # Run silently in normal mode - no timeout limits
-        response=$(curl \
+        response=$(lume_curl \
           -s \
           -X POST \
           -H "Content-Type: application/json" \
@@ -406,7 +423,7 @@ lume_run() {
     local response
     if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
         # Show response in debug mode
-        response=$(curl --connect-timeout 6000 \
+        response=$(lume_curl --connect-timeout 6000 \
           --max-time 5000 \
           -X POST \
           -H 'Content-Type: application/json' \
@@ -415,7 +432,7 @@ lume_run() {
         echo "$response"
     else
         # Run silently in normal mode
-        response=$(curl --connect-timeout 6000 \
+        response=$(lume_curl --connect-timeout 6000 \
           --max-time 5000 \
           -s \
           -X POST \
@@ -449,14 +466,14 @@ lume_delete() {
     local response
     if [[ "${LUMIER_DEBUG:-0}" == "1" ]]; then
         # Show output in debug mode
-        response=$(curl --connect-timeout 6000 \
+        response=$(lume_curl --connect-timeout 6000 \
           --max-time 5000 \
           -X DELETE \
           "$api_url")
         echo "$response"
     else
         # Run silently in normal mode
-        response=$(curl --connect-timeout 6000 \
+        response=$(lume_curl --connect-timeout 6000 \
           --max-time 5000 \
           -s \
           -X DELETE \

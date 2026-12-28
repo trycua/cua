@@ -46,7 +46,7 @@ private final class HTTPChannelHandler: ChannelInboundHandler, @unchecked Sendab
                 bodyBuffer.readableBytes > 0 ? Data(bodyBuffer.readableBytesView) : nil
             var headers: [String: String] = [:]
             for (name, value) in head.headers {
-                headers[name.description] = value
+                headers[name] = headers[name].map { "\($0), \(value)" } ?? value
             }
             let request = HTTPRequest(
                 method: head.method.rawValue,
@@ -54,14 +54,6 @@ private final class HTTPChannelHandler: ChannelInboundHandler, @unchecked Sendab
                 headers: headers,
                 body: bodyData
             )
-            Logger.info(
-                "Received request",
-                metadata: [
-                    "method": request.method,
-                    "path": request.path,
-                    "body": String(data: bodyData ?? Data(), encoding: .utf8) ?? "",
-                ])
-
             // Bridge to Swift concurrency via an EventLoopPromise so that
             // ChannelHandlerContext (non-Sendable) is only ever accessed on
             // the event loop — never sent across actor boundaries.
@@ -96,13 +88,6 @@ private final class HTTPChannelHandler: ChannelInboundHandler, @unchecked Sendab
         }
         let status = HTTPResponseStatus(statusCode: response.statusCode.rawValue)
         let head = HTTPResponseHead(version: .http1_1, status: status, headers: nioHeaders)
-
-        Logger.info(
-            "Sending response",
-            metadata: [
-                "statusCode": "\(response.statusCode.rawValue)",
-                "body": String(data: response.body ?? Data(), encoding: .utf8) ?? "",
-            ])
 
         context.eventLoop.execute {
             context.write(NIOAny(HTTPServerResponsePart.head(head)), promise: nil)
@@ -168,6 +153,7 @@ final class Server: @unchecked Sendable {
     private let portNumber: UInt16
     private let controller: LumeController
     let telemetryClient: TelemetryClient
+    private let requestGuard: RequestGuard
     private var routes: [Route]
     // _channelLock guards both _serverChannel and _eventLoopGroup, which are
     // written in start() and read in stop() — potentially from different tasks.
@@ -188,11 +174,13 @@ final class Server: @unchecked Sendable {
 
     init(
         port: UInt16 = LumeChannel.current.lumePort,
+        apiToken: String,
         telemetryClient: TelemetryClient = .shared
     ) {
         self.portNumber = port
         self.controller = LumeController()
         self.telemetryClient = telemetryClient
+        self.requestGuard = RequestGuard(token: apiToken)
         self.routes = []
         self.setupRoutes()
     }
@@ -545,15 +533,36 @@ final class Server: @unchecked Sendable {
         }
     }
 
-    func handleRequest(_ request: HTTPRequest) async throws -> HTTPResponse {
-        Logger.info(
-            "Parsed request",
-            metadata: [
-                "method": request.method,
-                "path": request.path,
-                "body": String(data: request.body ?? Data(), encoding: .utf8) ?? "",
-            ])
+    /// What the log says about a request. Bodies and headers are never logged:
+    /// they carry the API token and VNC and registry passwords.
+    static func logMetadata(for request: HTTPRequest) -> Logger.Metadata {
+        [
+            "method": request.method,
+            "path": String(request.path.prefix { $0 != "?" }),
+            "bodyBytes": "\(request.body?.count ?? 0)",
+        ]
+    }
 
+    static func logMetadata(for response: HTTPResponse) -> Logger.Metadata {
+        [
+            "statusCode": "\(response.statusCode.rawValue)",
+            "bodyBytes": "\(response.body?.count ?? 0)",
+        ]
+    }
+
+    /// The one way into the routes: every request passes the guard first.
+    func handleRequest(_ request: HTTPRequest) async throws -> HTTPResponse {
+        Logger.info("Received request", metadata: Self.logMetadata(for: request))
+        if let refusal = requestGuard.rejection(for: request) {
+            Logger.warning("Refused request", metadata: Self.logMetadata(for: refusal))
+            return refusal
+        }
+        let response = try await dispatch(request)
+        Logger.info("Sending response", metadata: Self.logMetadata(for: response))
+        return response
+    }
+
+    private func dispatch(_ request: HTTPRequest) async throws -> HTTPResponse {
         guard let route = routes.first(where: { $0.matches(request) }) else {
             return HTTPResponse(statusCode: .notFound, body: "Not found")
         }
@@ -608,13 +617,6 @@ final class Server: @unchecked Sendable {
             }
             throw error
         }
-
-        Logger.info(
-            "Sending response",
-            metadata: [
-                "statusCode": "\(response.statusCode.rawValue)",
-                "body": String(data: response.body ?? Data(), encoding: .utf8) ?? "",
-            ])
 
         return response
     }

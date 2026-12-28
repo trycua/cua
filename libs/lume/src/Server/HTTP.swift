@@ -19,6 +19,13 @@ struct HTTPRequest {
         self.body = body
     }
 
+    /// The value of header `name`, matched without case. Repeated headers are
+    /// joined with ", ", so a second value is never silently dropped.
+    func header(_ name: String) -> String? {
+        let values = headers.filter { $0.key.caseInsensitiveCompare(name) == .orderedSame }.values
+        return values.isEmpty ? nil : values.joined(separator: ", ")
+    }
+
     init?(data: Data) {
         guard let requestString = String(data: data, encoding: .utf8) else { return nil }
         let components = requestString.components(separatedBy: "\r\n\r\n")
@@ -59,8 +66,11 @@ struct HTTPResponse {
         case ok = 200
         case accepted = 202
         case badRequest = 400
+        case unauthorized = 401
+        case forbidden = 403
         case conflict = 409
         case notFound = 404
+        case unsupportedMediaType = 415
         case internalServerError = 500
         
         var description: String {
@@ -68,8 +78,11 @@ struct HTTPResponse {
             case .ok: return "OK"
             case .accepted: return "Accepted"
             case .badRequest: return "Bad Request"
+            case .unauthorized: return "Unauthorized"
+            case .forbidden: return "Forbidden"
             case .conflict: return "Conflict"
             case .notFound: return "Not Found"
+            case .unsupportedMediaType: return "Unsupported Media Type"
             case .internalServerError: return "Internal Server Error"
             }
         }

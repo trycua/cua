@@ -485,6 +485,18 @@ cleanup_deprecated_auto_updater() {
   fi
 }
 
+# Create the daemon's logs readable by this user only, and remove the ones
+# earlier versions wrote to /tmp: those were world-readable and could hold
+# request bodies and VNC passwords.
+prepare_daemon_logs() {
+  mkdir -p "$LOG_DIR"
+  chmod 700 "$LOG_DIR"
+  touch "$LOG_DIR/lume_daemon.log" "$LOG_DIR/lume_daemon.error.log"
+  chmod 600 "$LOG_DIR/lume_daemon.log" "$LOG_DIR/lume_daemon.error.log"
+  rm -f /tmp/lume_daemon.log 2>/dev/null || true
+  rm -f /tmp/lume_daemon.error.log 2>/dev/null || true
+}
+
 # Load the Lume daemon LaunchAgent into this user's GUI session, and fail
 # unless launchd has it. `launchctl load` targets the caller's own session,
 # which over SSH is not the GUI one: launchd refuses it, yet `load` exits 0.
@@ -556,6 +568,8 @@ main() {
     LUME_BIN="$INSTALL_DIR/lume"
     WRAPPER_SCRIPT="$INSTALL_DIR/lume-daemon"
     UPDATER_SCRIPT="$INSTALL_DIR/lume-update"
+    # Where `lume logs` reads them (LumeChannel.swift).
+    LOG_DIR="$HOME/Library/Logs/lume"
 
     echo ""
     echo "Setting up LaunchAgent to run lume daemon on login..."
@@ -604,9 +618,9 @@ main() {
         <string>$HOME</string>
     </dict>
     <key>StandardOutPath</key>
-    <string>/tmp/lume_daemon.log</string>
+    <string>$LOG_DIR/lume_daemon.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/lume_daemon.error.log</string>
+    <string>$LOG_DIR/lume_daemon.error.log</string>
     <key>ProcessType</key>
     <string>Interactive</string>
     <key>SessionType</key>
@@ -617,8 +631,7 @@ EOF
 
     # Set permissions
     chmod 644 "$PLIST_PATH"
-    touch /tmp/lume_daemon.log /tmp/lume_daemon.error.log
-    chmod 644 /tmp/lume_daemon.log /tmp/lume_daemon.error.log
+    prepare_daemon_logs
 
     # Load the LaunchAgent
     echo "Loading LaunchAgent..."
@@ -626,7 +639,7 @@ EOF
 
     echo "${GREEN}Lume daemon LaunchAgent installed and loaded. It will start automatically on login!${NORMAL}"
     echo "To check status: launchctl print gui/$(id -u)/$SERVICE_NAME"
-    echo "To view logs: tail -f /tmp/lume_daemon.log"
+    echo "To view logs: tail -f \"$LOG_DIR/lume_daemon.log\""
     echo ""
     echo "To remove the lume daemon service, run:"
     echo "  launchctl bootout gui/$(id -u)/$SERVICE_NAME"

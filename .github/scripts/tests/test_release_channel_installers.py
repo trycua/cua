@@ -232,6 +232,33 @@ def test_lume_daemon_is_bootstrapped_into_the_gui_session_and_checked(tmp_path: 
     assert "launchctl unload" not in updater_cleanup
 
 
+def test_lume_daemon_logs_are_private_to_the_user(tmp_path: Path):
+    source = LUME_INSTALLER.read_text()
+    logs = tmp_path / "Library" / "Logs" / "lume"
+    logs.mkdir(parents=True)
+    (logs / "lume_daemon.log").write_text("old\n")
+    (logs / "lume_daemon.log").chmod(0o644)
+    script = f"""
+        set -eu
+        LOG_DIR="{logs}"
+        rm() {{ echo "rm $*"; }}
+        {shell_function(source, "prepare_daemon_logs")}
+        prepare_daemon_logs
+    """
+    result = subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True, check=True)
+    # The world-readable logs of earlier versions go.
+    assert result.stdout.splitlines() == [
+        "rm -f /tmp/lume_daemon.log",
+        "rm -f /tmp/lume_daemon.error.log",
+    ]
+    assert logs.stat().st_mode & 0o777 == 0o700
+    for name in ("lume_daemon.log", "lume_daemon.error.log"):
+        assert (logs / name).stat().st_mode & 0o777 == 0o600
+        assert f"<string>$LOG_DIR/{name}</string>" in source
+    assert 'LOG_DIR="$HOME/Library/Logs/lume"' in source
+    assert "<string>/tmp/" not in source
+
+
 def test_lume_daemon_launchd_refuses_fails_the_install(tmp_path: Path):
     result = run_lume_daemon_loader(tmp_path, refuse=True)
     assert result.returncode == 1

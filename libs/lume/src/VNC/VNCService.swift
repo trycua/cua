@@ -114,11 +114,11 @@ final class DefaultVNCService: VNCService {
                     // Get the local IP address for the URL - prefer IPv4
                     let hostIP = try getLocalIPAddress() ?? "127.0.0.1"
                     let url = "vnc://:\(password)@127.0.0.1:\(assignedPort)"  // Use localhost for local connections
-                    let externalUrl = "vnc://:\(password)@\(hostIP):\(assignedPort)"  // External URL for remote connections
 
+                    // Addresses only: the password never reaches the log.
                     Logger.info("VNC server started", metadata: [
-                        "local": url,
-                        "external": externalUrl
+                        "local": "127.0.0.1:\(assignedPort)",
+                        "external": "\(hostIP):\(assignedPort)"
                     ])
 
                     // Save session information with local URL for the client

@@ -1071,12 +1071,14 @@ fn start_request(spec: &LocalStartSpec) -> RuntimeResult<Value> {
             json!(spec.ready_timeout.as_secs()),
         );
         if let Some(c) = &spec.registry_credentials {
+            // `anonymous`: pull with nobody's login, the host's included.
             o.insert(
                 "registry_credentials".into(),
                 json!({
                     "registry": c.registry,
                     "username": c.username,
                     "password": c.password,
+                    "anonymous": c.is_anonymous(),
                 }),
             );
         }
@@ -1584,6 +1586,24 @@ impl LocalRuntime for WithExternal {
         }
     }
 
+    async fn fork_apart(
+        &self,
+        runtime_type: Option<&str>,
+        source: &str,
+        new_name: &str,
+    ) -> RuntimeResult<()> {
+        let external = match runtime_type {
+            Some(t) => self.by_type(t).is_some(),
+            None => self.owner(source).await.is_some(),
+        };
+        // The external runtime protocol knows no trees.
+        match runtime_type {
+            Some(t) if external => self.fork_on(t, source, new_name).await,
+            None if external => self.fork(source, new_name).await,
+            _ => self.inner.fork_apart(runtime_type, source, new_name).await,
+        }
+    }
+
     async fn delete_checkpoint(&self, runtime_type: &str, checkpoint: &str) -> RuntimeResult<()> {
         match self.by_type(runtime_type) {
             Some(rt) => rt.delete(checkpoint).await,
@@ -1922,5 +1942,9 @@ mod tests {
         let v = start_request(&spec).unwrap();
         assert_eq!(v["registry_credentials"]["username"], "u");
         assert_eq!(v["registry_credentials"]["password"], "p");
+        assert_eq!(v["registry_credentials"]["anonymous"], false);
+        spec.registry_credentials = Some(crate::RegistryCredentials::anonymous());
+        let v = start_request(&spec).unwrap();
+        assert_eq!(v["registry_credentials"]["anonymous"], true);
     }
 }

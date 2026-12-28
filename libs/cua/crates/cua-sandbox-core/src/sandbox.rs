@@ -343,6 +343,11 @@ pub struct CreateOptions {
     /// and [`Sandboxes::create_cancellable`] mint one when `None` so rollback
     /// deletes only the instance and state file this attempt created.
     pub create_id: Option<String>,
+    /// A local create that never adopts what is already there: a name that
+    /// is taken is [`crate::RuntimeError::AlreadyExists`], and the create
+    /// always carries its `create_id`, so the runtime refuses an instance
+    /// another create made and a rollback leaves it alone.
+    pub create_new: bool,
 }
 
 impl std::fmt::Debug for CreateOptions {
@@ -388,6 +393,7 @@ impl std::fmt::Debug for CreateOptions {
             .field("forkable", &self.forkable)
             .field("keep_files", &self.keep_files)
             .field("create_id", &self.create_id)
+            .field("create_new", &self.create_new)
             .finish()
     }
 }
@@ -448,6 +454,7 @@ impl CreateOptions {
             forkable: false,
             keep_files: None,
             create_id: None,
+            create_new: false,
         }
     }
 
@@ -471,10 +478,9 @@ impl CreateOptions {
 
     /// The credentials, scoped to `image`'s registry when unscoped.
     fn scoped_credentials(&self) -> Option<RegistryCredentials> {
-        self.registry_credentials.clone().map(|c| match c.registry {
-            Some(_) => c,
-            None => c.for_registry(cua_image::registry_of(strip_backend_prefix(&self.image))),
-        })
+        self.registry_credentials
+            .as_ref()
+            .map(|c| c.bound_to(strip_backend_prefix(&self.image)))
     }
 
     /// The location this create runs on (`None` for direct).
@@ -900,6 +906,14 @@ impl Sandboxes {
         }
         let mut options = self.build_image(options).await?;
         let preexisting = match (&options.provider, options.name.as_deref()) {
+            (ProviderKind::Local, Some(name)) if options.create_new && !name.is_empty() => {
+                if self.local_name_taken(name).await {
+                    return Err(Error::Runtime(crate::RuntimeError::AlreadyExists(
+                        name.to_string(),
+                    )));
+                }
+                false
+            }
             (ProviderKind::Local, Some(name)) if !name.is_empty() => {
                 self.local_name_in_use(name).await
             }
@@ -1186,7 +1200,7 @@ impl Sandboxes {
             _ => false,
         };
         if o.provider == ProviderKind::Local {
-            if fresh {
+            if fresh || o.create_new {
                 if o.create_id.as_deref().is_none_or(str::is_empty) {
                     o.create_id = Some(mint_create_id());
                 }
@@ -1741,6 +1755,21 @@ impl Sandboxes {
         }
         match self.local() {
             Ok(rt) => !matches!(rt.status(name).await, Err(crate::RuntimeError::NotFound(_))),
+            Err(_) => false,
+        }
+    }
+
+    /// Whether something local is known to have `name`: a recorded sandbox,
+    /// or an instance the runtime answers for. Unlike
+    /// [`Sandboxes::local_name_in_use`], an engine that does not answer is
+    /// not proof; a create that relies on this carries a `create_id`, which
+    /// the runtime checks before it starts anything under the name.
+    pub async fn local_name_taken(&self, name: &str) -> bool {
+        if self.inner.state.load(name).is_some() {
+            return true;
+        }
+        match self.local() {
+            Ok(rt) => rt.status(name).await.is_ok(),
             Err(_) => false,
         }
     }

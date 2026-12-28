@@ -2635,10 +2635,13 @@ fn cli_pull_command(
 ) -> Result<(tokio::process::Command, String, bool)> {
     let (args, effective_registry) = pull_args_and_registry(reference, name)?;
     let bound = creds.bound_to(reference);
-    let inject_creds = bound.applies_to(&effective_registry);
+    let anonymous = bound.is_anonymous();
+    let inject_creds = !anonymous && bound.applies_to(&effective_registry);
     let mut cmd = lume.tokio_command();
     cmd.args(&args);
+    // Lume falls back to what its environment carries.
     if inject_creds
+        || anonymous
         || crate::normalize_registry(&effective_registry) != client::DEFAULT_PULL_REGISTRY
     {
         for var in LUME_AUTH_ENV_VARS {
@@ -2660,7 +2663,8 @@ fn cli_pull_command(
 /// credentials from `GITHUB_USERNAME` / `GITHUB_TOKEN` in its environment.
 /// Credentials are injected only when they apply to the effective `--registry`
 /// value passed to `lume pull` (or `ghcr.io` when omitted), and ambient GitHub
-/// registry credentials are scrubbed for any non-`ghcr.io` registry.
+/// registry credentials are scrubbed for any non-`ghcr.io` registry and for
+/// [`RegistryCredentials::anonymous`].
 /// The credentials never go on argv or into a log line or error.
 pub async fn cli_pull(
     lume: &LumeCmd,
@@ -6387,6 +6391,21 @@ mod tests {
         .to_string();
         assert!(err.contains("denied for ***"), "{err}");
         assert!(!err.contains("s3cret"));
+
+        // An anonymous pull carries no login, and its error stays readable.
+        let err = cli_pull(
+            &LumeCmd::plain(&bin),
+            "ghcr.io/me/fail:1",
+            "base",
+            &RegistryCredentials::anonymous(),
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("denied for") && !err.contains("***"), "{err}");
+        let seen = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(seen.lines().skip(1).collect::<Vec<_>>(), vec!["", ""]);
 
         // `localhost:5000` emits `--registry` and receives only matching creds.
         std::fs::remove_file(&out).unwrap();

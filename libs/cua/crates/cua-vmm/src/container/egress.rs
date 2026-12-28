@@ -149,6 +149,20 @@ pub(crate) struct Kept {
     pub drop_labels: Vec<(String, String)>,
 }
 
+impl Kept {
+    /// What a copy of this container starts with: its policy and network
+    /// settings, and its tree unless the copy stands `apart`.
+    fn copied(self, apart: bool) -> Self {
+        Self {
+            policy: self.policy,
+            table: None,
+            network: self.network,
+            tree: self.tree.filter(|_| !apart),
+            drop_labels: vec![],
+        }
+    }
+}
+
 fn dir() -> PathBuf {
     host::cua_home().join("docker").join("egress")
 }
@@ -197,16 +211,16 @@ pub(crate) fn forget(name: &str) {
 /// a fork of a top-level sandbox is a tree of its own, as its Space is.
 pub(crate) fn copy(from: &str, to: &str) -> Result<()> {
     match kept(from) {
-        Some(k) => keep(
-            to,
-            &Kept {
-                policy: k.policy,
-                table: None,
-                network: k.network,
-                tree: k.tree,
-                drop_labels: vec![],
-            },
-        ),
+        Some(k) => keep(to, &k.copied(false)),
+        None => Ok(()),
+    }
+}
+
+/// [`copy`] without the tree: `to` is a tree of its own (a fork for another
+/// account).
+pub(crate) fn copy_apart(from: &str, to: &str) -> Result<()> {
+    match kept(from) {
+        Some(k) => keep(to, &k.copied(true)),
         None => Ok(()),
     }
 }
@@ -260,7 +274,11 @@ pub(crate) fn tree_of_from(name: &str, k: Option<&Kept>) -> String {
     let tree = k
         .and_then(|k| k.tree.clone())
         .unwrap_or_else(|| name.to_string());
-    canonical_tree(&tree, |root| kept(root).and_then(|k| k.tree))
+    canonical_tree(&tree, |root| {
+        // The root names a file: only a real container name is looked up.
+        crate::types::validate_name(root).ok()?;
+        kept(root).and_then(|k| k.tree)
+    })
 }
 
 /// The tree `name` belongs to.
@@ -288,6 +306,26 @@ mod canonical_tree_tests {
         // A home made cold has no kept tree: its tree is its id, as before.
         assert_eq!(canonical_tree("local:cold", kept), "local:cold");
         assert_eq!(canonical_tree("not-a-space-id", kept), "not-a-space-id");
+    }
+
+    #[test]
+    fn a_tree_never_names_a_file_outside_the_kept_records() {
+        crate::host::temp_home();
+        let outside = super::dir().parent().unwrap().join("outside.json");
+        std::fs::create_dir_all(super::dir()).unwrap();
+        let kept = super::Kept {
+            tree: Some("theirs".into()),
+            ..Default::default()
+        };
+        std::fs::write(&outside, serde_json::to_vec(&kept).unwrap()).unwrap();
+        let member = super::Kept {
+            tree: Some("local:../outside".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::tree_of_from("member", Some(&member)),
+            "local:../outside"
+        );
     }
 }
 
@@ -2430,6 +2468,27 @@ mod tests {
         // the ruleset arrive as $1/$2.
         assert!(PROBE.contains(r#"br="$1"; pid="$2""#));
         assert!(APPLY.contains(r#""$1""#));
+    }
+
+    #[test]
+    fn a_fork_apart_leaves_its_sources_tree() {
+        let child = Kept {
+            policy: EgressPolicy::default(),
+            table: Some("t".into()),
+            network: Some(NetworkSettings::default()),
+            tree: Some("local:root".into()),
+            drop_labels: vec![("a".into(), "b".into())],
+        };
+        let same = child.clone().copied(false);
+        assert_eq!(tree_of_from("fork", Some(&same)), "local:root");
+        let apart = child.copied(true);
+        assert_eq!(apart.tree, None);
+        assert_eq!(
+            tree_of_from("fork", Some(&apart)),
+            tree_of_from("fork", None)
+        );
+        assert!(apart.network.is_some(), "the network settings stay");
+        assert!(apart.table.is_none());
     }
 
     #[test]

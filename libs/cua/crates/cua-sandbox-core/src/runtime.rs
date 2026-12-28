@@ -568,6 +568,23 @@ pub trait LocalRuntime: Send + Sync {
         self.fork(source, new_name).await
     }
 
+    /// [`LocalRuntime::fork`] (or [`LocalRuntime::fork_on`] for a checkpoint
+    /// of the engine `runtime_type` names, when given) into a tree of its own,
+    /// whatever tree `source` is in: the fork is another account's. Default:
+    /// the plain fork, for a runtime whose forks never join their source's
+    /// tree.
+    async fn fork_apart(
+        &self,
+        runtime_type: Option<&str>,
+        source: &str,
+        new_name: &str,
+    ) -> RuntimeResult<()> {
+        match runtime_type {
+            Some(t) => self.fork_on(t, source, new_name).await,
+            None => self.fork(source, new_name).await,
+        }
+    }
+
     /// Deletes a checkpoint made on the engine `runtime_type` names.
     async fn delete_checkpoint(&self, runtime_type: &str, checkpoint: &str) -> RuntimeResult<()> {
         let _ = runtime_type;

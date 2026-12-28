@@ -586,6 +586,19 @@ impl RegistryCredentials {
         }
     }
 
+    /// Nobody's credentials: the pull is anonymous, and what this host is
+    /// signed in to (its docker config, credential helpers, `GITHUB_TOKEN`,
+    /// ECR, `CUA_REGISTRY_*`) is never asked. For an image named by someone
+    /// who may not read what the host's owner can.
+    pub fn anonymous() -> Self {
+        Self::new("", "")
+    }
+
+    /// Whether these are [`Self::anonymous`], whatever registry they name.
+    pub fn is_anonymous(&self) -> bool {
+        self.username.is_empty() && self.password.is_empty()
+    }
+
     /// Scopes the credentials to one registry host.
     pub fn for_registry(mut self, registry: impl Into<String>) -> Self {
         self.registry = Some(registry.into());
@@ -599,6 +612,7 @@ impl RegistryCredentials {
     pub fn bound_to(&self, reference: &str) -> Self {
         match &self.registry {
             Some(_) => self.clone(),
+            None if self.is_anonymous() => self.clone(),
             None => self.clone().for_registry(registry_of(reference)),
         }
     }
@@ -606,7 +620,12 @@ impl RegistryCredentials {
     /// Whether these credentials may be sent to `registry` (compared by
     /// [`normalize_registry`]). Unbound credentials and credentials bound to
     /// an empty or malformed host apply to no registry.
+    /// [`Self::anonymous`] applies to every registry: dropping it as not
+    /// applicable would let the host's own logins in.
     pub fn applies_to(&self, registry: &str) -> bool {
+        if self.is_anonymous() {
+            return true;
+        }
         self.registry.as_deref().is_some_and(|r| {
             let bound = normalize_registry(r);
             !bound.is_empty()
@@ -779,7 +798,7 @@ impl StartSpec {
         let creds = self.registry_auth.as_ref()?;
         match &self.image {
             ImageSource::Oci { reference } => Some(creds.bound_to(reference)),
-            _ => creds.registry.is_some().then(|| creds.clone()),
+            _ => (creds.is_anonymous() || creds.registry.is_some()).then(|| creds.clone()),
         }
     }
 

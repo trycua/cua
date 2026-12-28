@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.56](https://github.com/trycua/cua/compare/bench-v0.4.55...bench-v0.4.56) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** verify downloads, keep tokens on their host and protect run state ([#10935](https://github.com/trycua/cua/issues/10935)) ([7f458bc](https://github.com/trycua/cua/commit/7f458bc6b8e678a679dc157c2a207660ab0f504b))
+
 ## [0.4.55](https://github.com/trycua/cua/compare/bench-v0.4.54...bench-v0.4.55) (2026-12-28)
 
 

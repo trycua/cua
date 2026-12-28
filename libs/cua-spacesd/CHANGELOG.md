@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.27.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.3...cua-spacesd-v0.27.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** keep files, processes and media sessions intact when requests are cut off ([#11003](https://github.com/trycua/cua/issues/11003)) ([cf152d8](https://github.com/trycua/cua/commit/cf152d833f7e2f6d4bfa71c260dea7572c5750ea))
+* **cua-volume,cua-share:** harden share lifetimes, key compare, sync and replication ([#10996](https://github.com/trycua/cua/issues/10996)) ([4b25e9d](https://github.com/trycua/cua/commit/4b25e9dc123ecf122762ffe450d678a230b3627f))
+
 ## [0.27.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.2...cua-spacesd-v0.27.3) (2026-12-28)
 
 

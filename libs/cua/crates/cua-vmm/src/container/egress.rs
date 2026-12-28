@@ -1383,6 +1383,7 @@ impl ContainerRuntime {
     async fn set_guest_dns(
         &self,
         name: &str,
+        id: &str,
         i: &bollard::models::ContainerInspectResponse,
         servers: &[IpAddr],
     ) -> Result<()> {
@@ -1402,7 +1403,7 @@ impl ContainerRuntime {
             user: Some("0".into()),
             ..req
         };
-        if let Err(e) = self.exec_handle(name).exec(req).await {
+        if let Err(e) = self.exec_handle(id).exec(req).await {
             tracing::warn!(container = name, error = %e, "could not write the resolv.conf of a container made before Cua mounted one");
         }
         Ok(())
@@ -1684,8 +1685,8 @@ impl ContainerRuntime {
 
     /// Reattaches stopped container `name` when a tree network it was on no longer exists. Best effort: a container that
     /// cannot be repaired here still gets the error its start gives.
-    async fn repair_missing_tree_network(&self, name: &str) {
-        let Ok(Some(i)) = self.inspect(name).await else {
+    async fn repair_missing_tree_network(&self, name: &str, id: &str) {
+        let Ok(Some(i)) = self.inspect(id).await else {
             return;
         };
         if Self::status_from(&i) == crate::Status::Running {
@@ -1702,14 +1703,15 @@ impl ContainerRuntime {
         .await
         .into_iter()
         .any(|gone| gone);
-        if on_missing && let Err(e) = self.reattach_tree_network(name).await {
+        if on_missing && let Err(e) = self.reattach_tree_network(name, id).await {
             tracing::warn!(container = name, error = %e, "could not put a Space back on its tree network");
         }
     }
 
     /// Puts stopped container `name` back on its tree's network after that network was removed under it: makes the
     /// network when missing, clears the container's stale endpoint, and attaches it again with its own MAC and alias.
-    async fn reattach_tree_network(&self, name: &str) -> Result<()> {
+    /// The network is looked up by `name`; the engine is only told the verified container `id`.
+    async fn reattach_tree_network(&self, name: &str, id: &str) -> Result<()> {
         let (cfg, _mac) = self
             .mac_config(name)
             .await?
@@ -1724,7 +1726,7 @@ impl ContainerRuntime {
             .disconnect_network(
                 &net,
                 bollard::models::NetworkDisconnectRequest {
-                    container: name.to_string(),
+                    container: id.to_string(),
                     force: Some(true),
                 },
             )
@@ -1733,7 +1735,7 @@ impl ContainerRuntime {
             .connect_network(
                 &net,
                 bollard::models::NetworkConnectRequest {
-                    container: name.to_string(),
+                    container: id.to_string(),
                     endpoint_config: Some(endpoint),
                 },
             )
@@ -2049,10 +2051,10 @@ impl ContainerRuntime {
         Ok(())
     }
 
-    /// Writes `policy` for container `name` on the engine host (keyed by
+    /// Writes `policy` for container `name` (`id`) on the engine host (keyed by
     /// its MAC; bound to its bridge port as well when it runs) and keeps it.
-    pub(crate) async fn police(&self, name: &str, policy: &EgressPolicy) -> Result<()> {
-        self.police_with(name, policy, None).await.map(|_| ())
+    pub(crate) async fn police(&self, name: &str, id: &str, policy: &EgressPolicy) -> Result<()> {
+        self.police_with(name, id, policy, None).await.map(|_| ())
     }
 
     /// [`Self::police`]; with `known` (what the pass just before it in the
@@ -2063,12 +2065,13 @@ impl ContainerRuntime {
     async fn police_with(
         &self,
         name: &str,
+        id: &str,
         policy: &EgressPolicy,
         known: Option<&HostFacts>,
     ) -> Result<Option<HostFacts>> {
         let legacy = egress::check(crate::BackendKind::Container, policy)?;
         let i = self
-            .inspect(name)
+            .inspect(id)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
         let previous_kept = kept(name);
@@ -2102,7 +2105,7 @@ impl ContainerRuntime {
             && resolv_bind_key(i.host_config.as_ref().and_then(|h| h.binds.as_ref())).is_some();
         if secure() && !written {
             let servers = guest_servers(network.as_ref(), &ctx);
-            self.set_guest_dns(name, &i, &servers).await?;
+            self.set_guest_dns(name, id, &i, &servers).await?;
         }
         let rules = match &network {
             Some(s) => crate::network::compile_mode(s, &ctx, Mode::Secure)?,
@@ -2262,14 +2265,16 @@ impl ContainerRuntime {
         )
     }
 
-    /// Starts container `name` under the policy kept for it: the rules are
+    /// Starts container `name` under the policy kept for it. The policy is
+    /// kept by `name`; every engine call goes to `id`, the container the
+    /// caller verified or created, never to whatever holds the name now. The rules are
     /// written (keyed by its MAC) before it starts and bound to its bridge
     /// port once it runs. A container whose rules cannot be written does
     /// not start, and one whose port cannot be bound is killed.
-    pub(crate) async fn start_policed(&self, name: &str) -> Result<()> {
+    pub(crate) async fn start_policed(&self, name: &str, id: &str) -> Result<()> {
         // A Space stopped while its tree network was removed (#9621) must get one back before anything looks at it.
         if secure() {
-            self.repair_missing_tree_network(name).await;
+            self.repair_missing_tree_network(name, id).await;
         }
         // Under the secure default every container is policed.
         let policy = kept(name)
@@ -2277,10 +2282,10 @@ impl ContainerRuntime {
             .filter(|p| secure() || policy_blocks(p))
             .or_else(|| secure().then(EgressPolicy::default));
         let mut known = match &policy {
-            Some(p) => self.police_with(name, p, None).await?,
+            Some(p) => self.police_with(name, id, p, None).await?,
             None => None,
         };
-        if let Err(e) = self.docker.start_container(name, None).await {
+        if let Err(e) = self.docker.start_container(id, None).await {
             // A Space stopped while its network was removed (#9621): put it back on a network and start it again,
             // rather than leaving it unstartable.
             if !is_missing_network(&e.to_string()) {
@@ -2290,30 +2295,27 @@ impl ContainerRuntime {
                 container = name,
                 "its network is gone; attaching it to a new one"
             );
-            self.reattach_tree_network(name).await?;
+            self.reattach_tree_network(name, id).await?;
             // The network was recreated (possibly keeping the same pinned
             // bridge name with a new MAC), so re-probe on the pass below.
             known = None;
             self.docker
-                .start_container(name, None)
+                .start_container(id, None)
                 .await
                 .map_err(engine_err)?;
         }
         // Bound to its port now that it runs, from what the pass above read
         // of the engine host a moment ago.
         if let Some(p) = &policy
-            && let Err(e) = self.police_with(name, p, known.as_ref()).await
+            && let Err(e) = self.police_with(name, id, p, known.as_ref()).await
         {
             let _ = self
                 .docker
-                .kill_container(
-                    name,
-                    None::<bollard::query_parameters::KillContainerOptions>,
-                )
+                .kill_container(id, None::<bollard::query_parameters::KillContainerOptions>)
                 .await;
             return Err(e);
         }
-        self.fix_gvisor_dns(name).await;
+        self.fix_gvisor_dns(name, id).await;
         Ok(())
     }
 
@@ -2326,10 +2328,10 @@ impl ContainerRuntime {
     /// own resolvers are reachable (the egress rules allow them on port 53),
     /// so the container's resolv.conf is rewritten to name them. Best effort:
     /// a container that keeps the embedded resolver is as it was before.
-    async fn fix_gvisor_dns(&self, name: &str) {
+    async fn fix_gvisor_dns(&self, name: &str, id: &str) {
         let Some(hc) = self
             .docker
-            .inspect_container(name, None)
+            .inspect_container(id, None)
             .await
             .ok()
             .and_then(|i| i.host_config)
@@ -2340,7 +2342,7 @@ impl ContainerRuntime {
         if hc.runtime.as_deref() != Some("runsc") || resolv_bind_key(hc.binds.as_ref()).is_some() {
             return;
         }
-        let Ok(current) = self.exec_capture(name, &["cat", "/etc/resolv.conf"]).await else {
+        let Ok(current) = self.exec_capture(id, &["cat", "/etc/resolv.conf"]).await else {
             return;
         };
         if !uses_embedded_resolver(&current) {
@@ -2367,7 +2369,7 @@ impl ContainerRuntime {
             text.replace('\'', "")
         );
         if let Err(e) = self
-            .exec_capture_as(name, &["sh", "-c", &write], Some("0"))
+            .exec_capture_as(id, &["sh", "-c", &write], Some("0"))
             .await
         {
             tracing::warn!(

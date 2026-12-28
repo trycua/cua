@@ -86,6 +86,7 @@ pub fn install_logins_with(
         return Ok(0);
     }
     let db = profile_dir.join("Login Data");
+    record.guard(&db)?;
     if !db.is_file() {
         // Not a failure of the whole import (the cookies and files still
         // land): the passwords wait for a browser that has run once.
@@ -338,7 +339,7 @@ mod tests {
             b"gh-pw-1234"
         );
         assert!(
-            record.files.contains(&local_state),
+            record.wrote(&local_state),
             "a Local State we made is ledgered"
         );
     }

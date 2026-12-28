@@ -303,6 +303,10 @@ impl crate::Spaces {
             }
             tracing::info!(machine = %machine_id, "listed connected but not answering: removing the stale entry");
         }
+        self.end_instance(&crate::SpaceId::Relay {
+            machine_id: machine_id.to_string(),
+        })
+        .await?;
         #[cfg(feature = "spaces-agents")]
         self.detach_attached_driver(machine_id).await;
         match client

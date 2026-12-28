@@ -628,6 +628,7 @@ impl Persistent {
                 saved_ms: 0,
                 last_error: None,
                 home_offline: false,
+                home_route: None,
                 notified_error: None,
                 sessions: 1,
                 policy: super::Policy {

@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.46.12](https://github.com/trycua/cua/compare/cua-spaces-v0.46.11...cua-spaces-v0.46.12) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-daemon:** isolate child-channel tool calls, pool runs, and cloud placement ([#10754](https://github.com/trycua/cua/issues/10754)) ([8adb10b](https://github.com/trycua/cua/commit/8adb10b0c4b4dbb8154e0875f0c1ea37e634fabb))
+* **cua-sandbox-core:** keep a sandbox's lifetime out of its checkpoints and forks ([#10743](https://github.com/trycua/cua/issues/10743)) ([dfabc57](https://github.com/trycua/cua/commit/dfabc57e3f8f73ba0506dfb31b7b42034a13a82d))
+* **cua-spaces:** validate host download paths cross-platform and harden Volume ACL and VFS name checks ([#10749](https://github.com/trycua/cua/issues/10749)) ([33f5c47](https://github.com/trycua/cua/commit/33f5c47cccfd1134e7100d8ae4569d8bae94e6b7))
+* **cua-vmm:** never remove a golden QEMU disk that a VM is layered on, and refuse foreign /dev/shm directories ([#10744](https://github.com/trycua/cua/issues/10744)) ([4a9df50](https://github.com/trycua/cua/commit/4a9df504ecdb484367d612d4ee0a9972aafa9c92))
+* **cua-vmm:** strip smuggled xattrs file in squashfs and harden init path checks ([#10735](https://github.com/trycua/cua/issues/10735)) ([ec31c93](https://github.com/trycua/cua/commit/ec31c9321b8d369e41a98a285b1b22003025aada))
+
 ## [0.46.11](https://github.com/trycua/cua/compare/cua-spaces-v0.46.10...cua-spaces-v0.46.11) (2026-12-27)
 
 

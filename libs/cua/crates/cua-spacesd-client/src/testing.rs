@@ -292,6 +292,11 @@ impl Proc {
 /// A page of agent runs for a request's `after_run_id`.
 pub type AgentRunsPage = fn(&str) -> pb::ListAgentRunsResponse;
 
+/// What a test answers for a `sh -c` line: exit code, stdout and stderr, or
+/// `None` to leave the line to the mock.
+pub type ScriptHandler =
+    Arc<dyn Fn(&MockState, &str) -> Option<(i32, Vec<u8>, Vec<u8>)> + Send + Sync>;
+
 /// Shared mock state.
 #[derive(Default)]
 pub struct MockState {
@@ -386,6 +391,9 @@ pub struct MockState {
     /// `(text, stdout)`: a process whose arguments contain `text` prints
     /// `stdout` and exits 0, for scripts the mock does not simulate.
     pub canned_output: Mutex<Vec<(String, String)>>,
+    /// Answers a `sh -c LINE` process before the simulated programs do, for
+    /// tests that need a script's real effect ([`ScriptHandler`]).
+    pub script_handler: Mutex<Option<ScriptHandler>>,
 }
 
 #[derive(Clone)]
@@ -800,9 +808,10 @@ impl MockState {
         *self.version.lock().unwrap() = Some(version.to_string());
     }
 
-    /// Report `key` as this mock guest's sealed-delivery public key (S1).
-    pub fn set_machine_seal_public_key(&self, key: [u8; 32]) {
-        *self.machine_seal_public_key.lock().unwrap() = key.to_vec();
+    /// Report `key` as this mock guest's sealed-delivery public key (S1);
+    /// a real one is 32 bytes.
+    pub fn set_machine_seal_public_key(&self, key: impl Into<Vec<u8>>) {
+        *self.machine_seal_public_key.lock().unwrap() = key.into();
     }
 }
 
@@ -1384,6 +1393,8 @@ enum Script {
     Test(String),
     /// `mkdir -p DIR...` (after an optional `umask NNN;`): the folders.
     Mkdir(Vec<String>),
+    /// What the test's [`ScriptHandler`] said.
+    Answered(i32, Vec<u8>, Vec<u8>),
     Unknown(String),
 }
 
@@ -1677,7 +1688,15 @@ impl ProcessService for Svc {
                 .find(|(text, _)| run.args.iter().any(|a| a.contains(text)))
                 .map(|(_, stdout)| Script::Printf(stdout.clone()))
         };
-        let script = canned.unwrap_or_else(|| parse_script(&run, &user));
+        let handler = self.0.script_handler.lock().unwrap().clone();
+        let handled = handler.and_then(|answer| {
+            let line = run.args.iter().find(|a| !a.starts_with('-'))?;
+            let (code, stdout, stderr) = answer(&self.0, line)?;
+            Some(Script::Answered(code, stdout, stderr))
+        });
+        let script = handled
+            .or(canned)
+            .unwrap_or_else(|| parse_script(&run, &user));
         let pid = self.0.next_pid.fetch_add(1, Ordering::Relaxed);
         let (stdin_tx, mut stdin_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
         {
@@ -1772,6 +1791,11 @@ impl ProcessService for Svc {
                             dirs.insert(p.trim_end_matches('/').to_string());
                         }
                         (Some(0), String::new())
+                    }
+                    Script::Answered(code, stdout, stderr) => {
+                        svc.emit(pid, out_kind, stdout);
+                        svc.emit(pid, if pty { 2 } else { 1 }, stderr);
+                        (Some(code), String::new())
                     }
                     Script::Unknown(p) => (None, format!("executable not found: {p}")),
                 }

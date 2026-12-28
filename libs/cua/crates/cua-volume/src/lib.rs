@@ -35,6 +35,7 @@
 //! | [`stream`] | ranged reads of a pinned version with sequential read-ahead |
 //! | [`feed`] | the change feed in the bucket: devices learn each other's changes in seconds |
 //! | [`vfs`] | the drive as a filesystem (inodes, spooled writes, conflict copies) |
+//! | `mountpoint` | mount points taken from a less trusted caller (Linux) |
 //! | `nfs` | the localhost NFSv3 server macOS mounts (feature `nfs`) |
 //! | `fuse` | the FUSE mount on Linux (feature `fuse`) |
 //! | [`service`] | what a runtime runs: storage switching, the mount, sync status, cache stats |
@@ -60,6 +61,9 @@ pub mod fuse;
 pub mod guest;
 pub mod journal;
 pub mod lease;
+// Used on Linux; its path handling is tested on any Unix.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub mod mountpoint;
 #[cfg(feature = "nfs")]
 pub mod nfs;
 pub mod path;

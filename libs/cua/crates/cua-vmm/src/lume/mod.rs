@@ -732,6 +732,45 @@ pub fn lume_bin_for(channel: CuaChannel) -> Option<PathBuf> {
     builtin::resolve_for(channel, builtin::LumeSource::current())
 }
 
+/// Deletes VM `name`, which this cua home made, and forgets its record only
+/// once Lume no longer has the VM: one that outlives its record could never
+/// be deleted again.
+async fn delete_and_forget(client: &LumeClient, name: &str) -> Result<()> {
+    if let Err(e) = client.delete(name).await
+        // The answer may be lost after the VM went.
+        && !matches!(client.get(name).await, Ok(None))
+    {
+        return Err(e);
+    }
+    OwnedVms::default().forget(name);
+    Ok(())
+}
+
+/// Removes the clone `name` that Lume finished after its start was cancelled.
+/// It is recorded first, so a delete that fails leaves a VM Cua can delete.
+async fn undo_clone(
+    client: LumeClient,
+    name: String,
+    root: PathBuf,
+    base: String,
+    create_id: Option<String>,
+) {
+    OwnedVms::default().mark_with_create(
+        &name,
+        OwnedKind::Instance,
+        Some(&base),
+        create_id.as_deref(),
+    );
+    match delete_and_forget(&client, &name).await {
+        Ok(()) => {
+            let _ = std::fs::remove_dir_all(root.join(&name));
+        }
+        Err(e) => {
+            tracing::warn!(vm = %name, error = %e, "could not delete a cancelled clone; it stays recorded")
+        }
+    }
+}
+
 /// Deletes a clone whose create was cut off (dropped) before its first
 /// boot was requested: Lume finishes a clone whose request was dropped, so
 /// the delete waits (bounded) for the VM to appear.
@@ -770,7 +809,9 @@ impl Drop for CloneGuard {
             return;
         }
         let still_owned = |name: &str, create_id: Option<&str>| {
-            create_id.is_none_or(|cid| OwnedVms::default().create_id(name).as_deref() == Some(cid))
+            let owned = OwnedVms::default();
+            owned.owns(name)
+                && create_id.is_none_or(|cid| owned.create_id(name).as_deref() == Some(cid))
         };
         if !still_owned(&self.name, self.create_id.as_deref()) {
             return;
@@ -783,10 +824,12 @@ impl Drop for CloneGuard {
         );
         crate::cleanup::spawn(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-            loop {
+            // Whether Lume no longer has the VM.
+            let gone = loop {
                 if !still_owned(&name, create_id.as_deref()) {
                     return;
                 }
+                let late = tokio::time::Instant::now() >= deadline;
                 match client.get(&name).await {
                     Ok(Some(vm)) if vm.status != "provisioning" => {
                         if !still_owned(&name, create_id.as_deref()) {
@@ -799,23 +842,30 @@ impl Drop for CloneGuard {
                             return;
                         }
                         match client.delete(&name).await {
-                            Ok(()) => tracing::info!(vm = %name, "deleted a cancelled clone"),
+                            Ok(()) => {
+                                tracing::info!(vm = %name, "deleted a cancelled clone");
+                                break true;
+                            }
                             Err(e) => {
-                                tracing::warn!(vm = %name, error = %e, "could not delete a cancelled clone")
+                                tracing::warn!(vm = %name, error = %e, "could not delete a cancelled clone");
+                                // The answer may be lost after the VM went.
+                                break matches!(client.get(&name).await, Ok(None));
                             }
                         }
-                        break;
                     }
-                    _ if tokio::time::Instant::now() >= deadline => break,
+                    Ok(None) if late => break true,
+                    _ if late => break false,
                     _ => tokio::time::sleep(Duration::from_millis(250)).await,
                 }
-            }
+            };
             if !still_owned(&name, create_id.as_deref()) {
                 return;
             }
             crate::netgw::stop(&dir).await;
             let _ = std::fs::remove_dir_all(gateway_run_dir(&dir));
-            if !still_owned(&name, create_id.as_deref()) {
+            // A VM Lume may still have keeps its record and its files, so it
+            // can be deleted later.
+            if !gone || !still_owned(&name, create_id.as_deref()) {
                 return;
             }
             OwnedVms::default().forget(&name);
@@ -1048,6 +1098,66 @@ impl LumeRuntime {
             }
             _ => Ok(()),
         }
+    }
+
+    /// The one check in front of everything that changes a VM by name: Lume
+    /// also holds VMs the user made, and only those this cua home recorded
+    /// ([`OwnedVms`]) are its to boot, stop or delete. Any other is
+    /// [`VmmError::NotFound`], as no Space of this home; one cua keeps state
+    /// for without a record is refused in words instead, so nothing takes
+    /// that state for an orphan's.
+    fn verify_owned_vm(&self, name: &str) -> Result<()> {
+        if OwnedVms::default().owns(name) {
+            return Ok(());
+        }
+        if self
+            .instance_dir(name)
+            .is_some_and(|d| std::fs::symlink_metadata(d).is_ok())
+        {
+            return Err(VmmError::Refused(format!(
+                "Lume has a VM named '{name}', but this Cua home has no record of creating it, \
+                 so Cua leaves it alone; manage it with `lume` directly"
+            )));
+        }
+        tracing::debug!(
+            vm = name,
+            "not a VM this cua home created; leaving it alone"
+        );
+        Err(VmmError::NotFound(name.into()))
+    }
+
+    /// Clones `source` (with its saved state when `with_state`) to `new_name`
+    /// and records the clone as `kind`, made from `made_from`, also when the
+    /// caller stops waiting for it: a VM without a record could never be
+    /// deleted again.
+    async fn clone_recorded(
+        &self,
+        source: &str,
+        new_name: &str,
+        with_state: bool,
+        kind: OwnedKind,
+        made_from: &str,
+    ) -> Result<()> {
+        let client = self.client.clone();
+        let (from, to) = (source.to_string(), new_name.to_string());
+        let record = {
+            let (made_from, to) = (made_from.to_string(), to.clone());
+            move || OwnedVms::default().mark(&to, kind, Some(&made_from))
+        };
+        let late = record.clone();
+        crate::cleanup::complete_or_undo(
+            async move {
+                if with_state {
+                    client.clone_vm_with_state(&from, &to).await
+                } else {
+                    client.clone_vm(&from, &to).await
+                }
+            },
+            move |()| async move { late() },
+        )
+        .await?;
+        record();
+        Ok(())
     }
 
     pub fn with_defaults() -> Self {
@@ -2934,6 +3044,15 @@ impl LumeRuntime {
         {
             return Err(VmmError::AlreadyExists(spec.name.clone()));
         }
+        // The user's own VM is never booted as if it were a Space.
+        if existing.is_some()
+            && let Err(e) = self.verify_owned_vm(&spec.name)
+        {
+            return Err(match (&spec.image, e) {
+                (ImageSource::Existing, e) | (_, e @ VmmError::Refused(_)) => e,
+                _ => VmmError::AlreadyExists(spec.name.clone()),
+            });
+        }
         match &existing {
             // Recorded once Lume has the VM; checked before one is made.
             None => check_settings(&settings)?,
@@ -3025,17 +3144,18 @@ impl LumeRuntime {
                         crate::progress::Phase::Creating,
                     ));
                     let client = self.client.clone();
-                    let undo_client = self.client.clone();
                     let warm_name = warm.clone();
                     let vm_name = spec.name.clone();
-                    let undo_name = spec.name.clone();
-                    let undo_root = self.cfg.root.clone();
+                    let undo = undo_clone(
+                        self.client.clone(),
+                        spec.name.clone(),
+                        self.cfg.root.clone(),
+                        base.clone(),
+                        create_id.clone(),
+                    );
                     crate::cleanup::complete_or_undo(
                         async move { client.clone_vm_with_state(&warm_name, &vm_name).await },
-                        move |()| async move {
-                            let _ = undo_client.delete(&undo_name).await;
-                            let _ = std::fs::remove_dir_all(undo_root.join(&undo_name));
-                        },
+                        move |()| undo,
                     )
                     .await?;
                     *created = true;
@@ -3088,17 +3208,18 @@ impl LumeRuntime {
                 // VM only if `lume serve` actually created it (never an
                 // existing VM when the clone fails due to a name conflict).
                 let client = self.client.clone();
-                let undo_client = self.client.clone();
                 let base_name = base.clone();
                 let vm_name = spec.name.clone();
-                let undo_name = spec.name.clone();
-                let undo_root = self.cfg.root.clone();
+                let undo = undo_clone(
+                    self.client.clone(),
+                    spec.name.clone(),
+                    self.cfg.root.clone(),
+                    base.clone(),
+                    create_id.clone(),
+                );
                 crate::cleanup::complete_or_undo(
                     async move { client.clone_vm(&base_name, &vm_name).await },
-                    move |()| async move {
-                        let _ = undo_client.delete(&undo_name).await;
-                        let _ = std::fs::remove_dir_all(undo_root.join(&undo_name));
-                    },
+                    move |()| undo,
                 )
                 .await?;
                 *created = true;
@@ -3120,8 +3241,8 @@ impl LumeRuntime {
                 // A clone inherits the base's CPU, memory and disk: apply the
                 // requested ones before the first boot.
                 if let Err(e) = self.apply_clone_resources(spec).await {
-                    let _ = self.client.delete(&spec.name).await;
-                    OwnedVms::default().forget(&spec.name);
+                    // One that stays keeps its record: `start` deletes it.
+                    let _ = delete_and_forget(&self.client, &spec.name).await;
                     made.done();
                     return Err(e);
                 }
@@ -3177,19 +3298,32 @@ impl LumeRuntime {
                 // cancellation fails closed instead of removing a directory
                 // that Lume may now own.
                 let owned_dir = new_dir.take();
-                if let Err(e) = self
-                    .client
-                    .create(&CreateVm {
-                        name: spec.name.clone(),
-                        os: "linux".into(),
-                        cpu: spec.cpus,
-                        memory: format!("{}MB", spec.memory_mb),
-                        disk_size: format!("{size_gb}GB"),
-                        display: "1024x768".into(),
-                        ipsw: None,
-                        storage: None,
-                    })
-                    .await
+                let request = CreateVm {
+                    name: spec.name.clone(),
+                    os: "linux".into(),
+                    cpu: spec.cpus,
+                    memory: format!("{}MB", spec.memory_mb),
+                    disk_size: format!("{size_gb}GB"),
+                    display: "1024x768".into(),
+                    ipsw: None,
+                    storage: None,
+                };
+                // Recorded also when this start is cancelled while Lume makes
+                // the VM: without a record it could never be deleted.
+                let client = self.client.clone();
+                let (made_name, made_id) = (spec.name.clone(), create_id.clone());
+                if let Err(e) = crate::cleanup::complete_or_undo(
+                    async move { client.create(&request).await },
+                    move |_| async move {
+                        OwnedVms::default().mark_with_create(
+                            &made_name,
+                            OwnedKind::Instance,
+                            None,
+                            made_id.as_deref(),
+                        );
+                    },
+                )
+                .await
                 {
                     self.remove_new_dir_if_absent(&spec.name, owned_dir).await;
                     return Err(e);
@@ -3385,8 +3519,14 @@ impl LumeRuntime {
         self.ensure_serving().await?;
         let res = match self.client.get(name).await? {
             None => return Err(VmmError::NotFound(name.into())),
-            Some(vm) if vm.status == "stopped" => Ok(()),
-            Some(_) => self.client.stop(name).await,
+            Some(vm) => {
+                self.verify_owned_vm(name)?;
+                if vm.status == "stopped" {
+                    Ok(())
+                } else {
+                    self.client.stop(name).await
+                }
+            }
         };
         if res.is_ok() {
             self.stop_gateway(name).await;
@@ -3514,14 +3654,17 @@ impl LumeRuntime {
         let building = format!("{warm}-new");
         for stale in [building.as_str(), warm] {
             if self.client.get(stale).await?.is_some() {
+                self.verify_owned_vm(stale).map_err(|e| match e {
+                    VmmError::NotFound(name) => VmmError::AlreadyExists(name),
+                    e => e,
+                })?;
                 let _ = self.client.stop_for_delete(stale).await;
-                self.client.delete(stale).await?;
-                OwnedVms::default().forget(stale);
+                delete_and_forget(&self.client, stale).await?;
             }
         }
         let started = std::time::Instant::now();
-        self.client.clone_vm(base, &building).await?;
-        OwnedVms::default().mark(&building, OwnedKind::Base, Some(reference));
+        self.clone_recorded(base, &building, false, OwnedKind::Base, reference)
+            .await?;
         let made = async {
             let mut boot = spec.clone();
             boot.name = building.clone();
@@ -3552,16 +3695,21 @@ impl LumeRuntime {
                 total_ms = started.elapsed().as_millis() as u64,
                 "saved a warm state"
             );
-            self.client.clone_vm_with_state(&building, warm).await
+            self.clone_recorded(&building, warm, true, OwnedKind::Base, reference)
+                .await
         }
         .await;
         let _ = self.client.stop_for_delete(&building).await;
-        let _ = self.client.delete(&building).await;
-        OwnedVms::default().forget(&building);
-        let _ = std::fs::remove_dir_all(self.cfg.root.join(&building));
-        made?;
-        OwnedVms::default().mark(warm, OwnedKind::Base, Some(reference));
-        Ok(())
+        match delete_and_forget(&self.client, &building).await {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(self.cfg.root.join(&building));
+            }
+            // Still recorded: the next preparation deletes it.
+            Err(e) => {
+                tracing::warn!(vm = %building, error = %e, "could not delete a half-made warm VM")
+            }
+        }
+        made
     }
 
     /// Checks boot preconditions (when `check_boot`), starts the VM's network
@@ -3747,10 +3895,9 @@ impl LumeRuntime {
         self.wait_stopped(name, self.cfg.ip_timeout.min(Duration::from_secs(15)))
             .await;
         let saved = started.elapsed();
-        let cloned = self.client.clone_vm_with_state(name, checkpoint).await;
-        if cloned.is_ok() {
-            OwnedVms::default().mark(checkpoint, OwnedKind::Checkpoint, Some(name));
-        }
+        let cloned = self
+            .clone_recorded(name, checkpoint, true, OwnedKind::Checkpoint, name)
+            .await;
         let resumed = self.restart_macos_after_checkpoint(name, true).await;
         if let Err(ref e) = resumed {
             if cloned.is_ok() {
@@ -3837,7 +3984,9 @@ impl Runtime for LumeRuntime {
     async fn stop(&self, name: &str) -> Result<()> {
         let stopped = self.stop_vm(name).await;
         // Its tree stops sending it connections.
-        let _ = crate::tree::leave(&tree_key(name));
+        if stopped.is_ok() {
+            let _ = crate::tree::leave(&tree_key(name));
+        }
         stopped
     }
 
@@ -3855,6 +4004,7 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        self.verify_owned_vm(name)?;
         if vm.status == "running" && self.linux_state(name).is_none() {
             match self.client.suspend(name).await {
                 Err(VmmError::Unsupported { .. }) => {}
@@ -3880,6 +4030,7 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        self.verify_owned_vm(name)?;
         if map_status(&vm.status) == Status::Stopped {
             match self.linux_state(name) {
                 Some((disk, seed)) => {
@@ -3920,6 +4071,7 @@ impl Runtime for LumeRuntime {
             .get(member)
             .await?
             .ok_or_else(|| VmmError::NotFound(member.into()))?;
+        self.verify_owned_vm(member)?;
         if vm.status != "running" {
             return Err(VmmError::invalid(format!(
                 "pool member '{member}' is not running ({})",
@@ -3929,20 +4081,42 @@ impl Runtime for LumeRuntime {
         if self.client.get(new_name).await?.is_some() {
             return Err(VmmError::AlreadyExists(new_name.into()));
         }
-        self.client.rename(member, new_name).await?;
-        let (from, to) = (self.cfg.root.join(member), self.cfg.root.join(new_name));
-        if from.exists() {
-            std::fs::rename(&from, &to)?;
-        }
-        let owned = OwnedVms::default();
-        let source = owned.get(member).and_then(|r| r.source);
-        owned.forget(member);
-        owned.mark_with_create(
-            new_name,
-            OwnedKind::Instance,
-            source.as_deref(),
-            identity.create_id.as_deref(),
-        );
+        // Moves what cua keeps for the VM to its new name, also when the
+        // caller stops waiting for the rename. The record first: a VM without
+        // one could not be deleted.
+        let hand_over = {
+            let (from, to) = (member.to_string(), new_name.to_string());
+            let (root, create_id) = (self.cfg.root.clone(), identity.create_id.clone());
+            move || -> std::io::Result<()> {
+                let owned = OwnedVms::default();
+                let source = owned.get(&from).and_then(|r| r.source);
+                owned.forget(&from);
+                owned.mark_with_create(
+                    &to,
+                    OwnedKind::Instance,
+                    source.as_deref(),
+                    create_id.as_deref(),
+                );
+                let dir = root.join(&from);
+                if dir.exists() {
+                    std::fs::rename(dir, root.join(&to))?;
+                }
+                Ok(())
+            }
+        };
+        let late = hand_over.clone();
+        let client = self.client.clone();
+        let (from, to) = (member.to_string(), new_name.to_string());
+        crate::cleanup::complete_or_undo(
+            async move { client.rename(&from, &to).await },
+            move |()| async move {
+                if let Err(e) = late() {
+                    tracing::warn!(error = %e, "could not move the state of a VM whose claim was cancelled");
+                }
+            },
+        )
+        .await?;
+        hand_over()?;
         let vm = self
             .client
             .get(new_name)
@@ -3968,6 +4142,7 @@ impl Runtime for LumeRuntime {
             .get(source)
             .await?
             .ok_or_else(|| VmmError::NotFound(source.into()))?;
+        self.verify_owned_vm(source)?;
         if vm.status == "running" {
             return Err(VmmError::invalid(format!(
                 "'{source}' is running; stop it before cloning"
@@ -3978,12 +4153,14 @@ impl Runtime for LumeRuntime {
         }
         // A source with a saved machine state (a checkpoint of a running
         // VM) forks with it: the fork's first run resumes the saved guest.
-        if vm.saved_state {
-            self.client.clone_vm_with_state(source, new_name).await?;
-        } else {
-            self.client.clone_vm(source, new_name).await?;
-        }
-        OwnedVms::default().mark(new_name, OwnedKind::Checkpoint, Some(source));
+        self.clone_recorded(
+            source,
+            new_name,
+            vm.saved_state,
+            OwnedKind::Checkpoint,
+            source,
+        )
+        .await?;
         // Linux disk VMs keep their disk outside lume: copy it (APFS clonefile
         // via `cp -c` keeps this instant and copy-on-write).
         if let Some((disk, seed)) = self.linux_state(source) {
@@ -4017,6 +4194,8 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        // It stops and boots the VM.
+        self.verify_owned_vm(name)?;
         let was_running = vm.status == "running";
         if was_running {
             // It is stopped to be copied: not when it could not start again.
@@ -4089,8 +4268,10 @@ impl Runtime for LumeRuntime {
             .collect())
     }
 
+    /// Only this home's VMs: callers ask every backend for a name's status
+    /// to find the one to act on.
     async fn status(&self, name: &str) -> Result<Status> {
-        match self.client.get(name).await {
+        let status = match self.client.get(name).await {
             Ok(Some(vm)) => Ok(map_status(&vm.status)),
             Ok(None) => Err(VmmError::NotFound(name.into())),
             // No `lume serve` answers (after a reboot it is not running until
@@ -4104,7 +4285,9 @@ impl Runtime for LumeRuntime {
                 None => Err(VmmError::NotFound(name.into())),
             },
             Err(e) => Err(e),
-        }
+        }?;
+        self.verify_owned_vm(name)?;
+        Ok(status)
     }
 
     async fn delete(&self, name: &str) -> Result<()> {
@@ -4118,6 +4301,7 @@ impl Runtime for LumeRuntime {
             self.remove_orphan_dir(name).await?;
             return Err(VmmError::NotFound(name.into()));
         };
+        self.verify_owned_vm(name)?;
         if vm.status == "running" {
             let _ = self.client.stop_for_delete(name).await;
         }
@@ -4145,7 +4329,7 @@ impl Runtime for LumeRuntime {
             // Check status without starting `lume serve`.
             return match self.status(name).await {
                 Err(VmmError::NotFound(_)) => Ok(DeleteOwned::NotFound),
-                Ok(_) => Ok(DeleteOwned::NotOwned),
+                Ok(_) | Err(VmmError::Refused(_)) => Ok(DeleteOwned::NotOwned),
                 Err(e) => Err(e),
             };
         }
@@ -4190,6 +4374,7 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        self.verify_owned_vm(name)?;
         if map_status(&vm.status) != Status::Stopped {
             return Err(VmmError::invalid(format!(
                 "VM {name} takes new network settings only while it is stopped; stop it, set \
@@ -4242,6 +4427,7 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        self.verify_owned_vm(name)?;
         let vm = self.mend_gateway(name, vm).await?;
         Ok(self.with_gateway(
             name,
@@ -4261,6 +4447,7 @@ impl Runtime for LumeRuntime {
             .get(name)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
+        self.verify_owned_vm(name)?;
         if vm.os.eq_ignore_ascii_case("macos") {
             // As in `endpoints`: a gateway that ended is restarted first, so
             // its forward is the VM's own.
@@ -4977,10 +5164,17 @@ mod tests {
         })
     }
 
+    /// Records `name` as a VM this (temp) cua home created.
+    fn own(name: &str) {
+        crate::host::temp_home();
+        OwnedVms::default().mark(name, OwnedKind::Instance, None);
+    }
+
     /// The record a start leaves for a VM on Apple's NAT.
     fn started_unprotected(rt: &LumeRuntime, name: &str) {
         rt.keep_unprotected(name).unwrap();
         rt.save_ports(name, &[3211]);
+        own(name);
     }
 
     fn posts(seen: &Arc<std::sync::Mutex<Vec<String>>>) -> Vec<String> {
@@ -4997,6 +5191,7 @@ mod tests {
     /// a stopped VM nothing.
     #[tokio::test]
     async fn suspend_saves_a_running_vm_and_falls_back_to_a_stop() {
+        own("m");
         let dir = tempfile::tempdir().unwrap();
         let (url, seen) = fake_lume_vms(
             vec![mac_vm("m", "running", false, "aa:00:00:00:00:01")],
@@ -5037,6 +5232,7 @@ mod tests {
         .await;
         let rt = rt_at(url, dir.path());
         started_unprotected(&rt, "m");
+        own("ck");
         // "ck" exists in the fake, so checkpoint into a fresh name.
         Runtime::checkpoint(&rt, "m", "ck2").await.unwrap();
         let p = posts(&seen);
@@ -5139,6 +5335,7 @@ mod tests {
     /// moves cua's own state for it; a Lume without renames says so.
     #[tokio::test]
     async fn claim_renames_the_running_member_and_moves_its_state() {
+        own("pool-1");
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("pool-1")).unwrap();
         std::fs::write(dir.path().join("pool-1").join("ports.json"), b"[3211]").unwrap();
@@ -5169,7 +5366,10 @@ mod tests {
         assert_eq!(p, [r#"POST /lume/vms/pool-1/rename {"newName":"space-2"}"#]);
         assert!(dir.path().join("space-2").join("ports.json").exists());
         assert!(!dir.path().join("pool-1").exists());
+        assert!(OwnedVms::default().owns("space-2"));
+        assert!(!OwnedVms::default().owns("pool-1"));
         drop(seen);
+        own("pool-1");
         let (url, _) = fake_lume_vms(
             vec![mac_vm("pool-1", "running", false, "aa:00:00:00:00:01")],
             &["/rename"],
@@ -5197,6 +5397,7 @@ mod tests {
     /// serve` answers (it would start it).
     #[tokio::test]
     async fn suspend_is_a_no_op_when_stopped() {
+        own("m");
         let dir = tempfile::tempdir().unwrap();
         let (url, seen) = fake_lume("stopped").await;
         Runtime::suspend(&rt_at(url, dir.path()), "m")
@@ -5215,6 +5416,7 @@ mod tests {
     /// connection error and leaving the Space behind.
     #[tokio::test]
     async fn delete_makes_sure_lume_serve_answers_first() {
+        own("m-del");
         let dir = tempfile::tempdir().unwrap();
         let (url, seen) = fake_lume("stopped").await;
         let rt = LumeRuntime::new(LumeConfig {
@@ -5223,14 +5425,16 @@ mod tests {
             root: dir.path().to_path_buf(),
             ..LumeConfig::default()
         });
-        Runtime::delete(&rt, "m").await.unwrap();
+        Runtime::delete(&rt, "m-del").await.unwrap();
         let lines = seen.lock().unwrap().clone();
         assert_eq!(
             lines.first().map(String::as_str),
             Some("GET /lume/host/status HTTP/1.1")
         );
         assert!(
-            lines.iter().any(|l| l.starts_with("DELETE /lume/vms/m")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("DELETE /lume/vms/m-del")),
             "{lines:?}"
         );
 

@@ -1320,7 +1320,7 @@ pub struct ToolRegistry {
     pub(crate) registry_slot: RegistrySlot,
     /// Session callbacks this runtime registered with the process.
     hooks: Vec<crate::session::HookRegistration>,
-    runtime_cleanups: Vec<RuntimeCleanup>,
+    runtime_cleanups: Mutex<Vec<RuntimeCleanup>>,
     capture_service: Arc<crate::capture_runtime::CaptureService>,
     /// Runtime-owned protected-consent broker shared by every resource
     /// adapter. Keeping it at the canonical dispatch boundary prevents
@@ -1502,7 +1502,7 @@ impl ToolRegistry {
             recording,
             registry_slot: Arc::new(std::sync::Mutex::new(std::sync::Weak::new())),
             hooks: vec![session_end_hook, recording_state_reader],
-            runtime_cleanups: Vec::new(),
+            runtime_cleanups: Mutex::new(Vec::new()),
             capture_service,
             approval_broker,
             protected_resource_grants,
@@ -1706,7 +1706,15 @@ impl ToolRegistry {
 
     pub fn retain_runtime_cleanup(&mut self, cleanup: impl FnOnce() + Send + Sync + 'static) {
         self.runtime_cleanups
+            .get_mut()
+            .unwrap()
             .push(RuntimeCleanup(Some(Box::new(cleanup))));
+    }
+
+    pub(crate) fn run_runtime_cleanups(&self) {
+        // Drop the callbacks after releasing the lock.
+        let cleanups = std::mem::take(&mut *self.runtime_cleanups.lock().unwrap());
+        drop(cleanups);
     }
 
     /// Register the platform-independent recording tools.

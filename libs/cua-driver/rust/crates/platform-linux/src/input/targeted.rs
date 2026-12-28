@@ -326,7 +326,7 @@ pub(crate) fn window_at(conn: &RustConnection, root: Window, x: i32, y: i32) -> 
 }
 
 /// Whether `ancestor` is a parent (at any depth) of `window`. Bounded walk.
-fn is_ancestor(conn: &RustConnection, ancestor: Window, window: Window) -> bool {
+pub(super) fn is_ancestor(conn: &RustConnection, ancestor: Window, window: Window) -> bool {
     let mut current = window;
     for _ in 0..16 {
         let Some(tree) = conn.query_tree(current).ok().and_then(|c| c.reply().ok()) else {

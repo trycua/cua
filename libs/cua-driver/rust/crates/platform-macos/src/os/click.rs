@@ -541,6 +541,18 @@ impl Native {
             }
             return Ok((Aim::desktop(x, y), snapshot));
         };
+        let project = |frame: &px_frame::WindowPxFrame| -> Result<_, Refusal> {
+            let (x, y) = if capture_id.is_some() {
+                let target = WindowTarget::new(pid as u32, wid.into());
+                self.state
+                    .captures
+                    .admit_pixels(call, Some(target), frame.native_size, (x, y), &[], false)?
+                    .point()
+            } else {
+                (x, y)
+            };
+            Ok(frame.to_screen(x, y))
+        };
         let asked = Asked::new(pid, wid, BackgroundAction::WindowPointer);
         if !call.delivery.is_foreground() && pid > 0 {
             let snap_before = desktop().snapshot();
@@ -580,22 +592,7 @@ impl Native {
                         );
                         snapshot.seed_window_description(hit.window);
                         snapshot.seed_focused_window(hit.focused_window, snap_before.epoch);
-                        if capture_id.is_some() {
-                            let target = WindowTarget::new(pid as u32, wid.into());
-                            (x, y) = self
-                                .state
-                                .captures
-                                .admit_pixels(
-                                    call,
-                                    Some(target),
-                                    hit.frame.native_size,
-                                    (x, y),
-                                    &[],
-                                    false,
-                                )?
-                                .point();
-                        }
-                        let (screen, local) = hit.frame.to_screen(x, y);
+                        let (screen, local) = project(&hit.frame)?;
                         px_frame::refuse_outside(wid, local, &hit.frame.bounds)?;
                         return Ok((Aim::in_window(wid, screen, local), snapshot));
                     }
@@ -624,15 +621,7 @@ impl Native {
             (found, Some(early))
         };
         snapshot.seed_window_description(description);
-        if capture_id.is_some() {
-            let target = WindowTarget::new(pid as u32, wid.into());
-            (x, y) = self
-                .state
-                .captures
-                .admit_pixels(call, Some(target), frame.native_size, (x, y), &[], false)?
-                .point();
-        }
-        let (screen, local) = frame.to_screen(x, y);
+        let (screen, local) = project(&frame)?;
         if early.is_some() {
             px_frame::refuse_outside(wid, local, &frame.bounds)?;
             asked.admit_from(&mut snapshot, None, early, steps).await?;

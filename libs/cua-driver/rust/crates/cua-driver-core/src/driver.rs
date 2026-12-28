@@ -338,8 +338,19 @@ impl<O: Os> Session<O> {
         drop(state);
         let mut failures = Vec::new();
         for (button, _lease) in held {
-            if let Err(err) = crate::blocking::run_blocking_section(|| self.os.pointer_up(&button))
-            {
+            let release = || self.os.pointer_up(&button);
+            // A transient failure can occur during cleanup itself. Keep the
+            // lease through one retry, only if the platform knows it failed.
+            let released = crate::blocking::run_blocking_section(|| match release() {
+                Err(e)
+                    if e.fault()
+                        .is_some_and(|f| f.effect == crate::os::Effect::Failed) =>
+                {
+                    release()
+                }
+                result => result,
+            });
+            if let Err(err) = released {
                 failures.push(session::SessionCleanupFailure {
                     hook: "pointer_up".into(),
                     error: err.to_string(),

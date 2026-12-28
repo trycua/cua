@@ -3505,11 +3505,15 @@ pub(crate) fn button_target(
 pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> Result<()> {
     let req = Request::default();
     let (conn, _) = connect_x11_for_input(req)?;
-    if targeted::window_pid(&conn, button.target.window.0 as u32) != Some(button.target.pid.0) {
+    let root = button.target.window.0 as u32;
+    let window = button.receiver as u32;
+    if targeted::window_pid(&conn, root) != Some(button.target.pid.0)
+        || window != root && !targeted::is_ancestor(&conn, root, window)
+    {
         bail!("The pointer target changed owners")
     }
     let receiver = EventTarget {
-        window: button.receiver as u32,
+        window,
         root_x: button.screen.0 as i16,
         root_y: button.screen.1 as i16,
         local_x: button.local.0 as i16,

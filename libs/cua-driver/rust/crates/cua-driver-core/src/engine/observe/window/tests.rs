@@ -266,7 +266,12 @@ impl<const OS: char> Os for Fake<OS> {
     }
     async fn aim_button(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
         let receiver = input.window_id.unwrap();
-        let at = input.point.unwrap_or_default();
+        let at = if input.call.capture_id.is_some() {
+            input.admit_pixels(self, false, &[]).await?.point()
+        } else {
+            input.point.unwrap_or_default()
+        };
+        self.0.acts.aimed.lock().unwrap().push(at);
         Ok(Button::new(
             WindowTarget::new(input.pid, receiver),
             receiver,

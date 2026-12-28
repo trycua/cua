@@ -224,9 +224,22 @@ impl Native {
                 "This compositor accepts only complete button gestures.",
             ));
         }
-        if synthetic_pointer_is_dropped(input.pid) {
-            return Err(BackgroundUnavailable::SyntheticPointerDropped.refusal());
-        }
+        // Even on hosts with an agent pointer, a cross-call hold uses posted
+        // events. A one-shot accessibility click cannot substitute for a press.
+        let pid = input.pid;
+        spawn_blocking(move || {
+            if synthetic_pointer_is_dropped(pid) {
+                Err(BackgroundUnavailable::SyntheticPointerDropped.refusal())
+            } else if crate::toolkit::is_chromium_embedder(pid) {
+                Err(BackgroundUnavailable::ChromiumInput.refusal())
+            } else if crate::toolkit::is_webkitgtk_embedder(pid) {
+                Err(BackgroundUnavailable::WebKitSyntheticInput.refusal())
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .map_err(Refusal::task)??;
         let aim = self.click_aim(&input).await?;
         let target = WindowTarget::new(input.pid, aim.xid);
         let at = spawn_blocking(move || {

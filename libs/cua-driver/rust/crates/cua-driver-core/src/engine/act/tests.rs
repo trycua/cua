@@ -27,7 +27,7 @@ type Log = Arc<Mutex<Vec<String>>>;
 /// What the fake desktop does with input.
 #[derive(Default)]
 pub(crate) struct Acts {
-    aimed: Mutex<Vec<(f64, f64)>>,
+    pub(crate) aimed: Mutex<Vec<(f64, f64)>>,
     log: Log,
     /// Accessibility does it by itself.
     a11y: bool,
@@ -1054,6 +1054,21 @@ async fn a_failed_release_stays_owned_until_cleanup_retries_it() {
 }
 
 #[tokio::test]
+async fn cleanup_retries_a_failed_release_before_returning_the_button() {
+    let desk = TestOs::default();
+    let driver = with_tools(&desk, &[Operation::Click]);
+    let session = driver.session(Default::default());
+    assert!(button(&session, 2, "right", "down").await);
+    desk.0
+        .acts
+        .refuse_release_once
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(session);
+    assert_eq!(steps(&desk), ["down right", "up right"]);
+    assert!(button(&driver.session(Default::default()), 2, "right", "down").await);
+}
+
+#[tokio::test]
 async fn invalid_holds_send_no_input_and_an_idle_end_releases() {
     let desk = os(Acts::default());
     let session = with_tools(&desk, &[Operation::Click]).session(Default::default());
@@ -1127,6 +1142,14 @@ async fn cropped_window_and_desktop_map_clicks_and_every_drag_waypoint() {
             assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((4., 2.)));
         }
         assert_eq!(call(&session, "click", click).await.is_error, Some(true));
+        if !desktop {
+            for hold in ["down", "up"] {
+                let held = json!({"pid":4,"window_id":9,"x":1,"y":0.5,"hold":hold,"capture_id":capture().await});
+                let reply = call(&session, "click", held).await;
+                assert_ne!(reply.is_error, Some(true), "{reply:?}");
+                assert_eq!(desk.0.acts.aimed.lock().unwrap().pop(), Some((4., 2.)));
+            }
+        }
         let mut drag = action.clone();
         drag["coordinate_space"] = json!({"width":4,"height":2});
         drag["steps"] = json!(2);

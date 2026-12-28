@@ -6,7 +6,9 @@ import importlib.util
 import io
 import json
 import stat
+import struct
 import zipfile
+import zlib
 from pathlib import Path
 
 import pytest
@@ -136,14 +138,107 @@ def test_zip_bombs_are_rejected(submit, monkeypatch):
         submit(project=[(f"f{i}", "") for i in range(4)])
 
 
-def test_an_entry_that_lies_about_its_size_does_not_unpack(tmp_path):
-    zf = make_zip([("a.net", b"\0" * (4 << 20))])
-    zf.infolist()[0].file_size = 10  # what a forged central directory says
-    with pytest.raises(zipfile.BadZipFile):
+def make_forged_deflated_zip(
+    entries: list[tuple[str, bytes]],
+    forged_sizes: dict[str, int],
+    *,
+    forge_crc: bool = False,
+) -> zipfile.ZipFile:
+    """Build a real ZIP_DEFLATED archive with patched LFH and CDH file_size fields."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries:
+            zf.writestr(name, data)
+    raw = bytearray(buffer.getvalue())
+    data_by_name = dict(entries)
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        infos = {info.filename: info for info in zf.infolist()}
+    for name, fake_size in forged_sizes.items():
+        lfh = infos[name].header_offset
+        assert raw[lfh : lfh + 4] == b"PK\x03\x04"
+        struct.pack_into("<I", raw, lfh + 22, fake_size)
+        if forge_crc:
+            crc = zlib.crc32(data_by_name[name][:fake_size]) & 0xFFFFFFFF
+            struct.pack_into("<I", raw, lfh + 14, crc)
+    eocd = raw.rindex(b"PK\x05\x06")
+    cd_offset = struct.unpack_from("<I", raw, eocd + 16)[0]
+    cd_size = struct.unpack_from("<I", raw, eocd + 12)[0]
+    pos = cd_offset
+    while pos < cd_offset + cd_size:
+        assert raw[pos : pos + 4] == b"PK\x01\x02"
+        name_len, extra_len, comment_len = struct.unpack_from("<HHH", raw, pos + 28)
+        name = raw[pos + 46 : pos + 46 + name_len].decode("utf-8")
+        if name in forged_sizes:
+            fake_size = forged_sizes[name]
+            struct.pack_into("<I", raw, pos + 24, fake_size)
+            if forge_crc:
+                crc = zlib.crc32(data_by_name[name][:fake_size]) & 0xFFFFFFFF
+                struct.pack_into("<I", raw, pos + 16, crc)
+        pos += 46 + name_len + extra_len + comment_len
+    return zipfile.ZipFile(io.BytesIO(raw))
+
+
+@pytest.mark.parametrize("forged_size", [0, 1, 10])
+@pytest.mark.parametrize("forge_crc", [False, True])
+def test_an_entry_that_lies_about_its_size_does_not_unpack(tmp_path, forged_size, forge_crc):
+    payload = b"\0" * (1 << 20)
+    zf = make_forged_deflated_zip([("a.net", payload)], {"a.net": forged_size}, forge_crc=forge_crc)
+    with pytest.raises(ValueError, match="exceeds"):
         kicad._first_net_file(zf)
-    with pytest.raises(zipfile.BadZipFile):
-        kicad._extract_kicad_zip(zf, tmp_path / "out")
-    assert sum(p.stat().st_size for p in (tmp_path / "out").iterdir()) <= 10
+    out = tmp_path / "out"
+    zf = make_forged_deflated_zip([("a.net", payload)], {"a.net": forged_size}, forge_crc=forge_crc)
+    with pytest.raises(ValueError, match="exceeds"):
+        kicad._extract_kicad_zip(zf, out)
+    assert not out.exists()
+
+
+def test_forged_size_cleans_up_earlier_entries_and_partial_chunks(tmp_path):
+    entries = [("sub/ok.kicad_sch", b"ok"), ("sub/bomb.net", b"\0" * (1 << 20))]
+    # Declared size exceeds one 64 KiB chunk so a partial file is written before failing.
+    forged = {"sub/bomb.net": 100_000}
+
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="exceeds"):
+        kicad._extract_kicad_zip(make_forged_deflated_zip(entries, forged), out)
+    assert not out.exists()
+
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    (existing / "keep.txt").write_text("keep")
+    with pytest.raises(ValueError, match="exceeds"):
+        kicad._extract_kicad_zip(make_forged_deflated_zip(entries, forged), existing)
+    assert files(existing) == {"keep.txt"}
+    assert not (existing / "sub").exists()
+
+
+def test_cumulative_unpacked_limit_is_enforced_while_streaming(tmp_path, monkeypatch):
+    monkeypatch.setattr(kicad, "MAX_UNPACKED_BYTES", 100_000)
+    entries = [("a.kicad_sch", b"a" * 60_000), ("b.kicad_pcb", b"\0" * (1 << 20))]
+    # Declared total matches the limit exactly, bypassing the header pre-check.
+    zf = make_forged_deflated_zip(entries, {"b.kicad_pcb": 40_000})
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match="unpacked limit"):
+        kicad._extract_kicad_zip(zf, out)
+    assert not out.exists()
+
+
+def test_small_forged_entry_with_matching_prefix_crc_fails_closed(tmp_path):
+    entries = [("a.net", b"a" * 100)]
+    with pytest.raises((ValueError, zipfile.BadZipFile)):
+        kicad._first_net_file(make_forged_deflated_zip(entries, {"a.net": 10}, forge_crc=True))
+    out = tmp_path / "out"
+    with pytest.raises((ValueError, zipfile.BadZipFile)):
+        kicad._extract_kicad_zip(
+            make_forged_deflated_zip(entries, {"a.net": 10}, forge_crc=True), out
+        )
+    assert not out.exists()
+
+
+def test_negative_declared_size_is_rejected():
+    zf = make_zip([("a.net", b"ok"), ("b.net", b"ok")])
+    zf.infolist()[0].file_size = -1
+    with pytest.raises(ValueError, match="negative"):
+        kicad._checked_members(zf)
 
 
 def test_compression_without_bounded_reads_is_rejected():
@@ -189,10 +284,30 @@ def test_submission_text_never_becomes_source_code(submit, tmp_path, monkeypatch
     assert not (tmp_path / "PWNED").exists()
 
 
-@pytest.mark.parametrize("name", ['a"$(id)".zip', "a`id`.zip", "a'b.zip", "$HOME.zip"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        'a"$(id)".zip',
+        "a`id`.zip",
+        "a'b.zip",
+        "$HOME.zip",
+        "caf\u00e9.zip",
+        "\u043f\u0440\u043e\u0435\u043a\u0442.zip",
+        "\u7535\u8def.zip",
+        "a\u0661.zip",
+        "\ufb01le.zip",
+    ],
+)
 def test_project_names_that_break_out_of_a_shell_word_are_rejected(submit, name):
     with pytest.raises(ValueError, match="filename"):
         submit(initial_circuit={"s3Uri": "s3://b/pcb.zip", "filename": name})
+
+
+def test_ascii_project_name_with_allowed_punctuation_is_accepted(submit):
+    out = submit(initial_circuit={"s3Uri": "s3://b/pcb.zip", "filename": "_rev-1.2 (a)+b,c.zip"})
+    assert json.loads((out / "submission.json").read_text())["project_path"] == (
+        "/home/cua/kicad_project/_rev-1.2 (a)+b,c/_rev-1.2 (a)+b,c.kicad_pro"
+    )
 
 
 def test_project_file_names_are_quoted_in_sandbox_commands(submit):

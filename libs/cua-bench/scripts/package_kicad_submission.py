@@ -15,10 +15,10 @@ The submission JSON must contain:
 from __future__ import annotations
 
 import argparse
+import copy
 import io
 import json
 import re
-import shutil
 import stat
 import zipfile
 from pathlib import Path, PurePosixPath
@@ -33,10 +33,11 @@ _REMOTE_PROJECT_DIR = "/home/cua/kicad_project"
 MAX_ARCHIVE_BYTES = 100 * 1024**2
 MAX_UNPACKED_BYTES = 500 * 1024**2
 MAX_ZIP_ENTRIES = 10_000
+_CHUNK_SIZE = 64 * 1024
 
 _SUBMISSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 # Ends up in a shell command in the sandbox: no quotes, "$", backticks or "/".
-_PROJECT_NAME = re.compile(r"\w[\w .()+,-]{0,127}")
+_PROJECT_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_ .()+,-]{0,127}")
 
 # Written as is: everything that comes from the submission is read from
 # submission.json at run time, never formatted into source code.
@@ -183,7 +184,9 @@ def _checked_members(zf: zipfile.ZipFile) -> list[tuple[zipfile.ZipInfo, PurePos
     infos = zf.infolist()
     if len(infos) > MAX_ZIP_ENTRIES:
         raise ValueError(f"Zip has {len(infos)} entries (limit {MAX_ZIP_ENTRIES})")
-    # Reads stop at an entry's declared size, so a false one gains nothing.
+    if any(info.file_size < 0 for info in infos):
+        raise ValueError("Zip entry has negative size")
+    # Declared sizes are a fast pre-check; readers also cap actual decompressed bytes.
     total = sum(info.file_size for info in infos)
     if total > MAX_UNPACKED_BYTES:
         raise ValueError(f"Zip unpacks to {total} bytes (limit {MAX_UNPACKED_BYTES})")
@@ -207,26 +210,92 @@ def _download_zip(s3_uri: str) -> zipfile.ZipFile:
     return zipfile.ZipFile(io.BytesIO(data))
 
 
+def _open_for_size_check(zf: zipfile.ZipFile, info: zipfile.ZipInfo):
+    """Open ``info`` with slack past ``file_size`` so forged headers fail closed.
+
+    Newer CPython truncates ``ZipExtFile`` reads at ``info.file_size`` (silently
+    if CRC-32 matches the prefix) while older releases ignore it; callers still
+    enforce both ``info.file_size`` and ``MAX_UNPACKED_BYTES`` explicitly.
+    """
+    probe = copy.copy(info)
+    probe.file_size = info.file_size + _CHUNK_SIZE
+    return zf.open(probe)
+
+
+def _mkdir_tracked(directory: Path, created_dirs: list[Path]) -> None:
+    missing: list[Path] = []
+    current = directory
+    while not current.exists():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    directory.mkdir(parents=True, exist_ok=True)
+    created_dirs.extend(reversed(missing))
+
+
 def _first_net_file(zf: zipfile.ZipFile) -> bytes:
     for info, path in _checked_members(zf):
         if path.suffix == ".net":
-            with zf.open(info) as src:  # ZipFile.read() may unpack 2 GiB first
-                return src.read(info.file_size)
+            limit = min(info.file_size, MAX_UNPACKED_BYTES)
+            buf = bytearray()
+            with _open_for_size_check(zf, info) as src:
+                while len(buf) < limit:
+                    chunk = src.read(min(_CHUNK_SIZE, limit - len(buf)))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                if len(buf) > limit or src.read(1):
+                    raise ValueError(
+                        f"Zip entry {info.orig_filename!r} exceeds declared size {info.file_size}"
+                    )
+            return bytes(buf)
     raise ValueError("No .net file found in netlist zip")
 
 
 def _extract_kicad_zip(zf: zipfile.ZipFile, dest: Path) -> None:
     members = _checked_members(zf)
-    dest.mkdir(parents=True, exist_ok=True)
-    root = dest.resolve()
-    for info, path in members:
-        # Resolved, so a symlink already in dest cannot redirect the write.
-        out = (root / path).resolve()
-        if out == root or not out.is_relative_to(root):
-            raise ValueError(f"Zip entry leaves {dest}: {info.orig_filename!r}")
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(info) as src, out.open("wb") as dst:
-            shutil.copyfileobj(src, dst)
+    created_dirs: list[Path] = []
+    written_files: list[Path] = []
+    unpacked_total = 0
+    try:
+        root = dest.resolve()
+        _mkdir_tracked(root, created_dirs)
+        for info, path in members:
+            # Resolved, so a symlink already in dest cannot redirect the write.
+            out = (root / path).resolve()
+            if out == root or not out.is_relative_to(root):
+                raise ValueError(f"Zip entry leaves {dest}: {info.orig_filename!r}")
+            _mkdir_tracked(out.parent, created_dirs)
+            entry_bytes = 0
+            with _open_for_size_check(zf, info) as src, out.open("wb") as dst:
+                written_files.append(out)
+                while True:
+                    remaining = min(
+                        info.file_size - entry_bytes, MAX_UNPACKED_BYTES - unpacked_total
+                    )
+                    chunk = src.read(min(_CHUNK_SIZE, remaining + 1))
+                    if not chunk:
+                        break
+                    entry_bytes += len(chunk)
+                    unpacked_total += len(chunk)
+                    if unpacked_total > MAX_UNPACKED_BYTES:
+                        raise ValueError(f"Zip exceeds unpacked limit ({MAX_UNPACKED_BYTES} bytes)")
+                    if entry_bytes > info.file_size:
+                        raise ValueError(
+                            f"Zip entry {info.orig_filename!r} exceeds declared size "
+                            f"{info.file_size}"
+                        )
+                    dst.write(chunk)
+    except BaseException:
+        for file_path in reversed(written_files):
+            file_path.unlink(missing_ok=True)
+        for dir_path in reversed(created_dirs):
+            try:
+                dir_path.rmdir()
+            except OSError:
+                pass
+        raise
 
 
 def _submission_id(submission: dict) -> str:

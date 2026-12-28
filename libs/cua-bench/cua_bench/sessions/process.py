@@ -32,13 +32,13 @@ class CannotInspect(RuntimeError):
 
 
 class State(enum.Enum):
-    #: No usable ``run.pid``: the run ended (or never started).
+    #: No ``run.pid`` file: the run ended (or never started).
     ABSENT = "absent"
     #: The pid is free, or now belongs to a process started at another time.
     GONE = "gone"
     #: The live process is the one that was recorded.
     RUNNING = "running"
-    #: A process has the pid, but nothing proves that it is, or is not, the run.
+    #: ``run.pid`` is unreadable or invalid, or nothing proves the live process is the run.
     UNVERIFIED = "unverified"
 
 
@@ -74,15 +74,27 @@ def _identify_linux(pid: int) -> Optional[RunProcess]:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(errors="replace")
         command = Path(f"/proc/{pid}/cmdline").read_bytes()
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     except (FileNotFoundError, ProcessLookupError):
         if not Path("/proc/self/stat").exists():
             raise CannotInspect("/proc is not mounted") from None
         return None
     except OSError as error:
         raise CannotInspect(str(error)) from error
+    try:
+        boot = (
+            Path("/proc/sys/kernel/random/boot_id")
+            .read_text(encoding="utf-8", errors="replace")
+            .strip()
+        )
+    except OSError as error:
+        raise CannotInspect(str(error)) from error
+    if not boot:
+        raise CannotInspect("empty /proc/sys/kernel/random/boot_id")
     # The process name (field 2) may hold spaces and parentheses.
-    fields = stat.rpartition(")")[2].split()
+    _, sep, tail = stat.rpartition(")")
+    fields = tail.split()
+    if not sep or len(fields) <= 19:
+        raise CannotInspect(f"unexpected /proc/{pid}/stat: {stat!r}")
     if fields[0] in ("Z", "X"):
         return None
     text = command.rstrip(b"\0").replace(b"\0", b" ").decode(errors="replace")
@@ -165,21 +177,32 @@ def clear(run_dir: Path) -> None:
 
 def _recorded(run_dir: Path) -> Optional[RunProcess]:
     try:
-        pid = int((Path(run_dir) / PID_FILE).read_text().strip())
-    except (OSError, ValueError):
+        pid = int((Path(run_dir) / PID_FILE).read_text(encoding="utf-8").strip())
+    except FileNotFoundError:
         return None
-    if pid <= 0:
-        return None
+    except (OSError, ValueError) as error:
+        raise CannotInspect(str(error)) from error
+    if pid <= 1:
+        raise CannotInspect(f"invalid pid {pid}")
     try:
         data = json.loads((Path(run_dir) / PROCESS_FILE).read_text(encoding="utf-8"))
-        process = RunProcess(data["pid"], data["started"], data["command"])
-    except (OSError, ValueError, KeyError, TypeError):
+    except (OSError, ValueError):
         return RunProcess(pid)  # written by cua-bench 0.4.51 or older
+    if (
+        not isinstance(data, dict)
+        or type(data.get("pid")) is not int
+        or not isinstance(data.get("started"), str)
+        or not isinstance(data.get("command"), str)
+    ):
+        return RunProcess(pid)
+    process = RunProcess(data["pid"], data["started"], data["command"])
     return process if process.pid == pid else RunProcess(pid)
 
 
 def compare(recorded: RunProcess) -> State:
     """Whether the live process ``recorded.pid`` is ``recorded``."""
+    if type(recorded.pid) is not int or recorded.pid <= 1:
+        return State.UNVERIFIED
     try:
         live = identify(recorded.pid)
     except CannotInspect:
@@ -197,7 +220,10 @@ def compare(recorded: RunProcess) -> State:
 
 def check(run_dir: Path) -> tuple[State, Optional[RunProcess]]:
     """The state of the process recorded in ``run_dir``, and that process."""
-    recorded = _recorded(run_dir)
+    try:
+        recorded = _recorded(run_dir)
+    except CannotInspect:
+        return State.UNVERIFIED, None
     if recorded is None:
         return State.ABSENT, None
     return compare(recorded), recorded

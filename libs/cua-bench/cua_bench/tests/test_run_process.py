@@ -141,6 +141,53 @@ def test_linux_identity_comes_from_proc(tmp_path, monkeypatch):
     assert process._identify_linux(9) is None
 
 
+def test_linux_missing_boot_id_and_malformed_stat_cannot_inspect(tmp_path, monkeypatch):
+    def fake_proc(path):
+        return tmp_path / str(path).lstrip("/")
+
+    def write(path, text):
+        fake_proc(path).parent.mkdir(parents=True, exist_ok=True)
+        fake_proc(path).write_text(text)
+
+    fields_20 = " ".join(["S", *(str(n) for n in range(4, 22)), "987654"])
+    write("/proc/self/stat", "")
+    write("/proc/7/stat", "7 (cb) " + fields_20)
+    write("/proc/7/cmdline", "python3\0")
+    monkeypatch.setattr(process, "Path", fake_proc)
+
+    # Missing boot_id must raise CannotInspect, never return None (State.GONE).
+    with pytest.raises(process.CannotInspect):
+        process._identify_linux(7)
+
+    # Empty boot_id also fails closed.
+    write("/proc/sys/kernel/random/boot_id", "   \n")
+    with pytest.raises(process.CannotInspect):
+        process._identify_linux(7)
+
+    # Unreadable boot_id (directory) fails closed.
+    fake_proc("/proc/sys/kernel/random/boot_id").unlink()
+    fake_proc("/proc/sys/kernel/random/boot_id").mkdir()
+    with pytest.raises(process.CannotInspect):
+        process._identify_linux(7)
+
+    fake_proc("/proc/sys/kernel/random/boot_id").rmdir()
+    write("/proc/sys/kernel/random/boot_id", "boot-1\n")
+    # Exactly 20 fields after ")" succeeds.
+    assert process._identify_linux(7) == RunProcess(7, "boot-1:987654", "python3")
+
+    fields_19 = " ".join(["S", *(str(n) for n in range(4, 22))])
+    for bad_stat in [
+        "",
+        "7 (cb)",
+        "7 (cb) S 1 2 3",
+        "7 (cb) " + fields_19,
+        "7 cb " + fields_20,
+    ]:
+        write("/proc/7/stat", bad_stat)
+        with pytest.raises(process.CannotInspect):
+            process._identify_linux(7)
+
+
 def test_macos_python_changing_its_executable_path_is_the_same_run():
     before = "/x/bin/python3 -m cua_bench.cli.main run t --run-id a"
     after = "/x/Python.app/Contents/MacOS/Python -m cua_bench.cli.main run t --run-id a"
@@ -165,9 +212,68 @@ def test_stop_refuses_pid_1_even_when_it_matches(runs, kills, monkeypatch):
     init = RunProcess(1, "boot", "/sbin/init")
     monkeypatch.setattr(process, "identify", lambda pid: init)
     process.record(run, 1)
-    assert process.check(run)[0] is State.RUNNING
+    assert process.compare(init) is State.UNVERIFIED
+    assert process.check(run) == (State.UNVERIFIED, None)
     assert run_cb(["run", "stop", "r1"]) == 1
     assert kills == []
+
+
+@pytest.mark.parametrize("pid", [1, 0, -1, -4242, True, False])
+def test_compare_refuses_system_and_non_int_pids(monkeypatch, pid):
+    def should_not_inspect(_pid):
+        raise AssertionError("identify should not be called for invalid pids")
+
+    monkeypatch.setattr(process, "identify", should_not_inspect)
+    assert process.compare(RunProcess(pid, "boot", "cmd")) is State.UNVERIFIED
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"", b"junk", b"\xff\xfe", b"1", b"0", b"-1", b"-4242"],
+)
+def test_corrupt_or_invalid_pid_file_is_unverified(tmp_path, raw):
+    assert process.check(tmp_path) == (State.ABSENT, None)
+    (tmp_path / process.PID_FILE).write_bytes(raw)
+    assert process.check(tmp_path) == (State.UNVERIFIED, None)
+    assert process.active(tmp_path)
+
+
+def test_unreadable_pid_file_is_unverified(tmp_path, monkeypatch):
+    pid_file = tmp_path / process.PID_FILE
+    pid_file.write_text("99999")
+    real_read_text = type(pid_file).read_text
+
+    def deny(self, *args, **kwargs):
+        if self == pid_file:
+            raise PermissionError("denied")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(type(pid_file), "read_text", deny)
+    assert process.check(tmp_path) == (State.UNVERIFIED, None)
+    assert process.active(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "make_payload",
+    [
+        lambda _pid: {"pid": True, "started": "t", "command": "c"},
+        lambda _pid: {"pid": False, "started": "t", "command": "c"},
+        lambda pid: {"pid": str(pid), "started": "t", "command": "c"},
+        lambda pid: {"pid": float(pid), "started": "t", "command": "c"},
+        lambda pid: {"pid": pid, "started": 123, "command": "c"},
+        lambda pid: {"pid": pid, "started": ["t"], "command": "c"},
+        lambda pid: {"pid": pid, "started": "t", "command": 123},
+        lambda pid: {"pid": pid, "started": None, "command": "c"},
+        lambda pid: {"pid": pid, "started": "t", "command": None},
+        lambda pid: {"pid": pid},
+        lambda _pid: [1, 2, 3],
+    ],
+)
+def test_recorded_rejects_malformed_process_json_types(tmp_path, child, make_payload):
+    process.record(tmp_path, child.pid)
+    (tmp_path / process.PROCESS_FILE).write_text(json.dumps(make_payload(child.pid)))
+    assert process.check(tmp_path) == (State.UNVERIFIED, RunProcess(child.pid))
+    assert process.active(tmp_path)
 
 
 def test_stop_never_signals_a_reused_pid(runs, kills, child, capsys):
@@ -259,6 +365,22 @@ def test_prune_does_not_follow_links_out_of_the_runs_directory(runs, tmp_path):
     (runs / "stray.txt").write_text("x")
     assert run_cb(["prune", "--runs", "--force"]) == 0
     assert list(runs.iterdir()) == [] and (outside / "keep").exists()
+
+
+def test_prune_keeps_runs_with_unreadable_corrupt_or_invalid_pid_files(runs):
+    old = add_run(runs, "old", status="completed")
+    corrupt = add_run(runs, "corrupt")
+    (corrupt / process.PID_FILE).write_text("not-a-pid")
+    sys_pid = add_run(runs, "syspid")
+    (sys_pid / process.PID_FILE).write_text("1")
+    unreadable = add_run(runs, "unreadable")
+    (unreadable / process.PID_FILE).mkdir()  # IsADirectoryError (OSError)
+
+    assert run_cb(["prune", "--runs", "--force"]) == 0
+    assert not old.exists()
+    for run in (corrupt, sys_pid, unreadable):
+        assert run.exists(), run
+    assert {s["run_id"] for s in manager.list_sessions()} == {"corrupt", "syspid", "unreadable"}
 
 
 # -- cb run records itself ---------------------------------------------------

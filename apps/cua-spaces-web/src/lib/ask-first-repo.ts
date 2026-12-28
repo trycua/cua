@@ -3,12 +3,14 @@
 
 /**
  * The repo chip's data: what a pasted link or `owner/name` means, and the
- * repos used lately (kept on this computer). Only the shape is checked here;
+ * repos used lately (kept on this computer for the account signed in). Only the shape is checked here;
  * whether the repo can be read is the host's to say once a GitHub
  * connection holds the access (a private repo cannot be probed without it).
  */
 
 import { useSyncExternalStore } from "react";
+
+import { accountStore } from "./account-storage";
 
 /** A repo a task starts from. */
 export interface AskRepo {
@@ -45,7 +47,6 @@ function repo(host: string, owner: string, name: string): AskRepo | null {
 
 /* ---- the repo of the next task, and the ones used lately ---- */
 
-const KEY = "cua.askFirst.repos";
 const RECENT = 5;
 
 interface Saved {
@@ -54,57 +55,30 @@ interface Saved {
   recent: AskRepo[];
 }
 
-let cache: Saved | undefined;
-const listeners = new Set<() => void>();
+const isRepo = (r: unknown): r is AskRepo => !!r && typeof (r as AskRepo).url === "string" && typeof (r as AskRepo).label === "string";
+const once = (repos: AskRepo[]) => repos.filter((r, i) => repos.findIndex((x) => x.url === r.url) === i).slice(0, RECENT);
 
-function load(): Saved {
-  if (cache) return cache;
-  try {
-    const raw = globalThis.localStorage?.getItem(KEY);
-    const v = raw ? (JSON.parse(raw) as Partial<Saved>) : {};
-    const ok = (r: unknown): r is AskRepo => !!r && typeof (r as AskRepo).url === "string" && typeof (r as AskRepo).label === "string";
-    cache = { current: ok(v.current) ? v.current : null, recent: (Array.isArray(v.recent) ? v.recent : []).filter(ok).slice(0, RECENT) };
-  } catch {
-    cache = { current: null, recent: [] };
-  }
-  return cache;
-}
-
-function save(next: Saved): void {
-  cache = next;
-  try {
-    globalThis.localStorage?.setItem(KEY, JSON.stringify(next));
-  } catch {
-    // Kept for this session only.
-  }
-  for (const l of [...listeners]) l();
-}
+const store = accountStore<Saved>("cua.askFirst.repos", (stored) => {
+  const v = (stored ?? {}) as Partial<Saved>;
+  return { current: isRepo(v.current) ? v.current : null, recent: once((Array.isArray(v.recent) ? v.recent : []).filter(isRepo)) };
+});
 
 /** Picks `r` for the next task and puts it first among the recent ones. */
 export function chooseRepo(r: AskRepo): void {
-  const s = load();
-  save({ current: r, recent: [r, ...s.recent.filter((x) => x.url !== r.url)].slice(0, RECENT) });
+  store.update((s) => ({ current: r, recent: once([r, ...s.recent]) }));
 }
 
 /** Takes the repo off the next task (it stays among the recent ones). */
 export function clearRepo(): void {
-  save({ ...load(), current: null });
+  store.update((s) => ({ ...s, current: null }));
 }
 
 /** For tests: forget everything kept. */
-export function resetRepos(): void {
-  cache = undefined;
-}
+export const resetRepos = store.reset;
 
-const subscribe = (l: () => void) => {
-  listeners.add(l);
-  return () => listeners.delete(l);
-};
-
-const snapshot = () => load();
 const empty: Saved = { current: null, recent: [] };
 
 /** The repo of the next task and the recent ones (re-renders when they change). */
 export function useRepos(): Saved {
-  return useSyncExternalStore(subscribe, snapshot, () => empty);
+  return useSyncExternalStore(store.subscribe, store.get, () => empty);
 }

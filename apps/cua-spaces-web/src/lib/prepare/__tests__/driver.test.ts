@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PrepareMessage, PrepareState } from "@/bridge";
 import { testCore, wasmBuilt } from "@/bridge/__tests__/testCore";
+import { unavailableCore } from "@/bridge/core";
 
 import { isNetworkFailure, PrepareDriver, type PrepareEnv, type PrepareStorage } from "../driver";
 
@@ -373,5 +374,16 @@ describe("what counts as the connection's failure", () => {
   });
   it.each(["no space left on device", "the built-in Linux runtime cannot run from this path", "a disk image did not match its checksum"])("%s is not", (m) => {
     expect(isNetworkFailure(m)).toBe(false);
+  });
+});
+
+describe("the account was left", () => {
+  it("forgets the messages, here and in what is saved, and keeps the home", () => {
+    const storage = memoryStorage();
+    storage.saved = { wanted: true, homeSpaceId: "local:home-1", messages: [{ id: "m1", text: "Ada's words", state: "queued" }] } as unknown as PrepareState;
+    const driver = new PrepareDriver(unavailableCore("not in this test"), fakeHost().env(), storage);
+    driver.forgetMessages();
+    expect(driver.state).toMatchObject({ homeSpaceId: "local:home-1", messages: [] });
+    expect(storage.saved).toMatchObject({ wanted: true, messages: [] });
   });
 });

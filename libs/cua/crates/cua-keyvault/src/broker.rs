@@ -608,11 +608,6 @@ pub struct LoginFill {
     pub password: zeroize::Zeroizing<String>,
     /// The tab to fill, when the caller named one.
     pub browser: BrowserRef,
-    /// Lets this fill proceed over a relay connection that predates
-    /// end-to-end sealing (S1), even though the relay could read the
-    /// password in transit. `false` by default: such a Space refuses the
-    /// fill instead, with [`crate::Error::Forbidden`].
-    pub relay_plaintext_ack: bool,
 }
 
 impl std::fmt::Debug for LoginFill {
@@ -660,9 +655,6 @@ pub struct LoginRequest {
     /// The tab to fill.
     #[serde(default)]
     pub browser: BrowserRef,
-    /// See [`LoginFill::relay_plaintext_ack`].
-    #[serde(default)]
-    pub relay_plaintext_ack: bool,
 }
 
 impl std::fmt::Debug for LoginRequest {
@@ -674,7 +666,6 @@ impl std::fmt::Debug for LoginRequest {
             .field("username", &self.username)
             .field("agent", &self.agent)
             .field("browser", &self.browser)
-            .field("relay_plaintext_ack", &self.relay_plaintext_ack)
             .finish()
     }
 }
@@ -3978,8 +3969,8 @@ impl Broker {
     /// Signs in to a site in a target Space with a saved password. The
     /// Keyvault picks the saved login for the page's exact origin and has
     /// the backend fill and submit the form through the Space's cua-driver;
-    /// the password never leaves the daemon except as keystrokes into that
-    /// page, and never appears in a result, error or audit entry.
+    /// the password leaves the daemon only sealed to that Space's own key, and
+    /// never appears in a result, error or audit entry.
     ///
     /// Authorization is the same as teleport's, with the `login` action:
     /// a third party needs a capability token from an approved request
@@ -4184,7 +4175,6 @@ impl Broker {
             username: login.username.clone(),
             password: zeroize::Zeroizing::new(login.password.clone()),
             browser: req.browser.clone(),
-            relay_plaintext_ack: req.relay_plaintext_ack,
         };
         drop(login);
         let res = self.backend.fill_login(&target, &fill).await;

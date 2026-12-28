@@ -5204,6 +5204,7 @@
       "rust_symbol": "site_login::request_site_login",
       "notes": [
         "The password never reaches the caller: the Keyvault fills the form through the Space's cua-driver and returns only a masked username.",
+        "The password is always sealed to the Space's own key. A Space that cannot open a sealed sign-in is refused, and no argument overrides that.",
         "Approval is required by default for every sign-in (one use per approval); only an unattended rule the user wrote skips it."
       ],
       "result": "JSON. First call: `status: \"pending\"`, a `request_id`, `site` and `space`. Retry with `request_id`: `status: \"filled\"` with `site`, `origin`, `username_hint` (masked), `submitted`, `page_url` and the browser `target_id`/`tab_id` it signed in; `status: \"pending\"` while the user decides; `status: \"denied\"` when they declined. Never the password.",
@@ -5215,11 +5216,6 @@
           "agent": {
             "description": "The persistent agent asking (shown to the user in the approval).",
             "type": "string"
-          },
-          "relay_plaintext_ack": {
-            "default": false,
-            "description": "Sends the password over a relay connection that predates end-to-end\nsealing even though the relay could read it in transit. Default\n`false`: such a Space refuses the fill instead (S1).",
-            "type": "boolean"
           },
           "request_id": {
             "description": "The request id a previous call returned. Present on the retry after\nthe user approved; absent on the first call.",

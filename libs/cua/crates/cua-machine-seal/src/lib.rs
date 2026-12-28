@@ -357,7 +357,10 @@ impl PinStore {
             None => {}
         }
         pins.insert(machine_id.to_owned(), key.0);
-        self.persist(&pins)
+        // A pin that was not saved is not one: a retry must not pass on it.
+        self.persist(&pins).inspect_err(|_| {
+            pins.remove(machine_id);
+        })
     }
 
     /// Removes a pin (an intentional re-key, or a machine that is gone).
@@ -548,10 +551,17 @@ pub mod purpose {
     /// `TeleportService.ImportSession` (`cua_teleport::send::upload_bundle`
     /// and its unseal in `cua-spacesd-server`).
     pub const TELEPORT_BUNDLE: &str = "teleport.bundle";
-    /// A Keyvault site-login password delivered through the driver
-    /// (reserved; not wired yet).
+    /// A Keyvault site login: the driver call that types the password,
+    /// delivered through `DriverService.CallSealedTool`
+    /// (`cua_spaces_ext::daemon::site_login` and its unseal in
+    /// `cua-spacesd-server`).
     pub const KEYVAULT_SITE_LOGIN: &str = "keyvault.site_login";
 }
+
+/// The capability of a guest that opens [`purpose::KEYVAULT_SITE_LOGIN`]
+/// envelopes. A guest can report a sealed-delivery key without it (images
+/// from before `DriverService.CallSealedTool`), so a sender checks both.
+pub const SEALED_CALL_FEATURE: &str = "driver.sealed_call";
 
 /// Whether `bytes` starts with [`MAGIC`]: a cheap check before attempting
 /// [`SealedEnvelope::from_bytes`].

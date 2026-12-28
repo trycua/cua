@@ -539,8 +539,7 @@ impl AgentTools {
                     o.entry("space").or_insert(json!(self.space));
                     o.remove("agent");
                 }
-                let args: cua_spaces_contract::inputs::RequestSiteLogin = serde_json::from_value(a)
-                    .map_err(|e| Error::invalid(format!("request_site_login: {e}")))?;
+                let args = cua_spaces::site_login::parse_args(a)?;
                 let v = cua_spaces::site_login::request_site_login(
                     &self.persistent.spaces,
                     args,

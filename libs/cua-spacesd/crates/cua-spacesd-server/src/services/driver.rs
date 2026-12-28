@@ -18,21 +18,31 @@ use serde_json::{json, Value};
 use tonic::{Code, Request, Response, Status};
 
 use crate::auth::caller;
+use crate::context::ServerContext;
 use crate::error::status;
 
 /// Limitation reported when no registry is linked.
 pub const NO_REGISTRY: &str = "this cua-spacesd build has no cua-driver tool registry";
 
+/// What a `CallSealedTool` envelope holds.
+#[derive(serde::Deserialize)]
+struct SealedCall {
+    name: String,
+    arguments: Value,
+}
+
 /// The gRPC service.
 #[derive(Clone)]
 pub struct DriverServiceImpl {
     tools: Option<Arc<dyn ToolProvider>>,
+    /// Holds the key sealed calls are opened with.
+    ctx: ServerContext,
 }
 
 impl DriverServiceImpl {
     /// Creates the service over an optional registry.
-    pub fn new(tools: Option<Arc<dyn ToolProvider>>) -> Self {
-        Self { tools }
+    pub fn new(tools: Option<Arc<dyn ToolProvider>>, ctx: ServerContext) -> Self {
+        Self { tools, ctx }
     }
 
     /// Tonic server.
@@ -46,6 +56,102 @@ impl DriverServiceImpl {
         self.tools
             .as_ref()
             .ok_or_else(|| crate::error::unsupported("driver", NO_REGISTRY))
+    }
+
+    /// Runs one tool for `principal` through cua-driver's own MCP handler.
+    async fn dispatch(
+        &self,
+        principal: Option<Principal>,
+        name: &str,
+        arguments: Value,
+        timeout: Option<&cua_proto::wkt::Duration>,
+    ) -> Result<CallToolResponse, Status> {
+        let tools = self.tools()?.clone();
+        let list = tools.admission_inventory();
+        let known = list
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| tools.iter().any(|t| t["name"] == name));
+        if !known {
+            return Err(status(
+                Code::NotFound,
+                ErrorReason::Unspecified,
+                format!("unknown tool {name:?}"),
+            ));
+        }
+        if !arguments.is_object() {
+            return Err(crate::error::invalid(
+                "arguments_json must be a JSON object",
+            ));
+        }
+        let rpc: RpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        }))
+        .map_err(|e| crate::error::internal(e.to_string()))?;
+        let session = format!(
+            "grpc-{}",
+            principal
+                .map(|p| p.id)
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| "anonymous".into())
+        );
+        let call = handle_request_with_transport_session(rpc, json!(1), tools.as_ref(), &session);
+        let response = match crate::util::duration(timeout).filter(|d| !d.is_zero()) {
+            Some(limit) => tokio::time::timeout(limit, call).await.map_err(|_| {
+                status(
+                    Code::DeadlineExceeded,
+                    ErrorReason::Unspecified,
+                    format!("tool {name:?} did not finish within {limit:?}"),
+                )
+            })?,
+            None => tokio::time::timeout(Duration::from_secs(24 * 3600), call)
+                .await
+                .map_err(|_| crate::error::internal("tool call timed out"))?,
+        };
+        let value =
+            serde_json::to_value(&response).map_err(|e| crate::error::internal(e.to_string()))?;
+        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
+            let code = error["code"].as_i64().unwrap_or(0);
+            let message = error["message"]
+                .as_str()
+                .unwrap_or("tool call failed")
+                .to_owned();
+            let code = if code == -32602 {
+                Code::InvalidArgument
+            } else {
+                Code::Internal
+            };
+            return Err(status(code, ErrorReason::Unspecified, message));
+        }
+        Ok(call_response(&value["result"]))
+    }
+
+    /// Opens a `CallSealedTool` envelope with this guest's own key.
+    /// The errors never quote the opened call.
+    fn open_sealed_call(&self, wire: &[u8]) -> Result<SealedCall, Status> {
+        let refused = |e| crate::error::invalid(format!("sealed call: {e}"));
+        let envelope = cua_machine_seal::SealedEnvelope::from_bytes(wire).map_err(refused)?;
+        let keypair = self.ctx.machine_seal().ok_or_else(|| {
+            crate::error::unsupported(
+                cua_machine_seal::SEALED_CALL_FEATURE,
+                "this guest has no sealed-delivery key",
+            )
+        })?;
+        // Only the sender knows the Space's instance id. It is authenticated
+        // with the call, so an envelope relabelled on the way does not open.
+        let plaintext = cua_machine_seal::open(
+            &keypair,
+            envelope.space_id(),
+            cua_machine_seal::purpose::KEYVAULT_SITE_LOGIN,
+            &self.ctx.seal_replay_guard(),
+            &envelope,
+        )
+        .map_err(refused)?;
+        serde_json::from_slice(&plaintext)
+            .map_err(|_| crate::error::invalid("sealed call: not a tool call"))
     }
 }
 
@@ -150,72 +256,43 @@ impl DriverService for DriverServiceImpl {
     ) -> Result<Response<CallToolResponse>, Status> {
         let principal = caller(&request).principal;
         let body = request.into_inner();
-        let tools = self.tools()?.clone();
-        let list = tools.admission_inventory();
-        let known = list
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| tools.iter().any(|t| t["name"] == body.name.as_str()));
-        if !known {
-            return Err(status(
-                Code::NotFound,
-                ErrorReason::Unspecified,
-                format!("unknown tool {:?}", body.name),
-            ));
-        }
         let arguments: Value = if body.arguments_json.trim().is_empty() {
             json!({})
         } else {
             serde_json::from_str(&body.arguments_json)
                 .map_err(|e| crate::error::invalid(format!("arguments_json: {e}")))?
         };
-        if !arguments.is_object() {
-            return Err(crate::error::invalid(
-                "arguments_json must be a JSON object",
-            ));
-        }
-        let rpc: RpcRequest = serde_json::from_value(json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": { "name": body.name, "arguments": arguments },
-        }))
-        .map_err(|e| crate::error::internal(e.to_string()))?;
-        let session = format!(
-            "grpc-{}",
-            principal
-                .map(|p| p.id)
-                .filter(|id| !id.is_empty())
-                .unwrap_or_else(|| "anonymous".into())
-        );
-        let call = handle_request_with_transport_session(rpc, json!(1), tools.as_ref(), &session);
-        let response = match crate::util::duration(body.timeout.as_ref()).filter(|d| !d.is_zero()) {
-            Some(limit) => tokio::time::timeout(limit, call).await.map_err(|_| {
+        self.dispatch(principal, &body.name, arguments, body.timeout.as_ref())
+            .await
+            .map(Response::new)
+    }
+
+    async fn call_sealed_tool(
+        &self,
+        request: Request<CallSealedToolRequest>,
+    ) -> Result<Response<CallSealedToolResponse>, Status> {
+        let principal = caller(&request).principal;
+        let body = request.into_inner();
+        let SealedCall { name, arguments } = self.open_sealed_call(&body.sealed_call)?;
+        // The answer goes back in the clear: no text from the tool or the
+        // dispatcher, which could quote an argument.
+        let response = self
+            .dispatch(principal, &name, arguments, body.timeout.as_ref())
+            .await
+            .map_err(|e| {
                 status(
-                    Code::DeadlineExceeded,
+                    e.code(),
                     ErrorReason::Unspecified,
-                    format!("tool {:?} did not finish within {limit:?}", body.name),
+                    "the sealed tool call could not be dispatched",
                 )
-            })?,
-            None => tokio::time::timeout(Duration::from_secs(24 * 3600), call)
-                .await
-                .map_err(|_| crate::error::internal("tool call timed out"))?,
-        };
-        let value =
-            serde_json::to_value(&response).map_err(|e| crate::error::internal(e.to_string()))?;
-        if let Some(error) = value.get("error").filter(|e| !e.is_null()) {
-            let code = error["code"].as_i64().unwrap_or(0);
-            let message = error["message"]
-                .as_str()
-                .unwrap_or("tool call failed")
-                .to_owned();
-            let code = if code == -32602 {
-                Code::InvalidArgument
+            })?;
+        Ok(Response::new(CallSealedToolResponse {
+            structured_json: if response.is_error {
+                String::new()
             } else {
-                Code::Internal
-            };
-            return Err(status(code, ErrorReason::Unspecified, message));
-        }
-        Ok(Response::new(call_response(&value["result"])))
+                response.structured_json
+            },
+            is_error: response.is_error,
+        }))
     }
 }

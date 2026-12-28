@@ -220,6 +220,11 @@ impl ServerBuilder {
                 Some(_) => feature("driver", true, ""),
                 None => feature("driver", false, NO_REGISTRY),
             },
+            // `DriverService.CallSealedTool`.
+            match &tools {
+                Some(_) => feature(cua_machine_seal::SEALED_CALL_FEATURE, true, ""),
+                None => feature(cua_machine_seal::SEALED_CALL_FEATURE, false, NO_REGISTRY),
+            },
         ];
         for app in teleport.supported_apps() {
             core_features.push(feature(&format!("teleport.{app}"), true, ""));
@@ -255,7 +260,7 @@ impl ServerBuilder {
                     .into_server(),
             )
             .add_service(FilesystemServiceImpl::new(fs.clone()).into_server())
-            .add_service(DriverServiceImpl::new(tools.clone()).into_server())
+            .add_service(DriverServiceImpl::new(tools.clone(), ctx.clone()).into_server())
             .add_service(teleport.into_server())
             .add_service(TunnelServiceImpl::new(tunnel.clone()).into_server())
             .add_service(VolumeServiceImpl::new(volume.clone()).into_server())

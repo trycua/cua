@@ -25,8 +25,9 @@
 //! Nothing here mints its own approval or ever returns raw secret values.
 
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use crate::daemon::site_login::{SpaceDriver, fill_with_driver};
 use crate::teleport::{AppSessions, TeleportScope};
 use base64::Engine as _;
 use cua_keyvault::broker::{
@@ -38,6 +39,7 @@ use cua_keyvault::caller::{CallerIdentity, Signing};
 use cua_keyvault::model::{ItemKind, LoginRecord, PayloadEntry};
 use cua_keyvault::record::{self, CookieRecord, ExportOptions};
 use cua_keyvault::{Error as KvError, Result as KvResult};
+use cua_machine_seal::PinStore;
 use cua_spaces::instance::{SpaceEnd, SpaceRetirement};
 use cua_spaces::{SpaceId, Spaces};
 use cua_spacesd_client::pb;
@@ -90,6 +92,10 @@ pub struct DaemonBackend {
     /// Builds the providers for a capture of a named browser profile
     /// (`--profile "Profile 1"`); tests swap in hermetic ones.
     profiled: ProfiledSessions,
+    /// The sealed-delivery key of each Space a sign-in went to, by instance
+    /// id. Opened on first use and kept, so two sign-ins never overwrite each
+    /// other's pin.
+    seal_pins: Mutex<Option<Arc<PinStore>>>,
 }
 
 /// Providers acting on a host with one browser profile selected.
@@ -112,7 +118,21 @@ impl DaemonBackend {
                     ),
                 )
             }),
+            seal_pins: Mutex::new(None),
         }
+    }
+
+    /// The pinned keys. Without them a changed key would go unnoticed, so a
+    /// store that cannot be read refuses the sign-in.
+    fn seal_pins(&self) -> KvResult<Arc<PinStore>> {
+        let mut slot = self.seal_pins.lock().expect("seal pins");
+        if let Some(pins) = slot.as_ref() {
+            return Ok(pins.clone());
+        }
+        let path = self.spaces.home_dir().join("site-login-seal-pins");
+        let pins =
+            PinStore::open(path).map_err(|e| backend_err("read the pinned Space keys", e))?;
+        Ok(slot.insert(Arc::new(pins)).clone())
     }
 
     /// Uses `build` for the providers of a named browser profile instead of
@@ -842,7 +862,12 @@ impl Backend for DaemonBackend {
 
     async fn fill_login(&self, target: &Target, fill: &LoginFill) -> KvResult<LoginFilled> {
         let space = self.open_target(target).await?;
-        crate::daemon::site_login::fill_with_driver(&space, fill).await
+        let driver = SpaceDriver {
+            space: &space,
+            instance: &target.id,
+            pins: self.seal_pins()?,
+        };
+        fill_with_driver(&driver, fill).await
     }
 
     async fn deliver(
@@ -1587,11 +1612,6 @@ impl SiteLoginBroker for McpSiteLoginBroker {
                                 target_id: ask.browser.target_id.clone(),
                                 tab_id: ask.browser.tab_id.clone(),
                             },
-                            // Threaded through for S1's relay plaintext
-                            // gate (cua-spaces-ext/src/daemon/site_login.rs);
-                            // not otherwise touching this file (wt/chrome-kv
-                            // owns it).
-                            relay_plaintext_ack: ask.relay_plaintext_ack,
                         },
                     )
                     .await

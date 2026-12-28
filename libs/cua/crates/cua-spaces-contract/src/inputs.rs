@@ -1553,11 +1553,6 @@ pub struct RequestSiteLogin {
     /// most 120.
     #[serde(default)]
     pub wait_secs: Option<u32>,
-    /// Sends the password over a relay connection that predates end-to-end
-    /// sealing even though the relay could read it in transit. Default
-    /// `false`: such a Space refuses the fill instead (S1).
-    #[serde(default)]
-    pub relay_plaintext_ack: bool,
 }
 
 /// `hotspot_start`: route the Space's egress through this computer.

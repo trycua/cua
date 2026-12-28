@@ -1652,6 +1652,7 @@ pub fn tools() -> Vec<Tool> {
             rust_symbol: "site_login::request_site_login",
             notes: &[
                 "The password never reaches the caller: the Keyvault fills the form through the Space's cua-driver and returns only a masked username.",
+                "The password is always sealed to the Space's own key. A Space that cannot open a sealed sign-in is refused, and no argument overrides that.",
                 "Approval is required by default for every sign-in (one use per approval); only an unattended rule the user wrote skips it.",
             ],
             ..Spec::new("request_site_login", "Sign in to a site in the Space with the user's saved password.")

@@ -123,6 +123,7 @@ pub const JSON_UNARY_METHODS: &[&str] = &[
     "/cua.env.v1.ComputerService/ListDisplays",
     "/cua.env.v1.DriverService/ListTools",
     "/cua.env.v1.DriverService/CallTool",
+    "/cua.env.v1.DriverService/CallSealedTool",
     "/cua.env.v1.FilesystemService/Stat",
     "/cua.env.v1.FilesystemService/ListDir",
     "/cua.env.v1.FilesystemService/MakeDir",
@@ -422,6 +423,14 @@ pub(crate) async fn call_unary<C: Channel>(ch: C, path: &str, json: &str) -> Res
             unary::<C, pb::CallToolRequest, pb::CallToolResponse>(
                 ch,
                 "/cua.env.v1.DriverService/CallTool",
+                json,
+            )
+            .await
+        }
+        "/cua.env.v1.DriverService/CallSealedTool" => {
+            unary::<C, pb::CallSealedToolRequest, pb::CallSealedToolResponse>(
+                ch,
+                "/cua.env.v1.DriverService/CallSealedTool",
                 json,
             )
             .await

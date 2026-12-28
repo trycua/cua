@@ -30,9 +30,10 @@
 use crate::error::status_with_reason;
 use cua_proto::env::v1::{
     self as pb, accessibility_service_server::*, agent_runs_service_server::*,
-    computer_service_server::*, filesystem_service_server::*, presence_service_server::*,
-    process_service_server::*, stream_service_server::*, system_service_server::*,
-    teleport_service_server::*, tunnel_service_server::*, windows_service_server::*,
+    computer_service_server::*, driver_service_server::*, filesystem_service_server::*,
+    presence_service_server::*, process_service_server::*, stream_service_server::*,
+    system_service_server::*, teleport_service_server::*, tunnel_service_server::*,
+    windows_service_server::*,
 };
 use futures_util::StreamExt;
 use http::{Request, Response};
@@ -57,6 +58,19 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Status, body::Body};
 
 type Stream<T> = Pin<Box<dyn futures_util::Stream<Item = Result<T, Status>> + Send>>;
+
+/// One call a mock's driver got ([`MockState::set_driver`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MockDriverCall {
+    /// `CallTool`: the tool and its arguments, as anything on the path reads
+    /// them.
+    Tool(String, String),
+    /// `CallSealedTool`: the envelope's bytes.
+    Sealed(Vec<u8>),
+}
+
+/// A mock's driver: answers each call with its structured result (JSON).
+pub type MockDriver = Arc<dyn Fn(MockDriverCall) -> Result<String, Status> + Send + Sync>;
 
 /// How the mock authenticates callers.
 #[derive(Clone, Default)]
@@ -359,6 +373,8 @@ pub struct MockState {
     /// older guest) unless a test sets one with
     /// [`MockState::set_machine_seal_public_key`].
     machine_seal_public_key: Mutex<Vec<u8>>,
+    /// Answers `DriverService` calls ([`MockState::set_driver`]).
+    driver: Mutex<Option<MockDriver>>,
     /// In-progress teleport imports by id.
     teleport_uploads: Mutex<HashMap<String, TeleportUpload>>,
     teleport_imports: Mutex<Vec<TeleportImport>>,
@@ -812,6 +828,22 @@ impl MockState {
     pub fn set_machine_seal_public_key(&self, key: [u8; 32]) {
         *self.machine_seal_public_key.lock().unwrap() = key.to_vec();
     }
+
+    /// Report no sealed-delivery key again (an older guest).
+    pub fn clear_machine_seal_public_key(&self) {
+        self.machine_seal_public_key.lock().unwrap().clear();
+    }
+
+    /// Answers `DriverService` tool calls with `driver` (without one they
+    /// are UNIMPLEMENTED).
+    pub fn set_driver(&self, driver: MockDriver) {
+        *self.driver.lock().unwrap() = Some(driver);
+    }
+
+    fn drive(&self, call: MockDriverCall) -> Result<String, Status> {
+        let driver = self.driver.lock().unwrap().clone();
+        driver.ok_or_else(|| Status::unimplemented("mock has no driver"))?(call)
+    }
 }
 
 /// A mock window.
@@ -948,6 +980,7 @@ impl MockServer {
                 .add_service(StreamServiceServer::new(svc.clone()))
                 .add_service(PresenceServiceServer::new(svc.clone()))
                 .add_service(TunnelServiceServer::new(svc.clone()))
+                .add_service(DriverServiceServer::new(svc.clone()))
                 .add_service(
                     TeleportServiceServer::new(svc)
                         .max_decoding_message_size(64 << 20)
@@ -3393,6 +3426,43 @@ impl TeleportService for Svc {
 }
 
 // ------------------------------------------------------------------ Tunnel
+
+#[tonic::async_trait]
+impl DriverService for Svc {
+    async fn list_tools(
+        &self,
+        _: tonic::Request<pb::ListToolsRequest>,
+    ) -> Result<tonic::Response<pb::ListToolsResponse>, Status> {
+        Err(Status::unimplemented("mock lists no tools"))
+    }
+
+    async fn call_tool(
+        &self,
+        r: tonic::Request<pb::CallToolRequest>,
+    ) -> Result<tonic::Response<pb::CallToolResponse>, Status> {
+        let r = r.into_inner();
+        let structured_json = self
+            .0
+            .drive(MockDriverCall::Tool(r.name, r.arguments_json))?;
+        Ok(tonic::Response::new(pb::CallToolResponse {
+            structured_json,
+            ..Default::default()
+        }))
+    }
+
+    async fn call_sealed_tool(
+        &self,
+        r: tonic::Request<pb::CallSealedToolRequest>,
+    ) -> Result<tonic::Response<pb::CallSealedToolResponse>, Status> {
+        let structured_json = self
+            .0
+            .drive(MockDriverCall::Sealed(r.into_inner().sealed_call))?;
+        Ok(tonic::Response::new(pb::CallSealedToolResponse {
+            structured_json,
+            is_error: false,
+        }))
+    }
+}
 
 #[tonic::async_trait]
 impl TunnelService for Svc {

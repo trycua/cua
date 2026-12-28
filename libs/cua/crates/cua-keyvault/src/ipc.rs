@@ -227,11 +227,6 @@ pub fn error_code(e: &Error) -> &'static str {
         Error::Locked => "locked",
         Error::NoVault(_) => "no_vault",
         Error::Disabled => "disabled",
-        // Distinguishable from a plain "forbidden" (S1): the caller can
-        // retry with relay_plaintext_ack instead of treating this as a
-        // dead end, the way a UI shows an acknowledgement prompt rather
-        // than a raw error.
-        Error::Forbidden(m) if m.contains("relay_plaintext_ack") => "relay_plaintext_unsealed",
         Error::Forbidden(_) => "forbidden",
         Error::PresenceFailed(_) => "presence_failed",
         Error::Denied(_) => "denied",

@@ -15,6 +15,11 @@ service DriverService {
   rpc ListTools(ListToolsRequest) returns (ListToolsResponse);
   // Invokes one tool.
   rpc CallTool(CallToolRequest) returns (CallToolResponse);
+  // Invokes one tool with a call only this guest can read: it is sealed to
+  // `GetCapabilitiesResponse.machine_seal_public_key`, so whatever carries the
+  // connection sees ciphertext. The Keyvault types saved passwords with it
+  // (feature `driver.sealed_call`).
+  rpc CallSealedTool(CallSealedToolRequest) returns (CallSealedToolResponse);
 }
 
 // Request for `DriverService.ListTools`.
@@ -53,6 +58,27 @@ message CallToolRequest {
   string arguments_json = 2;
   // Abort the call after this long. Unset means the tool's own default.
   google.protobuf.Duration timeout = 3;
+}
+
+// Request for `DriverService.CallSealedTool`.
+message CallSealedToolRequest {
+  // A `cua-machine-seal` envelope with purpose `keyvault.site_login`, bound to
+  // the instance id of the Space the sender authorized. It holds the call as
+  // JSON text: `{"name": <tool>, "arguments": {...}}`. An envelope that is
+  // stale, replayed, altered or sealed to another key is refused.
+  bytes sealed_call = 1;
+  // Abort the call after this long. Unset means the tool's own default.
+  google.protobuf.Duration timeout = 2;
+}
+
+// Response for `DriverService.CallSealedTool`. It is not sealed, so it leaves
+// out everything that could repeat an argument: a failure says only that the
+// tool failed.
+message CallSealedToolResponse {
+  // Structured result as JSON text. Empty when the tool failed.
+  string structured_json = 1;
+  // True if the tool reported a failure.
+  bool is_error = 2;
 }
 
 // An image produced by a tool.

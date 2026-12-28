@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.18](https://github.com/trycua/cua/compare/cua-spaces-v0.46.17...cua-spaces-v0.46.18) (2026-12-28)
+
+
+### Bug Fixes
+
+* **spaces:** harden desktop links, page policy and the TypeScript HTTP transport ([#10875](https://github.com/trycua/cua/issues/10875)) ([a8329ac](https://github.com/trycua/cua/commit/a8329acc0a08aff051e932fd7ef373b036466c17))
+
 ## [0.46.17](https://github.com/trycua/cua/compare/cua-spaces-v0.46.16...cua-spaces-v0.46.17) (2026-12-28)
 
 

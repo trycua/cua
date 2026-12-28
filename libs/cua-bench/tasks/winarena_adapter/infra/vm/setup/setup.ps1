@@ -115,34 +115,19 @@ $toolsList = Get-Tools -toolsConfigJson $toolsConfigJson
 
 ## - uv (Python package manager)
 Write-Host "Installing uv (Python package manager)..."
-$uvInstallerScript = "$env:TEMP\uv_installer.ps1"
-Invoke-WebRequest -Uri "https://astral.sh/uv/install.ps1" -OutFile $uvInstallerScript
-powershell -ExecutionPolicy Bypass -File $uvInstallerScript
-
-# Add uv to PATH - must be done AFTER installer completes
 $uvPath = "$env:USERPROFILE\.local\bin"
+$uvExePath = Join-Path $uvPath "uv.exe"
+$uvToolDetails = Get-ToolDetails -toolsList $toolsList -toolName "uv"
+if (-not (Install-ExecutableFromZip -toolDetails $uvToolDetails -executable "uv.exe" -destination $uvExePath)) {
+    throw "uv could not be installed; everything else in the setup needs it."
+}
+Write-Host "uv installed at: $uvExePath"
 
 # Update PATH for current session (required immediately after uv install)
 $env:PATH = "$uvPath;$env:PATH"
 
 # Also persist to user PATH for future sessions
 Add-ToEnvPath -NewPath $uvPath
-
-# Verify uv is accessible
-Write-Host "Verifying uv installation..."
-$uvExePath = Join-Path $uvPath "uv.exe"
-if (Test-Path $uvExePath) {
-    Write-Host "uv installed successfully at: $uvExePath"
-} else {
-    Write-Host "WARNING: uv.exe not found at expected path: $uvExePath"
-    Write-Host "Waiting for installation to complete..."
-    Start-Sleep -Seconds 5
-    if (Test-Path $uvExePath) {
-        Write-Host "uv.exe now available."
-    } else {
-        Write-Error "uv installation may have failed. Check manually."
-    }
-}
 
 ## - Python 3.12 via uv
 Write-Host "Installing Python 3.12 via uv..."
@@ -169,7 +154,7 @@ try {
 } catch {
     Write-Host "Git is not installed. Downloading and installing Git..."
     $gitInstallerFilePath = "$env:TEMP\git_installer.exe"
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $gitToolDetails.mirrors -outfile $gitInstallerFilePath
+    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $gitToolDetails.mirrors -sha256 $gitToolDetails.sha256 -outfile $gitInstallerFilePath
     if (-not $downloadResult) {
         Write-Host "Failed to download Git. Please try again later or install manually."
     } else {
@@ -201,7 +186,7 @@ if ($installWinarenaApps) {
 
         $7ZipInstallerFilePath = "$env:TEMP\7_zip.exe"
         Write-Host "$($7ZipToolDetails.mirrors)"
-        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $7ZipToolDetails.mirrors -outfile $7ZipInstallerFilePath
+        $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $7ZipToolDetails.mirrors -sha256 $7ZipToolDetails.sha256 -outfile $7ZipInstallerFilePath
         if (-not $downloadResult) {
             Write-Host "Failed to download 7-Zip. Please try again later or install manually."
         } else {
@@ -222,7 +207,7 @@ if (Get-Command ffmpeg -ErrorAction SilentlyContinue) {
 } else {
     Write-Host "ffmpeg is not installed. Installing it."
     $ffpmegInstallerFilePath = "C:\ffmpeg.7z"
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $ffpmegToolDetails.mirrors -outfile $ffpmegInstallerFilePath
+    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $ffpmegToolDetails.mirrors -sha256 $ffpmegToolDetails.sha256 -outfile $ffpmegInstallerFilePath
     if (-not $downloadResult) {
         Write-Host "Failed to download ffmpeg. Please try again later or install manually."
     } else {
@@ -262,12 +247,12 @@ if (Get-Command $chromeAlias -ErrorAction SilentlyContinue) {
 } else {
     # Download the installer to the Temp directory
     $chromeInstallerFilePath = "$env:TEMP\chrome_installer.exe"
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $chromeToolDetails.mirrors -outfile $chromeInstallerFilePath
+    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $chromeToolDetails.mirrors -sha256 $chromeToolDetails.sha256 -outfile $chromeInstallerFilePath
     if (-not $downloadResult) {
         Write-Host "Failed to download Google Chrome. Please try again later or install manually."
     } else {
         # Execute the installer silently with elevated permissions
-        Start-Process -FilePath $chromeInstallerFilePath -ArgumentList "/silent", "/install" -Verb RunAs -Wait
+        Start-Process -FilePath $chromeInstallerFilePath -ArgumentList "--do-not-launch-chrome", "--system-level" -Verb RunAs -Wait
 
         # Remove the installer file after installation
         Remove-Item -Path $chromeInstallerFilePath
@@ -302,7 +287,7 @@ if (-not [string]::IsNullOrWhiteSpace($installedVersion)) {
     Write-Host "LibreOffice is not installed. Downloading and installing LibreOffice..."
     $libreOfficeInstallerFilePath = "$env:TEMP\libreOffice_installer.exe"
     
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $libreOfficeToolDetails.mirrors -outfile $libreOfficeInstallerFilePath
+    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $libreOfficeToolDetails.mirrors -sha256 $libreOfficeToolDetails.sha256 -outfile $libreOfficeInstallerFilePath
     if (-not $downloadResult) {
         Write-Host "Failed to download LibreOffice. Please try again later or install manually."
     } else {
@@ -326,7 +311,7 @@ if (Test-Path $vlcExecutableFilePath) {
 } else {
     # Download the installer to the Temp directory
     $vlcInstallerFilePath = "$env:TEMP\vlc_installer.exe"
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $vlcToolDetails.mirrors -outfile $vlcInstallerFilePath
+    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $vlcToolDetails.mirrors -sha256 $vlcToolDetails.sha256 -outfile $vlcInstallerFilePath
     if (-not $downloadResult) {
         Write-Host "Failed to download VLC. Please try again later or install manually."
     } else {
@@ -358,7 +343,7 @@ if (Test-Path $gimpExecutablePath) {
 } else {
     # Download the installer to the Temp directory
     $gimpInstallerFilePath = "$env:TEMP\gimp_installer.exe"
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $gimpToolDetails.mirrors -outfile $gimpInstallerFilePath
+    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $gimpToolDetails.mirrors -sha256 $gimpToolDetails.sha256 -outfile $gimpInstallerFilePath
     if (-not $downloadResult) {
         Write-Host "Failed to download GIMP. Please try again later or install manually."
     } else {
@@ -390,7 +375,7 @@ if (Test-Path $vsCodeExecutablePath) {
 } else {
     # Download the installer to the Temp directory
     $vsCodeInstallerFilePath = "$env:TEMP\VSCodeSetup.exe"
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $vsCodeToolDetails.mirrors -outfile $vsCodeInstallerFilePath
+    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $vsCodeToolDetails.mirrors -sha256 $vsCodeToolDetails.sha256 -outfile $vsCodeInstallerFilePath
     if (-not $downloadResult) {
         Write-Host "Failed to download VS Code. Please try again later or install manually."
     } else {
@@ -441,7 +426,7 @@ if (Test-Path $thunderbirdExecutablePath) {
 } else {
     # Download the installer to the Temp directory
     $thunderbirdInstallerFilePath = "$env:TEMP\ThunderbirdSetup.exe"
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $thunderbirdToolDetails.mirrors -outfile $thunderbirdInstallerFilePath
+    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $thunderbirdToolDetails.mirrors -sha256 $thunderbirdToolDetails.sha256 -outfile $thunderbirdInstallerFilePath
     if (-not $downloadResult) {
         Write-Host "Failed to download Thunderbird. Please try again later or install manually."
     } else {
@@ -481,8 +466,7 @@ $caddyProxyExecutablePath = "C:\Users\$env:USERNAME\caddy_windows_amd64.exe"
 if (Test-Path $caddyProxyExecutablePath) {
     Write-Host "Caddy Server is already installed."
 } else {
-    # Download the installer to the Temp directory
-    $downloadResult = Invoke-DownloadFileFromAvailableMirrors -mirrorUrls $caddyProxyToolDetails.mirrors -outfile $caddyProxyExecutablePath
+    $downloadResult = Install-ExecutableFromZip -toolDetails $caddyProxyToolDetails -executable "caddy.exe" -destination $caddyProxyExecutablePath
     if (-not $downloadResult) {
         Write-Host "Failed to download Caddy Proxy. Please try again later or install manually."
     } else {

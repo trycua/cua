@@ -1,3 +1,4 @@
+import ast
 import io
 import json
 import logging
@@ -93,8 +94,8 @@ print("Result:", "true" if file_content == png_files else "false")
     if output_lines[0] == f"File {file_path} does not exist":
         logger.error("Text file does not exist")
         return "false"
-    file_content = eval(output_lines[0].split(":", 1)[1])
-    png_files = eval(output_lines[1].split(":", 1)[1])
+    file_content = ast.literal_eval(output_lines[0].split(":", 1)[1].strip())
+    png_files = ast.literal_eval(output_lines[1].split(":", 1)[1].strip())
     result = output_lines[2].split(":", 1)[1].strip()
     logger.info(f"PNG file names check result: {result}")
     logger.info(f"Files in text file: {set(file_content)}")

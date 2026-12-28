@@ -19,10 +19,11 @@ pub mod export;
 pub mod firmware;
 mod golden;
 pub mod img;
+mod layers;
 pub mod qmp;
 pub mod snapshot;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -537,6 +538,10 @@ pub struct QemuRuntime {
 
 const LAYERS: &str = "_layers";
 
+/// How long a layer collection waits for the disks being made (a live fork
+/// or checkpoint takes as long as writing the VM's memory).
+const GC_WAIT: Duration = Duration::from_secs(5);
+
 /// Directory (under the VM root) of stable paths for running warm-pool
 /// members. A pool member's QEMU opens its disk, seed and varstore through
 /// `_run/<member>/...`, a symlink to the member's directory that a claim
@@ -610,7 +615,8 @@ impl QemuRuntime {
             std::fs::remove_dir_all(self.dir(name))?;
             drop(_g);
             drop(owner);
-            return self.collect_layers().await;
+            self.collect_layers().await;
+            return Ok(());
         }
         // Stopping a VM waits on its own process, so it runs outside the
         // runtime lock and deletes of many VMs overlap.
@@ -627,7 +633,8 @@ impl QemuRuntime {
             let _ = std::fs::remove_dir_all(gateway_run_dir(&self.dir(name)));
         }
         drop(owner);
-        self.collect_layers().await
+        self.collect_layers().await;
+        Ok(())
     }
 
     fn dir(&self, name: &str) -> PathBuf {
@@ -2090,53 +2097,41 @@ impl QemuRuntime {
     /// quadratic. Deletes that wait together share collections: a delete
     /// returns once a collection that began after its own removal has
     /// finished (its own, or one a concurrent delete ran).
-    async fn collect_layers(&self) -> Result<()> {
+    ///
+    /// The removal it follows is done, so a collection that cannot run (a
+    /// disk is being made in another process, or some entry cannot be read)
+    /// is no error of it: every layer stays, for the next one.
+    async fn collect_layers(&self) {
         use std::sync::atomic::Ordering::SeqCst;
         let ticket = self.gc_asked.fetch_add(1, SeqCst) + 1;
         let mut done = self.gc_done.lock().await;
         if *done >= ticket {
-            return Ok(());
+            return;
         }
+        let deadline = tokio::time::Instant::now() + GC_WAIT;
+        let (_g, lock) = loop {
+            let g = self.lock.lock().await;
+            match self.lock_goldens() {
+                Ok(Some(lock)) => break (g, Ok(lock)),
+                Ok(None) if tokio::time::Instant::now() < deadline => {}
+                Ok(None) => {
+                    let busy = "a VM is being created, forked, checkpointed, claimed or imported";
+                    break (g, Err(VmmError::other(busy)));
+                }
+                Err(e) => break (g, Err(e)),
+            }
+            // Never waited for with the runtime lock: a start that holds the
+            // golden one may need it.
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
         // Every removal up to `upto` happened before this collection starts.
         let upto = self.gc_asked.load(SeqCst);
-        let _g = self.lock.lock().await;
         self.gc_runs.fetch_add(1, SeqCst);
-        self.gc_layers().await?;
+        if let Err(e) = lock.and_then(|lock| self.gc_layers(&lock)) {
+            tracing::warn!(error = %e, "unused QEMU disk layers were not collected");
+        }
         *done = upto;
-        Ok(())
-    }
-
-    /// Delete layer files no remaining entry references.
-    async fn gc_layers(&self) -> Result<()> {
-        let layers = self.layers_dir();
-        let Ok(entries) = std::fs::read_dir(&layers) else {
-            return Ok(());
-        };
-        let mut used: BTreeSet<PathBuf> = BTreeSet::new();
-        // Overlays name their backing by path: header reads instead of a
-        // `qemu-img info` per entry (a delete of one of N forks would
-        // otherwise run N of them, under the lock). A fork source's empty
-        // fork overlay holds its layer too.
-        for st in self.all_states()? {
-            let template = self.dir(&st.name).join(FORK_OVERLAY);
-            for top in [st.disk.clone(), template] {
-                if !top.exists() {
-                    continue;
-                }
-                for f in std::iter::once(top.clone()).chain(backing_files(&top)) {
-                    used.insert(std::fs::canonicalize(&f).unwrap_or(f));
-                }
-            }
-        }
-        for e in entries.flatten() {
-            let p = std::fs::canonicalize(e.path()).unwrap_or_else(|_| e.path());
-            if !used.contains(&p) {
-                tracing::debug!(layer = %p.display(), "removing unreferenced layer");
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-        self.gc_imported(&self.all_states()?);
-        Ok(())
     }
 
     /// The bootable instances under this runtime's root: [`Runtime::list`]
@@ -2659,17 +2654,34 @@ pub fn usernet_established(table: &str, host_port: u16, guest_port: u16) -> bool
 fn next_backing(path: &Path) -> std::io::Result<Option<PathBuf>> {
     use std::io::{Error, ErrorKind, Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(path)?;
-    let mut h = [0u8; 20];
-    match f.read_exact(&mut h) {
-        Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-        other => other?,
+    let mut h = [0u8; disk_image::V2_HEADER];
+    let mut n = 0;
+    while n < h.len() {
+        match f.read(&mut h[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
-    if h[..4] != *b"QFI\xfb" {
+    if n < 4 || h[..4] != *b"QFI\xfb" {
         return Ok(None);
+    }
+    if n < h.len() {
+        return Err(Error::new(
+            ErrorKind::UnexpectedEof,
+            "its qcow2 header is truncated",
+        ));
     }
     let off = u64::from_be_bytes(h[8..16].try_into().expect("8 bytes"));
     let len = u32::from_be_bytes(h[16..20].try_into().expect("4 bytes")) as usize;
-    if off == 0 || len == 0 {
+    if (off == 0) != (len == 0) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "its qcow2 header has half a backing file reference",
+        ));
+    }
+    if off == 0 {
         return Ok(None);
     }
     if len > 4096 {
@@ -4638,7 +4650,7 @@ mod tests {
             let layer = r.layers_dir().join(format!("l{i}.qcow2"));
             std::fs::write(&layer, b"x").unwrap();
             tasks.push(tokio::spawn(async move {
-                r.collect_layers().await.unwrap();
+                r.collect_layers().await;
                 assert!(
                     !layer.exists(),
                     "layer {i} still there after its delete returned"

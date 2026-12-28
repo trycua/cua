@@ -398,7 +398,7 @@ export class Thread {
         yield state
       }
       if (SETTLED.has(s.status)) return
-      await new Promise((r) => setTimeout(r, interval))
+      await pause(interval, options.signal)
     }
   }
 
@@ -408,11 +408,35 @@ export class Thread {
     return { stopped: r.ok, reason: r.reason }
   }
 
-  /** Stops the run and deletes a dedicated Space created for it. */
+  /**
+   * Stops the run and deletes a dedicated Space created for it. When the Space
+   * stays, this rejects unless the run was seen to stop: the agent would
+   * otherwise keep working in it unnoticed.
+   */
   async close(): Promise<void> {
-    await this.stop().catch(() => undefined)
-    if (this.deleteOnClose) await wrapErrors(() => this.spaces.delete_(this.space.id()))
+    if (this.deleteOnClose) {
+      // The delete ends the run whether or not it could be stopped first.
+      await this.stop().catch(() => undefined)
+      await wrapErrors(() => this.spaces.delete_(this.space.id()))
+      return
+    }
+    const { stopped, reason } = await this.stop()
+    if (!stopped) throw SpacesError.protocol(`${this.runId} may still be running: ${reason}`)
   }
+}
+
+/** Waits `ms`, or until `signal` aborts. */
+function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener("abort", done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    if (signal?.aborted) done()
+    else signal?.addEventListener("abort", done, { once: true })
+  })
 }
 
 function asStatus(value: string): AgentStatus {

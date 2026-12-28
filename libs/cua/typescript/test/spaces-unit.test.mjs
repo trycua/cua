@@ -7,10 +7,11 @@
 import assert from "node:assert/strict"
 import { createServer } from "node:http"
 import { getEventListeners } from "node:events"
-import { mkdtempSync, writeFileSync } from "node:fs"
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { test } from "node:test"
+import { inspect } from "node:util"
 
 import { isSpacesError, toSpacesError, parsePlanLimit, PlanLimitError, SpacesError } from "../dist/spaces/errors.js"
 import { TranscriptAdapter, detectApproval } from "../dist/spaces/events.js"
@@ -140,6 +141,42 @@ test("approval detection fires only on a trailing prompt", () => {
 })
 
 // -- errors -----------------------------------------------------------------
+
+test("approval detection keeps the prompt and its options", () => {
+  assert.deepEqual(detectApproval("Overwrite a [draft] file? ( Yes / no ) ?\n"), {
+    prompt: "Overwrite a [draft] file?",
+    options: ["Yes", "no"],
+  })
+  assert.deepEqual(detectApproval("1. keep\n2) drop  it\nWhich one?"), {
+    prompt: "Which one?",
+    options: ["keep", "drop  it"],
+  })
+})
+
+test("hostile agent output is read in linear time", () => {
+  const inputs = {
+    "approval spaces": [" ".repeat(50_000) + "x" + " ".repeat(50_000) + "y"],
+    "approval brackets": ["(y/n)" + " ".repeat(50_000) + "x"],
+    "path segments": ["/" + "a/".repeat(50_000)],
+    "path starts": ["/a-".repeat(50_000)],
+    "url punctuation": ["https://x" + ".".repeat(100_000) + "x"],
+    "no overlap": ["a".repeat(100_000) + "b", "a".repeat(100_000) + "c"],
+  }
+  for (const [name, tails] of Object.entries(inputs)) {
+    const adapter = new TranscriptAdapter()
+    const start = performance.now()
+    for (const tail of tails) adapter.ingest(tail)
+    const ms = performance.now() - start
+    assert.ok(ms < 1000, `${name} blocked the event loop for ${Math.round(ms)} ms`)
+  }
+})
+
+test("a poll without output is not lost output", () => {
+  const adapter = new TranscriptAdapter()
+  adapter.ingest("one\n")
+  assert.deepEqual(adapter.ingest(""), [])
+  assert.deepEqual(adapter.ingest("one\ntwo\n").map((e) => e.text), ["two"])
+})
 
 test("native CuaError variants map to stable codes", () => {
   const native = (tag) => Object.assign(new Error(`${tag}: x`), { tag })
@@ -283,6 +320,31 @@ test("closing a dedicated thread deletes the Space it created", async () => {
   assert.equal(thread.isolation, "space")
   await thread.close()
   assert.deepEqual(spaces.deleted, [space.id()])
+})
+
+const keptThread = (space) =>
+  new Thread({ runId: "run-1", agent: "claude-code", space, spaces: scriptedSpaces(space), isolation: "space", deleteOnClose: false })
+
+test("closing a thread whose Space stays reports a run that did not stop", async () => {
+  const unproven = scriptedSpace(["running"])
+  unproven.agentStop = async (runId) => ({ runId, ok: false, reason: "still alive", json: "{}" })
+  await assert.rejects(keptThread(unproven).close(), /run-1 may still be running: still alive/)
+  const unreachable = scriptedSpace(["running"])
+  unreachable.agentStop = async () => {
+    throw new Error("could not reach the Space")
+  }
+  await assert.rejects(keptThread(unreachable).close(), /could not reach the Space/)
+  await keptThread(scriptedSpace(["running"])).close()
+})
+
+test("aborting events() ends the wait between polls", async () => {
+  const controller = new AbortController()
+  const events = keptThread(scriptedSpace(["running"])).events({ intervalMs: 60_000, signal: controller.signal })
+  assert.equal((await events.next()).value.kind, "state")
+  const next = events.next()
+  setTimeout(() => controller.abort(), 10)
+  assert.equal((await bounded(next)).done, true)
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0)
 })
 
 const nativeError = (tag, message) => Object.assign(new Error(message), { tag })
@@ -432,6 +494,141 @@ test("TauriTransport carries messages through invoke and maps a notification to 
   assert.equal(await t.send({ jsonrpc: "2.0", method: "notifications/initialized" }), null)
   await t.close()
   assert.deepEqual(calls.map((c) => c[0]), ["spaces_mcp_request", "spaces_mcp_request", "spaces_mcp_shutdown"])
+})
+
+test("TauriTransport drops its abort listener once a call ends", async () => {
+  const controller = new AbortController()
+  let fail = false
+  const t = new TauriTransport({
+    invoke: async () => {
+      if (fail) throw new Error("bridge")
+      return null
+    },
+  })
+  await t.send({ jsonrpc: "2.0", method: "a" }, { signal: controller.signal })
+  fail = true
+  await assert.rejects(t.send({ jsonrpc: "2.0", method: "b" }, { signal: controller.signal }), /bridge/)
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0)
+})
+
+/** A transport whose `initialize` waits for `release`, or for its signal. */
+function slowHandshake() {
+  const release = deferred()
+  const sent = []
+  return {
+    release: release.resolve,
+    sent,
+    kind: "fake",
+    async send(message, options = {}) {
+      sent.push(message.method)
+      if (message.method === "initialize") {
+        await new Promise((resolve, reject) => {
+          release.promise.then(resolve)
+          options.signal?.addEventListener("abort", () => {
+            sent.push("cancelled")
+            reject(new TransportError("AbortError"))
+          })
+        })
+      }
+      return "id" in message ? { jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "a" }] } } : null
+    },
+    async close() {},
+  }
+}
+
+test("one caller giving up on the handshake does not fail the others", async () => {
+  const t = slowHandshake()
+  const s = new McpSession(t)
+  const controller = new AbortController()
+  const first = assert.rejects(s.listTools({ signal: controller.signal }), abortedFetch)
+  const second = s.listTools()
+  controller.abort()
+  await bounded(first)
+  t.release()
+  assert.equal((await bounded(second)).length, 1)
+  assert.deepEqual(t.sent, ["initialize", "notifications/initialized", "tools/list"])
+  assert.equal(getEventListeners(controller.signal, "abort").length, 0)
+})
+
+test("a caller that joins a handshake keeps its own timeout", async () => {
+  const t = slowHandshake()
+  const s = new McpSession(t)
+  const first = s.listTools()
+  await assert.rejects(bounded(s.listTools({ timeoutSeconds: 0.02 })), /initialize timed out/)
+  t.release()
+  assert.equal((await bounded(first)).length, 1)
+})
+
+test("a handshake nobody waits for any more is cancelled and can be retried", async () => {
+  const t = slowHandshake()
+  const s = new McpSession(t)
+  await assert.rejects(bounded(s.listTools({ timeoutSeconds: 0.02 })), TransportError)
+  assert.deepEqual(t.sent, ["initialize", "cancelled"])
+  t.release()
+  assert.equal((await bounded(s.listTools())).length, 1)
+})
+
+test("concurrent calls on an expired session initialize again once", async () => {
+  const replies = [deferred(), deferred()]
+  let session = 0
+  const seen = []
+  const fetch = async (_url, init) => {
+    const m = JSON.parse(init.body)
+    const reply = (status, result, minted) => ({
+      status,
+      ok: status < 300,
+      headers: { get: () => minted ?? null },
+      text: async () => (result ? JSON.stringify({ jsonrpc: "2.0", id: m.id, result }) : ""),
+    })
+    seen.push(m.method)
+    if (m.method === "initialize") return reply(200, {}, `s${++session}`)
+    if (!("id" in m)) return reply(202)
+    if (init.headers["mcp-session-id"] !== "s1") return reply(200, { tools: [{ name: "a" }] })
+    await replies.shift().promise
+    return reply(404)
+  }
+  const [early, late] = replies
+  const s = new McpSession(new McpHttpTransport({ url: "http://127.0.0.1:1", fetch }))
+  await s.initialize()
+  const first = s.listTools()
+  const second = s.listTools()
+  early.resolve()
+  assert.equal((await bounded(first)).length, 1)
+  late.resolve() // the old session's 404 arrives after the new session started
+  assert.equal((await bounded(second)).length, 1)
+  assert.equal(seen.filter((m) => m === "initialize").length, 2)
+  assert.equal(s.transport.sessionId, "s2")
+})
+
+test("a logged or serialized MCP client does not show the bearer", async () => {
+  await withMcpServer(async (url) => {
+    const s = new McpSession(new McpHttpTransport({ url, token: "daemon-token" }))
+    await s.initialize()
+    const shown = inspect(s, { depth: 9 }) + JSON.stringify(s)
+    assert.doesNotMatch(shown, /daemon-token|sess-1/)
+  })
+})
+
+test("closing an MCP client gives up on a daemon that does not answer", async (t) => {
+  const deleting = deferred()
+  const fetch = (_url, init) => {
+    if (init.method === "DELETE") {
+      deleting.resolve()
+      return new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason)))
+    }
+    return Promise.resolve({ status: 200, ok: true, headers: { get: () => "s1" }, text: async () => "" })
+  }
+  const client = new McpHttpTransport({ url: "http://127.0.0.1:1", fetch })
+  await client.send({ jsonrpc: "2.0", id: 1, method: "initialize" })
+  const realTimeout = setTimeout
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const closed = client.close()
+  await deleting.promise
+  t.mock.timers.tick(5_000)
+  await Promise.race([
+    closed,
+    new Promise((_, reject) => realTimeout(() => reject(new Error("close() is still waiting")), 1000).unref()),
+  ])
 })
 
 /** A loopback stand-in for the daemon's `/mcp`. */
@@ -799,6 +996,78 @@ test("a malformed control file is a protocol error, not a silent fallback", asyn
   await assert.rejects(() => readControlEndpoint(path), (e) => isSpacesError(e, "protocol"))
   writeFileSync(path, "not json at all")
   await assert.rejects(() => readControlEndpoint(path), (e) => isSpacesError(e, "protocol"))
+})
+
+test("a malformed control file never puts its token in the error", async () => {
+  const path = join(mkdtempSync(join(tmpdir(), "cua-control-")), "spaces-control.json")
+  for (const text of ['{"token":"s3cret","port":1', 's3cret', '{"port":70000,"token":"s3cret"}', "null"]) {
+    writeFileSync(path, text)
+    await assert.rejects(
+      () => readControlEndpoint(path),
+      (e) => isSpacesError(e, "protocol") && !inspect(e, { depth: 9 }).includes("s3cret"),
+      text,
+    )
+  }
+})
+
+const stream = { spaceId: "local:vm", windowId: "w1", rcdpToken: "rcdp-secret" }
+
+test("a control server's refusal is not read as an acknowledgement", async () => {
+  for (const reply of ['{"ok":false}', '{"error":"not \\"ok\\""}', '{"active":false}', '"ok"', "null"]) {
+    await withControlServer((_req, res) => res.end(reply), async ({ controlFile }) => {
+      await assert.rejects(
+        () => new HostPresentation({ controlFile }).streamWindow(stream),
+        (e) => isSpacesError(e, "protocol") && /unproven/.test(e.message),
+        reply,
+      )
+    })
+  }
+})
+
+test("a control server's redirect is not followed with the rcdp token", async () => {
+  await withControlServer(ok, async (elsewhere) => {
+    const { port } = JSON.parse(readFileSync(elsewhere.controlFile, "utf8"))
+    const redirect = (_req, res) => res.writeHead(307, { location: `http://127.0.0.1:${port}/steal` }).end()
+    await withControlServer(redirect, async ({ controlFile }) => {
+      await assert.rejects(
+        () => new HostPresentation({ controlFile }).streamWindow(stream),
+        (e) => isSpacesError(e, "http") && e.status === 307,
+      )
+    })
+    assert.deepEqual(elsewhere.requests, [])
+  })
+})
+
+test("a control server that never answers is a timeout", async (t) => {
+  await withControlServer(ok, async ({ controlFile }) => {
+    let bound
+    t.mock.method(AbortSignal, "timeout", (ms) => {
+      bound = ms
+      return AbortSignal.abort(new DOMException("timed out", "TimeoutError"))
+    })
+    const fetch = (_url, init) =>
+      init.signal ? Promise.reject(init.signal.reason) : Promise.reject(new Error("no deadline"))
+    await assert.rejects(
+      () => new HostPresentation({ controlFile, fetch }).pin("local:vm"),
+      (e) => isSpacesError(e, "timeout") && /30 s/.test(e.message),
+    )
+    assert.equal(bound, 30_000)
+  })
+})
+
+test("a control server's endless reply is refused", async () => {
+  let sent = 0
+  const endless = new ReadableStream({
+    pull(controller) {
+      if (++sent > 64) controller.close()
+      else controller.enqueue(new Uint8Array(1 << 16).fill(32))
+    },
+  })
+  await withControlServer(ok, async ({ controlFile }) => {
+    const host = new HostPresentation({ controlFile, fetch: async () => new Response(endless) })
+    await assert.rejects(() => host.pin("local:vm"), (e) => isSpacesError(e, "protocol") && /more than/.test(e.message))
+  })
+  assert.ok(sent < 32, `read ${sent} chunks`)
 })
 
 test("pin sends the bearer the app wrote and the space id", async () => {

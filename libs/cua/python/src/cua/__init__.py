@@ -60,6 +60,9 @@ from ._native import *  # noqa: F401,F403
 from ._native import Cua, CuaConfig
 from ._native import Sandbox as SandboxHandle
 from ._native import cua_sdk_version
+from ._redact import install as _redact_secrets
+
+_redact_secrets()
 
 __version__ = "0.36.8"  # x-release-please-version
 
@@ -180,22 +183,35 @@ async def _agent_run_stream(
 ):
     """Normalized events from ``cursor``, polling while nothing is new.
 
-    Stops after the turn ends (``until_idle``) or after ``max_polls`` empty
-    polls. The run lives in the sandbox: breaking out of the loop, or losing
-    the connection, does not stop it; resume with ``stream(cursor=...)``.
+    Stops after the newest turn ends (``until_idle``) or after ``max_polls``
+    empty polls. The run lives in the sandbox: breaking out of the loop, or
+    losing the connection, does not stop it; resume with ``stream(cursor=...)``.
     """
     import asyncio
 
-    for _ in range(max_polls):
+    empty = 0
+    ended = False
+    stopped = False
+    while empty < max_polls:
+        start = cursor
         page = await self.events(cursor, None)
         cursor = page.cursor
-        ended = False
         for e in page.events:
+            if e.kind == "turn_started":
+                ended = stopped = False
+            elif e.kind in ("turn_ended", "exited"):
+                ended = True
             yield e
-            ended = ended or e.kind in ("turn_ended", "exited")
-        if page.caught_up:
-            if until_idle and (ended or (await self.status()).status != "running"):
+        if page.caught_up and until_idle:
+            if ended or stopped:
                 return
+            if (await self.status()).status != "running":
+                # What the run wrote between the two calls is read before returning.
+                stopped = True
+                continue
+        if not page.events:
+            empty += 1
+        if page.caught_up or cursor == start:
             await asyncio.sleep(poll)
 
 

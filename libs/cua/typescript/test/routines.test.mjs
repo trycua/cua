@@ -504,3 +504,17 @@ test("the roster's assigned color wins over the stable one, for avatar and curso
   r.apply({ kind: "left", participantId: "k" })
   assert.equal(r.colorOf("koala"), stable, "after it leaves: the stable color again")
 })
+
+test("a member that cannot be read does not hold back the others' replies", async () => {
+  const m = new Messenger()
+  const latestReply = m.latestReply.bind(m)
+  m.latestReply = async (botID) => {
+    if (botID === "ada") throw new Error("ada is unreachable")
+    return latestReply(botID)
+  }
+  m.replies.set("bo", "done")
+  const store = new GroupChatStore(m)
+  const chat = store.create("Launch", ["ada", "bo"])
+  await assert.rejects(store.collectReplies(chat.id), /ada is unreachable/)
+  assert.equal(chat.messages.at(-1).text, "done")
+})

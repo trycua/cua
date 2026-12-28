@@ -16,20 +16,21 @@
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import type { Context } from "@earendil-works/chord"
-import type {
-  BinaryReader,
-  DirReader,
-  ExecutionEnv,
+import {
+  type BinaryReader,
+  type DirReader,
+  err,
+  type ExecutionEnv,
   ExecutionError,
-  FileError,
-  FileInfo,
-  FileWatcher,
-  Result,
-  ShellExecOptions,
-  ShellExecResult,
-  TextLineReader,
-  WatchChange,
-  WatchTarget,
+  type FileError,
+  type FileInfo,
+  type FileWatcher,
+  type Result,
+  type ShellExecOptions,
+  type ShellExecResult,
+  type TextLineReader,
+  type WatchChange,
+  type WatchTarget,
 } from "@earendil-works/pi-durable/env"
 import { Connection, packagedDaemon, RemoteExecutionEnv } from "@earendil-works/pi-env"
 import { execOnSpacesd } from "./exec.js"
@@ -232,9 +233,16 @@ mv -f ${quote(staged)} ${quote(path)}`,
     requestId: string | undefined,
   ): Promise<Result<ShellExecResult, ExecutionError>> {
     let cwd = this.cwd
-    if (options?.cwd) {
+    if (options?.cwd?.startsWith("/")) {
+      cwd = options.cwd
+    } else if (options?.cwd) {
       const resolved = await this.#files.absolutePath(options.cwd, context)
-      if (resolved.ok) cwd = resolved.value
+      // Never run the command somewhere the caller did not ask for.
+      if (!resolved.ok) {
+        const code = resolved.error.code === "aborted" ? "aborted" : "spawn_error"
+        return err(new ExecutionError(code, resolved.error.message, resolved.error))
+      }
+      cwd = resolved.value
     }
     const spacesd = await this.spacesd()
     return execOnSpacesd(

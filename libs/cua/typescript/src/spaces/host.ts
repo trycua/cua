@@ -31,6 +31,11 @@ export interface ControlEndpoint {
   token: string;
 }
 
+/** The app may have to open a window before it answers (the Rust client's bound). */
+const REPLY_TIMEOUT_MS = 30_000;
+/** A control reply is one small JSON object. */
+const MAX_REPLY_BYTES = 1 << 20;
+
 export interface HostPresentationOptions {
   /** Override the discovery file. Mostly for tests. */
   controlFile?: string;
@@ -67,14 +72,43 @@ export async function readControlEndpoint(controlFile?: string): Promise<Control
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
-  } catch (cause) {
-    throw SpacesError.protocol(`${path} is not valid JSON`, { cause, detail: excerpt(raw, 120) });
+  } catch {
+    // Neither the text nor the parse error, which quotes it: the file holds
+    // the app's bearer token.
+    throw SpacesError.protocol(`${path} is not valid JSON`);
   }
-  const record = parsed as { port?: unknown; token?: unknown };
-  if (typeof record.port !== 'number' || typeof record.token !== 'string' || !record.token) {
+  const { port, token } = (parsed ?? {}) as { port?: unknown; token?: unknown };
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65535 || typeof token !== 'string' || !token) {
     throw SpacesError.protocol(`${path} does not contain a usable {port, token}`);
   }
-  return { port: record.port, token: record.token };
+  return { port, token };
+}
+
+/** The reply body, refused once it is larger than any control reply. */
+async function readReply(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return response.text();
+  const decoder = new TextDecoder();
+  let text = '';
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    size += value.byteLength;
+    if (size > MAX_REPLY_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw SpacesError.protocol(`the Cua Spaces control server sent more than ${MAX_REPLY_BYTES} bytes`);
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+}
+
+function acknowledged(text: string): boolean {
+  try {
+    return (JSON.parse(text) as { ok?: unknown } | null)?.ok === true;
+  } catch {
+    return false;
+  }
 }
 
 export class HostPresentation {
@@ -156,7 +190,9 @@ export class HostPresentation {
     const endpoint = await readControlEndpoint(this.options.controlFile);
     const doFetch = this.options.fetch ?? globalThis.fetch;
     const url = `http://127.0.0.1:${endpoint.port}${path}`;
+    const signal = AbortSignal.timeout(REPLY_TIMEOUT_MS);
     let response: Response;
+    let text: string;
     try {
       response = await doFetch(url, {
         method: 'POST',
@@ -165,8 +201,19 @@ export class HostPresentation {
           'content-type': 'application/json',
         },
         body: JSON.stringify(body),
+        // A followed redirect would repeat the body, and the rcdp token in it.
+        redirect: 'manual',
+        signal,
       });
+      text = await readReply(response);
     } catch (cause) {
+      if (cause instanceof SpacesError) throw cause;
+      if (signal.aborted) {
+        throw SpacesError.timeout(
+          `POST ${path}: the Cua Spaces app did not answer within ${REPLY_TIMEOUT_MS / 1000} s`,
+          { cause },
+        );
+      }
       throw new SpacesError(
         'host_unavailable',
         `the Cua Spaces control server at 127.0.0.1:${endpoint.port} did not answer; the app may ` +
@@ -174,7 +221,6 @@ export class HostPresentation {
         { cause },
       );
     }
-    const text = await response.text();
     if (!response.ok) {
       throw new SpacesError('http', `POST ${path} -> HTTP ${response.status}`, {
         status: response.status,
@@ -184,7 +230,7 @@ export class HostPresentation {
     }
     // The control server answers `{"ok":true}`. Anything else means the route
     // did not do what we asked, and reporting success would be a lie.
-    if (!text.includes('"ok"') && !text.includes('"active"')) {
+    if (!acknowledged(text)) {
       throw SpacesError.protocol(
         `POST ${path} returned HTTP 200 without an ok acknowledgement, so the effect is unproven`,
         { detail: excerpt(text, 200) },

@@ -60,6 +60,8 @@ export class TeleportPickerController {
     if (next === this.#state) return
     this.#state = next
     for (const l of [...this.#listeners]) l()
+    // Back from a failed catalog load is a retry; nothing else leaves "loading".
+    if (event.type === "back" && next.step === "loading") void this.load()
   }
 
   /** Loads (or reloads) the catalog. */
@@ -69,8 +71,18 @@ export class TeleportPickerController {
       const entries = await this.host.catalog()
       if (gen === this.#generation) this.dispatch({ type: "loaded", entries })
     } catch (e) {
-      if (gen === this.#generation) this.dispatch({ type: "failed", message: message(e), cause: e })
+      // A preselected flow does not need the catalog: failing it here would
+      // hide a teleport that is still running.
+      if (gen === this.#generation && this.#awaitsCatalog()) {
+        this.dispatch({ type: "failed", message: message(e), cause: e })
+      }
     }
+  }
+
+  #awaitsCatalog(): boolean {
+    const { step, errorBack } = this.#state
+    const shown = step === "error" ? errorBack : step
+    return shown === "loading" || shown === "pick"
   }
 
   /** Opens the options for the selected (or given) app. */

@@ -183,6 +183,9 @@ def test_a_remote_server_is_never_pinned_on_first_use(server, tmp_path, monkeypa
         ("::1", True),
         ("192.168.64.2", True),
         ("fe80::1%en0", True),
+        ("::ffff:127.0.0.1", True),
+        ("::ffff:192.168.64.2", True),
+        ("::ffff:8.8.8.8", False),
         ("8.8.8.8", False),
         ("2606:4700::1111", False),
         ("vm.example.com", False),
@@ -191,6 +194,42 @@ def test_a_remote_server_is_never_pinned_on_first_use(server, tmp_path, monkeypa
 )
 def test_what_counts_as_a_local_vm(host, local):
     assert _ssh._is_local(host) is local
+
+
+@pytest.mark.timeout(10)
+def test_read_pin_refuses_non_regular_files(keys, tmp_path):
+    directory = tmp_path / "dir-pin"
+    directory.mkdir()
+    with pytest.raises(HostKeyRefused):
+        _ssh._read_pin(directory)
+
+    if os.name == "posix":
+        real = tmp_path / "real"
+        _ssh._write_pin(real, keys[0])
+        link = tmp_path / "link"
+        link.symlink_to(real)
+        with pytest.raises(HostKeyRefused):
+            _ssh._read_pin(link)
+
+        dangling = tmp_path / "dangling"
+        dangling.symlink_to(tmp_path / "missing")
+        with pytest.raises(HostKeyRefused):
+            _ssh._read_pin(dangling)
+
+        fifo = tmp_path / "fifo"
+        os.mkfifo(fifo)
+        with pytest.raises(HostKeyRefused):
+            _ssh._read_pin(fifo)
+
+
+def test_write_pin_fsyncs_parent_dir_only_after_link(keys, tmp_path, monkeypatch):
+    synced = []
+    monkeypatch.setattr(_ssh, "_fsync_dir", synced.append)
+    pin = tmp_path / "pin"
+    _ssh._write_pin(pin, keys[0])
+    assert synced == [tmp_path]
+    _ssh._write_pin(pin, keys[0])
+    assert synced == [tmp_path]
 
 
 async def test_the_transport_uses_the_pin(server, keys, tmp_path):

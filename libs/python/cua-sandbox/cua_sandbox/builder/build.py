@@ -20,6 +20,7 @@ import json
 import logging
 import re
 import shlex
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -27,6 +28,7 @@ from typing import Optional
 from cua_sandbox._atomic import atomic_file, publish, staging_dir
 from cua_sandbox.builder.overlay import (
     base_image_path,
+    check_overlay,
     create_overlay,
     layers_hash,
     session_overlay_path,
@@ -359,6 +361,7 @@ async def build_user_image(
     with staging_dir(user_path.parent.parent, f"{user_path.parent.name}-") as staging:
         disk = staging / user_path.name
         await _apply_user_layers(image, base_path, disk, lhash)
+        await asyncio.to_thread(check_overlay, disk)
         user_path.parent.mkdir(parents=True, exist_ok=True)
         publish(disk, user_path)
 
@@ -381,6 +384,41 @@ async def build_user_image(
     return user_path
 
 
+_BUILD_SHUTDOWN_TIMEOUT = 120.0
+_BUILD_SHUTDOWN_POLL = 2.0
+
+
+def _vm_is_alive(runtime, name: str) -> bool:
+    """Whether the legacy QEMU process for ``name`` is still running."""
+    proc = runtime._processes.get(name)
+    if proc is not None:
+        if proc.poll() is None:
+            return True
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Build VM '{name}' exited with code {proc.returncode} during shutdown"
+            )
+    return runtime._qemu_processes().alive(name)
+
+
+async def _wait_for_shutdown(
+    runtime,
+    name: str,
+    *,
+    timeout: float = _BUILD_SHUTDOWN_TIMEOUT,
+    poll_interval: float = _BUILD_SHUTDOWN_POLL,
+) -> None:
+    """Wait until the build VM exits on its own; raise if it stays running."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if not await asyncio.to_thread(_vm_is_alive, runtime, name):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"Build VM '{name}' did not shut down cleanly within {timeout}s")
+        await asyncio.sleep(min(poll_interval, remaining))
+
+
 async def _apply_user_layers(image: Image, base_path: Path, disk: Path, lhash: str) -> None:
     """Create ``disk`` as an overlay on the base, and boot it to bake the image in."""
     create_overlay(base_path, disk)
@@ -393,8 +431,9 @@ async def _apply_user_layers(image: Image, base_path: Path, disk: Path, lhash: s
     runtime = QEMUBaremetalRuntime(api_port=18098, memory_mb=8192, cpu_count=4, use_sdk=False)
 
     build_image = Image.from_file(str(disk), os_type=image.os_type)
+    vm_name = f"cua-build-{lhash}"
     try:
-        info = await runtime.start(build_image, f"cua-build-{lhash}")
+        info = await runtime.start(build_image, vm_name)
 
         # Execute layers through cua-spacesd (baked into the base image).
         # os_type matters: the executor wraps `run` commands per-OS (sudo bash
@@ -414,17 +453,17 @@ async def _apply_user_layers(image: Image, base_path: Path, disk: Path, lhash: s
         if image._layers:
             await executor.execute_layers(list(image._layers))
 
-        # Shut down cleanly
+        # Shut down cleanly and confirm the VM exited before publishing the overlay.
         logger.info("Layers applied, shutting down build VM...")
         try:
             await executor.run_command(
                 "shutdown /s /t 5" if image.os_type == "windows" else "sudo shutdown -h now"
             )
-        except Exception:
-            pass
-        await asyncio.sleep(10)
+        except Exception as exc:
+            logger.debug(f"Shutdown command ended with error (guest may be halting): {exc}")
+        await _wait_for_shutdown(runtime, vm_name, timeout=_BUILD_SHUTDOWN_TIMEOUT)
     finally:
-        await runtime.stop(f"cua-build-{lhash}")
+        await runtime.stop(vm_name)
 
 
 async def resolve_backing_disk(image: Image) -> Path:

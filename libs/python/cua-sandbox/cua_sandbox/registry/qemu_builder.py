@@ -300,6 +300,23 @@ def _windows_install_cmd(
     ]
 
 
+def _stop_proc(proc: subprocess.Popen, *, timeout: float = 10) -> None:
+    """Terminate ``proc`` and wait for it, escalating to kill on timeout."""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+
+
 def _run_install(
     cmd: list[str],
     send: Callable[..., object],
@@ -323,21 +340,37 @@ def _run_install(
     logger.info(f"QEMU install running as PID {proc.pid}. Monitor via VNC on port 5900.")
     # Why the disk is not usable; None once it is.
     failure: list[Optional[str]] = ["QEMU exited before the guest setup finished"]
+    stop = threading.Event()
+
+    def _force_stop() -> None:
+        # "quit" also reaches a QEMU inside WSL, which outlives its launcher.
+        _qmp_sent(send, "quit")
+        _stop_proc(proc, timeout=10)
+
+    def _sleep(seconds: float) -> bool:
+        remaining = seconds
+        while remaining > 0:
+            if stop.is_set() or proc.poll() is not None:
+                return True
+            step = min(1.0, remaining)
+            time.sleep(step)
+            remaining -= step
+        return stop.is_set() or proc.poll() is not None
 
     def _boot_and_monitor() -> None:
         # Phase 1: boot keypresses, for "Press any key to boot from CD".
         for i in range(boot_keys):
-            if proc.poll() is not None:
+            if stop.is_set() or proc.poll() is not None:
                 return
             if _qmp_sent(send, "send-key", _ENTER) and i % 20 == 0:
                 logger.info(f"Sent boot keypress ({i + 1}/{boot_keys})")
-            time.sleep(key_interval)
+            if _sleep(key_interval):
+                return
 
         # Phase 2: wait for the daemon, which the last step of the setup starts.
         logger.info(f"Waiting for cua-spacesd on port {port}...")
         for i in range(daemon_minutes * 6):
-            time.sleep(10)
-            if proc.poll() is not None:
+            if _sleep(10):
                 return
             if _guest_daemon_answers(port):
                 logger.info("cua-spacesd is running! Sending ACPI shutdown...")
@@ -350,32 +383,33 @@ def _run_install(
             logger.warning(f"{failure[0]}. Shutting down.")
 
         # Phase 3: ACPI shutdown
-        time.sleep(5)
+        if _sleep(5):
+            return
         _qmp_sent(send, "system_powerdown")
         for _ in range(12):
-            time.sleep(10)
-            if proc.poll() is not None:
+            if _sleep(10):
                 return
             _qmp_sent(send, "system_powerdown")
-        logger.warning("ACPI shutdown did not work, terminating QEMU.")
+        if stop.is_set() or proc.poll() is not None:
+            return
+        logger.warning("ACPI shutdown did not work, stopping QEMU.")
         failure[0] = failure[0] or "Windows did not shut down after the setup"
-        proc.terminate()
+        _force_stop()
 
-    threading.Thread(target=_boot_and_monitor, daemon=True).start()
+    monitor = threading.Thread(target=_boot_and_monitor, daemon=True)
+    monitor.start()
 
     logger.info(f"Waiting for QEMU to exit (up to {daemon_minutes} minutes)...")
     try:
         _, stderr = proc.communicate()
     except BaseException:
         # Interrupted: no QEMU may keep writing to a disk that is about to go.
-        # "quit" also reaches a QEMU inside WSL, which outlives its launcher.
-        _qmp_sent(send, "quit")
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+        stop.set()
+        _force_stop()
         raise
+    finally:
+        stop.set()
+        monitor.join(timeout=15)
     if proc.returncode != 0:
         detail = (stderr or b"").decode(errors="replace")
         raise RuntimeError(f"QEMU install failed with exit code {proc.returncode}: {detail}")
@@ -556,7 +590,7 @@ def _install_windows(
     use_wsl2: bool,
 ) -> Path:
     """Install Windows onto a new disk in ``staging`` and return the disk. Only
-    the downloaded ISOs and the TPM state are kept in ``work_dir``."""
+    the downloaded ISOs are kept in ``work_dir``."""
     disk_path = staging / "disk.qcow2"
 
     # Step 1: Get ISOs
@@ -630,34 +664,6 @@ def _install_windows(
         virtio_iso=virtio_iso,
     )
 
-    # TPM (requires swtpm — not available on Windows)
-    if config.tpm and shutil.which("swtpm") and _plat.system() != "Windows":
-        tpm_dir = (work_dir / "tpm").absolute()
-        tpm_dir.mkdir(exist_ok=True)
-        cmd += [
-            "-chardev",
-            f"socket,id=chrtpm,path={opt_value(tpm_dir / 'swtpm-sock')}",
-            "-tpmdev",
-            "emulator,id=tpm0,chardev=chrtpm",
-            "-device",
-            "tpm-tis,tpmdev=tpm0",
-        ]
-        # Relative paths: swtpm options are comma-separated too, without an escape.
-        subprocess.Popen(
-            [
-                "swtpm",
-                "socket",
-                "--tpmstate",
-                "dir=.",
-                "--ctrl",
-                "type=unixio,path=swtpm-sock",
-                "--tpm2",
-                "--log",
-                "file=swtpm.log",
-            ],
-            cwd=tpm_dir,
-        )
-
     # Hardware acceleration: on a Windows host prefer WSL2 with KVM (15 to 30 minutes) over anything else
     if (
         not use_wsl2
@@ -687,19 +693,56 @@ def _install_windows(
     elif Path("/dev/kvm").exists():
         cmd.append("-enable-kvm")
 
-    # Run QEMU install
-    with _qmp.private_socket() as qmp_socket:
-        cmd += _qmp.qmp_args(qmp_socket)
-        logger.info(f"QEMU command: {' '.join(cmd)}")
-        accelerated = "-enable-kvm" in cmd or any(arg.startswith("whpx") for arg in cmd)
-        _run_install(
-            cmd,
-            partial(_qmp.execute, qmp_socket),
-            18000,
-            boot_keys=15,
-            key_interval=2,
-            daemon_minutes=90 if accelerated else 480,
-        )
+    # TPM (requires swtpm - not available on Windows)
+    swtpm_proc: Optional[subprocess.Popen] = None
+    tpm_dir: Optional[Path] = None
+    try:
+        if config.tpm and shutil.which("swtpm") and _plat.system() != "Windows":
+            tpm_dir = (staging / "tpm").absolute()
+            tpm_dir.mkdir(exist_ok=True)
+            cmd += [
+                "-chardev",
+                f"socket,id=chrtpm,path={opt_value(tpm_dir / 'swtpm-sock')}",
+                "-tpmdev",
+                "emulator,id=tpm0,chardev=chrtpm",
+                "-device",
+                "tpm-tis,tpmdev=tpm0",
+            ]
+            # Relative paths: swtpm options are comma-separated too, without an escape.
+            swtpm_proc = subprocess.Popen(
+                [
+                    "swtpm",
+                    "socket",
+                    "--tpmstate",
+                    "dir=.",
+                    "--ctrl",
+                    "type=unixio,path=swtpm-sock",
+                    "--tpm2",
+                    "--terminate",
+                    "--log",
+                    "file=swtpm.log",
+                ],
+                cwd=tpm_dir,
+            )
+
+        # Run QEMU install
+        with _qmp.private_socket() as qmp_socket:
+            cmd += _qmp.qmp_args(qmp_socket)
+            logger.info(f"QEMU command: {' '.join(cmd)}")
+            accelerated = "-enable-kvm" in cmd or any(arg.startswith("whpx") for arg in cmd)
+            _run_install(
+                cmd,
+                partial(_qmp.execute, qmp_socket),
+                18000,
+                boot_keys=15,
+                key_interval=2,
+                daemon_minutes=90 if accelerated else 480,
+            )
+    finally:
+        if swtpm_proc is not None:
+            _stop_proc(swtpm_proc, timeout=10)
+        if tpm_dir is not None:
+            shutil.rmtree(tpm_dir, ignore_errors=True)
     return disk_path
 
 

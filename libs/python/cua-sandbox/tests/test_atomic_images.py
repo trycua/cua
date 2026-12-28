@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -16,6 +17,8 @@ from cua_sandbox._atomic import atomic_file, staging_dir
 from cua_sandbox.builder import build, overlay, windows_unattend
 from cua_sandbox.image import Image
 from cua_sandbox.registry import qemu_builder
+
+from ._disks import overlay_of, qcow2
 
 
 def test_a_file_appears_when_it_is_complete(tmp_path):
@@ -83,6 +86,36 @@ def test_the_virtio_iso_is_checked_before_it_is_cached(tmp_path, monkeypatch, go
         assert list(tmp_path.iterdir()) == []
 
 
+def test_download_file_verifies_existing_sha256_and_redownloads_atomically(tmp_path, monkeypatch):
+    dest = tmp_path / "artifact.bin"
+    good = b"good-bytes"
+    digest = hashlib.sha256(good).hexdigest()
+    calls: list[Path] = []
+    dest.write_bytes(good)
+
+    def retrieve(url, path):
+        target = Path(path)
+        calls.append(target)
+        assert target != dest and dest.read_bytes() == b"stale"
+        target.write_bytes(payload[0])
+
+    payload = [good]
+    monkeypatch.setattr(urllib.request, "urlretrieve", retrieve)
+    assert windows_unattend.download_file("https://example.com/a", dest, sha256=digest) == dest
+    assert calls == []
+
+    dest.write_bytes(b"stale")
+    assert windows_unattend.download_file("https://example.com/a", dest, sha256=digest) == dest
+    assert len(calls) == 1 and dest.read_bytes() == good
+    assert list(tmp_path.iterdir()) == [dest]
+
+    dest.write_bytes(b"stale")
+    payload[0] = b"corrupt"
+    with pytest.raises(RuntimeError, match="pinned release"):
+        windows_unattend.download_file("https://example.com/a", dest, sha256=digest)
+    assert list(tmp_path.iterdir()) == [dest]
+
+
 # -- base image ----------------------------------------------------------------
 
 
@@ -121,23 +154,46 @@ def user_build(monkeypatch):
     from cua_sandbox.builder import executor
     from cua_sandbox.runtime import qemu
 
-    seen = SimpleNamespace(error=None, disks=[], stopped=0)
+    seen = SimpleNamespace(
+        error=None,
+        disks=[],
+        stopped=0,
+        checked=[],
+        alive=False,
+        clean_shutdown=True,
+        polls_before_exit=0,
+        proc=None,
+        baked_bytes=b"baked",
+    )
 
     def create_overlay(backing, disk):
         assert overlay._is_overlay(disk.resolve())
         disk.parent.mkdir(parents=True, exist_ok=True)
         disk.write_bytes(b"overlay")
 
+    def is_alive(_name):
+        if seen.polls_before_exit > 0:
+            seen.polls_before_exit -= 1
+            return True
+        return seen.alive
+
     class Runtime:
         def __init__(self, **_):
-            pass
+            self._processes = {}
+
+        def _qemu_processes(self):
+            return SimpleNamespace(alive=is_alive)
 
         async def start(self, image, name):
             seen.disks.append(Path(image._disk_path))
+            seen.alive = True
+            if seen.proc is not None:
+                self._processes[name] = seen.proc
             return SimpleNamespace(host="localhost", api_port=1)
 
         async def stop(self, name):
             seen.stopped += 1
+            seen.alive = False
 
     class Executor:
         def __init__(self, *_, **__):
@@ -147,15 +203,17 @@ def user_build(monkeypatch):
             seen.disks[-1].write_bytes(b"half")
             if seen.error:
                 raise seen.error
-            seen.disks[-1].write_bytes(b"baked")
+            seen.disks[-1].write_bytes(seen.baked_bytes)
 
         async def run_command(self, command):
-            pass
+            if seen.clean_shutdown:
+                seen.alive = False
 
     async def no_sleep(_seconds):
         pass
 
     monkeypatch.setattr(build, "create_overlay", create_overlay)
+    monkeypatch.setattr(build, "check_overlay", lambda disk: seen.checked.append(disk))
     monkeypatch.setattr(build.asyncio, "sleep", no_sleep)
     monkeypatch.setattr(qemu, "QEMUBaremetalRuntime", Runtime)
     monkeypatch.setattr(executor, "LayerExecutor", Executor)
@@ -193,3 +251,68 @@ async def test_a_user_image_without_its_metadata_is_built_again(user_build, tmp_
     user_disk.write_bytes(b"half")
     await build.create_session_disk(image, "box", base_disk=tmp_path / "base.qcow2")
     assert user_disk.read_bytes() == b"baked"
+
+
+async def test_a_user_image_that_does_not_shut_down_cleanly_is_not_cached(
+    user_build, tmp_path, monkeypatch
+):
+    image = Image.windows("11").run("setup.exe")
+    clock = iter(range(0, 10_000, 60))
+    monkeypatch.setattr(build.time, "monotonic", lambda: next(clock))
+    user_build.clean_shutdown = False
+    with pytest.raises(RuntimeError, match="did not shut down cleanly"):
+        await build.build_user_image(image, tmp_path / "base.qcow2")
+    assert user_build.stopped == 1
+    assert user_build.checked == []
+    assert list(overlay.images_dir().iterdir()) == []
+
+
+async def test_a_user_image_with_nonzero_vm_exit_is_not_cached(user_build, tmp_path):
+    image = Image.windows("11").run("setup.exe")
+    user_build.proc = SimpleNamespace(returncode=139, poll=lambda: 139)
+    with pytest.raises(RuntimeError, match="exited with code 139"):
+        await build.build_user_image(image, tmp_path / "base.qcow2")
+    assert user_build.stopped == 1
+    assert user_build.checked == []
+    assert list(overlay.images_dir().iterdir()) == []
+
+
+async def test_a_user_image_waits_for_delayed_clean_shutdown(user_build, tmp_path):
+    image = Image.windows("11").run("setup.exe")
+    user_build.polls_before_exit = 2
+    user_disk = await build.build_user_image(image, tmp_path / "base.qcow2")
+    assert user_disk.read_bytes() == b"baked"
+    assert len(user_build.checked) == 1 and user_build.checked[0].parent.name.endswith(".partial")
+
+
+@pytest.mark.parametrize("returncode", [0, 2, 3])
+async def test_a_user_image_runs_qemu_img_check_before_publish(user_build, monkeypatch, returncode):
+    image = Image.windows("11").run("setup.exe")
+    base = overlay.base_image_path("windows", "11")
+    base.parent.mkdir(parents=True)
+    base.write_bytes(qcow2())
+    user_disk = overlay.user_image_path("windows", "11", build.build_hash(image))
+    user_build.baked_bytes = overlay_of(base.resolve())
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        seen_cmds.append(cmd)
+        assert not user_disk.exists()
+        assert Path(cmd[-1]).parent.name.endswith(".partial")
+        if returncode != 0:
+            raise subprocess.CalledProcessError(returncode, cmd, stderr=b"2 errors")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(build, "check_overlay", overlay.check_overlay)
+    monkeypatch.setattr(overlay, "_qemu_img", lambda: "qemu-img")
+    monkeypatch.setattr(overlay.subprocess, "run", fake_run)
+
+    if returncode == 2:
+        with pytest.raises(RuntimeError, match="damaged: 2 errors"):
+            await build.build_user_image(image, base)
+        assert not user_disk.exists()
+        assert not list(overlay.images_dir().glob("*.partial"))
+    else:
+        assert await build.build_user_image(image, base) == user_disk
+        assert user_disk.exists() and user_disk.with_suffix(".json").exists()
+    assert len(seen_cmds) == 1 and seen_cmds[0][:4] == ["qemu-img", "check", "-q", "-f"]

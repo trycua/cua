@@ -246,22 +246,40 @@ def builder(host, monkeypatch, tmp_path):
         exit_code = 0
 
         def __init__(self, cmd, **kwargs):
+            self.cmd = cmd
+            self.terminated = False
+            self.killed = False
+            self.waits: list[float | None] = []
             if "-qmp" in cmd:
                 host.sockets.append(check_qmp(cmd))
                 host.qemu = self
+            elif cmd and cmd[0] == "swtpm":
+                host.swtpm = self
             popens.append((cmd, kwargs))
 
         def poll(self):
             return self.returncode
 
         def terminate(self):
+            self.terminated = True
             self.returncode = 0  # as QEMU does on SIGTERM
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            return self.returncode
 
         def communicate(self):
             self.returncode = self.exit_code if self.returncode is None else self.returncode
             return None, b"qemu says no"
 
+    host.qmp = []
+
     def send(_send, command, arguments=None):
+        host.qmp.append(command)
         if command == "system_powerdown" and host.obeys_acpi:
             host.qemu.returncode = Popen.exit_code
         return True
@@ -271,6 +289,11 @@ def builder(host, monkeypatch, tmp_path):
 
         def __init__(self, target, **_):
             self.start = target
+            self.joined: list[float | None] = []
+            host.monitor = self
+
+        def join(self, timeout=None):
+            self.joined.append(timeout)
 
     host.popen, host.obeys_acpi = Popen, True
     monkeypatch.setattr("time.sleep", lambda _s: None)
@@ -287,8 +310,15 @@ def test_the_windows_builder_command(host, builder):
     qemu_builder.build_image(config, work_dir=work)
     [(swtpm, kwargs), (cmd, _)] = popens
     check_argv(cmd)
-    assert f"socket,id=chrtpm,path={opt_value(work / 'tpm' / 'swtpm-sock')}" in cmd
-    assert not any(NASTY in arg for arg in swtpm) and kwargs["cwd"] == work / "tpm"
+    tpm_dir = kwargs["cwd"]
+    assert tpm_dir.name == "tpm" and tpm_dir.parent.parent == work.absolute()
+    assert tpm_dir.parent.name.endswith(".partial")
+    assert "--terminate" in swtpm
+    assert f"socket,id=chrtpm,path={opt_value(tpm_dir / 'swtpm-sock')}" in cmd
+    assert not any(NASTY in arg for arg in swtpm)
+    assert not tpm_dir.exists() and not (work / "tpm").exists()
+    assert host.swtpm.terminated
+    assert host.monitor.joined == [15]
     [socket] = host.sockets
     assert not socket.parent.exists()
 
@@ -423,6 +453,87 @@ def test_an_interrupted_install_stops_its_qemu(host, builder, monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         qemu_builder.build_image(config, work_dir=work)
     assert killed == [host.qemu] and waits == [10, None]
+    assert host.monitor.joined == [15]
+
+
+def test_acpi_timeout_sends_qmp_quit_and_escalates_to_kill(host, builder, monkeypatch):
+    config, work, _isos, _popens = builder
+    config.tpm = False
+    host.obeys_acpi = False
+
+    def ignore_sigterm(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if timeout is not None:
+            raise subprocess.TimeoutExpired("qemu", timeout)
+        return self.returncode
+
+    monkeypatch.setattr(host.popen, "terminate", ignore_sigterm)
+    monkeypatch.setattr(host.popen, "wait", wait)
+    with pytest.raises(RuntimeError, match="exit code -9"):
+        qemu_builder.build_image(config, work_dir=work)
+    assert "quit" in host.qmp
+    assert host.qemu.terminated and host.qemu.killed
+    assert host.qemu.waits == [10, None]
+    assert host.monitor.joined == [15]
+    assert not (work / "disk.qcow2").exists()
+
+
+def test_phase3_skips_powerdown_if_qemu_already_exited(host, builder, monkeypatch):
+    config, work, _isos, _popens = builder
+    config.tpm = False
+
+    def exit_when_ready(_port):
+        host.qemu.returncode = 0
+        return True
+
+    monkeypatch.setattr(qemu_builder, "_guest_daemon_answers", exit_when_ready)
+    qemu_builder.build_image(config, work_dir=work)
+    assert "system_powerdown" not in host.qmp
+    assert host.monitor.joined == [15]
+
+
+@pytest.mark.parametrize("mode", ["ok", "error", "interrupt"])
+def test_swtpm_is_stopped_and_cleaned_on_exit(host, builder, monkeypatch, mode):
+    config, work, _isos, popens = builder
+    config.tpm = True
+    real_terminate = host.popen.terminate
+    real_wait = host.popen.wait
+
+    def terminate(self):
+        if self is host.swtpm and mode == "error":
+            self.terminated = True
+            return
+        real_terminate(self)
+
+    def wait(self, timeout=None):
+        if self is host.swtpm and mode == "error" and timeout is not None:
+            self.waits.append(timeout)
+            raise subprocess.TimeoutExpired("swtpm", timeout)
+        return real_wait(self, timeout)
+
+    monkeypatch.setattr(host.popen, "terminate", terminate)
+    monkeypatch.setattr(host.popen, "wait", wait)
+    if mode == "error":
+        host.popen.exit_code = 1
+        with pytest.raises(RuntimeError, match="exit code 1"):
+            qemu_builder.build_image(config, work_dir=work)
+        assert host.swtpm.killed and host.swtpm.waits == [10, None]
+    elif mode == "interrupt":
+
+        def interrupted(self):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(host.popen, "communicate", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            qemu_builder.build_image(config, work_dir=work)
+    else:
+        qemu_builder.build_image(config, work_dir=work)
+    [(_, kwargs), _] = popens
+    assert host.swtpm.terminated
+    assert not kwargs["cwd"].exists() and not (work / "tpm").exists()
 
 
 def test_a_finished_build_is_private_and_used_again(host, builder):

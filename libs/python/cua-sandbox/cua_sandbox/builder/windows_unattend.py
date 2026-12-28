@@ -30,8 +30,18 @@ def download_file(
     given, matches it.
     """
     if dest.exists():
-        logger.info(f"Already downloaded: {dest}")
-        return dest
+        if sha256 is None:
+            logger.info(f"Already downloaded: {dest}")
+            return dest
+        if not dest.is_file():
+            raise RuntimeError(f"Expected a file at {dest}")
+        if (got := sha256_file(dest)) == sha256:
+            logger.info(f"Already downloaded: {dest}")
+            return dest
+        logger.warning(
+            f"Cached {description or dest.name} at {dest} does not match sha256 "
+            f"(expected {sha256}, got {got}); re-downloading"
+        )
     logger.info(f"Downloading {description or url} → {dest}")
     import urllib.request
 

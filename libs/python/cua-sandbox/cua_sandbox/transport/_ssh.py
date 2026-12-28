@@ -13,10 +13,12 @@ from __future__ import annotations
 import ipaddress
 import os
 import secrets
+import stat
 from pathlib import Path
 from typing import Optional
 
 import paramiko
+from cua_sandbox._atomic import _fsync_dir
 
 # The pin belongs to the VM, not to its address, which DHCP may change.
 _PIN_NAME = "cua-sandbox"
@@ -34,15 +36,33 @@ def _is_local(host: str) -> bool:
         address = ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
         return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
     return address.is_loopback or address.is_private or address.is_link_local
 
 
 def _read_pin(path: Path) -> Optional[paramiko.PKey]:
     """The pinned key, or None when there is no pin file yet."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        text = path.read_text(encoding="ascii")
+        if os.name == "nt" and (path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode)):
+            raise HostKeyRefused(
+                f"Cannot read the pinned SSH host key in {path}: not a regular file"
+            )
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise HostKeyRefused(
+                    f"Cannot read the pinned SSH host key in {path}: not a regular file"
+                )
+            with os.fdopen(fd, "r", encoding="ascii", closefd=False) as f:
+                text = f.read()
+        finally:
+            os.close(fd)
     except FileNotFoundError:
         return None
+    except HostKeyRefused:
+        raise
     except (OSError, ValueError) as exc:
         raise HostKeyRefused(f"Cannot read the pinned SSH host key in {path}: {exc}") from exc
     try:
@@ -68,6 +88,8 @@ def _write_pin(path: Path, key: paramiko.PKey) -> None:
         except FileExistsError:
             if _read_pin(path) != key:
                 raise HostKeyRefused(f"Another SSH host key was just pinned in {path}") from None
+        else:
+            _fsync_dir(path.parent)
     finally:
         partial.unlink(missing_ok=True)
 

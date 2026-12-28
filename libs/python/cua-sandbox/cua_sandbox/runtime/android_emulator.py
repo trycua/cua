@@ -283,6 +283,25 @@ def _avd_on_console(adb: str, console_port: int) -> Optional[str]:
     return lines[0]
 
 
+def _avd_path_on_console(adb: str, console_port: int) -> Optional[Path]:
+    """Directory of the AVD running on ``console_port``, or None when unavailable."""
+    serial = f"emulator-{console_port}"
+    result = subprocess.run(
+        [adb, "-s", serial, "emu", "avd", "path"], capture_output=True, text=True, timeout=10
+    )
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if (
+        result.returncode != 0
+        or not lines
+        or lines[0].startswith("KO")
+        or lines[0] == "OK"
+        or lines[-1].startswith("KO")
+    ):
+        return None
+    path = Path(lines[0])
+    return path if path.is_absolute() else None
+
+
 #: The ownership record in the directory of each AVD this runtime creates.
 OWNER_FILE = ".cua-sandbox.json"
 
@@ -1181,10 +1200,24 @@ class AndroidEmulatorRuntime(Runtime):
         if running != name:
             logger.info(f"{serial} now runs AVD '{running}'; '{name}' has already stopped")
             return
+        expected_dir = _avd_dir(name)
         directory = running_avds().get(console_port)
-        if directory is not None and not _same_path(directory, _avd_dir(name)):
+        if directory is None:
+            directory = _avd_path_on_console(adb, console_port)
+        if directory is None:
+            if not _port_open("127.0.0.1", console_port):
+                return
+            raise RuntimeError(
+                f"Refusing to stop {serial}: could not verify the AVD directory of '{name}'"
+            )
+        if not _same_path(directory, expected_dir):
             logger.info(f"{serial} runs {directory}, not the AVD of sandbox '{name}'")
             return
+        if not _owns_avd(name):
+            raise RuntimeError(
+                f"Refusing to stop {serial}: AVD '{name}' in {_AVD_HOME} has no record "
+                "that cua created it"
+            )
         result = subprocess.run(
             [adb, "-s", serial, "emu", "kill"], capture_output=True, text=True, timeout=10
         )

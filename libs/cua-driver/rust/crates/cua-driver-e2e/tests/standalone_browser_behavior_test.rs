@@ -3884,12 +3884,15 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
                 "screenshot_out_file": window_before_path,
             }),
         );
-        if cfg!(target_os = "linux") {
+        let assert_linux_coverage = |window: &ToolResponse| {
             assert!(
-                before.structured()["capture_coverage"]["browser_chrome"].is_null(),
+                window.structured()["capture_coverage"]["browser_chrome"].is_null(),
                 "Linux window capture already includes the browser-owned prompt surface: {}",
-                before.raw
+                window.raw
             );
+        };
+        if cfg!(target_os = "linux") {
+            assert_linux_coverage(&before);
         } else if cfg!(target_os = "macos") {
             assert_eq!(
                 before.structured()["capture_coverage"]["browser_chrome"]["status"],
@@ -3961,21 +3964,17 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
         );
         thread::sleep(Duration::from_millis(250));
 
-        let window = fixture.driver.call(
-            "get_window_state",
-            serde_json::json!({
-                "pid": fixture.pid as i64,
-                "window_id": fixture.window_id,
-                "session": after_window_session,
-                "screenshot_out_file": window_after_path,
-            }),
-        );
+        let window_after_args = serde_json::json!({
+            "pid": fixture.pid as i64,
+            "window_id": fixture.window_id,
+            "session": after_window_session,
+            "screenshot_out_file": window_after_path,
+        });
+        let window = fixture
+            .driver
+            .call("get_window_state", window_after_args.clone());
         if cfg!(target_os = "linux") {
-            assert!(
-                window.structured()["capture_coverage"]["browser_chrome"].is_null(),
-                "Linux window capture already includes the browser-owned prompt surface: {}",
-                window.raw
-            );
+            assert_linux_coverage(&window);
         } else if cfg!(target_os = "macos") {
             assert_eq!(
                 window.structured()["capture_coverage"]["browser_chrome"]["status"],
@@ -4183,10 +4182,28 @@ fn run_browser_owned_permission_prompt(spec: &BrowserSpec) {
             .expect("write normalized desktop permission capture");
 
         let desktop_changed_pixels = changed_pixel_count(&desktop_crop_before, &desktop_crop_after);
-        let window_changed_pixels = changed_pixel_count(&window_before, &window_after);
-        let desktop_has_materially_more_prompt_pixels = window_changed_pixels
-            .saturating_mul(minimum_desktop_to_window_ratio)
-            < desktop_changed_pixels;
+        let desktop_has_more = |window_pixels: u64| {
+            window_pixels.saturating_mul(minimum_desktop_to_window_ratio) < desktop_changed_pixels
+        };
+        let mut window_changed_pixels = changed_pixel_count(&window_before, &window_after);
+        // Linux captures the window in parallel with the AT-SPI walk. The
+        // bubble can finish painting during that walk, before the desktop
+        // capture. Compare once more against the same desktop in that case.
+        if cfg!(target_os = "linux")
+            && desktop_changed_pixels >= minimum_prompt_pixels
+            && desktop_has_more(window_changed_pixels)
+        {
+            let recaptured = fixture.driver.call("get_window_state", window_after_args);
+            assert!(
+                !recaptured.is_error(),
+                "recapture permission window after desktop: {}",
+                recaptured.raw
+            );
+            assert_linux_coverage(&recaptured);
+            window_after = load_capture(&window_after_path);
+            window_changed_pixels = changed_pixel_count(&window_before, &window_after);
+        }
+        let desktop_has_materially_more_prompt_pixels = desktop_has_more(window_changed_pixels);
         let metrics = serde_json::json!({
             "platform": std::env::consts::OS,
             "browser": spec.name,

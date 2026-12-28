@@ -311,20 +311,7 @@ infra/vm/setup/
 To update tool mirrors or setup behavior:
 
 1. Edit files in `infra/vm/setup/`
-2. Sync to remote VM: `./sync-to-remote.sh`
-3. Re-run `vm setup` (local setup folder is auto-mounted)
-
-### Syncing to Remote VM
-
-For testing on a remote x86_64 VM with KVM:
-
-```bash
-# Edit sync-to-remote.sh with your VM details
-./sync-to-remote.sh
-
-# Watch for changes and auto-sync
-./sync-to-remote.sh --watch
-```
+2. Re-run `vm setup` (local setup folder is auto-mounted)
 
 ### Rebuilding Docker Image
 

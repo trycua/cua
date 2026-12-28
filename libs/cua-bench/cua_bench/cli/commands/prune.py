@@ -16,7 +16,6 @@ cua-bench left behind.
 """
 
 from ._help import examples
-import json
 import os
 import shutil
 from pathlib import Path
@@ -47,11 +46,6 @@ def get_state_dir() -> Path:
 def get_runs_dir() -> Path:
     """Get the runs directory path."""
     return get_data_dir() / "runs"
-
-
-def get_runs_file() -> Path:
-    """Get the runs.json file path."""
-    return get_state_dir() / "runs.json"
 
 
 def get_overlays_path() -> Path:
@@ -136,14 +130,16 @@ def _prune_runs_retained(keep, older_than, dry_run: bool) -> int:
     """``--runs --keep N`` / ``--older-than DAYS``: delete whole old runs,
     oldest first; never a run that is still going."""
     from cua_bench import retention
+    from cua_bench.sessions import list_sessions
 
     policy = retention.Retention(keep_runs=keep, max_age_days=older_than)
     runs_dir = get_runs_dir()
-    doomed = retention.plan(runs_dir, policy)
+    active = retention.active_runs(list_sessions())
+    doomed = retention.plan(runs_dir, policy, protect=active)
     freed = sum(retention.dir_size(r) for r in doomed)
     verb = "Would remove" if dry_run else "Removed"
     if not dry_run:
-        retention.apply(runs_dir, policy)
+        retention.apply(runs_dir, policy, protect=active)
     for run in doomed:
         print(f"  {verb} {run}")
     print(f"{verb} {len(doomed)} run(s), {format_size(freed)}")
@@ -251,69 +247,75 @@ def _prune_images(dry_run: bool, force: bool) -> Tuple[int, int]:
 
 
 def _prune_runs(dry_run: bool, force: bool) -> Tuple[int, int]:
-    """Remove run logs and runs.json registry."""
+    """Remove run logs and their runs.json entries, except those of runs that
+    are still going (``force`` only skips the question)."""
+    from cua_bench import retention
+    from cua_bench.sessions import list_sessions, manager, process
+
     runs_dir = get_runs_dir()
-    runs_file = get_runs_file()
-
-    # Calculate what we have
-    runs_size = calculate_dir_size(runs_dir)
-    runs_count = 0
-
-    if runs_file.exists():
-        try:
-            with open(runs_file, "r") as f:
-                runs_data = json.load(f)
-                runs_count = len(runs_data)
-        except Exception:
-            pass
-
-    if not runs_dir.exists() and not runs_file.exists():
+    if not runs_dir.exists() and not manager.RUNS_FILE.exists():
         print(f"\n{GREY}No runs found{RESET}")
         return 0, 0
 
+    def keep_session(session: dict) -> bool:
+        output_dir = session.get("output_dir")
+        return bool(output_dir) and process.active(Path(output_dir).parent)
+
+    sessions = list_sessions()
+    active = retention.active_runs(sessions)
+    entries = sorted(runs_dir.iterdir()) if runs_dir.exists() else []
+    kept = [e for e in entries if _is_run_dir(e) and retention.must_keep(e, active)]
+    doomed = [e for e in entries if e not in kept]
+    size = sum(retention.dir_size(e) if _is_run_dir(e) else e.lstat().st_size for e in doomed)
+    count = sum(1 for s in sessions if not keep_session(s))
+
     print(f"\n{CYAN}Runs:{RESET}")
-    if runs_dir.exists():
-        print(f"  Logs:     {runs_dir}")
-        print(f"  Size:     {format_size(runs_size)}")
-    if runs_file.exists():
-        print(f"  Registry: {runs_file}")
-        print(f"  Count:    {runs_count} runs")
+    print(f"  Logs:     {runs_dir}")
+    print(f"  Size:     {format_size(size)}")
+    print(f"  Registry: {manager.RUNS_FILE}")
+    print(f"  Count:    {count} runs")
+    for run in kept:
+        print(f"  {YELLOW}Keeping {run}: still running (cb run stop {run.name}){RESET}")
 
     if dry_run:
-        print(
-            f"\n  {YELLOW}Would remove {runs_count} runs and {format_size(runs_size)} of logs{RESET}"
-        )
-        return runs_size, runs_count
+        print(f"\n  {YELLOW}Would remove {count} runs and {format_size(size)} of logs{RESET}")
+        return size, count
 
     if not force:
-        response = input("\n  Remove all run logs and registry? [y/N] ").strip().lower()
+        response = input("\n  Remove these run logs and registry entries? [y/N] ").strip().lower()
         if response != "y":
             print("  Skipped.")
             return 0, 0
 
-    removed_size = 0
-    removed_count = 0
-
-    # Remove run logs directory
-    if runs_dir.exists():
+    removed_size = failures = 0
+    for entry in doomed:
         try:
-            removed_size = runs_size
-            shutil.rmtree(runs_dir)
-            runs_dir.mkdir(parents=True, exist_ok=True)
-            print(f"  {GREEN}Removed run logs{RESET}")
-        except Exception as e:
-            print(f"  {RED}Failed to remove run logs: {e}{RESET}")
+            if not _is_run_dir(entry):
+                freed = entry.lstat().st_size
+                entry.unlink()
+            elif retention.must_keep(entry, active):  # started since the listing
+                continue
+            else:
+                freed = retention.dir_size(entry)
+                shutil.rmtree(entry)
+            removed_size += freed
+        except OSError as e:
+            failures += 1
+            print(f"  {RED}Failed to remove {entry}: {e}{RESET}")
+    if not failures:
+        print(f"  {GREEN}Removed run logs{RESET}")
 
-    # Remove runs registry
-    if runs_file.exists():
-        try:
-            runs_file.unlink()
-            removed_count = runs_count
-            print(f"  {GREEN}Cleared runs registry{RESET}")
-        except Exception as e:
-            print(f"  {RED}Failed to clear registry: {e}{RESET}")
-
+    try:
+        removed_count = manager.prune_sessions(keep_session)
+        print(f"  {GREEN}Cleared runs registry{RESET}")
+    except OSError as e:
+        removed_count = 0
+        print(f"  {RED}Failed to clear registry: {e}{RESET}")
     return removed_size, removed_count
+
+
+def _is_run_dir(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
 
 
 def register_parser(subparsers):

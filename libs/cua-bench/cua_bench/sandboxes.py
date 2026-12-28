@@ -24,7 +24,9 @@ The lifecycle uses only public cua-sandbox API (``Image``, ``Sandbox.ephemeral``
 from __future__ import annotations
 
 import logging
+import os
 import re
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Optional
@@ -35,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 #: Sandbox boot deadline in seconds (a first start can pull an image).
 TIME_TO_START_S = 900
+
+#: When set, every sandbox is named ``<prefix>-<8 hex digits>`` instead of an
+#: SDK word pair, so whoever started the run can tell its sandboxes from others.
+NAME_PREFIX_ENV = "CUA_BENCH_SANDBOX_NAME_PREFIX"
 
 
 @dataclass
@@ -149,6 +155,8 @@ def ephemeral_kwargs(spec: EnvSpec, target: Target) -> dict:
         "time_to_start": TIME_TO_START_S,
         "telemetry_enabled": False,
     }
+    if prefix := os.environ.get(NAME_PREFIX_ENV):
+        kwargs["name"] = f"{prefix}-{uuid.uuid4().hex[:8]}"
     if spec.runtime is not None:
         kwargs["runtime"] = spec.runtime
     if target.cpu is not None:

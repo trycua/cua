@@ -174,6 +174,7 @@ mod tests {
     use crate::host::{EffectKind, FakeHost, HostOutput};
     use crate::importers::fixtures::bundle;
     use std::io::Cursor;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn slack_bundle() -> Vec<u8> {

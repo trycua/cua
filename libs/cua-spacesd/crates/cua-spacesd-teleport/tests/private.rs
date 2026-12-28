@@ -13,7 +13,7 @@ use cua_spacesd_teleport::bundle::BundleWriter;
 use cua_spacesd_teleport::importers::{chrome::ChromeImporter, firefox::FirefoxImporter};
 use cua_spacesd_teleport::layout::firefox::{root_for, DEST_PROFILE};
 use cua_spacesd_teleport::{
-    Delivery, FakeHost, HostOutput, ImportProvider, LedgerStore, Platform, Receiver, TransferScope,
+    Delivery, FakeHost, ImportProvider, LedgerStore, Platform, Receiver, TransferScope,
 };
 use cua_teleport_bundle::cookies::CookieItem;
 
@@ -68,6 +68,7 @@ fn open_to_others(dir: &Path) -> Vec<std::path::PathBuf> {
 #[cfg(unix)]
 #[test]
 fn an_imported_session_is_for_its_owner_only() {
+    use cua_spacesd_teleport::HostOutput;
     use cua_teleport_bundle::local_storage::{serialize, LocalStorageItem};
     let storage = serialize(&[LocalStorageItem {
         origin: "https://app.example".into(),

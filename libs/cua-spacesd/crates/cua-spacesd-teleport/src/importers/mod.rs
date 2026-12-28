@@ -15,7 +15,9 @@ use std::path::Path;
 
 use cua_teleport_bundle::bundle::VerifiedEntry;
 
-use crate::host::{EffectKind, HostCommand, HostEffects};
+use crate::host::HostEffects;
+#[cfg(unix)]
+use crate::host::{EffectKind, HostCommand};
 use crate::ledger::ImportRecord;
 use crate::Result;
 
@@ -30,6 +32,7 @@ pub(crate) struct Process<'a> {
 
 /// Parses one line of `ps -o pid=,uid=,stat=,comm=`; `None` for a zombie, which
 /// has already exited.
+#[cfg(any(unix, test))]
 fn parse_process(line: &str) -> Option<Process<'_>> {
     fn field(text: &str) -> Option<(&str, &str)> {
         text.trim_start().split_once(char::is_whitespace)

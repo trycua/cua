@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.8...cua-spacesd-v0.25.9) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-relay:** hold agent tickets to their account's revocations ([#10892](https://github.com/trycua/cua/issues/10892)) ([217481b](https://github.com/trycua/cua/commit/217481baa1ec910e93a2db9f18382ef3aa790848))
+
 ## [0.25.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.7...cua-spacesd-v0.25.8) (2026-12-28)
 
 

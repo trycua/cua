@@ -68,6 +68,8 @@ enum PullError: Error, LocalizedError {
     case layerDownloadFailed(String)
     case layerVerificationFailed(expected: String, actual: String)
     case missingPart(Int)
+    /// The image lacks something a VM needs, or unpacked to the wrong size.
+    case incompleteImage(String)
     case decompressionFailed(String)
     case reassemblyFailed(String)
     case fileCreationFailed(String)
@@ -94,6 +96,9 @@ enum PullError: Error, LocalizedError {
                 + "clear the lume cache and pull again."
         case .missingPart(let partNum):
             return "Missing required part number \(partNum) for reassembly."
+        case .incompleteImage(let reason):
+            return "The image is incomplete: \(reason). No VM was installed or replaced; "
+                + "pull a different tag or ask its publisher to push it again."
         case .decompressionFailed(let file):
             return "Failed to decompress file: \(file)"
         case .reassemblyFailed(let reason):

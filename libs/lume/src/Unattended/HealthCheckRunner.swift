@@ -95,6 +95,19 @@ struct HealthCheckRunner: Sendable {
         return false
     }
 
+    /// How to run `command` so that each `sudo` in it gets the password.
+    ///
+    /// The login shell reads the command from its input, because arguments show
+    /// up in the process list. `printf` is part of the shell, so the password is
+    /// in no process's arguments. The braces make the shell read everything
+    /// before it runs anything, and keep the rest of the input from the command.
+    static func remoteCommand(_ command: String, password: String) -> (String, Data?) {
+        guard command.contains("sudo ") else { return (command, nil) }
+        let withPassword = command.replacingOccurrences(
+            of: "sudo ", with: "printf '%s\\n' \(SSH.shellEscape(password)) | sudo -S ")
+        return ("exec \"$SHELL\" -s", Data("{\n\(withPassword)\n} </dev/null\n".utf8))
+    }
+
     /// Run post-setup commands via SSH
     /// These are more reliable than typing commands via VNC
     func runPostSshCommands(commands: [String], vmIP: String, user: String, password: String) async throws {
@@ -110,17 +123,7 @@ struct HealthCheckRunner: Sendable {
                 "command": command.prefix(50).description
             ])
 
-            // Handle sudo commands by replacing sudo with password-piped sudo -S
-            let escapedPassword = password.replacingOccurrences(of: "'", with: "'\\''")
-            let actualCommand: String
-            if command.contains("sudo ") {
-                actualCommand = command.replacingOccurrences(
-                    of: "sudo ",
-                    with: "echo '\(escapedPassword)' | sudo -S "
-                )
-            } else {
-                actualCommand = command
-            }
+            let (remoteCommand, input) = Self.remoteCommand(command, password: password)
 
             do {
                 let result = try await sshExecutor.execute(
@@ -128,7 +131,8 @@ struct HealthCheckRunner: Sendable {
                     port: 22,
                     user: user,
                     password: password,
-                    command: actualCommand,
+                    command: remoteCommand,
+                    standardInput: input,
                     timeout: 60
                 )
 

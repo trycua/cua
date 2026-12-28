@@ -267,16 +267,18 @@ final class UnattendedInstaller {
         ])
 
         let executor = sshExecutor ?? injectedSSHExecutor ?? FallbackSSHExecutor()
-        let escapedPassword = password.replacingOccurrences(of: "'", with: "'\\''")
         let script = Self.guestFinalizationScript(forUser: user)
         let encodedScript = Data(script.utf8).base64EncodedString()
-        let command = "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S /bin/sh -c '/bin/echo \(encodedScript) | /usr/bin/base64 -D | /bin/sh'"
+        // sudo reads the password from the command's input: arguments show up in
+        // the process list of the guest and, with the system ssh, of this host.
+        let command = "/usr/bin/sudo -S /bin/sh -c '/bin/echo \(encodedScript) | /usr/bin/base64 -D | /bin/sh'"
         let result = try await executor.execute(
             host: vmIP,
             port: 22,
             user: user,
             password: password,
             command: command,
+            standardInput: Data("\(password)\n".utf8),
             timeout: 60
         )
 

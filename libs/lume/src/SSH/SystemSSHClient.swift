@@ -280,11 +280,14 @@ public final class SystemSSHClient: Sendable {
 
     /// Execute a command on the remote host using `/usr/bin/ssh` without blocking
     /// the caller's executor.
-    public func executeAsync(command: String, timeout: TimeInterval = 60) async throws -> SSHResult {
+    public func executeAsync(
+        command: String, standardInput: Data? = nil, timeout: TimeInterval = 60
+    ) async throws -> SSHResult {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let result = try self.execute(command: command, timeout: timeout)
+                    let result = try self.execute(
+                        command: command, standardInput: standardInput, timeout: timeout)
                     continuation.resume(returning: result)
                 } catch {
                     continuation.resume(throwing: error)

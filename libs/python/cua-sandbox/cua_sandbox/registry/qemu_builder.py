@@ -760,7 +760,7 @@ def push_image(
     """
     import oras.provider
     from cua_sandbox.registry.media_types import QEMU_CONFIG, QEMU_DISK_GZIP
-    from cua_sandbox.registry.ref import parse_ref
+    from cua_sandbox.registry.ref import format_ref, is_digest, parse_ref
 
     disk_path = Path(disk_path)
     if not disk_path.exists():
@@ -768,9 +768,12 @@ def push_image(
 
     config = config or QEMUImageConfig()
     registry, org, name, tag = parse_ref(ref)
-    full_repo = f"{registry}/{org}/{name}"
+    if is_digest(tag):
+        raise ValueError(f"Push to a tag, not to a digest: {ref}")
 
     r = oras.provider.Registry()
+    target = r.get_container(format_ref(registry, org, name, tag))
+    r.auth.load_configs(target)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -820,20 +823,21 @@ def push_image(
                 )
 
                 # Push blob
-                r.push_blob(full_repo, chunk_path, chunk_digest)
+                r.upload_blob(str(chunk_path), target, layers[-1]).raise_for_status()
 
         # Push config blob
-        r.push_blob(full_repo, config_path, config_digest)
+        config_blob = {
+            "mediaType": QEMU_CONFIG,
+            "digest": config_digest,
+            "size": len(config_data),
+        }
+        r.upload_blob(str(config_path), target, config_blob).raise_for_status()
 
         # Create and push manifest
         manifest = {
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {
-                "mediaType": QEMU_CONFIG,
-                "digest": config_digest,
-                "size": len(config_data),
-            },
+            "config": config_blob,
             "layers": layers,
             "annotations": {
                 "org.trycua.qemu.guest-os": config.guest_os,
@@ -843,7 +847,7 @@ def push_image(
             },
         }
 
-        r.put_manifest(f"{full_repo}:{tag}", json.dumps(manifest))
+        r.upload_manifest(manifest, target).raise_for_status()
         logger.info(f"Pushed {ref} ({part_total} layers, {disk_size / 1024 / 1024:.0f} MB)")
 
 
@@ -856,6 +860,29 @@ def _get_blob(registry, repo: str, digest: str) -> bytes:
     return data
 
 
+def _get_manifest(registry, ref: str, reference: str) -> dict:
+    """The manifest of ``ref``, checked against ``reference`` if that is a digest."""
+    import oras.defaults
+    from cua_sandbox.registry.ref import is_digest
+
+    container = registry.get_container(ref)
+    registry.auth.load_configs(container)
+    # Not registry.get_manifest(): it drops the bytes that the digest is of.
+    response = registry.do_request(
+        f"{registry.prefix}://{container.manifest_url()}",
+        "GET",
+        headers={"Accept": oras.defaults.default_manifest_media_type},
+    )
+    response.raise_for_status()
+    data = response.content
+    if is_digest(reference):
+        algorithm = reference.partition(":")[0]
+        got = f"{algorithm}:{hashlib.new(algorithm, data).hexdigest()}"
+        if got != reference:
+            raise RuntimeError(f"The manifest of {ref} is damaged: got {got}")
+    return json.loads(data)
+
+
 def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImageConfig, Path]:
     """Pull a QEMU VM image from an OCI registry.
 
@@ -866,9 +893,8 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
     """
     import oras.provider
     from cua_sandbox.registry.cache import ImageCache
-    from cua_sandbox.registry.manifest import get_manifest
     from cua_sandbox.registry.media_types import QEMU_DISK, QEMU_DISK_GZIP
-    from cua_sandbox.registry.ref import parse_ref
+    from cua_sandbox.registry.ref import format_ref, parse_ref
 
     registry, org, name, tag = parse_ref(ref)
     full_repo = f"{registry}/{org}/{name}"
@@ -893,8 +919,8 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
             disk_path,
         )
 
-    manifest = get_manifest(ref)
     r = oras.provider.Registry()
+    manifest = _get_manifest(r, format_ref(registry, org, name, tag), tag)
 
     # Download config
     config_blob = manifest.get("config", {})

@@ -4,6 +4,7 @@ processes."""
 from __future__ import annotations
 
 import asyncio
+import copy
 import itertools
 import json
 import types
@@ -518,6 +519,12 @@ class FakeBackend:
 
     def template(self, name):
         return self.templates.get(name)
+
+    def edit_templates(self, change):
+        templates = copy.deepcopy(self.templates)  # nothing is kept when `change` raises
+        result = change(templates)
+        self.templates = templates
+        return result
 
     async def delete_template(self, name):
         return self.templates.pop(name, None) is not None

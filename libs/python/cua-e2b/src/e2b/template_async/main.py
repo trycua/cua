@@ -70,51 +70,63 @@ class AsyncTemplate(TemplateBase):
         build_id = response.build_id
         say(f"Template created with ID: {template_id}, Build ID: {build_id}")
 
-        steps = template._template._instructions_with_hashes()
-        for index, step in enumerate(steps):
-            if step["type"] != InstructionType.COPY:
-                continue
-            args = step.get("args", [])
-            src = args[0] if len(args) > 0 else None
-            force_upload = step.get("forceUpload")
-            files_hash = step.get("filesHash", None)
-            resolve_symlinks = step.get("resolveSymlinks")
-            if resolve_symlinks is None:
-                resolve_symlinks = RESOLVE_SYMLINKS
-            gzip = step.get("gzip")
-            if gzip is None:
-                gzip = GZIP
-            if src is None or files_hash is None:
-                raise ValueError("Source path and files hash are required")
+        uploads: List[Optional[str]] = []
+        try:
+            steps = template._template._instructions_with_hashes()
+            for index, step in enumerate(steps):
+                if step["type"] != InstructionType.COPY:
+                    continue
+                args = step.get("args", [])
+                src = args[0] if len(args) > 0 else None
+                force_upload = step.get("forceUpload")
+                files_hash = step.get("filesHash", None)
+                resolve_symlinks = step.get("resolveSymlinks")
+                if resolve_symlinks is None:
+                    resolve_symlinks = RESOLVE_SYMLINKS
+                gzip = step.get("gzip")
+                if gzip is None:
+                    gzip = GZIP
+                if src is None or files_hash is None:
+                    raise ValueError("Source path and files hash are required")
 
-            stack_trace = None
-            if index + 1 < len(template._template._stack_traces):
-                stack_trace = template._template._stack_traces[index + 1]
+                stack_trace = None
+                if index + 1 < len(template._template._stack_traces):
+                    stack_trace = template._template._stack_traces[index + 1]
 
-            file_info = await get_file_upload_link(api_client, template_id, files_hash, stack_trace)
-            if (force_upload and file_info.url) or (file_info.present is False and file_info.url):
-                await upload_file(
-                    api_client,
-                    src,
-                    template._template._file_context_path,
-                    file_info.url,
-                    [
-                        *read_dockerignore(template._template._file_context_path),
-                        *template._template._file_ignore_patterns,
-                    ],
-                    resolve_symlinks,
-                    gzip,
-                    stack_trace,
-                    headers=file_info.headers,
-                    request_timeout=request_timeout,
+                file_info = await get_file_upload_link(
+                    api_client, template_id, files_hash, stack_trace
                 )
-                say(f"Uploaded '{src}'")
-            else:
-                say(f"Skipping upload of '{src}', already cached")
-        say("All file uploads completed")
+                uploads.append(file_info.url)
+                if (force_upload and file_info.url) or (
+                    file_info.present is False and file_info.url
+                ):
+                    await upload_file(
+                        api_client,
+                        src,
+                        template._template._file_context_path,
+                        file_info.url,
+                        [
+                            *read_dockerignore(template._template._file_context_path),
+                            *template._template._file_ignore_patterns,
+                        ],
+                        resolve_symlinks,
+                        gzip,
+                        stack_trace,
+                        headers=file_info.headers,
+                        request_timeout=request_timeout,
+                    )
+                    say(f"Uploaded '{src}'")
+                else:
+                    say(f"Skipping upload of '{src}', already cached")
+            say("All file uploads completed")
 
-        say("Starting building...")
-        await trigger_build(api_client, template_id, build_id, template._template._serialize(steps))
+            say("Starting building...")
+            await trigger_build(
+                api_client, template_id, build_id, template._template._serialize(steps)
+            )
+        except BaseException:
+            _engine.discard_uploads(uploads)
+            raise
         return BuildInfo(
             template_id=template_id,
             build_id=build_id,

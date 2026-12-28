@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.4...cua-spacesd-v0.27.5) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-vmm, cua-sandbox-core:** bound guest and network input, close proxies fully, keep tokens local ([#11005](https://github.com/trycua/cua/issues/11005)) ([40cd540](https://github.com/trycua/cua/commit/40cd540eb7e0c819f50c9bb862fb93f66795204b))
+
 ## [0.27.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.3...cua-spacesd-v0.27.4) (2026-12-28)
 
 

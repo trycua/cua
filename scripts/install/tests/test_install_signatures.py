@@ -38,9 +38,11 @@ while [ $# -gt 1 ]; do [ "$1" != -mountpoint ] || mnt="$2"; shift; done
 tar -xf "$1" -C "$mnt"
 """
 DITTO = LOG + 'cp -R "$1" "$2"\n'
+# STUB_SIGNED_FILE limits the bad signature to one file; the rest are Cua's.
 CODESIGN = LOG + """
+case "$*" in *"/${STUB_SIGNED_FILE:-}") ;; *) [ -z "${STUB_SIGNED_FILE:-}" ] || STUB_SIGNATURE=ok ;; esac
 case "$*" in
-*--deep*)
+*--strict*)
     case "$STUB_SIGNATURE" in
     unsigned) echo "code object is not signed at all" >&2; exit 1 ;;
     tampered) echo "a sealed resource is missing or invalid" >&2; exit 1 ;;
@@ -89,7 +91,11 @@ class InstallerCase(unittest.TestCase):
         (app / "new").write_text("new\n")
         with tarfile.open(stage / CLI, "w:gz") as archive:
             archive.add(stage / "cua", arcname="cua")
-        shutil.copy(stage / CLI, stage / MAC_CLI)
+        for name in ("cua-netgw", "cua-vz", "cua-spacesd-linux-x86_64"):
+            fake_tool(stage, name)
+        with tarfile.open(stage / MAC_CLI, "w:gz") as archive:
+            for name in ("cua", "cua-netgw", "cua-vz", "cua-spacesd-linux-x86_64"):
+                archive.add(stage / name, arcname=name)
         with tarfile.open(stage / DMG, "w") as archive:
             archive.add(stage / "Cua Spaces.app", arcname="Cua Spaces.app")
         (stage / APPIMAGE).write_text("#!/bin/sh\necho cua-spaces\n")
@@ -263,10 +269,70 @@ class MacosApp(InstallerCase):
         self.assertFalse((self.app / "Contents" / "new").exists())
         self.assertEqual(list(self.tmpdir.iterdir()), [], "temporary files left behind")
 
-    def test_the_summary_says_only_the_app_was_signature_checked(self):
+    def test_the_summary_says_the_apple_signatures_were_checked(self):
         result = self.install(self.publish(), "--select", "spaces", os_name="Darwin")
         self.assertEqual(result.returncode, 0, result.stdout)
-        self.assertIn("(checksums verified, signature verified only for the app)", result.stdout)
+        self.assertIn("the Cua Spaces app (checksums and Apple signatures verified).", result.stdout)
+
+
+class MacosCli(InstallerCase):
+    PROGRAMS = {"cua": "cua", "cua-vz": "ai.cua.vz", "cua-netgw": "ai.cua.netgw"}
+    BAD = (
+        ("unsigned", "missing or not valid"),
+        ("tampered", "missing or not valid"),
+        ("adhoc", "is not from Cua AI, Inc."),
+        ("other-team", "is not from Cua AI, Inc."),
+        ("longer-team", "is not from Cua AI, Inc."),
+        ("forged-team", "was not made with the Apple Developer ID"),
+    )
+
+    def setUp(self):
+        super().setUp()
+        fake_tool(self.bin, "codesign", CODESIGN)
+        self.target = self.prefix / "bin" / "cua-spaces"
+        fake_tool(self.target.parent, "cua-spaces", 'echo "cua 1.0.0"\n')
+        self.old = self.target.read_text()
+
+    def install_cli(self, os_name="Darwin", **env):
+        return self.install(self.publish(), "--cli-only", os_name=os_name, **env)
+
+    def refused_cli(self, message: str, **env):
+        self.refused(self.install_cli(**env), message)
+        self.assertEqual([p.name for p in self.target.parent.iterdir()], ["cua-spaces"])
+        self.assertEqual(self.target.read_text(), self.old, "the CLI already there must stay")
+
+    def test_tools_signed_by_cua_are_installed(self):
+        result = self.install_cli()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Installed the command-line tools (checksums and Apple signatures verified).", result.stdout)
+        self.assertNotEqual(self.target.read_text(), self.old)
+        calls = self.calls("codesign")
+        self.assertEqual(len(calls), 3 * len(self.PROGRAMS), calls)
+        for name, identifier in self.PROGRAMS.items():
+            integrity, _, requirement = [call for call in calls if call.endswith(f"/cli/{name}")]
+            self.assertIn("--verify --strict", integrity)
+            self.assertIn(f'identifier "{identifier}"', requirement)
+            self.assertIn('certificate leaf[subject.OU] = "YCK386LBJ7"', requirement)
+
+    def test_untrusted_tools_are_refused_and_nothing_is_replaced(self):
+        for name in self.PROGRAMS:
+            for signature, message in self.BAD:
+                with self.subTest(name=name, signature=signature):
+                    self.refused_cli(message, STUB_SIGNATURE=signature, STUB_SIGNED_FILE=name)
+
+    def test_a_mac_without_codesign_is_refused(self):
+        (self.bin / "codesign").unlink()
+        tools = self.home / "tools"
+        tools.mkdir()
+        for tool in self.tools.iterdir():
+            if tool.name != "codesign":
+                (tools / tool.name).symlink_to(tool)
+        self.refused_cli("codesign not found", PATH=f"{self.bin}{os.pathsep}{tools}")
+
+    def test_linux_tools_need_no_apple_signature(self):
+        result = self.install_cli(os_name="linux", STUB_SIGNATURE="unsigned")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.calls("codesign"), [])
 
 
 class DownloadSignatures(InstallerCase):

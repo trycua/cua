@@ -459,7 +459,15 @@ check "unsupported arch fails" sh -c "[ $status != 0 ] && grep -q 'unsupported C
 inst CUA_INSTALL_OS=MINGW64_NT-10.0 -- --yes
 check "Windows shells point at install.ps1" sh -c "[ $status != 0 ] && grep -q install.ps1 '$work/out'"
 
-inst CUA_INSTALL_OS=Darwin CUA_INSTALL_ARCH=arm64 -- --yes --no-onboarding --cli-only --prefix "$work/mvz"
+# Cua's signature cannot be made here: a codesign that finds none refuses the
+# tools, and a fake one accepts them.
+mkdir -p "$work/fakebin-unsigned" "$work/fakebin-signed"
+printf '#!/bin/sh\necho "code object is not signed at all" >&2\nexit 1\n' >"$work/fakebin-unsigned/codesign"
+printf '#!/bin/sh\necho TeamIdentifier=YCK386LBJ7\n' >"$work/fakebin-signed/codesign"
+chmod +x "$work/fakebin-unsigned/codesign" "$work/fakebin-signed/codesign"
+inst PATH="$work/fakebin-unsigned:$PATH" CUA_INSTALL_OS=Darwin CUA_INSTALL_ARCH=arm64 -- --yes --no-onboarding --cli-only --prefix "$work/mvu"
+check "darwin arm64: refuses unsigned command-line tools and installs nothing" sh -c "[ $status != 0 ] && grep -q 'code signature of cua is missing or not valid' '$work/out' && [ ! -e '$work/mvu/bin' ]"
+inst PATH="$work/fakebin-signed:$PATH" CUA_INSTALL_OS=Darwin CUA_INSTALL_ARCH=arm64 -- --yes --no-onboarding --cli-only --prefix "$work/mvz"
 check "darwin arm64: cua-vz, its network gateway, the microVM guest init and the static cua-spacesd land next to cua" sh -c "[ $status = 0 ] && [ -x '$work/mvz/bin/cua' ] && [ -x '$work/mvz/bin/cua-vz' ] && [ -x '$work/mvz/bin/cua-netgw' ] && [ -x '$work/mvz/bin/cua-microvm-init' ] && [ -x '$work/mvz/bin/cua-spacesd-linux-aarch64' ]"
 inst -- --yes --no-onboarding --cli-only --prefix "$work/nvz"
 check "linux: no microVM monitor in the archive, none installed" sh -c "[ $status = 0 ] && [ -e '$work/nvz/bin/cua' ] && [ ! -e '$work/nvz/bin/cua-vz' ]"

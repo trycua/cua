@@ -253,6 +253,19 @@ def _stop_commands(calls: list) -> list:
     return [c for c in calls if "kill" in c]
 
 
+def _failing_popen(returncode: int, message: bytes, spawned: list):
+    """Popen for a QEMU that writes ``message`` to the stderr it is given, and exits."""
+
+    def popen(cmd, *, stderr, **kwargs):
+        # A pipe that nobody reads blocks QEMU once it is full.
+        assert stderr is not subprocess.PIPE
+        stderr.write(message)
+        spawned.append(_FakePopen(returncode=returncode))
+        return spawned[-1]
+
+    return popen
+
+
 def _enable_popen_mode(monkeypatch) -> None:
     monkeypatch.setattr(qemu._plat, "system", lambda: "Windows")
     monkeypatch.setattr(time, "sleep", lambda _seconds: None)
@@ -260,13 +273,14 @@ def _enable_popen_mode(monkeypatch) -> None:
 
 async def test_popen_nonzero_exit_pops_closes_and_removes_overlay(monkeypatch, launches, tmp_path):
     _enable_popen_mode(monkeypatch)
-    proc = _FakePopen(returncode=1, stderr=b"disk error")
-    monkeypatch.setattr(qemu.subprocess, "Popen", lambda *a, **k: proc)
+    spawned: list = []
+    monkeypatch.setattr(qemu.subprocess, "Popen", _failing_popen(1, b"disk error", spawned))
     rt = QEMUBaremetalRuntime()
 
     with pytest.raises(RuntimeError, match="disk error"):
         await rt.start(_layered(tmp_path), "vm")
 
+    (proc,) = spawned
     assert "vm" not in rt._processes
     assert proc.stderr.closed
     assert not proc.terminated
@@ -295,13 +309,14 @@ async def test_popen_spawn_error_removes_overlay(monkeypatch, launches, tmp_path
 
 async def test_popen_invalid_utf8_stderr_still_cleans_up(monkeypatch, launches, tmp_path):
     _enable_popen_mode(monkeypatch)
-    proc = _FakePopen(returncode=2, stderr=b"\xff\xfe")
-    monkeypatch.setattr(qemu.subprocess, "Popen", lambda *a, **k: proc)
+    spawned: list = []
+    monkeypatch.setattr(qemu.subprocess, "Popen", _failing_popen(2, b"bad \xff disk", spawned))
     rt = QEMUBaremetalRuntime()
 
-    with pytest.raises(UnicodeDecodeError):
+    with pytest.raises(RuntimeError, match="bad \ufffd disk"):
         await rt.start(_layered(tmp_path), "vm")
 
+    (proc,) = spawned
     assert "vm" not in rt._processes
     assert proc.stderr.closed
     assert not proc.terminated

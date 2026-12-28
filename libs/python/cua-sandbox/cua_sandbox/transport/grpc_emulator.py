@@ -53,6 +53,10 @@ def _find_adb(sdk_root: Optional[str] = None) -> str:
     raise FileNotFoundError("adb not found. Install the Android SDK or set ANDROID_HOME.")
 
 
+#: Seconds an RPC to the emulator, or an ``adb forward``, may take.
+_RPC_TIMEOUT = 30.0
+_ADB_TIMEOUT = 15.0
+
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1", "[::1]")
 
 
@@ -171,10 +175,12 @@ class GRPCEmulatorTransport(Transport):
 
     # ── Helpers ───────────────────────────────────────────────────────────────
 
-    async def _rpc(self, fn, *args, **kwargs):
-        """Run a synchronous gRPC call in the thread executor."""
-        loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, functools.partial(fn, *args, **kwargs))
+    async def _rpc(self, fn, request):
+        """Run a synchronous gRPC call in the thread executor.
+
+        Without a deadline a hung emulator would block the thread, and the caller, forever.
+        """
+        return await asyncio.to_thread(fn, request, timeout=_RPC_TIMEOUT)
 
     async def _send_touch(self, event: pb2.TouchEvent) -> None:
         await self._rpc(self._stub.sendTouch, event)
@@ -344,6 +350,7 @@ class GRPCEmulatorTransport(Transport):
                 subprocess.run,
                 [self._adb, "-s", self._serial, "forward", "tcp:0", target],
                 capture_output=True,
+                timeout=_ADB_TIMEOUT,
                 check=False,
             ),
         )
@@ -360,6 +367,7 @@ class GRPCEmulatorTransport(Transport):
                 subprocess.run,
                 [self._adb, "-s", self._serial, "forward", "--remove", f"tcp:{info.port}"],
                 capture_output=True,
+                timeout=_ADB_TIMEOUT,
                 check=False,
             ),
         )

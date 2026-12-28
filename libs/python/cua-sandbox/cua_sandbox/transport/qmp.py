@@ -22,6 +22,7 @@ import logging
 import math
 import struct
 import tempfile
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -92,6 +93,21 @@ _KEY_MAP: Dict[str, str] = {
     "`": "grave_accent",
 }
 
+#: What each character is typed with on a US keyboard: a key, and whether Shift is held.
+_TEXT_KEYS: Dict[str, Tuple[str, bool]] = {
+    **{ch: (code, False) for ch, code in _KEY_MAP.items() if len(ch) == 1},
+    **{ch.upper(): (ch, True) for ch in "abcdefghijklmnopqrstuvwxyz"},
+    **{
+        shifted: (_KEY_MAP[plain], True)
+        for shifted, plain in zip('~!@#$%^&*()_+{}|:"<>?', "`1234567890-=[]\\;',./")
+    },
+    "\n": ("ret", False),
+    "\t": ("tab", False),
+}
+
+#: Seconds QEMU may take to answer a command.
+_REPLY_TIMEOUT = 30.0
+
 # Mouse button mapping
 _BTN_MAP: Dict[str, int] = {"left": 0, "middle": 1, "right": 2}
 
@@ -130,6 +146,7 @@ class QMPTransport(Transport):
         self._environment = environment
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
+        self._lock = asyncio.Lock()  # one command at a time, so replies cannot be mixed up
         self._tmpdir = Path(tempfile.mkdtemp(prefix="cua-qmp-"))
 
     # ── Connection lifecycle ──────────────────────────────────────────────
@@ -142,7 +159,12 @@ class QMPTransport(Transport):
         await _qmp.read_greeting(reader, writer, timeout=10)
         self._reader, self._writer = reader, writer
         # Negotiate capabilities
-        await self._execute("qmp_capabilities")
+        try:
+            await self._execute("qmp_capabilities")
+        except BaseException:
+            self._reader = self._writer = None
+            writer.close()
+            raise
         logger.info(f"QMP connected to {self._socket or f'{self._host}:{self._port}'}")
 
     async def disconnect(self) -> None:
@@ -164,16 +186,28 @@ class QMPTransport(Transport):
     async def _execute(self, command: str, arguments: Optional[Dict] = None) -> Dict:
         """Send a QMP command and return the response."""
         assert self._writer and self._reader, "QMP not connected"
-        msg: Dict[str, Any] = {"execute": command}
+        # QEMU repeats the id in its reply. The reply to a command whose caller
+        # was cancelled or timed out is still to come, and must not answer the next one.
+        command_id = uuid.uuid4().hex
+        msg: Dict[str, Any] = {"execute": command, "id": command_id}
         if arguments:
             msg["arguments"] = arguments
         payload = json.dumps(msg).encode() + b"\n"
-        self._writer.write(payload)
-        await self._writer.drain()
-        return await self._read_response()
+        async with self._lock:
+            assert self._writer, "QMP not connected"
+            try:
+                async with asyncio.timeout(_REPLY_TIMEOUT):
+                    self._writer.write(payload)
+                    await self._writer.drain()
+                    return await self._read_response(command_id)
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"QEMU did not answer {command} within {_REPLY_TIMEOUT:g}s"
+                ) from exc
 
-    async def _read_response(self) -> Dict:
-        """Read a single QMP JSON response, skipping async events."""
+    async def _read_response(self, command_id: Optional[str] = None) -> Dict:
+        """Read a single QMP JSON response, skipping async events and the
+        replies to other commands than ``command_id``."""
         assert self._reader
         while True:
             line = await self._reader.readline()
@@ -184,7 +218,7 @@ class QMPTransport(Transport):
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise RuntimeError(f"Invalid QMP JSON response: {line!r}") from exc
             # Skip async events ({"event": ...}), return commands/greetings
-            if "event" not in data:
+            if "event" not in data and data.get("id", command_id) == command_id:
                 if "error" in data:
                     raise RuntimeError(f"QMP error: {data['error']}")
                 return data
@@ -203,16 +237,20 @@ class QMPTransport(Transport):
 
     async def screenshot(self, format: str = "png", quality: int = 95) -> bytes:
         """Capture a screenshot via QMP screendump → PPM → PNG."""
-        ppm_path = str(self._tmpdir / "screen.ppm")
-        await self._execute("screendump", {"filename": ppm_path})
-        # Give QEMU a moment to write the file
-        await asyncio.sleep(0.1)
-        ppm_file = Path(ppm_path)
-        if not ppm_file.exists():
-            raise RuntimeError(f"screendump failed — {ppm_path} not created")
-        png_bytes = _ppm_to_png(ppm_file.read_bytes())
+        # A file of its own, so that a concurrent screenshot does not overwrite it.
+        ppm_file = self._tmpdir / f"{uuid.uuid4().hex}.ppm"
+        try:
+            await self._execute("screendump", {"filename": str(ppm_file)})
+            # Give QEMU a moment to write the file
+            await asyncio.sleep(0.1)
+            if not ppm_file.exists():
+                raise RuntimeError(f"screendump failed — {ppm_file} not created")
+            ppm_data = ppm_file.read_bytes()
+        finally:
+            ppm_file.unlink(missing_ok=True)
+        png_bytes = _ppm_to_png(ppm_data)
         # Update screen dimensions from the PPM
-        w, h = _ppm_dimensions(ppm_file.read_bytes())
+        w, h = _ppm_dimensions(ppm_data)
         if w and h:
             self._screen_w = w
             self._screen_h = h
@@ -356,14 +394,21 @@ class QMPTransport(Transport):
     # ── Keyboard actions ──────────────────────────────────────────────────
 
     async def _type_text(self, text: str, **_: Any) -> None:
-        """Type text character by character via send-key."""
+        """Type text character by character via send-key, on a US keyboard.
+
+        Raises ``ValueError``, and types nothing, when a character has no key there.
+        """
+        text = text.replace("\r\n", "\n")
+        unmapped = sum(ch not in _TEXT_KEYS for ch in text)
+        if unmapped:
+            raise ValueError(
+                f"{unmapped} character(s) of the text are not on a US keyboard, "
+                "the only one QMP can type on"
+            )
         for ch in text:
-            qcode = _KEY_MAP.get(ch.lower())
-            if qcode is None:
-                logger.warning(f"QMP: unmapped character {ch!r}, skipping")
-                continue
+            qcode, shift = _TEXT_KEYS[ch]
             keys: List[Dict] = []
-            if ch.isupper() or ch in '~!@#$%^&*()_+{}|:"<>?':
+            if shift:
                 keys.append({"type": "qcode", "data": "shift"})
             keys.append({"type": "qcode", "data": qcode})
             await self._execute("send-key", {"keys": keys, "hold-time": 50})

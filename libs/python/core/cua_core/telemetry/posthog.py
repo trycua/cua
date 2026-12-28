@@ -154,9 +154,10 @@ class PostHogTelemetryClient:
 
         if self.initialized:
             try:
+                # Only queues the event. The client's worker thread delivers it, and
+                # its exit hook sends what is left. A flush here would block the
+                # caller, often an event loop, for as long as the network is down.
                 self._capture(event_name, event_properties)
-                # Flush immediately to ensure delivery for short-lived processes
-                self._client.flush()
             except Exception as e:
                 logger.debug(f"Failed to send telemetry event: {type(e).__name__}")
         else:

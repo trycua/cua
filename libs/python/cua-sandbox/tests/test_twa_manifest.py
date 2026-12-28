@@ -507,6 +507,33 @@ def build(tmp_path, monkeypatch):
     return SimpleNamespace(written=written, commands=commands, passwords=passwords, home=home)
 
 
+@pytest.mark.parametrize("signed", [True, False])
+async def test_only_the_signed_apk_is_returned(build, monkeypatch, signed):
+    run = android.subprocess.run
+
+    def with_leftovers(argv, **kwargs):
+        result = run(argv, **kwargs)
+        if str(argv[-1]) == "build":
+            directory = Path(kwargs["cwd"])
+            outputs = directory / "app" / "build" / "outputs"
+            outputs.mkdir(parents=True)
+            (outputs / "app-release-unsigned.apk").write_text("")
+            (directory / "app-release-unsigned-aligned.apk").write_text("")
+            (directory / "app-release-signed.apk").unlink()
+            if signed:
+                (directory / "app-release-signed.apk").write_text("")
+        return result
+
+    monkeypatch.setattr(android.subprocess, "run", with_leftovers)
+    building = android.AndroidEmulatorRuntime._build_pwa_apk(URL, "com.example.app")
+    if signed:
+        apk, _ = await building
+        assert apk.name == "app-release-signed.apk"
+    else:
+        with pytest.raises(RuntimeError, match="no signed APK"):
+            await building
+
+
 async def test_build_uses_the_pinned_bubblewrap(build):
     commands = build.commands
     await android.AndroidEmulatorRuntime._build_pwa_apk(URL, "com.example.app")

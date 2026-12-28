@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import shlex
+
 import httpx
 import pytest
 from cua_sandbox.runtime.lume import LumeRuntime, _api_token
@@ -77,3 +80,67 @@ async def test_every_request_carries_the_token(home, requests_seen):
 async def test_no_header_without_a_token(home, requests_seen):
     await LumeRuntime().list()
     assert "authorization" not in requests_seen[0].headers
+
+
+@pytest.mark.parametrize(
+    ("host", "proxied"), [("localhost", False), ("127.0.0.1", False), ("mac.example", True)]
+)
+async def test_the_token_of_this_mac_never_goes_through_a_proxy(home, monkeypatch, host, proxied):
+    seen: list[bytes] = []
+
+    async def proxy(reader, writer):
+        seen.append(await reader.readuntil(b"\r\n\r\n"))
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]")
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(proxy, "127.0.0.1", 0)
+    for name in ("NO_PROXY", "no_proxy", "ALL_PROXY", "all_proxy", "http_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+    monkeypatch.setenv("LUME_API_TOKEN", "secret-token")
+
+    async with LumeRuntime(lume_host=host)._client(timeout=5) as client:
+        try:
+            await client.get(f"http://{host}:1/lume/vms")
+        except httpx.ConnectError:
+            pass  # nothing listens on port 1
+    server.close()
+
+    assert bool(seen) is proxied
+
+
+async def test_the_vnc_password_is_quoted_and_a_hung_delivery_is_ended(home, monkeypatch):
+    class Process:
+        returncode = None
+        killed = False
+
+        async def wait(self):
+            if not self.killed:
+                raise asyncio.TimeoutError  # what wait_for() raises after 30 s
+            return -9
+
+        def kill(self):
+            self.killed = True
+
+    process = Process()
+    commands = []
+
+    async def spawn(*argv, **kwargs):
+        commands.append(argv[-1])
+        return process
+
+    vm = {"vncUrl": "vnc://:it's;$(id)@127.0.0.1:5901"}
+    real = httpx.AsyncClient
+    monkeypatch.setattr(
+        "cua_sandbox.runtime.lume.httpx.AsyncClient",
+        lambda **kwargs: real(
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=vm)), **kwargs
+        ),
+    )
+    monkeypatch.setattr("cua_sandbox.runtime.lume.asyncio.create_subprocess_exec", spawn)
+    runtime = LumeRuntime()
+    await runtime._deliver_vnc_config("vm", runtime._lume_url)
+
+    assert "VNC_PORT=5901\nVNC_PASSWORD=it's;$(id)" in shlex.split(commands[0])
+    assert process.killed

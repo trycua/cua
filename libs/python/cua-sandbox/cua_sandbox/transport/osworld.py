@@ -11,6 +11,7 @@ The OSWorld computer-server exposes:
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
+from urllib.parse import urlsplit
 
 import httpx
 from cua_sandbox.transport.base import Transport
@@ -48,6 +49,8 @@ class OSWorldTransport(Transport):
         self._client = httpx.AsyncClient(
             base_url=self._base_url,
             timeout=self._timeout,
+            # A proxy from the environment cannot reach a VM on this machine.
+            trust_env=urlsplit(self._base_url).hostname not in ("localhost", "127.0.0.1", "::1"),
         )
 
     async def disconnect(self) -> None:

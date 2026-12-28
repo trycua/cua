@@ -27,16 +27,18 @@ import shutil
 import socket
 import stat
 import subprocess
+import tempfile
 import time
 import urllib.request
 import zipfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from typing import Optional
+from typing import IO, Optional
 from urllib.parse import urlsplit
 
 from cua_sandbox import sandbox_state
 from cua_sandbox._atomic import atomic_file, publish, staging_dir
+from cua_sandbox._download import STALL_TIMEOUT, save_response
 from cua_sandbox._emulator_discovery import (
     EmulatorEndpoint,
     find_endpoint,
@@ -109,8 +111,10 @@ _BUBBLEWRAP_EDITS = (
 _BUBBLEWRAP_GRADLE = "gradle-8.11.1-bin.zip"
 _BUBBLEWRAP_GRADLE_SHA256 = "f397b287023acdba1e9f6fc5ea72d22dd63669d59ed4a289a29b1a76eee151c6"
 
-#: Seconds an APK download may stall before it fails.
-_APK_DOWNLOAD_TIMEOUT = 60
+#: Seconds one adb command may take while the device boots.
+_ADB_TIMEOUT = 10
+#: Seconds starting the adb server may take.
+_ADB_START_TIMEOUT = 30
 
 
 def _java_env() -> dict:
@@ -626,6 +630,7 @@ class AndroidEmulatorRuntime(Runtime):
         self.headless = headless
         self.grpc_port = grpc_port
         self._proc: Optional[subprocess.Popen] = None
+        self._errors: Optional[IO[bytes]] = None
         self._avd_name: Optional[str] = None
         self._sdk: Optional[Path] = None
 
@@ -687,7 +692,13 @@ class AndroidEmulatorRuntime(Runtime):
             logger.info(f"AVD '{name}' created.")
 
         # Start ADB server
-        subprocess.run([adb, "start-server"], capture_output=True, env=env)
+        await asyncio.to_thread(
+            subprocess.run,
+            [adb, "start-server"],
+            capture_output=True,
+            env=env,
+            timeout=_ADB_START_TIMEOUT,
+        )
 
         # Launch emulator
         cmd = [
@@ -722,12 +733,18 @@ class AndroidEmulatorRuntime(Runtime):
 
         launched_at = time.time() - 2  # tolerate coarse file timestamps
         logger.info(f"Starting Android emulator: {' '.join(cmd)}")
-        self._proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            env=env,
-        )
+        # A file: the emulator would block on a full pipe that nobody reads.
+        self._errors = tempfile.TemporaryFile()
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=self._errors,
+                env=env,
+            )
+        except BaseException:
+            self._close_errors()
+            raise
 
         try:
             endpoint = await self._wait_for_endpoint(env, launched_at)
@@ -750,6 +767,18 @@ class AndroidEmulatorRuntime(Runtime):
             raise
         return info
 
+    def _read_errors(self) -> str:
+        """What the emulator wrote to stderr."""
+        if self._errors is None:
+            return ""
+        self._errors.seek(0)
+        return self._errors.read().decode(errors="replace")
+
+    def _close_errors(self) -> None:
+        errors, self._errors = self._errors, None
+        if errors is not None:
+            errors.close()
+
     async def _wait_for_endpoint(
         self, env: dict, launched_at: float, timeout: float = 120
     ) -> EmulatorEndpoint:
@@ -758,8 +787,7 @@ class AndroidEmulatorRuntime(Runtime):
         deadline = time.monotonic() + timeout
         while True:
             if self._proc.poll() is not None:
-                stderr = self._proc.stderr.read().decode() if self._proc.stderr else ""
-                raise RuntimeError(f"Emulator crashed on launch: {stderr}")
+                raise RuntimeError(f"Emulator crashed on launch: {self._read_errors()}")
             endpoint = find_endpoint(console_port, env=env, not_before=launched_at)
             if endpoint:
                 break
@@ -800,7 +828,6 @@ class AndroidEmulatorRuntime(Runtime):
         if image._env:
             import re
             import shlex
-            import tempfile
 
             lines = []
             for k, v in image._env:
@@ -1173,14 +1200,14 @@ class AndroidEmulatorRuntime(Runtime):
         if build_result.returncode != 0:
             raise RuntimeError(f"bubblewrap build failed:\n{build_result.stderr}")
 
-        apks = list(cache_dir.rglob("*.apk"))
-        if not apks:
+        # The project also holds unsigned and unaligned APKs, which do not install.
+        if not signed_apk.is_file():
             raise RuntimeError(
-                f"bubblewrap build succeeded but no .apk found in {cache_dir}\n"
+                f"bubblewrap build succeeded but left no signed APK at {signed_apk}\n"
                 f"stdout: {build_result.stdout}"
             )
-        logger.info(f"PWA APK built: {apks[0]}")
-        return apks[0], fingerprint
+        logger.info(f"PWA APK built: {signed_apk}")
+        return signed_apk, fingerprint
 
     @staticmethod
     async def _resolve_apk(apk_path: str) -> Path:
@@ -1189,7 +1216,6 @@ class AndroidEmulatorRuntime(Runtime):
             return Path(apk_path)
 
         import re
-        import tempfile
 
         _check_apk_url(apk_path)
 
@@ -1203,11 +1229,8 @@ class AndroidEmulatorRuntime(Runtime):
             opener = urllib.request.build_opener(_SecureRedirects)
             with tempfile.TemporaryDirectory(dir=cache) as tmp:
                 partial = Path(tmp) / "download"
-                with (
-                    opener.open(apk_path, timeout=_APK_DOWNLOAD_TIMEOUT) as response,
-                    partial.open("wb") as out,
-                ):
-                    shutil.copyfileobj(response, out)
+                with opener.open(apk_path, timeout=STALL_TIMEOUT) as response:
+                    save_response(response, partial)
                 partial.replace(local)
         return local
 
@@ -1219,20 +1242,28 @@ class AndroidEmulatorRuntime(Runtime):
         env = os.environ.copy()
         env["ANDROID_SDK_ROOT"] = str(sdk)
 
+        async def _adb_shell(command: str) -> Optional[str]:
+            """The output of ``command``, or None when the device does not answer
+            yet: adb hangs on a device that is only half booted."""
+            try:
+                result = await asyncio.to_thread(
+                    subprocess.run,
+                    [adb, "-s", serial, "shell", command],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=_ADB_TIMEOUT,
+                )
+            except subprocess.TimeoutExpired:
+                return None
+            return result.stdout.strip()
+
         logger.info(f"Waiting for Android boot (timeout={timeout}s) ...")
 
         # First wait for ADB device
         deadline = asyncio.get_event_loop().time() + timeout
         while asyncio.get_event_loop().time() < deadline:
-            result = subprocess.run(
-                [adb, "-s", serial, "shell", "getprop", "sys.boot_completed"],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=10,
-            )
-            value = result.stdout.strip()
-            if value == "1":
+            if await _adb_shell("getprop sys.boot_completed") == "1":
                 logger.info(f"Android emulator {info.name} boot completed.")
 
                 # Disable animations for faster interaction (docker-android pattern)
@@ -1241,11 +1272,7 @@ class AndroidEmulatorRuntime(Runtime):
                     "settings put global transition_animation_scale 0.0",
                     "settings put global animator_duration_scale 0.0",
                 ]:
-                    subprocess.run(
-                        [adb, "-s", serial, "shell", prop],
-                        capture_output=True,
-                        env=env,
-                    )
+                    await _adb_shell(prop)
 
                 return True
             await asyncio.sleep(5)
@@ -1318,6 +1345,7 @@ class AndroidEmulatorRuntime(Runtime):
                     self._proc.kill()
                     self._proc.wait(timeout=15)
             self._proc = None
+            self._close_errors()
 
         if not _port_open("127.0.0.1", console_port):
             return

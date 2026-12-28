@@ -9,8 +9,9 @@
  */
 import { randomBytes } from "node:crypto"
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
+import { STATUS_CODES, createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
+import type { Duplex } from "node:stream"
 import { tmpdir } from "node:os"
 import { basename, extname, join, normalize } from "node:path"
 import { WebSocketServer, type WebSocket } from "ws"
@@ -129,11 +130,24 @@ async function json<T>(req: IncomingMessage): Promise<T> {
   }
 }
 
+/** The request's URL, or a 400. The path is checked to decode, so route
+ * handlers and `serveStatic` can call `decodeURIComponent` on any part of it. */
+function requestUrl(req: IncomingMessage): URL {
+  try {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1")
+    decodeURIComponent(url.pathname)
+    return url
+  } catch {
+    throw new HttpError(400, "malformed URL")
+  }
+}
+
 const bigintSafe = (_: string, v: unknown) => (typeof v === "bigint" ? Number(v) : v)
 
 function send(res: ServerResponse, status: number, value: unknown): void {
+  const text = JSON.stringify(value, bigintSafe)
   res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" })
-  res.end(JSON.stringify(value, bigintSafe))
+  res.end(text)
 }
 
 /** The app state behind the server. */
@@ -658,42 +672,64 @@ function serveStatic(root: string, url: URL, res: ServerResponse): boolean {
   if (!path.startsWith(root)) return false
   if (!existsSync(path) || statSync(path).isDirectory()) path = join(root, "index.html")
   if (!existsSync(path)) return false
+  const content = readFileSync(path)
   res.writeHead(200, { "content-type": MIME[extname(path)] ?? "application/octet-stream" })
-  res.end(readFileSync(path))
+  res.end(content)
   return true
+}
+
+/** Answers an upgrade request with an HTTP error and closes its socket. */
+function refuseUpgrade(socket: Duplex, status: 400 | 401): void {
+  socket.once("finish", () => socket.destroy())
+  socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status]}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
 }
 
 export async function startServer(backend: Backend, opts: ServerOptions = {}): Promise<RunningServer> {
   const token = opts.token ?? randomBytes(24).toString("base64url")
   const session = new Session(backend, { dataDir: opts.dataDir, endpoint: opts.endpoint })
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1")
-    if (!url.pathname.startsWith("/api/")) {
-      if (opts.webRoot && serveStatic(opts.webRoot, url, res)) return
-      res.writeHead(404).end()
-      return
-    }
-    if (req.headers.authorization !== `Bearer ${token}`) return send(res, 401, { error: "missing or wrong bearer" })
-    const route = routes.find(([method, re]) => method === req.method && re.test(url.pathname))
-    if (!route) return send(res, 404, { error: `no route ${req.method} ${url.pathname}` })
+    // An error that escapes this async handler would end the process, so all of
+    // it runs inside the try.
+    let authorized = false
     try {
+      const url = requestUrl(req)
+      if (!url.pathname.startsWith("/api/")) {
+        if (opts.webRoot && serveStatic(opts.webRoot, url, res)) return
+        res.writeHead(404).end()
+        return
+      }
+      if (req.headers.authorization !== `Bearer ${token}`) throw new HttpError(401, "missing or wrong bearer")
+      authorized = true
+      const route = routes.find(([method, re]) => method === req.method && re.test(url.pathname))
+      if (!route) throw new HttpError(404, `no route ${req.method} ${url.pathname}`)
       send(res, 200, await route[2](session, req, url, url.pathname.match(route[1]) as RegExpMatchArray))
     } catch (e) {
-      const status = e instanceof HttpError ? e.status : 500
-      send(res, status, { error: e instanceof Error ? e.message : String(e) })
+      if (res.headersSent) {
+        res.destroy()
+        return
+      }
+      if (e instanceof HttpError) return send(res, e.status, { error: e.message })
+      // Details (a file path, say) only for a caller with the bearer.
+      send(res, 500, { error: !authorized ? "internal error" : e instanceof Error ? e.message : String(e) })
     }
   })
   const wss = new WebSocketServer({ noServer: true })
   server.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1")
-    if (url.pathname !== "/events" || url.searchParams.get("token") !== token) {
-      socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n")
-      socket.destroy()
-      return
+    // Node leaves an upgraded socket without an error listener; a client reset
+    // would otherwise be an uncaught exception.
+    socket.on("error", () => socket.destroy())
+    let url: URL
+    try {
+      url = requestUrl(req)
+    } catch {
+      return refuseUpgrade(socket, 400)
     }
+    if (url.pathname !== "/events" || url.searchParams.get("token") !== token) return refuseUpgrade(socket, 401)
     wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
       const listener = (event: unknown) => ws.send(JSON.stringify(event, bigintSafe))
       session.listeners.add(listener)
+      // ws closes the connection itself after an error (a malformed frame, say).
+      ws.on("error", () => {})
       ws.on("close", () => session.listeners.delete(listener))
       listener({ type: "state", state: session.snapshot() })
     })

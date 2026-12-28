@@ -101,7 +101,6 @@ impl Vm {
             channel: cua_home::channel::CuaChannel::Stable,
             url: serve(state.clone()).await,
             spawn_serve: false,
-            allow_install: false,
             root,
             ip_timeout: Duration::from_millis(400),
             pull_timeout: Duration::from_secs(5),

@@ -437,7 +437,6 @@ pub fn runtime(url: String) -> LumeRuntime {
         channel: cua_home::channel::CuaChannel::Stable,
         url,
         spawn_serve: false,
-        allow_install: false,
         root: home.join("lume-root"),
         ip_timeout: Duration::from_secs(10),
         pull_timeout: Duration::from_secs(10),

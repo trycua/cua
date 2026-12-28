@@ -188,6 +188,7 @@ pub struct RecordingSession {
     inner: Mutex<RecordingInner>,
     /// See [`Self::is_armed`]. Written only while `inner` is held.
     armed: AtomicBool,
+    last_activity: Mutex<tokio::time::Instant>,
     source: OnceLock<Arc<dyn EvidenceSource>>,
 }
 
@@ -390,6 +391,7 @@ impl RecordingSession {
     pub fn new() -> Self {
         Self {
             armed: AtomicBool::new(false),
+            last_activity: Mutex::new(tokio::time::Instant::now()),
             source: OnceLock::new(),
             inner: Mutex::new(RecordingInner {
                 generation: 0,
@@ -476,8 +478,17 @@ impl RecordingSession {
         let mut inner = self.inner.lock().unwrap();
         self.armed.store(true, Ordering::Release);
         let started = inner.start(output_dir, record_video, owner, state_budget, redactions);
+        self.note_activity();
         self.disarm_if_idle(&inner);
         started
+    }
+
+    fn note_activity(&self) {
+        *self.last_activity.lock().unwrap() = tokio::time::Instant::now();
+    }
+
+    pub(crate) fn idle_for(&self) -> std::time::Duration {
+        self.last_activity.lock().unwrap().elapsed()
     }
 
     fn disarm_if_idle(&self, inner: &RecordingInner) {
@@ -945,8 +956,11 @@ impl RecordingSession {
         session: &crate::driver::Session<B>,
         cmd: &crate::driver::Command<B>,
     ) -> Option<PendingTurn> {
-        if !self.is_armed()
-            || cmd.read_only
+        if !self.is_armed() {
+            return None;
+        }
+        self.note_activity();
+        if cmd.read_only
             || matches!(
                 cmd.name.as_str(),
                 "start_recording" | "stop_recording" | "run_steps"

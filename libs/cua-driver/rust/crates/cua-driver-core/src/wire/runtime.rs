@@ -358,21 +358,44 @@ impl Wire {
         };
         self.sweeper.get_or_init(|| {
             let weak = Arc::downgrade(self);
-            let ttl = std::env::var("CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS")
-                .ok()
-                .and_then(|s| s.parse().ok())
-                .filter(|v| *v > 0)
-                .map(std::time::Duration::from_secs)
-                .unwrap_or(session::DEFAULT_SESSION_IDLE_TTL);
+            use std::time::Duration;
+            let ttl = |key, default| {
+                std::env::var(key)
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .filter(|v| *v > 0)
+                    .map_or(default, Duration::from_secs)
+            };
+            let session_ttl = ttl(
+                "CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS",
+                session::DEFAULT_SESSION_IDLE_TTL,
+            );
+            let recording_ttl = ttl(
+                "CUA_DRIVER_RS_RECORDING_IDLE_TTL_SECS",
+                Duration::from_secs(300),
+            );
+            let interval = session_ttl.min(recording_ttl).min(Duration::from_secs(30));
             handle
                 .spawn(async move {
                     loop {
-                        tokio::time::sleep(ttl.min(std::time::Duration::from_secs(30))).await;
+                        tokio::time::sleep(interval).await;
                         let Some(wire) = weak.upgrade() else { break };
                         if !wire.is_running() {
                             break;
                         }
-                        wire.sweep(ttl);
+                        // Finalizing a recording may join a video encoder.
+                        let _ = tokio::task::spawn_blocking(move || {
+                            wire.sweep(session_ttl);
+                            let recording = &wire.recording;
+                            if recording.is_armed() {
+                                if let Some(id) = recording.current_state().generation {
+                                    if recording.idle_for() >= recording_ttl {
+                                        let _ = recording.stop(StopBy::Generation(id));
+                                    }
+                                }
+                            }
+                        })
+                        .await;
                     }
                 })
                 .abort_handle()

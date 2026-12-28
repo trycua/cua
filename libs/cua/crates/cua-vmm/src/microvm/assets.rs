@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use super::publish::{self, Staged, blocking};
 use crate::error::{Result, VmmError};
 use crate::host;
 use crate::types::Arch;
@@ -51,9 +52,55 @@ fn firecracker_url(arch: Arch) -> String {
     )
 }
 
+/// Where cua installs its pinned Firecracker. The version is in the name, so
+/// a release that pins another one installs it on hosts that have this one.
+fn firecracker_path() -> PathBuf {
+    host::cua_home()
+        .join("bin")
+        .join(format!("firecracker-{FIRECRACKER_VERSION}"))
+}
+
+/// The release a Firecracker `--version` answer names.
+fn release(text: &str) -> Option<[u32; 3]> {
+    let version = crate::kinds::version_in(text)?;
+    let mut parts = version.split(['.', '-']).map(|p| p.parse().ok());
+    Some([
+        parts.next()??,
+        parts.next()??,
+        parts.next().flatten().unwrap_or(0),
+    ])
+}
+
+/// Whether the Firecracker at `bin` is the pinned release or a later one.
+/// Runs `bin --version` once per file.
+fn is_current(bin: &Path) -> bool {
+    use std::sync::{LazyLock, Mutex};
+    type Seen = std::collections::HashMap<(PathBuf, u64, Option<std::time::SystemTime>), bool>;
+    static SEEN: LazyLock<Mutex<Seen>> = LazyLock::new(Default::default);
+
+    let Ok(meta) = std::fs::metadata(bin) else {
+        return false;
+    };
+    let key = (bin.to_path_buf(), meta.len(), meta.modified().ok());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    *seen.entry(key).or_insert_with(|| {
+        let answer = std::process::Command::new(bin)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output();
+        answer.is_ok_and(|o| {
+            o.status.success()
+                && release(&String::from_utf8_lossy(&o.stdout))
+                    .is_some_and(|v| Some(v) >= release(FIRECRACKER_VERSION))
+        })
+    })
+}
+
 /// The `firecracker` binary: `$CUA_FIRECRACKER`, then (with
-/// `runtime.microvm = system`) the installed one, else `~/.cua/bin`, then
-/// `PATH`.
+/// `runtime.microvm = system`) the installed one, else cua's own pinned
+/// release in `~/.cua/bin`, then one on `PATH` that is no older. `None`
+/// when the pinned release is still to install, also on a host with only an
+/// older one ([`ensure_firecracker`]).
 pub fn firecracker_bin() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("CUA_FIRECRACKER").map(PathBuf::from)
         && p.is_file()
@@ -66,11 +113,11 @@ pub fn firecracker_bin() -> Option<PathBuf> {
     {
         return crate::kinds::system_bin(crate::kinds::RuntimeKind::Microvm);
     }
-    let own = host::cua_home().join("bin").join("firecracker");
+    let own = firecracker_path();
     if own.is_file() {
         return Some(own);
     }
-    host::which("firecracker")
+    host::which("firecracker").filter(|p| is_current(p))
 }
 
 /// `pasta` (passt), which gives a microVM its network without root:
@@ -135,14 +182,8 @@ pub fn kernel_path(root: &Path) -> PathBuf {
         .join(format!("vmlinux-{KERNEL_VERSION}-{}", Arch::host().qemu()))
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = std::fs::File::open(path)?;
-    let mut h = Sha256::new();
-    std::io::copy(&mut f, &mut h)?;
-    Ok(format!("{:x}", h.finalize()))
-}
-
-async fn download(url: &str, dest: &Path, sha256: &str) -> Result<()> {
+/// Downloads `url` to `dest`, which gets the file `sha256` pins or nothing.
+pub(super) async fn download(url: &str, dest: &Path, sha256: &str) -> Result<()> {
     if let Some(p) = dest.parent() {
         tokio::fs::create_dir_all(p).await?;
     }
@@ -162,30 +203,23 @@ async fn download(url: &str, dest: &Path, sha256: &str) -> Result<()> {
             "download {url}: SHA-256 {got} does not match the pinned {sha256}"
         )));
     }
-    let partial = dest.with_extension("partial");
-    tokio::fs::write(&partial, &bytes).await?;
-    tokio::fs::rename(&partial, dest).await?;
-    Ok(())
+    let dest = dest.to_path_buf();
+    blocking(move || Ok(host::write_durable(&dest, &bytes)?)).await
 }
 
 /// The guest kernel, downloaded (and verified) on first use.
 pub async fn ensure_kernel(root: &Path) -> Result<PathBuf> {
     let p = kernel_path(root);
-    if p.is_file() {
+    let arch = Arch::host();
+    let kernel = p.clone();
+    if blocking(move || Ok(publish::is_pinned(&kernel, kernel_sha256(arch)))).await? {
         return Ok(p);
     }
     crate::progress::report(
         crate::progress::Progress::phase(crate::progress::Phase::Preparing)
             .detail(format!("Downloading the microVM kernel {KERNEL_VERSION}")),
     );
-    let arch = Arch::host();
     download(&kernel_url(arch), &p, kernel_sha256(arch)).await?;
-    if sha256_file(&p)? != kernel_sha256(arch) {
-        let _ = std::fs::remove_file(&p);
-        return Err(VmmError::other(
-            "the downloaded kernel does not match its pin",
-        ));
-    }
     Ok(p)
 }
 
@@ -224,9 +258,11 @@ pub async fn install_firecracker() -> Result<PathBuf> {
         });
     }
     let arch = Arch::host();
-    let dir = host::cua_home().join("bin");
-    std::fs::create_dir_all(&dir)?;
-    let tgz = dir.join(format!("firecracker-{FIRECRACKER_VERSION}.tgz"));
+    let bin = firecracker_path();
+    // Unpacked in a directory of its own: two installs at once both finish.
+    let staged = Staged::dir(&bin)?;
+    let dir = staged.path();
+    let tgz = dir.join("release.tgz");
     download(&firecracker_url(arch), &tgz, firecracker_sha256(arch)).await?;
     let member = format!(
         "release-{FIRECRACKER_VERSION}-{a}/firecracker-{FIRECRACKER_VERSION}-{a}",
@@ -236,11 +272,10 @@ pub async fn install_firecracker() -> Result<PathBuf> {
         .arg("-xzf")
         .arg(&tgz)
         .arg("-C")
-        .arg(&dir)
+        .arg(dir)
         .arg(&member)
         .output()
         .await?;
-    let _ = std::fs::remove_file(&tgz);
     if !out.status.success() {
         return Err(VmmError::Command {
             cmd: "tar".into(),
@@ -248,15 +283,13 @@ pub async fn install_firecracker() -> Result<PathBuf> {
             stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
         });
     }
-    let bin = dir.join("firecracker");
-    std::fs::rename(dir.join(&member), &bin)?;
-    let _ =
-        std::fs::remove_dir_all(dir.join(format!("release-{FIRECRACKER_VERSION}-{}", arch.qemu())));
+    let unpacked = dir.join(&member);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&unpacked, std::fs::Permissions::from_mode(0o755))?;
     }
+    host::publish_file(&unpacked, &bin)?;
     Ok(bin)
 }
 
@@ -367,6 +400,39 @@ mod first_use_tests {
         .await
         .unwrap();
         assert_eq!(got, p);
+    }
+
+    /// A release that pins a later Firecracker must reach a host set up by an
+    /// earlier one, whose binary has no version in its name.
+    #[test]
+    fn cuas_own_firecracker_is_named_by_its_version() {
+        let p = firecracker_path();
+        assert!(p.ends_with(format!("bin/firecracker-{FIRECRACKER_VERSION}")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_older_firecracker_on_the_path_is_not_used() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = |name: &str, says: &str| {
+            let p = d.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{says}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        assert!(!is_current(&bin("old", "echo Firecracker v1.9.1")));
+        assert!(is_current(&bin(
+            "pinned",
+            &format!("echo Firecracker {FIRECRACKER_VERSION}; echo; echo 'Supported: v9'")
+        )));
+        assert!(is_current(&bin("later", "echo Firecracker v2.0.0-dev")));
+        assert!(!is_current(&bin("silent", "exit 0")));
+        assert!(!is_current(&bin(
+            "failing",
+            "echo Firecracker v9.0.0; exit 1"
+        )));
+        assert!(!is_current(&d.path().join("missing")));
     }
 
     #[tokio::test]

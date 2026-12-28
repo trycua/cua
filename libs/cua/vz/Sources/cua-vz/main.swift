@@ -5,7 +5,8 @@
 //   {"op":"pause"}, {"op":"resume"}, {"op":"save","path":<file>} (the paused
 //   VM's memory and devices, Virtualization.framework's saved state) and
 //   {"op":"stop"}; answered with {"ok":true,...} or {"ok":false,"error":..}.
-//   It exists once the VM runs (booted, or restored and resumed).
+//   It exists once the VM runs (booted, or restored and resumed), or, with
+//   "restore_paused" in vz.json, is restored and waits for "resume".
 // - <sockets>/v.sock: Firecracker's vsock convention (`CONNECT <port>\n`,
 //   answered `OK <port>\n`, then the guest's stream), so the runtime's guest
 //   init client is the same for both VMMs.
@@ -33,6 +34,93 @@ func fail(_ msg: String, code: Int32 = 1) -> Never {
     exit(code)
 }
 
+/// A log another party writes (the guest's console, the network program),
+/// held to a size: a hostile guest must not fill the host's disk. What is
+/// written to `input` is appended to `file`; when that would pass `limit`
+/// bytes, the file becomes `<file>.1` and starts over. It is emptied in
+/// place, so whoever else appends to it (this process's own messages go to
+/// the console's file) keeps writing to the right one.
+final class BoundedLog {
+    static let limit: off_t = 10 << 20
+    /// The writer's end.
+    let input: FileHandle
+    private let path: String
+    private let file: Int32
+    private let pipe: Int32
+    private let lock = NSLock()
+
+    init(_ url: URL) throws {
+        path = url.path
+        file = open(path, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0o644)
+        guard file >= 0 else { throw Sockets.Failure("open \(path)") }
+        var fds: [Int32] = [0, 0]
+        guard Darwin.pipe(&fds) == 0 else { throw Sockets.Failure("pipe") }
+        pipe = fds[0]
+        for fd in fds { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
+        // Only the reader's end: a writer waits when the pipe is full.
+        _ = fcntl(pipe, F_SETFL, O_NONBLOCK)
+        input = FileHandle(fileDescriptor: fds[1], closeOnDealloc: false)
+        let t = Thread { [self] in
+            var p = pollfd(fd: pipe, events: Int16(POLLIN), revents: 0)
+            while true {
+                if poll(&p, 1, -1) < 0 && errno != EINTR { return }
+                if !drain() { return }
+            }
+        }
+        t.name = "log \(url.lastPathComponent)"
+        t.start()
+    }
+
+    /// Writes out what waits in the pipe; `false` once every writer closed
+    /// it. Also called before the process exits, for a guest's last words.
+    @discardableResult
+    func drain() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        var buf = [UInt8](repeating: 0, count: 64 * 1024)
+        // At most a pipe or so per call: a writer that never stops must not
+        // keep the process from exiting.
+        for _ in 0..<16 {
+            let n = read(pipe, &buf, buf.count)
+            if n == 0 { return false }
+            if n < 0 {
+                if errno == EINTR { continue }
+                return errno == EAGAIN
+            }
+            append(buf, n)
+        }
+        return true
+    }
+
+    private func append(_ buf: [UInt8], _ count: Int) {
+        var st = stat()
+        if fstat(file, &st) == 0, st.st_size + off_t(count) > Self.limit {
+            // A clone where the volume has them; the limit holds without it.
+            let older = path + ".1"
+            unlink(older)
+            if st.st_size <= 2 * Self.limit {
+                copyfile(path, older, nil, copyfile_flags_t(COPYFILE_DATA | COPYFILE_CLONE))
+            }
+            ftruncate(file, 0)
+        }
+        // A full disk loses output, never the reader.
+        _ = buf.withUnsafeBytes { Sockets.writeAll(file, $0.baseAddress!, count) }
+    }
+}
+
+/// What `vz.json` says beyond [`VZConfig`].
+struct RestoreOptions: Decodable {
+    /// After a restore, wait paused for `resume` on `api.sock`: the runtime
+    /// first records that the saved state is used, since the guest's disk no
+    /// longer matches it once the guest runs. Without it (an older runtime)
+    /// the VM resumes at once.
+    var restorePaused: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case restorePaused = "restore_paused"
+    }
+}
+
 /// The vsock port the guest init listens on (cua_microvm_init::PORT).
 let initPort: UInt32 = 1024
 
@@ -42,8 +130,12 @@ guard CommandLine.arguments.count == 2 else {
 let dir = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
 guard chdir(dir.path) == 0 else { fail("cannot enter \(dir.path)") }
 let cfg: VZConfig
+let restorePaused: Bool
 do {
-    cfg = try VZConfig.load(from: dir.appendingPathComponent("vz.json"))
+    let file = dir.appendingPathComponent("vz.json")
+    cfg = try VZConfig.load(from: file)
+    let options = try JSONDecoder().decode(RestoreOptions.self, from: Data(contentsOf: file))
+    restorePaused = options.restorePaused ?? false
 } catch {
     fail("vz.json: \(error)", code: 2)
 }
@@ -64,6 +156,7 @@ final class Host: NSObject, VZVirtualMachineDelegate {
     /// The other end of an unconnected network device, drained.
     var netPeer: Int32 = -1
     var listeners: [Int32] = []
+    var logs: [BoundedLog] = []
 
     // ------------------------------------------------------------ config
 
@@ -105,10 +198,10 @@ final class Host: NSObject, VZVirtualMachineDelegate {
         p.currentDirectoryURL = dir
         let logURL = dir.appendingPathComponent("gvproxy.log")
         FileManager.default.createFile(atPath: logURL.path, contents: nil)
-        let logFH = try FileHandle(forWritingTo: logURL)
-        logFH.seekToEndOfFile()
-        p.standardOutput = logFH
-        p.standardError = logFH
+        let networkLog = try BoundedLog(logURL)
+        logs.append(networkLog)
+        p.standardOutput = networkLog.input
+        p.standardError = networkLog.input
         p.standardInput = FileHandle.nullDevice
         try p.run()
         gvproxy = p
@@ -157,14 +250,10 @@ final class Host: NSObject, VZVirtualMachineDelegate {
         c.socketDevices = [VZVirtioSocketDeviceConfiguration()]
         c.memoryBalloonDevices = [VZVirtioTraditionalMemoryBalloonDeviceConfiguration()]
         let console = VZVirtioConsoleDeviceSerialPortConfiguration()
-        let consoleURL = url(cfg.console)
-        if !FileManager.default.fileExists(atPath: consoleURL.path) {
-            FileManager.default.createFile(atPath: consoleURL.path, contents: nil)
-        }
-        let out = try FileHandle(forWritingTo: consoleURL)
-        out.seekToEndOfFile()
+        let consoleLog = try BoundedLog(url(cfg.console))
+        logs.append(consoleLog)
         console.attachment = VZFileHandleSerialPortAttachment(
-            fileHandleForReading: nil, fileHandleForWriting: out)
+            fileHandleForReading: nil, fileHandleForWriting: consoleLog.input)
         c.serialPorts = [console]
         try c.validate()
         try c.validateSaveRestoreSupport()
@@ -344,14 +433,13 @@ final class Host: NSObject, VZVirtualMachineDelegate {
                 cleanup()
                 fail("restore \(saved): \(e.localizedDescription)", code: 3)
             }
-            let restored = Date()
-            if let e = call({ cb in self.vm.resume(completionHandler: self.result(cb)) }) {
+            log("restored in \(Int(Date().timeIntervalSince(started) * 1000)) ms")
+            if !restorePaused,
+                let e = call({ cb in self.vm.resume(completionHandler: self.result(cb)) })
+            {
                 cleanup()
                 fail("resume after restore: \(e.localizedDescription)", code: 3)
             }
-            log(
-                "restored in \(Int(restored.timeIntervalSince(started) * 1000)) ms, "
-                    + "resumed in \(Int(Date().timeIntervalSince(restored) * 1000)) ms")
         } else {
             if let e = call({ cb in self.vm.start(completionHandler: self.result(cb)) }) {
                 cleanup()
@@ -386,6 +474,7 @@ final class Host: NSObject, VZVirtualMachineDelegate {
             p.terminate()
             p.waitUntilExit()
         }
+        for l in logs { l.drain() }
     }
 
     func shutdownAndExit(_ code: Int32) -> Never {

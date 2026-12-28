@@ -3,7 +3,8 @@
 vncdotool runs every connection of the process on one Twisted reactor thread.
 A Twisted reactor cannot be started again once stopped, so nothing here ever
 calls ``vncdotool.api.shutdown()``: that would hang the other VNC sandboxes, and
-every later one. The thread is a daemon and does not keep the process alive.
+every later one. The thread is a daemon and does not keep the process alive, but
+the threads of Twisted's pool would: nothing here may use that pool.
 """
 
 from __future__ import annotations
@@ -19,26 +20,56 @@ TIMEOUT = 30.0
 _CLOSE_TIMEOUT = 5.0
 
 
-def _numeric(host: str, port: int) -> str:
-    """``host`` as an IPv4 address when it has one.
+def _addresses(host: str, port: int) -> list[str]:
+    """The IP addresses of ``host``, IPv4 first."""
+    found = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    found.sort(key=lambda info: info[0] != socket.AF_INET)
+    return list(dict.fromkeys(str(info[4][0]) for info in found))
 
-    Twisted looks a name up on a thread that would keep the process from
-    exiting for as long as the reactor runs.
+
+def _dial(addresses: list[str], port: int, password: Optional[str]) -> Any:
+    """Start connecting to the first of ``addresses`` that accepts.
+
+    vncdotool's own dialling looks up even an IP address on Twisted's thread
+    pool. Those threads are not daemons, so Python would wait for them at exit,
+    forever. ``connectTCP`` with an IP address uses the reactor thread only.
     """
-    try:
-        found = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
-    except OSError:
-        return host
-    return str(found[0][4][0])
+    from twisted.internet import reactor
+    from vncdotool import api
+    from vncdotool.client import VNCDoToolFactory
+
+    left = iter(addresses)
+
+    class Factory(VNCDoToolFactory):
+        def dial(self, address: str) -> None:
+            reactor.connectTCP(address, port, self, timeout=TIMEOUT / len(addresses))
+
+        def clientConnectionFailed(self, connector: Any, reason: Any) -> None:
+            address = next(left, None)
+            if address is None:
+                super().clientConnectionFailed(connector, reason)
+            else:
+                self.dial(address)
+
+    class Proxy(api.ThreadedVNCClientProxy):
+        def connect(self, *_args: Any, **_kwargs: Any) -> None:
+            self.factory.deferred.addCallback(self._connected)
+            reactor.callFromThread(self.factory.dial, next(left))
+
+        def _connected(self, protocol: Any) -> Any:
+            self.protocol = protocol
+            return protocol
+
+    return api.connect(
+        f"::{port}", password=password, factory_class=Factory, proxy=Proxy, timeout=TIMEOUT
+    )
 
 
 def connect(host: str, port: int, password: Optional[str]) -> Any:
     """A client that has finished the VNC handshake. Raises when it cannot."""
-    from vncdotool import api
-
-    client = api.connect(f"{_numeric(host, port)}::{port}", password=password, timeout=TIMEOUT)
+    client = _dial(_addresses(host, port), port, password)
     try:
-        # api.connect() returns at once; the first call waits for the connection.
+        # _dial() returns at once; the first call waits for the connection.
         client.pause(0)
     except BaseException as error:
         client.timeout = 0.1  # do not wait again for a server that does not answer

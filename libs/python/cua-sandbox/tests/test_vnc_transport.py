@@ -23,10 +23,13 @@ WIDTH, HEIGHT = 8, 4
 class RfbServer:
     """RFB 3.8 without authentication. ``answers=False`` accepts and says nothing."""
 
-    def __init__(self, *, answers: bool = True, paints: bool = True) -> None:
+    def __init__(
+        self, *, answers: bool = True, paints: bool = True, host: str = "127.0.0.1"
+    ) -> None:
         self.answers, self.paints = answers, paints
         self.closed = threading.Event()  # a client went away
-        self._listener = socket.create_server(("127.0.0.1", 0))
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        self._listener = socket.create_server((host, 0), family=family)
         self.port = self._listener.getsockname()[1]
         threading.Thread(target=self._accept, daemon=True).start()
 
@@ -179,13 +182,58 @@ async def test_ssh_is_closed_when_vnc_cannot_connect(monkeypatch):
     assert transport._ssh_client is None
 
 
-def test_a_connection_left_open_does_not_keep_the_process_alive(serve):
+async def test_every_address_of_a_name_is_tried(serve, monkeypatch):
+    try:
+        server = serve(host="::1")
+    except OSError:
+        pytest.skip("needs IPv6 on loopback")
+
+    def both(host, port, *args, **kwargs):
+        return [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", port, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
+        ]
+
+    monkeypatch.setattr("cua_sandbox.transport._vnc.socket.getaddrinfo", both)
+    transport = VNCTransport(host="vm.test", port=server.port)
+    await transport.connect()
+    assert (await transport.screenshot()).startswith(b"\x89PNG")
+    await transport.disconnect()
+
+
+async def test_every_connection_is_dialled_on_the_reactor_thread(serve, monkeypatch):
+    from twisted.internet import reactor
+
+    dial, threads = reactor.connectTCP, []
+
+    def recorded(*args, **kwargs):
+        threads.append(threading.current_thread().name)
+        return dial(*args, **kwargs)
+
+    monkeypatch.setattr(reactor, "connectTCP", recorded)
+    for _ in range(2):  # the reactor already runs for the second one
+        transport = VNCTransport(port=serve().port)
+        await transport.connect()
+        await transport.disconnect()
+    assert threads == ["Twisted Reactor"] * 2
+
+
+async def test_no_thread_is_left_that_python_waits_for_at_exit(serve):
+    transport = VNCTransport(host="localhost", port=serve().port)
+    await transport.connect()
+    await transport.screenshot()
+    await transport.disconnect()
+    assert not [t.name for t in threading.enumerate() if "twisted" in t.name and not t.daemon]
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1"])
+def test_a_connection_left_open_does_not_keep_the_process_alive(serve, host):
     program = f"""
 import asyncio
 from cua_sandbox.transport.vnc import VNCTransport
 
 async def main():
-    transport = VNCTransport(host="localhost", port={serve().port})
+    transport = VNCTransport(host="{host}", port={serve().port})
     await transport.connect()
     await transport.screenshot()
 

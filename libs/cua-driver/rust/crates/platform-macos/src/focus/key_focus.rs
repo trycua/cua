@@ -90,6 +90,14 @@ impl WindowStack {
             .collect()
     }
 
+    /// The order once the windows of `covering` that are on screen are raised
+    /// again, back to front.
+    pub fn restored(self, covering: &[StackedWindow]) -> Self {
+        let raised = covering.iter().filter(|w| self.0.contains(w));
+        let others = self.0.iter().filter(|w| !covering.contains(w));
+        Self(raised.chain(others).copied().collect())
+    }
+
     /// Whether a window of `target` now sits above another app's window that
     /// covered it when `covering` was read. A window of `target` that is not in
     /// `covering` was below all of it, or is new.
@@ -911,7 +919,7 @@ pub(super) mod tests {
         }
     }
 
-    fn eventually(what: &str, done: impl Fn() -> bool) {
+    pub(in crate::focus) fn eventually(what: &str, done: impl Fn() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !done() {
             assert!(Instant::now() < deadline, "{what}");

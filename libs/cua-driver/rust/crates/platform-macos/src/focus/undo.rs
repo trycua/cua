@@ -289,7 +289,7 @@ impl Rights {
                 .map(|o| o.covering.clone())
                 .unwrap_or(covering)
         } else {
-            self.settled(target, front, now, covering)
+            covering
         };
         let mut order = Order {
             target,
@@ -313,29 +313,11 @@ impl Rights {
         (raises, !watched)
     }
 
-    /// `covering` without the windows that another kept order had below
-    /// `target`. They are above it only until that order is restored.
-    fn settled(
-        &self,
-        target: i32,
-        front: i32,
-        now: Instant,
-        mut covering: Vec<StackedWindow>,
-    ) -> Vec<StackedWindow> {
-        for order in &self.orders {
-            if order.target == target || !order.is_kept(front, now) {
-                continue;
-            }
-            let Some(rest) = order.covering.iter().rposition(|w| w.pid == target) else {
-                continue;
-            };
-            let below = &order.covering[rest + 1..];
-            covering.retain(|w| {
-                let of_target = w.pid == order.target && !order.covering.contains(w);
-                !of_target && !below.contains(w)
-            });
-        }
-        covering
+    /// `stack` as it will be once the orders kept now are restored. A thread
+    /// may be halfway through one, with no window out of place yet.
+    fn settled(&self, front: i32, now: Instant, stack: WindowStack) -> WindowStack {
+        let kept = self.orders.iter().filter(|o| o.is_kept(front, now));
+        kept.fold(stack, |stack, order| stack.restored(&order.covering))
     }
 
     /// An action on `target` ended, and its tail begins. Whether the caller
@@ -487,22 +469,16 @@ impl KeyFocus {
     ) -> OrderWatch {
         let now = Instant::now();
         let restores = self.state().lock().rights.restores(target, front, now);
-        let (raises, covering) = if restores {
-            (true, Vec::new())
-        } else {
-            let stack = stack();
-            let raised = stack.raised(target, front);
-            (
-                !raised,
-                if raised {
-                    Vec::new()
-                } else {
-                    stack.covering(target)
-                },
-            )
-        };
+        // Read outside the lock, and only when no order is kept yet.
+        let stack = (!restores).then(stack);
         let now = Instant::now();
         let mut state = self.state().lock();
+        let stack = stack.map(|stack| state.rights.settled(front, now, stack));
+        let raises = stack.as_ref().is_none_or(|s| !s.raised(target, front));
+        let covering = match stack {
+            Some(stack) if raises => stack.covering(target),
+            _ => Vec::new(),
+        };
         let (raises, start) =
             state
                 .rights
@@ -550,7 +526,7 @@ impl KeyFocus {
 
 #[cfg(test)]
 mod tests {
-    use super::super::key_focus::tests::{desk, stack, win, TARGET, USER};
+    use super::super::key_focus::tests::{desk, eventually, stack, win, TARGET, USER};
     use super::*;
     use cua_driver_core::desktop_state::DesktopState;
     use std::cell::{Cell, RefCell};
@@ -973,43 +949,50 @@ mod tests {
     fn an_action_on_a_covering_app_does_not_keep_an_order_that_is_being_restored() {
         const OTHER: i32 = -73;
         const THIRD: i32 = -74;
-        let resting = stack(&[
-            win(USER, true, 5),
-            win(OTHER, true, 4),
-            win(THIRD, true, 8),
-            win(TARGET, true, 3),
-        ]);
-        // The user's window alone is back, then one more of the others.
-        for partly in [
-            [
-                win(USER, true, 5),
-                win(TARGET, true, 3),
-                win(OTHER, true, 4),
-                win(THIRD, true, 8),
-            ],
-            [
-                win(THIRD, true, 8),
-                win(USER, true, 5),
-                win(TARGET, true, 3),
-                win(OTHER, true, 4),
-            ],
+        let (user, target) = (win(USER, true, 5), win(TARGET, true, 3));
+        let (other, third) = (win(OTHER, true, 4), win(THIRD, true, 8));
+        let (target_1, other_2) = (win(TARGET, true, 7), win(OTHER, true, 9));
+        for (resting, partly) in [
+            // The user's window alone is back, then one more of the others.
+            (
+                vec![user, other, third, target],
+                vec![user, target, other, third],
+            ),
+            (
+                vec![user, other, third, target],
+                vec![third, user, target, other],
+            ),
+            // The app acted on is itself above the user's window for a moment.
+            (
+                vec![user, other, third, target],
+                vec![other, third, user, target],
+            ),
+            (
+                vec![user, other, third, target],
+                vec![other, user, target, third],
+            ),
+            // The windows of both apps lie between one another.
+            (
+                vec![user, other, target_1, other_2, target],
+                vec![user, target_1, other, other_2, target],
+            ),
         ] {
+            let (resting, partly) = (stack(&resting), stack(&partly));
             let (fake, guard) = desk();
             ordered(guard, &resting);
-            let partly = stack(&partly);
             fake.desk().stack = partly.clone();
             let undo = armed(guard.desktop());
-            let covering = partly.covering(OTHER);
-            let now = Instant::now();
-            let begin = |rights: &mut Rights| {
-                rights.begin_with_covering(OTHER, USER, true, undo, now, covering)
+            let _watch = guard.guard_order(OTHER, USER, undo, Some(&partly));
+            let covering = |target| {
+                let rights = &mut guard.state().lock().rights;
+                rights.order(target).unwrap().covering.clone()
             };
-            begin(&mut guard.state().lock().rights);
-            for _ in 0..MAX_RESTORES {
+            assert_eq!(covering(OTHER), resting.covering(OTHER));
+            eventually("both agree on the order", || {
                 guard.restore_order(TARGET, USER, None);
-                guard.restore_order(OTHER, USER, None);
-                assert_eq!(fake.desk().stack, resting);
-            }
+                fake.desk().stack == resting
+            });
+            assert_eq!(covering(OTHER), resting.covering(OTHER));
         }
     }
 

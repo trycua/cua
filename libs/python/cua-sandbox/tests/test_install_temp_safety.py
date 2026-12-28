@@ -129,11 +129,12 @@ def test_pwa2apk_only_probes_cua_home(monkeypatch, tmp_path):
     monkeypatch.setattr(Path, "exists", recording_exists)
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/node" if name == "node" else None)
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setenv("JAVA_HOME", str(tmp_path))
 
     with pytest.raises(Stop) as exc:
         asyncio.run(pwa2apk.build_pwa2apk("https://example.invalid/manifest.json"))
 
     home = str(pwa2apk.cua_home())
-    clone_cmd = exc.value.args[0]
-    assert clone_cmd[-1] == str(Path(home) / "pwa2apk")
+    git_init = exc.value.args[0]
+    assert Path(git_init[git_init.index("-C") + 1]).is_relative_to(home)
     assert all(p.startswith(home) for p in probed if "pwa2apk" in p), probed

@@ -351,6 +351,8 @@ setup_novnc() {
     # Configure supervisor for websockify
     # Proxies to lume's built-in VNC on the host via the gateway IP.
     # The VNC port is read from ~/.vnc.env (written by lume via SSH).
+    # The host's VNC server is reachable from here only when the VM was started
+    # with: lume run <vm> --vnc-listen all
     local SUPERVISOR_CONF_DIR="/opt/homebrew/etc/supervisor.d"
     local SUPERVISOR_LOG_DIR="/opt/homebrew/var/log/supervisor"
     local VENV_PYTHON="$CUA_DIR/venv/bin/python3"
@@ -404,6 +406,7 @@ EOF
 
     echo -e "${GREEN}noVNC installed${NC}"
     echo "  websockify will proxy port $NOVNC_PORT -> lume VNC (port from ~/.vnc.env)"
+    echo "  Start the VM with 'lume run <vm> --vnc-listen all' so noVNC can reach the host's VNC"
 }
 
 # ============================================

@@ -117,9 +117,6 @@ import UniformTypeIdentifiers
     #expect(throws: SipError.self) { try Sip.requireVNCExecutable(nil) }
     #expect(throws: SipError.self) { try Sip.validateVNCPasswordCharacters("Uppercase") }
 
-    let vncPasswords = Swift.Set<String>((0..<8).map { _ in Sip.makeVNCPassword() })
-    #expect(vncPasswords.allSatisfy { $0.utf8.count == 8 })
-    #expect(vncPasswords.count > 1)
 }
 
 @MainActor @Test("recovery automation enters the requested csrutil command and verifies its result")

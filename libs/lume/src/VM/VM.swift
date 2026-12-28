@@ -30,11 +30,6 @@ struct VMDirContext {
     func setDisk(_ size: UInt64) throws {
         try dir.setDisk(size)
     }
-
-    func finalize(to name: String) throws {
-        let vmDir = try home.getVMDirectory(name)
-        try FileManager.default.moveItem(at: dir.dir.url, to: vmDir.dir.url)
-    }
 }
 
 // MARK: - Base VM Class
@@ -225,7 +220,8 @@ class VM {
 
     func run(
         displayMode: DisplayMode = .vnc, sharedDirectories: [SharedDirectory], mount: Path?,
-        vncPort: Int = 0, vncPassword: String? = nil, recoveryMode: Bool = false,
+        vncPort: Int = 0, vncPassword: String? = nil, vncListen: VNCListen = .loopback,
+        recoveryMode: Bool = false,
         usbMassStoragePaths: [Path]? = nil, additionalDiskPaths: [Path]? = nil,
         networkMode: NetworkMode? = nil, clipboard: Bool = false,
         vncPolicy: VNCPolicy = .enabled, forwards: [UInt16] = [],
@@ -241,7 +237,8 @@ class VM {
             policy: vncPolicy,
             displayMode: displayMode,
             vncPort: vncPort,
-            vncPassword: vncPassword
+            vncPassword: vncPassword,
+            vncListen: vncListen
         ) {
             throw VMError.vncDisabledConflict(option)
         }
@@ -440,7 +437,8 @@ class VM {
                         "port": "\(vncPort)",
                     ])
                 let url = try await setupSession(
-                    port: vncPort, password: vncPassword, sharedDirectories: sharedDirectories)
+                    port: vncPort, password: vncPassword, listen: vncListen,
+                    sharedDirectories: sharedDirectories)
                 vncInfo = url
 
                 // URL format: vnc://:password@host:port — URLComponents needs http:// to parse correctly.
@@ -450,9 +448,7 @@ class VM {
                     vncPortValue = port
                     vncPasswordValue = components.password ?? ""
                     let envContent = "VNC_PORT=\(port)\nVNC_PASSWORD=\(vncPasswordValue!)\n"
-                    try? envContent.write(
-                        to: lumeConfigDir.appendingPathComponent("vnc.env"),
-                        atomically: true, encoding: .utf8)
+                    Self.shareVNCConfig(envContent, in: lumeConfigDir)
                     Logger.info("Wrote VNC config to shared directory", metadata: [
                         "port": "\(port)", "path": lumeConfigDir.path])
                 }
@@ -1336,6 +1332,17 @@ class VM {
         return vncService.url
     }
 
+    /// Best effort: the guest can also receive the config over SSH.
+    private static func shareVNCConfig(_ content: String, in directory: URL) {
+        do {
+            try PrivateFile.write(Data(content.utf8), to: directory.appendingPathComponent("vnc.env"))
+        } catch {
+            Logger.warning(
+                "Could not write the VNC config to the shared directory",
+                metadata: ["path": directory.path, "error": error.localizedDescription])
+        }
+    }
+
     /// Best-effort write of VNC config into the VM via SSH.
     /// Silently gives up if SSH is not available (e.g., SSH disabled on the VM).
     /// The guest can still read config from VirtioFS or use hardcoded defaults.
@@ -1344,8 +1351,10 @@ class VM {
     nonisolated static func writeVNCConfigViaSSH(
         vmName: String, storage: String?, port: Int, password: String
     ) async {
-        let envContent = "VNC_PORT=\(port)\nVNC_PASSWORD=\(password)"
-        let command = "echo '\(envContent)' > ~/.vnc.env"
+        // The password goes over stdin: ssh's arguments are readable by every
+        // local user, and the remote command by every guest user.
+        let envContent = Data("VNC_PORT=\(port)\nVNC_PASSWORD=\(password)\n".utf8)
+        let command = "umask 077; cat > ~/.vnc.env && chmod 600 ~/.vnc.env"
 
         for _ in 1...6 {
             do {
@@ -1361,7 +1370,8 @@ class VM {
                 }
 
                 let client = SystemSSHClient(host: ip, port: 22, user: "lume", password: "lume")
-                let result = try client.execute(command: command, timeout: 10)
+                let result = try client.execute(
+                    command: command, standardInput: envContent, timeout: 10)
                 if result.exitCode == 0 {
                     Logger.info("Wrote VNC config to VM via SSH", metadata: [
                         "name": vmName, "port": "\(port)"])
@@ -1377,7 +1387,9 @@ class VM {
     }
 
     /// Sets up the VNC service and returns the VNC URL
-    private func startVNCService(port: Int = 0, password: String? = nil) async throws -> String {
+    private func startVNCService(
+        port: Int = 0, password: String? = nil, listen: VNCListen = .loopback
+    ) async throws -> String {
         guard let service = virtualizationService else {
             throw VMError.internalError("Virtualization service not initialized")
         }
@@ -1385,6 +1397,7 @@ class VM {
         try await vncService.start(
             port: port,
             password: password,
+            listen: listen,
             virtualMachine: service.displayVirtualMachine
         )
 
@@ -1442,10 +1455,11 @@ class VM {
 
     /// Main session setup method that handles VNC and persists session data
     private func setupSession(
-        port: Int = 0, password: String? = nil, sharedDirectories: [SharedDirectory] = []
+        port: Int = 0, password: String? = nil, listen: VNCListen = .loopback,
+        sharedDirectories: [SharedDirectory] = []
     ) async throws -> String {
         // Start the VNC service and get the URL
-        let url = try await startVNCService(port: port, password: password)
+        let url = try await startVNCService(port: port, password: password, listen: listen)
 
         // Save the session data
         saveSessionData(url: url, sharedDirectories: sharedDirectories)
@@ -1662,9 +1676,9 @@ class VM {
     // MARK: - Finalization
 
     /// Post-installation step to move the VM directory to the home directory
-    func finalize(to name: String, home: Home, storage: String? = nil) throws {
-        let vmDir = try home.getVMDirectory(name, storage: storage)
-        try FileManager.default.moveItem(at: vmDirContext.dir.dir.url, to: vmDir.dir.url)
+    /// Moves the finished VM into the directory created for it.
+    func finalize(to created: CreatedVMDirectory) throws {
+        try created.replace(with: vmDirContext.dir.dir.url)
     }
 
     // Method to run VM with additional USB mass storage devices
@@ -1741,9 +1755,7 @@ class VM {
                 vncPortValue = port
                 vncPasswordValue = components.password ?? ""
                 let envContent = "VNC_PORT=\(port)\nVNC_PASSWORD=\(vncPasswordValue!)\n"
-                try? envContent.write(
-                    to: lumeConfigDir.appendingPathComponent("vnc.env"),
-                    atomically: true, encoding: .utf8)
+                Self.shareVNCConfig(envContent, in: lumeConfigDir)
             }
 
             // Start the VM

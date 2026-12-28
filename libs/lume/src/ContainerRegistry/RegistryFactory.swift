@@ -34,12 +34,15 @@ struct RegistryFactory {
         if hasCliOverride {
             let registryURL = registry ?? defaultGHCRRegistry
             let org = organization ?? defaultGHCROrganization
+            // The organization names a directory in the image cache.
+            try OCIReference.validateRepository(org)
             return ImageContainerRegistry(registry: registryURL, organization: org, username: username, password: password)
         }
 
         // Otherwise use configured registry type
         switch config.type {
         case .ghcr:
+            try OCIReference.validateRepository(config.ghcr.organization)
             return ImageContainerRegistry(
                 registry: config.ghcr.registry,
                 organization: config.ghcr.organization,
@@ -59,6 +62,7 @@ struct RegistryFactory {
     static func createRegistry(config: RegistryConfig) throws -> any ImageRegistry {
         switch config.type {
         case .ghcr:
+            try OCIReference.validateRepository(config.ghcr.organization)
             return ImageContainerRegistry(
                 registry: config.ghcr.registry,
                 organization: config.ghcr.organization

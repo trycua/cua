@@ -422,9 +422,10 @@ struct PullCancelCleanupTests {
         let vmDir = VMDirectory(Path(dir.appendingPathComponent("cux-test")))
 
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) {
+            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) { pulled in
                 try FileManager.default.createDirectory(
                     at: vmDir.dir.url, withIntermediateDirectories: true)
+                try pulled(vmDir)
                 try await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
@@ -443,9 +444,10 @@ struct PullCancelCleanupTests {
         let vmDir = VMDirectory(Path(dir.appendingPathComponent("cux-test")))
 
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) {
+            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) { pulled in
                 try FileManager.default.createDirectory(
                     at: vmDir.dir.url, withIntermediateDirectories: true)
+                try pulled(vmDir)
                 withUnsafeCurrentTask { $0?.cancel() }
             }
         }
@@ -463,7 +465,8 @@ struct PullCancelCleanupTests {
             at: vmDir.dir.url, withIntermediateDirectories: true)
 
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) {
+            try await LumeController.removingNewVMDirectoryOnCancel(vmDir) { pulled in
+                try pulled(vmDir)
                 try await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }

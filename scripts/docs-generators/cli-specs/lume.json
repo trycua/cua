@@ -723,10 +723,21 @@
      "type": "Int"
     },
     {
-     "help": "Password for the VNC server (default: a random passphrase)",
+     "help": "Password for the VNC server (default: a random password). Other local users can read command arguments: prefer the LUME_VNC_PASSWORD environment variable. VNC uses only the first 8 characters",
      "is_optional": true,
      "name": "vnc-password",
      "type": "String"
+    },
+    {
+     "default_value": "loopback",
+     "help": "Who can reach the VNC server: loopback (this Mac only) or all (every network interface, including the guest, the LAN and VPNs)",
+     "is_optional": true,
+     "name": "vnc-listen",
+     "possible_values": [
+      "loopback",
+      "all"
+     ],
+     "type": "VNCListen"
     },
     {
      "default_value": "false",

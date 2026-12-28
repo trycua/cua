@@ -73,6 +73,7 @@ struct Sip: AsyncParsableCommand {
         let password = try resolvedAdminPassword()
         try Self.validateVNCPasswordCharacters(password)
         let vncdo = try Self.requireVNCExecutable(VNCDriver.locateVncdo())
+        try VNCDriver.requirePasswordEnvironment(vncdo: vncdo)
         Logger.info("Using vncdotool", metadata: ["path": vncdo])
 
         let selfExecutable = resolvedSelfExecutable()
@@ -152,10 +153,11 @@ struct Sip: AsyncParsableCommand {
     @MainActor private func changePolicyInRecovery(
         controller: LumeController, executable: String, vncdo: String, password: String, deadline: SipDeadline
     ) async throws {
-        let vncPassword = Self.makeVNCPassword()
+        let vncPassword = VNCPassword.generate()
         Logger.info("Booting recovery", metadata: ["vm": name, "vnc_port": "\(vncPort)"])
         let child = try SipChildProcess(
-            executable: executable, arguments: runArguments(recovery: true, vncPassword: vncPassword), label: "recovery"
+            executable: executable, arguments: runArguments(recovery: true), label: "recovery",
+            environment: [VNCPassword.environmentVariable: vncPassword]
         )
 
         do {
@@ -372,10 +374,9 @@ struct Sip: AsyncParsableCommand {
         return which(selfPath) ?? selfPath
     }
 
-    private func runArguments(recovery: Bool, vncPassword: String? = nil) -> [String] {
+    private func runArguments(recovery: Bool) -> [String] {
         var args = ["run", name, "--no-display"]
-        if recovery { args.append(contentsOf: ["--recovery-mode", "true"]) }
-        if let vncPassword { args.append(contentsOf: ["--vnc-port", "\(vncPort)", "--vnc-password", vncPassword]) }
+        if recovery { args.append(contentsOf: ["--recovery-mode", "true", "--vnc-port", "\(vncPort)"]) }
         if let storage { args.append(contentsOf: ["--storage", storage]) }
         return args
     }
@@ -407,15 +408,6 @@ struct Sip: AsyncParsableCommand {
     static func requireVNCExecutable(_ path: String?) throws -> String {
         guard let path else { throw SipError.vncdoNotFound }
         return path
-    }
-
-    static func makeVNCPassword() -> String {
-        // Classic VNC authentication uses only the first eight password bytes.
-        let characters = Array("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
-        var generator = SystemRandomNumberGenerator()
-        return String((0..<8).map { _ in
-            characters[Int.random(in: characters.indices, using: &generator)]
-        })
     }
 
     static func statusMatches(_ output: String, expected state: State) -> Bool {
@@ -840,7 +832,9 @@ struct SipDeadline: Sendable {
     private let logURL: URL
     private let logHandle: FileHandle
 
-    init(executable: String, arguments: [String], label: String) throws {
+    init(
+        executable: String, arguments: [String], label: String, environment: [String: String] = [:]
+    ) throws {
         let safeLabel = label.replacingOccurrences(of: " ", with: "-")
         logURL = FileManager.default.temporaryDirectory.appendingPathComponent(
             "lume-sip-\(safeLabel)-\(UUID().uuidString).log")
@@ -849,6 +843,7 @@ struct SipDeadline: Sendable {
         logHandle = try FileHandle(forWritingTo: logURL)
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.merging(environment) { $1 }
         process.standardOutput = logHandle
         process.standardError = logHandle
     }
@@ -928,7 +923,7 @@ enum SipError: Error, CustomStringConvertible {
         case .vmDidNotStop(let name, let operation):
             return "VM '\(name)' did not reach stopped state after \(operation)."
         case .unsupportedOS(let os): return "The sip command supports macOS VMs only (found: \(os))."
-        case .vncdoNotFound: return "vncdotool not found on PATH. Install with: pip3 install vncdotool"
+        case .vncdoNotFound: return "vncdotool not found on PATH. Install with: pip3 install 'vncdotool>=2'"
         case .conflictingPasswordSources: return "Use either --admin-password or --admin-password-stdin, not both."
         case .passwordStdinUnavailable: return "Could not read the admin password from standard input."
         case .passwordTerminalConfigurationFailed:

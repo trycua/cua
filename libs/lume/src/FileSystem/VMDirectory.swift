@@ -376,10 +376,8 @@ extension VMDirectory {
         encoder.outputFormatting = .prettyPrinted
         
         do {
-            let data = try encoder.encode(session)
-            guard FileManager.default.createFile(atPath: sessionsPath.path, contents: data) else {
-                throw VMDirectoryError.fileCreationFailed(sessionsPath.path)
-            }
+            // The session URL holds the VNC password.
+            try PrivateFile.write(try encoder.encode(session), to: sessionsPath.url)
         } catch {
             throw VMDirectoryError.invalidSessionData
         }
@@ -475,7 +473,30 @@ extension VMDirectory: CustomStringConvertible {
 
 extension VMDirectory {
     func delete() throws {
-        try FileManager.default.removeItem(atPath: dir.path)
+        try VMStorage.remove(self)
+    }
+
+    /// Throws when a run or a resize uses this VM. Call it with the resize
+    /// guard held exclusively to rely on the answer.
+    func requireUnused() throws {
+        if hasResizeMarker() { throw DiskResizeError.resizeInProgress(name) }
+        if RunOwner.lockHeld(configPath.url) == true { throw DiskResizeError.vmRunning(name) }
+    }
+
+    /// Moves the finished VM at `staged` here. An existing VM is replaced only
+    /// with `replacing`, and never while it runs.
+    func install(_ staged: URL, replacing: Bool) throws {
+        guard let resizeGuard = try tryAcquireResizeGuard(exclusive: true) else {
+            throw hasResizeMarker()
+                ? DiskResizeError.resizeInProgress(name) : DiskResizeError.vmRunning(name)
+        }
+        defer {
+            flock(resizeGuard.fileDescriptor, LOCK_UN)
+            try? resizeGuard.close()
+        }
+        let existing = replacing ? try VMStorage.identity(of: self) : nil
+        if existing != nil { try requireUnused() }
+        try VMStorage.install(staged, at: self, replacing: existing)
     }
 }
 

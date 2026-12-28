@@ -1529,10 +1529,7 @@ class Sandbox:
         elif runtime_type == "qemu-baremetal":
             from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime
 
-            rt = QEMUBaremetalRuntime(use_sdk=False)
-            if state:
-                rt.qmp_port = state.get("qmp_port", rt.qmp_port)
-            await rt.suspend(name)
+            await QEMUBaremetalRuntime(use_sdk=False).suspend(name)
         else:
             raise ValueError(f"Cannot suspend sandbox '{name}': unknown runtime '{runtime_type}'")
 
@@ -1600,7 +1597,21 @@ class Sandbox:
                 use_sdk=False,
             )
             rt_info = await rt.resume(image, name)
-            transport = _env_transport(rt_info, environment=state.get("os_type"))
+            transport: Transport
+            if rt_info.agent_type == "osworld":
+                from cua_sandbox.transport.osworld import OSWorldTransport
+
+                transport = OSWorldTransport(f"http://{rt_info.host}:{rt_info.api_port}")
+            elif rt_info.qmp_port and rt_info.environment:
+                from cua_sandbox.transport.qmp import QMPTransport
+
+                transport = QMPTransport(
+                    qmp_host=rt_info.host,
+                    qmp_port=rt_info.qmp_port,
+                    environment=rt_info.environment,
+                )
+            else:
+                transport = _env_transport(rt_info, environment=state.get("os_type"))
             sb = cls(transport, name=name, _ephemeral=False)
             await sb._connect()
             return sb
@@ -1938,8 +1949,15 @@ class Sandbox:
                 )
             raise ValueError("a sandbox needs an image, a name or a url")
         # Write persistent state for local (non-ephemeral) sandboxes. Runtimes
-        # on the cua SDK persisted it themselves, in the same format.
-        if not ephemeral and rt_info and rt_info.native is None:
+        # on the cua SDK persisted it themselves, in the same format, and so did
+        # bare-metal QEMU: replacing its file would lose the disk and the machine
+        # that resume() needs.
+        if (
+            not ephemeral
+            and rt_info
+            and rt_info.native is None
+            and not getattr(runtime, "_persists_state", False)
+        ):
             from cua_sandbox import sandbox_state
 
             runtime_type = type(runtime).__name__.lower().replace("runtime", "")

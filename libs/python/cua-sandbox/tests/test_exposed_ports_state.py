@@ -15,7 +15,7 @@ class TestExposedPortsSurviveAReconnect:
         from cua_sandbox import sandbox_state
 
         src = inspect.getsource(
-            __import__("cua_sandbox.runtime.qemu", fromlist=["x"]).QEMUBaremetalRuntime.start
+            __import__("cua_sandbox.runtime.qemu", fromlist=["x"]).QEMUBaremetalRuntime._launch
         )
         call = src.split("sandbox_state.save(", 1)[1].split(")", 1)[0]
         passed = {

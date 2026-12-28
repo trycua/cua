@@ -732,8 +732,8 @@ Response for `SandboxService.GetEnvEndpoint`.
 
 | Field | # | Type | Description |
 | --- | --- | --- | --- |
-| `url` | 1 | `string` | Loopback passthrough base URL, for example "http://127.0.0.1:52011/v1/sandboxes/dev/env". Append the gRPC path. |
-| `token` | 2 | `string` | Bearer token for the passthrough (the daemon's loopback token). |
+| `url` | 1 | `string` | Loopback passthrough base URL, for example "http://127.0.0.1:52011/v1/sandboxes/local:dev/env". Append the gRPC path. |
+| `token` | 2 | `string` | Bearer for `url`: opens this env only, until the sandbox stops, is suspended or is deleted. Ask again then. |
 | `spacesd_version` | 3 | `string` | spacesd version reported by the probe. |
 
 ### GetServiceUrlRequest

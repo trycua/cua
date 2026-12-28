@@ -9,8 +9,12 @@
 //!   `/v1/spaces/<key>/svc/<service>/<path>`: any HTTP request to a named
 //!   service, streamed both ways with headers passed through (MCP streamable
 //!   HTTP, SSE, anything else). The daemon attaches the route's credentials.
-//!   Besides the daemon's bearer, each of these routes takes a token of its
-//!   own that opens nothing else ([`crate::service_grants`]).
+//!
+//!   Besides the daemon's bearer, each env and service route takes a token of
+//!   its own that opens nothing else ([`crate::service_grants`]).
+//!
+//!   Both passthroughs forward the path as the caller encoded it: `%2F` in a
+//!   file name is not a separator, nor `%3F` a query ([`raw_rest`]).
 //!
 //!   Both passthroughs share the daemon's origin, so an answer may redirect
 //!   only within the route it came through ([`contain_redirect`]).
@@ -74,6 +78,7 @@ pub(crate) fn error_response(e: Error, grpc: bool) -> Response {
         let code = match e {
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::Unauthenticated(_) => StatusCode::UNAUTHORIZED,
+            Error::InvalidArgument(_) => StatusCode::BAD_REQUEST,
             Error::SpacesdNotAvailable(_) => StatusCode::BAD_GATEWAY,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -101,14 +106,52 @@ pub(crate) fn service_mount(path: &str) -> Option<&str> {
     mount_of(path, "svc", 5).filter(|m| !m.ends_with('/'))
 }
 
-/// The same for the env passthrough (`/v1/sandboxes/<name>/env`).
-fn env_mount(path: &str) -> Option<&str> {
+/// The same for the env passthrough (`/v1/sandboxes/<name>/env` or
+/// `/v1/spaces/<key>/env`).
+pub(crate) fn env_mount(path: &str) -> Option<&str> {
     mount_of(path, "env", 4)
 }
 
 /// Whether a decoded path has a `.` or `..` segment.
 fn has_dot_segment(path: &str) -> bool {
     path.split(['/', '\\']).any(|s| matches!(s, "." | ".."))
+}
+
+/// `s` with its percent escapes decoded; `None` for a malformed escape.
+fn percent_decoded(s: &str) -> Option<Vec<u8>> {
+    let mut bytes = s.bytes();
+    let mut out = Vec::with_capacity(s.len());
+    while let Some(b) = bytes.next() {
+        out.push(if b == b'%' {
+            let mut digit = || char::from(bytes.next()?).to_digit(16);
+            u8::try_from(digit()? * 16 + digit()?).ok()?
+        } else {
+            b
+        });
+    }
+    Some(out)
+}
+
+/// What follows `mount` and its slash in a request's `path`, still encoded,
+/// so it reaches the other side as the caller wrote it. Refused when what it
+/// decodes to is not text, has a control character, or has a `.` or `..`
+/// segment: a service URL can have a base path of its own (a provider's
+/// gateway), and a request never climbs out of it.
+fn raw_rest<'a>(mount: Option<&str>, path: &'a str) -> Result<&'a str, Error> {
+    let bad = |why: &str| Error::InvalidArgument(why.into());
+    let rest = mount
+        .and_then(|m| path.strip_prefix(m)?.strip_prefix('/'))
+        .ok_or_else(|| bad("not a passthrough path"))?;
+    let decoded = percent_decoded(rest)
+        .and_then(|b| String::from_utf8(b).ok())
+        .ok_or_else(|| bad("the path has a malformed percent escape"))?;
+    if decoded.chars().any(char::is_control) {
+        return Err(bad("the path has a control character"));
+    }
+    if has_dot_segment(&decoded) {
+        return Err(bad("the path has a dot segment"));
+    }
+    Ok(rest)
 }
 
 /// Where `location`, answered to a request for `path_and_query`, leads, as a
@@ -223,16 +266,18 @@ fn path_and_query(uri: &http::Uri) -> &str {
 pub(crate) async fn forward(
     client: &cua_spacesd_client::SpacesdClient,
     ws_headers: Vec<(String, String)>,
-    rest: &str,
     req: Request<AxumBody>,
     ws: Option<WebSocketUpgrade>,
 ) -> Response {
-    let grpc = is_grpc(&req);
+    let grpc = ws.is_none() && is_grpc(&req);
+    let path = match raw_rest(env_mount(req.uri().path()), req.uri().path()) {
+        Ok(rest) => format!("/{}", rest.trim_start_matches('/')),
+        Err(e) => return error_response(e, grpc),
+    };
     if let Some(ws) = ws {
-        let path = format!("/{}", rest.trim_start_matches('/'));
         if !WS_ROUTES.contains(&path.as_str()) {
             return error_response(
-                Error::NotFound(format!("no WebSocket route {rest:?}")),
+                Error::NotFound(format!("no WebSocket route {path:?}")),
                 false,
             );
         }
@@ -243,8 +288,8 @@ pub(crate) async fn forward(
     let (mut parts, body) = req.into_parts();
     let asked = parts.uri.clone();
     let pq = match parts.uri.query() {
-        Some(q) => format!("/{}?{q}", rest.trim_start_matches('/')),
-        None => format!("/{}", rest.trim_start_matches('/')),
+        Some(q) => format!("{path}?{q}"),
+        None => path,
     };
     parts.uri = match format!("http://upstream.invalid{pq}").parse() {
         Ok(u) => u,
@@ -278,7 +323,7 @@ pub(crate) async fn forward(
 
 pub(crate) async fn env_passthrough(
     State(shared): State<Arc<Shared>>,
-    Path((name, rest)): Path<(String, String)>,
+    Path((name, _)): Path<(String, String)>,
     req: Request<AxumBody>,
 ) -> Response {
     let (req, ws) = match split_upgrade(req).await {
@@ -289,14 +334,7 @@ pub(crate) async fn env_passthrough(
         Ok(a) => a,
         Err(e) => return error_response(e, ws.is_none() && is_grpc(&req)),
     };
-    forward(
-        &attachment.client,
-        attachment.ws_headers.clone(),
-        &rest,
-        req,
-        ws,
-    )
-    .await
+    forward(&attachment.client, attachment.ws_headers.clone(), req, ws).await
 }
 
 /// `/v1/spaces/<key>/env/<rest>`: the same passthrough for a registered
@@ -304,7 +342,7 @@ pub(crate) async fn env_passthrough(
 /// attached here.
 pub(crate) async fn space_env_passthrough(
     State(shared): State<Arc<Shared>>,
-    Path((key, rest)): Path<(String, String)>,
+    Path((key, _)): Path<(String, String)>,
     req: Request<AxumBody>,
 ) -> Response {
     let (req, ws) = match split_upgrade(req).await {
@@ -333,11 +371,11 @@ pub(crate) async fn space_env_passthrough(
             Ok(env) => env,
             Err(e) => return error_response(e.into(), grpc),
         };
-        forward(env, headers, &rest, req, ws).await
+        forward(env, headers, req, ws).await
     }
     #[cfg(not(feature = "spaces"))]
     {
-        let _ = (shared, key, rest, req, space_from_key);
+        let _ = (shared, key, req, space_from_key);
         error_response(
             Error::Unsupported("this daemon was built without Spaces".into()),
             grpc,
@@ -355,16 +393,14 @@ pub(crate) async fn space_env_passthrough(
 async fn proxy(
     endpoint: cua_sandbox_core::ServiceEndpoint,
     daemon_token: &str,
-    rest: &str,
     req: Request<AxumBody>,
 ) -> Response {
     use http_body_util::BodyExt;
-    // A service URL can have a base path of its own (a provider's gateway):
-    // a request never climbs out of it.
-    if has_dot_segment(rest) {
-        return (StatusCode::BAD_REQUEST, "the path has a dot segment").into_response();
-    }
     let (parts, body) = req.into_parts();
+    let rest = match raw_rest(service_mount(parts.uri.path()), parts.uri.path()) {
+        Ok(rest) => rest,
+        Err(e) => return error_response(e, false),
+    };
     let daemon_bearer = format!("Bearer {daemon_token}");
     let service_bearer = format!("Bearer {}", crate::service_grants::TOKEN_PREFIX);
     let headers: Vec<(String, String)> = parts
@@ -424,21 +460,21 @@ async fn proxy(
 /// access headers) attached here (see [`proxy`]).
 pub(crate) async fn service_passthrough(
     State(shared): State<Arc<Shared>>,
-    Path((name, service, rest)): Path<(String, String, String)>,
+    Path((name, service, _)): Path<(String, String, String)>,
     req: Request<AxumBody>,
 ) -> Response {
     let endpoint = match shared.runtime.service_endpoint(&name, &service).await {
         Ok(e) => e,
         Err(e) => return error_response(e, false),
     };
-    proxy(endpoint, &shared.token, &rest, req).await
+    proxy(endpoint, &shared.token, req).await
 }
 
 /// `/v1/spaces/<key>/svc/<service>/<rest>`: the same for a declared service
 /// of a registered Space.
 pub(crate) async fn space_service_passthrough(
     State(shared): State<Arc<Shared>>,
-    Path((key, service, rest)): Path<(String, String, String)>,
+    Path((key, service, _)): Path<(String, String, String)>,
     req: Request<AxumBody>,
 ) -> Response {
     #[cfg(feature = "spaces")]
@@ -460,11 +496,11 @@ pub(crate) async fn space_service_passthrough(
             Ok(e) => e,
             Err(e) => return error_response(e.into(), false),
         };
-        proxy(endpoint, &shared.token, &rest, req).await
+        proxy(endpoint, &shared.token, req).await
     }
     #[cfg(not(feature = "spaces"))]
     {
-        let _ = (shared, key, service, rest, req, space_from_key);
+        let _ = (shared, key, service, req, space_from_key);
         error_response(
             Error::Unsupported("this daemon was built without Spaces".into()),
             false,
@@ -711,6 +747,95 @@ mod tests {
             assert!(!check(status, &[b"\xff"]), "{status}");
         }
         assert!(check(201, &[b"/items/1"]), "not a redirect");
+    }
+
+    #[test]
+    fn the_rest_of_a_path_stays_as_the_caller_encoded_it() {
+        for rest in [
+            "files/what%3Fnow.txt",
+            "files/a%2Fb.txt",
+            "files/two%20words.txt",
+            "files/100%25.txt",
+            "files/%252e%252e/x",
+            "files/caf%C3%A9",
+            "a//b/",
+            "a;v=1/b+c",
+            "",
+        ] {
+            let path = format!("{MOUNT}/{rest}");
+            assert_eq!(raw_rest(service_mount(&path), &path).unwrap(), rest);
+        }
+        let path = "/v1/spaces/a2V5/env/a%2Fb%3Fc";
+        assert_eq!(raw_rest(env_mount(path), path).unwrap(), "a%2Fb%3Fc");
+    }
+
+    #[test]
+    fn a_path_that_cannot_be_forwarded_safely_is_refused() {
+        for rest in [
+            "..",
+            "a/../b",
+            "%2e%2e/b",
+            "a/.%2E/b",
+            "a%2F..%2Fb",
+            "a%5C..%5Cb",
+            "a/%2e",
+            "a%00b",
+            "a%0d%0ab",
+            "a%7Fb",
+            "a%",
+            "a%2",
+            "a%zz",
+            "a%+1",
+            "a%ff",
+        ] {
+            let path = format!("{MOUNT}/{rest}");
+            let refused = raw_rest(service_mount(&path), &path);
+            assert!(matches!(refused, Err(Error::InvalidArgument(_))), "{rest}");
+        }
+        assert!(raw_rest(None, "/mcp").is_err());
+        assert!(raw_rest(Some("/v1/spaces/a/env"), "/v1/spaces/ab/env/x").is_err());
+    }
+
+    /// Answers the path and query it was asked for (as gRPC: the env channel
+    /// passes nothing else on).
+    async fn echo() -> cua_spacesd_client::SpacesdClient {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/base", listener.local_addr().unwrap());
+        let app = axum::Router::new().fallback(|req: Request<AxumBody>| async move {
+            let grpc = [(http::header::CONTENT_TYPE, "application/grpc")];
+            (grpc, path_and_query(req.uri()).to_owned())
+        });
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let options = cua_spacesd_client::ConnectOptions::parse(&url)
+            .unwrap()
+            .transport(cua_spacesd_client::TransportPreference::Native)
+            .probe(false);
+        cua_spacesd_client::SpacesdClient::connect(options)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_env_passthrough_forwards_the_encoded_path() {
+        let env = echo().await;
+        let ask = |rest: &str| {
+            let uri = format!("/v1/spaces/a2V5/env/{rest}");
+            let req = Request::builder().uri(uri).body(AxumBody::empty()).unwrap();
+            forward(&env, vec![], req, None)
+        };
+        for rest in [
+            "files/what%3Fnow.txt",
+            "files/a%2Fb.txt",
+            "files/two%20words.txt?q=a%26b%3Fc",
+        ] {
+            let r = ask(rest).await;
+            assert_eq!(r.status(), StatusCode::OK, "{rest}");
+            let body = axum::body::to_bytes(r.into_body(), 4096).await.unwrap();
+            assert_eq!(body, format!("/base/{rest}"));
+        }
+        for rest in ["%2e%2e/x", "a%2F..%2F..%2Fx", "a%00"] {
+            assert_eq!(ask(rest).await.status(), StatusCode::BAD_REQUEST, "{rest}");
+        }
     }
 
     #[test]

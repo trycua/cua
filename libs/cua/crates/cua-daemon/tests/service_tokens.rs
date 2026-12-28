@@ -1,7 +1,8 @@
-//! The daemon's service passthrough hands out a token per service, never its
-//! own bearer: that token opens its one route, ends when the Space stops, is
-//! suspended or is deleted, and is never shown to the service. A service
-//! cannot redirect a client out of its route, and `/mcp` answers nothing but
+//! The daemon's passthroughs hand out a token per service and one for the env
+//! of a Space, never the daemon's own bearer: that token opens its one route,
+//! ends when the Space stops, is suspended or is deleted, and is never shown
+//! to the service. A service gets paths as the client encoded them and cannot
+//! redirect a client out of its route, and `/mcp` answers nothing but
 //! `initialize` without a session. Fakes, temp dirs and loopback only.
 
 use async_trait::async_trait;
@@ -16,6 +17,10 @@ use cua_sandbox_core::{
     InstanceStatus, LocalEndpoints, LocalInstance, LocalRuntime, LocalStartSpec, LocalSummary,
     McpConfig, PowerControl, ProviderKind, RuntimeError,
 };
+use cua_spacesd_client::{
+    Command, ConnectOptions, SpacesdClient,
+    testing::{MockAuth, MockServer},
+};
 use http::{HeaderMap, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
@@ -28,9 +33,11 @@ use std::{
 
 const DAEMON_TOKEN: &str = "daemon-token";
 
-/// Local sandboxes whose guest ports 8080 and 8081 are one loopback server.
+/// Local sandboxes whose guest ports 8080 and 8081 are one loopback server,
+/// and whose cua-spacesd is one mock.
 struct FakeRuntime {
     port: u16,
+    spacesd: MockServer,
     running: Mutex<BTreeMap<String, bool>>,
 }
 
@@ -38,7 +45,12 @@ impl FakeRuntime {
     fn endpoints(&self) -> LocalEndpoints {
         LocalEndpoints {
             host: "127.0.0.1".into(),
-            ports: [(8080, self.port), (8081, self.port)].into(),
+            ports: [
+                (8080, self.port),
+                (8081, self.port),
+                (3211, self.spacesd.addr.port()),
+            ]
+            .into(),
             ..Default::default()
         }
     }
@@ -133,6 +145,7 @@ async fn fixture() -> Fixture {
     });
     let fake = Arc::new(FakeRuntime {
         port,
+        spacesd: MockServer::start(MockAuth::default()).await,
         running: Default::default(),
     });
     let dir = tempfile::tempdir().unwrap();
@@ -221,6 +234,15 @@ async fn send(
     let body = body.collect().await.unwrap().to_bytes();
     let text = String::from_utf8_lossy(&body).into_owned();
     (head.status, head.headers, text)
+}
+
+/// Runs a command through an env passthrough.
+async fn run_through(url: &str, token: &str) -> Result<String, String> {
+    let mut o = ConnectOptions::parse(url).unwrap();
+    o.token = Some(token.into());
+    let env = SpacesdClient::connect(o).await.map_err(|e| e.to_string())?;
+    let out = env.run(Command::shell("echo hi")).await;
+    Ok(out.map_err(|e| e.to_string())?.stdout_str().to_string())
 }
 
 async fn status(url: &str, token: &str) -> StatusCode {
@@ -315,6 +337,151 @@ async fn a_space_service_has_its_own_token_too() {
     assert_eq!(status(&mcp, &web.token).await, StatusCode::UNAUTHORIZED);
     f.runtime.spaces().delete("local:one").await.unwrap();
     assert_eq!(status(&url, &web.token).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_env_token_opens_only_the_env_of_its_space() {
+    let f = fixture().await;
+    f.create("one").await;
+    f.create("two").await;
+    let base = &f.base;
+    let env = f.client.env_endpoint("one", None).await.unwrap();
+    assert_eq!(env.url, format!("{base}/v1/sandboxes/local:one/env"));
+    let connect = |space: &str| {
+        let (mut spaces, space) = (f.client.spaces(), space.to_string());
+        async move {
+            let r = spaces
+                .connect_space(pb::ConnectSpaceRequest { space })
+                .await;
+            r.unwrap().into_inner()
+        }
+    };
+    let (one, two) = (connect("local:one").await, connect("local:two").await);
+    assert!(one.env_url.starts_with(&format!("{base}/v1/spaces/")));
+    let web = one.services.iter().find(|s| s.name == "web").unwrap();
+    let tokens = [DAEMON_TOKEN, &env.token, &one.token, &two.token, &web.token];
+    for (i, t) in tokens.iter().enumerate() {
+        assert!(!t.is_empty() && !tokens[..i].contains(t), "token {i}");
+    }
+
+    // Each opens its own env, as the daemon's bearer does.
+    for (url, token) in [
+        (&env.url, &env.token),
+        (&one.env_url, &one.token),
+        (&two.env_url, &two.token),
+    ] {
+        for t in [token.as_str(), DAEMON_TOKEN] {
+            assert_eq!(run_through(url, t).await.unwrap(), "hi\n", "{url}");
+        }
+    }
+
+    // Nothing else opens with it.
+    let health = "cua.env.v1.SystemService/Health";
+    let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+    let shared = [
+        format!("{base}/mcp"),
+        format!("{base}/admin"),
+        format!("{base}/"),
+        format!("{base}/cua.daemon.v1.DaemonService/GetInfo"),
+        format!("{base}/cua.daemon.v1.SandboxService/DeleteSandbox"),
+        format!("{base}/v1/sandboxes"),
+        format!("{base}/v1/sandboxes/local:one/env"),
+        format!("{base}/v1/sandboxes/one/env/{health}"),
+        format!("{base}/v1/sandboxes/local:one/svc/web/x"),
+        format!("{base}/v1/sandboxes/local:one/svc/env/x"),
+        format!("{}/x", web.url),
+        format!("{}/{health}", two.env_url),
+        format!("{base}/v1/sandboxes/local:two/env/{health}"),
+    ];
+    for (token, other) in [(&env.token, &one.env_url), (&one.token, &env.url)] {
+        for url in shared.iter().chain([&format!("{other}/{health}")]) {
+            for method in ["GET", "POST", "DELETE"] {
+                let (code, headers, _) = send(method, url, token, &[], init.to_string()).await;
+                assert_eq!(code, StatusCode::UNAUTHORIZED, "{method} {url}");
+                assert!(!headers.contains_key("mcp-session-id"));
+            }
+        }
+        assert!(run_through(&two.env_url, token).await.is_err());
+        assert!(run_through(other, token).await.is_err());
+        let scoped = DaemonClient::new(DaemonAddress::Url {
+            url: base.clone(),
+            token: token.clone(),
+        })
+        .unwrap();
+        assert!(scoped.info().await.is_err());
+        assert!(scoped.env_endpoint("two", None).await.is_err());
+    }
+    // A service's token does not open the env either.
+    assert!(run_through(&one.env_url, &web.token).await.is_err());
+
+    // A path that climbs goes nowhere.
+    for rest in ["../../two/env/x", "%2e%2e/%2e%2e/mcp", "a%2F..%2Fb"] {
+        let code = status(&format!("{}/{rest}", env.url), &env.token).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{rest}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_env_token_ends_with_the_run_of_its_space() {
+    let f = fixture().await;
+    f.create("box").await;
+    for how in ["space stop", "sandbox suspend", "delete"] {
+        let env = f.client.env_endpoint("local:box", None).await.unwrap();
+        let space = pb::ConnectSpaceRequest {
+            space: "local:box".into(),
+        };
+        let space = f.client.spaces().connect_space(space).await.unwrap();
+        let space = space.into_inner();
+        let old = [(env.url, env.token), (space.env_url, space.token)];
+        for (url, token) in &old {
+            assert_eq!(run_through(url, token).await.unwrap(), "hi\n", "{how}");
+        }
+        match how {
+            "space stop" => {
+                f.runtime.spaces().stop("local:box").await.unwrap();
+                f.runtime.spaces().start("local:box").await.unwrap();
+            }
+            "sandbox suspend" => {
+                f.runtime.suspend("local:box").await.unwrap();
+                f.runtime.resume("local:box").await.unwrap();
+            }
+            _ => {
+                f.runtime.delete("local:box").await.unwrap();
+                f.create("box").await;
+            }
+        }
+        for (url, token) in &old {
+            let code = status(&format!("{url}/x"), token).await;
+            assert_eq!(code, StatusCode::UNAUTHORIZED, "{how} {url}");
+            assert!(run_through(url, DAEMON_TOKEN).await.is_ok(), "{how} {url}");
+        }
+        let fresh = f.client.env_endpoint("local:box", None).await.unwrap();
+        assert_eq!(fresh.url, old[0].0);
+        assert_ne!(fresh.token, old[0].1, "{how}");
+        assert!(run_through(&fresh.url, &fresh.token).await.is_ok(), "{how}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_gets_the_path_as_the_client_encoded_it() {
+    let f = fixture().await;
+    f.create("box").await;
+    let (web, token) = f.endpoint("local:box", "web").await;
+    for path in [
+        "/files/what%3Fnow.txt",
+        "/files/a%2Fb.txt",
+        "/files/two%20words.txt",
+        "/files/100%25.txt",
+        "//files/",
+    ] {
+        let url = format!("{web}{path}?q=%3F");
+        let (code, _, body) = send("GET", &url, &token, &[], Body::empty()).await;
+        assert_eq!((code, body), (StatusCode::OK, format!("{path} none")));
+    }
+    for path in ["/a%00b", "/a%0d%0ab", "/a%zz"] {
+        let code = status(&format!("{web}{path}"), &token).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{path}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1490,8 +1490,8 @@ fn app(shared: Arc<Shared>, require_token: bool) -> BoxedApp {
 }
 
 /// Whether a loopback request carries a credential for its route: the
-/// daemon's bearer (any route), or the token of the one service route it
-/// asks for ([`crate::service_grants`]).
+/// daemon's bearer (any route), or the token of the one service or env route
+/// it asks for ([`crate::service_grants`]).
 fn authorized(req: &Request<AxumBody>, token: &str, runtime: &Runtime) -> bool {
     let path = req.uri().path();
     // Ticket-authenticated route (browsers cannot set headers).
@@ -1508,6 +1508,7 @@ fn authorized(req: &Request<AxumBody>, token: &str, runtime: &Runtime) -> bool {
     };
     constant_time_eq(presented.as_bytes(), token.as_bytes())
         || passthrough::service_mount(path)
+            .or_else(|| passthrough::env_mount(path))
             .is_some_and(|mount| runtime.service_granted(mount, presented))
 }
 
@@ -2105,27 +2106,23 @@ impl SandboxService for Svc {
         req: tonic::Request<pb::GetEnvEndpointRequest>,
     ) -> R<pb::GetEnvEndpointResponse> {
         let r = req.into_inner();
+        let key = self.rt().route_key(&r.name).await.map_err(st)?;
         let a = self
             .rt()
-            .env(&r.name, r.probe_timeout.as_ref().map(from_dur))
+            .env(&key, r.probe_timeout.as_ref().map(from_dur))
             .await
             .map_err(st)?;
         let caps = a.client.capabilities().await.map_err(|e| st(e.into()))?;
-        let (base, token) = {
-            let info = self.0.info.lock().unwrap();
-            (info.loopback_url.clone(), info.loopback_token.clone())
-        };
+        let base = self.0.info.lock().unwrap().loopback_url.clone();
         if base.is_empty() {
             return Err(st(Error::Unsupported(
                 "the env passthrough needs the daemon's loopback listener".into(),
             )));
         }
+        let mount = format!("/v1/sandboxes/{}/env", passthrough::encode_segment(&key));
         ok(pb::GetEnvEndpointResponse {
-            url: format!(
-                "{base}/v1/sandboxes/{}/env",
-                passthrough::encode_segment(&r.name)
-            ),
-            token,
+            url: format!("{base}{mount}"),
+            token: self.rt().grant_service(&mount, &key),
             spacesd_version: caps.version,
         })
     }

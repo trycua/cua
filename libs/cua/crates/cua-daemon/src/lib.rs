@@ -15,7 +15,8 @@
 //!   - the **env passthrough** `/v1/sandboxes/<name>/env/<grpc path>`: any
 //!     `cua.env.v1` call (native gRPC or gRPC-Web) is proxied to the
 //!     sandbox's spacesd with the sandbox credentials attached by the
-//!     daemon, including the `/media` WebSocket;
+//!     daemon, including the `/media` WebSocket. It takes the daemon's
+//!     bearer or the token of that one route;
 //!   - the **media bridge** `/v1/bridge/media?ticket=<bridge ticket>` for
 //!     webviews: a short-lived bridge ticket from `OpenMediaBridge`, so a
 //!     browser never sees an env token.

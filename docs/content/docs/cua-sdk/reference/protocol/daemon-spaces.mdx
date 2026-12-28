@@ -779,7 +779,7 @@ Response for `SpaceService.ConnectSpace`.
 | --- | --- | --- | --- |
 | `space` | 1 | [`Space`](#space) | The Space. |
 | `env_url` | 2 | `string` | env passthrough base URL (speaks `cua.env.v1`, gRPC and gRPC-Web, and relays the `/media` and `/tunnel` WebSockets). |
-| `token` | 3 | `string` | Bearer for `env_url` (the daemon's loopback token). |
+| `token` | 3 | `string` | Bearer for `env_url`: opens this env only, until the Space stops, is suspended or is deleted. Empty when `env_url` is. |
 | `capabilities` | 4 | `bytes` | `cua.env.v1.GetCapabilitiesResponse` of the Space, protobuf-encoded. |
 | `services` | 5 | repeated [`SpaceServiceEndpoint`](#spaceserviceendpoint) | The Space's declared services through the daemon, each with its own token. `env_url` is empty when the Space runs no cua-spacesd. |
 | `route` | 6 | `string` | Which way the daemon's connection to the Space went when connecting, as `GetSpaceRouteResponse.route` describes it. |

@@ -348,6 +348,12 @@ jobs:
         if: needs.ffi.result == 'success'
         working-directory: apps/cua-spaces-macos
         run: scripts/tests/fetch-cua-driver-test.sh
+      # The bundled cua-spacesd is checked against the Cua team's signature and
+      # the pinned version, never against a checksum from its own release.
+      - name: fetch-spacesd.sh refuses a download that isn't Cua's pinned release
+        if: needs.ffi.result == 'success'
+        working-directory: apps/cua-spaces-macos
+        run: scripts/tests/fetch-spacesd-test.sh
       # install-local.sh and uninstall-local.sh against a fake HOME and a fake
       # build: a Stable install stays byte-identical, a wrong bundle id is
       # refused. Needs no build, certificate or network.

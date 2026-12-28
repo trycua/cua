@@ -1469,6 +1469,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "socket2",
  "subtle",
  "tokio",
  "tokio-tungstenite 0.24.0",

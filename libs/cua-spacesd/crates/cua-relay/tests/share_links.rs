@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 const DOMAIN: &str = "relay.test";
 const SID: &str = "0123456789abcdef";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef01234567";
+/// A TCP share whose computer answers with one message of 1 MiB.
+const FLOOD_TOKEN: &str = "f100df100df100df100df100df100df100df100d";
 
 /// Reads the non-zero port assigned by `POST /v1/machines/{id}/tcp-shares`.
 fn allocated_port(v: &Value) -> u16 {
@@ -135,10 +137,16 @@ async fn app() -> std::net::SocketAddr {
     }
     // A public TCP share's machine side (the daemon's gateway): a WebSocket
     // that echoes binary messages, as the Space port would answer.
-    async fn tcp_echo(ws: axum::extract::ws::WebSocketUpgrade) -> impl IntoResponse {
-        ws.on_upgrade(|mut socket| async move {
+    async fn tcp_echo(
+        axum::extract::Path(token): axum::extract::Path<String>,
+        ws: axum::extract::ws::WebSocketUpgrade,
+    ) -> impl IntoResponse {
+        ws.on_upgrade(move |mut socket| async move {
             while let Some(Ok(msg)) = socket.recv().await {
-                if let axum::extract::ws::Message::Binary(b) = msg {
+                if let axum::extract::ws::Message::Binary(mut b) = msg {
+                    if token == FLOOD_TOKEN {
+                        b = vec![1; 1 << 20].into();
+                    }
                     if socket
                         .send(axum::extract::ws::Message::Binary(b))
                         .await
@@ -1804,6 +1812,41 @@ async fn a_tcp_share_ends_its_connections_at_its_data_cap() {
         .unwrap();
     assert_eq!(v["max_bytes"], 8192);
     assert!(v["bytes"].as_u64().unwrap() >= 8192, "{v}");
+}
+
+/// A computer cannot make the relay hold a message as large as it likes.
+#[tokio::test]
+async fn a_tcp_share_ends_a_connection_whose_computer_sends_an_oversized_message() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let env = Env::start(Opts {
+        web: false,
+        tcp_ports: Some((0, 0)),
+        ..Opts::default()
+    })
+    .await;
+    let r = env
+        .http
+        .post(format!(
+            "{}/v1/machines/{}/tcp-shares",
+            env.base, env.machine
+        ))
+        .bearer_auth(env.token("ada"))
+        .json(&json!({"token": FLOOD_TOKEN, "target_port": 7777}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let port = allocated_port(&r.json().await.unwrap());
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    s.write_all(b"hello").await.unwrap();
+    let mut b = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(10), s.read(&mut b))
+        .await
+        .expect("ended in time")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "nothing of the message was carried");
 }
 
 #[tokio::test]

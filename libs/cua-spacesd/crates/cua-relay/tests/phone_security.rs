@@ -95,6 +95,12 @@ async fn start_full(phone_support: bool, phones: bool, grace: Duration) -> Env {
         },
         push: phone_support.then(|| PushConfig::new(hub).with_phones(phones)),
         reconnect_grace: grace,
+        tcp_shares: Some(cua_relay::tcp_shares::TcpShareConfig {
+            ports: (0, 0),
+            listen: std::net::IpAddr::from([127, 0, 0, 1]),
+            public_host: "tcp.relay.test".into(),
+            ..cua_relay::tcp_shares::TcpShareConfig::default()
+        }),
         ..RelayConfig::default()
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1547,6 +1553,21 @@ async fn a_phone_changes_the_accounts_computers_only_on_a_recent_sign_in() {
             ("POST", format!("/v1/machines/{id}/confirm"), json!({})),
             ("POST", format!("/v1/machines/{id}/leave"), json!({})),
             ("DELETE", format!("/v1/machines/{id}"), json!({})),
+            (
+                "POST",
+                format!("/v1/machines/{id}/tcp-shares"),
+                json!({"token": "a".repeat(40), "target_port": 7777}),
+            ),
+            (
+                "POST",
+                format!("/v1/machines/{id}/tcp-shares/26000/keepalive"),
+                json!({}),
+            ),
+            (
+                "DELETE",
+                format!("/v1/machines/{id}/tcp-shares/26000"),
+                json!({}),
+            ),
         ]
     };
     // The phone's sign-in is an hour old (a refreshed token).
@@ -1596,6 +1617,13 @@ async fn a_phone_changes_the_accounts_computers_only_on_a_recent_sign_in() {
     )
     .await;
     assert!(status.is_success(), "{status} {v}");
+    let (status, v) = calls(
+        "POST",
+        format!("/v1/machines/{id}/tcp-shares"),
+        json!({"token": "a".repeat(40), "target_port": 7777}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
     for age in [3600i64, 0] {
         env.issuer
             .set_auth_time("ada", cua_relay::assertion::now_secs() as i64 - age);

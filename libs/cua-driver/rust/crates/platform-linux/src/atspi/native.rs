@@ -1176,9 +1176,9 @@ fn is_web_process_bus(name: &str) -> bool {
 /// `AtSpiAdaptor::handleMessage`). Qt6's bridge handles `GetAll`, which is why
 /// only Qt5 crashed. Forcing `No` makes zbus issue per-property `Get` calls
 /// (two arguments) instead, which Qt5 handles correctly — so the Qt5 window can
-/// be walked and written without killing the app. Other toolkits are
-/// unaffected (they already tolerate `GetAll`), and the sub-interface proxies
-/// from `proxies()` already use `CacheProperties::No`.
+/// be walked and written without killing the app. The walk explicitly
+/// decides when `GetAll` is safe. The sub-interface proxies from `proxies()`
+/// already use `CacheProperties::No`.
 /// Build the proxy on the shared bus connection, never the peer socket.
 async fn accessible_via_bus<'a>(
     conn: &'a AccessibilityConnection,
@@ -3889,20 +3889,23 @@ async fn read_node<'a>(
         None => return NodeRead::TimedOut,
     };
     let state = || async { call(acc.get_state()).await.and_then(Result::ok) };
-    let properties = || async {
-        if plan.batch_properties {
-            match call(node_properties(&acc)).await {
-                Some(Ok(properties)) => return properties,
-                Some(Err(error)) => dlog!("  GetAll failed: {error:#}"),
-                None => return NodeProperties::default(),
-            }
-        }
+    let individual_properties = || async {
         let (name, child_count) =
             tokio::join!(call(acc.name()), call(raw_child_count(zconn, &oref)));
         NodeProperties {
             name: name.and_then(Result::ok),
             child_count,
             description: None,
+        }
+    };
+    // GetAll also asks for Locale. On a defunct accessible that can throw
+    // through the GTK bridge and terminate the application. Only overlap
+    // individual property reads with GetState.
+    let prefetch = async {
+        if plan.batch_properties {
+            None
+        } else {
+            Some(individual_properties().await)
         }
     };
     let role = || async {
@@ -3926,10 +3929,10 @@ async fn read_node<'a>(
         if matches!(ifaces, Some(Ok(_))) && role.as_deref().is_some_and(is_tooltip_role) {
             return NodeRead::Tooltip;
         }
-        let (state, properties) = tokio::join!(state(), properties());
+        let (state, properties) = tokio::join!(state(), prefetch);
         (ifaces, role, state, properties)
     } else {
-        tokio::join!(call(acc.get_interfaces()), role(), state(), properties())
+        tokio::join!(call(acc.get_interfaces()), role(), state(), prefetch)
     };
     // Interfaces gate every other query; a node that cannot even answer that
     // is unreachable.
@@ -3940,6 +3943,21 @@ async fn read_node<'a>(
             return NodeRead::Unreadable;
         }
         None => return NodeRead::TimedOut,
+    };
+    if state.is_some_and(|s| s.contains(State::Defunct)) {
+        return NodeRead::Unreadable;
+    }
+    let properties = match properties {
+        Some(properties) => properties,
+        None if state.is_none() => individual_properties().await,
+        None => match call(node_properties(&acc)).await {
+            Some(Ok(properties)) => properties,
+            Some(Err(error)) => {
+                dlog!("  GetAll failed: {error:#}");
+                individual_properties().await
+            }
+            None => NodeProperties::default(),
+        },
     };
     let NodeProperties {
         name,
@@ -4162,9 +4180,16 @@ mod node_read_tests {
                 };
                 conn.reply(&header, &(role as u32)).await
             }
+            "GetState" if is("stateless") => {
+                conn.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no")
+                    .await
+            }
             "GetState" => {
                 let mut state = StateSet::new(State::Enabled);
                 state.insert(State::Showing);
+                if is("defunct") {
+                    state = StateSet::new(State::Defunct);
+                }
                 let bits = state.bits();
                 conn.reply(&header, &vec![bits as u32, (bits >> 32) as u32])
                     .await
@@ -4344,6 +4369,31 @@ mod node_read_tests {
         );
         assert_eq!(shown(&fast), shown(&slow));
         assert_eq!(fast.actions, slow.actions);
+    }
+
+    #[test]
+    fn defunct_nodes_are_skipped_before_get_all_or_child_queries() {
+        let Some(app) = app() else { return };
+        for depth in [0, 1] {
+            let oref = RawObjectRef {
+                name: app.name.clone(),
+                path: "/defunct".into(),
+            };
+            let read = runtime().block_on(read_node(&app.conn, oref, None, depth, GTK));
+            let mut calls = std::mem::take(&mut *app.log.lock().unwrap());
+            calls.sort();
+            assert_eq!(calls, ["GetInterfaces", "GetRoleName", "GetState"]);
+            assert!(matches!(read, NodeRead::Unreadable));
+        }
+    }
+
+    #[test]
+    fn a_missing_state_allows_individual_properties_only() {
+        let Some(app) = app() else { return };
+        let (expected, _) = app.read(&app.name, "/stateless", ONE_BY_ONE);
+        let (facts, asked) = app.read(&app.name, "/stateless", GTK);
+        assert_eq!(shown(&facts), shown(&expected));
+        assert!(!asked.iter().any(|call| call == "GetAll"), "{asked:?}");
     }
 
     #[test]

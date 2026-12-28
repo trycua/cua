@@ -191,8 +191,27 @@ without printing proxy credentials, relay URL queries or response bodies.
   A refusal (403, `{"error", "code"}`) names what helps: `device_revoked`,
   the key was revoked or replaced and the device needs a new one (said only
   to a caller that proved the key); `reauth_required`, a fresh sign-in;
-  `device_forbidden`, neither. Another account's device is `not_found` (404),
+  `device_denied`, someone denied its pairing request (registering again asks
+  anew); `device_forbidden`, neither. Another account's device is `not_found` (404),
   like one that does not exist.
+  **Pairing requests.** An enrolled device (a browser included) decides a
+  waiting device in two calls. `POST /v1/devices/requests/lookup`
+  (`{"code"}`) shows what asks: its name, platform, class, key fingerprint
+  (the first 16 hex digits of its `dev_` id, in fours), when it asked and
+  until when (Unix seconds), the address it asked from, whether that is the
+  caller's (for IPv6, the same /64), and the account's enrolled computers
+  (`machines`; phones and web browsers are left out). It changes nothing.
+  `POST /v1/devices/requests/decide` (`{"code", "device_id",
+  "decision": "approve" | "deny"}`) needs a sign-in made in the last ten
+  minutes from every caller (else `reauth_required`), the code and device to
+  match, and another device than the one deciding
+  (`self_approval_forbidden`). A code is decided once. An unknown, decided or
+  other account's code is `request_not_found` (404), one past its ten minutes
+  `code_expired` (404); ten of those in a minute from one account, whatever
+  its address, get that account 429 with `Retry-After`; other accounts behind
+  the same address are not affected. A denied device is left out of
+  `GET /v1/devices`. Decisions are audited as `device_approved` and
+  `device_denied`, with the deciding device, its OAuth client and address.
   During a migration grace period (`CUA_RELAY_DEVICE_GRACE_DAYS`, none by
   default), devices signed in from before keep access, flagged and audited.
 - **Audit.** Every enrollment change, device session, machine access, share
@@ -737,7 +756,7 @@ in PostHog.
 | Data | Kept |
 |---|---|
 | Machine directory (`<state>`) | Until the machine is removed or the account erased. A machine that is offline stays registered. |
-| Devices (`<state>.devices.json`) | Until removed or the account erased. A revoked device stays, as a revoked key, so it cannot enroll again. |
+| Devices (`<state>.devices.json`) | Until removed or the account erased. A revoked device stays, as a revoked key, so it cannot enroll again. The address a device asked to pair from is dropped when the request is decided, or within an hour of its code expiring. |
 | Device audit log | Last 5000 per account and at most `CUA_RELAY_AUDIT_RETENTION_DAYS` (400). |
 | Team audit log | Last 5000 per team and at most the same days. |
 | Device sessions | Until they expire (1 hour by default). |

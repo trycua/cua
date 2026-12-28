@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.46.16](https://github.com/trycua/cua/compare/cua-spaces-v0.46.15...cua-spaces-v0.46.16) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-agent-setup:** verify config backups before trusting them ([#10816](https://github.com/trycua/cua/issues/10816)) ([9a09d83](https://github.com/trycua/cua/commit/9a09d83dc4961ce2fedeaab3490e5e8f462a9e2e))
+* **cua-cli:** authenticate the cua skills record WebSocket ([#10827](https://github.com/trycua/cua/issues/10827)) ([300f009](https://github.com/trycua/cua/commit/300f00945e11ee5fa1837e27a0fa2441fda5bf47))
+* **cua-cli:** reconnect sb port-forward when the daemon stops or restarts ([#10826](https://github.com/trycua/cua/issues/10826)) ([30b1d6f](https://github.com/trycua/cua/commit/30b1d6fd99945b90a313d82ae39b685e331faf4b)), closes [#10727](https://github.com/trycua/cua/issues/10727)
+* **cua-cli:** require Host, Origin, and token validation for local trajectory viewer server ([#10821](https://github.com/trycua/cua/issues/10821)) ([2b391a4](https://github.com/trycua/cua/commit/2b391a45e69bf58b86a8dadf7fba0186a4f946e0))
+* **cua-keyvault:** check the passphrase for real when it stands in for the owner ([#10824](https://github.com/trycua/cua/issues/10824)) ([f87a27e](https://github.com/trycua/cua/commit/f87a27e025190efdbf44e54f2e1f87d35a8cd221))
+* **cua-spaces:** enforce caller isolation on shared-host Space creation, images, forks, cancels, and trees ([#10764](https://github.com/trycua/cua/issues/10764)) ([88fdfd1](https://github.com/trycua/cua/commit/88fdfd1a2dd160758d779220f0da180b832fc54d))
+* **cua-vmm:** never delete the Windows Linux runtime's disk during setup ([#10829](https://github.com/trycua/cua/issues/10829)) ([56fbf4d](https://github.com/trycua/cua/commit/56fbf4dd9e4facf9ae2d7c27ac6dbc5c61147791))
+* **cua-volume:** authenticate local mounts and enforce atomic rename flags ([#10801](https://github.com/trycua/cua/issues/10801)) ([d67ef0c](https://github.com/trycua/cua/commit/d67ef0c1422c4cff7fb1daedf6f8f6430f95313a))
+* **lume:** require bearer auth on HTTP server and move daemon logs to private user directories ([#10796](https://github.com/trycua/cua/issues/10796)) ([f8189f9](https://github.com/trycua/cua/commit/f8189f949942bb3990f4668c1a326484d96cfce6))
+* **sandbox:** preserve machine identity across Space restarts ([#10820](https://github.com/trycua/cua/issues/10820)) ([689fe07](https://github.com/trycua/cua/commit/689fe077a480c9a7d40cf1ec96670d0329a05015)), closes [#10781](https://github.com/trycua/cua/issues/10781)
+* **spaces-macos:** bundle cua 0.36.7 in Cua Spaces ([#10812](https://github.com/trycua/cua/issues/10812)) ([6ba4e58](https://github.com/trycua/cua/commit/6ba4e580b4b48cba1ff3f4491f20de9226423e8b))
+* **spaces-macos:** preserve local volume data on uninstall and verify cua-spacesd Developer ID signature ([#10818](https://github.com/trycua/cua/issues/10818)) ([2eefbe4](https://github.com/trycua/cua/commit/2eefbe454db8ce907bd9d115d8bab80de4f2a45f))
+* **spaces:** lock and atomically write agent-home grants.json across Desktop and macOS apps ([#10810](https://github.com/trycua/cua/issues/10810)) ([b7672ac](https://github.com/trycua/cua/commit/b7672ace8443c47fc340066440d3766064b055da))
+* **spaces:** restrict cloud budget changes to the local user ([#10797](https://github.com/trycua/cua/issues/10797)) ([64a0a2f](https://github.com/trycua/cua/commit/64a0a2f9968bf137b97840a28ead22c0e151f8a6))
+* **spaces:** sync local clipboard before forwarding paste in app viewers ([#10834](https://github.com/trycua/cua/issues/10834)) ([a6ed7fa](https://github.com/trycua/cua/commit/a6ed7fa06c7d8badcd3433d66b1b99bbc31d16f6)), closes [#10800](https://github.com/trycua/cua/issues/10800)
+
 ## [0.46.15](https://github.com/trycua/cua/compare/cua-spaces-v0.46.14...cua-spaces-v0.46.15) (2026-12-28)
 
 

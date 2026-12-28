@@ -18,7 +18,8 @@ use super::{displays, sck};
 use crate::{
     permissions::dock::Screen,
     windows::{
-        describe_window, is_open_save_panel, is_visible_window, on_screen_descriptions,
+        describe_window, is_description_indicator_shaped, is_open_save_panel, is_visible_window,
+        on_screen_descriptions, window_sharing_indicator_ids, window_sharing_indicator_ids_in,
         WindowBounds, WindowDescription, DOCK_WINDOW_LAYER,
     },
 };
@@ -28,6 +29,7 @@ use cua_driver_core::{
 };
 use image::ImageFormat;
 use std::{
+    collections::HashSet,
     ffi::CString,
     fmt,
     os::{
@@ -225,6 +227,17 @@ fn is_dock_process(pid: i32) -> bool {
     crate::apps::bundle_id_for_pid(pid).as_deref() == Some(DOCK_BUNDLE_ID)
 }
 
+/// True when `window` matches the owner, layer, shape, and containment of a
+/// macOS window-sharing indicator pill attached inside `target`. Callers must
+/// still confirm `target` is its parent window and that WindowServer pairs it
+/// with AppKit's theme-widget service before skipping it.
+fn is_sharing_indicator_candidate(window: &WindowDescription, target: &WindowDescription) -> bool {
+    window.pid == target.pid
+        && window.layer == 0
+        && is_description_indicator_shaped(window)
+        && rect_contains(&target.bounds, &window.bounds)
+}
+
 /// Convert the primary `NSScreen`'s AppKit `visibleFrame` (bottom-left origin,
 /// y up) into CoreGraphics top-left coordinates when `screen.frame` matches
 /// `display_frame`.
@@ -282,8 +295,12 @@ fn main_display_visible_frame(display_frame: &WindowBounds) -> Option<WindowBoun
 ///
 /// Unlike click-routing hit-tests in `windows::covering`, visual occlusion must
 /// keep failing closed on click-through overlays (such as translucent dimmers).
-/// The sole exception is macOS's verified full-display `Dock` backing window,
-/// and only when `target` sits wholly inside the display's `visibleFrame`.
+/// The only exceptions are:
+/// - macOS's verified full-display `Dock` backing window, when `target` sits
+///   wholly inside the display's `visibleFrame`; and
+/// - a confirmed macOS window-sharing indicator (`window_sharing_indicator`)
+///   pill owned by `target.pid` at layer 0, wholly contained in `target.bounds`,
+///   and attached as a direct child of `target.window_id`.
 fn check_unoccluded(
     target: &WindowDescription,
     display_frame: &WindowBounds,
@@ -295,17 +312,26 @@ fn check_unoccluded(
         front_to_back,
         is_dock_process,
         || main_display_visible_frame(display_frame),
+        crate::input::skylight::query_window_parent,
+        window_sharing_indicator_ids_in,
+        window_sharing_indicator_ids,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_unoccluded_with(
     target: &WindowDescription,
     display_frame: &WindowBounds,
     front_to_back: &[WindowDescription],
     mut is_dock_pid: impl FnMut(i32) -> bool,
     mut visible_frame: impl FnMut() -> Option<WindowBounds>,
+    mut window_parent: impl FnMut(u32) -> Option<Option<u32>>,
+    mut indicators_in: impl FnMut(&[WindowDescription]) -> HashSet<u32>,
+    mut all_indicators: impl FnMut() -> HashSet<u32>,
 ) -> Result<(), SkipReason> {
     let mut cached_visible: Option<Option<WindowBounds>> = None;
+    let mut cached_indicators_in: Option<HashSet<u32>> = None;
+    let mut cached_all_indicators: Option<HashSet<u32>> = None;
     for window in front_to_back {
         if window.window_id == target.window_id {
             return if window.pid == target.pid && window.is_on_screen {
@@ -329,6 +355,21 @@ fn check_unoccluded_with(
                     OcclusionReason::DockVisibleFrameUnavailable,
                 )),
             };
+        }
+        if is_sharing_indicator_candidate(window, target)
+            && window_parent(window.window_id) == Some(Some(target.window_id))
+        {
+            // Check the already-read on-screen list first; only fall back to
+            // the full window list when still unconfirmed, because AppKit's
+            // theme-widget service window can be reported off screen.
+            let in_list = cached_indicators_in.get_or_insert_with(|| indicators_in(front_to_back));
+            let confirmed = in_list.contains(&window.window_id)
+                || cached_all_indicators
+                    .get_or_insert_with(&mut all_indicators)
+                    .contains(&window.window_id);
+            if confirmed {
+                continue;
+            }
         }
         return Err(SkipReason::Occluded(OcclusionReason::Window {
             layer: window.layer,
@@ -659,7 +700,16 @@ mod tests {
         let target = win(10, 100, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
         let check =
             |target: &WindowDescription, list: &[WindowDescription], vf: Option<WindowBounds>| {
-                check_unoccluded_with(target, &display, list, |pid| pid == DOCK_PID, || vf.clone())
+                check_unoccluded_with(
+                    target,
+                    &display,
+                    list,
+                    |pid| pid == DOCK_PID,
+                    || vf.clone(),
+                    |_| panic!("window_parent must not be read without an indicator candidate"),
+                    |_| panic!("indicators_in must not be read without an indicator candidate"),
+                    || panic!("all_indicators must not be read without an indicator candidate"),
+                )
             };
 
         // Full-screen Dock backing window does not occlude a window inside visibleFrame.
@@ -761,6 +811,9 @@ mod tests {
                     vf_calls += 1;
                     Some(usable.clone())
                 },
+                |_| panic!("window_parent must not be read without an indicator candidate"),
+                |_| panic!("indicators_in must not be read without an indicator candidate"),
+                || panic!("all_indicators must not be read without an indicator candidate"),
             );
             assert_eq!(
                 res,
@@ -814,6 +867,9 @@ mod tests {
                 list,
                 |_| false,
                 || panic!("visibleFrame must not be read without a Dock backing window"),
+                |_| panic!("window_parent must not be read without an indicator candidate"),
+                |_| panic!("indicators_in must not be read without an indicator candidate"),
+                || panic!("all_indicators must not be read without an indicator candidate"),
             )
         };
 
@@ -843,6 +899,315 @@ mod tests {
         assert_eq!(check(&[]), Err(SkipReason::Stale));
         let wrong_pid = win(10, 999, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
         assert_eq!(check(&[wrong_pid]), Err(SkipReason::Stale));
+    }
+
+    #[test]
+    fn occlusion_check_skips_confirmed_sharing_indicator_child_pills_only() {
+        const APP_PID: i32 = 100;
+        const DOCK_PID: i32 = 501;
+        let display = bounds(0.0, 0.0, 1600.0, 1200.0);
+        let usable = bounds(0.0, 30.0, 1600.0, 1080.0);
+        let target = win(10, APP_PID, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        let pill = named_win(
+            11,
+            APP_PID,
+            "App10",
+            "Window",
+            (116.0, 116.0, 66.0, 20.0),
+            0,
+        );
+        let edge_pill = named_win(
+            12,
+            APP_PID,
+            "App10",
+            "Window",
+            (100.0, 100.0, 66.0, 20.0),
+            0,
+        );
+        let dock = named_win(
+            7,
+            DOCK_PID,
+            "Dock",
+            "Dock",
+            (0.0, 0.0, 1600.0, 1200.0),
+            DOCK_WINDOW_LAYER,
+        );
+
+        // Confirmed directly from the on-screen list: skips the pill without reading all windows.
+        let mut parent_calls = 0usize;
+        let mut in_list_calls = 0usize;
+        let mut all_calls = 0usize;
+        assert_eq!(
+            check_unoccluded_with(
+                &target,
+                &display,
+                &[pill.clone(), target.clone()],
+                |_| false,
+                || panic!("visibleFrame must not be read without a Dock backing window"),
+                |id| {
+                    assert_eq!(id, 11);
+                    parent_calls += 1;
+                    Some(Some(10))
+                },
+                |list| {
+                    assert_eq!(list.len(), 2);
+                    in_list_calls += 1;
+                    HashSet::from([11])
+                },
+                || {
+                    all_calls += 1;
+                    HashSet::new()
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((parent_calls, in_list_calls, all_calls), (1, 1, 0));
+
+        // Confirmed via the lazy full-list fallback (off-screen theme-widget service window),
+        // cached across multiple confirmed pills and combined with the Dock backing window.
+        let mut parent_calls = 0usize;
+        let mut in_list_calls = 0usize;
+        let mut all_calls = 0usize;
+        assert_eq!(
+            check_unoccluded_with(
+                &target,
+                &display,
+                &[dock, pill.clone(), edge_pill, target.clone()],
+                |pid| pid == DOCK_PID,
+                || Some(usable.clone()),
+                |_| {
+                    parent_calls += 1;
+                    Some(Some(10))
+                },
+                |_| {
+                    in_list_calls += 1;
+                    HashSet::new()
+                },
+                || {
+                    all_calls += 1;
+                    HashSet::from([11, 12])
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((parent_calls, in_list_calls, all_calls), (2, 1, 1));
+
+        // A real occluder behind a confirmed pill still fails closed.
+        let occluder = named_win(13, 200, "Other", "Other", (200.0, 200.0, 120.0, 120.0), 0);
+        assert_eq!(
+            check_unoccluded_with(
+                &target,
+                &display,
+                &[pill.clone(), occluder, target.clone()],
+                |_| false,
+                || panic!("visibleFrame must not be read"),
+                |_| Some(Some(10)),
+                |_| HashSet::from([11]),
+                || panic!("all_indicators must not be read after in-list confirmation"),
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+        );
+
+        // Skipping a confirmed pill when target itself is absent still returns Stale.
+        assert_eq!(
+            check_unoccluded_with(
+                &target,
+                &display,
+                &[pill],
+                |_| false,
+                || panic!("visibleFrame must not be read"),
+                |_| Some(Some(10)),
+                |_| HashSet::from([11]),
+                || panic!("all_indicators must not be read after in-list confirmation"),
+            ),
+            Err(SkipReason::Stale)
+        );
+    }
+
+    #[test]
+    fn occlusion_check_fails_closed_for_unconfirmed_or_non_matching_same_pid_children() {
+        const APP_PID: i32 = 100;
+        let display = bounds(0.0, 0.0, 1600.0, 1200.0);
+        let target = win(10, APP_PID, (100.0, 100.0, 400.0, 300.0), 0, true, 1.0);
+        let pill = named_win(
+            11,
+            APP_PID,
+            "App10",
+            "Window",
+            (116.0, 116.0, 66.0, 20.0),
+            0,
+        );
+
+        // Indicator-shaped same-PID child that is NOT confirmed as a sharing indicator
+        // (for example, a small inline rename field or popover) must fail closed.
+        for returned_ids in [HashSet::new(), HashSet::from([999])] {
+            let mut in_list_calls = 0usize;
+            let mut all_calls = 0usize;
+            assert_eq!(
+                check_unoccluded_with(
+                    &target,
+                    &display,
+                    &[pill.clone(), target.clone()],
+                    |_| false,
+                    || panic!("visibleFrame must not be read"),
+                    |_| Some(Some(10)),
+                    |_| {
+                        in_list_calls += 1;
+                        returned_ids.clone()
+                    },
+                    || {
+                        all_calls += 1;
+                        returned_ids.clone()
+                    },
+                ),
+                Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+            );
+            assert_eq!((in_list_calls, all_calls), (1, 1));
+        }
+
+        // Non-indicator-shaped same-PID layer-0 children (popover, dropdown, inline rename,
+        // or too-small surface), wrong PID, wrong layer, and pills extending outside target
+        // all fail closed without querying parent or indicator lists.
+        let rejected_before_parent = [
+            (
+                "too wide",
+                win(20, APP_PID, (120.0, 120.0, 220.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "too tall",
+                win(21, APP_PID, (120.0, 120.0, 120.0, 80.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "too narrow",
+                win(22, APP_PID, (120.0, 120.0, 24.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "too short",
+                win(23, APP_PID, (120.0, 120.0, 66.0, 10.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "other pid",
+                win(24, APP_PID + 1, (116.0, 116.0, 66.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "non-zero layer",
+                win(25, APP_PID, (116.0, 116.0, 66.0, 20.0), 3, true, 1.0),
+                3,
+            ),
+            (
+                "extends left",
+                win(26, APP_PID, (90.0, 116.0, 66.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "extends top",
+                win(27, APP_PID, (116.0, 95.0, 66.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "extends right",
+                win(28, APP_PID, (450.0, 116.0, 66.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+            (
+                "extends bottom",
+                win(29, APP_PID, (116.0, 390.0, 66.0, 20.0), 0, true, 1.0),
+                0,
+            ),
+        ];
+        for (label, candidate, expected_layer) in rejected_before_parent {
+            let mut parent_calls = 0usize;
+            let mut in_list_calls = 0usize;
+            let mut all_calls = 0usize;
+            let id = candidate.window_id;
+            assert_eq!(
+                check_unoccluded_with(
+                    &target,
+                    &display,
+                    &[candidate, target.clone()],
+                    |_| false,
+                    || panic!("visibleFrame must not be read ({label})"),
+                    |_| {
+                        parent_calls += 1;
+                        Some(Some(10))
+                    },
+                    |_| {
+                        in_list_calls += 1;
+                        HashSet::from([id])
+                    },
+                    || {
+                        all_calls += 1;
+                        HashSet::from([id])
+                    },
+                ),
+                Err(SkipReason::Occluded(OcclusionReason::Window {
+                    layer: expected_layer
+                })),
+                "{label}"
+            );
+            assert_eq!(
+                (parent_calls, in_list_calls, all_calls),
+                (0, 0, 0),
+                "{label}: must not probe parent or indicators"
+            );
+        }
+
+        // Indicator-shaped window whose parent is not `target` (unavailable, unparented,
+        // or attached to a sibling window) must fail closed without lazy indicator lookups.
+        for parent in [None, Some(None), Some(Some(99))] {
+            let mut parent_calls = 0usize;
+            let mut in_list_calls = 0usize;
+            let mut all_calls = 0usize;
+            assert_eq!(
+                check_unoccluded_with(
+                    &target,
+                    &display,
+                    &[pill.clone(), target.clone()],
+                    |_| false,
+                    || panic!("visibleFrame must not be read"),
+                    |_| {
+                        parent_calls += 1;
+                        parent
+                    },
+                    |_| {
+                        in_list_calls += 1;
+                        HashSet::from([11])
+                    },
+                    || {
+                        all_calls += 1;
+                        HashSet::from([11])
+                    },
+                ),
+                Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 })),
+                "parent={parent:?}"
+            );
+            assert_eq!(
+                (parent_calls, in_list_calls, all_calls),
+                (1, 0, 0),
+                "parent={parent:?}: must not look up sharing indicators"
+            );
+        }
+
+        // A real occluder in front of a pill fails closed before inspecting the pill.
+        let front_occluder = win(30, 200, (200.0, 200.0, 100.0, 100.0), 0, true, 1.0);
+        assert_eq!(
+            check_unoccluded_with(
+                &target,
+                &display,
+                &[front_occluder, pill, target.clone()],
+                |_| false,
+                || panic!("visibleFrame must not be read"),
+                |_| panic!("window_parent must not be read after an earlier occluder"),
+                |_| panic!("indicators_in must not be read after an earlier occluder"),
+                || panic!("all_indicators must not be read after an earlier occluder"),
+            ),
+            Err(SkipReason::Occluded(OcclusionReason::Window { layer: 0 }))
+        );
     }
 
     #[test]

@@ -1,0 +1,127 @@
+import Foundation
+import Testing
+
+@testable import lume
+
+struct SettingsFileTests {
+    private final class Folder {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lume-settings-\(UUID().uuidString)")
+        deinit { try? FileManager.default.removeItem(at: url) }
+    }
+
+    private let folder = Folder()
+    private let manager: SettingsManager
+    private var file: URL { folder.url.appendingPathComponent("config.yaml") }
+
+    init() {
+        let home = folder.url
+        manager = SettingsManager(layout: {
+            LumeLayout.resolve(
+                channel: .local, environment: ["LUME_HOME": home.path], userHome: home)
+        })
+    }
+
+    private func settings(apiKey: String, apiUrl: String = "https://example.com") -> LumeSettings {
+        var settings = LumeSettings.defaultSettings
+        settings.registry = RegistryConfig(
+            type: .gcs, ghcr: .defaultConfig, gcs: GCSConfig(apiUrl: apiUrl, apiKey: apiKey))
+        return settings
+    }
+
+    private func mode() throws -> Int {
+        try #require(
+            FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int)
+    }
+
+    @Test("only this user can read the file, also when it was written before")
+    func privateFile() throws {
+        try manager.saveSettings(settings(apiKey: "key"))
+        #expect(try mode() == 0o600)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        _ = manager.getSettings()
+        #expect(try mode() == 0o600)
+        #expect(
+            try FileManager.default.contentsOfDirectory(atPath: folder.url.path) == ["config.yaml"])
+    }
+
+    @Test("every string survives a round trip and cannot add keys",
+          arguments: [
+              "plain", "a\"b", "back\\slash", "a: b # c", "line\nbreak\ncachingEnabled: true",
+              "\tTab", "\u{e9}\u{1F600}", "'single'", "",
+          ])
+    func roundTrip(value: String) throws {
+        var saved = settings(apiKey: value)
+        saved.vmLocations.append(VMLocation(name: "other", path: "/volumes/\(value)"))
+        saved.cacheDirectory = value
+        try manager.saveSettings(saved)
+        let loaded = manager.getSettings()
+        #expect(loaded.registry?.gcs?.apiKey == value)
+        #expect(loaded.cacheDirectory == value)
+        #expect(loaded.vmLocations.last?.path == "/volumes/\(value)")
+        #expect(loaded.vmLocations.count == saved.vmLocations.count)
+        #expect(!loaded.cachingEnabled)
+    }
+
+    @Test("a file with unescaped strings, as Lume used to write them, is still read")
+    func olderFile() throws {
+        try """
+            # Lume Configuration
+            defaultLocationName: "home"
+            cacheDirectory: "/cache\\dir"
+            cachingEnabled: true
+            vmLocations:
+              - name: "home"
+                path: "/vms/a"b"
+            """.write(to: file, atomically: true, encoding: .utf8)
+        let loaded = manager.getSettings()
+        #expect(loaded.cacheDirectory == "/cache\\dir")
+        #expect(loaded.vmLocations.map(\.path) == ["/vms/a\"b"])
+        #expect(loaded.cachingEnabled)
+    }
+
+    @Test("a file that cannot be read is never overwritten, and its text is not repeated")
+    func unreadableFile() throws {
+        let text = "registry: [apiKey: hunter2\n  : :"
+        try text.write(to: file, atomically: true, encoding: .utf8)
+        _ = manager.getSettings()
+        do {
+            try manager.setCachingEnabled(true)
+            Issue.record("Expected the change to be refused")
+        } catch {
+            #expect(error is SettingsError)
+            #expect(!"\(error) \(error.localizedDescription)".contains("hunter2"))
+        }
+        #expect(try String(contentsOf: file, encoding: .utf8) == text)
+    }
+
+    @Test("debug output has no secret")
+    func debugOutput() throws {
+        try manager.saveSettings(settings(apiKey: "hunter2"))
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("# old key: hunter2\n".utf8))
+        try handle.close()
+        let output = manager.debugSettings()
+        #expect(output.contains("https://example.com"))
+        #expect(output.contains("<redacted>"))
+        #expect(!output.contains("hunter2"))
+    }
+
+    @Test("the registry's API key is only sent over HTTPS, or to this Mac")
+    func secureEndpoint() throws {
+        for url in ["https://example.com/v1", "HTTPS://example.com", "http://localhost:8080",
+                    "http://127.0.0.1:1", "http://[::1]:1"] {
+            try GCSConfig(apiUrl: url, apiKey: "k").requireSecureEndpoint()
+        }
+        for url in ["http://example.com", "http://localhost.example.com", "example.com", "",
+                    "https://", "http://localhost@example.com", "ftp://example.com"] {
+            #expect(throws: SettingsError.self, "\(url)") {
+                try GCSConfig(apiUrl: url, apiKey: "k").requireSecureEndpoint()
+            }
+            #expect(throws: SettingsError.self, "\(url)") {
+                try manager.saveSettings(settings(apiKey: "k", apiUrl: url))
+            }
+        }
+    }
+}

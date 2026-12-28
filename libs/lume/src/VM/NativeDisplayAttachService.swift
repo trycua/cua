@@ -22,7 +22,7 @@ private struct NativeDisplayOwner: Codable {
 /// Provides a small, process-local control channel for revealing the native viewer.
 ///
 /// The owning `lume run` process registers SIGUSR1 and writes its PID into the VM
-/// directory. An `attach` process verifies that PID still owns the VM configuration
+/// directory. An `attach` process verifies that PID still owns the VM's run
 /// lock before signaling it. The signal never crosses into an unrelated Lume daemon.
 @MainActor
 enum NativeDisplayAttachService {
@@ -93,7 +93,7 @@ enum NativeDisplayAttachService {
     guard let data = try? Data(contentsOf: fileURL),
       let owner = try? JSONDecoder().decode(NativeDisplayOwner.self, from: data),
       owner.processIdentifier > 0,
-      owner.processIdentifier == lockOwnerPID(for: vmDirectory.configPath.url)
+      owner.processIdentifier == lockOwnerPID(for: vmDirectory.heldRunLock() ?? vmDirectory.configPath)
     else {
       return nil
     }
@@ -104,7 +104,7 @@ enum NativeDisplayAttachService {
     vmDirectory.dir.file(ownerFileName).url
   }
 
-  private nonisolated static func lockOwnerPID(for configURL: URL) -> Int32? {
-    LsofRunLockProbe(timeout: 10).lockOwnerPID(ofFileAt: configURL.path)
+  private nonisolated static func lockOwnerPID(for lock: Path) -> Int32? {
+    LsofRunLockProbe(timeout: 10).lockOwnerPID(ofFileAt: lock.path)
   }
 }

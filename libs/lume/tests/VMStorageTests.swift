@@ -216,8 +216,9 @@ struct VMStorageTests {
     func cloneFailure() throws {
         let home = Home()
         let source = try fixture.makeVM("source", disk: "source")
+        try FileManager.default.removeItem(at: source.nvramPath.url)
         try FileManager.default.createSymbolicLink(
-            at: source.dir.url.appendingPathComponent("extra"),
+            at: source.nvramPath.url,
             withDestinationURL: fixture.outside.appendingPathComponent("disk.img"))
         #expect(throws: HomeError.self) {
             try home.cloneVMDirectory(
@@ -225,7 +226,8 @@ struct VMStorageTests {
         }
         #expect(try fixture.directories() == ["source"])
 
-        try FileManager.default.removeItem(at: source.dir.url.appendingPathComponent("extra"))
+        try FileManager.default.removeItem(at: source.nvramPath.url)
+        try Data("nvram".utf8).write(to: source.nvramPath.url)
         try home.cloneVMDirectory(
             from: "source", to: "copy", sourceLocation: fixture.storage, destLocation: fixture.storage)
         #expect(try fixture.directories() == ["copy", "source"])
@@ -247,9 +249,10 @@ struct VMStorageTests {
     @Test("a clone that cannot get its own identity is removed")
     @MainActor
     func cloneIdentityFailure() throws {
-        try fixture.makeVM("source", disk: "source")
-        let controller = LumeController(home: Home(), vmFactory: UnusableVMFactory())
-        #expect(throws: UnusableVMFactory.Failure.self) {
+        let source = try fixture.makeVM("source", disk: "source")
+        try Data("not json".utf8).write(to: source.configPath.url)
+        let controller = LumeController(home: Home())
+        #expect(throws: VMDirectoryError.self) {
             try controller.clone(
                 name: "source", newName: "copy", sourceLocation: fixture.storage,
                 destLocation: fixture.storage)
@@ -316,7 +319,7 @@ struct VMStorageTests {
     func cancelledPullKeepsForeignVM() async throws {
         let vm = try fixture.directory("vm")
         let task = Task { @MainActor in
-            try await LumeController.removingNewVMDirectoryOnCancel(vm) { _ in
+            try await LumeController.removingNewVMDirectoryOnFailure(vm) { _ in
                 try fixture.makeVM("vm", disk: "foreign")
                 throw CancellationError()
             }

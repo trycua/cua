@@ -340,20 +340,8 @@ impl Vault {
                     let StoredMeta {
                         meta,
                         pending_delivery,
-                    } = self.load_meta(&keys)?;
-                    // Anti-rollback: refuse state older than the external
-                    // monotonic anchor (red-team F5). Fail closed.
-                    if let Some(anchor) = &self.anchor {
-                        let last = anchor.last(&self.header.vault_id)?;
-                        if meta.generation < last {
-                            return Err(Error::Corrupt(format!(
-                                "the Keyvault was rolled back (its generation {} is below the \
-                                 recorded {last}); refusing to load stale state",
-                                meta.generation
-                            )));
-                        }
-                        anchor.record(&self.header.vault_id, meta.generation)?;
-                    }
+                    } = self.load_current_meta(&keys)?;
+                    self.record_generation(meta.generation)?;
                     self.keys = Some(keys);
                     self.meta = Some(meta);
                     if let Err(error) = self.settle_staged_records() {
@@ -367,6 +355,37 @@ impl Vault {
                         return Err(error);
                     }
                     return Ok(());
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Checks that `protector` opens this vault, locked or unlocked, without
+    /// changing anything: a locked vault stays locked, an unlocked one keeps
+    /// its keys.
+    ///
+    /// Unwrapping a record is not enough. `vault.json` is not authenticated,
+    /// so the record could have been planted around some other key. The key it
+    /// yields must be the one in use or, when locked, open the metadata.
+    pub fn verify(&self, protector: &dyn Protector) -> Result<()> {
+        let mut last = Error::WrongCredential;
+        for rec in self
+            .header
+            .protectors
+            .iter()
+            .filter(|r| r.kind == protector.kind())
+        {
+            match protector.unwrap(&self.header.vault_id, rec) {
+                Ok(vmk) => {
+                    return match &self.keys {
+                        Some(keys) if crypto::ct_eq(vmk.expose(), keys.vmk.expose()) => Ok(()),
+                        Some(_) => Err(Error::Corrupt(
+                            "a protector does not hold this vault's key".into(),
+                        )),
+                        None => self.load_current_meta(&Keys::from_vmk(vmk)).map(|_| ()),
+                    };
                 }
                 Err(e) => last = e,
             }
@@ -393,6 +412,23 @@ impl Vault {
         let plain = crypto::open(&keys.meta, &meta_aad(&self.header.vault_id), &sealed)
             .map_err(|_| Error::Corrupt("meta.sealed does not authenticate".into()))?;
         serde_json::from_slice(&plain).map_err(|e| Error::Corrupt(format!("meta: {e}")))
+    }
+
+    /// [`Self::load_meta`], refusing state older than the external monotonic
+    /// anchor (red-team F5). Fails closed.
+    fn load_current_meta(&self, keys: &Keys) -> Result<StoredMeta<Meta, Vec<AuditEntry>>> {
+        let stored = self.load_meta(keys)?;
+        if let Some(anchor) = &self.anchor {
+            let last = anchor.last(&self.header.vault_id)?;
+            if stored.meta.generation < last {
+                return Err(Error::Corrupt(format!(
+                    "the Keyvault was rolled back (its generation {} is below the \
+                     recorded {last}); refusing to load stale state",
+                    stored.meta.generation
+                )));
+            }
+        }
+        Ok(stored)
     }
 
     fn save_meta(&mut self) -> Result<()> {
@@ -1449,6 +1485,30 @@ mod tests {
     }
 
     #[test]
+    fn verify_refuses_a_planted_protector() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let rk = RecoveryKey::generate().unwrap();
+        drop(Vault::create(&dir, &[&RecoveryProtector(rk.clone())]).unwrap());
+
+        // Someone who can write vault.json adds a passphrase of their own,
+        // around a key of their own.
+        let path = dir.join("vault.json");
+        let mut header: Header = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let planted = pp()
+            .enroll(&header.vault_id, &SecretKey::generate().unwrap())
+            .unwrap();
+        header.protectors.push(planted);
+        std::fs::write(&path, serde_json::to_vec(&header).unwrap()).unwrap();
+
+        let mut v = Vault::open(&dir).unwrap();
+        assert!(matches!(v.verify(&pp()), Err(Error::Corrupt(_))));
+        v.unlock(&RecoveryProtector(rk)).unwrap();
+        assert!(matches!(v.verify(&pp()), Err(Error::Corrupt(_))));
+        assert!(v.is_unlocked());
+    }
+
+    #[test]
     fn swapped_or_rolled_back_items_are_refused() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("kv");
@@ -1741,6 +1801,7 @@ mod tests {
             .unwrap()
             .with_anchor(Box::new(FileGenerationAnchor::new(&anchor_path)))
             .unwrap();
+        assert!(matches!(rolled.verify(&pp()), Err(Error::Corrupt(_))));
         let err = rolled.unlock(&pp());
         assert!(
             matches!(err, Err(Error::Corrupt(_))),

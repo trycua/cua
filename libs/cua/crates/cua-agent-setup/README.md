@@ -22,8 +22,11 @@ server (`cua mcp`) in their MCP configs. Used by `cua agents ...`,
   back to exactly the expected document; other layouts are edited only when
   the file has no comments to lose). Other servers are never touched. A
   malformed file is reported and left as is. The first write to each file
-  takes `<file>.cua-backup-<time>`; writes are atomic, keep the file mode
-  (new files are 0600) and go through symlinks.
+  takes `<file>.cua-backup-<time>` (0600), kept across later writes and taken
+  again if it is no longer there; writes are atomic, keep the file mode
+  (new files are 0600) and go through symlinks. Removing cua's last entry from
+  a file leaves the backup on disk but stops tracking it, so the next setup
+  backs up the file as it is then.
 - **State**: `~/.cua/agent-setup.json` (or `$CUA_HOME`) records each entry and
   skill folder cua wrote. `remove` deletes only entries that still hold the
   value cua wrote (restoring a pre-existing non-cua entry of the same name)

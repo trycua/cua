@@ -264,6 +264,10 @@ spacesd credential (bearer, ticket or signed URL).
   `email_verified`. Stop sharing cuts every client at once.
 - **A stolen account session is not enough.** Listing or reaching machines
   also needs an enrolled device's session (`CUA_RELAY_DEVICE_ENROLLMENT=on`).
+- **A signed file link ends with its signer's access.** The machine names
+  the account in the link and signs that. The relay refuses the link once
+  the account was removed or lowered, or its device revoked, whoever
+  presents it, and refuses one of an account it never let in there.
 - **No URL logging.** Logs name machines, accounts and devices, never
   request paths or query strings (where tickets and signed URLs live).
   Machine `Set-Cookie` headers are dropped. Token comparisons are constant

@@ -1127,6 +1127,37 @@ impl Relay {
         crate::grants::ticket_allowed(ticket, Some(&s), mark, now)
     }
 
+    /// Whether a file link signed for `link`'s account may still be used:
+    /// [`Self::ticket_allowed`], and the relay must know the account on this
+    /// machine. One it never let in (it may have come over the mesh) has no
+    /// revoke mark to find, so only a role it has by its id alone counts.
+    fn link_allowed(
+        &self,
+        id: &str,
+        record: &crate::directory::MachineRecord,
+        link: &crate::grants::TicketInfo,
+    ) -> bool {
+        if !self.ticket_allowed(id, record, link) {
+            return false;
+        }
+        if link.user.is_empty() || self.grants.lookup(id, &link.user).0.is_some() {
+            return true;
+        }
+        let who = Identity {
+            user: link.user.clone(),
+            account: link.user.clone(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        };
+        self.machine_role(record, &who)
+            .is_some_and(|(role, _)| role != crate::directory::Role::Viewer)
+    }
+
     /// The public base URL for a request (config, else `Host`).
     pub(crate) fn public_url(&self, headers: &HeaderMap) -> String {
         if let Some(url) = &self.config.public_url {
@@ -3246,6 +3277,30 @@ async fn authorize_account_client(
     let mut ticket_phone = false;
     let mut gate = None;
     let mut ticket_user = None;
+    // A signed file link names the account it was signed for: refused when
+    // that account's access changed since, whoever presents it.
+    let link = match crate::grants::parse_link(forwarded) {
+        Ok(link) => link,
+        Err(why) => {
+            return Err(refuse(
+                headers,
+                StatusCode::BAD_REQUEST,
+                GrpcCode::InvalidArgument,
+                why,
+            ))
+        }
+    };
+    if let Some(link) = &link {
+        if !relay.link_allowed(id, &record, link) {
+            auth_log::rejected(headers, Route::Proxy, Reason::TicketRevoked, None);
+            return Err(refuse(
+                headers,
+                StatusCode::FORBIDDEN,
+                GrpcCode::PermissionDenied,
+                crate::grants::LINK_REVOKED,
+            ));
+        }
+    }
     let assertion = match &identity {
         Some(who) => {
             use crate::org_access::{OrgDecision, TeamsSource};
@@ -3506,7 +3561,7 @@ async fn authorize_account_client(
         ) || (relay.config.push.is_none() && viewer_page(request.method(), forwarded)) =>
         {
             let tickets = crate::grants::tickets_in(request.uri(), headers);
-            if tickets.len() > 1 {
+            if tickets.len() + usize::from(link.is_some()) > 1 {
                 return Err(refuse(
                     headers,
                     StatusCode::BAD_REQUEST,
@@ -3537,6 +3592,10 @@ async fn authorize_account_client(
                 if !ticket.user.is_empty() {
                     ticket_user = Some(ticket.user);
                 }
+            }
+            // A transfer over a link is its account's: a revoke cuts it.
+            if let Some(link) = link.filter(|l| !l.user.is_empty()) {
+                ticket_user = Some(link.user);
             }
             None
         }

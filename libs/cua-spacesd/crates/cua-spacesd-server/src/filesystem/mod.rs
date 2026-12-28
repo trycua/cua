@@ -1312,20 +1312,22 @@ impl FilesystemService for FilesystemServiceImpl {
         &self,
         request: Request<CreateSignedUrlRequest>,
     ) -> Result<Response<CreateSignedUrlResponse>, Status> {
-        let viewer = crate::auth::caller(&request).viewer;
-        let body = request.into_inner();
-        if !body.run_as.is_empty() && viewer.is_some() {
+        let caller = crate::auth::caller(&request);
+        // A URL signed for an account is bound to it, so it ends with the
+        // account's access. Only the root token signs one bound to no one.
+        if caller.viewer.is_some() || (caller.asserted && caller.account.is_none()) {
             return Err(StatusBuilder::new(
                 Code::PermissionDenied,
                 ErrorReason::PermissionDenied,
-                "viewer ticket: run_as is not allowed",
+                "only the Space's owner or an account that may edit it can sign file URLs",
             )
             .build());
         }
+        let body = request.into_inner();
         // The user must exist and be reachable now: a URL for a user the
         // agent cannot act as would only fail later, at the holder.
         let path = if body.run_as.is_empty() {
-            self.resolve_as(viewer.as_deref(), &body.path)?
+            self.resolve(&body.path)?
         } else {
             let user = self.state.runas.check(&body.run_as)?;
             self.state.resolver.resolve_for(&user, &body.path)?
@@ -1346,10 +1348,13 @@ impl FilesystemService for FilesystemServiceImpl {
             method,
             &path.display().to_string(),
             SystemTime::now() + ttl,
-            &body.content_type,
-            &body.download_name,
-            &body.run_as,
-            body.create_parents,
+            crate::http::files::Extras {
+                content_type: body.content_type,
+                download_name: body.download_name,
+                run_as: body.run_as,
+                create_parents: body.create_parents,
+            },
+            caller.account.as_ref(),
         )
         .map_err(crate::error::invalid)?;
         Ok(Response::new(CreateSignedUrlResponse {

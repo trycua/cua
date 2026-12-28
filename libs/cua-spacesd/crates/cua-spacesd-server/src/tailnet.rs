@@ -199,7 +199,39 @@ impl TailnetAuth {
     }
 }
 
+/// What the tailnet user `login` may do under `policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoginRole {
+    Owner,
+    Editor,
+    Viewer,
+}
+
+/// `None`: this computer is not shared with `login`.
+fn login_role(policy: &HostPolicy, login: &str) -> Option<LoginRole> {
+    let is = |a: &str| a.eq_ignore_ascii_case(login);
+    if !policy.sharing {
+        None
+    } else if policy.owner_email.as_deref().is_some_and(is)
+        || policy.owner.as_deref().is_some_and(is)
+    {
+        Some(LoginRole::Owner)
+    } else if policy.viewers.iter().any(|a| is(a)) {
+        Some(LoginRole::Viewer)
+    } else if policy.allow.iter().any(|a| is(a)) {
+        Some(LoginRole::Editor)
+    } else {
+        None
+    }
+}
+
 impl ExternalAuthenticator for TailnetAuth {
+    fn link_still_allowed(&self, caller: &RelayCaller) -> Result<bool, String> {
+        let policy = self.policy()?;
+        let role = login_role(&policy, &caller.account);
+        Ok(policy.share_desktop && matches!(role, Some(LoginRole::Owner | LoginRole::Editor)))
+    }
+
     fn share_gateway(&self) -> Result<Option<std::path::PathBuf>, String> {
         let policy = self.policy()?;
         if !policy.sharing {
@@ -223,19 +255,9 @@ impl ExternalAuthenticator for TailnetAuth {
                 return None;
             }
         };
-        if !policy.sharing {
-            return None;
-        }
         let login = who.login.as_str();
-        let is = |a: &str| a.eq_ignore_ascii_case(login);
-        let owner = policy.owner_email.as_deref().is_some_and(is)
-            || policy.owner.as_deref().is_some_and(is);
-        let viewer = !owner && policy.viewers.iter().any(|a| is(a));
-        let allowed = owner || viewer || policy.allow.iter().any(|a| is(a));
-        if !allowed {
-            // Not shared with this user: the env token (if any) decides.
-            return None;
-        }
+        // Not shared with this user: the env token (if any) decides.
+        let role = login_role(&policy, login)?;
         let principal = Principal {
             id: format!("tailnet:{}", login.to_ascii_lowercase()),
             display_name: if who.name.is_empty() {
@@ -248,13 +270,20 @@ impl ExternalAuthenticator for TailnetAuth {
         };
         Some(Ok(ExternalGrant {
             principal,
-            view_only: viewer,
+            view_only: role == LoginRole::Viewer,
             host_only: !policy.share_desktop,
             account: Some(RelayCaller {
                 account: login.to_owned(),
                 email: login.contains('@').then(|| login.to_owned()),
                 name: (!who.name.is_empty()).then(|| who.name.clone()),
-                role: if owner { "owner" } else { "shared" }.into(),
+                user: String::new(),
+                role: if role == LoginRole::Owner {
+                    "owner"
+                } else {
+                    "shared"
+                }
+                .into(),
+                relay_role: String::new(),
                 // The tailnet vouched for this caller just now (no relay
                 // assertion to date it by).
                 issued_at: std::time::SystemTime::now()

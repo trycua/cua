@@ -993,10 +993,10 @@ pub(crate) fn find_new_explorer_windows(
 #[cfg(test)]
 mod exact_window_tests {
     use super::{
-        exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
-        owner_chain_reaches_target, post_action_foreground_allowed, select_new_explorer_windows,
-        target_dismissed, window_is_on_screen, PidWindowLookup, PostActionForegroundRelation,
-        WindowInfo,
+        exact_window_from_probe, is_menu_of, is_win32_menu_class, lookup_window_for_pid_with,
+        merge_top_level_windows, owner_chain_reaches_target, post_action_foreground_allowed,
+        select_new_explorer_windows, target_dismissed, window_is_on_screen, PidWindowLookup,
+        PostActionForegroundRelation, WindowInfo,
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};

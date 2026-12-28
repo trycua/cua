@@ -1154,7 +1154,7 @@ mod cursor_clip_tests {
 
 #[cfg(test)]
 mod posted_click_tests {
-    use super::{post_click_on, posted_press_message};
+    use super::{click_point_allowed, post_click_on, posted_press_message};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::thread::JoinHandle;

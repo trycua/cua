@@ -14,10 +14,11 @@
 // would only take turns with it. Its executable then goes in
 // `CUA_DAEMON_KEEP`, so `cua daemon start` and the SDK keep and use that
 // daemon when it comes back, and the app says so (`yieldNotice`).
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, readlinkSync, realpathSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { words } from "./errors";
 import { daemonLacksDockerGroup } from "./linux-runtime";
 import { sleep } from "./time";
 
@@ -264,18 +265,25 @@ export class DaemonSupervisor {
 
   private run(args: string[], timeoutMs: number): Promise<string | null> {
     return new Promise((resolve) => {
-      const child = spawn(this.cua, args, {
-        env: {
-          ...this.env,
-          CUA_DAEMON_STARTED_BY: "app",
-          // The daemon never waits on a keychain prompt nobody may see; the app asks itself.
-          [KEYCHAIN_NONINTERACTIVE_ENV]: "1",
-        },
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-        // The daemon outlives this command, and this app.
-        detached: this.platform !== "win32",
-      });
+      let child: ChildProcess;
+      try {
+        child = spawn(this.cua, args, {
+          env: {
+            ...this.env,
+            CUA_DAEMON_STARTED_BY: "app",
+            // The daemon never waits on a keychain prompt nobody may see; the app asks itself.
+            [KEYCHAIN_NONINTERACTIVE_ENV]: "1",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true,
+          // The daemon outlives this command, and this app.
+          detached: this.platform !== "win32",
+        });
+      } catch (error) {
+        // Some failures to start are thrown, not sent as `error` (a blocked or damaged executable on Windows).
+        resolve(`could not run ${this.cua}: ${words(error)}`);
+        return;
+      }
       let output = "";
       child.stdout?.on("data", (d: Buffer) => (output += d.toString()));
       child.stderr?.on("data", (d: Buffer) => (output += d.toString()));
@@ -338,38 +346,45 @@ export class DaemonSupervisor {
       let failures = 0;
       let reported = false;
       while (!cancelled) {
-        const pid = failures === 0 ? await pidNow() : null;
-        await wait(failures === 0 ? intervalMs : backoffMs(failures), pid);
-        if (cancelled) return;
-        if (await o.isUp()) {
-          if (reported) o.report(null);
-          failures = 0;
-          reported = false;
-          continue;
-        }
-        let error = o.start ? await o.start() : await this.start();
-        // `cua daemon start` succeeds when a daemon already runs, and keeps
-        // another app's of the same or a newer version. When that is the
-        // daemon this connection already uses, connecting again would only
-        // find it again, every interval: it is a daemon that does not answer.
-        if (error === null && o.accepted) {
-          const running = daemonPids(this.cuaHome).at(-1);
-          if (running !== undefined && running === (await o.accepted()) && !(await this.isOwn(running))) {
-            error = `the running cua daemon (pid ${running}) is another app's, which this app uses, and it does not answer`;
-          }
-        }
-        if (error === null) {
-          // Running now: connect again, which supervises the new connection.
-          if (o.restarted) {
-            await o.restarted();
-            if (cancelled) return;
-          }
+        let error: string | null = null;
+        try {
+          const pid = failures === 0 ? await pidNow() : null;
+          await wait(failures === 0 ? intervalMs : backoffMs(failures), pid);
+          if (cancelled) return;
           if (await o.isUp()) {
             if (reported) o.report(null);
             failures = 0;
             reported = false;
             continue;
           }
+          error = o.start ? await o.start() : await this.start();
+          // `cua daemon start` succeeds when a daemon already runs, and keeps
+          // another app's of the same or a newer version. When that is the
+          // daemon this connection already uses, connecting again would only
+          // find it again, every interval: it is a daemon that does not answer.
+          if (error === null && o.accepted) {
+            const running = daemonPids(this.cuaHome).at(-1);
+            if (running !== undefined && running === (await o.accepted()) && !(await this.isOwn(running))) {
+              error = `the running cua daemon (pid ${running}) is another app's, which this app uses, and it does not answer`;
+            }
+          }
+          if (error === null) {
+            // Running now: connect again, which supervises the new connection.
+            if (o.restarted) {
+              await o.restarted();
+              if (cancelled) return;
+            }
+            if (await o.isUp()) {
+              if (reported) o.report(null);
+              failures = 0;
+              reported = false;
+              continue;
+            }
+          }
+        } catch (e) {
+          // A try that threw is one more failure: the loop is the only thing that brings the daemon back.
+          error = words(e);
+          if (cancelled) return;
         }
         failures += 1;
         log(`the cua daemon is not answering (try ${failures}): ${error ?? "no answer"}`);

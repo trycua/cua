@@ -432,34 +432,44 @@ export function useAgentDm(chat: AgentChat | null, only: string | null): AgentDm
     setPending(targets.length);
     if (!data || !targets.length) return;
     let alive = true;
-    let ok = 0;
-    let settled = 0;
+    /** Whether each Space's first page was read, once it answered. */
+    const answered = new Map<string, boolean>();
     // The first page of each Space shows as it comes: one Space's slow answer never holds the others'.
-    const settle = (good: boolean) => {
-      settled++;
-      if (good) ok++;
-      setPending(targets.length - settled);
-      setStatus(ok > 0 ? "ready" : settled === targets.length ? "error" : "loading");
+    const settle = (id: string, good: boolean) => {
+      answered.set(id, good);
+      const read = [...answered.values()].filter(Boolean).length;
+      setPending(targets.length - answered.size);
+      setStatus(read > 0 ? "ready" : answered.size === targets.length ? "error" : "loading");
+      if (read === targets.length) setError(null);
     };
     for (const t of targets) {
       void (async () => {
         let cursor = 0;
-        try {
-          const first = await data.call("thread.read", { spaceId: t.spaceId, with: t.handle, limit: DM_FIRST_PAGE, markRead: visible() });
-          if (!alive) return;
-          cursor = first.cursor;
-          merge(t.spaceId, first.entries);
-          setMe((m) => m ?? first.me);
-          setMore((m) => ({ ...m, [t.spaceId]: first.hasMoreBefore }));
-          setReadSeq((r) => ({ ...r, [t.spaceId]: first.readSeq ?? readSeqFrom(first.entries, first.unread, first.me) }));
-          settle(true);
-        } catch (e) {
-          if (!alive) return;
-          setError(e instanceof Error ? e.message : String(e));
-          settle(false);
-          return;
-        }
         let backoff = 1_000;
+        let read = false;
+        while (!read) {
+          try {
+            const first = await data.call("thread.read", { spaceId: t.spaceId, with: t.handle, limit: DM_FIRST_PAGE, markRead: visible() });
+            if (!alive) return;
+            cursor = first.cursor;
+            merge(t.spaceId, first.entries);
+            setMe((m) => m ?? first.me);
+            setMore((m) => ({ ...m, [t.spaceId]: first.hasMoreBefore }));
+            setReadSeq((r) => ({ ...r, [t.spaceId]: first.readSeq ?? readSeqFrom(first.entries, first.unread, first.me) }));
+            settle(t.spaceId, true);
+            read = true;
+          } catch (e) {
+            if (!alive) return;
+            setError(e instanceof Error ? e.message : String(e));
+            settle(t.spaceId, false);
+            // A daemon without the thread never answers this; anything else (a Space waking up, a dropped connection) can.
+            if (isMissingThreadTool(e)) return;
+            await sleep(backoff);
+            if (!alive) return;
+            backoff = Math.min(30_000, backoff * 2);
+          }
+        }
+        backoff = 1_000;
         while (alive) {
           try {
             const page = await data.call("thread.read", {

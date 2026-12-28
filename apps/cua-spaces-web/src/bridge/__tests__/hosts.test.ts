@@ -1162,6 +1162,39 @@ describe("webkit adapter", () => {
     }
   });
 
+  it.each([
+    ["keyvault.unlock", {}, "keyvault.unlockVault"],
+    ["keyvault.setUnattended", { itemIds: ["kv-1"], unattended: true }, "keyvault.unlock"],
+    ["keyvault.setDisabled", { disabled: true }, "keyvault.setDisabled"],
+    ["keyvault.approve", { requestId: "r1" }, "keyvault.approve"],
+    ["keyvault.setup", {}, "keyvault.setup"],
+    ["keyvault.showItems", {}, "keyvault.showItems"],
+    ["keyvault.delete", { itemIds: ["kv-1"] }, "keyvault.delete"],
+    ["agents.signIn", { agent: "codex" }, "agents.signIn"],
+    ["agents.signInWait", { id: "codex-1" }, "agents.signInWait"],
+    ["teleport.sites", { providerId: "chrome" }, "teleport.sites"],
+    ["windows.chooseIso", { image: "windows:11" }, "windows.chooseIso"],
+    ["host.joinWithCode", { code: "K7QM-4XPB-2RHD" }, "host.joinWithCode"],
+    ["machines.checkHealth", {}, "machines.checkHealth"],
+  ] as const)("waits for the person (or the host's own limit) in %s, past the call timeout", async (op, args, method) => {
+    vi.useFakeTimers();
+    try {
+      let answer!: (a: Answer) => void;
+      const { win } = webkitHost((req) => (req.method === method ? new Promise<Answer>((r) => (answer = r)) : ok(null)));
+      const call = createWebkitAdapter(win, { timeoutMs: 1_000 }).call(op as never, args as never) as Promise<unknown>;
+      const settled = call.then(
+        () => "answered",
+        (e: unknown) => (e as Error).message,
+      );
+      await vi.advanceTimersByTimeAsync(120_000);
+      // The host's own words arrive, not "the app did not answer".
+      answer({ ok: false, error: { code: "cancelled", message: "Cancelled there" } });
+      expect(await settled).toBe("Cancelled there");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("waits as long as a teleport run takes, past the call timeout", async () => {
     vi.useFakeTimers();
     try {

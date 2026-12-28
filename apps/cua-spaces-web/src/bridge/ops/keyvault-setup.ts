@@ -60,7 +60,7 @@ export function setupResultFromWire(raw: unknown): KeyvaultSetupResult {
 
 type Handlers = { [K in KeyvaultSetupOp]: (args: OpArgs<K>) => Promise<OpResult<K>> };
 type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-type Request = <T>(method: "keyvault.setup", args?: Record<string, unknown>) => Promise<T>;
+type Request = <T>(method: "keyvault.setup", args?: Record<string, unknown>, wait?: number | null) => Promise<T>;
 
 /** Tauri: `keyvault_setup` answers the recovery key (or null). */
 export function tauriKeyvaultSetupOps(invoke: Invoke): Handlers {
@@ -77,7 +77,7 @@ export function webkitKeyvaultSetupOps(request: Request, nativeOnly: () => Error
   return {
     "keyvault.setup": async ({ passphrase }) => {
       if (passphrase) throw nativeOnly();
-      return setupResultFromWire(await request<unknown>("keyvault.setup"));
+      return setupResultFromWire(await request<unknown>("keyvault.setup", {}, null));
     },
   };
 }

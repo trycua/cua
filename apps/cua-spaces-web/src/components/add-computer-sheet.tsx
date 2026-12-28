@@ -163,7 +163,14 @@ export function AddComputerSheet({
   const chosenTeam = chosen ? choices.all.find((c) => c.id === chosen) : undefined;
 
   const canCode = signedIn && listed !== undefined && !notice;
-  const pairing = usePairingCode({ open, enabled: canCode, pollMs, team: chosen, onUsed: () => void refresh().catch(() => {}) });
+  const pairing = usePairingCode({
+    open,
+    enabled: canCode,
+    account: signedIn ? (session?.identity ?? null) : null,
+    pollMs,
+    team: chosen,
+    onUsed: () => void refresh().catch(() => {}),
+  });
   const noCode = !signedIn || Boolean(notice) || pairing.phase === "error";
 
   // Any new computer on the account ends the wait, however it was added

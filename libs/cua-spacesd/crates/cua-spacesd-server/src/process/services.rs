@@ -12,9 +12,16 @@
 //! `start_on_boot` is false or a caller stopped them. Output goes to
 //! `<data_dir>/services/<name>.log`, rotated at `log_max_bytes` with one
 //! older file (`<name>.log.1`) kept.
+//!
+//! Definitions hold environment variables and logs hold output, either of
+//! which may contain secrets: the folder is `0700` and its files `0600`.
+//! Put, control and delete run one at a time per service, so a service never
+//! has two supervisors.
 
-use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::{File, OpenOptions};
+use std::future::Future;
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -24,7 +31,7 @@ use cua_proto::env::v1::{
     ServiceState, ServiceStatus, Signal, StartProcessRequest,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
@@ -49,6 +56,8 @@ const DEFAULT_TAIL: u64 = 64 * 1024;
 const MAX_TAIL: u64 = 4 * 1024 * 1024;
 /// How long a stopped process gets after SIGTERM before SIGKILL.
 const STOP_GRACE: Duration = Duration::from_secs(10);
+/// How long to wait for the end after SIGKILL.
+const KILL_GRACE: Duration = Duration::from_secs(5);
 /// Most services one guest keeps.
 pub const MAX_SERVICES: usize = 64;
 
@@ -67,8 +76,28 @@ struct Unit {
     spec: ServiceSpec,
     state: Mutex<Live>,
     stop: CancellationToken,
-    /// Woken when a run ends or the unit is told to stop.
-    changed: Notify,
+    /// The task that keeps it running. None: never started.
+    supervisor: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Unit {
+    fn new(spec: ServiceSpec) -> Arc<Self> {
+        Arc::new(Self {
+            spec,
+            state: Mutex::new(Live::default()),
+            stop: CancellationToken::new(),
+            supervisor: Mutex::new(None),
+        })
+    }
+
+    /// Whether no supervisor can start another run or write to the log.
+    fn supervisor_done(&self) -> bool {
+        self.supervisor
+            .lock()
+            .expect("supervisor")
+            .as_ref()
+            .is_none_or(|t| t.is_finished())
+    }
 }
 
 #[derive(Clone)]
@@ -101,6 +130,64 @@ pub struct ServiceManager {
     processes: Arc<ProcessManager>,
     dir: PathBuf,
     units: Mutex<BTreeMap<String, Arc<Unit>>>,
+    /// One lock per service name with an operation running or waiting.
+    locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// The right to change one service. Dropping the last one for a name also
+/// drops the name's lock from the map.
+struct NameLease {
+    manager: Arc<ServiceManager>,
+    name: String,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl NameLease {
+    async fn acquire(manager: Arc<ServiceManager>, name: &str) -> Self {
+        let lock = manager
+            .locks
+            .lock()
+            .expect("locks")
+            .entry(name.to_owned())
+            .or_default()
+            .clone();
+        // Built before the wait, so a cancelled waiter cleans up too.
+        let mut lease = Self {
+            manager,
+            name: name.to_owned(),
+            lock: Some(lock.clone()),
+            guard: None,
+        };
+        lease.guard = Some(lock.lock_owned().await);
+        lease
+    }
+}
+
+impl Drop for NameLease {
+    fn drop(&mut self) {
+        self.guard = None;
+        let mut locks = self.manager.locks.lock().expect("locks");
+        self.lock = None;
+        // Everyone else takes their first clone under `locks`, so a count of
+        // one means only the map still holds it.
+        if locks
+            .get(&self.name)
+            .is_some_and(|l| Arc::strong_count(l) == 1)
+        {
+            locks.remove(&self.name);
+        }
+    }
+}
+
+/// Runs a service change to its end even when the caller goes away: a
+/// dropped request must not leave a service half stopped.
+async fn complete<T: Send + 'static>(
+    op: impl Future<Output = Result<T, Status>> + Send + 'static,
+) -> Result<T, Status> {
+    tokio::spawn(op)
+        .await
+        .unwrap_or_else(|e| Err(crate::error::internal(format!("service change: {e}"))))
 }
 
 /// Checks a service name.
@@ -128,6 +215,101 @@ fn invalid(m: impl Into<String>) -> Status {
     crate::error::invalid(m.into())
 }
 
+/// Takes away every permission of `file` beyond `mode`.
+#[cfg(unix)]
+fn tighten(file: &File, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    if file.metadata()?.permissions().mode() & 0o777 & !mode != 0 {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn tighten(_file: &File, _mode: u32) -> io::Result<()> {
+    Ok(())
+}
+
+/// Makes an existing folder private to this user. Refuses a symlink.
+#[cfg(unix)]
+fn tighten_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    tighten(&dir, 0o700)
+}
+
+#[cfg(not(unix))]
+fn tighten_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Creates `dir` private to this user, or tightens it when it exists.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[allow(unused_mut)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    match builder.create(dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    tighten_dir(dir)
+}
+
+/// Opens a regular file (`0600` when this creates it). Refuses a symlink,
+/// and never blocks on a FIFO.
+fn open_private(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+fn read_private(path: &Path) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    open_private(OpenOptions::new().read(true), path)?.read_to_end(&mut data)?;
+    Ok(data)
+}
+
+/// Replaces `path` with a `0600` file holding `bytes`, durably: a crash
+/// leaves the old file or the new one.
+fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let written = open_private(OpenOptions::new().write(true).create_new(true), &tmp)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return written;
+    }
+    // The new file is already in place, so this cannot fail the write.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Err(e) = File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::warn!(path = %dir.display(), "sync services dir: {e}");
+        }
+    }
+    Ok(())
+}
+
 fn not_found(name: &str) -> Status {
     crate::error::status(
         tonic::Code::NotFound,
@@ -145,6 +327,7 @@ impl ServiceManager {
             processes,
             dir,
             units: Mutex::new(BTreeMap::new()),
+            locks: Mutex::new(BTreeMap::new()),
         });
         for (spec, stopped) in manager.load() {
             let on_boot = spec.start_on_boot.unwrap_or(true);
@@ -158,17 +341,46 @@ impl ServiceManager {
         manager
     }
 
+    /// Reads the saved services. Tightens the folder and its files first:
+    /// earlier versions wrote them readable by every user.
     fn load(&self) -> Vec<(ServiceSpec, bool)> {
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => {
+                tracing::error!(path = %self.dir.display(), "services dir is not a directory; no service is loaded");
+                return Vec::new();
+            }
+            Err(_) => return Vec::new(),
+        }
+        if let Err(e) = tighten_dir(&self.dir) {
+            tracing::warn!(path = %self.dir.display(), "could not make the services dir private: {e}");
+        }
         let Ok(read) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
         };
         let mut out = Vec::new();
         for e in read.flatten() {
             let p = e.path();
-            if p.extension().and_then(|x| x.to_str()) != Some("json") {
+            let file_name = e.file_name();
+            let file_name = file_name.to_string_lossy();
+            if file_name.ends_with(".json.tmp") {
+                // Left by a crash during a save.
+                let _ = std::fs::remove_file(&p);
                 continue;
             }
-            let Some(record) = std::fs::read(&p)
+            let is_record = file_name.ends_with(".json");
+            if !is_record && !file_name.ends_with(".log") && !file_name.ends_with(".log.1") {
+                continue;
+            }
+            if let Err(e) =
+                open_private(OpenOptions::new().read(true), &p).and_then(|f| tighten(&f, 0o600))
+            {
+                tracing::warn!(path = %p.display(), "could not make a service file private: {e}");
+            }
+            if !is_record {
+                continue;
+            }
+            let Some(record) = read_private(&p)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<Record>(&b).ok())
             else {
@@ -188,17 +400,14 @@ impl ServiceManager {
     }
 
     fn save(&self, spec: &ServiceSpec, stopped: bool) -> Result<(), Status> {
-        std::fs::create_dir_all(&self.dir)
-            .map_err(|e| crate::error::internal(format!("services dir: {e}")))?;
+        let failed = |e: io::Error| crate::error::internal(format!("save service: {e}"));
+        private_dir(&self.dir).map_err(failed)?;
         let record = Record {
             spec: b64(&prost::Message::encode_to_vec(spec)),
             stopped,
         };
-        let path = self.dir.join(format!("{}.json", spec.name));
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(&record).unwrap_or_default())
-            .and_then(|()| std::fs::rename(&tmp, &path))
-            .map_err(|e| crate::error::internal(format!("save service: {e}")))
+        let bytes = serde_json::to_vec(&record).map_err(|e| failed(e.into()))?;
+        write_private(&self.dir.join(format!("{}.json", spec.name)), &bytes).map_err(failed)
     }
 
     fn log_path(&self, name: &str) -> PathBuf {
@@ -206,16 +415,9 @@ impl ServiceManager {
     }
 
     fn insert(&self, spec: ServiceSpec) -> Arc<Unit> {
-        let unit = Arc::new(Unit {
-            spec: spec.clone(),
-            state: Mutex::new(Live::default()),
-            stop: CancellationToken::new(),
-            changed: Notify::new(),
-        });
-        self.units
-            .lock()
-            .expect("units")
-            .insert(spec.name.clone(), unit.clone());
+        let name = spec.name.clone();
+        let unit = Unit::new(spec);
+        self.units.lock().expect("units").insert(name, unit.clone());
         unit
     }
 
@@ -272,6 +474,9 @@ impl ServiceManager {
             {
                 return Err(invalid("probe http must be an http(s):// URL"));
             }
+            if !p.http.is_empty() {
+                reqwest::Url::parse(&p.http).map_err(|e| invalid(format!("probe http: {e}")))?;
+            }
         }
         Ok(())
     }
@@ -279,32 +484,61 @@ impl ServiceManager {
     /// `PutService`.
     pub async fn put(self: &Arc<Self>, spec: ServiceSpec) -> Result<ServiceStatus, Status> {
         Self::check(&spec)?;
+        let manager = self.clone();
+        complete(async move {
+            let _lease = NameLease::acquire(manager.clone(), &spec.name).await;
+            manager.put_leased(spec).await
+        })
+        .await
+    }
+
+    async fn put_leased(self: Arc<Self>, spec: ServiceSpec) -> Result<ServiceStatus, Status> {
         let replaced = self.units.lock().expect("units").get(&spec.name).cloned();
-        if replaced.is_none() && self.units.lock().expect("units").len() >= MAX_SERVICES {
-            return Err(crate::error::status(
-                tonic::Code::ResourceExhausted,
-                cua_proto::env::v1::ErrorReason::Unspecified,
-                format!("at most {MAX_SERVICES} services"),
-            ));
-        }
-        if let Some(old) = replaced {
+        let unit = if let Some(old) = replaced {
+            // Saved first: when that fails, the old service keeps running.
+            self.save(&spec, false)?;
             self.halt(&old).await;
-        }
-        self.save(&spec, false)?;
-        let unit = self.insert(spec);
+            self.insert(spec)
+        } else {
+            let unit = Unit::new(spec);
+            let name = &unit.spec.name;
+            {
+                // Checked and taken in one step, so concurrent puts of new
+                // names cannot pass the limit together.
+                let mut units = self.units.lock().expect("units");
+                if units.len() >= MAX_SERVICES {
+                    return Err(crate::error::status(
+                        tonic::Code::ResourceExhausted,
+                        cua_proto::env::v1::ErrorReason::Unspecified,
+                        format!("at most {MAX_SERVICES} services"),
+                    ));
+                }
+                units.insert(name.clone(), unit.clone());
+            }
+            if let Err(e) = self.save(&unit.spec, false) {
+                self.units.lock().expect("units").remove(name);
+                return Err(e);
+            }
+            unit
+        };
         self.spawn_supervisor(unit.clone());
         Ok(self.status_of(&unit))
     }
 
     /// `DeleteService`.
-    pub async fn delete(&self, name: &str) -> Result<(), Status> {
-        let unit = self.unit(name)?;
-        self.halt(&unit).await;
-        self.units.lock().expect("units").remove(name);
-        let _ = std::fs::remove_file(self.dir.join(format!("{name}.json")));
-        let _ = std::fs::remove_file(self.log_path(name));
-        let _ = std::fs::remove_file(self.dir.join(format!("{name}.log.1")));
-        Ok(())
+    pub async fn delete(self: &Arc<Self>, name: &str) -> Result<(), Status> {
+        let (manager, name) = (self.clone(), name.to_owned());
+        complete(async move {
+            let _lease = NameLease::acquire(manager.clone(), &name).await;
+            let unit = manager.unit(&name)?;
+            manager.halt(&unit).await;
+            manager.units.lock().expect("units").remove(&name);
+            let _ = std::fs::remove_file(manager.dir.join(format!("{name}.json")));
+            let _ = std::fs::remove_file(manager.log_path(&name));
+            let _ = std::fs::remove_file(manager.dir.join(format!("{name}.log.1")));
+            Ok(())
+        })
+        .await
     }
 
     /// `ListServices`.
@@ -322,6 +556,19 @@ impl ServiceManager {
     /// `ControlService`.
     pub async fn control(
         self: &Arc<Self>,
+        name: &str,
+        action: ServiceAction,
+    ) -> Result<ServiceStatus, Status> {
+        let (manager, name) = (self.clone(), name.to_owned());
+        complete(async move {
+            let _lease = NameLease::acquire(manager.clone(), &name).await;
+            manager.control_leased(&name, action).await
+        })
+        .await
+    }
+
+    async fn control_leased(
+        self: Arc<Self>,
         name: &str,
         action: ServiceAction,
     ) -> Result<ServiceStatus, Status> {
@@ -345,8 +592,8 @@ impl ServiceManager {
                 if running && action == ServiceAction::Start {
                     return Ok(self.status_of(&unit));
                 }
-                self.halt(&unit).await;
                 self.save(&unit.spec, false)?;
+                self.halt(&unit).await;
                 let restarts = unit.state.lock().expect("unit").restarts;
                 let fresh = self.insert(unit.spec.clone());
                 fresh.state.lock().expect("unit").restarts = restarts;
@@ -364,10 +611,10 @@ impl ServiceManager {
             0 => DEFAULT_TAIL,
             n => n.min(MAX_TAIL),
         };
-        let current = std::fs::read(self.log_path(name)).unwrap_or_default();
+        let current = read_private(&self.log_path(name)).unwrap_or_default();
         let mut data = Vec::new();
         if (current.len() as u64) < tail {
-            let older = std::fs::read(self.dir.join(format!("{name}.log.1"))).unwrap_or_default();
+            let older = read_private(&self.dir.join(format!("{name}.log.1"))).unwrap_or_default();
             let need = (tail - current.len() as u64) as usize;
             let from = older.len().saturating_sub(need);
             data.extend_from_slice(&older[from..]);
@@ -380,31 +627,42 @@ impl ServiceManager {
         Ok((data, truncated))
     }
 
-    /// Stops a unit's supervisor and its process (SIGTERM to its group,
-    /// then SIGKILL after the grace).
+    /// Stops a unit's process (SIGTERM to its group, then SIGKILL after the
+    /// grace) and waits until its supervisor has ended, so nothing of the
+    /// unit can start a process or write a log line afterwards.
     async fn halt(&self, unit: &Unit) {
         unit.stop.cancel();
-        unit.changed.notify_waiters();
         let tag = format!("{TAG_PREFIX}{}", unit.spec.name);
-        for p in self.processes.running_with_tag(&tag) {
-            let _ = p.signal_group(Signal::Term);
+        for (signal, grace) in [(Signal::Term, STOP_GRACE), (Signal::Kill, KILL_GRACE)] {
+            let deadline = Instant::now() + grace;
+            let mut signalled = HashSet::new();
+            loop {
+                // Read before the processes: a supervisor that has ended
+                // cannot add one after the list is taken.
+                let done = unit.supervisor_done();
+                let running = self.processes.running_with_tag(&tag);
+                if done && running.is_empty() {
+                    return;
+                }
+                // Listed each time: the supervisor may have been starting a
+                // run when it was told to stop.
+                for p in running {
+                    if signalled.insert(p.pid()) {
+                        let _ = p.signal_group(signal);
+                    }
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
-        let deadline = Instant::now() + STOP_GRACE;
-        while Instant::now() < deadline && !self.processes.running_with_tag(&tag).is_empty() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        for p in self.processes.running_with_tag(&tag) {
-            let _ = p.signal_group(Signal::Kill);
-        }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline && !self.processes.running_with_tag(&tag).is_empty() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        tracing::warn!(service = %unit.spec.name, "still ending after SIGKILL");
     }
 
     fn spawn_supervisor(self: &Arc<Self>, unit: Arc<Unit>) {
-        let manager = self.clone();
-        tokio::spawn(async move { manager.supervise(unit).await });
+        let task = tokio::spawn(self.clone().supervise(unit.clone()));
+        *unit.supervisor.lock().expect("supervisor") = Some(task);
     }
 
     async fn supervise(self: Arc<Self>, unit: Arc<Unit>) {
@@ -492,6 +750,8 @@ impl ServiceManager {
             };
             if let Some(p) = probe {
                 p.abort();
+                // It may be mid-write to the state on another thread.
+                let _ = p.await;
             }
             let Some(end) = end else {
                 // Stopped by a caller: `halt` ends the process.
@@ -590,15 +850,16 @@ impl ServiceManager {
             n => n,
         };
         let path = self.log_path(&spec.name);
-        let _ = std::fs::create_dir_all(&self.dir);
-        if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) + data.len() as u64 > max {
+        let len = std::fs::symlink_metadata(&path).map_or(0, |m| m.len());
+        if len + data.len() as u64 > max {
             let _ = std::fs::rename(&path, self.dir.join(format!("{}.log.1", spec.name)));
         }
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        {
+        let open = || open_private(OpenOptions::new().create(true).append(true), &path);
+        let file = open().or_else(|e| match e.kind() {
+            io::ErrorKind::NotFound => private_dir(&self.dir).and_then(|()| open()),
+            _ => Err(e),
+        });
+        if let Ok(mut f) = file {
             let _ = f.write_all(data);
         }
     }
@@ -630,11 +891,22 @@ async fn probe_loop(unit: &Unit, entry: &super::ProcessEntry, probe: HealthProbe
     };
     let started = Instant::now();
     let mut failures = 0u32;
+    let mut client = None;
     loop {
         tokio::time::sleep(interval.min(Duration::from_secs(3600))).await;
-        let result = tokio::time::timeout(timeout, check(&probe))
+        // Outside the check's timeout: reading the system's certificates can
+        // take longer than a short one.
+        if client.is_none() && !probe.http.is_empty() {
+            client = probe_client(&probe.http).await;
+        }
+        let result = tokio::time::timeout(timeout, check(&probe, client.as_ref()))
             .await
             .unwrap_or_else(|_| Err(format!("no answer within {}s", timeout.as_secs_f32())));
+        if result.is_err() {
+            // Read the certificates again next time: a service may install
+            // its own CA while it starts.
+            client = None;
+        }
         let give_up = {
             let mut live = unit.state.lock().expect("unit");
             match result {
@@ -665,7 +937,7 @@ async fn probe_loop(unit: &Unit, entry: &super::ProcessEntry, probe: HealthProbe
 }
 
 /// One health check.
-async fn check(probe: &HealthProbe) -> Result<(), String> {
+async fn check(probe: &HealthProbe, client: Option<&reqwest::Client>) -> Result<(), String> {
     if let Some(cmd) = &probe.exec {
         return exec_probe(cmd).await;
     }
@@ -675,7 +947,8 @@ async fn check(probe: &HealthProbe) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| format!("tcp {}: {e}", probe.tcp));
     }
-    http_probe(&probe.http).await
+    let client = client.ok_or("could not set up an HTTP client")?;
+    http_probe(client, &probe.http).await
 }
 
 async fn exec_probe(cmd: &ProcessConfig) -> Result<(), String> {
@@ -703,16 +976,40 @@ async fn exec_probe(cmd: &ProcessConfig) -> Result<(), String> {
     }
 }
 
-async fn http_probe(url: &str) -> Result<(), String> {
-    use http_body_util::Empty;
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
-    let uri: http::Uri = url.parse().map_err(|e| format!("{url}: {e}"))?;
-    if uri.scheme_str() != Some("http") {
-        return Err("only http:// probes are checked here".into());
-    }
-    let client: Client<_, Empty<bytes::Bytes>> = Client::builder(TokioExecutor::new()).build_http();
-    let resp = client.get(uri).await.map_err(|e| format!("{url}: {e}"))?;
+/// A client for checks of `url`. `https://` is verified against the public
+/// roots and the system's own (which has a guest's private CA).
+async fn probe_client(url: &str) -> Option<reqwest::Client> {
+    let builder = probe_client_builder(url);
+    // Reads the system's certificates.
+    tokio::task::spawn_blocking(move || builder.build())
+        .await
+        .ok()?
+        .inspect_err(|e| tracing::warn!("health check client: {e}"))
+        .ok()
+}
+
+fn probe_client_builder(url: &str) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .tls_built_in_root_certs(url.starts_with("https://"))
+        // The service itself is checked: not a proxy, not a kept connection,
+        // not the target of its redirect.
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+}
+
+async fn http_probe(client: &reqwest::Client, url: &str) -> Result<(), String> {
+    let resp = client.get(url).send().await.map_err(|e| {
+        // reqwest's own message leaves out the cause (a bad certificate).
+        let e = e.without_url();
+        let mut message = format!("{url}: {e}");
+        let mut cause = std::error::Error::source(&e);
+        while let Some(c) = cause {
+            message.push_str(&format!(": {c}"));
+            cause = c.source();
+        }
+        message
+    })?;
     let code = resp.status();
     if code.is_success() || code.is_redirection() {
         Ok(())
@@ -755,5 +1052,383 @@ mod tests {
         assert!(ServiceManager::check(&spec).is_ok());
         spec.config = None;
         assert!(ServiceManager::check(&spec).is_err());
+    }
+
+    #[test]
+    fn a_probe_url_must_parse() {
+        let mut spec = sleeper("web");
+        for (url, ok) in [
+            ("https://127.0.0.1:8443/health", true),
+            ("http://localhost:80", true),
+            ("https://", false),
+            ("https://localhost:99999/", false),
+            ("ftp://localhost/", false),
+        ] {
+            spec.probe = Some(HealthProbe {
+                http: url.into(),
+                ..Default::default()
+            });
+            assert_eq!(ServiceManager::check(&spec).is_ok(), ok, "{url}");
+        }
+    }
+
+    fn sleeper(name: &str) -> ServiceSpec {
+        shell(name, "sleep 600")
+    }
+
+    /// A service running `script`, restarted almost at once when it ends.
+    fn shell(name: &str, script: &str) -> ServiceSpec {
+        let backoff = Some(crate::util::proto_duration(Duration::from_millis(20)));
+        ServiceSpec {
+            name: name.into(),
+            config: Some(ProcessConfig {
+                command: "sh".into(),
+                args: vec!["-c".into(), script.into()],
+                ..Default::default()
+            }),
+            backoff_min: backoff,
+            backoff_max: backoff,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    mod running {
+        use super::*;
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        fn start(data_dir: &Path) -> Arc<ServiceManager> {
+            let ctx = crate::context::ServerContext::new(
+                crate::config::ServerConfig {
+                    data_dir: data_dir.to_owned(),
+                    ..Default::default()
+                },
+                None,
+            );
+            ServiceManager::start(ProcessManager::new(ctx), data_dir)
+        }
+
+        fn mode(path: &Path) -> u32 {
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        }
+
+        fn write_mode(path: &Path, data: &[u8], mode: u32) {
+            std::fs::write(path, data).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        async fn eventually(what: &str, check: impl Fn() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !check() {
+                assert!(Instant::now() < deadline, "never: {what}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        fn processes(m: &ServiceManager, name: &str) -> usize {
+            m.processes
+                .running_with_tag(&format!("{TAG_PREFIX}{name}"))
+                .len()
+        }
+
+        #[tokio::test]
+        async fn definitions_and_logs_are_private() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            let mut spec = shell("web", "echo $API_KEY; sleep 600");
+            spec.log_max_bytes = 8;
+            let env = &mut spec.config.as_mut().unwrap().env;
+            env.insert("API_KEY".into(), "secret".into());
+            m.put(spec.clone()).await.unwrap();
+            let dir = data.path().join("services");
+            eventually("a log", || dir.join("web.log").exists()).await;
+            // The second run's output rotates the first's.
+            m.control("web", ServiceAction::Restart).await.unwrap();
+            eventually("a rotated log", || dir.join("web.log.1").exists()).await;
+            eventually("a new log", || dir.join("web.log").exists()).await;
+            assert_eq!(mode(&dir), 0o700);
+            for file in ["web.json", "web.log", "web.log.1"] {
+                assert_eq!(mode(&dir.join(file)), 0o600, "{file}");
+            }
+            assert!(!dir.join("web.json.tmp").exists());
+            m.delete("web").await.unwrap();
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        }
+
+        #[tokio::test]
+        async fn startup_tightens_what_is_there_and_follows_no_symlink() {
+            let data = tempfile::tempdir().unwrap();
+            let dir = data.path().join("services");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let record = |name: &str| {
+                let mut spec = sleeper(name);
+                spec.start_on_boot = Some(false);
+                serde_json::to_vec(&Record {
+                    spec: b64(&prost::Message::encode_to_vec(&spec)),
+                    stopped: false,
+                })
+                .unwrap()
+            };
+            write_mode(&dir.join("web.json"), &record("web"), 0o644);
+            write_mode(&dir.join("web.log"), b"new", 0o644);
+            write_mode(&dir.join("web.log.1"), b"old", 0o666);
+            write_mode(&dir.join("web.json.tmp"), b"partial", 0o644);
+            let outside = data.path().join("outside.json");
+            write_mode(&outside, &record("evil"), 0o644);
+            symlink(&outside, dir.join("evil.json")).unwrap();
+            symlink(&outside, dir.join("evil.log")).unwrap();
+
+            let m = start(data.path());
+            assert_eq!(mode(&dir), 0o700);
+            for file in ["web.json", "web.log", "web.log.1"] {
+                assert_eq!(mode(&dir.join(file)), 0o600, "{file}");
+            }
+            assert!(!dir.join("web.json.tmp").exists());
+            assert_eq!(mode(&outside), 0o644);
+            let names: Vec<_> = m.list().into_iter().map(|s| s.spec.unwrap().name).collect();
+            assert_eq!(names, ["web"]);
+            assert_eq!(m.logs("web", 0).unwrap().0, b"oldnew");
+
+            // A service's output does not go through a planted link, and a
+            // save replaces the link instead of writing to its target.
+            m.append_log(&sleeper("evil"), b"output");
+            m.save(&sleeper("evil"), true).unwrap();
+            assert_eq!(std::fs::read(&outside).unwrap(), record("evil"));
+            assert!(std::fs::symlink_metadata(dir.join("evil.json"))
+                .unwrap()
+                .is_file());
+        }
+
+        #[tokio::test]
+        async fn a_symlinked_services_dir_is_refused() {
+            let data = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(outside.path(), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            symlink(outside.path(), data.path().join("services")).unwrap();
+            let m = start(data.path());
+            assert!(m.put(sleeper("web")).await.is_err());
+            assert!(m.list().is_empty());
+            assert_eq!(mode(outside.path()), 0o755);
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_changes_leave_one_supervisor() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            for round in 0..5 {
+                m.put(sleeper("web")).await.unwrap();
+                let tasks: Vec<_> = (0..12)
+                    .map(|i| {
+                        let m = m.clone();
+                        tokio::spawn(async move {
+                            // A change after a delete finds no service.
+                            match i % 6 {
+                                0..=2 => drop(m.put(sleeper("web")).await.unwrap()),
+                                3 => drop(m.control("web", ServiceAction::Restart).await),
+                                4 => drop(m.control("web", ServiceAction::Stop).await),
+                                _ => drop(m.delete("web").await),
+                            }
+                        })
+                    })
+                    .collect();
+                for t in tasks {
+                    t.await.unwrap();
+                }
+                m.put(sleeper("web")).await.unwrap();
+                eventually("one process", || processes(&m, "web") == 1).await;
+                // Longer than the backoff: a second supervisor would show.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(processes(&m, "web"), 1, "round {round}");
+
+                if round % 2 == 0 {
+                    let s = m.control("web", ServiceAction::Stop).await.unwrap();
+                    assert_eq!(s.state, ServiceState::Stopped as i32);
+                } else {
+                    m.delete("web").await.unwrap();
+                }
+                for _ in 0..20 {
+                    assert_eq!(processes(&m, "web"), 0, "round {round}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            m.delete("web").await.unwrap();
+            assert!(m.delete("web").await.is_err());
+            assert!(m.list().is_empty());
+            assert_eq!(
+                std::fs::read_dir(data.path().join("services"))
+                    .unwrap()
+                    .count(),
+                0
+            );
+            assert!(m.locks.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_change_finishes_when_its_caller_goes_away() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            let slow = "trap 'sleep 1; exit 0' TERM; echo up; while :; do sleep 0.1; done";
+            m.put(shell("web", slow)).await.unwrap();
+            eventually("the trap", || !m.logs("web", 0).unwrap().0.is_empty()).await;
+            let dropped = tokio::time::timeout(Duration::from_millis(100), m.delete("web")).await;
+            assert!(dropped.is_err());
+            // The next change waits for it.
+            assert!(m.control("web", ServiceAction::Start).await.is_err());
+            assert!(m.list().is_empty());
+            assert_eq!(processes(&m, "web"), 0);
+            eventually("no locks", || m.locks.lock().unwrap().is_empty()).await;
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_waiter_leaves_no_lock() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            let held = NameLease::acquire(m.clone(), "web").await;
+            let other = NameLease::acquire(m.clone(), "api").await;
+            let wait = NameLease::acquire(m.clone(), "web");
+            assert!(tokio::time::timeout(Duration::from_millis(20), wait)
+                .await
+                .is_err());
+            let mut waiter = Box::pin(NameLease::acquire(m.clone(), "web"));
+            assert!(tokio::time::timeout(Duration::from_millis(20), &mut waiter)
+                .await
+                .is_err());
+            drop(held);
+            assert_eq!(m.locks.lock().unwrap().len(), 2);
+            drop(waiter);
+            drop(other);
+            assert!(m.locks.lock().unwrap().is_empty());
+        }
+    }
+
+    /// Answers each HTTPS request with `status`.
+    fn https_server(
+        identity: &cua_mesh::NodeIdentity,
+        status: &'static str,
+    ) -> std::net::SocketAddr {
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![identity.cert_der.clone().into()],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(identity.cert_key_der.clone()).into(),
+        )
+        .unwrap();
+        let config = Arc::new(config);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                let tls = rustls::ServerConnection::new(config.clone()).unwrap();
+                let mut stream = rustls::StreamOwned::new(tls, socket);
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") && matches!(stream.read(&mut byte), Ok(1)) {
+                    request.push(byte[0]);
+                }
+                if request.starts_with(b"GET /health ") {
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                    stream.conn.send_close_notify();
+                    let _ = stream.flush();
+                }
+            }
+        });
+        addr
+    }
+
+    /// Runs itself again per case: the system's certificates come from
+    /// `SSL_CERT_FILE`, which is one setting for the whole process.
+    #[test]
+    fn https_probes_verify_the_certificate() {
+        const CASE: &str = "CUA_TEST_HTTPS_PROBE";
+        if let Ok(case) = std::env::var(CASE) {
+            let (url, addr) = case.split_once(' ').unwrap();
+            let host = reqwest::Url::parse(url).unwrap();
+            let client = probe_client_builder(url)
+                .resolve(host.host_str().unwrap(), addr.parse().unwrap())
+                .build()
+                .unwrap();
+            let probe = HealthProbe {
+                http: url.into(),
+                ..Default::default()
+            };
+            let result = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(check(&probe, Some(&client)));
+            println!("probe result: {result:?}");
+            return;
+        }
+        let trusted = cua_mesh::NodeIdentity::generate().unwrap();
+        let other = cua_mesh::NodeIdentity::generate().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let roots = dir.path().join("roots.pem");
+        std::fs::write(
+            &roots,
+            format!(
+                "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+                b64(&trusted.cert_der)
+            ),
+        )
+        .unwrap();
+        for (identity, status, host, want) in [
+            (&trusted, "200 OK", "cua-mesh", "Ok(())"),
+            (&trusted, "302 Found", "cua-mesh", "Ok(())"),
+            (&trusted, "503 Service Unavailable", "cua-mesh", ": 503 "),
+            (&trusted, "200 OK", "other.invalid", "certificate"),
+            (&other, "200 OK", "cua-mesh", "certificate"),
+        ] {
+            let addr = https_server(identity, status);
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "process::services::tests::https_probes_verify_the_certificate",
+                    "--nocapture",
+                ])
+                .env(
+                    CASE,
+                    format!("https://{host}:{}/health {addr}", addr.port()),
+                )
+                .env("SSL_CERT_FILE", &roots)
+                .env_remove("SSL_CERT_DIR")
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&output.stdout).into_owned();
+            let result = output
+                .lines()
+                .find_map(|l| l.split_once("probe result: "))
+                .unwrap_or_else(|| panic!("no result: {output}"))
+                .1;
+            assert_eq!(
+                result == "Ok(())",
+                want == "Ok(())",
+                "{host} {status}: {result}"
+            );
+            assert!(result.contains(want), "{host} {status}: {result}");
+        }
+    }
+
+    #[tokio::test]
+    async fn http_probes_check_the_status() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/health", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for status in ["204 No Content", "500 Internal Server Error"] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 1024]).await.unwrap();
+                let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                socket.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let client = probe_client(&url).await.unwrap();
+        assert_eq!(http_probe(&client, &url).await, Ok(()));
+        assert!(http_probe(&client, &url).await.unwrap_err().contains("500"));
+        assert!(http_probe(&client, &url).await.is_err());
     }
 }

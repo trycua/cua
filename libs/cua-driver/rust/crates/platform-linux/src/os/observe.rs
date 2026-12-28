@@ -295,14 +295,13 @@ fn take(window: &Window, request: ShotRequest) -> anyhow::Result<WindowShot> {
         Some((x, y, w, h)) => capture_with_lock_preserving_fallback(
             || {
                 crate::capture::screenshot_root_region_image_with_overlay_report(x, y, w, h)
-                    .map(|(image, report)| (image, Some(report)))
+                    .and_then(|(image, report)| Ok((RawCapture::whole(image)?, Some(report))))
             },
             own,
         ),
         None => own(),
     };
-    let (image, overlay) = captured?;
-    let native = image.dimensions()?;
+    let (pixels, overlay) = captured?;
     // Only X11 says where a window is in the units of its rows.
     let frame = window
         .x11
@@ -310,7 +309,7 @@ fn take(window: &Window, request: ShotRequest) -> anyhow::Result<WindowShot> {
         .and_then(|_| atspi::native::x11_window_geometry(id))
         .map(|(x, y, w, h)| Frame::Pixels(x, y, w.max(0) as u32, h.max(0) as u32));
     Ok(WindowShot {
-        pixels: RawCapture { image, native },
+        pixels,
         extent: frame.map_or(Extent::Unplaced, Extent::At),
         composited: covered,
         overlay,

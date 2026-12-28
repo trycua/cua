@@ -576,6 +576,12 @@ fn deliver<B: Os>(
     if os.capabilities().previews && read.max_image_dimension.is_none() {
         cap = long_edge(image.dimensions()?, cap, MODEL_PIXELS);
     }
+    // Output pixels of a scaled window reach its own size in this one resize.
+    let (w, h) = shot.pixels.native;
+    let native = w.max(h);
+    if region.is_none() && image.dimensions()? != (w, h) && (cap == 0 || native < cap) {
+        cap = native;
+    }
     let (bytes, width, height) = image.encode(cap, encoding)?;
     let size = ImageSize {
         delivered: (width, height),

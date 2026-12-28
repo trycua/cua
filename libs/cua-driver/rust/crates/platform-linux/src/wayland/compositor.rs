@@ -27,6 +27,7 @@ use cua_driver_core::desktop_state::foreground::{identity, operation_deadline};
 use cua_driver_core::desktop_state::Window;
 use cua_driver_core::image_utils::CapturedImage;
 use cua_driver_core::os::Monitor;
+use cua_driver_core::os::RawCapture;
 use std::time::{Duration, Instant};
 
 /// `(x, y, width, height)` in layout coordinates.
@@ -144,6 +145,12 @@ pub(super) trait WaylandCompositor: Sync {
 
     fn capture_window(&self, _id: u64, _pid: Option<u32>) -> Outcome<CapturedImage> {
         Outcome::NotApplicable
+    }
+
+    /// [`capture_window`](Self::capture_window) with the window's logical size,
+    /// for an adapter that copies the output pixels of a scaled window.
+    fn capture_window_pixels(&self, id: u64, pid: Option<u32>) -> Outcome<RawCapture> {
+        self.capture_window(id, pid).and_then(RawCapture::whole)
     }
 
     /// Pixels of window `id` scaled down by the compositor to `max_dimension`,

@@ -154,7 +154,7 @@ impl Os for Native {
                 Ok(crate::desktop::desktop()
                     .capture_window_image_with_overlay_report(xid, Some(pid))?
                     .0
-                    .dimensions()?)
+                    .native)
             }
             None => {
                 let screen = self.display()?;

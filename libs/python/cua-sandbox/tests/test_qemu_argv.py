@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import os
 import re
 import stat
@@ -601,32 +602,154 @@ def test_a_finished_build_is_private_and_used_again(host, builder):
 # -- pull_qemu_image ----------------------------------------------------------
 
 
-@pytest.mark.parametrize("good", [True, False])
-def test_a_pulled_disk_is_checked_before_it_is_kept(monkeypatch, tmp_path, good):
-    import sys
-    from types import ModuleType, SimpleNamespace
+REPO = "example/n"
 
-    from cua_sandbox.registry.media_types import QEMU_DISK
 
-    from ._disks import overlay_of
+@pytest.fixture
+def registry(monkeypatch, tmp_path):
+    """A registry on this machine that the real oras client talks to."""
+    import re
+    import threading
+    from functools import partial
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from types import SimpleNamespace
+    from urllib.parse import parse_qs, urlsplit
 
+    import oras.provider
+
+    store = SimpleNamespace(blobs={}, manifests={}, requests=[])
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *_args):
+            pass
+
+        def reply(self, status, body=b"", **headers):
+            self.send_response(status)
+            for key, value in {"Content-Length": str(len(body)), **headers}.items():
+                self.send_header(key, value)
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def handle_request(self):
+            data = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            url = urlsplit(self.path)
+            store.requests.append((self.command, url.path))
+            match = re.fullmatch(rf"/v2/{REPO}/(blobs|manifests)/(.*)", url.path)
+            if not match:
+                return self.reply(404)
+            kind, key = match.groups()
+            if self.command == "POST":
+                return self.reply(202, Location=f"/v2/{REPO}/blobs/uploads/1")
+            if self.command == "PUT":
+                if kind == "blobs":
+                    key = parse_qs(url.query)["digest"][0]
+                getattr(store, kind)[key] = data
+                return self.reply(201)
+            found = getattr(store, kind).get(key)
+            return self.reply(404) if found is None else self.reply(200, found)
+
+        do_GET = do_HEAD = do_POST = do_PUT = handle_request
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+    thread.start()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))  # no registry logins of this user
     monkeypatch.setenv("CUA_HOME", str(tmp_path / "home"))
     monkeypatch.setattr("cua_sandbox.registry.cache.CACHE_ROOT", tmp_path / "cache")
-    data = qcow2() if good else overlay_of("/etc/passwd", "raw")
-    manifests = ModuleType("cua_sandbox.registry.manifest")
-    digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
-    manifests.get_manifest = lambda _ref: {"layers": [{"mediaType": QEMU_DISK, "digest": digest}]}
-    monkeypatch.setitem(sys.modules, manifests.__name__, manifests)
-    registry = SimpleNamespace(get_blob=lambda *_: SimpleNamespace(content=data))
-    monkeypatch.setattr("oras.provider.Registry", lambda: registry)
+    monkeypatch.setattr(oras.provider, "Registry", partial(oras.provider.Registry, insecure=True))
+    store.host = f"127.0.0.1:{server.server_port}"
+    store.ref = f"{store.host}/{REPO}"
+    yield store
+    server.shutdown()
+    server.server_close()
+    thread.join()
 
+
+def _sha256(data: bytes) -> str:
+    return f"sha256:{hashlib.sha256(data).hexdigest()}"
+
+
+def _publish_disk(registry, data: bytes, reference: str = "t") -> str:
+    """Put a one-layer disk image in the registry; returns its manifest digest."""
+    from cua_sandbox.registry.media_types import QEMU_DISK
+
+    registry.blobs[_sha256(data)] = data
+    manifest = json.dumps({"layers": [{"mediaType": QEMU_DISK, "digest": _sha256(data)}]}).encode()
+    registry.manifests[reference] = registry.manifests[_sha256(manifest)] = manifest
+    return _sha256(manifest)
+
+
+@pytest.mark.parametrize("good", [True, False])
+def test_a_pulled_disk_is_checked_before_it_is_kept(registry, tmp_path, good):
+    from ._disks import overlay_of
+
+    data = qcow2() if good else overlay_of("/etc/passwd", "raw")
+    _publish_disk(registry, data)
     dest = tmp_path / "dest"
     if good:
-        assert qemu_builder.pull_qemu_image("ghcr.io/example/n:t", dest)[1].read_bytes() == data
+        assert qemu_builder.pull_qemu_image(f"{registry.ref}:t", dest)[1].read_bytes() == data
     else:
         with pytest.raises(ValueError, match="backing file"):
-            qemu_builder.pull_qemu_image("ghcr.io/example/n:t", dest)
+            qemu_builder.pull_qemu_image(f"{registry.ref}:t", dest)
         assert list(dest.iterdir()) == []
+
+
+def test_a_pushed_image_can_be_pulled(registry, tmp_path):
+    disk = tmp_path / "disk.qcow2"
+    disk.write_bytes(qcow2())
+    config = qemu_builder.QEMUImageConfig(guest_os="linux", version="24.04")
+    qemu_builder.push_image(disk, f"{registry.ref}:v1", config)
+
+    pulled_config, pulled = qemu_builder.pull_qemu_image(f"{registry.ref}:v1")
+    assert pulled.read_bytes() == qcow2()
+    assert pulled_config == config
+    assert pulled.is_relative_to(tmp_path / "cache")
+
+    before = len(registry.requests)
+    assert qemu_builder.pull_qemu_image(f"{registry.ref}:v1") == (config, pulled)
+    assert len(registry.requests) == before  # served from the cache
+
+
+def test_a_digest_names_exactly_one_manifest(registry, tmp_path):
+    from cua_sandbox.registry.cache import ImageCache
+
+    digest = _publish_disk(registry, qcow2())
+    _, disk = qemu_builder.pull_qemu_image(f"{registry.ref}:ignored@{digest}")
+    assert disk.read_bytes() == qcow2()
+    assert ("GET", f"/v2/{REPO}/manifests/{digest}") in registry.requests
+    [image] = ImageCache().list_images()
+    assert image["tag"] == digest and Path(image["path"]) == disk.parent
+
+    other = "sha256:" + "0" * 64
+    registry.manifests[other] = registry.manifests[digest]
+    with pytest.raises(RuntimeError, match="is damaged"):
+        qemu_builder.pull_qemu_image(f"{registry.ref}@{other}")
+    assert len(ImageCache().list_images()) == 1
+
+
+def test_a_missing_image_is_an_http_error(registry):
+    import requests
+
+    with pytest.raises(requests.HTTPError, match="404"):
+        qemu_builder.pull_qemu_image(f"{registry.ref}:missing")
+
+
+def test_a_digest_cannot_be_pushed_to(registry, tmp_path):
+    disk = tmp_path / "disk.qcow2"
+    disk.write_bytes(qcow2())
+    with pytest.raises(ValueError, match="not to a digest"):
+        qemu_builder.push_image(disk, f"{registry.ref}@{_sha256(b'')}")
+    assert registry.requests == []
+
+
+def test_an_invalid_reference_reaches_neither_the_registry_nor_the_disk(registry, tmp_path):
+    dest = tmp_path / "dest"
+    with pytest.raises(ValueError, match="Invalid image reference"):
+        qemu_builder.pull_qemu_image(f"{registry.host}/example/../n:t", dest)
+    assert registry.requests == [] and not dest.exists()
 
 
 def test_a_damaged_blob_is_refused():

@@ -33,7 +33,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from cua_sandbox import sandbox_state
-from cua_sandbox._atomic import atomic_file
+from cua_sandbox._atomic import atomic_file, publish, staging_dir
 from cua_sandbox._emulator_discovery import (
     EmulatorEndpoint,
     find_endpoint,
@@ -52,6 +52,9 @@ from cua_sandbox.runtime._twa_manifest import (
 from cua_sandbox.runtime.base import Runtime, RuntimeInfo
 
 logger = logging.getLogger(__name__)
+
+#: Holds the keystore password for keytool's ``-storepass:env``.
+_KEYSTORE_PASSWORD_ENV = "CUA_PWA_KEYSTORE_PASSWORD"
 
 # ── SDK paths ────────────────────────────────────────────────────────────────
 
@@ -891,17 +894,8 @@ class AndroidEmulatorRuntime(Runtime):
             package_name = ".".join(sanitized)
             validate_package_id(package_name)
 
-        cache_key = hashlib.sha256(f"{manifest_url}|{package_name}".encode()).hexdigest()[:12]
-        cache_dir = cua_home() / "cua-sandbox" / "pwa-cache" / cache_key
-        fingerprint_file = cache_dir / "sha256.fingerprint"
-        signed_apk = cache_dir / "app-release-signed.apk"
-
-        if signed_apk.exists() and fingerprint_file.exists():
-            fingerprint = fingerprint_file.read_text().strip()
-            logger.info(f"Using cached PWA APK: {signed_apk}  fingerprint: {fingerprint}")
-            return signed_apk, fingerprint
-
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        pwa_cache = cua_home() / "cua-sandbox" / "pwa-cache"
+        app_key = hashlib.sha256(f"{manifest_url}|{package_name}".encode()).hexdigest()[:12]
 
         # ── 4. Resolve keystore ──────────────────────────────────────────────
         if keystore_path:
@@ -909,37 +903,47 @@ class AndroidEmulatorRuntime(Runtime):
             if not keystore.exists():
                 raise RuntimeError(f"Keystore not found: {keystore}")
         else:
-            keystore = cache_dir / "android.keystore"
+            # One per app, kept apart from the builds so that updates install.
+            keystore = pwa_cache / app_key / "android.keystore"
         # Bubblewrap hands both to a shell. Forward slashes also work on Windows.
         validate_signing_key({"path": keystore.as_posix(), "alias": keystore_alias})
+        # Any local user can read a command line, so keytool gets the password
+        # from its environment.
+        keytool_env = {**env, _KEYSTORE_PASSWORD_ENV: keystore_password}
         if not keystore_path and not keystore.exists():
             logger.info("Generating signing keystore ...")
-            subprocess.run(
-                [
-                    keytool,
-                    "-genkeypair",
-                    "-v",
-                    "-keystore",
-                    str(keystore),
-                    "-alias",
-                    keystore_alias,
-                    "-keyalg",
-                    "RSA",
-                    "-keysize",
-                    "2048",
-                    "-validity",
-                    "10000",
-                    "-storepass",
-                    keystore_password,
-                    "-keypass",
-                    keystore_password,
-                    "-dname",
-                    "CN=CUA PWA, OU=Dev, O=CUA, L=SF, S=CA, C=US",
-                ],
-                check=True,
-                capture_output=True,
-                timeout=30,
-            )
+            with staging_dir(keystore.parent, "keystore-") as staging:
+                partial = staging / keystore.name
+                result = subprocess.run(
+                    [
+                        keytool,
+                        "-genkeypair",
+                        "-v",
+                        "-keystore",
+                        str(partial),
+                        "-alias",
+                        keystore_alias,
+                        "-keyalg",
+                        "RSA",
+                        "-keysize",
+                        "2048",
+                        "-validity",
+                        "10000",
+                        "-storepass:env",
+                        _KEYSTORE_PASSWORD_ENV,
+                        "-keypass:env",
+                        _KEYSTORE_PASSWORD_ENV,
+                        "-dname",
+                        "CN=CUA PWA, OU=Dev, O=CUA, L=SF, S=CA, C=US",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=keytool_env,
+                    timeout=30,
+                )
+                if result.returncode != 0:
+                    raise RuntimeError(f"keytool failed: {result.stdout}{result.stderr}")
+                publish(partial, keystore)
 
         # ── 5. Extract SHA-256 fingerprint from the keystore ─────────────────
         fp_result = subprocess.run(
@@ -951,11 +955,12 @@ class AndroidEmulatorRuntime(Runtime):
                 str(keystore),
                 "-alias",
                 keystore_alias,
-                "-storepass",
-                keystore_password,
+                "-storepass:env",
+                _KEYSTORE_PASSWORD_ENV,
             ],
             capture_output=True,
             text=True,
+            env=keytool_env,
             timeout=15,
         )
         fingerprint = ""
@@ -963,12 +968,24 @@ class AndroidEmulatorRuntime(Runtime):
             if "SHA256:" in line:
                 fingerprint = line.split("SHA256:", 1)[1].strip()
                 break
-        if not fingerprint:
+        if fp_result.returncode != 0 or not fingerprint:
             raise RuntimeError(
-                f"Could not extract SHA-256 fingerprint from keystore.\nkeytool output:\n{fp_result.stdout}"
+                "Could not extract SHA-256 fingerprint from keystore.\n"
+                f"keytool output:\n{fp_result.stdout}{fp_result.stderr}"
             )
-        fingerprint_file.write_text(fingerprint)
         logger.info(f"Keystore SHA-256 fingerprint: {fingerprint}")
+
+        # The signing key is part of the build: an APK that another key signed
+        # is never a cache hit.
+        cache_key = hashlib.sha256(
+            f"{manifest_url}|{package_name}|{fingerprint}".encode()
+        ).hexdigest()[:12]
+        cache_dir = pwa_cache / cache_key
+        signed_apk = cache_dir / "app-release-signed.apk"
+        if signed_apk.exists():
+            logger.info(f"Using cached PWA APK: {signed_apk}  fingerprint: {fingerprint}")
+            return signed_apk, fingerprint
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
         # ── 6. Generate twa-manifest.json via _bw_init.js ────────────────────
         bw_init_js = Path(__file__).parent / "_bw_init.js"

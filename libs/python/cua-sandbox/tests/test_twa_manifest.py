@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import shlex
 import shutil
 import stat
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from cua_sandbox.image import Image
@@ -454,6 +456,7 @@ def test_bw_init_checks_where_the_manifest_came_from(tmp_path, url, final_url, o
 def build(tmp_path, monkeypatch):
     """Run ``_build_pwa_apk`` with a fake toolchain; records the commands."""
     commands: list[list[str]] = []
+    passwords: list[str] = []
     written = copy.deepcopy(VALID)
     home = tmp_path / "home"
 
@@ -461,8 +464,15 @@ def build(tmp_path, monkeypatch):
         argv = [str(a) for a in argv]
         commands.append(argv)
         stdout = ""
-        if "-list" in argv:
-            stdout = "SHA256: AA:BB\n"
+        if "-genkeypair" in argv:
+            Path(argv[argv.index("-keystore") + 1]).write_text("generated")
+            passwords.append(kwargs["env"][argv[argv.index("-storepass:env") + 1]])
+            passwords.append(kwargs["env"][argv[argv.index("-keypass:env") + 1]])
+        elif "-list" in argv:
+            # The stand-in for a key's fingerprint is the content of its keystore.
+            content = Path(argv[argv.index("-keystore") + 1]).read_bytes()
+            stdout = f"SHA256: {hashlib.sha256(content).hexdigest()}\n"
+            passwords.append(kwargs["env"][argv[argv.index("-storepass:env") + 1]])
         elif argv[1:2] == ["install"]:
             modules = Path(argv[argv.index("--prefix") + 1]) / "node_modules"
             for package in ("cli", "core"):
@@ -475,7 +485,7 @@ def build(tmp_path, monkeypatch):
         elif str(BW_INIT) in argv:
             (Path(argv[3]) / "twa-manifest.json").write_text(json.dumps(written))
         elif argv[-1] == "build":
-            (Path(kwargs["cwd"]) / "app.apk").write_text("")
+            (Path(kwargs["cwd"]) / "app-release-signed.apk").write_text("")
         return subprocess.CompletedProcess(argv, 0, stdout, "")
 
     monkeypatch.setenv("HOME", str(home))
@@ -485,11 +495,11 @@ def build(tmp_path, monkeypatch):
     monkeypatch.setattr(android.shutil, "which", lambda name, path=None: name)
     monkeypatch.setattr(android._plat, "system", lambda: "Linux")
     monkeypatch.setattr(android.subprocess, "run", run)
-    return written, commands
+    return SimpleNamespace(written=written, commands=commands, passwords=passwords, home=home)
 
 
 async def test_build_uses_the_pinned_bubblewrap(build):
-    _, commands = build
+    commands = build.commands
     await android.AndroidEmulatorRuntime._build_pwa_apk(URL, "com.example.app")
     install = next(c for c in commands if "install" in c)
     assert install[-2:] == ["@bubblewrap/cli@1.28.1", "@bubblewrap/core@1.28.1"]
@@ -498,23 +508,79 @@ async def test_build_uses_the_pinned_bubblewrap(build):
 
 
 async def test_build_rechecks_the_manifest_before_bubblewrap(build):
-    written, commands = build
+    written, commands = build.written, build.commands
     written["startUrl"] = GROOVY
     with pytest.raises(UnsafeManifestError, match="startUrl"):
         await android.AndroidEmulatorRuntime._build_pwa_apk(URL, "com.example.app")
     assert not [c for c in commands if c[0].endswith("bubblewrap")]
 
 
-async def test_build_passes_the_password_by_environment_only(build):
-    _, commands = build
+@pytest.mark.parametrize("own_keystore", [True, False])
+async def test_build_passes_the_password_by_environment_only(build, tmp_path, own_keystore):
+    keystore = None
+    if own_keystore:
+        keystore = tmp_path / "release.jks"
+        keystore.write_text("own")
     await android.AndroidEmulatorRuntime._build_pwa_apk(
-        URL, "com.example.app", keystore_password="s3cret"
+        URL, "com.example.app", keystore, keystore_password="s3cret"
     )
-    assert "s3cret" not in next(c for c in commands if str(BW_INIT) in c)
+    assert not [c for c in build.commands if any("s3cret" in arg for arg in c)]
+    keytool = [arg for c in build.commands if c[0].endswith("keytool") for arg in c]
+    assert "-storepass:env" in keytool
+    assert "-storepass" not in keytool and "-keypass" not in keytool
+    assert ("-genkeypair" in keytool) != own_keystore
+    # -list reads the store password; -genkeypair also sets the key's.
+    assert build.passwords == ["s3cret"] * (1 if own_keystore else 3)
+
+
+async def test_a_keytool_failure_does_not_show_the_password(build, monkeypatch):
+    run = android.subprocess.run
+
+    def failing(argv, **kwargs):
+        if "-genkeypair" in argv:
+            return subprocess.CompletedProcess(argv, 1, "keytool error", "")
+        return run(argv, **kwargs)
+
+    monkeypatch.setattr(android.subprocess, "run", failing)
+    with pytest.raises(RuntimeError, match="keytool error") as error:
+        await android.AndroidEmulatorRuntime._build_pwa_apk(
+            URL, "com.example.app", keystore_password="s3cret"
+        )
+    assert "s3cret" not in str(error.value)
+    assert not list(build.home.rglob("android.keystore"))
+
+
+async def test_a_new_signing_key_never_gets_an_apk_of_the_old_one(build, tmp_path):
+    async def built(keystore=None):
+        before = len(build.commands)
+        apk, fingerprint = await android.AndroidEmulatorRuntime._build_pwa_apk(
+            URL, "com.example.app", keystore
+        )
+        cached = not [c for c in build.commands[before:] if c[-1] == "build"]
+        return apk, fingerprint, cached
+
+    keystore = tmp_path / "release.jks"
+    keystore.write_text("old key")
+    old = await built(keystore)
+    assert not old[2]
+    assert await built(keystore) == (*old[:2], True)
+
+    # The same path now holds another key.
+    keystore.write_text("new key")
+    new = await built(keystore)
+    assert new[0] != old[0] and new[1] != old[1] and not new[2]
+
+    # The generated key is a third one, and is kept for the next build.
+    generated = await built()
+    assert generated[0] not in (old[0], new[0]) and not generated[2]
+    assert await built() == (*generated[:2], True)
+
+    keystore.write_text("old key")
+    assert await built(keystore) == (*old[:2], True)
 
 
 async def test_build_refuses_an_unsafe_key_alias(build):
-    _, commands = build
+    commands = build.commands
     with pytest.raises(UnsafeManifestError, match="signingKey.alias"):
         await android.AndroidEmulatorRuntime._build_pwa_apk(
             URL, "com.example.app", keystore_alias="a;id"
@@ -531,7 +597,7 @@ async def test_build_refuses_an_unsafe_key_alias(build):
     ],
 )
 async def test_default_package_id_is_valid(build, url, package):
-    written, commands = build
+    written, commands = build.written, build.commands
     for key in ("fullScopeUrl", "webManifestUrl", "manifestUrl", "shortcuts", "shareTarget"):
         del written[key]
     del written["protocolHandlers"], written["fileHandlers"]

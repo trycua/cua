@@ -3,8 +3,21 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 
 from cua_sandbox.transport.base import Transport
+
+
+def _input_text_command(text: str) -> str:
+    """The device shell command that types ``text`` literally.
+
+    ``input text`` turns each ``%s`` into a space and has no escape for a
+    literal ``%s``, so such text is typed in two calls, split after the ``%``.
+    All other characters, newlines included, are passed through as they are;
+    ``shlex.quote`` keeps the shell from reading any of them.
+    """
+    pieces = text.replace("%s", "%\0s").split("\0")
+    return " && ".join(f"input text {shlex.quote(piece.replace(' ', '%s'))}" for piece in pieces)
 
 
 class Mobile:
@@ -36,8 +49,11 @@ class Mobile:
         await self._shell(f"input tap {x} {y}")
 
     async def type_text(self, text: str) -> None:
-        encoded = text.replace(" ", "%s")
-        await self._shell(f"input text '{encoded}'")
+        """Type ``text`` exactly as given into the focused field."""
+        if "\0" in text:
+            raise ValueError("text must not contain a null character")
+        if text:
+            await self._shell(_input_text_command(text))
 
     # ── Gestures ──────────────────────────────────────────────────────────
 

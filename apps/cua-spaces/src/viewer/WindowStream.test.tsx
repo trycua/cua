@@ -17,7 +17,19 @@ import {
   selectWindows,
   WINDOW_POLL_MS,
   WindowStream,
+  SESSION_TITLE_SEP,
 } from "./WindowStream";
+
+// The page may read its own title; closing and titling go through the shell.
+const tauriWindow = vi.hoisted(() => ({ title: "Firefox: Docs", close: vi.fn(), setTitle: vi.fn() }));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    title: async () => tauriWindow.title,
+    close: tauriWindow.close,
+    setTitle: tauriWindow.setTitle,
+    onResized: async () => () => {},
+  }),
+}));
 
 describe("avcCodecFromAnnexB", () => {
   it("reads profile/constraints/level from the SPS of an Annex-B unit", () => {
@@ -210,6 +222,39 @@ describe("WindowStream", () => {
       { ...REPLICA_OPTS, geometryControl: false },
     );
     expect(REPLICA_OPTS.codecs).not.toContain("h264");
+  });
+
+  it("single mode titles and closes its own window through the shell's scoped commands", async () => {
+    const setOwnStreamWindowTitle = vi.fn(async () => {});
+    const closeOwnStreamWindow = vi.fn(async () => {});
+    const config: ViewerConfig = {
+      view: "windows",
+      space: { id: "space://direct/h:1", name: "Box" },
+      targetWindow: { id: "w-7", appName: "Firefox", title: "Docs", mediaUrl: "ws://h:1/media?ticket=t" },
+    };
+    const bridge = fakeSpacesBridge({
+      viewerConfig: async () => config,
+      setOwnStreamWindowTitle,
+      closeOwnStreamWindow,
+    });
+    render(<WindowStream bridge={bridge} />);
+    await vi.waitFor(() => expect(RecordingSocket.instances).toHaveLength(1));
+    const send = (message: unknown) =>
+      act(() => RecordingSocket.instances[0]!.onmessage?.({ data: JSON.stringify(message) }));
+
+    // A reconnect replaces the stamped session id instead of adding one.
+    tauriWindow.title = `Firefox: Docs${SESSION_TITLE_SEP}m-old`;
+    send({ type: "session_opened", payload: { session_id: "m-new" } });
+    await vi.waitFor(() =>
+      expect(setOwnStreamWindowTitle).toHaveBeenCalledWith(`Firefox: Docs${SESSION_TITLE_SEP}m-new`),
+    );
+    expect(closeOwnStreamWindow).not.toHaveBeenCalled();
+
+    send({ type: "lifecycle", payload: { event: { kind: "closed" } } });
+    await vi.waitFor(() => expect(closeOwnStreamWindow).toHaveBeenCalledTimes(1));
+    // Their plugin versions are not granted: they would fail in the app.
+    expect(tauriWindow.close).not.toHaveBeenCalled();
+    expect(tauriWindow.setTitle).not.toHaveBeenCalled();
   });
 
   it("multi mode polls the window list and opens one session per window", async () => {

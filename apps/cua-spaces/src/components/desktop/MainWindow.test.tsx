@@ -6,6 +6,7 @@ import { StrictMode } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import type { SpaceRow } from "../../model/spaces";
+import { createFakeDevicesBridge } from "../../native/devices";
 import { createFakeHostBridge } from "../../native/host";
 import { createFakeInstallerBridge } from "../../native/installer";
 import type { CreateProgress, SpaceCreateConfig } from "../../native/spacesBridge";
@@ -466,6 +467,50 @@ describe("MainWindow", () => {
     await screen.findByRole("option", { name: /aurora/ });
     await waitFor(() => expect(document.querySelector(".dw-account")).toHaveTextContent("ada@example.com"));
     expect(screen.getByRole("button", { name: "Settings" })).toBeInTheDocument();
+  });
+
+  it("a device request that could not be denied says so, and clears once it is", async () => {
+    const devices = createFakeDevicesBridge({
+      snapshot: {
+        devices: [
+          { id: "dev_m", name: "MacBook Pro", state: "enrolled", current: true, platform: "macos" },
+          { id: "dev_p", name: "Work laptop", state: "pending", platform: "windows" },
+        ],
+        localDeviceId: "dev_m",
+        audit: [],
+      },
+    });
+    const { revoke } = devices;
+    devices.revoke = vi.fn(async () => {
+      throw new Error("the relay did not answer");
+    });
+    const bridge = fakeSpacesBridge({
+      isNative: true,
+      listSpaces: async () => ROWS,
+      status: async () => ({ configured: true, authMode: "user", identity: "ada@example.com" }),
+    });
+    const host = createFakeHostBridge({ onboarding: { completed: true, mode: "client" } });
+    render(<MainWindow bridge={bridge} host={host} devices={devices} now={() => 1_000} />);
+    // The request opens its sheet by itself; the row's button is behind it.
+    fireEvent.keyDown(await screen.findByRole("dialog"), { key: "Escape" });
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Not me" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not deny Work laptop: the relay did not answer");
+    devices.revoke = revoke;
+    fireEvent.click(screen.getByRole("button", { name: "Not me" }));
+    await waitFor(() => expect(devices.calls).toContain("revoke:dev_p"));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a failed delete says why", async () => {
+    const deleteSpace = vi.fn(async () => {
+      throw new Error("the disk is busy");
+    });
+    setup({ deleteSpace });
+    fireEvent.click(await screen.findByRole("option", { name: /cua-e2e-vm/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete Space" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete Space" }).at(-1)!);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/Could not delete cua-e2e-vm: the disk is busy/i);
   });
 
   it("deleting a Space asks first", async () => {

@@ -26,7 +26,7 @@ interface SpaceTileProps {
   onShareApp?: () => void;
   /** This Space is borrowing the Mac's network — show a hotspot corner badge. */
   hotspot?: boolean;
-  /** Delete this Space (a Space added by address is only removed). */
+  /** Ask to delete this Space (a Space added by address is only removed). */
   onDelete?: () => void;
   /** Turn this Space off (`false`) or back on: the power button next to
    * Delete, for a Space that turns off and on. */

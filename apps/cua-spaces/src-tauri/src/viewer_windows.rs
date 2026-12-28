@@ -372,49 +372,47 @@ pub fn close_spaces_list(app: AppHandle, state: State<'_, SpacesListState>) -> R
     Ok(())
 }
 
-/// Window labels must stay within Tauri's allowed alphabet.
-pub(crate) fn sanitize_label(value: &str) -> String {
-    let mut label: String = value
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    if label.is_empty() {
-        label.push('x');
+/// `value` as one segment of a window label. ASCII letters and digits stand
+/// for themselves and every other byte is `_` plus two hex digits, so the
+/// result is valid in a Tauri label and different values never share one:
+/// equal labels would focus, and send input to, the wrong Space's window.
+/// `-` is escaped too, which leaves it free to separate segments.
+fn label_segment(value: &str) -> String {
+    let mut segment = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            segment.push(char::from(byte));
+        } else {
+            segment.push_str(&format!("_{byte:02x}"));
+        }
     }
-    label
+    segment
 }
 
 pub(crate) fn space_window_label(space_id: &str) -> String {
-    format!("space-{}", sanitize_label(space_id))
+    format!("space-{}", label_segment(space_id))
 }
 
 pub(crate) fn pip_window_label(space_id: &str) -> String {
-    format!("pip-{}", sanitize_label(space_id))
+    format!("pip-{}", label_segment(space_id))
 }
 
 pub(crate) fn window_stream_label(space_id: &str) -> String {
-    format!("win-{}", sanitize_label(space_id))
+    format!("win-{}", label_segment(space_id))
 }
 
 /// Label for a DEDICATED per-remote-window stream window: one OS window per
 /// remote window, distinct from the shared multi-window `win-*` client.
 ///
-/// `instance` 1 is the primary window and keeps the historical, un-suffixed
-/// label (so existing callers, the MCP control path and any persisted config
-/// keep addressing the same window). Instances above 1 are the shift-click
-/// REPLICAS and get a `-sN` suffix, which is what lets a second OS window exist
-/// for the same remote target — each webview then opens its own rcdp session.
+/// `instance` 1 is the primary window and has no suffix. Instances above 1 are
+/// the shift-click REPLICAS and get a `-sN` suffix, which is what lets a second
+/// OS window exist for the same remote target: each webview then opens its own
+/// rcdp session.
 pub(crate) fn winone_window_label_at(space_id: &str, window_id: &str, instance: u8) -> String {
     let base = format!(
         "winone-{}-{}",
-        sanitize_label(space_id),
-        sanitize_label(window_id)
+        label_segment(space_id),
+        label_segment(window_id)
     );
     if instance <= 1 {
         base
@@ -1665,9 +1663,7 @@ mod tests {
         let labels = space_window_labels(&configs, "local:a");
         assert_eq!(labels.len(), 6, "{labels:?}");
         assert!(labels.contains(&window_stream_label("local:a")));
-        assert!(!labels
-            .iter()
-            .any(|l| l.contains("local-b") || l.contains("local_b")));
+        assert!(!labels.iter().any(|l| l.contains(&label_segment("local:b"))));
         // A closed window's leftover config does not count.
         let closed = winone_window_label_at("local:a", "w-2", 1);
         let some = open_panel_rows(&configs, "local:a", |label| label != closed);
@@ -1677,46 +1673,117 @@ mod tests {
     }
 
     #[test]
-    fn labels_are_sanitized_and_prefixed() {
+    fn labels_are_escaped_and_prefixed() {
         assert_eq!(
             space_window_label("relay:ns/claim-1"),
-            "space-relay-ns-claim-1"
+            "space-relay_3ans_2fclaim_2d1"
         );
-        assert_eq!(pip_window_label("abc_DEF-1"), "pip-abc_DEF-1");
+        assert_eq!(pip_window_label("abc_DEF-1"), "pip-abc_5fDEF_2d1");
         assert_eq!(
             window_stream_label("relay:ns/claim-1"),
-            "win-relay-ns-claim-1"
+            "win-relay_3ans_2fclaim_2d1"
         );
-        assert_eq!(sanitize_label(""), "x");
+        assert_eq!(
+            winone_window_label("relay:ns/claim-1", "0x1f/2"),
+            "winone-relay_3ans_2fclaim_2d1-0x1f_2f2"
+        );
+    }
+
+    /// Asserts that every label is one Tauri accepts and that none repeats.
+    fn assert_valid_and_distinct(labels: &[String]) {
+        for label in labels {
+            assert!(
+                label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+                "{label}"
+            );
+        }
+        let distinct: std::collections::HashSet<&String> = labels.iter().collect();
+        assert_eq!(distinct.len(), labels.len(), "{labels:?}");
     }
 
     #[test]
-    fn winone_labels_sanitize_both_segments() {
-        // Both the space id and the (rcdp handle) window id are sanitized, so a
-        // handle like "0x1f/2" can never break Tauri's label alphabet.
-        assert_eq!(
-            winone_window_label("relay:ns/claim-1", "0x1f/2"),
-            "winone-relay-ns-claim-1-0x1f-2"
-        );
-        // An empty window id still yields a valid, unique-per-space label.
-        assert_eq!(winone_window_label("space", ""), "winone-space-x");
+    fn different_spaces_never_share_a_label() {
+        let long = "a".repeat(4096);
+        let ids = [
+            "a.b".to_string(),
+            "a-b".into(),
+            "a_b".into(),
+            "a:b".into(),
+            "a/b".into(),
+            "a b".into(),
+            "ab".into(),
+            "A.b".into(),
+            "a.B".into(),
+            // Ids that spell out another id's escape.
+            "a_2eb".into(),
+            "a_2db".into(),
+            "a_5fb".into(),
+            "a_5f2eb".into(),
+            String::new(),
+            "x".into(),
+            "-".into(),
+            "_".into(),
+            // Same letter, composed and decomposed.
+            "caf\u{e9}".into(),
+            "cafe\u{301}".into(),
+            "\u{7a7a}\u{9593}".into(),
+            // Long ids that differ only in their last character.
+            format!("{long}.b"),
+            format!("{long}-b"),
+            format!("{long}-c"),
+        ];
+        let labels: Vec<String> = ids
+            .iter()
+            .flat_map(|id| {
+                [
+                    space_window_label(id),
+                    pip_window_label(id),
+                    window_stream_label(id),
+                    winone_window_label_at(id, "w", 1),
+                    winone_window_label_at(id, "w", 2),
+                ]
+            })
+            .collect();
+        assert_valid_and_distinct(&labels);
     }
 
-    /// Instance 1 MUST keep the historical label: the MCP control path, the
-    /// picker and any stored viewer config all address the primary window by it,
-    /// so suffixing it would silently orphan them.
+    /// The Space, the remote window and the replica number stay apart: moving a
+    /// character from one to the next gives another label.
+    #[test]
+    fn stream_window_labels_keep_their_parts_apart() {
+        let labels: Vec<String> = [
+            ("a-b", "c", 1),
+            ("a", "b-c", 1),
+            ("a", "b", 1),
+            ("a", "b", 2),
+            ("a", "b-s2", 1),
+            ("a-b", "s2", 1),
+            ("a", "", 1),
+            ("a", "x", 1),
+            ("", "a", 1),
+            ("a", "0x1f/2", 1),
+            ("a", "0x1f-2", 1),
+        ]
+        .into_iter()
+        .map(|(space, window, instance)| winone_window_label_at(space, window, instance))
+        .collect();
+        assert_valid_and_distinct(&labels);
+    }
+
+    /// The primary window has no suffix and a replica of it does. Equal labels
+    /// would make the second open focus the first window instead.
     #[test]
     fn primary_winone_label_is_unsuffixed_and_replicas_are_distinct() {
         assert_eq!(
-            winone_window_label_at("relay:ns/claim-1", "0x1f/2", 1),
-            winone_window_label("relay:ns/claim-1", "0x1f/2"),
+            winone_window_label_at("space", "0x1f", 1),
+            "winone-space-0x1f"
         );
-        let primary = winone_window_label_at("space", "0x1f", 1);
-        let replica = winone_window_label_at("space", "0x1f", 2);
-        assert_eq!(replica, "winone-space-0x1f-s2");
-        // Distinct labels are what let both windows exist at once; equal labels
-        // would make the second call focus the first window instead.
-        assert_ne!(primary, replica);
+        assert_eq!(
+            winone_window_label_at("space", "0x1f", 2),
+            "winone-space-0x1f-s2"
+        );
     }
 
     /// Shift-click takes the lowest free slot, and stops at the cap rather than

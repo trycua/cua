@@ -283,17 +283,13 @@ pub(crate) fn named_frame(
     let dims = image.encoded_dimensions();
     let size = (f64::from(dims.width()), f64::from(dims.height()));
     let transform = image.screenshot_to_action();
-    let (x, y) = transform.apply(0., 0.);
-    let (w, h) = transform.apply(size.0, size.1);
     Some(Frame {
         size,
         native: image.native_size(),
-        region: Some(Region {
-            x,
-            y,
-            width: w - x,
-            height: h - y,
-        }),
+        region: Some(Region::projected(
+            transform.apply(0., 0.),
+            transform.apply(size.0, size.1),
+        )),
     })
 }
 fn map_args(

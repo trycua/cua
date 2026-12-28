@@ -630,8 +630,8 @@ impl<B: Os> Input<B, Click> {
             _ => return Err(invalid("click.hold must be down or up.")),
         };
         if hold.is_some()
-            && (count != 1
-                || action != "press"
+            && (args.get("count").is_some_and(|v| v.as_u64() != Some(1))
+                || args.get("action").is_some_and(|v| v != "press")
                 || args
                     .get("modifier")
                     .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())))

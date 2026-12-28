@@ -57,16 +57,34 @@ impl Region {
         }
     }
 
+    /// Snap only computed edges. Rounding a transformed right edge a single
+    /// ulp above an integer would include an extra pixel or refuse a full crop.
+    pub fn projected((x, y): (f64, f64), (right, bottom): (f64, f64)) -> Self {
+        let edge = |v: f64| {
+            if (v - v.round()).abs() <= 4. * f64::EPSILON * v.abs() {
+                v.round()
+            } else {
+                v
+            }
+        };
+        let (x, y) = (edge(x), edge(y));
+        Self {
+            x,
+            y,
+            width: edge(right) - x,
+            height: edge(bottom) - y,
+        }
+    }
+
     /// Map a child rectangle in an image of size `grid` to this rectangle.
     pub fn subregion(self, child: Self, grid: (f64, f64)) -> Result<Self, Refusal> {
         let r = child.check(grid)?;
         let (sx, sy) = (self.width / grid.0, self.height / grid.1);
-        Ok(Self {
-            x: r.x.mul_add(sx, self.x),
-            y: r.y.mul_add(sy, self.y),
-            width: r.width * sx,
-            height: r.height * sy,
-        })
+        let project = |x: f64, y: f64| (x.mul_add(sx, self.x), y.mul_add(sy, self.y));
+        Ok(Self::projected(
+            project(r.x, r.y),
+            project(r.x + r.width, r.y + r.height),
+        ))
     }
 }
 
@@ -130,6 +148,26 @@ impl Crop {
             area,
         ))
     }
+}
+
+#[test]
+fn nested_zoom_keeps_the_last_pixel_on_fractional_scales() {
+    let frame = Region::full((25, 20));
+    let grid = (11., 9.);
+    let full = frame.subregion(Region::full((11, 9)), grid).unwrap();
+    assert_eq!(frame, full);
+    let right = frame
+        .subregion(
+            Region {
+                x: 3.,
+                y: 1.,
+                width: 8.,
+                height: 8.,
+            },
+            grid,
+        )
+        .unwrap();
+    assert_eq!((right.x + right.width, right.y + right.height), (25., 20.));
 }
 
 #[test]

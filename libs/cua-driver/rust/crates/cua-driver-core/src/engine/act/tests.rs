@@ -1075,6 +1075,8 @@ async fn invalid_holds_send_no_input_and_an_idle_end_releases() {
     for (field, value) in [
         ("hold", json!("other")),
         ("count", json!(2)),
+        ("count", json!("two")),
+        ("action", json!(false)),
         ("modifier", json!(["ctrl"])),
         ("delivery_mode", json!("foreground")),
     ] {

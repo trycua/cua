@@ -26,6 +26,58 @@ use crate::backend::{Backend, Condition, ObjectMeta, VersionInfo};
 use crate::path::{check_components, check_portable};
 use crate::{Error, Result, now_ms, sha256_hex};
 
+/// A file being written beside the one it becomes, gone again unless
+/// [`Temp::place`] puts it there.
+pub(crate) struct Temp(pub(crate) PathBuf);
+
+impl Temp {
+    fn beside(path: &Path) -> Result<Temp> {
+        cua_home::guard_write(path)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| Error::Invalid("no parent".into()))?;
+        fs::create_dir_all(dir)?;
+        Ok(Temp(dir.join(format!(".tmp-{}", crate::new_id()))))
+    }
+
+    /// Syncs a file written by path.
+    fn sync(&self) -> Result<()> {
+        // Opened for writing: Windows refuses FlushFileBuffers on a
+        // read-only handle (Access is denied).
+        Ok(OpenOptions::new().write(true).open(&self.0)?.sync_all()?)
+    }
+
+    fn place(self, path: &Path) -> Result<()> {
+        fs::rename(&self.0, path)?;
+        self.keep();
+        Ok(())
+    }
+
+    /// Leaves the file where it is.
+    pub(crate) fn keep(mut self) -> PathBuf {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl Drop for Temp {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
+/// Refuses `bytes` that are not what `meta` says they are.
+pub(crate) fn check_content(meta: &ObjectMeta, bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 == meta.size && sha256_hex(bytes) == meta.etag {
+        return Ok(());
+    }
+    Err(Error::Backend(format!(
+        "{} version {} arrived damaged",
+        meta.key, meta.version
+    )))
+}
+
 /// A directory-backed, versioned object store.
 #[derive(Clone, Debug)]
 pub struct FsBackend {
@@ -64,7 +116,7 @@ impl FsBackend {
             )));
         }
         cua_home::guard_write(&self.root)?;
-        fs::create_dir_all(&self.root)?;
+        crate::create_private_dir(&self.root)?;
         self.seen.store(true, SeqCst);
         Ok(())
     }
@@ -196,14 +248,9 @@ impl FsBackend {
     /// macOS). A batch passes false: each file still reaches the device
     /// (`fsync`), and the batch ends with one full barrier.
     fn atomic_write_with(path: &Path, bytes: &[u8], full: bool) -> Result<()> {
-        cua_home::guard_write(path)?;
-        let dir = path
-            .parent()
-            .ok_or_else(|| Error::Invalid("no parent".into()))?;
-        fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!(".tmp-{}", crate::new_id()));
+        let tmp = Temp::beside(path)?;
         {
-            let mut f = File::create(&tmp)?;
+            let mut f = File::create(&tmp.0)?;
             f.write_all(bytes)?;
             if full {
                 f.sync_all()?;
@@ -211,10 +258,7 @@ impl FsBackend {
                 device_sync(&f)?;
             }
         }
-        fs::rename(&tmp, path).inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
-        })?;
-        Ok(())
+        tmp.place(path)
     }
 
     /// A fresh version id (time-ordered, unique).
@@ -512,48 +556,33 @@ impl FsBackend {
     fn put_file_blocking(&self, key: &str, src: &Path, cond: Condition) -> Result<ObjectMeta> {
         use sha2::Digest as _;
         use std::io::Read as _;
-        let dir = self.versions_dir(key)?;
         self.ensure_root()?;
-        fs::create_dir_all(&dir)?;
-        let tmp = dir.join(format!(".tmp-{}", crate::new_id()));
-        cua_home::guard_write(&tmp)?;
-        let result = (|| -> Result<(String, u64)> {
-            let mut input = File::open(src)?;
-            let mut out = File::create(&tmp)?;
-            let mut hasher = sha2::Sha256::new();
-            let mut buf = vec![0u8; 1 << 20];
-            let mut size = 0u64;
-            loop {
-                let n = input.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                hasher.update(&buf[..n]);
-                out.write_all(&buf[..n])?;
-                size += n as u64;
+        let version = Self::new_version();
+        let tmp = Temp::beside(&self.version_path(key, &version)?)?;
+        let mut input = File::open(src)?;
+        let mut out = File::create(&tmp.0)?;
+        let mut hasher = sha2::Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        let mut size = 0u64;
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
             }
-            out.sync_all()?;
-            Ok((hex::encode(hasher.finalize()), size))
-        })();
-        let (etag, size) = match result {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = fs::remove_file(&tmp);
-                return Err(e);
-            }
-        };
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+            size += n as u64;
+        }
+        out.sync_all()?;
+        drop(out);
+        let etag = hex::encode(hasher.finalize());
         let _lock = self.lock()?;
         let current = self.read_head(key)?;
-        if let Err(e) = Self::check_name(key, current.as_ref())
-            .and_then(|()| Self::check(&cond, current.as_ref(), key))
-        {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+        Self::check_name(key, current.as_ref())?;
+        Self::check(&cond, current.as_ref(), key)?;
+        // Versions sort in the order they became current.
         let version = Self::new_version();
-        fs::rename(&tmp, self.version_path(key, &version)?).inspect_err(|_| {
-            let _ = fs::remove_file(&tmp);
-        })?;
+        tmp.place(&self.version_path(key, &version)?)?;
         let meta = ObjectMeta {
             key: key.to_string(),
             size,
@@ -571,14 +600,19 @@ impl FsBackend {
     fn copy_blocking(&self, src: &ObjectMeta, to: &str, cond: Condition) -> Result<ObjectMeta> {
         let _lock = self.lock()?;
         Self::check(&cond, self.read_head(to)?.as_ref(), to)?;
-        let dir = self.versions_dir(to)?;
-        self.ensure_root()?;
-        fs::create_dir_all(&dir)?;
         let version = Self::new_version();
         let dst = self.version_path(to, &version)?;
-        cua_home::guard_write(&dst)?;
+        let tmp = Temp::beside(&dst)?;
         // A clone on APFS; a copy elsewhere.
-        fs::copy(self.version_path(&src.key, &src.version)?, &dst)?;
+        let size = fs::copy(self.version_path(&src.key, &src.version)?, &tmp.0)?;
+        if size != src.size {
+            return Err(Error::Backend(format!(
+                "{} version {} is damaged: {size} of {} bytes",
+                src.key, src.version, src.size
+            )));
+        }
+        tmp.sync()?;
+        tmp.place(&dst)?;
         let meta = ObjectMeta {
             key: to.to_string(),
             size: src.size,
@@ -668,14 +702,8 @@ impl FsBackend {
         self.version_path(key, version)
     }
 
-    fn install_version(
-        &self,
-        key: &str,
-        version: &str,
-        src: ApplySource,
-        full: bool,
-    ) -> Result<()> {
-        let dst = self.version_path(key, version)?;
+    fn install_version(&self, meta: &ObjectMeta, src: ApplySource, full: bool) -> Result<()> {
+        let dst = self.version_path(&meta.key, &meta.version)?;
         if dst.is_file() {
             // Already there (a replayed record).
             if let ApplySource::File { path, link: false } = src {
@@ -683,33 +711,26 @@ impl FsBackend {
             }
             return Ok(());
         }
-        let dir = dst
-            .parent()
-            .ok_or_else(|| Error::Invalid("no parent".into()))?;
         self.ensure_root()?;
-        cua_home::guard_write(&dst)?;
-        fs::create_dir_all(dir)?;
         match src {
-            ApplySource::Bytes(b) => Self::atomic_write_with(&dst, &b, full)?,
+            ApplySource::Bytes(b) => {
+                check_content(meta, &b)?;
+                Self::atomic_write_with(&dst, &b, full)
+            }
             ApplySource::File { path, link } => {
-                let tmp = dir.join(format!(".tmp-{}", crate::new_id()));
+                let tmp = Temp::beside(&dst)?;
                 if link {
-                    if fs::hard_link(&path, &tmp).is_err() {
-                        fs::copy(&path, &tmp)?;
+                    if fs::hard_link(&path, &tmp.0).is_err() {
+                        fs::copy(&path, &tmp.0)?;
                     }
-                } else if fs::rename(&path, &tmp).is_err() {
-                    fs::copy(&path, &tmp)?;
+                } else if fs::rename(&path, &tmp.0).is_err() {
+                    fs::copy(&path, &tmp.0)?;
                     let _ = fs::remove_file(&path);
                 }
-                // Opened for writing: Windows refuses FlushFileBuffers on a
-                // read-only handle (Access is denied).
-                OpenOptions::new().write(true).open(&tmp)?.sync_all()?;
-                fs::rename(&tmp, &dst).inspect_err(|_| {
-                    let _ = fs::remove_file(&tmp);
-                })?;
+                tmp.sync()?;
+                tmp.place(&dst)
             }
         }
-        Ok(())
     }
 
     /// Makes `meta` (a version the owner assigned) the head of its key,
@@ -718,7 +739,7 @@ impl FsBackend {
         let me = self.clone();
         blocking(move || {
             let _lock = me.lock()?;
-            me.install_version(&meta.key, &meta.version, src, true)?;
+            me.install_version(&meta, src, true)?;
             Self::atomic_write(&me.head_path(&meta.key)?, &serde_json::to_vec(&meta)?)?;
             Ok(meta)
         })
@@ -738,12 +759,7 @@ impl FsBackend {
             let _lock = me.lock()?;
             // Every version first, then the heads that point at them.
             Self::on_threads(&items, |(meta, bytes)| {
-                me.install_version(
-                    &meta.key,
-                    &meta.version,
-                    ApplySource::Bytes(bytes.clone()),
-                    false,
-                )
+                me.install_version(meta, ApplySource::Bytes(bytes.clone()), false)
             })?;
             let last: std::collections::BTreeMap<&str, &ObjectMeta> =
                 items.iter().map(|(m, _)| (m.key.as_str(), m)).collect();
@@ -987,6 +1003,94 @@ impl Backend for FsBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every file under `dir`.
+    fn files_in(dir: &Path) -> Vec<PathBuf> {
+        let mut out = vec![];
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(d).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Bytes that are not the version they came as (a peer's bad disk or
+    /// memory) are refused: the file stays as it was.
+    #[tokio::test]
+    async fn a_version_that_arrives_damaged_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path().join("data"));
+        b.put("k", b"old".to_vec(), Condition::None).await.unwrap();
+        let meta = ObjectMeta {
+            key: "k".into(),
+            size: 3,
+            etag: sha256_hex(b"new"),
+            version: FsBackend::new_version(),
+            modified_ms: 0,
+        };
+        for bad in [&b"nex"[..], b"ne", b""] {
+            let one = b.apply_put(meta.clone(), ApplySource::Bytes(bad.to_vec()));
+            assert_eq!(one.await.unwrap_err().tag(), "backend");
+            let many = b.apply_many(vec![(meta.clone(), bad.to_vec())]).await;
+            assert_eq!(many.unwrap_err().tag(), "backend");
+            assert_eq!(b.get("k", None).await.unwrap().0, b"old");
+        }
+        b.apply_many(vec![(meta, b"new".to_vec())]).await.unwrap();
+        assert_eq!(b.get("k", None).await.unwrap().0, b"new");
+    }
+
+    /// A copy never gives a damaged version a good one's name, and leaves
+    /// nothing behind.
+    #[tokio::test]
+    async fn a_damaged_version_is_not_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path().join("data"));
+        let m = b.put("k", b"whole".to_vec(), Condition::None).await;
+        let file = b.version_file("k", &m.unwrap().version).unwrap();
+        fs::write(&file, b"who").unwrap();
+        let before = files_in(dir.path()).len();
+        assert_eq!(b.copy("k", "copy").await.unwrap_err().tag(), "backend");
+        assert!(b.head("copy").await.unwrap().is_none());
+        assert_eq!(files_in(dir.path()).len(), before);
+    }
+
+    /// A write that fails half way (a full disk, say) leaves nothing.
+    #[tokio::test]
+    async fn a_failed_write_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = FsBackend::new(dir.path().join("data"));
+        b.put("k", b"v".to_vec(), Condition::None).await.unwrap();
+        // The lock cannot be taken.
+        let lock = dir.path().join("data/.lock");
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+        let src = dir.path().join("src");
+        fs::write(&src, b"new").unwrap();
+        let before = files_in(dir.path()).len();
+        assert!(b.put_file("k", &src, Condition::None).await.is_err());
+        assert_eq!(files_in(dir.path()).len(), before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_store_is_its_owners_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let d = crate::Drive::open_local(home.path());
+        let user = d.session(crate::Context::user());
+        user.write("public/a", b"a".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let mode = fs::metadata(d.state_dir()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 
     /// The heartbeat a device writes every 30 s keeps no history, while any
     /// other key keeps all of its versions.

@@ -8,6 +8,9 @@
 //! too. Each line's hash covers the previous hash, so an edited or truncated
 //! log is reported by [`AuditLog::verify`] rather than shown as clean.
 //!
+//! Beside the log, `audit.head` says how far it goes, so a log that lost
+//! whole lines at its end is reported too.
+//!
 //! The log is read as a stream, whatever its length, and a bad line never
 //! hides the ones after it. A crash can leave the start of a line at the end
 //! of the file: that event was never logged, so it is not a fault, and the
@@ -88,6 +91,8 @@ struct Pass {
     whole: u64,
     /// The end of the log a crash cut short.
     torn: Vec<u8>,
+    /// Events that were logged after the newest one here.
+    missing: u64,
 }
 
 /// An append-only, hash-chained log file.
@@ -105,13 +110,34 @@ impl AuditLog {
         &self.path
     }
 
-    /// Reads the log from the start, handing every intact event to `each`.
-    fn pass(&self, mut each: impl FnMut(Event)) -> Result<Pass> {
+    /// What the last append left: the newest event's `seq` and hash, and the
+    /// log's length.
+    fn head(&self) -> Option<(u64, String, u64)> {
+        let b = fs::read(self.path.with_extension("head")).ok()?;
+        serde_json::from_slice(&b).ok()
+    }
+
+    /// Reads the log from the start, handing every intact event to `each`,
+    /// and checks that it goes as far as the last append did.
+    fn pass(&self, each: impl FnMut(Event)) -> Result<Pass> {
+        // Before the log: an append writes the log first, so the log is never
+        // behind a head read this early.
+        let written = self.head().map_or(0, |(seq, _, _)| seq);
+        let mut out = self.read(each)?;
+        out.missing = written.saturating_sub(out.last.0);
+        if out.missing > 0 && out.verdict.is_ok() {
+            out.verdict = Err(format!("{} events missing at the end", out.missing));
+        }
+        Ok(out)
+    }
+
+    fn read(&self, mut each: impl FnMut(Event)) -> Result<Pass> {
         let mut out = Pass {
             last: (0, GENESIS.into()),
             verdict: Ok(()),
             whole: 0,
             torn: vec![],
+            missing: 0,
         };
         let mut log = match File::open(&self.path) {
             Ok(f) => BufReader::new(f),
@@ -161,30 +187,34 @@ impl AuditLog {
     }
 
     /// Makes the end of the log a place to append to: the end of a line.
-    /// Returns the newest event's `seq` and hash, and what was removed.
+    /// Returns the newest event's `seq` and hash, and what was wrong with it.
     fn mend(&self) -> Result<((u64, String), Option<String>)> {
         let found = self.pass(|_| ())?;
+        let mut wrong = vec![];
+        if found.missing > 0 {
+            wrong.push(format!("{} events were missing here", found.missing));
+        }
         if !found.torn.is_empty() {
             OpenOptions::new()
                 .write(true)
                 .open(&self.path)?
                 .set_len(found.whole)?;
-            let what = format!(
+            wrong.push(format!(
                 "removed {} bytes of a line cut short, sha256 {}",
                 found.torn.len(),
                 sha256_hex(&found.torn)
-            );
-            return Ok((found.last, Some(what)));
+            ));
         }
-        Ok((found.last, None))
+        let wrong = Some(wrong.join("; ")).filter(|w| !w.is_empty());
+        Ok((found.last, wrong))
     }
 
     /// Appends one event (under an exclusive lock across processes).
     pub fn append(&self, principal: &str, action: &str, path: &str, detail: &str) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
         cua_home::guard_write(&self.path)?;
+        if let Some(dir) = self.path.parent() {
+            crate::create_private_dir(dir)?;
+        }
         let lock_path = self.path.with_extension("lock");
         let lock = OpenOptions::new()
             .create(true)
@@ -194,12 +224,8 @@ impl AuditLog {
         lock.lock()?;
         // The head sidecar makes an append O(1); it is trusted only while the
         // log's length is the one it recorded (anything else rescans).
-        let head_path = self.path.with_extension("head");
         let len = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        let cached = fs::read(&head_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<(u64, String, u64)>(&b).ok())
-            .filter(|(_, _, l)| *l == len);
+        let cached = self.head().filter(|(_, _, l)| *l == len);
         let ((mut seq, mut prev), repaired) = match cached {
             Some((seq, hash, _)) => ((seq, hash), None),
             None => self.mend()?,
@@ -236,7 +262,8 @@ impl AuditLog {
         f.write_all(&text)?;
         f.sync_data()?;
         let len = f.metadata()?.len();
-        let _ = fs::write(&head_path, serde_json::to_vec(&(seq, &prev, len))?);
+        let head_path = self.path.with_extension("head");
+        let _ = fs::write(head_path, serde_json::to_vec(&(seq, &prev, len))?);
         Ok(())
     }
 
@@ -304,6 +331,30 @@ mod tests {
                 .to_string()
                 .contains("chain broken")
         );
+    }
+
+    /// Whole lines taken off the end leave a chain that is intact as far as
+    /// it goes. That is reported, and the next append says so for good.
+    #[test]
+    fn events_removed_from_the_end_are_noticed() {
+        for keep in [2, 0] {
+            let dir = tempfile::tempdir().unwrap();
+            let log = AuditLog::new(dir.path().join("audit.jsonl"));
+            for action in ["one", "two", "three"] {
+                log.append("user", action, "", "").unwrap();
+            }
+            let text = fs::read_to_string(log.path()).unwrap();
+            let kept: String = text.split_inclusive('\n').take(keep).collect();
+            fs::write(log.path(), kept).unwrap();
+            let missing = 3 - keep;
+            let (_, verdict) = log.tail(9).unwrap();
+            assert_eq!(verdict, Err(format!("{missing} events missing at the end")));
+            log.append("user", "four", "", "").unwrap();
+            let (tail, verdict) = log.tail(2).unwrap();
+            assert_eq!((actions(&tail), verdict), (vec!["four", "repair"], Ok(())));
+            let what = format!("{missing} events were missing here");
+            assert_eq!(tail[1].detail, what);
+        }
     }
 
     fn actions(events: &[Event]) -> Vec<&str> {
@@ -422,6 +473,8 @@ mod tests {
                 vec!["four", "three", "one"],
             ),
         ] {
+            // The three events again, with nothing said about a fourth.
+            let _ = fs::remove_file(log.path().with_extension("head"));
             fs::write(log.path(), text.replace(from, to)).unwrap();
             log.append("user", "four", "", "").unwrap();
             let (tail, verdict) = log.tail(9).unwrap();

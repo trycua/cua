@@ -18,8 +18,9 @@ use super::node::Inner;
 use super::owner::Body;
 use super::roles::Role;
 use super::status::Durability;
-use super::wire::{Msg, Rep, Req};
+use super::wire::{MAX_CONTENT, Msg, Rep, Req};
 use crate::backend::{Backend, Condition, ObjectMeta, VersionInfo};
+use crate::fs::check_content;
 use crate::{Error, Result};
 
 pub struct ReplicatedBackend {
@@ -147,6 +148,12 @@ impl Backend for ReplicatedBackend {
             .await?
         {
             (Rep::Bytes { meta }, bytes) => Ok((bytes, meta)),
+            // Too large for one reply.
+            (Rep::Head { meta: Some(meta) }, _) => {
+                let bytes = self.get_range(key, &meta.version, 0, meta.size).await?;
+                check_content(&meta, &bytes)?;
+                Ok((bytes, meta))
+            }
             _ => Err(Error::Backend("unexpected reply".into())),
         }
     }
@@ -230,21 +237,29 @@ impl Backend for ReplicatedBackend {
                 r => return r,
             }
         }
-        match self
-            .ask(
-                Req::GetRange {
-                    key: key.to_string(),
-                    version: version.to_string(),
-                    offset,
-                    len,
-                },
-                true,
-            )
-            .await?
-        {
-            (Rep::Range, bytes) => Ok(bytes),
-            _ => Err(Error::Backend("unexpected reply".into())),
+        let mut out = vec![];
+        loop {
+            let want = (len - out.len() as u64).min(MAX_CONTENT as u64);
+            let part = Req::GetRange {
+                key: key.to_string(),
+                version: version.to_string(),
+                offset: offset.saturating_add(out.len() as u64),
+                len: want,
+            };
+            let (Rep::Range, bytes) = self.ask(part, true).await? else {
+                return Err(Error::Backend("unexpected reply".into()));
+            };
+            let got = bytes.len() as u64;
+            out.extend_from_slice(&bytes);
+            // Short: the end of the object.
+            if got != want || out.len() as u64 == len {
+                return Ok(out);
+            }
         }
+    }
+
+    fn keeps_both(&self) -> bool {
+        true
     }
 
     fn remote(&self) -> bool {

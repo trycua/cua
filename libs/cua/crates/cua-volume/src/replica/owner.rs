@@ -16,15 +16,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use super::apply::part_of;
 use super::era::Pos;
 use super::link::{CallError, Link};
 use super::merge::{self, Resolution};
 use super::node::{Inner, State, write_synced};
 use super::oplog::{Op, Record};
 use super::status::Durability;
-use super::wire::{Chan, Cond, Msg, Outcome, Pending, Rep, Req, Src};
+use super::wire::{Chan, Cond, MAX_CONTENT, Msg, Outcome, Pending, Rep, Req, Src};
 use crate::backend::{Backend, Condition, ObjectMeta};
-use crate::fs::{ApplySource, FsBackend};
+use crate::fs::{ApplySource, FsBackend, check_content};
 use crate::{Error, Result};
 
 /// What the owner says when asked to write and it is not the owner (the
@@ -604,6 +605,10 @@ impl Inner {
                 Err(e) => fail(e),
             },
             Req::Get { key, version } => match self.store.get(&key, version.as_deref()).await {
+                // Too much for one reply: the asker reads it in ranges.
+                Ok((bytes, meta)) if bytes.len() > MAX_CONTENT => {
+                    (Rep::Head { meta: Some(meta) }, vec![])
+                }
                 Ok((bytes, meta)) => (Rep::Bytes { meta }, bytes),
                 Err(e) => fail(e),
             },
@@ -681,10 +686,9 @@ impl Inner {
             return Ok(Body::File(path));
         };
         if let Some((off, len)) = op.body {
-            let (o, l) = (off as usize, len as usize);
-            let bytes = data
-                .get(o..o + l)
+            let bytes = part_of(data, off, len)
                 .ok_or_else(|| Error::Backend("a body outside its frame".into()))?;
+            check_content(meta, bytes)?;
             return Ok(Body::Bytes(bytes.to_vec()));
         }
         let dl = match self.data_link(&link.peer).await {
@@ -1809,7 +1813,7 @@ mod tests {
         let meta = ObjectMeta {
             key: key.into(),
             size: 0,
-            etag: "empty".into(),
+            etag: crate::sha256_hex(b""),
             version: FsBackend::new_version(),
             modified_ms: crate::now_ms(),
         };
@@ -1851,6 +1855,57 @@ mod tests {
             )
         };
         (end(a, "laptop", true), end(b, "studio", false))
+    }
+
+    /// What a peer asks for, or says it has, is not taken at its word: no
+    /// memory for a block of any size, no file outside the incoming folder.
+    #[tokio::test]
+    async fn a_peers_numbers_and_names_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        let content = Body::Bytes(b"content".to_vec());
+        let (m, _) = node
+            .inner
+            .owner_put("a", content, Condition::None)
+            .await
+            .unwrap();
+        let src = || Src::Data {
+            key: "a".into(),
+            version: m.version.clone(),
+        };
+        assert_eq!(
+            node.inner.handle_block(src(), 1 << 20, 0).await.unwrap(),
+            b"content"
+        );
+        for (block, idx) in [(0, 0), (1 << 30, 0), (1 << 20, u64::MAX)] {
+            let e = node.inner.handle_block(src(), block, idx).await;
+            assert_eq!(e.unwrap_err().tag(), "invalid_argument", "{block} {idx}");
+        }
+        for block in [0, 1 << 30] {
+            let r = node.inner.handle_hashes(src(), block, 0, 1).await;
+            assert!(matches!(r, Msg::Error { .. }), "{block}: {r:?}");
+        }
+
+        let (link, _laptop) = laptop_link(Chan::Data, vec![]);
+        let out = dir.path().join("out");
+        for (etag, size) in [
+            (format!("{}/x", out.display()), 5),
+            ("../../x".into(), 5),
+            (m.etag.clone(), u64::MAX),
+        ] {
+            let meta = ObjectMeta {
+                etag: etag.clone(),
+                size,
+                ..m.clone()
+            };
+            std::fs::create_dir_all(&out).unwrap();
+            // The peer never answers: only a refusal comes back at once.
+            let pull = node.inner.pull(&link, src(), &meta, None);
+            let refused = tokio::time::timeout(std::time::Duration::from_secs(1), pull).await;
+            let e = refused.expect("refused at once").unwrap_err();
+            assert_eq!(e.tag(), "invalid_argument", "{etag}");
+            assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "{etag}");
+        }
     }
 
     /// `a` is back at `before` and `during` waits for the owner, once.

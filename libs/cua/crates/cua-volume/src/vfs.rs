@@ -29,13 +29,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use crate::backend::{Condition, ObjectMeta};
+use crate::backend::{Condition, MAX_OBJECT, ObjectMeta};
 use crate::cache::BlockCache;
 use crate::drive::{Change, ChangeSink, FOLDER_MARKER, is_internal, is_internal_name};
 use crate::feed::{Conflict, Feed, FeedEntry, RemoteListener, conflict_path};
+use crate::fs::Temp;
 use crate::path::{check_portable, fold_component};
 use crate::stream::Streamer;
 use crate::{Context, Drive, Error, Mode, Result, Session, now_ms};
@@ -49,6 +51,8 @@ pub const PIN_TTL: Duration = Duration::from_secs(30);
 /// Quiet time after the last write before a spool uploads (mounts without
 /// a close signal).
 pub const UPLOAD_IDLE: Duration = Duration::from_millis(1500);
+/// How often an upload starts over because the file changed in the store.
+const UPLOAD_TRIES: usize = 8;
 /// How long one file operation served to a mount (a Space's NFS or FUSE
 /// mount, this machine's own) may take before it is answered with an I/O
 /// error. Most operations wait on the store, and with replication on, on
@@ -301,13 +305,42 @@ struct Dirty {
     /// The etag the spool was based on (`None`: a new file).
     base_etag: Option<String>,
     /// Bumped by every write; an upload only clears the entry when the
-    /// generation it uploaded is still current.
-    generation: u64,
+    /// generation it uploaded is still current. A write holds a clone from
+    /// before it has the spool's path until its bytes are in.
+    generation: Arc<AtomicU64>,
     last_write: Instant,
     uploading: bool,
     /// The last upload failure (kept until the next write retries).
     error: Option<String>,
     mtime_ms: u64,
+}
+
+impl Dirty {
+    /// Whether the spool still is what it was at `generation`, with no write
+    /// under way. New writes are kept out by the lock on the entry.
+    fn is_still(&mut self, generation: u64) -> bool {
+        Arc::get_mut(&mut self.generation).is_some_and(|g| *g.get_mut() == generation)
+    }
+}
+
+/// A write to a spool: until it is dropped, no upload takes the spool for
+/// clean.
+struct Writing {
+    spool: PathBuf,
+    generation: Arc<AtomicU64>,
+}
+
+impl Writing {
+    fn of(d: &Dirty) -> Writing {
+        Writing {
+            spool: d.spool.clone(),
+            generation: d.generation.clone(),
+        }
+    }
+
+    fn done(self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -403,8 +436,8 @@ impl Vfs {
     ) -> Result<Arc<Vfs>> {
         let spool_dir = state.join("spool");
         let local_dir = state.join("local");
-        fs::create_dir_all(&spool_dir)?;
-        fs::create_dir_all(&local_dir)?;
+        crate::create_private_dir(&spool_dir)?;
+        crate::create_private_dir(&local_dir)?;
         // Spools of a previous run that never uploaded are kept aside, not
         // silently dropped.
         if let Ok(rd) = fs::read_dir(&spool_dir) {
@@ -845,15 +878,14 @@ impl Vfs {
         if n.is_dir {
             return Err(Error::Invalid(format!("{} is a folder", n.key)));
         }
-        let spool = self
-            .dirty
-            .lock()
-            .unwrap()
-            .get(&n.key)
-            .map(|d| d.spool.clone());
-        let local = local_only(name_of(&n.key)).then(|| self.local_path(&n.key));
-        if let Some(path) = spool.or(local) {
-            return tokio::task::spawn_blocking(move || read_file_range(&path, offset, len))
+        // Opened under the lock: an upload that ends removes the spool.
+        let spool = match self.dirty.lock().unwrap().get(&n.key) {
+            Some(d) => Some(File::open(&d.spool)?),
+            None if local_only(name_of(&n.key)) => Some(File::open(self.local_path(&n.key))?),
+            None => None,
+        };
+        if let Some(file) = spool {
+            return tokio::task::spawn_blocking(move || read_file_range(&file, offset, len))
                 .await
                 .map_err(|e| Error::Backend(e.to_string()))?;
         }
@@ -862,18 +894,19 @@ impl Vfs {
             .streamer()
             .read(&n.key, &m.version, m.size, offset, len)
             .await?;
-        let eof = offset + bytes.len() as u64 >= m.size;
+        let eof = offset.saturating_add(bytes.len() as u64) >= m.size;
         Ok((bytes, eof))
     }
 
-    /// Makes sure `key` has a spool, copying the current content in unless
-    /// `truncate` (the caller replaces it anyway).
-    async fn ensure_dirty(&self, key: &str, truncate: bool) -> Result<()> {
-        if let Some(d) = self.dirty.lock().unwrap().get_mut(key) {
+    /// The spool of `key`, for one write: made when there is none, with the
+    /// current content copied in unless `truncate` (the caller replaces it
+    /// anyway).
+    async fn ensure_dirty(&self, key: &str, truncate: bool) -> Result<Writing> {
+        if let Some(d) = self.dirty.lock().unwrap().get(key) {
             if truncate {
                 File::create(&d.spool)?;
             }
-            return Ok(());
+            return Ok(Writing::of(d));
         }
         let name = name_of(key).to_string();
         check_name(&name)?;
@@ -881,11 +914,11 @@ impl Vfs {
             .mode(key)?
             .filter(|m| *m == Mode::ReadWrite)
             .ok_or_else(|| Error::Forbidden(format!("{key} is read-only here")))?;
-        let spool = self.spool_dir.join(crate::new_id());
-        let existing = self.session().drive().backend().head(key).await?;
+        let spool = Temp(self.spool_dir.join(crate::new_id()));
+        let mut base = self.session().drive().backend().head(key).await?;
         {
-            let mut f = File::create(&spool)?;
-            if existing.is_some() && !truncate {
+            let mut f = File::create(&spool.0)?;
+            if base.is_some() && !truncate {
                 // Copy the current content in, a chunk at a time.
                 let meta = self.session().open(key, None).await?;
                 let st = self.streamer();
@@ -893,39 +926,44 @@ impl Vfs {
                 while off < meta.size {
                     let chunk = st.read(key, &meta.version, meta.size, off, 8 << 20).await?;
                     if chunk.is_empty() {
-                        break;
+                        // Going on would save the file without its end.
+                        return Err(Error::Backend(format!(
+                            "{key}: only {off} of {} bytes could be read",
+                            meta.size
+                        )));
                     }
                     f.write_all(&chunk)?;
                     off += chunk.len() as u64;
                 }
+                base = Some(meta);
             }
         }
         let mut d = self.dirty.lock().unwrap();
         // Another writer may have raced us; keep theirs.
-        if d.contains_key(key) {
-            let _ = fs::remove_file(&spool);
-            return Ok(());
+        if let Some(d) = d.get(key) {
+            if truncate {
+                File::create(&d.spool)?;
+            }
+            return Ok(Writing::of(d));
         }
-        d.insert(
-            key.to_string(),
-            Dirty {
-                spool,
-                base_etag: existing.map(|m| m.etag),
-                generation: 0,
-                last_write: Instant::now(),
-                uploading: false,
-                error: None,
-                mtime_ms: now_ms(),
-            },
-        );
-        Ok(())
+        let made = Dirty {
+            spool: spool.keep(),
+            base_etag: base.map(|m| m.etag),
+            generation: Arc::default(),
+            last_write: Instant::now(),
+            uploading: false,
+            error: None,
+            mtime_ms: now_ms(),
+        };
+        let writing = Writing::of(&made);
+        d.insert(key.to_string(), made);
+        Ok(writing)
     }
 
     fn touch_dirty(&self, key: &str) {
         let size = {
             let mut d = self.dirty.lock().unwrap();
             let Some(x) = d.get_mut(key) else { return };
-            x.generation += 1;
             x.last_write = Instant::now();
             x.mtime_ms = now_ms();
             x.error = None;
@@ -953,8 +991,9 @@ impl Vfs {
         }
         // Refused here, not at the upload, when the caller has gone.
         self.session().check_new_name(&key).await?;
-        self.ensure_dirty(&key, true).await?;
+        let writing = self.ensure_dirty(&key, true).await?;
         self.touch_dirty(&key);
+        writing.done();
         self.attr_of(&key, false).await
     }
 
@@ -964,35 +1003,41 @@ impl Vfs {
         if n.is_dir {
             return Err(Error::Invalid(format!("{} is a folder", n.key)));
         }
-        let path = if local_only(name_of(&n.key)) {
+        check_size(offset.checked_add(data.len() as u64))?;
+        let (path, writing) = if local_only(name_of(&n.key)) {
             let p = self.local_path(&n.key);
             if let Some(d) = p.parent() {
                 fs::create_dir_all(d)?;
             }
-            p
+            (p, None)
         } else {
-            self.ensure_dirty(&n.key, false).await?;
-            self.dirty
-                .lock()
-                .unwrap()
-                .get(&n.key)
-                .map(|d| d.spool.clone())
-                .ok_or_else(|| Error::NotFound(n.key.clone()))?
+            let w = self.ensure_dirty(&n.key, false).await?;
+            (w.spool.clone(), Some(w))
         };
         let data = data.to_vec();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let f = OpenOptions::new()
-                .create(true)
+                .create(writing.is_none())
                 .truncate(false)
                 .write(true)
                 .open(&path)?;
-            write_at(&f, &data, offset)?;
-            Ok(())
+            let written = write_at(&f, &data, offset);
+            // Here, not in the caller, who may have given up on it. What a
+            // failed write did put in the file counts too.
+            if let Some(w) = writing {
+                w.done();
+            }
+            Ok(written?)
         })
         .await
         .map_err(|e| Error::Backend(e.to_string()))??;
-        self.touch_dirty(&n.key);
-        self.attr_of(&n.key, false).await
+        self.written(ino).await
+    }
+
+    /// After a write to `ino`, under the name it has by now.
+    async fn written(&self, ino: u64) -> Result<Attr> {
+        self.touch_dirty(&self.key_of(ino)?);
+        self.getattr(ino).await
     }
 
     /// Sets the size (truncate or extend with zeros).
@@ -1001,20 +1046,18 @@ impl Vfs {
         if n.is_dir {
             return Err(Error::Invalid(format!("{} is a folder", n.key)));
         }
-        let path = if local_only(name_of(&n.key)) {
-            self.local_path(&n.key)
+        check_size(Some(size))?;
+        let (path, writing) = if local_only(name_of(&n.key)) {
+            (self.local_path(&n.key), None)
         } else {
-            self.ensure_dirty(&n.key, size == 0).await?;
-            self.dirty
-                .lock()
-                .unwrap()
-                .get(&n.key)
-                .map(|d| d.spool.clone())
-                .ok_or_else(|| Error::NotFound(n.key.clone()))?
+            let w = self.ensure_dirty(&n.key, size == 0).await?;
+            (w.spool.clone(), Some(w))
         };
         OpenOptions::new().write(true).open(&path)?.set_len(size)?;
-        self.touch_dirty(&n.key);
-        self.attr_of(&n.key, false).await
+        if let Some(w) = writing {
+            w.done();
+        }
+        self.written(ino).await
     }
 
     /// Makes a folder.
@@ -1056,21 +1099,52 @@ impl Vfs {
             return Ok(());
         }
         self.settle(&key).await;
-        let pending = self.dirty.lock().unwrap().remove(&key);
-        if let Some(d) = &pending {
-            let _ = fs::remove_file(&d.spool);
-            if let Some(f) = &self.feed {
-                f.set_pending(&key, None);
-            }
-        }
-        match self.session().delete(&key, Condition::None).await {
-            Ok(()) => Ok(()),
+        // What was not uploaded yet is held back now, and dropped once the
+        // file is gone.
+        let held = self.hold(&key)?;
+        let deleted = match self.session().delete(&key, Condition::None).await {
             // Only ever existed here.
-            Err(Error::NotFound(_)) if pending.is_some() => {
+            Err(Error::NotFound(_)) if held.is_some() => {
                 self.invalidate_key(&key);
                 Ok(())
             }
-            Err(e) => Err(e),
+            r => r,
+        };
+        if let Some(generation) = held {
+            self.release(&key, generation, deleted.is_ok());
+        }
+        deleted
+    }
+
+    /// Keeps `key`'s unsaved writes, if there are any, from uploading until
+    /// [`Vfs::release`], which takes the generation returned.
+    fn hold(&self, key: &str) -> Result<Option<u64>> {
+        match self.dirty.lock().unwrap().get_mut(key) {
+            Some(x) if x.uploading => Err(Error::Backend(format!("{key} is still uploading"))),
+            Some(x) => {
+                x.uploading = true;
+                Ok(Some(x.generation.load(Ordering::SeqCst)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Lets go of what [`Vfs::hold`] held at `generation`: dropped with the
+    /// file it was for (`gone`), or left to upload. What was written since
+    /// then is a file made again under that name, and stays.
+    fn release(&self, key: &str, generation: u64, gone: bool) {
+        let mut d = self.dirty.lock().unwrap();
+        let Some(x) = d.get_mut(key) else { return };
+        x.uploading = false;
+        if !gone || !x.is_still(generation) {
+            return;
+        }
+        if let Some(x) = d.remove(key) {
+            let _ = fs::remove_file(x.spool);
+        }
+        drop(d);
+        if let Some(f) = &self.feed {
+            f.set_pending(key, None);
         }
     }
 
@@ -1298,34 +1372,16 @@ impl Vfs {
     ) -> Result<()> {
         // Unsaved writes to the file being replaced must not upload over
         // the new one: held back now, and dropped once it is there.
-        let held = match self.dirty.lock().unwrap().get_mut(dst) {
-            Some(_) if mode == RenameMode::NoReplace => return Err(exists(dst)),
-            Some(x) if x.uploading => {
-                return Err(Error::Backend(format!("{dst} is still uploading")));
-            }
-            Some(x) => {
-                x.uploading = true;
-                true
-            }
-            None => false,
-        };
+        if mode == RenameMode::NoReplace && self.dirty.lock().unwrap().contains_key(dst) {
+            return Err(exists(dst));
+        }
+        let held = self.hold(dst)?;
         let moves = [(src.to_string(), dst.to_string())];
         let moved = self
             .move_objects(session, &moves, mode, replaces, None)
             .await;
-        if held {
-            let mut d = self.dirty.lock().unwrap();
-            if moved.is_err() {
-                if let Some(x) = d.get_mut(dst) {
-                    x.uploading = false;
-                }
-            } else if let Some(x) = d.remove(dst) {
-                let _ = fs::remove_file(x.spool);
-                drop(d);
-                if let Some(f) = &self.feed {
-                    f.set_pending(dst, None);
-                }
-            }
+        if let Some(generation) = held {
+            self.release(dst, generation, moved.is_ok());
         }
         self.invalidate_key(src);
         self.invalidate_key(dst);
@@ -1497,7 +1553,7 @@ impl Vfs {
             let Some(x) = d.get(src) else {
                 return Ok(false);
             };
-            let (spool, generation) = (x.spool.clone(), x.generation);
+            let (spool, generation) = (x.spool.clone(), x.generation.load(Ordering::SeqCst));
             if mode == RenameMode::NoReplace && d.contains_key(dst) {
                 return Err(exists(dst));
             }
@@ -1578,7 +1634,7 @@ impl Vfs {
         }
         let mut pending = None;
         if let Some(mut x) = d.remove(src) {
-            if x.generation == generation {
+            if x.is_still(generation) {
                 let _ = fs::remove_file(x.spool);
             } else {
                 // Written again during the upload: the rest follows as
@@ -1606,39 +1662,30 @@ impl Vfs {
 
     /// Uploads `key`'s spool now (a close or an fsync). No-op when clean.
     pub async fn flush(&self, key: &str) -> Result<()> {
-        let job = {
-            let mut d = self.dirty.lock().unwrap();
-            match d.get_mut(key) {
+        let deadline = Instant::now() + FLUSH_DEADLINE;
+        let (spool, base, generation) = loop {
+            match self.dirty.lock().unwrap().get_mut(key) {
                 Some(x) if !x.uploading => {
                     x.uploading = true;
-                    Some((x.spool.clone(), x.base_etag.clone(), x.generation))
+                    let generation = x.generation.load(Ordering::SeqCst);
+                    break (x.spool.clone(), x.base_etag.clone(), generation);
                 }
-                // Already on its way: wait for it below.
-                Some(_) => None,
+                // On its way already. Wait for that upload; whatever it
+                // leaves behind (it failed, or there is more by now) is
+                // uploaded here.
+                Some(_) => {}
                 None => return Ok(()),
             }
-        };
-        let Some((spool, base, generation)) = job else {
-            // Wait (bounded) for the running upload.
-            for _ in 0..600 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                if !self
-                    .dirty
-                    .lock()
-                    .unwrap()
-                    .get(key)
-                    .is_some_and(|x| x.uploading)
-                {
-                    break;
-                }
+            if Instant::now() >= deadline {
+                return Err(Error::Backend(format!("{key} is still uploading")));
             }
-            return Ok(());
+            tokio::time::sleep(Duration::from_millis(100)).await;
         };
         let r = self.upload(key, &spool, base.as_deref()).await;
         let mut d = self.dirty.lock().unwrap();
         match r {
             Ok(meta) => {
-                let clean = d.get(key).is_some_and(|x| x.generation == generation);
+                let clean = d.get_mut(key).is_some_and(|x| x.is_still(generation));
                 if clean {
                     if let Some(x) = d.remove(key) {
                         let _ = fs::remove_file(x.spool);
@@ -1677,40 +1724,55 @@ impl Vfs {
         if let Some(f) = &self.feed {
             f.event("upload_started", key, "", size, "", "");
         }
-        let current = backend.head(key).await?;
-        // Changed in the store since this spool was based on it: keep the
-        // store's version visibly, then land ours (last writer wins).
-        if let Some(cur) = &current
-            && base != Some(cur.etag.as_str())
-        {
-            let feed = self.feed.as_ref();
-            let other = feed
-                .and_then(|f| f.last_writer(key))
-                .unwrap_or_else(|| "another device".into());
-            let other_name = feed.map(|f| f.device_name(&other)).unwrap_or(other.clone());
-            let copy = conflict_path(key, &other_name, now_ms());
-            session.copy(key, &copy).await?;
-            let me = feed.map(|f| f.device().id.clone()).unwrap_or_default();
-            let meta = session.write_file(key, spool, Condition::None).await?;
-            if let Some(f) = feed {
-                f.conflict(Conflict {
+        let feed = self.feed.as_ref();
+        let mut base = base.map(str::to_string);
+        let mut lost: Vec<Conflict> = vec![];
+        for _ in 0..UPLOAD_TRIES {
+            let current = backend.head(key).await?;
+            // Changed in the store since this spool was based on it: keep the
+            // store's version visibly, then land ours (last writer wins).
+            if let Some(cur) = &current
+                && base.as_ref() != Some(&cur.etag)
+            {
+                let other = feed
+                    .and_then(|f| f.last_writer(key))
+                    .unwrap_or_else(|| "another device".into());
+                let other_name = feed.map(|f| f.device_name(&other)).unwrap_or(other.clone());
+                let copy = conflict_path(key, &other_name, now_ms());
+                session.copy(key, &copy).await?;
+                base = Some(cur.etag.clone());
+                lost.push(Conflict {
                     path: key.to_string(),
                     conflict_path: copy,
-                    winner_device: me,
+                    winner_device: feed.map(|f| f.device().id.clone()).unwrap_or_default(),
                     loser_device: other,
-                    winner_version: meta.version.clone(),
+                    winner_version: String::new(),
                     loser_version: cur.version.clone(),
                     ts_ms: now_ms(),
                 });
-                f.event("upload_done", key, "", meta.size, &meta.version, "conflict");
+            }
+            // Only over what was looked at: a write that lands from now on
+            // is a conflict too.
+            let cond = match current {
+                _ if backend.keeps_both() => Condition::None,
+                Some(cur) => Condition::IfMatch(cur.etag),
+                None => Condition::IfNoneMatch,
+            };
+            let meta = match session.write_file(key, spool, cond).await {
+                Err(Error::Precondition(_)) => continue,
+                r => r?,
+            };
+            if let Some(f) = feed {
+                let detail = if lost.is_empty() { "" } else { "conflict" };
+                for mut c in lost {
+                    c.winner_version = meta.version.clone();
+                    f.conflict(c);
+                }
+                f.event("upload_done", key, "", meta.size, &meta.version, detail);
             }
             return Ok(meta);
         }
-        let meta = session.write_file(key, spool, Condition::None).await?;
-        if let Some(f) = &self.feed {
-            f.event("upload_done", key, "", meta.size, &meta.version, "");
-        }
-        Ok(meta)
+        Err(Error::Backend(format!("{key} keeps changing in the store")))
     }
 
     /// Uploads every spool idle for [`UPLOAD_IDLE`] (call on a timer from
@@ -1778,8 +1840,15 @@ fn mtime_ms(m: &fs::Metadata) -> u64 {
         .unwrap_or(0)
 }
 
-fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<(Vec<u8>, bool)> {
-    let f = File::open(path)?;
+/// Refuses a file that would end at `end` (`None`: past any number).
+fn check_size(end: Option<u64>) -> Result<()> {
+    match end {
+        Some(end) if end <= MAX_OBJECT => Ok(()),
+        _ => Err(Error::Invalid("larger than a file can be".into())),
+    }
+}
+
+fn read_file_range(f: &File, offset: u64, len: u64) -> Result<(Vec<u8>, bool)> {
     let size = f.metadata()?.len();
     if offset >= size {
         return Ok((vec![], true));
@@ -1788,7 +1857,7 @@ fn read_file_range(path: &Path, offset: u64, len: u64) -> Result<(Vec<u8>, bool)
     let mut buf = vec![0u8; want];
     let mut done = 0;
     while done < want {
-        let n = read_at(&f, &mut buf[done..], offset + done as u64)?;
+        let n = read_at(f, &mut buf[done..], offset + done as u64)?;
         if n == 0 {
             break;
         }
@@ -1827,6 +1896,7 @@ mod tests {
     use super::*;
     use crate::feed::DeviceId;
     use crate::fs::FsBackend;
+    use crate::shelf::Shelf;
 
     fn home(dir: &Path, name: &str, data: &Path) -> (Drive, Arc<Feed>, Arc<Vfs>) {
         let state = dir.join(name);
@@ -3044,5 +3114,148 @@ mod tests {
             .unwrap();
         let b = find(&v, "public/b.txt").await.unwrap();
         assert_eq!(read_all(&v, b.ino).await, b"put by a tool");
+    }
+
+    /// `public/a` holding `content`, on a store in memory.
+    async fn shelved(dir: &Path, content: &[u8]) -> (Arc<Shelf>, Drive, Arc<Vfs>, u64) {
+        let shelf = Arc::new(Shelf::default());
+        let d = Drive::new(shelf.clone(), dir);
+        d.session(Context::user())
+            .write("public/a", content.to_vec(), Condition::None)
+            .await
+            .unwrap();
+        let v = Vfs::new(&d, Context::user(), None, None, dir).unwrap();
+        let a = find(&v, "public/a").await.unwrap().ino;
+        (shelf, d, v, a)
+    }
+
+    /// An upload that ends while another write is on its way into the file
+    /// does not take that write with it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_during_an_upload_is_never_lost() {
+        const WRITES: usize = 2000;
+        let dir = tempfile::tempdir().unwrap();
+        let (_, d, v, a) = shelved(dir.path(), b"").await;
+        for i in 0..WRITES {
+            let v2 = v.clone();
+            let uploads = tokio::spawn(async move { v2.flush("public/a").await });
+            v.write(a, i as u64, b"x").await.unwrap();
+            uploads.await.unwrap().unwrap();
+        }
+        v.flush("public/a").await.unwrap();
+        let stored = read_key(&d, "public/a").await;
+        let lost = stored.iter().filter(|b| **b != b'x').count();
+        assert_eq!((stored.len(), lost), (WRITES, 0));
+    }
+
+    /// An fsync that finds an upload under way answers for the content, not
+    /// for the wait.
+    #[tokio::test]
+    async fn waiting_for_an_upload_that_fails_is_not_a_success() {
+        for failures in [1, 2] {
+            let dir = tempfile::tempdir().unwrap();
+            let (shelf, d, v, a) = shelved(dir.path(), b"old").await;
+            v.write(a, 0, b"new").await.unwrap();
+            shelf.slow_ms.store(150, Ordering::SeqCst);
+            shelf.refuse.store(failures, Ordering::SeqCst);
+            let v2 = v.clone();
+            let first = tokio::spawn(async move { v2.flush("public/a").await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let second = v.flush("public/a").await;
+            assert!(first.await.unwrap().is_err());
+            let stored = read_key(&d, "public/a").await;
+            if failures == 1 {
+                second.unwrap();
+                assert_eq!(stored, b"new");
+            } else {
+                assert!(second.is_err());
+                assert_eq!(stored, b"old");
+            }
+        }
+    }
+
+    /// Someone else's version lands between the look at the store and the
+    /// write: it stays as a conflict copy.
+    #[tokio::test]
+    async fn a_version_that_lands_during_an_upload_is_kept() {
+        for content in [&b"old"[..], b""] {
+            let dir = tempfile::tempdir().unwrap();
+            let (shelf, d, v, a) = shelved(dir.path(), content).await;
+            v.write(a, 0, b"mine").await.unwrap();
+            *shelf.first.lock().unwrap() = Some(b"theirs".to_vec());
+            v.flush("public/a").await.unwrap();
+            assert_eq!(read_key(&d, "public/a").await, b"mine");
+            let all = keys(&d, "public/").await;
+            let [_, copy] = &all[..] else {
+                panic!("a conflict copy: {all:?}");
+            };
+            assert_eq!(read_key(&d, copy).await, b"theirs");
+        }
+    }
+
+    /// A store that cannot give the whole file fails the write: saved
+    /// without its end, the file would be cut for everyone.
+    #[tokio::test]
+    async fn a_file_that_cannot_be_read_whole_is_not_saved_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, d, v, a) = shelved(dir.path(), b"a whole file").await;
+        shelf.cut.store(7, Ordering::SeqCst);
+        assert_eq!(v.write(a, 0, b"A").await.unwrap_err().tag(), "backend");
+        v.flush_all().await.unwrap();
+        assert_eq!(read_key(&d, "public/a").await, b"a whole file");
+        assert_eq!(fs::read_dir(dir.path().join("spool")).unwrap().count(), 0);
+        shelf.cut.store(0, Ordering::SeqCst);
+        v.write(a, 0, b"A").await.unwrap();
+        v.flush_all().await.unwrap();
+        assert_eq!(read_key(&d, "public/a").await, b"A whole file");
+    }
+
+    #[tokio::test]
+    async fn a_delete_the_store_refuses_keeps_what_was_not_saved_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, d, v, a) = shelved(dir.path(), b"old").await;
+        v.write(a, 0, b"new").await.unwrap();
+        shelf.refuse.store(1, Ordering::SeqCst);
+        let public = find(&v, "public").await.unwrap().ino;
+        v.unlink(public, "a").await.unwrap_err();
+        assert_eq!(read_all(&v, a).await, b"new");
+        v.flush_all().await.unwrap();
+        assert_eq!(read_key(&d, "public/a").await, b"new");
+        v.unlink(public, "a").await.unwrap();
+        assert!(keys(&d, "public/").await.is_empty());
+    }
+
+    /// A program that gave up on a slow delete makes the file again: the
+    /// delete, when it ends, takes only what it was for.
+    #[tokio::test]
+    async fn a_file_made_again_during_its_delete_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shelf, d, v, a) = shelved(dir.path(), b"old").await;
+        let public = find(&v, "public").await.unwrap().ino;
+        v.write(a, 0, b"unsaved").await.unwrap();
+        shelf.slow_ms.store(150, Ordering::SeqCst);
+        let v2 = v.clone();
+        let delete = tokio::spawn(async move { v2.unlink(public, "a").await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let again = v.create(public, "a").await.unwrap().ino;
+        v.write(again, 0, b"new").await.unwrap();
+        delete.await.unwrap().unwrap();
+        v.flush_all().await.unwrap();
+        assert_eq!(read_key(&d, "public/a").await, b"new");
+    }
+
+    #[tokio::test]
+    async fn no_file_is_larger_than_a_store_can_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, v, a) = shelved(dir.path(), b"old").await;
+        for r in [
+            v.write(a, u64::MAX, b"x").await,
+            v.write(a, 1 << 61, b"x").await,
+            v.truncate(a, 1 << 61).await,
+        ] {
+            assert_eq!(r.unwrap_err().tag(), "invalid_argument");
+        }
+        assert_eq!(read_all(&v, a).await, b"old");
+        assert_eq!(v.read(a, u64::MAX, u64::MAX).await.unwrap(), (vec![], true));
     }
 }

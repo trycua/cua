@@ -15,6 +15,8 @@
 //! the rest of the push still lands.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -158,6 +160,14 @@ pub async fn push(
     for (rel, bytes) in files {
         if ignored(&rel) {
             continue;
+        }
+        // A file may have changed since `local` was taken. Recorded with the
+        // old hash, a source that has the old content would pass for current.
+        if let Some(state) = recorded.get_mut(&rel) {
+            *state = FileState {
+                sha256: sha256_hex(&bytes),
+                size: bytes.len() as u64,
+            };
         }
         match path::normalize(&rel) {
             Ok(rel) => batch.push((format!("{prefix}{rel}"), bytes)),
@@ -313,18 +323,60 @@ pub fn scan_dir(dir: &Path) -> Result<BTreeMap<String, FileState>> {
                     stack.push(p);
                 }
             } else if ft.is_file() && !ignored(&rel) {
-                let bytes = std::fs::read(&p)?;
-                out.insert(
-                    rel,
-                    FileState {
-                        sha256: sha256_hex(&bytes),
-                        size: bytes.len() as u64,
-                    },
-                );
+                let (sha256, size) = crate::sha256_of(open_file(&p)?)?;
+                out.insert(rel, FileState { sha256, size });
             }
         }
     }
     Ok(out)
+}
+
+/// Opens a file of the tree. One that was swapped for a link since it was
+/// listed is refused: what it points at is not the tree's.
+fn open_file(path: &Path) -> Result<File> {
+    let f = cua_home::open_no_follow(path, OpenOptions::new().read(true))?;
+    if !f.metadata()?.is_file() {
+        return Err(Error::Invalid(format!("{} is not a file", path.display())));
+    }
+    Ok(f)
+}
+
+/// Whether the folders on the way to `rel` lead through a link, out of `dir`.
+fn through_a_link(dir: &Path, rel: &str) -> bool {
+    let mut at = dir.to_path_buf();
+    let Some((folders, _)) = rel.rsplit_once('/') else {
+        return false;
+    };
+    folders.split('/').any(|c| {
+        at.push(c);
+        std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_symlink())
+    })
+}
+
+/// Puts `bytes` at `path` whole: a crash leaves the old file or the new one,
+/// and a link there is replaced, not followed. A file that was there keeps
+/// its mode.
+fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_file_name(format!(
+        "{}tmp-{}",
+        crate::drive::INTERNAL_PREFIX,
+        crate::new_id()
+    ));
+    let write = || -> std::io::Result<()> {
+        let mut f = File::create_new(&tmp)?;
+        f.write_all(bytes)?;
+        if let Ok(m) = std::fs::symlink_metadata(path)
+            && m.is_file()
+        {
+            f.set_permissions(m.permissions())?;
+        }
+        drop(f);
+        std::fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(())
 }
 
 /// Pushes a local directory into `prefix` (the whole flow for callers that
@@ -343,25 +395,40 @@ pub async fn push_dir(
     let remote = manifest(session, prefix).await?;
     let mut files = vec![];
     for rel in changed(&local, &remote) {
-        files.push((rel.clone(), std::fs::read(dir.join(&rel))?));
+        let mut bytes = vec![];
+        open_file(&dir.join(&rel))?.read_to_end(&mut bytes)?;
+        files.push((rel, bytes));
     }
     push(session, prefix, &local, files, restored).await
 }
 
 /// Pulls `prefix` into a local directory: writes what differs and removes
-/// what the drive no longer holds.
+/// what the drive no longer holds. A folder that is a link in `dir` is left
+/// alone, with everything the drive has in it.
 pub async fn pull_dir(session: &Session, prefix: &str, dir: &Path) -> Result<Pulled> {
     let have = scan_dir(dir)?;
-    let pulled = pull(session, prefix, &have).await?;
+    let mut pulled = pull(session, prefix, &have).await?;
+    let left_out: Vec<(String, Vec<u8>)> = pulled
+        .files
+        .extract_if(.., |(rel, _)| through_a_link(dir, rel))
+        .collect();
+    for (rel, bytes) in left_out {
+        tracing::warn!(%rel, "sync: left out a file whose folder is a link here");
+        // Not held: the next push must not take it for deleted.
+        pulled.held.remove(&rel);
+        pulled.bytes -= bytes.len() as u64;
+    }
     for (rel, bytes) in &pulled.files {
         let p = dir.join(rel);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(p, bytes)?;
+        replace(&p, bytes)?;
     }
     for rel in &pulled.removed {
-        let _ = std::fs::remove_file(dir.join(rel));
+        if !through_a_link(dir, rel) {
+            let _ = std::fs::remove_file(dir.join(rel));
+        }
     }
     Ok(pulled)
 }
@@ -449,6 +516,73 @@ mod tests {
                 .tag(),
             "forbidden"
         );
+    }
+
+    /// A file changed between the scan and the upload. Whoever still has the
+    /// scanned content gets the uploaded one, not "nothing new".
+    #[tokio::test]
+    async fn a_file_that_changes_during_a_push_is_recorded_as_uploaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(dir.path());
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        let scanned = BTreeMap::from([(
+            "a.md".to_string(),
+            FileState {
+                sha256: sha256_hex(b"old"),
+                size: 3,
+            },
+        )]);
+        let files = vec![("a.md".to_string(), b"newer".to_vec())];
+        push(
+            &ada,
+            "agents/ada/",
+            &scanned,
+            files.clone(),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+        let got = pull(&ada, "agents/ada/", &scanned).await.unwrap();
+        assert_eq!(got.files, files);
+    }
+
+    /// Links in the local tree are the tree's own business: a pull writes
+    /// neither through a linked folder nor through a linked file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pull_does_not_write_through_links() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let d = Drive::open_local(&dir.path().join("home"));
+        let ada = d.session(Context::agent("ada", Some("local:w")));
+        for f in ["sub/in.md", "leaf.md", "run.sh"] {
+            ada.write(&format!("agents/ada/{f}"), b"new".to_vec(), Condition::None)
+                .await
+                .unwrap();
+        }
+        let (dst, out) = (dir.path().join("dst"), dir.path().join("out"));
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        for f in ["in.md", "leaf.md"] {
+            std::fs::write(out.join(f), "mine").unwrap();
+        }
+        symlink(&out, dst.join("sub")).unwrap();
+        symlink(out.join("leaf.md"), dst.join("leaf.md")).unwrap();
+        std::fs::write(dst.join("run.sh"), "old").unwrap();
+        let exec = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(dst.join("run.sh"), exec).unwrap();
+
+        let p = pull_dir(&ada, "agents/ada/", &dst).await.unwrap();
+        for f in ["in.md", "leaf.md"] {
+            assert_eq!(std::fs::read(out.join(f)).unwrap(), b"mine", "{f}");
+        }
+        assert_eq!(std::fs::read(dst.join("leaf.md")).unwrap(), b"new");
+        assert_eq!(std::fs::read(dst.join("run.sh")).unwrap(), b"new");
+        let mode = std::fs::metadata(dst.join("run.sh")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o755);
+        // What was left out is not deleted by the push that follows.
+        push_dir(&ada, "agents/ada/", &dst, &p.held).await.unwrap();
+        assert!(ada.read("agents/ada/sub/in.md", None).await.is_ok());
     }
 
     #[tokio::test]

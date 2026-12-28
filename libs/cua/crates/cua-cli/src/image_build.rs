@@ -17,6 +17,7 @@
 //! VM-only image such as omarchy builds it as an intermediate).
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -468,9 +469,8 @@ fn check_labels(def: &Definition, reference: &str) -> Result<(), CuaError> {
         .args(["inspect", "-f", "{{json .Config.Labels}}", reference])
         .output()
         .map_err(|e| failed(format!("docker: {e}")))?;
-    let tmp = std::env::temp_dir().join(format!("cua-image-manifest-{}.json", std::process::id()));
-    std::fs::write(&tmp, &manifest.stdout).map_err(|e| failed(e.to_string()))?;
-    let r = run(&[
+    let tmp = manifest_file(&manifest.stdout).map_err(|e| failed(e.to_string()))?;
+    run(&[
         "python3".into(),
         def.root
             .join("common/tools/cua-image-manifest")
@@ -481,9 +481,18 @@ fn check_labels(def: &Definition, reference: &str) -> Result<(), CuaError> {
         tmp.display().to_string(),
         "--labels".into(),
         String::from_utf8_lossy(&labels.stdout).trim().to_string(),
-    ]);
-    let _ = std::fs::remove_file(&tmp);
-    r
+    ])
+}
+
+/// `data` in a new temporary file with a random name, created exclusively
+/// (0600 on Unix), closed, and removed when dropped.
+fn manifest_file(data: &[u8]) -> std::io::Result<tempfile::TempPath> {
+    let mut f = tempfile::Builder::new()
+        .prefix("cua-image-manifest-")
+        .suffix(".json")
+        .tempfile()?;
+    f.write_all(data)?;
+    Ok(f.into_temp_path())
 }
 
 async fn pack(disk: &Path, arch: &str, reference: &str, push: bool) -> Result<Value, CuaError> {
@@ -784,6 +793,23 @@ mod tests {
             push: true,
             dry_run: true,
         }
+    }
+
+    #[test]
+    fn manifest_files_are_new_private_and_removed() {
+        let a = manifest_file(b"{}").unwrap();
+        let b = manifest_file(b"[]").unwrap();
+        assert_ne!(a.to_path_buf(), b.to_path_buf());
+        assert_eq!(std::fs::read(&a).unwrap(), b"{}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let path = a.to_path_buf();
+        drop(a);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -29,6 +29,7 @@
 //!   `x-cua-env-authorization`.
 //! - Errors: `google.rpc.Status` + `cua.env.v1.ErrorInfo` → [`Error`].
 
+pub mod accept;
 #[cfg(unix)]
 mod bulk;
 mod client;

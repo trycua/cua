@@ -152,6 +152,13 @@ cua sb port-forward web 8000:9000     # pick the local port
 On a remote sandbox, a port without cua-spacesd in the image must be declared in
 `services=`.
 
+Such a port goes through the provider's URL, and the forward adds the provider's
+access token to each request. So that a web page cannot use it, that forward
+answers only requests whose `Host` is `localhost`, `127.0.0.1` or `[::1]`, and
+refuses (403) a browser `Origin` other than its own. HTTP clients, SDKs and the
+forwarded web app itself work as usual; a page served from another address,
+another local port included, cannot call it.
+
 ## Share with a public URL
 
 `sb.public_url(service, ttl=...)` returns a URL that needs no cua credentials

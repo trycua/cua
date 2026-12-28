@@ -15,6 +15,7 @@ Ergonomic async client for cua-spacesd (`cua.env.v1`).
 
 ## Modules
 
+- `accept`: Accepting local connections without giving up.
 - `diagnose`: `SystemService.Diagnose`: client calls, and the ...
 - `error`: Typed errors.
 - `expect`: `--expect COMPONENT=WANT`: fail a doctor report unless ...
@@ -24,6 +25,17 @@ Ergonomic async client for cua-spacesd (`cua.env.v1`).
 - `tunnel`: Client side of `TunnelService.Forward`: a loopback TCP ...
 
 ## Types
+
+### `accept::Listener`
+
+A listener `accept` can wait on.
+
+```rust
+pub trait Listener: Send + 'static {
+  type Conn: Send + 'static;;
+  fn accept_once(&self) -> impl Future<Output = Result<Self::Conn>> + Send;
+}
+```
 
 ### `BearerProvider`
 
@@ -1327,6 +1339,10 @@ pub async fn create_host_dir_under(root: &Path, rel: &str) -> Result<PathBuf>
 pub fn find_ffmpeg() -> Option<PathBuf>
 /// Sets the principal every client in this ...
 pub fn set_process_principal(principal: Option<Principal>)
+
+// mod accept
+/// The next connection on `listener`.
+pub async fn accept<L: Listener + Sync>(listener: &L, what: &str) -> L::Conn
 
 // mod diagnose
 /// Encodes artifact bytes for display ...

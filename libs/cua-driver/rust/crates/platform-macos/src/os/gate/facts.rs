@@ -7,7 +7,7 @@
 use super::Asked;
 use crate::{
     ax::{
-        exact_target::{gather_background_facts_within, AxWindowId, GATE_PHASE_INIT},
+        exact_target::{gather_background_facts_with_cache_within, AxWindowId, GATE_PHASE_INIT},
         responsiveness::AxIpcStop,
     },
     windows::WindowDescription,
@@ -174,13 +174,14 @@ impl FactSource for LiveFacts {
         let known = self.window.take().filter(|_| {
             !self.gathered || still_described(self.window_same_pid, &self.desktop, &now)
         });
-        let found = gather_background_facts_within(
+        let found = gather_background_facts_with_cache_within(
             self.asked.pid,
             self.asked.window_id,
             self.element,
             counts_competing_keyboard(self.asked.action),
             self.asked.locked_input,
             known,
+            self.asked.allow_cached_window && !self.gathered,
             Some(self.deadline),
             Some(&self.probe.cancel),
             Some(&self.probe.phase),

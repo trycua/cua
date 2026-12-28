@@ -45,7 +45,9 @@ pub(crate) fn register_all_with_overlay_reason(
     // from elements no caller sets a timeout on, so one blocked app cannot
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
-    crate::session::install_screen_lock_observer();
+    if crate::session::install_screen_lock_observer() {
+        crate::session::prewarm_screen_lock_cache();
+    }
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(State::new_with_runtime_services(
         registry.capture_service(),

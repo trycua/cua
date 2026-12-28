@@ -430,3 +430,18 @@ fn a_link_is_clicked_only_where_its_viewport_shows_it() {
     assert!(point(None, Some(bounds())).is(RefusalCode::ElementNotVisible));
     assert!(point(Some(inside), None).is(RefusalCode::WindowNotFound));
 }
+
+#[test]
+fn click_defers_window_cache_invalidation_only_for_background_window_pixels() {
+    for desktop in [false, true] {
+        for has_element in [false, true] {
+            for foreground in [false, true] {
+                assert_eq!(
+                    super::click_defers_window_cache_invalidation(desktop, has_element, foreground),
+                    !desktop && !has_element && !foreground,
+                    "desktop={desktop} has_element={has_element} foreground={foreground}"
+                );
+            }
+        }
+    }
+}

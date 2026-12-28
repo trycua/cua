@@ -3386,10 +3386,11 @@ impl Runtime for MicroVmRuntime {
                 ));
             }
         };
+        let creds = spec.bound_registry_auth();
         let (base, run) = self
             .ensure_rootfs(
                 &reference,
-                spec.registry_auth.as_ref(),
+                creds.as_ref(),
                 self.base_format(),
                 spec.inject_spacesd.as_deref(),
             )

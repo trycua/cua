@@ -85,6 +85,7 @@ impl Perform<Drag> for Native {
     type Aim = DragAim;
 
     async fn on_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let button = button(&input.action)?;
         let [from, to] = input.ends(1.0).map(|(x, y)| desktop_screenshot_point(x, y));
         cover::check("drag", &input.call, vec![from, to]).await?;
@@ -107,6 +108,7 @@ impl Perform<Drag> for Native {
     }
 
     async fn aim(&self, input: &Input<Self, Drag>) -> Result<DragAim, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let button = button(&input.action)?;
         let pid = input.pid as i32;
         let wid = native_window_id(input.window_id)?.ok_or_else(needs_window)?;
@@ -166,6 +168,7 @@ impl Drags for Native {
         mut act: Aimed<Self, Drag>,
         _path: &DragPath,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (pid, wid) = (act.input.pid as i32, act.aim.window);
         if crate::browser::is_electron(pid) {
             return self.electron_drag(act).await;
@@ -230,6 +233,7 @@ impl Drags for Native {
         act: &Aimed<Self, Drag>,
         _path: &DragPath,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.real_drag(front, act).map_err(Refusal::from)
     }
 }

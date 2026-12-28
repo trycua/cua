@@ -15,13 +15,19 @@ if TYPE_CHECKING:
     from cua_sandbox.interfaces.tunnel import TunnelInfo
 
 import paramiko
+from cua_sandbox.transport._ssh import connect_ssh
 from cua_sandbox.transport.base import Transport
 
 logger = logging.getLogger(__name__)
 
 
 class SSHTransport(Transport):
-    """Transport that executes commands over SSH using paramiko."""
+    """Transport that executes commands over SSH using paramiko.
+
+    The server's host key has to be in ``~/.ssh/known_hosts``. For a local VM,
+    ``host_key_file`` names a file of its own instead: the first connection
+    stores the VM's key there and later ones require it.
+    """
 
     def __init__(
         self,
@@ -31,6 +37,7 @@ class SSHTransport(Transport):
         password: Optional[str] = "admin",
         key_filename: Optional[str] = None,
         environment: str = "linux",
+        host_key_file: Optional[str] = None,
     ):
         self._host = host
         self._port = port
@@ -38,6 +45,7 @@ class SSHTransport(Transport):
         self._password = password
         self._key_filename = key_filename
         self._environment = environment
+        self._host_key_file = host_key_file
         self._client: Optional[paramiko.SSHClient] = None
         self._tunnels: List[_SSHTunnel] = []
 
@@ -45,20 +53,15 @@ class SSHTransport(Transport):
         import asyncio
 
         loop = asyncio.get_event_loop()
-        self._client = paramiko.SSHClient()
-        self._client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        await loop.run_in_executor(
+        self._client = await loop.run_in_executor(
             None,
-            lambda: self._client.connect(
-                self._host,
-                port=self._port,
-                username=self._username,
-                password=self._password,
-                key_filename=self._key_filename,
-                timeout=30,
-                look_for_keys=False,
-                allow_agent=False,
-            ),
+            connect_ssh,
+            self._host,
+            self._port,
+            self._username,
+            self._password,
+            self._key_filename,
+            self._host_key_file,
         )
         logger.info(f"SSH connected to {self._host}:{self._port}")
 

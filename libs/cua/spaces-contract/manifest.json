@@ -115,8 +115,8 @@
     },
     {
       "kind": "permission_denied",
-      "meaning": "The signed-in account may not reach that relay computer.",
-      "fix": "Sign in with the account that owns the computer."
+      "meaning": "The signed-in account may not reach that relay computer, or the call needs a permission the agent was not given.",
+      "fix": "Sign in with the account that owns the computer, or grant the permission the message names."
     },
     {
       "kind": "ambiguous_host",
@@ -1456,9 +1456,9 @@
       "requires": [],
       "host_requires": [],
       "annotations": {
-        "read_only": true,
-        "destructive": false,
-        "idempotent": true,
+        "read_only": false,
+        "destructive": true,
+        "idempotent": false,
         "open_world": true
       },
       "sdk_symbol": "Space.download(_:into:)",
@@ -2673,9 +2673,9 @@
       "requires": [],
       "host_requires": [],
       "annotations": {
-        "read_only": true,
-        "destructive": false,
-        "idempotent": true,
+        "read_only": false,
+        "destructive": true,
+        "idempotent": false,
         "open_world": true
       },
       "sdk_symbol": "spaces.callTool(\"agent_sign_in\")",
@@ -3989,7 +3989,7 @@
             "type": "string"
           },
           "mark_read": {
-            "description": "Advance your read cursor to the last entry returned. Default false.",
+            "description": "Advance your read cursor to the last entry returned. Default false.\nOver `cua mcp` it needs the permission `spaces:thread_mark_read`.",
             "type": "boolean"
           },
           "space": {

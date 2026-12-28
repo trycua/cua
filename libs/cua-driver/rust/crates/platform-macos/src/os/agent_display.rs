@@ -16,6 +16,7 @@ use crate::virtual_display;
 /// The displays each session created, removed when it ends.
 static OWNED: LazyLock<SessionResources<u32>> = LazyLock::new(|| {
     SessionResources::new(|id| {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let _ = virtual_display::remove(id);
     })
 });
@@ -29,6 +30,7 @@ pub(super) async fn run(command: DisplayCommand) -> Result<DisplayAnswer, Refusa
             name,
             session,
         } => {
+            let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
             let created = OWNED.create(
                 session,
                 move || virtual_display::create(width, height, &name),
@@ -52,6 +54,7 @@ pub(super) async fn run(command: DisplayCommand) -> Result<DisplayAnswer, Refusa
             })
         }
         DisplayCommand::Remove(id) => {
+            let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
             virtual_display::remove(id).map_err(failed)?;
             OWNED.forget(id);
             Ok(DisplayAnswer::Removed(id))

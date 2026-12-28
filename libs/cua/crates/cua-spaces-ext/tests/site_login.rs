@@ -595,10 +595,12 @@ async fn a_relay_cannot_reset_the_pinned_key_by_unlisting_the_space() {
     r.spaces.add(&r.space, None, None).await.unwrap();
     r.refused_for_its_key(&calls).await;
 
-    // The user removes it: what is added next is trusted anew.
-    r.spaces.remove(&r.space).await.unwrap();
+    // The user removes it: what is added next is trusted anew. With its last
+    // pin gone the store has no file, as an empty one is refused.
     let pins = r.spaces.home_dir().join("site-login-seal-pins");
-    assert_eq!(std::fs::read_to_string(pins).unwrap(), "");
+    assert!(pins.exists());
+    r.spaces.remove(&r.space).await.unwrap();
+    assert!(!pins.exists());
 }
 
 /// Pins that cannot be read could hide a changed key, so nothing is sent.

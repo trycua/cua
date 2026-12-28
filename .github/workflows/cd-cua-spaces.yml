@@ -2312,6 +2312,13 @@ jobs:
       && (needs.build-linux-windows.result == 'success' || needs.build-linux-windows.result == 'skipped')
       && (needs.electron-plan.outputs.publish_electron != 'true' || needs.electron-publish.result == 'success')
     runs-on: ubuntu-latest
+    # Serialize publishing and rolling-feed updates across concurrent tag runs
+    # without cancelling in-flight builds, so read-modify-write
+    # updates to cua-spaces-latest, cua-install-latest, and the Latest badge do
+    # not race each other.
+    concurrency:
+      group: cd-cua-spaces-rolling-feeds
+      cancel-in-progress: false
     permissions:
       contents: write
       # Keyless Sigstore signing of the installer assets.
@@ -2550,6 +2557,7 @@ jobs:
         if: needs.build-macos.outputs.appcast == 'true' || needs.electron-mac.outputs.appcast == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           if ! gh release view cua-spaces-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -2560,7 +2568,18 @@ jobs:
               exit 1
             }
           fi
-          gh release upload cua-spaces-latest sparkle/cua-spaces-appcast.xml --clobber --repo "$GITHUB_REPOSITORY"
+          # Merge into the live appcast at publish time (make-appcast.sh ran during
+          # the macOS build and may be stale relative to a newer concurrent release),
+          # keeping items sorted newest-first and never regressing the top version.
+          rm -f sparkle-publish/cua-spaces-appcast.xml
+          python3 .github/scripts/feed_monotonic.py merge-appcast \
+            sparkle/cua-spaces-appcast.xml sparkle-publish/cua-spaces-appcast.xml \
+            --version "$VERSION" --paused-asset cua-spaces-appcast-paused.xml \
+            --repo "$GITHUB_REPOSITORY" --tag cua-spaces-latest
+          if [ -f sparkle-publish/cua-spaces-appcast.xml ]; then
+            python3 .github/scripts/sparkle_feed.py check sparkle-publish/cua-spaces-appcast.xml
+            gh release upload cua-spaces-latest sparkle-publish/cua-spaces-appcast.xml --clobber --repo "$GITHUB_REPOSITORY"
+          fi
       # Only a published release feeds installs and updates. A prerelease on
       # trycua/cua stays off the rolling feeds; on any other repository the
       # feeds are that repository's own, so they follow every release.
@@ -2600,9 +2619,18 @@ jobs:
               exit 1
             }
           fi
-          gh release upload cua-install-latest assets/release-artifacts.json \
-            stamped/install.sh stamped/install.ps1 stamped/uninstall.sh stamped/uninstall.ps1 \
-            --clobber --repo "$GITHUB_REPOSITORY"
+          # Never let an older out-of-order run regress release-artifacts.json
+          # (or overwrite newer stamped installer scripts) on cua-install-latest;
+          # preserve any newer sibling component published concurrently.
+          rm -f install-feed-publish/release-artifacts.json
+          python3 .github/scripts/feed_monotonic.py select-manifest \
+            assets/release-artifacts.json install-feed-publish/release-artifacts.json \
+            --component app --repo "$GITHUB_REPOSITORY" --tag cua-install-latest
+          if [ -f install-feed-publish/release-artifacts.json ]; then
+            gh release upload cua-install-latest install-feed-publish/release-artifacts.json \
+              stamped/install.sh stamped/install.ps1 stamped/uninstall.sh stamped/uninstall.ps1 \
+              --clobber --repo "$GITHUB_REPOSITORY"
+          fi
 
   # CUA-3128: a stable release must never ship without cua.ai following it.
   # The download page's HTML carries the version from trycua/cloud's release

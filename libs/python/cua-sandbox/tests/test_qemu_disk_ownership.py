@@ -89,6 +89,7 @@ def launches(monkeypatch, tmp_path):
     monkeypatch.setattr(build, "session_overlay_path", lambda name: tmp_path / "ovl" / f"{name}.q")
     monkeypatch.setattr(build, "user_image_path", lambda *a: tmp_path / "user.qcow2")
     (tmp_path / "user.qcow2").write_bytes(b"user layer")
+    (tmp_path / "user.json").write_text("{}")
     return calls
 
 
@@ -643,6 +644,7 @@ def _patch_native_sdk(monkeypatch) -> list[str]:
 
     async def fake_start(self, image, name, **opts):
         await self._image_ref(image, name, **opts)
+        self._ephemeral_by_name[name] = opts.get("ephemeral", self.ephemeral)
         return RuntimeInfo(host="127.0.0.1", api_port=3211, name=name)
 
     async def fake_delete(self, name: str) -> None:
@@ -1715,9 +1717,10 @@ async def test_native_runtime_per_call_ephemeral_override_and_fallback(monkeypat
     assert not persist_ovl.exists()
     assert rt_ephem._ephemeral_by_name == {}
 
-    # Unknown name falls back to constructor self.ephemeral.
+    # An unknown name is kept, whatever the constructor's default.
     await rt_ephem.stop("unknown-ephem")
-    assert sdk.deleted[-1] == "unknown-ephem"
+    assert sdk.suspended[-1] == "unknown-ephem"
+    assert "unknown-ephem" not in sdk.deleted
 
     rt_persist = NativeQEMURuntime(ephemeral=False)
     await rt_persist.start(image, "default-persist")

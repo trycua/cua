@@ -163,11 +163,12 @@ impl RegistryClient {
         }
     }
 
-    /// A client that authenticates with `creds` (for the registry they are
-    /// scoped to, or any registry when unscoped) before the usual chain.
-    pub fn with_credentials(creds: cua_vmm::RegistryCredentials) -> Self {
+    /// A client for `reference` that authenticates with `creds` before the
+    /// usual chain, on the registry they name (`reference`'s when they name
+    /// none) and no other.
+    pub fn with_credentials(creds: &cua_vmm::RegistryCredentials, reference: &str) -> Self {
         Self {
-            creds: Some(creds),
+            creds: Some(creds.bound_to(reference)),
             ..Self::default()
         }
     }
@@ -176,16 +177,20 @@ impl RegistryClient {
         &self.client
     }
 
-    /// Credentials for pushing to `r`: the whole chain, helper included (a
-    /// push is someone's deliberate act).
-    async fn push_auth(&self, r: &Reference) -> Result<RegistryAuth> {
-        let (a, source) = match &self.creds {
-            Some(c) if c.applies_to(r.resolve_registry()) => (
+    async fn resolve_push_auth(&self, registry: &str) -> (RegistryAuth, auth::AuthSource) {
+        match &self.creds {
+            Some(c) if c.applies_to(registry) => (
                 RegistryAuth::Basic(c.username.clone(), c.password.clone()),
                 auth::AuthSource::Explicit,
             ),
-            _ => auth::resolve(r.resolve_registry()).await,
-        };
+            _ => auth::resolve(registry).await,
+        }
+    }
+
+    /// Credentials for pushing to `r`: the whole chain, helper included (a
+    /// push is someone's deliberate act).
+    async fn push_auth(&self, r: &Reference) -> Result<RegistryAuth> {
+        let (a, source) = self.resolve_push_auth(r.resolve_registry()).await;
         tracing::debug!(registry = r.resolve_registry(), ?source, "registry auth");
         self.client.auth(r, &a, RegistryOperation::Push).await?;
         Ok(a)
@@ -469,7 +474,8 @@ impl RegistryClient {
             // monolithic upload, like oci-client's in-memory push_blob does.
             Err(oci_client::errors::OciDistributionError::SpecViolationError(violation)) => {
                 tracing::warn!(%violation, registry = r.resolve_registry(), "chunked blob push refused; retrying monolithically");
-                let (a, _) = auth::resolve(r.resolve_registry()).await;
+                let (a, source) = self.resolve_push_auth(r.resolve_registry()).await;
+                tracing::debug!(registry = r.resolve_registry(), ?source, "registry auth");
                 self.monolithic
                     .auth(&r, &a, RegistryOperation::Push)
                     .await?;

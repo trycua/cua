@@ -1019,6 +1019,13 @@ const FRONTMOST_PID_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "NSWorkspaceSessionDidResignActiveNotification",
 ];
 
+const WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS: &[&str] = &[
+    "NSWorkspaceDidHideApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
+    "NSWorkspaceSessionDidBecomeActiveNotification",
+    "NSWorkspaceSessionDidResignActiveNotification",
+];
+
 static FRONTMOST_PID: EventCache<i32> = EventCache::new();
 
 /// Immediately invalidate the cached frontmost process pid (called on
@@ -1034,9 +1041,12 @@ pub(crate) fn frontmost_pid_cache_generation() -> u64 {
     FRONTMOST_PID.generation()
 }
 
-pub(crate) fn handle_workspace_invalidation_notification() {
+pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
     invalidate_frontmost_pid_cache();
     crate::input::skylight::invalidate_primed_key_windows();
+    if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {
+        crate::windows::invalidate_window_description_cache();
+    }
 }
 
 /// Register the process-wide `NSWorkspace` activation, deactivation, hide,
@@ -1063,7 +1073,7 @@ pub(crate) fn ensure_frontmost_pid_observer() -> bool {
         for &name in FRONTMOST_PID_INVALIDATION_NOTIFICATIONS {
             let ns_name = NSString::from_str(name);
             let block = block2::RcBlock::new(move |_note: NonNull<NSNotification>| {
-                handle_workspace_invalidation_notification();
+                handle_workspace_invalidation_notification(name);
             });
             std::mem::forget(unsafe {
                 workspace_center.addObserverForName_object_queue_usingBlock(

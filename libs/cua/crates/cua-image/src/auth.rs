@@ -1,8 +1,9 @@
 //! Registry credentials: env → docker config (`auths` / credential helpers) →
 //! anonymous.
 //!
-//! * `CUA_REGISTRY_USERNAME` + `CUA_REGISTRY_PASSWORD` (optionally scoped with
-//!   `CUA_REGISTRY_HOST`).
+//! * `CUA_REGISTRY_USERNAME` + `CUA_REGISTRY_PASSWORD`, for one host only:
+//!   `CUA_REGISTRY_HOST`, else `ghcr.io` ([`cua_vmm::registry_auth`], the
+//!   rule the container engine's pulls share).
 //! * `GITHUB_TOKEN` for `ghcr.io` (user `GITHUB_ACTOR`, else `x-access-token`).
 //! * `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`: inline `auths`,
 //!   then `credHelpers`/`credsStore` via `docker-credential-<helper> get`
@@ -20,6 +21,7 @@
 use std::path::PathBuf;
 
 use base64::Engine;
+pub use cua_vmm::registry_auth::{env_credentials, normalize_registry, registry_of};
 use oci_client::secrets::RegistryAuth;
 
 /// Where a credential came from (for logs; never contains the secret).
@@ -59,19 +61,18 @@ pub async fn resolve_helper(registry: &str) -> Option<(RegistryAuth, AuthSource)
 }
 
 async fn resolve_chain(registry: &str, helpers: bool) -> (RegistryAuth, AuthSource) {
-    if let (Ok(u), Ok(p)) = (
-        std::env::var("CUA_REGISTRY_USERNAME"),
-        std::env::var("CUA_REGISTRY_PASSWORD"),
-    ) {
-        let scoped = std::env::var("CUA_REGISTRY_HOST").ok();
-        if scoped.as_deref().is_none_or(|h| h == registry) {
-            return (RegistryAuth::Basic(u, p), AuthSource::Env);
-        }
+    if let Some(c) = env_credentials(registry) {
+        return (RegistryAuth::Basic(c.username, c.password), AuthSource::Env);
     }
-    if registry == "ghcr.io"
-        && let Ok(tok) = std::env::var("GITHUB_TOKEN")
+    if normalize_registry(registry) == "ghcr.io"
+        && let Some(tok) = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
     {
-        let user = std::env::var("GITHUB_ACTOR").unwrap_or_else(|_| "x-access-token".into());
+        let user = std::env::var("GITHUB_ACTOR")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| "x-access-token".into());
         return (RegistryAuth::Basic(user, tok), AuthSource::GithubToken);
     }
     if let Some(cfg) = docker_config() {
@@ -128,11 +129,22 @@ async fn helper_login(helper: &str, registry: &str) -> Option<(String, String)> 
     login
 }
 
+fn is_valid_aws_region(region: &str) -> bool {
+    !region.is_empty()
+        && !region.starts_with('-')
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Region of a private ECR host (`<acct>.dkr.ecr.<region>.amazonaws.com`).
 pub fn ecr_region(registry: &str) -> Option<&str> {
-    let rest = registry.split_once(".dkr.ecr.")?.1;
+    let (account, rest) = registry.split_once(".dkr.ecr.")?;
+    if account.len() != 12 || !account.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let region = rest.strip_suffix(".amazonaws.com")?;
-    (!region.is_empty() && !region.contains('.')).then_some(region)
+    is_valid_aws_region(region).then_some(region)
 }
 
 /// A private ECR login token for `region` from the caller's AWS CLI
@@ -146,6 +158,9 @@ pub async fn aws_ecr_login(region: &str) -> Option<String> {
 async fn aws_ecr_password(region: &str) -> Option<String> {
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
+    if !is_valid_aws_region(region) {
+        return None;
+    }
     static CACHE: OnceLock<Mutex<std::collections::HashMap<String, (String, Instant)>>> =
         OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -301,8 +316,28 @@ mod tests {
             ecr_region("123456789012.dkr.ecr.us-west-2.amazonaws.com"),
             Some("us-west-2")
         );
-        assert_eq!(ecr_region("public.ecr.aws"), None);
-        assert_eq!(ecr_region("ghcr.io"), None);
+        assert_eq!(
+            ecr_region("123456789012.dkr.ecr.us-gov-west-1.amazonaws.com"),
+            Some("us-gov-west-1")
+        );
+        for bad in [
+            "public.ecr.aws",
+            "ghcr.io",
+            "12345678901.dkr.ecr.us-west-2.amazonaws.com",
+            "1234567890123.dkr.ecr.us-west-2.amazonaws.com",
+            "12345678901a.dkr.ecr.us-west-2.amazonaws.com",
+            "evil.123456789012.dkr.ecr.us-west-2.amazonaws.com",
+            ".dkr.ecr.us-west-2.amazonaws.com",
+            "123456789012.dkr.ecr.-us-west-2.amazonaws.com",
+            "123456789012.dkr.ecr.--endpoint-url.amazonaws.com",
+            "123456789012.dkr.ecr.US-WEST-2.amazonaws.com",
+            "123456789012.dkr.ecr.us_west_2.amazonaws.com",
+            "123456789012.dkr.ecr.us-west-2.evil.amazonaws.com",
+            "123456789012.dkr.ecr..amazonaws.com",
+            "123456789012.dkr.ecr.us-west-2.amazonaws.com:5000",
+        ] {
+            assert_eq!(ecr_region(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ $env:CUA_INSTALL_NO_RUN = $null
 Set-StrictMode -Version 3
 $ErrorActionPreference = 'Stop'
 $VerbosePreference = 'Continue'
-$Installer = if ($Scenario -in @('msi', 'fallback')) { 'msi' } else { 'nsis' }
+$Installer = if ($Scenario -in @('msi', 'msi-NotSigned', 'fallback')) { 'msi' } else { 'nsis' }
 $DryRun = $Scenario -eq 'dry-run'
 $Mode = 'client'
 $RequireSignature = $false
@@ -32,9 +32,10 @@ if ($Scenario -notin @('missing-certificate', 'verifier-error')) {
         'case' { 'cua AI, Inc.' }
         default { 'Cua AI, Inc.' }
     }
+    $org = if ($Scenario -eq 'wrong-organization') { 'Other Organization' } else { 'Cua AI, Inc.' }
     $key = [System.Security.Cryptography.RSA]::Create(2048)
     $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
-        "CN=`"$cn`", O=Test", $key,
+        "CN=`"$cn`", O=`"$org`", L=San Francisco, C=US", $key,
         [System.Security.Cryptography.HashAlgorithmName]::SHA256,
         [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
     $script:certificate = $request.CreateSelfSigned(
@@ -45,13 +46,18 @@ function Confirm-Step { return $true }
 function Find-Artifact {
     return $Scenario -ne 'fallback'
 }
-function Get-Artifact { return '/tmp/cua-spaces-setup.exe' }
+function Get-Artifact { return @{ Path = '/tmp/cua-spaces-setup.exe'; Signed = $false } }
 function Get-AuthenticodeSignature {
     [CmdletBinding()]
     param([string]$LiteralPath)
     $script:inspected += $LiteralPath
     if ($Scenario -eq 'verifier-error') { throw 'verifier unavailable' }
-    $status = if ($Scenario -in @('NotSigned', 'HashMismatch')) { $Scenario } else { 'Valid' }
+    $status = switch ($Scenario) {
+        'NotSigned' { 'NotSigned' }
+        'msi-NotSigned' { 'NotSigned' }
+        'HashMismatch' { 'HashMismatch' }
+        default { 'Valid' }
+    }
     return [pscustomobject]@{
         Status = $status
         StatusMessage = "fixture: $status"
@@ -88,6 +94,7 @@ class SpacesInstallerAuthenticodeTests(unittest.TestCase):
             harness.write_text(HARNESS)
             for scenario in (
                 "wrong-publisher",
+                "wrong-organization",
                 "valid",
                 "NotSigned",
                 "HashMismatch",
@@ -97,6 +104,7 @@ class SpacesInstallerAuthenticodeTests(unittest.TestCase):
                 "verifier-error",
                 "dry-run",
                 "msi",
+                "msi-NotSigned",
                 "fallback",
             ):
                 with self.subTest(scenario=scenario):
@@ -117,7 +125,7 @@ class SpacesInstallerAuthenticodeTests(unittest.TestCase):
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     data = json.loads(result.stdout.splitlines()[-1])
-                    if scenario in ("dry-run", "msi"):
+                    if scenario == "dry-run":
                         self.assertEqual(data["inspected"], [])
                     else:
                         self.assertEqual(data["inspected"], ["/tmp/cua-spaces-setup.exe"])
@@ -132,13 +140,13 @@ class SpacesInstallerAuthenticodeTests(unittest.TestCase):
                         else:
                             self.assertEqual(launch["file"], "/tmp/cua-spaces-setup.exe")
                             self.assertIn("/S", launch["arguments"])
-                            verified = next(
-                                i
-                                for i, event in enumerate(data["events"])
-                                if "verified the Authenticode signature" in event
-                                and "Cua AI, Inc." in event
-                            )
-                            self.assertLess(verified, data["events"].index("launch"))
+                        verified = next(
+                            i
+                            for i, event in enumerate(data["events"])
+                            if "verified the Authenticode signature" in event
+                            and "Cua AI, Inc." in event
+                        )
+                        self.assertLess(verified, data["events"].index("launch"))
                     else:
                         self.assertEqual(data["launches"], [])
                         self.assertFalse(data["didApp"])
@@ -146,15 +154,15 @@ class SpacesInstallerAuthenticodeTests(unittest.TestCase):
                             self.assertEqual(data["error"], "")
                         else:
                             self.assertIn("signature", data["error"].lower())
-                            self.assertIn("refusing to run installer", data["error"])
+                            self.assertIn("refusing to install it", data["error"])
                             self.assertEqual(data["errorKind"], "signature")
 
     @unittest.skipIf(PWSH, "behavioral harness checks ordering with PowerShell")
     def test_signature_precedes_execution_without_powershell(self):
         source = INSTALLER.read_text()
         app = source.split("function Install-App(", 1)[1].split("function Get-DriverBinDir", 1)[0]
-        self.assertLess(app.index("if ($DryRun)"), app.index("Get-AuthenticodeSignature"))
-        self.assertLess(app.index("Get-AuthenticodeSignature"), app.index("Start-Process"))
+        self.assertLess(app.index("if ($DryRun)"), app.index("Assert-Authenticode"))
+        self.assertLess(app.index("Assert-Authenticode"), app.index("Start-Process"))
 
 
 if __name__ == "__main__":

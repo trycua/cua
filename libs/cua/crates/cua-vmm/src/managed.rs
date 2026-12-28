@@ -1647,17 +1647,14 @@ async fn ensure_disk(dl: &mut Downloads) -> Result<PathBuf> {
 }
 
 /// A pull token for [`DISK_REPOSITORY`]: anonymous, or with the
-/// `CUA_REGISTRY_USERNAME`/`PASSWORD` credentials container pulls use.
+/// environment's registry credentials when they are for ghcr.io.
 #[cfg(feature = "lume")]
 async fn ghcr_token() -> Result<String> {
     let url =
         format!("https://ghcr.io/token?scope=repository:{DISK_REPOSITORY}:pull&service=ghcr.io");
     let mut req = http()?.get(url);
-    if let (Ok(u), Ok(p)) = (
-        std::env::var("CUA_REGISTRY_USERNAME"),
-        std::env::var("CUA_REGISTRY_PASSWORD"),
-    ) {
-        req = req.basic_auth(u, Some(p));
+    if let Some(c) = crate::registry_auth::env_credentials("ghcr.io") {
+        req = req.basic_auth(c.username, Some(c.password));
     }
     let res = req
         .send()

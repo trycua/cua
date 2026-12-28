@@ -828,9 +828,10 @@ impl MockState {
         *self.version.lock().unwrap() = Some(version.to_string());
     }
 
-    /// Report `key` as this mock guest's sealed-delivery public key (S1).
-    pub fn set_machine_seal_public_key(&self, key: [u8; 32]) {
-        *self.machine_seal_public_key.lock().unwrap() = key.to_vec();
+    /// Report `key` as this mock guest's sealed-delivery public key (S1);
+    /// a real one is 32 bytes.
+    pub fn set_machine_seal_public_key(&self, key: impl Into<Vec<u8>>) {
+        *self.machine_seal_public_key.lock().unwrap() = key.into();
     }
 
     /// Report `id` as who this mock guest is for sealed calls.

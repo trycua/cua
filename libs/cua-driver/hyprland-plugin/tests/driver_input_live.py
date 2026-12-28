@@ -51,7 +51,7 @@ class MCP:
         self.process = subprocess.Popen(
             # The service must already be started with unrestricted permission
             # mode and --dangerously-bypass-approvals; the MCP proxy cannot set it.
-            [str(args.driver), "mcp", "--socket", str(args.driver_socket)],
+            [str(args.driver), "mcp", "--legacy-mcp", "--socket", str(args.driver_socket)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
             text=True, bufsize=1)
         self.counter = 0

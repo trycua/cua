@@ -178,6 +178,11 @@ sb = await Sandbox.create(image)
 Without a secret, local pulls also use `CUA_REGISTRY_*`, `GITHUB_TOKEN` for
 `ghcr.io`, your Docker config and ECR credentials.
 
+`CUA_REGISTRY_USERNAME` and `CUA_REGISTRY_PASSWORD` go to one registry only: the
+host in `CUA_REGISTRY_HOST`, or `ghcr.io` when it is not set. Set it (with the
+port, if any) to pull from another private registry, for example
+`CUA_REGISTRY_HOST=registry.example.com:5000`.
+
 ```bash test="cli-shape" id="cua-sb-create"
 cua sb create ghcr.io/acme/agent:1.4 \
   --registry-secret env:CUA_REGISTRY_USERNAME:CUA_REGISTRY_PASSWORD

@@ -4,7 +4,7 @@
 //! `set_value`: write the value through accessibility, and type it over the
 //! old one where the control takes keys alone.
 
-use super::{aimed, front, held, with_front, Sent};
+use super::{aimed, front, held, Sent};
 use crate::{
     action_record::{ActionEffect, ActualDelivery, EvidenceKind},
     os_backend::{
@@ -69,15 +69,15 @@ async fn focus_after_write<B: Values>(
     let Some(front) = front(os, &act) else {
         return sent;
     };
-    let focused = with_front(os, front, move |os, guard| {
-        Ok(os.control_focus(&Held::Front(guard), &act))
+    let fallback = sent.clone();
+    let focused = held(os, front, move |os, guard| {
+        Ok(match os.control_focus(&Held::Front(guard), &act) {
+            Ok(()) => sent,
+            Err(refusal) => focus_unconfirmed(sent, refusal),
+        })
     })
     .await;
-    match focused {
-        Ok((Ok(()), after)) => after(sent),
-        Ok((Err(refusal), after)) => after(focus_unconfirmed(sent, refusal)),
-        Err(refusal) => focus_unconfirmed(sent, refusal),
-    }
+    focused.unwrap_or_else(|refusal| focus_unconfirmed(fallback, refusal))
 }
 
 fn focus_unconfirmed(mut sent: DeliveryOutcome, refusal: Refusal) -> DeliveryOutcome {

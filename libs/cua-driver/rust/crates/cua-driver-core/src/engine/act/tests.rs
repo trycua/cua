@@ -35,6 +35,9 @@ pub(crate) struct Acts {
     focus_written: bool,
     /// `control_focus` returns this refusal detail.
     focus_refused: Option<&'static str>,
+    /// `Foreground::after` verifies it runs on the blocking `in_turn` thread
+    /// where `block_on` is legal, never on the caller's tokio worker thread.
+    after_blocks_on_runtime: bool,
     field: Mutex<TextField>,
 }
 
@@ -57,18 +60,40 @@ struct TextField {
     committed: Option<cua_driver_contract::ActionCommit>,
 }
 
-pub(crate) struct Guard(Log);
+pub(crate) struct Guard {
+    log: Log,
+    acquired_on: std::thread::ThreadId,
+    after_blocks_on_runtime: bool,
+}
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.0.lock().unwrap().push("give back".to_owned());
+        self.log.lock().unwrap().push("give back".to_owned());
     }
 }
 
 impl Foreground for Guard {
     fn after(&self) -> AfterRelease {
-        let log = self.0.clone();
+        let log = self.log.clone();
+        let acquired_on = self.acquired_on;
+        let check = self.after_blocks_on_runtime;
         Box::new(move |sent| {
+            if check {
+                // Matches Linux post-release AT-SPI queries: calling `block_on`
+                // on a separate runtime (or the current handle) panics with
+                // "Cannot start a runtime from within a runtime" if `after`
+                // escaped `in_turn` onto a tokio worker thread.
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(async {});
+                tokio::runtime::Handle::current().block_on(async {});
+                assert_eq!(
+                    std::thread::current().id(),
+                    acquired_on,
+                    "Foreground::after must run on the in_turn thread"
+                );
+            }
             log.lock().unwrap().push("look".to_owned());
             sent.note("A window opened.")
         })
@@ -85,7 +110,11 @@ impl Acts {
         if let Some(detail) = self.front_refused {
             return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
         }
-        Ok(Guard(self.log.clone()))
+        Ok(Guard {
+            log: self.log.clone(),
+            acquired_on: std::thread::current().id(),
+            after_blocks_on_runtime: self.after_blocks_on_runtime,
+        })
     }
 
     fn send(&self, step: impl Into<String>, mode: ActualDelivery) -> Sent {
@@ -246,7 +275,14 @@ impl<const OS: char> Values for Fake<OS> {
         J: FnOnce(&Guard, &Aimed<Self, String>) -> Sent + Send + 'static,
     {
         self.0.acts.say("hold keys");
-        job(&Guard(self.0.acts.log.clone()), &act)
+        job(
+            &Guard {
+                log: self.0.acts.log.clone(),
+                acquired_on: std::thread::current().id(),
+                after_blocks_on_runtime: self.0.acts.after_blocks_on_runtime,
+            },
+            &act,
+        )
     }
     fn typed_by(&self, _: &Held<'_, Self>) -> ActionTransport {
         ActionTransport::LinuxXTest
@@ -718,4 +754,41 @@ async fn an_unconfirmed_post_write_focus_keeps_the_write_and_marks_commit_unprov
         .await
         .unwrap();
     assert_eq!(sent.record.committed, Some(ActionCommit::NotCommitted));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_after_runs_inside_in_turn_not_on_a_tokio_worker() {
+    tokio::spawn(async {
+        let clicked = os(Acts {
+            after_blocks_on_runtime: true,
+            ..Acts::default()
+        });
+        let sent = click(&clicked, input(press(), FRONT)).await.unwrap();
+        assert_eq!(sent.notes, ["A window opened."]);
+        assert!(steps(&clicked).ends_with(&["give back".to_owned(), "look".to_owned()]));
+
+        for focus_refused in [None, Some("element is not keyboard-focusable")] {
+            let written = os(Acts {
+                a11y: true,
+                focus_written: true,
+                focus_refused,
+                after_blocks_on_runtime: true,
+                ..Acts::default()
+            });
+            let sent = set_value(&written, input("after".to_owned(), FRONT))
+                .await
+                .unwrap();
+            assert_eq!(
+                sent.notes.last().map(AsRef::as_ref),
+                Some("A window opened."),
+                "focus_refused={focus_refused:?}"
+            );
+            assert!(
+                steps(&written).ends_with(&["give back".to_owned(), "look".to_owned()]),
+                "focus_refused={focus_refused:?}"
+            );
+        }
+    })
+    .await
+    .unwrap();
 }

@@ -364,11 +364,16 @@ impl DesktopRead {
         }
         let display_only = args["display_only"] == true;
         let encoding = screenshot_encoding("get_desktop_state", &args);
+        let input = desktop_state_input(args)?;
+        let encoding = match input.metadata_only {
+            Some(_) => ScreenshotEncoding::Png,
+            None => encoding?,
+        };
         Ok(Self {
             display_only,
             encoding,
             crop,
-            input: desktop_state_input(args)?,
+            input,
             call,
         })
     }

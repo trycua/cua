@@ -81,12 +81,14 @@ fn owned_window(pid: u64, window: u64, owner: Option<u32>) -> Result<(), Refusal
     Err(Refusal::new(code, detail).target(u32::try_from(pid).ok(), window))
 }
 
+pub type WindowAtPoint = fn(i64, f64, f64) -> Option<u64>;
+
 /// Synchronous native lookups used by the wire's pid-only disambiguation.
 /// The session owns all token and snapshot lookups.
 #[derive(Clone, Copy)]
 pub struct TargetResolver {
     pub candidates: fn(i64) -> Vec<WindowTargetCandidate>,
-    pub point: Option<fn(i64, f64, f64) -> Option<u64>>,
+    pub point: Option<WindowAtPoint>,
     pub fallback: Option<fn(i64, bool) -> Option<u64>>,
     pub window_owner: Option<fn(u64) -> Option<u32>>,
     pub not_found_note: Option<fn(i64) -> Option<String>>,

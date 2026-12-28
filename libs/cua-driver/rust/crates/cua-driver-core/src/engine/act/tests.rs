@@ -584,16 +584,7 @@ async fn a_multipoint_drag_routes_all_waypoints_through_both_delivery_modes() {
         let sent = format!("{step} [(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (20.0, 20.0)]");
         assert!(steps(&desk).contains(&sent));
 
-        // Exercise wire decoding, typed session admission and dispatch together.
-        let mut driver = crate::Driver::new(desk.clone(), Default::default());
-        driver
-            .services
-            .operations
-            .insert("drag".into(), Operation::Drag);
-        driver
-            .services
-            .describe(Operation::Drag.definition(TestOs::PLATFORM));
-        let session = Arc::new(driver).session(Default::default());
+        let session = with_tools(&desk, &[Operation::Drag]).session(Default::default());
         let result = session
             .invoke(
                 "drag",
@@ -1148,22 +1139,24 @@ async fn cropped_window_and_desktop_map_clicks_and_every_drag_waypoint() {
                 .iter()
                 .any(|x| x == "drag behind [(3.0, 2.0), (5.0, 1.0)]"));
         }
-        if !desktop {
-            for (name, extra) in [
-                ("hover", json!({})),
-                ("scroll", json!({"direction":"down"})),
-                ("type_text", json!({"text":"hi"})),
-                ("press_key", json!({"key":"a"})),
-            ] {
-                let mut request = action.clone();
-                request
-                    .as_object_mut()
-                    .unwrap()
-                    .extend(extra.as_object().unwrap().clone());
-                request["x"] = json!(1);
-                request["y"] = json!(0.5);
-                request["capture_id"] = json!(capture().await);
-                let r = call(&session, name, request).await;
+        for (name, extra) in [
+            ("hover", json!({})),
+            ("scroll", json!({"direction":"down"})),
+            ("type_text", json!({"text":"hi"})),
+            ("press_key", json!({"key":"a"})),
+        ] {
+            let mut request = action.clone();
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            request["x"] = json!(1);
+            request["y"] = json!(0.5);
+            for named in [false, true] {
+                if named {
+                    request["capture_id"] = json!(capture().await);
+                }
+                let r = call(&session, name, request.clone()).await;
                 assert_ne!(r.is_error, Some(true), "{r:?}");
                 assert_eq!(
                     desk.0.acts.aimed.lock().unwrap().pop(),

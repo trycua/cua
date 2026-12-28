@@ -56,7 +56,7 @@ use cua_driver_core::{
     background_input::BackgroundAction,
     command::DeliveryMode,
     desktop_state::{desktop, spawn_blocking},
-    os::{notes, Aimed, Attempt, DeliveryOutcome, FocusClick, Input, Key, Refusal},
+    os::{notes, Aimed, Attempt, DeliveryOutcome, Input, Key, Refusal},
 };
 use std::time::{Duration, Instant};
 
@@ -301,8 +301,9 @@ impl Native {
             return self.key_screen(input).await;
         }
         let mut act = Aimed::prepare(self, input, Self::key_aim, Self::key_show).await?;
-        if act.input.point.is_some() && !self.key_focus_at(&mut act).await? {
-            act.focus(self).await?;
+        // The menu route places focus after it makes the window key.
+        if act.aim.menu.is_none() {
+            act.aim.focus_point(self, &act.input).await?;
         }
         if let Attempt::Done(sent) = self.control_key(&mut act).await? {
             return Ok(sent);
@@ -394,14 +395,6 @@ impl Native {
         if input.point.is_none() && aim.menu.is_none() {
             aim.place_cursor(self, input).await;
         }
-    }
-
-    async fn key_focus_at(&self, Aimed { input, aim }: &mut Act) -> Result<bool, Refusal> {
-        // The menu route focuses the point after it made the window key.
-        if aim.menu.is_none() {
-            aim.focus_point(self, input).await?;
-        }
-        Ok(true)
     }
 
     /// The focus click already brought the window forward for its keys, and a
@@ -634,17 +627,10 @@ impl KeyAim {
         os: &Native,
         input: &Input<Native, Key>,
     ) -> Result<(), Refusal> {
-        let Some(point) = input.point else {
+        let Some(click) = input.focus_click(self.window.map(u64::from)) else {
             return Ok(());
         };
         self.snapshot.invalidate_after_mutation();
-        let click = FocusClick {
-            pid: input.pid,
-            window_id: self.window.map(u64::from),
-            point,
-            native: false,
-            parent: &input.call,
-        };
         let focused = focus_by_pixel(os, click, input.call.delivery.is_foreground(), None).await;
         if focused.is_err() {
             self.release_scope().await;

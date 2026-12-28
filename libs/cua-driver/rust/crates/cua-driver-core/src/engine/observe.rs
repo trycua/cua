@@ -167,7 +167,7 @@ pub struct DesktopRead {
     pub(crate) crop: Option<crate::region::Crop>,
     pub(crate) call: Call,
     pub(crate) display_only: bool,
-    pub(crate) encoding: Result<ScreenshotEncoding, ToolResult>,
+    pub(crate) encoding: ScreenshotEncoding,
     pub(crate) input: cua_driver_contract::GetDesktopStateInput,
 }
 pub(crate) async fn desktop<B: Os>(os: &B, read: DesktopRead) -> Result<Outcome, ToolResult> {
@@ -193,7 +193,6 @@ pub(crate) async fn desktop<B: Os>(os: &B, read: DesktopRead) -> Result<Outcome,
         }
         None => {}
     }
-    let encoding = encoding?;
     let file = input.screenshot_out_file.map(output_path);
     let os = os.clone();
     spawn_blocking(move || {

@@ -37,6 +37,18 @@ pub struct Input<B: Os, T> {
     pub point: Option<(f64, f64)>,
 }
 impl<B: Os, T> Input<B, T> {
+    /// The focus point is already in native pixels after capture admission
+    /// or an implicit region transform. A second scale would miss the control.
+    pub fn focus_click(&self, window_id: Option<u64>) -> Option<FocusClick<'_>> {
+        Some(FocusClick {
+            pid: self.pid,
+            window_id,
+            point: self.point?,
+            native: self.call.pixels == Pixels::Native,
+            parent: &self.call,
+        })
+    }
+
     pub fn index(&self) -> Option<usize> {
         match &self.element {
             ResolvedElement::None => None,
@@ -130,7 +142,10 @@ impl FocusClick<'_> {
 
     pub async fn send<B: Os>(&self, os: &B, foreground: bool) -> Result<(), Refusal> {
         let call = self.call(foreground);
-        os.admit_pid(self.pid, call.prompt)?;
+        let desktop = call.desktop_scope && self.pid == 0;
+        if !desktop {
+            os.admit_pid(self.pid, call.prompt)?;
+        }
         let focus_only = os.capabilities().focus_without_press && !foreground;
         let click = Input {
             call,
@@ -143,7 +158,7 @@ impl FocusClick<'_> {
                 recorded: None,
                 hold: None,
             },
-            desktop: false,
+            desktop,
             pid: self.pid,
             window_id: self.window_id,
             element: ResolvedElement::None,

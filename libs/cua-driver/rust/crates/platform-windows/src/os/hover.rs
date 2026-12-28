@@ -23,8 +23,6 @@ impl Native {
         self.bg_hover(act).await
     }
 
-    /// Where the drawn cursor goes, on the screen.
-
     async fn hover_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
         let (x, y) = input.point.unwrap_or_default();
         crate::input::mouse::move_cursor_desktop(x as i32, y as i32)?;

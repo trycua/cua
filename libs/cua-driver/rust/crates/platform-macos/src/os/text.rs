@@ -43,10 +43,7 @@ use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, EscalationKind, EvidenceKind},
     background_input::BackgroundAction,
-    os::{
-        notes, Aimed, Attempt, DeliveryOutcome, ElementName, FocusClick, Input, Refusal,
-        RefusalCode, Text,
-    },
+    os::{notes, Aimed, Attempt, DeliveryOutcome, ElementName, Input, Refusal, RefusalCode, Text},
     typed_text::{
         appends_prefix, await_typed_delivery, ax_insert_progress, reported_delivery, retype_from,
         TypedProgress, DELIVERY_DRAIN_TIMEOUT,
@@ -84,8 +81,9 @@ impl Native {
             return self.text_screen(input).await;
         }
         let mut act = Aimed::prepare(self, input, Self::text_aim, Self::text_show).await?;
-        if act.input.point.is_some() && !self.text_focus_at(&mut act).await? {
-            act.focus(self).await?;
+        // Renderers may need a click to establish keyboard focus.
+        if let Some(click) = act.input.focus_click(act.aim.window.map(u64::from)) {
+            focus_by_pixel(self, click, act.input.call.delivery.is_foreground(), None).await?;
         }
         if let Attempt::Done(sent) = self.control_insert_text(&mut act).await? {
             return Ok(sent);
@@ -189,22 +187,6 @@ impl Native {
             // The focus click shows it.
             _ => {}
         }
-    }
-
-    /// The click gives a Chromium or Electron renderer the keyboard focus that
-    /// accessibility cannot.
-    async fn text_focus_at(&self, Aimed { input, aim }: &mut Act) -> Result<bool, Refusal> {
-        if let Some(point) = input.point {
-            let click = FocusClick {
-                pid: input.pid,
-                window_id: aim.window.map(u64::from),
-                point,
-                native: false,
-                parent: &input.call,
-            };
-            focus_by_pixel(self, click, input.call.delivery.is_foreground(), None).await?;
-        }
-        Ok(true)
     }
 
     fn text_front(&self, Aimed { input, aim }: &Act) -> Option<Front> {

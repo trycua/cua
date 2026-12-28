@@ -4,7 +4,7 @@
 //! Shared ordering for resolved input. The OS supplies its native target
 //! and delivery functions. A guard never crosses an await.
 mod value;
-use crate::os::{with_foreground, DeliveryOutcome, FocusClick, Input, Os, Refusal};
+use crate::os::{with_foreground, DeliveryOutcome, Input, Os, Refusal};
 use cua_driver_contract::ActionCommit;
 pub use value::{focus_after_write, Edit};
 
@@ -39,14 +39,7 @@ impl<O: Os, T: Send + Sync + 'static, A: Send + Sync + 'static> Aimed<O, T, A> {
 
     /// Place keyboard focus with a full, guarded click only when required.
     pub async fn focus(&self, os: &O) -> Result<(), Refusal> {
-        if let Some(point) = self.input.point {
-            let click = FocusClick {
-                pid: self.input.pid,
-                window_id: self.input.window_id,
-                point,
-                native: self.input.call.pixels == crate::command::Pixels::Native,
-                parent: &self.input.call,
-            };
+        if let Some(click) = self.input.focus_click(self.input.window_id) {
             click
                 .send(os, self.input.call.delivery.is_foreground())
                 .await?;

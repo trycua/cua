@@ -227,8 +227,6 @@ impl Native {
         sent.map(named).map(Written::Done)
     }
 
-    /// The exact window as its app's key window.
-
     async fn type_behind(&self, act: Act) -> Sent {
         let os = self.clone();
         guarded_write(act.aim.field.pid, move || {

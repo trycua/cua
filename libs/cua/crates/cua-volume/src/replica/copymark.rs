@@ -26,8 +26,8 @@ pub struct CopyMark {
     /// (the log has the rest); `None` while it is not whole.
     pub complete: Option<Pos>,
     /// This machine owned the volume and found its log cut short: other
-    /// machines may know records it does not. The first one it meets makes
-    /// it start a new era.
+    /// machines may know records it does not. The first write or the first
+    /// machine it meets makes it start a new era.
     #[serde(default)]
     pub lost_log: bool,
     /// The era that makes up for a log cut short, from before it begins until
@@ -148,9 +148,10 @@ impl Inner {
         st.eras.owner() == self.me && st.copy.lost_log && st.copy.restart == Some(st.eras.epoch())
     }
 
-    /// Finishes [`Inner::restart_pending`] (state lock held).
+    /// Starts the log over in a new era (or finishes one already begun) when
+    /// this owner lost records from it (state lock held).
     pub(super) fn finish_restart(&self, st: &mut State) -> Result<()> {
-        if self.restart_pending(st) {
+        if st.eras.owner() == self.me && st.copy.lost_log {
             self.start_over(st, Pos::ZERO)?;
             self.wake.notify_one();
         }

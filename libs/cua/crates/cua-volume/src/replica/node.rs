@@ -1344,6 +1344,7 @@ impl Inner {
             } else {
                 if b.epoch > st.eras.epoch() && st.eras.adopt_from(&b.eras) {
                     let _ = save_eras(&self.dir, &st.eras);
+                    self.refresh_roles(&mut st);
                     reconcile = true;
                 }
                 if !b.lineage.is_empty() {

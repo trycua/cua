@@ -113,7 +113,7 @@ impl Inner {
     fn orders_writes(&self, st: &State) -> bool {
         st.eras.owner() == self.me
             && st.eras.divergence(st.log.tail()).is_none()
-            && !self.restart_pending(st)
+            && !st.copy.lost_log
     }
 
     /// Whether `turn` may still log what it wrote: this machine orders
@@ -252,6 +252,9 @@ impl Inner {
         }
         if !ops.is_empty() || !unsure.is_empty() {
             let mut st = self.st.lock().await;
+            if st.eras.divergence(st.log.tail()).is_none() {
+                self.finish_restart(&mut st)?;
+            }
             let tail = st.log.tail();
             if self.orders_writes(&st) {
                 let epoch = st.eras.epoch();
@@ -814,6 +817,18 @@ impl Inner {
         {
             remap.insert(meta.version.clone(), h.version.clone());
             return Outcome::Merged;
+        }
+        // A divergent-tail replay after a lost log can return a version the
+        // owner already holds and deleted; match `offer_unseen` and keep the
+        // delete (a key left headless with no delete marker is still restored).
+        if head.is_none()
+            && matches!(cond, Condition::None)
+            && self.store.versions(&op.key).await.is_ok_and(|vs| {
+                vs.first().is_some_and(|v| v.deleted)
+                    && vs.iter().any(|v| v.version == meta.version)
+            })
+        {
+            return Outcome::Kept;
         }
         let Some(body) = body else {
             // The head had this content when we looked, and changed since.
@@ -2391,5 +2406,197 @@ mod tests {
         };
         assert_eq!((p.key.as_str(), &p.meta), ("a", &None));
         assert_eq!(p.base, Some(a.version));
+    }
+
+    async fn try_open(dir: &std::path::Path) -> Result<ReplicaNode> {
+        let (transport, _) = SimNet::new().join("studio");
+        ReplicaNode::open(
+            Config::fast(),
+            "studio",
+            "studio",
+            dir,
+            FsBackend::new(dir.join("data")),
+            Arc::new(transport),
+            vec![],
+        )
+        .await
+    }
+
+    fn damage_log(dir: &std::path::Path, gone: bool) {
+        let log = dir.join("replica/oplog.jsonl");
+        if gone {
+            std::fs::remove_file(&log).unwrap();
+        } else {
+            let mut bytes = std::fs::read(&log).unwrap();
+            bytes.extend_from_slice(b"{\"pos\":{\"ep");
+            std::fs::write(&log, bytes).unwrap();
+        }
+    }
+
+    /// A solo owner whose log was cut short or removed cannot order writes in
+    /// the old era: its first write starts a new era before writing, reuses
+    /// that era across retries, and commits at `(epoch + 1, 1)`.
+    #[tokio::test]
+    async fn a_lost_log_owner_starts_a_new_era_before_writing() {
+        for gone in [false, true] {
+            for delete in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let node = open(dir.path()).await;
+                put(&node, "a", b"a").await;
+                put(&node, "b", b"b").await;
+                drop(node);
+                damage_log(dir.path(), gone);
+
+                let base = if gone {
+                    Pos { epoch: 1, seq: 0 }
+                } else {
+                    Pos { epoch: 1, seq: 2 }
+                };
+                let node = open(dir.path()).await;
+                {
+                    let st = node.inner.st.lock().await;
+                    assert_eq!((st.eras.epoch(), st.log.tail()), (1, base));
+                    assert!(st.copy.lost_log && st.copy.restart.is_none());
+                    assert!(!node.inner.orders_writes(&st));
+                }
+                let in_the_way = node.inner.dir.join("oplog.tmp");
+                std::fs::create_dir(&in_the_way).unwrap();
+                let do_write = async || {
+                    if delete {
+                        node.inner.owner_delete("b", Condition::None).await
+                    } else {
+                        node.inner
+                            .owner_put("c", Body::Bytes(b"c".to_vec()), Condition::None)
+                            .await
+                            .map(|(_, pos)| pos)
+                    }
+                };
+                for _ in 0..2 {
+                    do_write().await.unwrap_err();
+                    let st = node.inner.st.lock().await;
+                    assert_eq!((st.eras.epoch(), st.log.tail()), (2, base));
+                    assert!(st.copy.lost_log && st.copy.restart == Some(2));
+                }
+                std::fs::remove_dir(&in_the_way).unwrap();
+                let pos = do_write().await.unwrap();
+                let floor = Pos { epoch: 2, seq: 0 };
+                let want = Pos { epoch: 2, seq: 1 };
+                assert_eq!(pos, want);
+                let st = node.inner.st.lock().await;
+                assert_eq!((st.eras.epoch(), st.eras.current().base), (2, base));
+                assert_eq!((st.log.floor(), st.log.tail()), (floor, want));
+                assert!(!st.copy.lost_log && st.copy.restart.is_none());
+                assert!(node.inner.orders_writes(&st));
+                drop(st);
+                if delete {
+                    assert!(node.inner.store.head("b").await.unwrap().is_none());
+                } else {
+                    assert!(node.inner.store.head("c").await.unwrap().is_some());
+                }
+            }
+        }
+    }
+
+    /// Startup intent recovery on an owner with a lost log starts the new era
+    /// before committing, and keeps the intent until the new log succeeds.
+    #[tokio::test]
+    async fn a_lost_log_owner_starts_a_new_era_before_recovering_intent() {
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            put(&node, "a", b"a").await;
+            put(&node, "b", b"b").await;
+            unfinished_write(&node, &[("c", None)]).await;
+            node.inner
+                .store
+                .put("c", b"c".to_vec(), Condition::None)
+                .await
+                .unwrap();
+            drop(node);
+            damage_log(dir.path(), gone);
+
+            let base = if gone {
+                Pos { epoch: 1, seq: 0 }
+            } else {
+                Pos { epoch: 1, seq: 2 }
+            };
+            let in_the_way = dir.path().join("replica/oplog.tmp");
+            std::fs::create_dir(&in_the_way).unwrap();
+            for _ in 0..2 {
+                try_open(dir.path()).await.unwrap_err();
+                assert!(dir.path().join("replica/intent.json").exists());
+            }
+            std::fs::remove_dir(&in_the_way).unwrap();
+
+            let node = open(dir.path()).await;
+            let floor = Pos { epoch: 2, seq: 0 };
+            let want = Pos { epoch: 2, seq: 1 };
+            let st = node.inner.st.lock().await;
+            assert_eq!((st.eras.epoch(), st.eras.current().base), (2, base));
+            assert_eq!((st.log.floor(), st.log.tail()), (floor, want));
+            assert!(!st.copy.lost_log && st.copy.restart.is_none());
+            assert!(st.outbox.is_empty());
+            assert!(!node.inner.intent_path().exists());
+            drop(st);
+            assert!(node.inner.store.head("c").await.unwrap().is_some());
+        }
+    }
+
+    /// Startup adoption of unlogged changes on an owner with a lost log starts
+    /// the new era before committing them, without minting another era on retry.
+    #[tokio::test]
+    async fn a_lost_log_owner_starts_a_new_era_before_adopting_unlogged() {
+        for gone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let node = open(dir.path()).await;
+            put(&node, "a", b"a").await;
+            let base = if gone {
+                Pos { epoch: 1, seq: 0 }
+            } else {
+                Pos { epoch: 1, seq: 1 }
+            };
+            super::super::migrate::save_snap(&node.inner.dir, &node.inner.store, base)
+                .await
+                .unwrap();
+            node.inner
+                .store
+                .put("b", b"b".to_vec(), Condition::None)
+                .await
+                .unwrap();
+            drop(node);
+            damage_log(dir.path(), gone);
+
+            let in_the_way = dir.path().join("replica/oplog.tmp");
+            std::fs::create_dir(&in_the_way).unwrap();
+            for _ in 0..2 {
+                try_open(dir.path()).await.unwrap_err();
+            }
+            std::fs::remove_dir(&in_the_way).unwrap();
+
+            let node = open(dir.path()).await;
+            let floor = Pos { epoch: 2, seq: 0 };
+            let want = Pos { epoch: 2, seq: 1 };
+            let st = node.inner.st.lock().await;
+            assert_eq!((st.eras.epoch(), st.eras.current().base), (2, base));
+            assert_eq!((st.log.floor(), st.log.tail()), (floor, want));
+            assert!(!st.copy.lost_log && st.copy.restart.is_none());
+            assert!(st.outbox.is_empty());
+            drop(st);
+            assert!(node.inner.store.head("b").await.unwrap().is_some());
+        }
+    }
+
+    /// An append from a newer era does not report the log tail of a volume left
+    /// behind while `stale_log` is still set.
+    #[tokio::test]
+    async fn an_append_from_a_later_era_hides_a_stale_log_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = open(dir.path()).await;
+        put(&node, "a", b"a").await;
+        laptop_takes_over(&node).await;
+        node.inner.st.lock().await.copy.stale_log = true;
+        let (link, _laptop) = laptop_link(Chan::Control, vec![]);
+        let m = node.inner.handle_append(&link, 3, vec![], vec![]).await;
+        assert_eq!(m, Msg::Behind { applied: Pos::ZERO });
     }
 }

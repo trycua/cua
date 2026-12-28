@@ -1560,4 +1560,39 @@ mod tests {
         assert!(ack(&node, at(3)).await);
         assert_eq!(standing(&node).await.1, at(3));
     }
+
+    /// Adopting a later era on a heartbeat refreshes roles right away.
+    #[tokio::test(start_paused = true)]
+    async fn a_heartbeat_with_a_new_owner_refreshes_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = studio(dir.path()).await;
+        {
+            let mut st = node.inner.st.lock().await;
+            st.copy.lost_log = true;
+            node.inner.refresh_roles(&mut st);
+        }
+        assert!(!node.backend().remote());
+        let mut eras = node.inner.st.lock().await.eras.recs.clone();
+        eras.push(EraRec {
+            epoch: 2,
+            owner: "laptop".into(),
+            base: Pos::ZERO,
+            at_ms: 0,
+        });
+        let b = Beat {
+            epoch: 2,
+            owner: "laptop".into(),
+            // Empty lineage skips `check_history`, so only `refresh_roles` runs.
+            lineage: String::new(),
+            eras,
+            problem: None,
+            applied: Pos::ZERO,
+            tail: Pos::ZERO,
+            facts: Facts::default(),
+            pending: 0,
+            copy_complete: Some(true),
+        };
+        node.inner.on_beat("laptop", b).await;
+        assert!(node.backend().remote());
+    }
 }

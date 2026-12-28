@@ -1769,3 +1769,75 @@ async fn records_only_the_replica_still_has_come_back_to_the_owner() {
     assert_eq!(contents(sim.get("laptop")).await, want);
     sim.shutdown().await;
 }
+
+/// The owner restarts alone with a cut or missing log and deletes a file before
+/// the laptop comes back. The delete starts a new era instead of reusing an old
+/// log position, and the returning laptop drops the deleted file instead of
+/// bringing it back.
+#[tokio::test]
+async fn an_owner_with_a_lost_log_starts_a_new_era_before_writing_and_keeps_deletes() {
+    for gone in [false, true] {
+        let mut sim = Sim::with(&[("studio", 9000), ("laptop", 2000)], no_handback()).await;
+        group_ready(&sim, "studio").await;
+        for (k, v) in [("a.md", "a"), ("b.md", "b")] {
+            let d = sim
+                .get("studio")
+                .backend
+                .put_durable(k, v.into(), Condition::None)
+                .await
+                .unwrap()
+                .1;
+            assert_eq!(d, Durability::Replicated(2), "gone={gone} {k}");
+        }
+        sim.cut("studio", "laptop");
+        sim.get("studio").node.shutdown().await;
+        let log = sim.get("studio").dir.path().join("replica/oplog.jsonl");
+        let _ = std::fs::remove_file(log.with_file_name("heads.snap"));
+        if gone {
+            std::fs::remove_file(&log).unwrap();
+        } else {
+            let mut bytes = std::fs::read(&log).unwrap();
+            bytes.extend_from_slice(b"{\"pos\":{\"ep");
+            std::fs::write(&log, bytes).unwrap();
+        }
+        sim.restart("studio").await;
+        assert_eq!(
+            sim.get("studio").node.status().await.epoch,
+            1,
+            "gone={gone}"
+        );
+        sim.get("studio")
+            .backend
+            .delete("b.md", Condition::None)
+            .await
+            .unwrap();
+        assert_eq!(
+            sim.get("studio").node.status().await.epoch,
+            2,
+            "gone={gone}"
+        );
+        sim.get("studio")
+            .backend
+            .put("c.md", b"c".to_vec(), Condition::None)
+            .await
+            .unwrap();
+        sim.heal("studio", "laptop");
+        eventually(
+            "both converge on era 2 without the deleted file",
+            30,
+            || async {
+                let s = sim.get("studio").node.status().await;
+                let l = sim.get("laptop").node.status().await;
+                s.copies_now == 2 && s.unreplicated == 0 && s.epoch == 2 && l.epoch == 2
+            },
+        )
+        .await;
+        let want = vec![
+            ("a.md".to_string(), b"a".to_vec()),
+            ("c.md".to_string(), b"c".to_vec()),
+        ];
+        assert_eq!(contents(sim.get("studio")).await, want, "gone={gone}");
+        assert_eq!(contents(sim.get("laptop")).await, want, "gone={gone}");
+        sim.shutdown().await;
+    }
+}

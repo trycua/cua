@@ -121,7 +121,7 @@ impl Inner {
             }
             if epoch > st.eras.epoch() {
                 return Msg::Behind {
-                    applied: st.log.tail(),
+                    applied: self.applied(&st),
                 };
             }
         }
@@ -755,6 +755,9 @@ impl Inner {
         );
         let mut st = self.st.lock().await;
         let owner = st.eras.owner() == self.me;
+        if owner {
+            self.finish_restart(&mut st)?;
+        }
         for u in unlogged {
             if owner {
                 let op = match u {

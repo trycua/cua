@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use cua_vmm::disk::logs;
+use cua_vmm::process::Found;
 
 use crate::layout::Layout;
 
@@ -61,8 +62,7 @@ pub fn rotate_all_with(layout: &Layout, lume_daemon_logs: &[PathBuf]) -> Vec<Pat
             let running = std::fs::read(dir.join("state.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<cua_vmm::qemu::QemuState>(&b).ok())
-                .and_then(|s| s.pid)
-                .is_some_and(cua_vmm::host::pid_alive);
+                .is_some_and(|s| s.process(&layout.qemu()) != Found::Gone);
             let q = dir.join("qemu.log");
             if logs::copy_truncate(&q, MAX_BYTES, 1).unwrap_or(false) {
                 done.push(q);
@@ -88,7 +88,7 @@ pub fn rotate_all_with(layout: &Layout, lume_daemon_logs: &[PathBuf]) -> Vec<Pat
             let stopped = std::fs::read(dir.join("state.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<cua_vmm::microvm::VmState>(&b).ok())
-                .is_some_and(|s| !s.fc_pid.is_some_and(cua_vmm::host::pid_alive));
+                .is_some_and(|s| s.process(&dir) == Found::Gone);
             for p in log_files(&dir) {
                 let trimmed = if stopped {
                     logs::trim_tail(&p, MAX_BYTES, CONSOLE_TAIL)
@@ -132,6 +132,8 @@ fn log_files(dir: &Path) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use cua_vmm::process::ProcId;
+
     use super::*;
 
     #[test]
@@ -181,14 +183,24 @@ mod tests {
             std::fs::write(dir.join("scratch.ext4"), &big).unwrap();
             dir
         };
-        let state = |pid: Option<u32>| {
+        let state = |vm: Option<ProcId>| {
             Some(serde_json::json!({
                 "name": "vm", "kind": "instance", "image": "i", "base": "b", "cpus": 1,
-                "memory_mb": 256, "disk_gb": 1, "boot": {"argv": []}, "fc_pid": pid,
+                "memory_mb": 256, "disk_gb": 1, "boot": {"argv": []},
+                "fc_pid": vm.as_ref().map(|p| p.pid), "fc_process_id": vm,
                 "created_at": 0,
             }))
         };
-        let running = vm("running", state(Some(std::process::id())));
+        let me = ProcId::of(std::process::id()).unwrap();
+        let running = vm("running", state(Some(me.clone())));
+        // Its pid went to another process: this one.
+        let reused = vm(
+            "reused",
+            state(Some(ProcId {
+                start: me.start - 1,
+                ..me
+            })),
+        );
         let stopped = vm("stopped", state(None));
         let unknown = vm("unknown", None);
         std::fs::create_dir_all(root.join("logs")).unwrap();
@@ -200,7 +212,7 @@ mod tests {
             .open(running.join("console.log"))
             .unwrap();
 
-        assert_eq!(rotate_all(&l).len(), 4);
+        assert_eq!(rotate_all(&l).len(), 5);
         held.write_all(b"after").unwrap();
         assert_eq!(
             std::fs::read(running.join("console.log")).unwrap(),
@@ -209,6 +221,7 @@ mod tests {
         let len = |p: &Path| std::fs::metadata(p).unwrap().len();
         assert_eq!(len(&running.join("console.log.1")), MAX_BYTES);
         assert_eq!(len(&stopped.join("console.log")), CONSOLE_TAIL);
+        assert_eq!(len(&reused.join("console.log")), CONSOLE_TAIL);
         assert_eq!(len(&unknown.join("console.log")), 0);
         assert_eq!(len(&failed), CONSOLE_TAIL);
         // Only logs.

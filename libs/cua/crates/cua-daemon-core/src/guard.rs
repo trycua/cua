@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use cua_sandbox_core::StateStore;
 use cua_vmm::hostvms::{self, HostVm, Launcher};
+use cua_vmm::process::{ProcId, Signal};
 use serde::Serialize;
 
 /// The file of Space lifetimes in a home (`cua-spaces`).
@@ -229,21 +230,26 @@ fn now_secs() -> u64 {
 /// Stops the process of a VM (TERM, then KILL), after checking that the pid
 /// is still that VM, and cleans up its parent `pasta` helper on Linux if any.
 async fn end_process(vm: &HostVm) -> Result<(), String> {
+    // Its identity first, so what is checked is what is signalled.
+    let process = ProcId::of(vm.pid);
     if !hostvms::still_running(vm) {
         return Ok(());
     }
+    let Some(process) = process else {
+        return Err(format!("pid {} could not be identified", vm.pid));
+    };
     let pasta = cua_vmm::pasta::parent_qemu_pasta(vm.pid, &vm.root);
     let stopped = async {
-        cua_vmm::host::signal(vm.pid, "TERM");
+        process.signal(Signal::Term);
         for _ in 0..20 {
             tokio::time::sleep(Duration::from_millis(250)).await;
-            if !hostvms::still_running(vm) {
+            if !process.running() {
                 return Ok(());
             }
         }
-        cua_vmm::host::signal(vm.pid, "KILL");
+        process.signal(Signal::Kill);
         tokio::time::sleep(Duration::from_millis(500)).await;
-        if hostvms::still_running(vm) {
+        if process.running() {
             return Err(format!("pid {} did not exit", vm.pid));
         }
         Ok(())

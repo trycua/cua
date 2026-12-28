@@ -209,6 +209,7 @@ impl QemuRuntime {
         rebase: Vec<(PathBuf, PathBuf)>,
     ) -> Result<()> {
         validate_name(name)?;
+        let _owner = self.own(name).await;
         let _g = self.lock.lock().await;
         // Until its state is saved, nothing says the copied files are used.
         let _hold = self.hold_goldens().await?;
@@ -239,7 +240,7 @@ impl QemuRuntime {
         self.rebase_imported(&own, rebase).await?;
         self.check_imported(&mut st)?;
         st.name = name.to_string();
-        st.pid = None;
+        st.set_process(None);
         st.qmp_port = None;
         st.qmp_socket = None;
         st.vnc_password = None;

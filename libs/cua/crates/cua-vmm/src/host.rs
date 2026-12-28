@@ -213,7 +213,7 @@ fn write_atomic_with_mode(
 
 /// Makes a rename to `path` durable by syncing its directory. A file system
 /// that cannot sync a directory is no error; Windows has no such call.
-#[cfg(all(any(feature = "lume", feature = "microvm"), unix))]
+#[cfg(all(any(feature = "lume", feature = "microvm", feature = "qemu"), unix))]
 pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -232,13 +232,16 @@ pub(crate) fn sync_parent(path: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(all(any(feature = "lume", feature = "microvm"), not(unix)))]
+#[cfg(all(
+    any(feature = "lume", feature = "microvm", feature = "qemu"),
+    not(unix)
+))]
 pub(crate) fn sync_parent(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
 /// Puts file `path`'s contents and size on disk.
-#[cfg(feature = "microvm")]
+#[cfg(any(feature = "microvm", feature = "qemu"))]
 pub(crate) fn sync_file(path: &Path) -> std::io::Result<()> {
     // Windows flushes only a handle that may write.
     std::fs::OpenOptions::new()
@@ -419,7 +422,7 @@ fn reserve(kind: PortKind, port: u16) -> bool {
     true
 }
 
-/// Windows: start a console helper (`qemu --version`, `taskkill`, PowerShell)
+/// Windows: start a console helper (`qemu --version`, PowerShell)
 /// without a console window. The Spaces app and the daemon have no console of
 /// their own, so Windows would otherwise open one per call (#7641).
 pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
@@ -599,7 +602,8 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Whether a process with this pid is alive.
+/// Whether some process has this pid now. Not whether it is the one a file
+/// recorded: that is [`crate::process::ProcId::running`].
 pub fn pid_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -674,30 +678,6 @@ pub fn pid_command(pid: u32) -> Option<String> {
         let _ = pid;
         None
     }
-}
-
-/// Send a signal (`TERM`, `KILL`, ...) to a pid. Refuses PID 0 (the caller's
-/// process group), PID 1 (init), and any value outside `i32` (which would wrap
-/// negative as `pid_t`).
-pub fn signal(pid: u32, sig: &str) {
-    if pid <= 1 || i32::try_from(pid).is_err() {
-        return;
-    }
-    #[cfg(windows)]
-    {
-        // No `kill` on Windows: a TERM or KILL ends the process (and its children).
-        let _ = sig;
-        let _ = no_window(&mut std::process::Command::new("taskkill"))
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("kill")
-        .args([&format!("-{sig}"), &pid.to_string()])
-        .stderr(Stdio::null())
-        .status();
 }
 
 #[cfg(test)]
@@ -977,13 +957,6 @@ mod tests {
     fn which_finds_sh() {
         assert!(which("sh").is_some());
         assert!(which("definitely-not-a-binary-cua").is_none());
-    }
-
-    #[test]
-    fn signal_ignores_invalid_and_system_pids() {
-        signal(0, "KILL");
-        signal(1, "KILL");
-        signal(u32::MAX, "KILL");
     }
 
     /// Tokens, keys and guest entropy come from the OS's generator on every

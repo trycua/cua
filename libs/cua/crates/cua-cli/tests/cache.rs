@@ -51,6 +51,7 @@ fn qemu_state(h: &Home, name: &str, disk: &Path, created_at: u64) {
         qmp_socket: None,
         vnc_password: None,
         pid: None,
+        process_id: None,
         accel: String::new(),
         ssh: None,
         restrict_network: false,

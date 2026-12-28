@@ -16,10 +16,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::golden::{GoldenLock, collect_overlays, present, resolved, root_dirs, unknown};
-use super::{EntryKind, LAYERS, QemuRuntime, QemuState, RUN_LINKS, export, next_backing};
+use super::{EntryKind, GC_WAIT, LAYERS, QemuRuntime, QemuState, RUN_LINKS, export, next_backing};
 use crate::error::{Result, VmmError};
+use crate::host;
 
 /// Why no layer can be judged while the shared golden lock is held.
 pub(super) const BUSY: &str = "a VM is being created, forked, checkpointed, claimed or imported";
@@ -88,6 +90,20 @@ impl Chains {
     }
 }
 
+/// When the disk of VM `vm` became layer `file` (unix seconds), if it did:
+/// `<vm>-<time>.qcow2` ([`super::unique_suffix`]).
+fn frozen_at(file: &str, vm: &str) -> Option<u64> {
+    let time = file
+        .strip_prefix(vm)?
+        .strip_prefix('-')?
+        .strip_suffix(".qcow2")?;
+    if !time.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let nanos = u128::from_str_radix(time, 16).ok()?;
+    u64::try_from(nanos / 1_000_000_000).ok()
+}
+
 impl QemuRuntime {
     /// The layers no entry leads to; removes nothing. Fails when that cannot
     /// be told: a disk is being made (in this or another process), or some
@@ -111,6 +127,124 @@ impl QemuRuntime {
         self.gc_layers(&lock)
     }
 
+    /// Gives VM `name` its disk back when an older cua was interrupted while
+    /// it turned that disk into a layer (it moved the file away first; now
+    /// see [`QemuRuntime::freeze`]). The caller owns the VM and does not hold
+    /// the runtime lock. Waits a moment for disks being made, as one of them
+    /// may be this one in another process. Also removes a disk that was never
+    /// finished, which would hold on to its layer.
+    pub(super) async fn recover_disk(&self, name: &str) -> Result<()> {
+        if let Ok(st) = self.load(name)
+            && st.kind == EntryKind::Instance
+        {
+            let _ = std::fs::remove_file(super::unfinished(&st.disk));
+        }
+        let missing = || -> Result<Option<QemuState>> {
+            match self.load(name) {
+                Ok(st) if self.lost_disk(&st)? => Ok(Some(st)),
+                // The caller loads it again, and says what is wrong.
+                _ => Ok(None),
+            }
+        };
+        if missing()?.is_none() {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + GC_WAIT;
+        let lock = loop {
+            if let Some(lock) = self.lock_goldens()? {
+                break lock;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(VmmError::other(format!(
+                    "the disk of '{name}' is missing, and cannot be looked for now: {BUSY}"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        match missing()? {
+            Some(st) => self.put_disk_back(&st, &lock),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `st` is a VM whose disk file is not there, or was never
+    /// written to (its overlay was cut short).
+    fn lost_disk(&self, st: &QemuState) -> Result<bool> {
+        Ok(st.kind == EntryKind::Instance
+            && present(&st.disk, std::fs::symlink_metadata(&st.disk))?
+                .is_none_or(|m| m.is_file() && m.len() == 0))
+    }
+
+    /// Moves the layer that was the disk of `st` back, when exactly one can
+    /// have been: named after the VM, made in its lifetime, and used by
+    /// nothing. Any other case is left as it is.
+    fn put_disk_back(&self, st: &QemuState, _lock: &GoldenLock) -> Result<()> {
+        let layers = self.layers_dir();
+        let Some(listed) = present(&layers, std::fs::read_dir(&layers))? else {
+            return Ok(());
+        };
+        let mut candidates = Vec::new();
+        for e in listed {
+            let e = e.map_err(|e| unknown(&layers, e))?;
+            if e.file_name()
+                .to_str()
+                .and_then(|n| frozen_at(n, &st.name))
+                // The state file's time is of whole seconds.
+                .is_some_and(|at| at >= st.created_at)
+            {
+                candidates.push(e.path());
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // What every disk is on, and what every entry names.
+        let mut used = BTreeSet::new();
+        for (name, path) in root_dirs(&self.cfg.root)? {
+            if name == RUN_LINKS {
+                continue;
+            }
+            let mut overlays = BTreeMap::new();
+            collect_overlays(&resolved(&path), &mut overlays)?;
+            used.extend(overlays.into_values());
+            if name == "_golden" || name == LAYERS || name == export::IMPORTED {
+                continue;
+            }
+            let entry = name
+                .to_str()
+                .ok_or_else(|| unknown(&path, "its name is not UTF-8"))?;
+            match self.load(entry) {
+                Ok(other) => {
+                    used.insert(resolved(&other.disk));
+                    let snapshots = other.restore_from.iter().chain(&other.memory);
+                    used.extend(snapshots.map(|s| resolved(&s.disk())));
+                }
+                Err(VmmError::NotFound(_)) => {}
+                Err(e) => return Err(unknown(&self.state_path(entry), e)),
+            }
+        }
+        candidates.retain(|c| !used.contains(&resolved(c)) && export::is_qcow2(c));
+        let [layer] = candidates.as_slice() else {
+            return Ok(());
+        };
+        std::fs::rename(layer, &st.disk)?;
+        host::sync_parent(&st.disk)?;
+        host::sync_parent(layer)?;
+        tracing::warn!(sandbox = %st.name, layer = %layer.display(), "gave a VM back the disk an interrupted checkpoint had moved");
+        Ok(())
+    }
+
+    /// [`Self::put_disk_back`] for every VM without a disk. One that stays so
+    /// keeps every layer ([`Self::entry_state`]).
+    fn put_disks_back(&self, lock: &GoldenLock) -> Result<()> {
+        for st in self.all_states()? {
+            if self.lost_disk(&st)? {
+                self.put_disk_back(&st, lock)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes the layers and imported checkpoints no entry leads to. Fails,
     /// with nothing deleted, when any entry or disk that could name one
     /// cannot be read.
@@ -118,6 +252,7 @@ impl QemuRuntime {
         &self,
         lock: &GoldenLock,
     ) -> Result<Vec<(PathBuf, std::io::Result<()>)>> {
+        self.put_disks_back(lock)?;
         let Some(judged) = self.judge_layers(lock)? else {
             return Ok(vec![]);
         };
@@ -231,8 +366,8 @@ impl QemuRuntime {
             return Ok(Some(st));
         }
         if present(&st.disk, std::fs::metadata(&st.disk))?.is_none() {
-            // Deleted meanwhile, state and all; or its disk became a layer
-            // (a checkpoint cut short) that nothing names yet.
+            // Deleted meanwhile, state and all; or its disk is a layer (a
+            // checkpoint an older cua cut short) and which one is not clear.
             return match self.load(name) {
                 Err(VmmError::NotFound(_)) => Ok(None),
                 _ => Err(unknown(

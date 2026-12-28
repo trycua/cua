@@ -105,6 +105,7 @@ use tokio::sync::Mutex;
 use crate::error::{Result, VmmError};
 use crate::exec::GuestExec;
 use crate::host;
+use crate::process::{self, Found, Liveness, ProcId, Signal};
 use crate::runtime::{RootfsResolver, Runtime};
 use crate::types::*;
 
@@ -322,9 +323,18 @@ pub struct VmState {
     /// (macOS, [`crate::netgw`]).
     #[serde(default)]
     pub pasta_pid: Option<u32>,
-    /// The monitor's process: `firecracker` or `cua-vz`.
+    /// Which process `pasta_pid` is, for the network gateway (`pasta` has a
+    /// record of its own, [`crate::pasta::record_pid`]). `None` in a state an
+    /// older cua wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net_process_id: Option<ProcId>,
+    /// The monitor's process: `firecracker`, `cua-vz` or QEMU. Only to be
+    /// trusted through [`VmState::process`].
     #[serde(default)]
     pub fc_pid: Option<u32>,
+    /// Which process `fc_pid` is; `None` in a state an older cua wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fc_process_id: Option<ProcId>,
     /// `cua-vz`'s socket directory (`<root>/run/<id>`: short, as a Unix
     /// socket path must be), for the run in progress.
     #[serde(default)]
@@ -391,7 +401,9 @@ impl std::fmt::Debug for VmState {
             .field("egress", &self.egress)
             .field("network", &self.network)
             .field("pasta_pid", &self.pasta_pid)
+            .field("net_process_id", &self.net_process_id)
             .field("fc_pid", &self.fc_pid)
+            .field("fc_process_id", &self.fc_process_id)
             .field("sock_id", &self.sock_id)
             .field("paused", &self.paused)
             .field("agent_port", &self.agent_port)
@@ -408,6 +420,66 @@ impl std::fmt::Debug for VmState {
             .field("standby_ready", &self.standby_ready)
             .finish()
     }
+}
+
+impl VmState {
+    /// The monitor's process, for the VM in directory `dir`.
+    pub fn process(&self, dir: &Path) -> Found {
+        process::find(self.fc_pid, self.fc_process_id.as_ref(), |pid| {
+            if let Some(sock) = &self.qmp_sock {
+                // QEMU: its control socket is this run's.
+                let sock = sock.to_string_lossy();
+                let argv = process::argv(pid)?;
+                return Some(
+                    process::runs(&argv, "qemu-") && argv.iter().any(|a| a.contains(sock.as_ref())),
+                );
+            }
+            // Firecracker and cua-vz run in the VM's directory. What else
+            // runs there is not known to be the monitor, nor not to be.
+            if !in_dir(pid, dir)? {
+                return Some(false);
+            }
+            let argv = process::argv(pid)?;
+            (process::runs(&argv, "firecracker") || process::runs(&argv, "cua-vz")).then_some(true)
+        })
+    }
+
+    /// The network gateway's process ([`Vmm::Vz`]), for the VM in directory
+    /// `dir`.
+    fn net_process(&self, dir: &Path) -> Found {
+        process::find(self.pasta_pid, self.net_process_id.as_ref(), |pid| {
+            Some(in_dir(pid, dir)? && crate::netgw::is_gateway(&vz::pid_path(pid)?))
+        })
+    }
+
+    fn set_process(&mut self, id: Option<ProcId>) {
+        self.fc_pid = id.as_ref().map(|p| p.pid);
+        self.fc_process_id = id;
+    }
+
+    fn set_net_process(&mut self, id: Option<ProcId>) {
+        self.pasta_pid = id.as_ref().map(|p| p.pid);
+        self.net_process_id = id;
+    }
+}
+
+/// Whether process `pid` runs in directory `dir` (`None`: not readable).
+fn in_dir(pid: u32, dir: &Path) -> Option<bool> {
+    let cwd = vz::pid_cwd(pid)?;
+    Some(cwd == dir || std::fs::canonicalize(dir).is_ok_and(|d| d == cwd))
+}
+
+/// The first child of process `pid`: pasta's command (Linux).
+#[cfg(unix)]
+fn first_child(pid: u32) -> Option<ProcId> {
+    let read = || {
+        std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<u32>().ok())
+    };
+    let child = ProcId::of(read()?)?;
+    // Still its child: the identity is that child's.
+    (read() == Some(child.pid)).then_some(child)
 }
 
 /// A memory file, and the inode it had, so a file replaced or deleted
@@ -569,6 +641,24 @@ fn now_nanos() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+/// Whether process `vm` may still run (`None`: it had ended at once).
+fn is_up(vm: Option<&ProcId>) -> bool {
+    vm.is_some_and(|p| p.liveness() != Liveness::Gone)
+}
+
+/// The identity of `child`, which was just started ([`process::started`]). One
+/// that cannot be told is ended: nothing could end it later.
+async fn identify(child: &mut tokio::process::Child) -> Result<Option<ProcId>> {
+    let Some(pid) = child.id() else {
+        return Ok(None);
+    };
+    let id = process::started(pid).await;
+    if id.is_err() {
+        let _ = child.start_kill();
+    }
+    id
 }
 
 /// A microVM's key in the tree book ([`crate::tree`]).
@@ -1237,25 +1327,13 @@ impl MicroVmRuntime {
         v
     }
 
-    /// Whether `pid` is this VM's `firecracker` (pids are reused: its
-    /// working directory must be the VM's).
-    fn owns(&self, name: &str, pid: Option<u32>) -> bool {
-        let Some(pid) = pid else { return false };
-        if !host::pid_alive(pid) {
-            return false;
-        }
-        match vz::pid_cwd(pid) {
-            Some(cwd) => {
-                let dir = self.dir(name);
-                cwd == dir || std::fs::canonicalize(&dir).is_ok_and(|d| d == cwd)
-            }
-            // Not readable (another user, or no procfs): trust the pid.
-            None => true,
-        }
+    /// The monitor's process of `st`.
+    fn process(&self, st: &VmState) -> Found {
+        st.process(&self.dir(&st.name))
     }
 
     fn running(&self, st: &VmState) -> bool {
-        st.kind == EntryKind::Instance && self.owns(&st.name, st.fc_pid)
+        st.kind == EntryKind::Instance && self.process(st).running()
     }
 
     fn status_of(&self, st: &VmState) -> Status {
@@ -1813,8 +1891,8 @@ impl MicroVmRuntime {
             .spawn()
             .map_err(|e| VmmError::other(format!("qemu: {e}")))?;
         console::follow(&console_sock, &console);
-        st.fc_pid = child.id();
-        st.pasta_pid = None;
+        st.set_process(identify(&mut child).await?);
+        st.set_net_process(None);
         st.agent_port = Some(agent_port);
         st.agent_key = Some(key);
         st.qmp_sock = Some(qmp_sock);
@@ -1952,6 +2030,7 @@ impl MicroVmRuntime {
         let mut child = cmd
             .spawn()
             .map_err(|e| VmmError::other(format!("pasta: {e}")))?;
+        st.set_net_process(None);
         st.pasta_pid = child.id();
         let pasta_start = st.pasta_pid.and_then(|p| crate::pasta::record_pid(&dir, p));
         let mut pasta_guard = PastaGuard {
@@ -1959,12 +2038,13 @@ impl MicroVmRuntime {
             dir: dir.clone(),
             tree_key: tree_key(&st.name),
         };
+        let pasta_id = identify(&mut child).await?;
         // Reap it whenever it exits (the VM outlives this handle).
         tokio::spawn(async move {
             let _ = child.wait().await;
         });
         let api = self.api(&st.name);
-        let alive = || st.pasta_pid.is_some_and(host::pid_alive);
+        let alive = || is_up(pasta_id.as_ref());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
         loop {
             if dir.join("api.sock").exists()
@@ -1985,11 +2065,7 @@ impl MicroVmRuntime {
         }
         // pasta runs its command in new PID namespace: the VMM is pasta's
         // child (the script execs it), seen from here by its host pid.
-        st.fc_pid = st.pasta_pid.and_then(|p| {
-            std::fs::read_to_string(format!("/proc/{p}/task/{p}/children"))
-                .ok()
-                .and_then(|s| s.split_whitespace().next().and_then(|c| c.parse().ok()))
-        });
+        st.set_process(st.pasta_pid.and_then(first_child));
         if st.fc_pid.is_none() {
             return Err(VmmError::other(
                 "cannot find the firecracker process under pasta",
@@ -2000,10 +2076,11 @@ impl MicroVmRuntime {
         {
             // The forwarder is off now: launch again with pasta's forwards.
             tracing::warn!(sandbox = %st.name, error = %e, "port forwarder failed; launching again with pasta's forwards");
-            if let Some(p) = st.fc_pid.take() {
-                host::signal(p, "KILL");
+            if let Some(vm) = st.fc_process_id.clone() {
+                st.set_process(None);
+                vm.signal(Signal::Kill);
                 for _ in 0..250 {
-                    if !host::pid_alive(p) {
+                    if !is_up(Some(&vm)) {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2157,7 +2234,7 @@ impl MicroVmRuntime {
             .kill_on_drop(false)
             .spawn()
             .map_err(|e| VmmError::other(format!("cua-vz: {e}")))?;
-        st.fc_pid = child.id();
+        st.set_process(identify(&mut child).await?);
         let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = exited.clone();
         // Reap it whenever it exits (the VM outlives this handle).
@@ -2176,7 +2253,7 @@ impl MicroVmRuntime {
                 let tail = std::fs::read(dir.join("console.log")).unwrap_or_default();
                 let tail = String::from_utf8_lossy(&tail);
                 let why: Vec<&str> = tail.lines().filter(|l| l.starts_with("cua-vz:")).collect();
-                st.fc_pid = None;
+                st.set_process(None);
                 return Err(VmmError::other(format!(
                     "the microVM monitor exited: {}",
                     why.last().copied().unwrap_or("see console.log")
@@ -2187,9 +2264,13 @@ impl MicroVmRuntime {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        st.pasta_pid = std::fs::read_to_string(&pid_file)
-            .ok()
-            .and_then(|p| p.trim().parse().ok());
+        // Just written by the gateway, which the monitor started.
+        st.set_net_process(
+            std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|p| p.trim().parse().ok())
+                .and_then(ProcId::of),
+        );
         st.paused = false;
         self.save(st)?;
         Ok(())
@@ -2277,13 +2358,20 @@ impl MicroVmRuntime {
         MemBase::of(&kept)
     }
 
-    /// Kills the VM's processes (no clean shutdown).
-    async fn kill(&self, st: &mut VmState) {
+    /// Kills the VM's processes (no clean shutdown). Fails, with nothing
+    /// changed, when it cannot be told whether its monitor still runs: the VM
+    /// must then keep its files, and its record of that process.
+    async fn kill(&self, st: &mut VmState) -> Result<()> {
         let dir = self.dir(&st.name);
-        if self.owns(&st.name, st.fc_pid)
-            && let Some(p) = st.fc_pid
-        {
-            host::signal(p, "KILL");
+        match self.process(st) {
+            Found::Ours(vm) => {
+                vm.signal(Signal::Kill);
+            }
+            Found::Gone => {}
+            Found::Unverified(pid) => {
+                tracing::warn!(sandbox = %st.name, pid, "a process that may be this VM's was not stopped");
+                return Err(process::unverified(&st.name, pid));
+            }
         }
         if self.cfg.vmm == Vmm::Firecracker {
             let recorded = crate::pasta::read_pid(&dir);
@@ -2310,13 +2398,16 @@ impl MicroVmRuntime {
             } else {
                 tracing::warn!(sandbox = %st.name, "pasta helper did not exit or could not be verified");
             }
-        } else if let Some(p) = st.pasta_pid.filter(|p| host::pid_alive(*p)) {
-            // gvproxy outlives a killed cua-vz: only ever signal it if the
-            // pid is still a gvproxy.
-            if vz::pid_path(p).is_some_and(|e| {
-                e.to_string_lossy().contains("gvproxy") || crate::netgw::is_gateway(&e)
-            }) {
-                host::signal(p, "TERM");
+        } else {
+            // The network gateway outlives a killed cua-vz.
+            match st.net_process(&dir) {
+                Found::Ours(net) => {
+                    net.signal(Signal::Term);
+                }
+                Found::Gone => {}
+                Found::Unverified(pid) => {
+                    tracing::warn!(sandbox = %st.name, pid, "a process that may be this VM's network was not stopped");
+                }
             }
         }
         if let Some(id) = st.sock_id.take() {
@@ -2324,25 +2415,26 @@ impl MicroVmRuntime {
         }
         #[cfg(unix)]
         crate::nsfwd::stop(&dir);
-        st.fc_pid = None;
-        st.pasta_pid = None;
+        st.set_process(None);
+        st.set_net_process(None);
         st.paused = false;
         st.host_ports.clear();
         st.mem_base = None;
         drop_bases(&dir, None);
         // Its tree stops sending it connections.
         let _ = crate::tree::leave(&tree_key(&st.name));
+        Ok(())
     }
 
     async fn wait_exit(&self, st: &VmState, timeout: Duration) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         while tokio::time::Instant::now() < deadline {
-            if !self.owns(&st.name, st.fc_pid) {
+            if self.process(st) == Found::Gone {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        !self.owns(&st.name, st.fc_pid)
+        self.process(st) == Found::Gone
     }
 
     // ------------------------------------------------------------ boot paths
@@ -2431,7 +2523,7 @@ impl MicroVmRuntime {
                         // A snapshot this host cannot load (a new kernel,
                         // a changed CPU): drop it and boot cold.
                         tracing::warn!(golden = %g.display(), error = %e, "golden snapshot did not restore; booting cold");
-                        self.kill(st).await;
+                        self.kill(st).await?;
                         let _ = std::fs::remove_dir_all(&g);
                         let _ = std::fs::remove_file(self.dir(&st.name).join("scratch.ext4"));
                     }
@@ -2477,11 +2569,9 @@ impl MicroVmRuntime {
             Vmm::Qemu => self.launch_qemu(st, &kernel, initrd).await?,
         }
         let agent = self.agent(&st.name);
-        let (name, fc) = (st.name.clone(), st.fc_pid);
+        let vm = st.fc_process_id.clone();
         agent
-            .wait(timeout.min(Duration::from_secs(60)), || {
-                self.owns(&name, fc)
-            })
+            .wait(timeout.min(Duration::from_secs(60)), || is_up(vm.as_ref()))
             .await?;
         // A golden snapshot must not hold this VM's identity: it is applied
         // after the snapshot.
@@ -2567,13 +2657,13 @@ impl MicroVmRuntime {
                 t_launch = started.elapsed();
                 let api = self.api(&st.name);
                 if let Err(e) = api.load(&snap.join("vmstate"), &snap.join("mem")).await {
-                    self.kill(st).await;
+                    let _ = self.kill(st).await;
                     self.save(st)?;
                     return Err(e);
                 }
                 st.mem_base = self.own_base(&st.name, &snap.join("mem"));
                 if let Err(e) = self.run_restored(st, async || api.resume().await).await {
-                    self.kill(st).await;
+                    let _ = self.kill(st).await;
                     self.save(st)?;
                     return Err(e);
                 }
@@ -2589,7 +2679,7 @@ impl MicroVmRuntime {
                     .launch_vz(st, &kernel, &initrd, Some(&snap.join("vzstate")), timeout)
                     .await
                 {
-                    self.kill(st).await;
+                    let _ = self.kill(st).await;
                     self.save(st)?;
                     return Err(e);
                 }
@@ -2598,7 +2688,7 @@ impl MicroVmRuntime {
                 st.mem_base = None;
                 let api = self.vz_api(&st.name);
                 if let Err(e) = self.run_restored(st, async || api.resume().await).await {
-                    self.kill(st).await;
+                    let _ = self.kill(st).await;
                     self.save(st)?;
                     return Err(e);
                 }
@@ -2609,14 +2699,12 @@ impl MicroVmRuntime {
             }
         }
         let agent = self.agent(&st.name);
-        let (name, fc) = (st.name.clone(), st.fc_pid);
+        let vm = st.fc_process_id.clone();
         // A restored guest answers in milliseconds, but on a slow nested
         // host its first page faults can take seconds: allow what a boot
         // gets.
         agent
-            .wait(timeout.min(Duration::from_secs(60)), || {
-                self.owns(&name, fc)
-            })
+            .wait(timeout.min(Duration::from_secs(60)), || is_up(vm.as_ref()))
             .await?;
         // The guest holds its snapshot's token file: a VM without a token
         // of its own empties it, so it never opens with another's.
@@ -2697,7 +2785,7 @@ impl MicroVmRuntime {
                 if ok {
                     break;
                 }
-                if !self.owns(&st.name, st.fc_pid) {
+                if self.process(st) == Found::Gone {
                     return Err(VmmError::other(format!(
                         "microVM '{}' exited before {probe:?} passed; see {}",
                         st.name,
@@ -3047,7 +3135,9 @@ impl MicroVmRuntime {
             egress: meta.egress.clone(),
             network: meta.network.clone(),
             pasta_pid: None,
+            net_process_id: None,
             fc_pid: None,
+            fc_process_id: None,
             sock_id: None,
             agent_port: None,
             agent_key: None,
@@ -3180,7 +3270,7 @@ impl MicroVmRuntime {
         }
         .await;
         if let Err(e) = built {
-            self.kill(&mut st).await;
+            let _ = self.kill(&mut st).await;
             let _ = Runtime::delete(self, &name).await;
             return Err(e);
         }
@@ -3222,13 +3312,20 @@ impl MicroVmRuntime {
     /// pool member: its files get a second name, it resumes). `None` when
     /// there is none, or the claim failed.
     async fn take_standby(&self, checkpoint: &str, new_name: &str) -> Option<()> {
-        let mut s = self.standbys().into_iter().find(|s| {
+        let ready = |s: &VmState| {
             s.standby_of.as_deref() == Some(checkpoint) && s.standby_ready && self.running(s)
-        })?;
-        s.pool_member = true;
-        s.standby_of = None;
-        s.standby_ready = false;
-        self.save(&s).ok()?;
+        };
+        let s = self.standbys().into_iter().find(ready)?;
+        {
+            let lock = self.lock_for(&s.name);
+            let _g = lock.lock().await;
+            // Unless another fork took it, or it was reaped, meanwhile.
+            let mut s = self.load(&s.name).ok().filter(ready)?;
+            s.pool_member = true;
+            s.standby_of = None;
+            s.standby_ready = false;
+            self.save(&s).ok()?;
+        }
         match Runtime::claim(self, &s.name, new_name, &ClaimIdentity::default()).await {
             Ok(_) => Some(()),
             Err(_) => {
@@ -3335,11 +3432,11 @@ impl MicroVmRuntime {
     async fn delete_locked(&self, name: &str, mut st: VmState) -> Result<()> {
         // The pid is gone from `st` once killed: wait for the process itself, then
         // remove the directory (Windows refuses while the VMM holds its files open).
-        let pid = st.fc_pid;
-        self.kill(&mut st).await;
-        if let Some(p) = pid {
+        let vm = self.process(&st);
+        self.kill(&mut st).await?;
+        if let Found::Ours(vm) = vm {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while host::pid_alive(p) && tokio::time::Instant::now() < deadline {
+            while is_up(Some(&vm)) && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         }
@@ -3493,10 +3590,10 @@ impl Runtime for MicroVmRuntime {
             if st.network.is_none() {
                 st.network = spec.network.clone();
             }
-            self.kill(&mut st).await;
+            self.kill(&mut st).await?;
             let _vcpus = self.reserve_vcpus(st.cpus)?;
             if let Err(e) = self.boot(&mut st, false, spec.ready_timeout).await {
-                self.kill(&mut st).await;
+                let _ = self.kill(&mut st).await;
                 let _ = self.save(&st);
                 return Err(e);
             }
@@ -3539,7 +3636,9 @@ impl Runtime for MicroVmRuntime {
             egress: (!spec.egress.is_empty()).then(|| spec.egress.clone()),
             network: spec.network.clone(),
             pasta_pid: None,
+            net_process_id: None,
             fc_pid: None,
+            fc_process_id: None,
             sock_id: None,
             agent_port: None,
             agent_key: None,
@@ -3585,7 +3684,11 @@ impl Runtime for MicroVmRuntime {
         }
         .await;
         if let Err(e) = result {
-            self.kill(&mut st).await;
+            if self.kill(&mut st).await.is_err() {
+                // It may still run on these files.
+                let _ = self.save(&st);
+                return Err(e);
+            }
             // Keep the console for `why did it fail`.
             let logs = self.cfg.root.join("logs");
             let kept = logs.join(format!("{}.log", st.name));
@@ -3624,7 +3727,7 @@ impl Runtime for MicroVmRuntime {
                 tracing::warn!(name, "microVM did not power off; killing it");
             }
         }
-        self.kill(&mut st).await;
+        self.kill(&mut st).await?;
         self.save(&st)
     }
 
@@ -3746,7 +3849,7 @@ impl Runtime for MicroVmRuntime {
         .await;
         if let Err(e) = bound {
             // Never hand out a member that may still hold another identity.
-            self.kill(&mut st).await;
+            let _ = self.kill(&mut st).await;
             let _ = self.save(&st);
             return Err(e);
         }
@@ -5024,6 +5127,93 @@ mod tests {
             .await;
         assert!(e.is_err() && st.restore_from.is_none());
         assert_eq!(rt.load("fork").unwrap().restore_from, None);
+    }
+
+    /// A VM's pid went to another program: neither a stop nor a delete ends
+    /// it. An older cua's bare pid is that program too, unless it runs in the
+    /// VM's directory; then it may be the monitor, and the VM keeps its files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_known_monitor_is_ever_stopped() {
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &["reused", "bare", "unsure"]);
+        let sleeper = |dir: &Path| {
+            std::process::Command::new("sleep")
+                .arg("60")
+                .current_dir(dir)
+                .spawn()
+                .unwrap()
+        };
+        let mut other = sleeper(d.path());
+        let mut inside = sleeper(&rt.dir("unsure"));
+        let edit = |name: &str, change: &dyn Fn(&mut VmState)| {
+            let mut st = rt.load(name).unwrap();
+            change(&mut st);
+            rt.save(&st).unwrap();
+        };
+        let id = ProcId::of(other.id()).unwrap();
+        edit("reused", &|st| {
+            st.set_process(Some(ProcId {
+                start: id.start - 1,
+                ..id.clone()
+            }))
+        });
+        edit("bare", &|st| st.fc_pid = Some(id.pid));
+        edit("unsure", &|st| st.fc_pid = Some(inside.id()));
+        for name in ["reused", "bare", "unsure"] {
+            assert_eq!(rt.status(name).await.unwrap(), Status::Stopped, "{name}");
+        }
+        for name in ["reused", "bare"] {
+            rt.stop(name).await.unwrap();
+            assert_eq!(rt.load(name).unwrap().fc_pid, None);
+            rt.delete(name).await.unwrap();
+            assert!(!rt.dir(name).exists());
+        }
+        for e in [rt.stop("unsure").await, rt.delete("unsure").await] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("left alone"), "{e}");
+        }
+        assert_eq!(rt.load("unsure").unwrap().fc_pid, Some(inside.id()));
+        assert!(rt.dir("unsure").join("scratch.ext4").exists());
+        for child in [&mut other, &mut inside] {
+            assert!(child.try_wait().unwrap().is_none());
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+    }
+
+    /// The monitor an older cua started is told by its program and directory;
+    /// one this cua starts by its identity.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_known_monitor_is_stopped() {
+        use std::io::BufRead as _;
+        let d = tempfile::tempdir().unwrap();
+        let rt = with_vms(d.path(), &["old", "new"]);
+        let program = d.path().join("firecracker");
+        std::fs::write(&program, "#!/bin/sh\necho ready\nread go\n").unwrap();
+        for name in ["old", "new"] {
+            let mut child = std::process::Command::new("/bin/sh")
+                .arg(&program)
+                .current_dir(rt.dir(name))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = String::new();
+            std::io::BufReader::new(child.stdout.take().unwrap())
+                .read_line(&mut said)
+                .unwrap();
+            let mut st = rt.load(name).unwrap();
+            st.set_process(ProcId::of(child.id()));
+            if name == "old" {
+                st.fc_process_id = None;
+            }
+            assert!(rt.running(&st), "{name}");
+            rt.kill(&mut st).await.unwrap();
+            assert!(!child.wait().unwrap().success(), "{name}");
+            assert_eq!((st.fc_pid, st.fc_process_id), (None, None));
+        }
     }
 
     /// Firecracker loads a snapshot paused, so nothing runs before that.

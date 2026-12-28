@@ -498,7 +498,7 @@ impl Scanner {
                 let f = std::fs::canonicalize(&f).unwrap_or(f);
                 used.files.entry(f).or_default().push(st.name.clone());
             }
-            let running = st.pid.is_some_and(cua_vmm::host::pid_alive);
+            let running = st.process(&root).running();
             let (category, kind) = match st.kind {
                 EntryKind::Instance if name.starts_with("cua-build-") => {
                     (Category::Builds, "build-vm")

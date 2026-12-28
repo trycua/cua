@@ -37,6 +37,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 #[cfg(any(target_os = "linux", test))]
+use crate::process::Signal;
+#[cfg(any(target_os = "linux", test))]
 use crate::types::is_pool_member;
 
 /// The option that keeps a host-loopback forward on the namespace loopback.
@@ -413,10 +415,10 @@ pub async fn reap_orphan(orphan: &OrphanPasta) -> bool {
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ProcStat {
-    state: u8,
+pub(crate) struct ProcStat {
+    pub(crate) state: u8,
     ppid: u32,
-    starttime: u64,
+    pub(crate) starttime: u64,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -472,12 +474,12 @@ enum ShellExec {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn is_live_state(state: u8) -> bool {
+pub(crate) fn is_live_state(state: u8) -> bool {
     !matches!(state, b'Z' | b'X' | b'x')
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
+pub(crate) fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
     let close = stat.rfind(')')?;
     let mut fields = stat[close + 1..].split_whitespace();
     let state = *fields.next()?.as_bytes().first()?;
@@ -802,7 +804,7 @@ where
     CFut: std::future::Future<Output = ()>,
     W: FnMut(Option<u64>, Duration, Duration) -> WFut,
     WFut: std::future::Future<Output = Inspect>,
-    Sig: FnMut(&'static str),
+    Sig: FnMut(u64, Signal),
 {
     let (pinned_starttime, state) = match inspect_fn(expected_starttime) {
         Inspect::Gone => return true,
@@ -829,13 +831,13 @@ where
         Inspect::Unknown => return false,
         Inspect::Ours { .. } => {}
     }
-    signal_fn("TERM");
+    signal_fn(pinned_starttime, Signal::Term);
     match wait_gone_fn(expected_starttime, TERM_WAIT, SIGNAL_POLL).await {
         Inspect::Gone => return true,
         Inspect::Unknown => return false,
         Inspect::Ours { .. } => {}
     }
-    signal_fn("KILL");
+    signal_fn(pinned_starttime, Signal::Kill);
     wait_gone_fn(expected_starttime, KILL_WAIT, SIGNAL_POLL).await == Inspect::Gone
 }
 
@@ -851,7 +853,7 @@ where
     I: FnMut(Option<u64>) -> Inspect,
     C: FnMut(u64),
     W: FnMut(Option<u64>, Duration, Duration) -> Inspect,
-    Sig: FnMut(&'static str),
+    Sig: FnMut(u64, Signal),
 {
     let (pinned_starttime, state) = match inspect_fn(expected_starttime) {
         Inspect::Gone => return true,
@@ -878,13 +880,13 @@ where
         Inspect::Unknown => return false,
         Inspect::Ours { .. } => {}
     }
-    signal_fn("TERM");
+    signal_fn(pinned_starttime, Signal::Term);
     match wait_gone_fn(expected_starttime, TERM_WAIT, SIGNAL_POLL) {
         Inspect::Gone => return true,
         Inspect::Unknown => return false,
         Inspect::Ours { .. } => {}
     }
-    signal_fn("KILL");
+    signal_fn(pinned_starttime, Signal::Kill);
     wait_gone_fn(expected_starttime, KILL_WAIT, SIGNAL_POLL) == Inspect::Gone
 }
 
@@ -934,13 +936,20 @@ mod linux {
         parse_proc_uptime, parse_qemu_pasta_cmdline, process_age, split_cmdline,
         stop_process_sync_with, stop_process_with, wait_for_shell_exec_with,
     };
-    use crate::host;
+    use crate::process::{ProcId, Signal};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ProcRead<T> {
         Ok(T),
         Gone,
         Unknown,
+    }
+
+    /// Signals process `pid` if it still is the one that started then.
+    fn signal_started(pid: u32, starttime: u64, signal: Signal) {
+        if let Some(p) = ProcId::at(pid, starttime) {
+            p.signal(signal);
+        }
     }
 
     fn my_euid() -> u32 {
@@ -1120,7 +1129,7 @@ mod linux {
             if !is_verified_child(child, parent, parent_starttime, starttime, euid) {
                 continue;
             }
-            host::signal(child, "TERM");
+            signal_started(child, starttime, Signal::Term);
             let deadline = Instant::now() + CHILD_TERM_WAIT;
             while Instant::now() < deadline
                 && is_verified_child(child, parent, parent_starttime, starttime, euid)
@@ -1128,7 +1137,7 @@ mod linux {
                 tokio::time::sleep(SIGNAL_POLL).await;
             }
             if is_verified_child(child, parent, parent_starttime, starttime, euid) {
-                host::signal(child, "KILL");
+                signal_started(child, starttime, Signal::Kill);
                 let deadline = Instant::now() + KILL_WAIT;
                 while Instant::now() < deadline
                     && is_verified_child(child, parent, parent_starttime, starttime, euid)
@@ -1145,7 +1154,7 @@ mod linux {
             if !is_verified_child(child, parent, parent_starttime, starttime, euid) {
                 continue;
             }
-            host::signal(child, "TERM");
+            signal_started(child, starttime, Signal::Term);
             let deadline = Instant::now() + CHILD_TERM_WAIT;
             while Instant::now() < deadline
                 && is_verified_child(child, parent, parent_starttime, starttime, euid)
@@ -1153,7 +1162,7 @@ mod linux {
                 std::thread::sleep(SIGNAL_POLL);
             }
             if is_verified_child(child, parent, parent_starttime, starttime, euid) {
-                host::signal(child, "KILL");
+                signal_started(child, starttime, Signal::Kill);
                 let deadline = Instant::now() + KILL_WAIT;
                 while Instant::now() < deadline
                     && is_verified_child(child, parent, parent_starttime, starttime, euid)
@@ -1259,7 +1268,7 @@ mod linux {
             |st| inspect(pid, st, target),
             |parent_st| stop_verified_children(pid, parent_st),
             |st, budget, poll| wait_gone(pid, st, target, budget, poll),
-            |sig| host::signal(pid, sig),
+            |starttime, sig| signal_started(pid, starttime, sig),
         )
         .await
     }
@@ -1274,7 +1283,7 @@ mod linux {
             |st| inspect(pid, st, target),
             |parent_st| stop_verified_children_sync(pid, parent_st),
             |st, budget, poll| wait_gone_sync(pid, st, target, budget, poll),
-            |sig| host::signal(pid, sig),
+            |starttime, sig| signal_started(pid, starttime, sig),
         )
     }
 
@@ -1413,7 +1422,7 @@ mod linux {
         if !still_orphan(orphan) {
             return false;
         }
-        host::signal(orphan.pid, "TERM");
+        signal_started(orphan.pid, orphan.starttime, Signal::Term);
         let deadline = Instant::now() + TERM_WAIT;
         while Instant::now() < deadline {
             if is_same_process_gone(orphan.pid, orphan.starttime) {
@@ -1428,7 +1437,7 @@ mod linux {
         if !still_orphan(orphan) {
             return false;
         }
-        host::signal(orphan.pid, "KILL");
+        signal_started(orphan.pid, orphan.starttime, Signal::Kill);
         let deadline = Instant::now() + KILL_WAIT;
         while Instant::now() < deadline {
             if is_same_process_gone(orphan.pid, orphan.starttime) {
@@ -2023,14 +2032,14 @@ mod tests {
             },
             {
                 let signals = signals.clone();
-                move |sig| signals.borrow_mut().push(sig)
+                move |starttime, sig| signals.borrow_mut().push((starttime, sig))
             },
         )
         .await;
         assert!(gone);
         assert_eq!(*seen_children.borrow(), vec![42]);
         assert_eq!(*seen_waits.borrow(), vec![Some(42), Some(42)]);
-        assert_eq!(*signals.borrow(), vec!["TERM"]);
+        assert_eq!(*signals.borrow(), vec![(42, Signal::Term)]);
 
         // Sync: when the same starttime (42) survives TERM, escalate to KILL with
         // pinned `Some(42)` on the final wait as well.
@@ -2057,12 +2066,12 @@ mod tests {
                     Inspect::Gone
                 }
             },
-            |sig| sync_signals.push(sig),
+            |starttime, sig| sync_signals.push((starttime, sig)),
         );
         assert!(sync_gone);
         assert!(sync_children.is_empty());
         assert_eq!(sync_waits, vec![Some(77), Some(77), Some(77)]);
-        assert_eq!(sync_signals, vec!["TERM", "KILL"]);
+        assert_eq!(sync_signals, vec![(77, Signal::Term), (77, Signal::Kill)]);
 
         // `Inspect::Unknown` fails closed: returns `false` without signalling.
         let mut unknown_signals = Vec::new();
@@ -2071,7 +2080,7 @@ mod tests {
             |_| Inspect::Unknown,
             |_| panic!("must not stop children on Unknown"),
             |_, _, _| panic!("must not wait on Unknown"),
-            |sig| unknown_signals.push(sig),
+            |_, sig| unknown_signals.push(sig),
         ));
         assert!(unknown_signals.is_empty());
     }

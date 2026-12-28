@@ -4312,20 +4312,28 @@ fn send_key_to_target(
     // target window.
     let mut remap_guards = Vec::new();
     let modifier_keycodes = modifier_codes(req, &conn, &mut mapping, modifiers, &mut remap_guards)?;
-    let mut state = KeyButMask::default();
-    let mut presses = Vec::with_capacity(modifiers.len() + 1);
-    let mut releases = Vec::with_capacity(modifiers.len() + 1);
-    let mut chord = |keycode, before, held| {
-        presses.push(target.key(root, KEY_PRESS_EVENT, keycode, before));
-        let release = target.key(root, KEY_RELEASE_EVENT, keycode, held);
-        releases.push((window, EventMask::KEY_RELEASE, release.into()));
+    let release = |keycode, state: u16| -> Posting {
+        let event = target.key(root, KEY_RELEASE_EVENT, keycode, state.into());
+        (window, EventMask::KEY_RELEASE, event.into())
     };
-    for (&modifier_keycode, modifier) in modifier_keycodes.iter().zip(modifiers) {
-        let held = state | modifiers_to_state(&[*modifier]);
-        chord(modifier_keycode, state, held);
-        state = held;
+    let chord = modifier_keycodes
+        .iter()
+        .zip(modifiers)
+        .map(|(&code, modifier)| (code, u16::from(modifiers_to_state(&[*modifier]))));
+    let mut state = 0u16;
+    let mut presses = Vec::with_capacity(modifiers.len() + 1);
+    for (code, bit) in chord.clone() {
+        presses.push(target.key(root, KEY_PRESS_EVENT, code, state.into()));
+        state |= bit;
     }
-    chord(keycode, state, state);
+    presses.push(target.key(root, KEY_PRESS_EVENT, keycode, state.into()));
+    let mut releases = vec![release(keycode, state)];
+    for (code, bit) in chord.rev() {
+        releases.push(release(code, state));
+        state &= !bit;
+    }
+    // Owed releases go out latest first.
+    releases.reverse();
     let mut posted = Posted::new(req, &conn);
     posted.press(releases, || {
         for press in presses {
@@ -4889,6 +4897,29 @@ mod admission_tests {
             }
         }
         assert_eq!(releases, presses, "every admitted press needs its release");
+    }
+
+    #[test]
+    fn a_background_chord_clears_each_modifier_as_it_releases() {
+        let (_server, display) = private_display();
+        let _display = crate::test_env::x11_display(&display);
+        let (observer, window) = observed_window(&display, EventMask::KEY_RELEASE);
+        let action = action::Action::new(Duration::from_secs(60));
+        let req = Request::new(&action);
+        send_key(req, u64::from(window), "a", &["ctrl", "shift", "ctrl"]).unwrap();
+
+        observer.get_input_focus().unwrap().reply().unwrap();
+        let mut states = Vec::new();
+        while let Some(event) = observer.poll_for_event().unwrap() {
+            if let x11rb::protocol::Event::KeyRelease(release) = event {
+                states.push(release.state);
+            }
+        }
+        let (ctrl, shift) = (KeyButMask::CONTROL, KeyButMask::SHIFT);
+        assert_eq!(
+            states,
+            [ctrl | shift, ctrl | shift, shift, KeyButMask::default()]
+        );
     }
 
     #[test]

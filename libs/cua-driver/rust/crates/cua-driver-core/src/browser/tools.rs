@@ -282,6 +282,7 @@ impl BrowserTool {
             .engine
             .bind(&caller(args)?, pid, window_id, refresh)
             .await?;
+        self.engine.indicate(&window);
         let (id, tabs) = (&window.id, &window.tabs);
         let mut text = format!("bound target {id} (exact) with {} tab(s)", tabs.len());
         for tab in tabs {
@@ -387,6 +388,9 @@ impl BrowserTool {
             "side_effects": {"launched_browser":false, "created_profile":false},
         });
         if let Some(window) = window {
+            if !matches!(prepared, Prepared::Launched { .. }) {
+                self.engine.indicate(&window);
+            }
             result["window_id"] = json!(window.window_id);
             result["target_id"] = json!(window.id);
             result["tabs"] = json!(window.tabs);
@@ -455,16 +459,19 @@ impl BrowserTool {
                 return Err(ToolResult::error(message));
             }
             (Some(open), true) => {
+                self.engine.indicate(&window);
                 let result = cdp.call(Some(&page.session), method, params).await;
                 if result.is_ok() {
                     page.dialog_handled(open.id);
                 }
                 result
             }
-            (None, false) => cdp
-                .call_until_dialog(&page, method, params)
-                .await
-                .map_err(|open| blocked(&open))?,
+            (None, false) => {
+                self.engine.indicate(&window);
+                cdp.call_until_dialog(&page, method, params)
+                    .await
+                    .map_err(|open| blocked(&open))?
+            }
         };
         // Evaluated code and input can replace the document as well as
         // Page.navigate, so the events decide whether one did.

@@ -168,6 +168,10 @@ mod native {
             r.approval_broker(),
             r.protected_resource_ownership(),
         );
+        let cursors = state.cursor_registry.clone();
+        browser_engine.set_window_cursor(move |session, pid, window| {
+            crate::browser_platform::indicate(&cursors, session, pid, window);
+        });
         cua_driver_core::browser::register_browser_tools(&browser_engine, &mut r);
         r.register_recording_tools();
         r.register_session_tools();

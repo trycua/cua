@@ -312,7 +312,7 @@ Any file outside every area below also counts as shared.
 | `python` | `libs/python/**`, `libs/cua-bench/**`, `libs/cua-bench-rl/**`, `libs/cua-s1/**` | 24 | `ci-check-docs`, `ci-cua-sdk`, `ci-test-python`, `e2e-cua-sdk` |
 | `typescript` | `libs/typescript/**` | 9 | none of the slow jobs |
 | `lume` | `libs/lume/**`, `libs/lumier/**`, `libs/spaces-sdk-swift/**` | 11 | `ci-check-docs`, `ci-cua-sdk`, `ci-cua-spaces-macos`, `ci-swift-lume` |
-| `containers` | `libs/kasm/**`, `libs/qemu-docker/**`, `libs/xfce/**`, `libs/xfce-cua/**` | 11 | none of the slow jobs |
+| `containers` | `libs/qemu-docker/**` | 11 | none of the slow jobs |
 | `docs` | `docs/**`, `skills/**`, `scripts/docs-generators/**` | 17 | `ci-check-docs`, `e2e-cua-sdk` |
 | `compat` | `tests/compat/**` | 11 | none of the slow jobs |
 | `installers` | `scripts/install/**` | 6 | none of the slow jobs |

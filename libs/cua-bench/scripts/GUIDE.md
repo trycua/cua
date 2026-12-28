@@ -9,11 +9,8 @@ echo "ANTHROPIC_API_KEY=sk-ant-..." > .env
 echo "OPENAI_API_KEY=sk-..." >> .env
 ```
 
-Build the environment image (KiCad 9 pre-installed):
-```bash
-cd libs/xfce
-docker build -t trycua/cua-xfce:latest .
-```
+There is no image to build. Tasks run in the default Linux image
+(`ghcr.io/trycua/linux:24.04`), and each task's setup installs KiCad 9 in it.
 
 ---
 

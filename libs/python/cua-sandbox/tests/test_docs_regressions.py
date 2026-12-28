@@ -187,7 +187,7 @@ class TestLocalRuntimeSelection:
     def test_vm_and_container_do_not_resolve_alike(self, monkeypatch):
         """The regression in one assertion. Comparing the two runtime classes is
         not enough: QEMUDockerRuntime *subclasses* DockerRuntime and resolved to
-        the same `trycua/cua-xfce` image, so the old behaviour passed a
+        the same XFCE container image, so the old behaviour passed a
         type-inequality check while still booting an identical container. The VM
         must not go through Docker at all."""
         from cua_sandbox.runtime import compat

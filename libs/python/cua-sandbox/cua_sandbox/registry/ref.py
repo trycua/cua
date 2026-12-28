@@ -7,10 +7,10 @@ def parse_ref(ref: str) -> tuple[str, str, str, str]:
     """Parse a full or short image reference.
 
     Handles:
-      ghcr.io/trycua/macos-sequoia-cua:latest → (ghcr.io, trycua, macos-sequoia-cua, latest)
-      trycua/cua-xfce:latest                  → (ghcr.io, trycua, cua-xfce, latest)
-      cua-xfce:latest                         → (ghcr.io, trycua, cua-xfce, latest)
-      cua-xfce                                → (ghcr.io, trycua, cua-xfce, latest)
+      ghcr.io/trycua/macos-sequoia-cua:latest -> (ghcr.io, trycua, macos-sequoia-cua, latest)
+      acme/desktop:v2                         -> (ghcr.io, acme, desktop, v2)
+      linux:24.04                             -> (ghcr.io, trycua, linux, 24.04)
+      linux                                   -> (ghcr.io, trycua, linux, latest)
     """
     if ":" in ref:
         ref_no_tag, tag = ref.rsplit(":", 1)

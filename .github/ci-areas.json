@@ -309,10 +309,7 @@
   },
   "containers": {
    "paths": [
-    "libs/kasm/**",
-    "libs/qemu-docker/**",
-    "libs/xfce/**",
-    "libs/xfce-cua/**"
+    "libs/qemu-docker/**"
    ],
    "workflows": [
     "ci-check-docs-image-refs.yml",

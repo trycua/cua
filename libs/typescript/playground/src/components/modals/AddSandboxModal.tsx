@@ -12,12 +12,7 @@ import { ArrowLeft } from 'lucide-react';
 import { usePlayground } from '../../hooks/usePlayground';
 import type { ComputerInfo } from '../../adapters/types';
 import { cn } from '../../utils/cn';
-import {
-  buildAgentUrl,
-  buildVncUrl,
-  parseHttpUrl,
-  requireSecureAgentUrl,
-} from '../../utils/endpointUrl';
+import { buildAgentUrl, parseHttpUrl, requireSecureAgentUrl } from '../../utils/endpointUrl';
 import { Modal } from '../ui/Modal';
 import type { SandboxPreset } from '../../constants/sandboxPresets';
 
@@ -243,13 +238,7 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
             copiedCommand={copiedCommand}
             testStatus={testStatus}
             onTestConnection={() => handleTestConnection(buildAgentUrl(selectedPreset, localHost))}
-            onAdd={() =>
-              handleAddComputer(
-                localName,
-                buildAgentUrl(selectedPreset, localHost),
-                buildVncUrl(selectedPreset, localHost)
-              )
-            }
+            onAdd={() => handleAddComputer(localName, buildAgentUrl(selectedPreset, localHost), '')}
             isLoading={isLoading}
             error={error}
           />

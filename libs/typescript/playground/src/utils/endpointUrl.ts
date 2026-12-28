@@ -50,8 +50,3 @@ export function buildAgentUrl(preset: SandboxPreset, host: string): string {
   const scheme = isLoopbackHost(host) ? 'http' : 'https';
   return `${scheme}://${host.trim()}:${preset.apiPort}`;
 }
-
-/** Screen URL for a preset. The container serves it over HTTP and it never receives API keys. */
-export function buildVncUrl(preset: SandboxPreset, host: string): string {
-  return `http://${host.trim()}:${preset.vncPort}${preset.vncPath}`;
-}

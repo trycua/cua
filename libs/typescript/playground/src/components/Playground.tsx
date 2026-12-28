@@ -228,7 +228,9 @@ function PlaygroundContentInternal({
                 <VNCViewer src={vncUrl} />
               ) : (
                 <div className="flex h-full items-center justify-center text-neutral-500">
-                  No computer selected
+                  {currentComputer
+                    ? 'This computer has no embedded screen'
+                    : 'No computer selected'}
                 </div>
               )}
             </div>

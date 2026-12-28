@@ -36,12 +36,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     _provider: ConsentProvider,
     _cursor_overlay_enabled: bool,
 ) -> Wire {
-    let mut wire = Wire::new();
-    wire.describe(
-        cua_driver_core::os_backend::Operation::Menu
-            .definition(cua_driver_contract::Platform::Linux),
-    );
-    wire
+    Wire::menu_stub(cua_driver_contract::Platform::Linux)
 }
 
 /// What one registry's tools share.

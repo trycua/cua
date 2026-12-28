@@ -353,6 +353,12 @@ impl Wire {
     pub fn new() -> Self {
         Self::new_with_protected_consent_provider(None)
     }
+    /// Advertise the portable menu contract without installing a native input handler.
+    pub fn menu_stub(platform: cua_driver_contract::Platform) -> Self {
+        let mut wire = Self::new();
+        wire.describe(Operation::Menu.definition(platform));
+        wire
+    }
     pub fn new_with_protected_consent_provider(
         provider: Option<Arc<dyn ProtectedConsentProvider>>,
     ) -> Self {

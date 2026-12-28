@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Every tool of a Windows runtime. On other platforms this is the
-//! contract-only registry from `cua_driver_core::unsupported_platform`, so the
-//! crate still compiles there.
+//! The Windows runtime registry. Other hosts expose the portable menu contract.
 
 use cua_driver_core::{wire::ProtectedConsentProvider, wire::Wire};
 use std::sync::Arc;
@@ -25,13 +23,7 @@ pub(crate) fn build_registry(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (
-            provider,
-            host_owns_permission_ux,
-            host_bundle_id,
-            cursor_overlay_enabled,
-        );
-        Wire::new()
+        Wire::menu_stub(cua_driver_contract::Platform::Windows)
     }
 }
 

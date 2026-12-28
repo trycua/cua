@@ -118,7 +118,7 @@ pub fn register_tools() -> Wire {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        Wire::new()
+        Wire::menu_stub(cua_driver_contract::Platform::Macos)
     }
 }
 
@@ -182,11 +182,8 @@ pub fn register_tools_with_cursor_and_provider(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = cfg;
-        let _ = host_owns_permission_ux;
-        let _ = host_bundle_id;
-        let _ = provider;
-        Wire::new()
+        let _ = (provider, cfg, host_owns_permission_ux, host_bundle_id);
+        register_tools()
     }
 }
 

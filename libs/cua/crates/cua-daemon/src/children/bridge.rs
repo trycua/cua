@@ -179,14 +179,16 @@ pub(crate) fn reap_runs(shared: &Arc<Shared>) {
             let owner = crate::server::Svc(shared);
             if let Some((root, claims)) = unproven {
                 use super::runs::{Holder, Ledger};
-                let submitter = Ledger::submitter(&home, &root);
+                let Ok(submitter) = Ledger::submitter(&home, &root) else {
+                    return;
+                };
                 match super::api::run_holder(&owner, &run, &submitter).await {
                     Ok(Ok(Holder::Tree)) => {}
                     // It never landed, or the run is somebody else's: not
                     // this tree's to cancel.
                     Ok(Ok(Holder::Free | Holder::Other)) => {
                         if home.is_dir() {
-                            Ledger::update(&home, |l| l.rollback(&run, &root, &claims));
+                            let _ = Ledger::update(&home, |l| l.rollback(&run, &root, &claims));
                         }
                         return;
                     }
@@ -205,13 +207,17 @@ pub(crate) fn reap_runs(shared: &Arc<Shared>) {
                 .await;
             match r {
                 // Canceled, or no such run any more: done either way.
-                Ok(_) => {
+                Ok(r) if matches!(r.get_ref().status, 200..=299 | 404) => {
                     tracing::info!(%run, "canceled a run whose Space is gone");
                     if home.is_dir() {
-                        super::runs::Ledger::update(&home, |l| {
+                        let _ = super::runs::Ledger::update(&home, |l| {
                             l.runs.remove(&run);
                         });
                     }
+                }
+                // It still runs: kept, and canceled again at the next look.
+                Ok(r) => {
+                    tracing::warn!(%run, status = r.get_ref().status, "the pool did not cancel an orphaned run");
                 }
                 Err(e) => tracing::warn!(%run, error = %e, "could not cancel an orphaned run"),
             }
@@ -291,7 +297,9 @@ pub(crate) fn spawn(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) ->
             return;
         }
         let mut bridges: BTreeMap<String, JoinHandle<()>> = BTreeMap::new();
-        let mut last_reap = std::time::Instant::now() - REAP_EVERY;
+        // Unset, not a time in the past: a computer that just booted has none
+        // that long ago.
+        let mut last_reap: Option<std::time::Instant> = None;
         loop {
             if *shutdown.borrow() {
                 break;
@@ -300,11 +308,11 @@ pub(crate) fn spawn(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) ->
                 reconcile(&shared, &mut bridges);
                 reap_runs(&shared);
                 write_job_rows(&shared).await;
-                if last_reap.elapsed() >= REAP_EVERY
+                if last_reap.is_none_or(|t| t.elapsed() >= REAP_EVERY)
                     && !*shutdown.borrow()
                     && home_id.is_intact(&home)
                 {
-                    last_reap = std::time::Instant::now();
+                    last_reap = Some(std::time::Instant::now());
                     reap(&shared);
                 }
             }

@@ -284,3 +284,48 @@ async fn start_refuses_over_a_live_daemon_and_leaves_its_files() {
     );
     assert!(sock.exists());
 }
+
+#[tokio::test]
+async fn a_file_that_is_no_socket_is_never_removed_for_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes");
+    std::fs::write(&path, b"mine").unwrap();
+    assert!(
+        server::start(
+            runtime(dir.path()),
+            config(&path, &dir.path().join("daemon.json"))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+}
+
+#[tokio::test]
+async fn the_socket_and_the_directory_made_for_it_are_the_owners_alone() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("run").join("d.sock");
+    let handle = server::start(
+        runtime(dir.path()),
+        config(&path, &dir.path().join("daemon.json")),
+    )
+    .await
+    .unwrap();
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    drop(handle);
+}
+
+#[tokio::test]
+async fn loopback_needs_a_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = ServerConfig {
+        socket_path: None,
+        loopback: Some(([127, 0, 0, 1], 0).into()),
+        token: String::new(),
+        ..config(dir.path(), &dir.path().join("daemon.json"))
+    };
+    assert!(server::start(runtime(dir.path()), open).await.is_err());
+}

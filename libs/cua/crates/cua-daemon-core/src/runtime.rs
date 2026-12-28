@@ -389,7 +389,8 @@ struct Inner {
     env_probe_timeout: Duration,
     handles: Mutex<HashMap<String, Handle>>,
     envs: tokio::sync::Mutex<HashMap<String, SpacesdAttachment>>,
-    forwards: Mutex<HashMap<String, Forward>>,
+    /// Open forwards by id, each with the ref of the sandbox it goes to.
+    forwards: Mutex<HashMap<String, (String, Forward)>>,
     /// Local public URLs this runtime hosts (the daemon's; an embedded
     /// runtime's only when no daemon can be reached).
     shares: crate::shares::Shares,
@@ -1303,6 +1304,12 @@ impl Runtime {
         let key = self.key(name).await?;
         let ended = self.delete_sandbox(&key).await;
         if ended.is_ok() {
+            // A port the sandbox had may be another one's next.
+            self.inner
+                .forwards
+                .lock()
+                .unwrap()
+                .retain(|_, (of, _)| *of != key);
             self.forget_space(&key).await;
         }
         ended
@@ -2144,7 +2151,8 @@ impl Runtime {
 
     /// Forwards a loopback port to guest `port`.
     pub async fn forward(&self, name: &str, port: u16) -> Result<ForwardInfo> {
-        let fwd = self.handle(name).await?.tunnel().forward(port).await?;
+        let key = self.key(name).await?;
+        let fwd = self.handle(&key).await?.tunnel().forward(port).await?;
         let info = ForwardInfo {
             id: String::new(),
             guest_port: fwd.guest_port,
@@ -2155,7 +2163,11 @@ impl Runtime {
             return Ok(info);
         }
         let id = format!("fwd-{:016x}", rand::random::<u64>());
-        self.inner.forwards.lock().unwrap().insert(id.clone(), fwd);
+        self.inner
+            .forwards
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (key, fwd));
         Ok(ForwardInfo { id, ..info })
     }
 

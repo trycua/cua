@@ -1604,11 +1604,42 @@ pub fn spawn_channel() -> Option<DaemonAddress> {
     let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     m::spawn_dirs(uid, xdg.as_deref(), &std::env::temp_dir())
         .into_iter()
+        .filter(|dir| ours_alone(dir, uid))
         .find_map(|dir| {
             let url = read(&dir.join(m::SPAWN_ADDRESS_FILE))?;
             let token = read(&dir.join(m::SPAWN_TOKEN_FILE))?;
             Some(DaemonAddress::Url { url, token })
         })
+}
+
+/// Whether nobody but this user (or root) can have put `dir` and what is in
+/// it there. Some of the spawn directories are in shared places (`/dev/shm`,
+/// `/tmp`) under a name anyone can guess: without this, another user of the
+/// computer could name their own server there, and get every create this user
+/// sends, credentials included.
+#[cfg(unix)]
+fn ours_alone(dir: &std::path::Path, uid: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let private = |m: &std::fs::Metadata| m.is_dir() && m.mode() & 0o022 == 0;
+    // Not followed: a link in a shared place is anyone's.
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    private(&meta)
+        && (meta.uid() == 0
+            || Some(meta.uid()) == uid
+            // `/run/cua` of a driver that is another user: only root could
+            // have let it be made there.
+            || dir
+                .parent()
+                .and_then(|p| std::fs::symlink_metadata(p).ok())
+                .is_some_and(|p| private(&p) && p.uid() == 0))
+}
+
+/// Windows keeps them in the user's own temp directory.
+#[cfg(not(unix))]
+fn ours_alone(_: &std::path::Path, _: Option<u32>) -> bool {
+    true
 }
 
 /// The address of the daemon this machine runs when one accepts
@@ -2230,5 +2261,34 @@ mod watch_tests {
         .unwrap_err();
         accept.abort();
         assert!(matches!(err, Error::Transport(_)), "{err:?}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod spawn_dir_tests {
+    use super::ours_alone;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_spawn_directory_somebody_else_could_have_made_is_not_read() {
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        let shared = tempfile::tempdir().unwrap();
+        let dir = shared.path().join("cua-spawn-1");
+        std::fs::create_dir(&dir).unwrap();
+        let mode = |p: &std::path::Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(&dir, 0o700);
+        assert!(ours_alone(&dir, Some(me)));
+        if me != 0 {
+            assert!(!ours_alone(&dir, Some(me + 1)), "another user's");
+        }
+        let link = shared.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!ours_alone(&link, Some(me)), "a link");
+        mode(&dir, 0o777);
+        assert!(!ours_alone(&dir, Some(me)), "anyone writes in it");
+        assert!(!ours_alone(&shared.path().join("none"), Some(me)));
     }
 }

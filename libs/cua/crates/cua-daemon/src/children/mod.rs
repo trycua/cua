@@ -117,7 +117,7 @@ pub(crate) fn tree_usage(shared: &Shared, root: &str) -> budget::Usage {
     let mut u = budget::Usage::default();
     let ledger = shared.children.as_deref().map(|c| &c.budget);
     for id in tree::subtree(&links, root) {
-        u.spaces += 1;
+        u.spaces = u.spaces.saturating_add(1);
         let (power, _) = spaces.power_of(&id);
         if power == "stopped" {
             continue;
@@ -126,8 +126,8 @@ pub(crate) fn tree_usage(shared: &Shared, root: &str) -> budget::Usage {
             Some(c) => (c.vcpus, c.memory_mb),
             None => local_size(shared, &id),
         };
-        u.vcpus += cpus;
-        u.memory_mb += mem;
+        u.vcpus = u.vcpus.saturating_add(cpus);
+        u.memory_mb = u.memory_mb.saturating_add(mem);
     }
     if let Some(l) = ledger {
         (u.usd_per_hour, u.usd_spent) = l.spend(root, unix_now());
@@ -178,10 +178,9 @@ pub(crate) fn admit(
         });
     };
     let limits = c.budget.budget(root).effective();
-    let used = tree_usage(shared, root);
     let ticket = c
         .budget
-        .reserve(root, &limits, &used, ask)
+        .reserve(root, &limits, || tree_usage(shared, root), ask)
         .map_err(|r| tonic::Status::resource_exhausted(r.0))?;
     Ok(Held {
         shared: shared.clone(),

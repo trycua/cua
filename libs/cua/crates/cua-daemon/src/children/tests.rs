@@ -30,11 +30,19 @@ fn world() -> World {
 }
 
 fn world_with(extensions: Vec<Arc<dyn crate::extension::DaemonExtension>>) -> World {
+    world_on(extensions, None)
+}
+
+fn world_on(
+    extensions: Vec<Arc<dyn crate::extension::DaemonExtension>>,
+    local: Option<Arc<dyn cua_sandbox_core::LocalRuntime>>,
+) -> World {
     let home = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(RuntimeConfig {
         state_dir: Some(home.path().join("sandboxes")),
         spaces_home: Some(home.path().to_path_buf()),
         extensions,
+        local,
         ..Default::default()
     })
     .unwrap();
@@ -940,6 +948,8 @@ struct PoolState {
     fail: Option<(u16, bool)>,
     /// Submits hold here, each until the test says what becomes of it.
     hold: Option<tokio::sync::mpsc::UnboundedSender<Held>>,
+    /// What a cancel answers (`None`: 200).
+    cancel: Option<u16>,
 }
 
 /// A submit on its way: send what the pool does with it (see
@@ -972,6 +982,9 @@ impl FakePool {
         let run = p["run"].as_str().unwrap_or_default().to_string();
         let none = || (404, json!({"error": "none"}));
         match method {
+            "cancel_run" if g.cancel.is_some() => {
+                (g.cancel.unwrap_or_default(), json!({"error": "busy"}))
+            }
             "submit" => {
                 let fail = g.fail.take();
                 if let Some((status, false)) = fail {
@@ -1368,4 +1381,285 @@ async fn a_space_cannot_move_the_hosts_files_through_a_child() {
         .await
         .unwrap_err();
     assert_eq!(e.code(), Code::InvalidArgument, "{e}");
+}
+
+/// The pool answers a cancel with an error: the run still goes on, so it is
+/// canceled again, not forgotten.
+#[tokio::test]
+async fn a_run_the_pool_did_not_cancel_is_canceled_again() {
+    let pool = FakePool::default();
+    let w = world_with(vec![Arc::new(pool.clone())]);
+    ask(&w, "pool", "submit", submit("p-1")).await.unwrap();
+    let registry = w.shared.runtime.spaces().registry();
+    registry.remove("local:a").unwrap();
+    pool.0.lock().unwrap().cancel = Some(503);
+    let reaped = async |calls: usize| {
+        super::bridge::reap_runs(&w.shared);
+        for _ in 0..200 {
+            if pool.calls("cancel_run").len() == calls {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(pool.calls("cancel_run").len(), calls);
+    };
+    reaped(1).await;
+    assert!(ledger(&w).runs.contains_key("p-1"), "it still runs");
+    pool.0.lock().unwrap().cancel = None;
+    reaped(2).await;
+    assert!(ledger(&w).runs.is_empty());
+}
+
+/// Sizes that wrap a sum are past the budget, not free.
+#[tokio::test]
+async fn an_absurd_size_is_past_the_budget() {
+    let w = world();
+    let cap = mint(&w.shared, "local:a", "local:root", 1);
+    let mut c = SpaceServiceClient::new(channel(&w.shared, "local:a").await);
+    for (cpus, memory_mb) in [(u32::MAX, 0), (0, u64::MAX)] {
+        let e = c
+            .create_space(with(
+                &cap,
+                pb::CreateSpaceRequest {
+                    cpus,
+                    memory_mb,
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::ResourceExhausted, "{e}");
+        assert!(e.message().contains("this tree") || e.message().contains("the tree has"));
+    }
+}
+
+/// A child for a cloud whose price is not known is refused before anything is
+/// asked of that cloud: it is not priced as if it went on this computer.
+#[tokio::test]
+async fn a_child_in_a_cloud_without_a_price_is_refused() {
+    let w = world();
+    let cap = mint(&w.shared, "local:a", "local:root", 1);
+    let mut c = SpaceServiceClient::new(channel(&w.shared, "local:a").await);
+    let e = c
+        .create_space(with(
+            &cap,
+            pb::CreateSpaceRequest {
+                location: "hetzner".into(),
+                instance_type: "cx33".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::ResourceExhausted, "{e}");
+    assert!(e.message().contains("no machine can take"), "{e}");
+}
+
+/// A runtime whose Spaces are names, and whose forks wait for `open`.
+struct Engine {
+    instances: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// Forks under way or done.
+    forks: std::sync::atomic::AtomicUsize,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl Engine {
+    fn new(open: bool) -> Arc<Self> {
+        Arc::new(Self {
+            instances: std::sync::Mutex::new(["a".to_owned(), "root".to_owned()].into()),
+            forks: Default::default(),
+            open: tokio::sync::watch::channel(open).0,
+        })
+    }
+
+    fn instance(&self, name: &str) -> cua_sandbox_core::LocalInstance {
+        self.instances.lock().unwrap().insert(name.into());
+        cua_sandbox_core::LocalInstance {
+            name: name.into(),
+            backend: "qemu".into(),
+            status: cua_sandbox_core::InstanceStatus::Running,
+            endpoints: cua_sandbox_core::LocalEndpoints {
+                host: "127.0.0.1".into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    async fn forked(&self, name: &str) -> cua_sandbox_core::LocalInstance {
+        self.forks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut open = self.open.subscribe();
+        open.wait_for(|o| *o).await.unwrap();
+        self.instance(name)
+    }
+}
+
+#[async_trait::async_trait]
+impl cua_sandbox_core::LocalRuntime for Engine {
+    fn backend(&self) -> String {
+        "qemu".into()
+    }
+    async fn start(
+        &self,
+        spec: &cua_sandbox_core::LocalStartSpec,
+    ) -> cua_sandbox_core::RuntimeResult<cua_sandbox_core::LocalInstance> {
+        Ok(self.instance(&spec.name))
+    }
+    async fn stop(&self, _: &str) -> cua_sandbox_core::RuntimeResult<()> {
+        Ok(())
+    }
+    async fn resume(
+        &self,
+        name: &str,
+    ) -> cua_sandbox_core::RuntimeResult<cua_sandbox_core::LocalInstance> {
+        Ok(self.instance(name))
+    }
+    async fn fork(&self, _: &str, new_name: &str) -> cua_sandbox_core::RuntimeResult<()> {
+        self.forked(new_name).await;
+        Ok(())
+    }
+    async fn start_fork(
+        &self,
+        _: &str,
+        spec: &cua_sandbox_core::LocalStartSpec,
+    ) -> cua_sandbox_core::RuntimeResult<cua_sandbox_core::LocalInstance> {
+        Ok(self.forked(&spec.name).await)
+    }
+    async fn checkpoint_shared(&self, _: &str, _: &str) -> cua_sandbox_core::RuntimeResult<bool> {
+        Ok(false)
+    }
+    async fn list(&self) -> cua_sandbox_core::RuntimeResult<Vec<cua_sandbox_core::LocalSummary>> {
+        Ok(vec![])
+    }
+    async fn status(
+        &self,
+        name: &str,
+    ) -> cua_sandbox_core::RuntimeResult<cua_sandbox_core::InstanceStatus> {
+        if self.instances.lock().unwrap().contains(name) {
+            Ok(cua_sandbox_core::InstanceStatus::Running)
+        } else {
+            Err(cua_sandbox_core::RuntimeError::NotFound(name.into()))
+        }
+    }
+    async fn delete(&self, name: &str) -> cua_sandbox_core::RuntimeResult<()> {
+        self.instances.lock().unwrap().remove(name);
+        Ok(())
+    }
+    async fn endpoints(
+        &self,
+        name: &str,
+    ) -> cua_sandbox_core::RuntimeResult<cua_sandbox_core::LocalEndpoints> {
+        Ok(self.instance(name).endpoints)
+    }
+}
+
+/// A world on `engine` whose Space `name` has a sandbox to fork.
+fn forkable(engine: &Arc<Engine>, name: &str) -> World {
+    let w = world_on(vec![], Some(engine.clone()));
+    w.shared
+        .runtime
+        .sandboxes()
+        .state()
+        .save(&cua_sandbox_core::SandboxState::Local(
+            cua_sandbox_core::LocalState {
+                name: name.into(),
+                runtime_type: "qemu".into(),
+                host: "127.0.0.1".into(),
+                api_port: 1,
+                status: "running".into(),
+                created_at: "2026-01-01T00:00:00+00:00".into(),
+                extra: [("services".to_string(), serde_json::json!({}))]
+                    .into_iter()
+                    .collect(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    w
+}
+
+/// An agent home forks itself: the fork is its child, and not a home with the
+/// home's grants.
+#[tokio::test]
+async fn a_fork_of_an_agent_home_is_no_home() {
+    let engine = Engine::new(true);
+    let w = forkable(&engine, "root");
+    make_home(
+        &w,
+        "local:root",
+        super::home::HomeScope {
+            is_home: true,
+            agent: "claude-code".into(),
+            list_all: true,
+            machines: ["studio".to_owned()].into(),
+            ..Default::default()
+        },
+    );
+    let cap = mint(&w.shared, "local:root", "local:root", 0);
+    let mut c = SpaceServiceClient::new(channel(&w.shared, "local:root").await);
+    let fork = c
+        .fork_space(with(&cap, pb::ForkSpaceRequest::default()))
+        .await
+        .unwrap()
+        .into_inner()
+        .space
+        .unwrap();
+    let meta = w.shared.runtime.spaces().registry().meta(&fork.id).unwrap();
+    assert_eq!(meta.parent.as_deref(), Some("local:root"));
+    assert_eq!(
+        super::home::HomeScope::from_labels(&meta.labels),
+        super::home::HomeScope::default(),
+        "{:?}",
+        meta.labels
+    );
+}
+
+/// The Space hangs up while its fork is being made: the fork still ends up as
+/// its child, with a lifetime, and holds its room in the budget until then.
+#[tokio::test]
+async fn a_fork_whose_caller_hangs_up_is_still_adopted() {
+    let engine = Engine::new(false);
+    let w = forkable(&engine, "a");
+    let cap = mint(&w.shared, "local:a", "local:root", 1);
+    let mut c = SpaceServiceClient::new(channel(&w.shared, "local:a").await);
+    let request = with(
+        &cap,
+        pb::ForkSpaceRequest {
+            name: "kid".into(),
+            ..Default::default()
+        },
+    );
+    let call = tokio::spawn(async move { c.fork_space(request).await });
+    let budget = &w.shared.children.as_deref().unwrap().budget;
+    let wait = async |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..300 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{what}");
+    };
+    wait("the fork began", &|| {
+        engine.forks.load(std::sync::atomic::Ordering::SeqCst) > 0
+    })
+    .await;
+    call.abort();
+    let _ = call.await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(budget.reserved("local:root").spaces, 1, "still being made");
+    engine.open.send_replace(true);
+    let spaces = w.shared.runtime.spaces();
+    wait("the fork is adopted", &|| {
+        spaces
+            .registry()
+            .meta("local:kid")
+            .is_some_and(|m| m.parent.as_deref() == Some("local:a"))
+            && spaces.lifetime("local:kid").is_some()
+    })
+    .await;
+    wait("its reservation ends", &|| {
+        budget.reserved("local:root").spaces == 0
+    })
+    .await;
 }

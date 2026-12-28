@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.27.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.2...cua-spacesd-v0.27.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-spaces:** bound and check what a Space or a browser profile hands us ([#10992](https://github.com/trycua/cua/issues/10992)) ([f98ce18](https://github.com/trycua/cua/commit/f98ce18a83386a8db97f551eca821c504f2b7fc5))
+
 ## [0.27.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.27.1...cua-spacesd-v0.27.2) (2026-12-28)
 
 

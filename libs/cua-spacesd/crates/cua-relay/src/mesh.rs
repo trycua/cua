@@ -58,6 +58,22 @@
 //! as it runs ([`Relay::begin_erase`]); from then on `grants` refuses the
 //! account tokens issued before it.
 //!
+//! **Limits per account.** A node key costs its client nothing, so whatever
+//! an account can use up is counted per account, not per key:
+//!
+//! - it keeps at most [`MAX_CLIENTS_PER_ACCOUNT`] client nodes, and one
+//!   enrolled device at most [`MAX_CLIENTS_PER_DEVICE`] of them. A new node
+//!   past that replaces the one offline for longest; when every one of them is
+//!   connected, the new node is refused. (Machines are capped by the directory,
+//!   one node each.)
+//! - it adds at most [`MAX_NEW_NODES_PER_WINDOW`] nodes to the registry, and
+//!   makes at most [`MAX_ACCOUNT_CONNECTS_PER_WINDOW`] client connects, per
+//!   [`CONNECT_WINDOW`].
+//!
+//! A refused join changes nothing, so it never causes a registry write. The
+//! pairing requests a static relay holds are capped per client too
+//! ([`PairSource`]).
+//!
 //! **Lock order** (outermost first; skipping some is fine, going back is not):
 //!
 //! 1. `writing` (the registry file)
@@ -66,21 +82,21 @@
 //! 4. `pairs`
 //! 5. `conns`
 //! 6. one leaf at a time: a connection's `allowed`, `joining`, `pending`,
-//!    `denied`, `pair_seen`, and the locks inside the directory, the device
-//!    store (its audit log too), `grants` and [`crate::erasure`], which never
-//!    call back into the mesh.
+//!    `denied`, `pair_seen`, `new_nodes`, and the locks inside the directory,
+//!    the device store (its audit log too), `grants` and [`crate::erasure`],
+//!    which never call back into the mesh.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use cua_mesh::proto::{self, ClientMsg, Grant, Mode, NodeKind, PeerInfo, ServerMsg};
 use cua_mesh::{PublicKey, SecretKey};
@@ -126,6 +142,30 @@ const DENY_FOR: Duration = Duration::from_secs(30);
 /// relay: the node's own backoff keeps well under this).
 const MAX_CONNECTS_PER_WINDOW: usize = 10;
 const CONNECT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Client nodes one account may have in the registry, connected or not.
+/// Enough for every device an account may enroll
+/// ([`crate::devices::MAX_DEVICES_PER_ACCOUNT`]) to run four.
+pub const MAX_CLIENTS_PER_ACCOUNT: usize = 256;
+/// Client nodes one enrolled device may have among them, so one device cannot
+/// push out the others'.
+pub const MAX_CLIENTS_PER_DEVICE: usize = 64;
+/// Client connects one account may make per [`CONNECT_WINDOW`], over all its
+/// node keys: a full account reconnects four times over.
+pub const MAX_ACCOUNT_CONNECTS_PER_WINDOW: usize = 4 * MAX_CLIENTS_PER_ACCOUNT;
+/// Nodes one account or static token may add to the registry per
+/// [`CONNECT_WINDOW`] (or as many as it may have machines, if that is more).
+/// Each is a registry write; a node that comes back with its key is not new.
+pub const MAX_NEW_NODES_PER_WINDOW: usize = 60;
+
+/// Pairing requests waiting for their machine's answer, in all ...
+const MAX_PENDING_PAIRS: usize = 1024;
+/// ... from one [`PairSource`] (clients behind one address share it) ...
+const MAX_PENDING_PAIRS_PER_SOURCE: usize = 64;
+/// ... and from one node.
+const MAX_PENDING_PAIRS_PER_NODE: usize = 8;
+/// How long a machine has to answer a pairing request.
+const PAIR_ANSWER_WITHIN: Duration = Duration::from_secs(30);
 /// How long a refused connect is held open before the refusal is sent.
 const LIMITED_HOLD_S: u64 = 5;
 /// A node that keeps being refused is logged on its first refusal, then once
@@ -190,6 +230,18 @@ enum Owner {
     },
     /// A client of a static-token relay (peers only by pairing).
     Static,
+}
+
+impl Owner {
+    /// The account or static token its nodes count against (`None`: a static
+    /// relay's client, which is only stored once a machine accepted it).
+    fn registrant(&self) -> Option<String> {
+        match self {
+            Self::Machine { registrant, .. } => Some(registrant.clone()),
+            Self::Account { account, .. } => Some(crate::server::account_registrant(account)),
+            Self::Static => None,
+        }
+    }
 }
 
 /// Whether a machine's registrant is an account (else a static token).
@@ -298,6 +350,23 @@ impl Refusal {
         close_code::AGAIN,
         "too many unpaired mesh clients; retry later",
     );
+    const ACCOUNT_LIMIT: Self = Self::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        close_code::AGAIN,
+        "mesh client limit for this account reached: disconnect one first",
+    );
+    const DEVICE_LIMIT: Self = Self::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        close_code::AGAIN,
+        "mesh client limit for this device reached: disconnect one first",
+    );
+    /// The node waits as long as the reason says ([`proto::parse_retry_after`]):
+    /// one [`CONNECT_WINDOW`].
+    const TOO_MANY_NEW: Self = Self::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        proto::CLOSE_RATE_LIMITED,
+        "too many new mesh nodes: retry after 60 s",
+    );
     const DEVICE: Self = Self::new(
         StatusCode::FORBIDDEN,
         proto::CLOSE_DEVICE,
@@ -348,6 +417,10 @@ struct Node {
     /// account; `None` for entries loaded from disk).
     #[serde(skip)]
     token_sha256: Option<String>,
+    /// Registered by a join whose connection is not live yet: in use, though
+    /// not in `conns`.
+    #[serde(skip)]
+    joining: bool,
 }
 
 impl Node {
@@ -462,9 +535,37 @@ impl Conn {
     }
 }
 
+/// Who a pairing request counts against. A static relay's client makes up its
+/// own node key, so that key alone would limit nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PairSource {
+    Account(String),
+    /// The client's address, or its /64 (one IPv6 host has a whole /64).
+    Network(IpAddr),
+    /// The address is not known (a relay served without a TCP peer).
+    Node(PublicKey),
+}
+
+impl PairSource {
+    fn new(owner: &Owner, ip: Option<IpAddr>, node: PublicKey) -> Self {
+        match (owner, ip) {
+            (Owner::Account { account, .. }, _) => Self::Account(account.clone()),
+            (_, Some(IpAddr::V6(ip))) => {
+                let network = u128::from(ip) & (u128::MAX << 64);
+                Self::Network(Ipv6Addr::from(network).into())
+            }
+            (_, Some(ip)) => Self::Network(ip),
+            (_, None) => Self::Node(node),
+        }
+    }
+}
+
 struct PendingPair {
     client: PublicKey,
+    source: PairSource,
     machine_id: String,
+    /// The node the request was sent to: only its answer counts.
+    machine_key: PublicKey,
     expires: Instant,
 }
 
@@ -525,7 +626,12 @@ pub struct MeshState {
     /// Sessions refused by an enforced plan since start.
     sessions_refused: AtomicU64,
     /// When each node connected lately (see [`MeshState::admit`]).
-    connects: Mutex<HashMap<PublicKey, VecDeque<Instant>>>,
+    connects: Mutex<Recent<PublicKey>>,
+    /// When each account's clients connected lately, whatever their keys.
+    account_connects: Mutex<Recent<String>>,
+    /// When each registrant ([`Owner::registrant`]) lately added a node to the
+    /// registry.
+    new_nodes: Mutex<Recent<String>>,
     /// Connects turned away for coming too often since start.
     reconnects_limited: AtomicU64,
     /// Duration of the most recent network map recomputation in microseconds.
@@ -576,21 +682,21 @@ impl MeshState {
             None => Persisted::default(),
         };
         let now = crate::assertion::now_secs();
+        let mut nodes: HashMap<PublicKey, Node> = persisted
+            .nodes
+            .into_iter()
+            .filter(|n| !n.ephemeral && n.last_seen + FORGET_AFTER_SECS > now)
+            .map(|mut n| {
+                // Registries written before endpoints stopped being
+                // persisted still carry them.
+                n.endpoints.clear();
+                (n.node_key, n)
+            })
+            .collect();
+        trim_accounts(&mut nodes);
         Ok(Self {
             path,
-            nodes: Mutex::new(
-                persisted
-                    .nodes
-                    .into_iter()
-                    .filter(|n| !n.ephemeral && n.last_seen + FORGET_AFTER_SECS > now)
-                    .map(|mut n| {
-                        // Registries written before endpoints stopped being
-                        // persisted still carry them.
-                        n.endpoints.clear();
-                        (n.node_key, n)
-                    })
-                    .collect(),
-            ),
+            nodes: Mutex::new(nodes),
             pairs: Mutex::new(persisted.pairs.into_iter().collect()),
             conns: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -608,6 +714,8 @@ impl MeshState {
             denied: Mutex::new(HashMap::new()),
             sessions_refused: AtomicU64::new(0),
             connects: Mutex::default(),
+            account_connects: Mutex::default(),
+            new_nodes: Mutex::default(),
             reconnects_limited: AtomicU64::new(0),
             recompute_last_us: AtomicU64::new(0),
             netmap_deferred: AtomicU64::new(0),
@@ -764,6 +872,7 @@ impl MeshState {
                     n.owner = live.owner.clone();
                     n.token_sha256 = live.token_sha256.clone();
                     n.generation = live.generation;
+                    n.joining = false;
                     true
                 });
                 forgotten += usize::from(!live);
@@ -981,7 +1090,7 @@ impl MeshState {
     pub(crate) fn metrics(&self) -> String {
         let recompute_secs = self.recompute_last_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         format!(
-            "# HELP cua_relay_reconnect_rejected_total Mesh connects refused because the node connected too often.\n\
+            "# HELP cua_relay_reconnect_rejected_total Mesh connects refused because the node or its account connected too often.\n\
              # TYPE cua_relay_reconnect_rejected_total counter\n\
              cua_relay_reconnect_rejected_total {}\n\
              # HELP cua_relay_mesh_recompute_duration_seconds Duration of the last mesh network map recomputation.\n\
@@ -1027,6 +1136,7 @@ impl MeshState {
             node.generation = live.generation;
             node.owner = live.owner.clone();
             node.token_sha256 = live.token_sha256.clone();
+            node.joining = false;
             return false;
         }
         let paired = *owner == Owner::Static && pairs.iter().any(|(_, c)| c == node_key);
@@ -1036,6 +1146,7 @@ impl MeshState {
             nodes.remove(node_key);
             false
         } else {
+            node.joining = false;
             node.last_seen = crate::assertion::now_secs();
             stored
         }
@@ -1046,27 +1157,120 @@ impl MeshState {
     /// [`CONNECT_WINDOW`] are refused (and not counted, so the wait ends).
     fn admit(&self, node: &PublicKey, now: Instant) -> Result<(), u64> {
         let mut connects = self.connects.lock().expect("connects");
-        if connects.len() > 4096 {
-            connects.retain(|_, t| {
+        self.count_limited(connects.admit(node, MAX_CONNECTS_PER_WINDOW, now))
+    }
+
+    /// [`MeshState::admit`] for all of `account`'s clients together: a new
+    /// key for every connect does not get around it.
+    fn admit_account(&self, account: &str, now: Instant) -> Result<(), u64> {
+        let mut connects = self.account_connects.lock().expect("account connects");
+        self.count_limited(connects.admit(account, MAX_ACCOUNT_CONNECTS_PER_WINDOW, now))
+    }
+
+    fn count_limited(&self, admitted: Result<(), u64>) -> Result<(), u64> {
+        if admitted.is_err() {
+            self.reconnects_limited.fetch_add(1, Ordering::Relaxed);
+        }
+        admitted
+    }
+
+    /// Holds a pairing request until `machine_key` answers it: its id, or why
+    /// there is no room for it.
+    fn hold_pair(&self, pair: PendingPair, now: Instant) -> Result<String, &'static str> {
+        let mut pending = self.pending.lock().expect("pending");
+        pending.retain(|_, p| p.expires > now);
+        let of_node = pending.values().filter(|p| p.client == pair.client);
+        let of_source = pending.values().filter(|p| p.source == pair.source);
+        if of_node.count() >= MAX_PENDING_PAIRS_PER_NODE
+            || of_source.count() >= MAX_PENDING_PAIRS_PER_SOURCE
+        {
+            return Err("too many pairing requests from this client; try again later");
+        }
+        if pending.len() >= MAX_PENDING_PAIRS {
+            return Err("too many pairing requests");
+        }
+        let id = hex::encode(rand::random::<[u8; 12]>());
+        pending.insert(id.clone(), pair);
+        Ok(id)
+    }
+
+    /// Takes the pairing request node `machine_key`, connected as machine
+    /// `machine_id`, answers. Any other node's answer, or a late one, leaves
+    /// it where it is.
+    fn take_pair(
+        &self,
+        request_id: &str,
+        machine_id: &str,
+        machine_key: &PublicKey,
+        now: Instant,
+    ) -> Option<PendingPair> {
+        let mut pending = self.pending.lock().expect("pending");
+        pending.get(request_id).filter(|p| {
+            p.machine_id == machine_id && p.machine_key == *machine_key && p.expires > now
+        })?;
+        pending.remove(request_id)
+    }
+}
+
+/// When each key was admitted within the last [`CONNECT_WINDOW`].
+struct Recent<K>(HashMap<K, VecDeque<Instant>>);
+
+impl<K> Default for Recent<K> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<K: Eq + std::hash::Hash> Recent<K> {
+    /// Notes one more for `key` at `now`, or says how many seconds it must
+    /// wait: past `limit` in the window it is refused, and not counted.
+    fn admit<Q>(&mut self, key: &Q, limit: usize, now: Instant) -> Result<(), u64>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        if self.0.len() > 4096 {
+            self.0.retain(|_, t| {
                 t.back()
-                    .is_some_and(|b| now.duration_since(*b) < CONNECT_WINDOW)
+                    .is_some_and(|b| now.saturating_duration_since(*b) < CONNECT_WINDOW)
             });
         }
-        let times = connects.entry(*node).or_default();
+        let times = self.0.entry(key.to_owned()).or_default();
         while times
             .front()
             .is_some_and(|t| now.saturating_duration_since(*t) >= CONNECT_WINDOW)
         {
             times.pop_front();
         }
-        if times.len() >= MAX_CONNECTS_PER_WINDOW {
-            let oldest = *times.front().expect("a full window has a first");
+        if times.len() >= limit {
+            let oldest = times.front().copied().unwrap_or(now);
             let wait = CONNECT_WINDOW.saturating_sub(now.saturating_duration_since(oldest));
-            self.reconnects_limited.fetch_add(1, Ordering::Relaxed);
             return Err(wait.as_secs() + 1);
         }
         times.push_back(now);
         Ok(())
+    }
+}
+
+/// Keeps the [`MAX_CLIENTS_PER_ACCOUNT`] client nodes of each account seen
+/// last (a registry written before there was a limit may hold more).
+fn trim_accounts(nodes: &mut HashMap<PublicKey, Node>) {
+    let mut clients: HashMap<&str, Vec<(u64, PublicKey)>> = HashMap::new();
+    for (key, n) in nodes.iter() {
+        if let Owner::Account { account, .. } = &n.owner {
+            clients
+                .entry(account)
+                .or_default()
+                .push((n.last_seen, *key));
+        }
+    }
+    let mut surplus = Vec::new();
+    for mut of_account in clients.into_values() {
+        of_account.sort_unstable_by(|a, b| b.cmp(a));
+        surplus.extend(of_account.into_iter().skip(MAX_CLIENTS_PER_ACCOUNT));
+    }
+    for (_, key) in surplus {
+        nodes.remove(&key);
     }
 }
 
@@ -1955,6 +2159,7 @@ fn refuse(status: StatusCode, message: &str) -> Response {
 pub(crate) async fn connect(
     State(relay): State<Relay>,
     headers: HeaderMap,
+    extensions: Extensions,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     if !relay.config.mesh.enabled {
@@ -1967,6 +2172,18 @@ pub(crate) async fn connect(
         Ok(j) => j,
         Err(r) => return r,
     };
+    if let Owner::Account { account, .. } = &joining.owner {
+        if let Err(wait) = relay.mesh.admit_account(account, Instant::now()) {
+            let mut response = refuse(
+                StatusCode::TOO_MANY_REQUESTS,
+                "this account's mesh clients connect too often",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, wait.into());
+            return response;
+        }
+    }
     // Refuses what is already known to fail, with an HTTP status. The join is
     // settled after the hello.
     if let Err(refusal) = with_join_locks(&relay, &joining, |locks| {
@@ -1974,6 +2191,13 @@ pub(crate) async fn connect(
     }) {
         return refuse(refusal.status, refusal.reason);
     }
+    let ip = extensions.get::<ConnectInfo<SocketAddr>>().map(|peer| {
+        let forwarded = headers.get_all("x-forwarded-for").iter();
+        relay
+            .config
+            .trusted_proxies
+            .client_ip(peer.0.ip(), forwarded.filter_map(|v| v.to_str().ok()))
+    });
     // The client's own name and version (cua-mesh/x.y.z; older clients send
     // none), for the logs of a loop.
     let agent = headers
@@ -1986,7 +2210,7 @@ pub(crate) async fn connect(
         // WebSocket default (128 KiB, allocated per connection up front)
         // made each idle node cost the relay ~150 KiB.
         .read_buffer_size(MESH_READ_BUFFER)
-        .on_upgrade(move |socket| async move { session(relay, joining, agent, socket).await })
+        .on_upgrade(move |socket| async move { session(relay, joining, ip, agent, socket).await })
 }
 
 #[allow(clippy::result_large_err)]
@@ -2219,6 +2443,67 @@ fn check_join(
     }
 }
 
+/// The account client nodes to forget so that `owner`'s node `key` fits its
+/// device's and its account's limits: those offline for longest.
+fn room_for(
+    locks: &JoinLocks<'_>,
+    key: &PublicKey,
+    owner: &Owner,
+) -> Result<Vec<PublicKey>, Refusal> {
+    let Owner::Account {
+        account, device, ..
+    } = owner
+    else {
+        return Ok(Vec::new());
+    };
+    let device_of = |n: &Node| match &n.owner {
+        Owner::Account { device, .. } => device.clone(),
+        _ => None,
+    };
+    let known = locks.nodes.get(key);
+    let mut others: Vec<&Node> = locks
+        .nodes
+        .values()
+        .filter(|n| {
+            n.node_key != *key
+                && matches!(&n.owner, Owner::Account { account: a, .. } if a == account)
+        })
+        .collect();
+    // Longest offline first.
+    others.sort_unstable_by_key(|n| (n.last_seen, n.generation));
+    let surplus = |held: &[&Node], limit: usize, full: Refusal| {
+        let excess = (held.len() + 1).saturating_sub(limit);
+        let offline: Vec<PublicKey> = held
+            .iter()
+            .filter(|n| !n.joining && !locks.conns.contains_key(&n.node_key))
+            .take(excess)
+            .map(|n| n.node_key)
+            .collect();
+        if offline.len() < excess {
+            return Err(full);
+        }
+        Ok(offline)
+    };
+    let mut forget = Vec::new();
+    if device.is_some() && known.is_none_or(|n| device_of(n) != *device) {
+        let same_device: Vec<&Node> = others
+            .iter()
+            .copied()
+            .filter(|n| device_of(n) == *device)
+            .collect();
+        forget = surplus(&same_device, MAX_CLIENTS_PER_DEVICE, Refusal::DEVICE_LIMIT)?;
+    }
+    if known.is_none() {
+        others.retain(|n| !forget.contains(&n.node_key));
+        forget.extend(surplus(
+            &others,
+            MAX_CLIENTS_PER_ACCOUNT,
+            Refusal::ACCOUNT_LIMIT,
+        )?);
+    }
+    Ok(forget)
+}
+
 /// What [`register_node`] did.
 struct Registered {
     generation: u64,
@@ -2271,6 +2556,24 @@ fn register_node(relay: &Relay, joining: &Joining, mut node: Node) -> Result<Reg
                         || o.name != node.name
                         || o.version != node.version
                 }));
+        let forget = room_for(locks, &key, &node.owner)?;
+        // The last check: a node refused above does not count as added, and
+        // nothing has changed yet.
+        if stored && !was_stored {
+            if let Some(registrant) = node.owner.registrant() {
+                let machines = if is_account(&registrant) {
+                    relay.config.max_machines_per_account
+                } else {
+                    relay.config.max_machines_per_token
+                };
+                mesh.count_limited(mesh.new_nodes.lock().expect("new nodes").admit(
+                    registrant.as_str(),
+                    MAX_NEW_NODES_PER_WINDOW.max(machines),
+                    Instant::now(),
+                ))
+                .map_err(|_| Refusal::TOO_MANY_NEW)?;
+            }
+        }
         // The machine this key was before is no longer its registrant's
         // (checked above): the clients paired with it are not this one's.
         let left = old.and_then(|old| match &old.owner {
@@ -2311,6 +2614,11 @@ fn register_node(relay: &Relay, joining: &Joining, mut node: Node) -> Result<Reg
         }
         let generation = mesh.generation.fetch_add(1, Ordering::SeqCst) + 1;
         node.generation = generation;
+        node.joining = true;
+        // Whoever comes back with a forgotten key is registered again.
+        for k in forget {
+            fresh |= locks.nodes.remove(&k).is_some_and(|n| !n.ephemeral);
+        }
         locks.nodes.insert(key, node);
         Ok(Registered {
             generation,
@@ -2340,8 +2648,9 @@ fn go_live(
 ) -> Result<Option<Conn>, Refusal> {
     with_join_locks(relay, joining, |locks| {
         check_join(relay, locks, joining, Some(&key))?;
-        if locks.nodes.get(&key).map(|n| n.generation) != Some(conn.generation) {
-            return Err(Refusal::REPLACED);
+        match locks.nodes.get_mut(&key) {
+            Some(node) if node.generation == conn.generation => node.joining = false,
+            _ => return Err(Refusal::REPLACED),
         }
         if let Owner::Account {
             account, device, ..
@@ -2361,7 +2670,13 @@ fn go_live(
     })
 }
 
-async fn session(relay: Relay, joining: Joining, agent: String, socket: WebSocket) {
+async fn session(
+    relay: Relay,
+    joining: Joining,
+    ip: Option<IpAddr>,
+    agent: String,
+    socket: WebSocket,
+) {
     let owner = joining.owner.clone();
     let (mut sink, mut stream) = socket.split();
     let server = SecretKey::generate();
@@ -2475,6 +2790,7 @@ async fn session(relay: Relay, joining: Joining, agent: String, socket: WebSocke
             ephemeral,
             generation: 0,
             token_sha256: joining.token_sha256.clone(),
+            joining: true,
         },
     );
     let Registered {
@@ -2579,6 +2895,7 @@ async fn session(relay: Relay, joining: Joining, agent: String, socket: WebSocke
         peers: HashMap::new(),
         warned: false,
     });
+    let source = PairSource::new(&owner, ip, node_key);
     let mut marks: HashMap<PublicKey, Instant> = HashMap::new();
     let mut attribute = tokio::time::interval(ATTRIBUTE_EVERY);
     attribute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2623,7 +2940,7 @@ async fn session(relay: Relay, joining: Joining, agent: String, socket: WebSocke
                     }
                     continue;
                 }
-                control(&relay, &node_key, &owner, &tx, msg);
+                control(&relay, &node_key, &owner, &source, &tx, msg);
             }
             Message::Close(_) => break,
             _ => {}
@@ -2713,6 +3030,7 @@ fn control(
     relay: &Relay,
     me: &PublicKey,
     owner: &Owner,
+    source: &PairSource,
     tx: &mpsc::Sender<Message>,
     msg: ClientMsg,
 ) {
@@ -2786,21 +3104,21 @@ fn control(
             let Some(conn) = conn else {
                 return fail("that machine is offline");
             };
-            let id = hex::encode(rand::random::<[u8; 12]>());
-            {
-                let mut pending = mesh.pending.lock().expect("pending");
-                if pending.len() > 1024 {
-                    return fail("too many pairing requests");
-                }
-                pending.insert(
-                    id.clone(),
-                    PendingPair {
-                        client: *me,
-                        machine_id: machine_id.clone(),
-                        expires: Instant::now() + Duration::from_secs(30),
-                    },
-                );
-            }
+            let now = Instant::now();
+            let held = mesh.hold_pair(
+                PendingPair {
+                    client: *me,
+                    source: source.clone(),
+                    machine_id: machine_id.clone(),
+                    machine_key: machine.node_key,
+                    expires: now + PAIR_ANSWER_WITHIN,
+                },
+                now,
+            );
+            let id = match held {
+                Ok(id) => id,
+                Err(reason) => return fail(reason),
+            };
             let name = mesh
                 .nodes
                 .lock()
@@ -2831,12 +3149,9 @@ fn control(
             if is_account(registrant) {
                 return;
             }
-            let Some(p) = mesh.pending.lock().expect("pending").remove(&request_id) else {
+            let Some(p) = mesh.take_pair(&request_id, id, me, Instant::now()) else {
                 return;
             };
-            if &p.machine_id != id {
-                return;
-            }
             if accept {
                 mesh.pairs
                     .lock()
@@ -3081,6 +3396,7 @@ mod tests {
                 ephemeral: false,
                 generation: 0,
                 token_sha256: None,
+                joining: false,
             },
         );
         mesh.save_now().unwrap();
@@ -3120,6 +3436,7 @@ mod tests {
                     ephemeral: false,
                     generation: 0,
                     token_sha256: None,
+                    joining: false,
                 },
             );
         }
@@ -3190,6 +3507,7 @@ mod tests {
                 ephemeral: false,
                 generation: 0,
                 token_sha256: None,
+                joining: false,
             },
         );
         let (tx, mut rx) = mpsc::channel(8);
@@ -3239,6 +3557,7 @@ mod tests {
             ephemeral: false,
             generation: 0,
             token_sha256: None,
+            joining: false,
         }
     }
 
@@ -4220,6 +4539,7 @@ mod tests {
                 &relay,
                 &key,
                 &owner,
+                &PairSource::Node(key),
                 &tx,
                 ClientMsg::Endpoints {
                     endpoints: vec![ep],
@@ -4240,6 +4560,7 @@ mod tests {
             &relay,
             &ghost,
             &Owner::Static,
+            &PairSource::Node(ghost),
             &tx,
             ClientMsg::Endpoints {
                 endpoints: vec![ep],
@@ -4603,5 +4924,290 @@ mod tests {
             .mesh
             .metrics()
             .contains("\n# TYPE cua_relay_mesh_recompute_duration_seconds gauge\n"));
+    }
+
+    fn who(account: &str) -> Identity {
+        node(NodeKind::Client, client_of(account, None))
+            .identity()
+            .unwrap()
+    }
+
+    fn client_of(account: &str, device: Option<&str>) -> Owner {
+        Owner::Account {
+            user: account.into(),
+            account: account.into(),
+            email: None,
+            name: None,
+            device: device.map(str::to_owned),
+        }
+    }
+
+    /// A registered client that went offline `age` seconds ago.
+    fn offline(relay: &Relay, owner: Owner, age: u64) -> PublicKey {
+        let mut n = node(NodeKind::Client, owner);
+        n.last_seen -= age;
+        let key = n.node_key;
+        relay.mesh.nodes.lock().unwrap().insert(key, n);
+        key
+    }
+
+    fn connect_all(relay: &Relay, keys: &[PublicKey]) {
+        for key in keys {
+            let (tx, _) = mpsc::channel(1);
+            let conn = test_conn(tx, 1, Arc::default());
+            relay.mesh.conns.lock().unwrap().insert(*key, conn);
+        }
+    }
+
+    fn register(relay: &Relay, node: Node) -> Result<Registered, Refusal> {
+        let Owner::Account { account, .. } = &node.owner else {
+            panic!("an account client");
+        };
+        let joining = Joining {
+            owner: node.owner.clone(),
+            token_sha256: None,
+            ticket: Some(JoinTicket::new(&relay.mesh, &who(account))),
+        };
+        register_node(relay, &joining, node)
+    }
+
+    fn known(relay: &Relay, key: &PublicKey) -> bool {
+        relay.mesh.nodes.lock().unwrap().contains_key(key)
+    }
+
+    #[test]
+    fn a_full_account_replaces_its_longest_offline_client() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let other = offline(&relay, client_of("bob", None), 9_000);
+        let connected = offline(&relay, client_of("ada", None), 8_000);
+        connect_all(&relay, &[connected]);
+        let oldest = offline(&relay, client_of("ada", None), 7_000);
+        let next = offline(&relay, client_of("ada", None), 6_000);
+        for _ in 3..MAX_CLIENTS_PER_ACCOUNT {
+            offline(&relay, client_of("ada", None), 10);
+        }
+        let new = node(NodeKind::Client, client_of("ada", None));
+        let key = new.node_key;
+        assert!(register(&relay, new.clone()).unwrap().fresh);
+        assert!(known(&relay, &key) && !known(&relay, &oldest));
+        assert!(known(&relay, &connected), "a connected node stays");
+        assert!(known(&relay, &next) && known(&relay, &other));
+        let count = || relay.mesh.nodes.lock().unwrap().len();
+        assert_eq!(count(), MAX_CLIENTS_PER_ACCOUNT + 1);
+        // The same key again takes no other slot.
+        assert!(!register(&relay, new).unwrap().fresh);
+        assert_eq!(count(), MAX_CLIENTS_PER_ACCOUNT + 1);
+        assert!(known(&relay, &next));
+    }
+
+    #[test]
+    fn an_account_with_every_client_in_use_is_refused_a_new_one() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let keys: Vec<PublicKey> = (0..MAX_CLIENTS_PER_ACCOUNT)
+            .map(|_| offline(&relay, client_of("ada", None), 10))
+            .collect();
+        // One of them has joined but is not live yet.
+        connect_all(&relay, &keys[1..]);
+        let mut joining = relay.mesh.nodes.lock().unwrap();
+        joining.get_mut(&keys[0]).unwrap().joining = true;
+        drop(joining);
+        for ephemeral in [false, true] {
+            let mut new = node(NodeKind::Client, client_of("ada", None));
+            new.ephemeral = ephemeral;
+            assert_eq!(register(&relay, new).err().unwrap(), Refusal::ACCOUNT_LIMIT);
+        }
+        assert!(keys.iter().all(|k| known(&relay, k)));
+        assert_eq!(relay.mesh.nodes.lock().unwrap().len(), keys.len());
+        // Its own nodes and other accounts still get in.
+        let back = relay.mesh.nodes.lock().unwrap()[&keys[5]].clone();
+        assert!(register(&relay, back).is_ok());
+        assert!(register(&relay, node(NodeKind::Client, client_of("bob", None))).is_ok());
+    }
+
+    #[test]
+    fn a_full_device_replaces_only_its_own_clients() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let laptop = offline(&relay, client_of("ada", Some("laptop")), 9_000);
+        let mut phone: Vec<PublicKey> = (0..MAX_CLIENTS_PER_DEVICE as u64)
+            .map(|i| offline(&relay, client_of("ada", Some("phone")), 5_000 - i))
+            .collect();
+        let new = node(NodeKind::Client, client_of("ada", Some("phone")));
+        phone.push(new.node_key);
+        register(&relay, new).unwrap();
+        assert!(!known(&relay, &phone[0]) && known(&relay, &phone[1]));
+        assert!(known(&relay, &laptop));
+        connect_all(&relay, &phone[1..]);
+        let refused = register(
+            &relay,
+            node(NodeKind::Client, client_of("ada", Some("phone"))),
+        );
+        assert_eq!(refused.err().unwrap(), Refusal::DEVICE_LIMIT);
+        assert!(known(&relay, &laptop));
+    }
+
+    #[test]
+    fn a_node_is_in_use_from_its_registration_until_it_leaves() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let new = node(NodeKind::Client, client_of("ada", None));
+        let (key, owner) = (new.node_key, new.owner.clone());
+        let joining = |r: &Relay| r.mesh.nodes.lock().unwrap()[&key].joining;
+        let generation = register(&relay, new.clone()).unwrap().generation;
+        assert!(joining(&relay));
+        assert!(relay.mesh.release_node(&key, &owner, false, generation));
+        assert!(!joining(&relay));
+        let generation = register(&relay, new).unwrap().generation;
+        let join = Joining {
+            owner: owner.clone(),
+            token_sha256: None,
+            ticket: Some(JoinTicket::new(&relay.mesh, &who("ada"))),
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        let conn = Conn::new(tx, owner, generation, Arc::default());
+        assert!(go_live(&relay, &join, key, conn).is_ok());
+        assert!(!joining(&relay));
+    }
+
+    #[test]
+    fn an_account_adds_only_so_many_nodes_a_minute() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let new = || node(NodeKind::Client, client_of("ada", None));
+        let first = new();
+        register(&relay, first.clone()).unwrap();
+        for _ in 1..MAX_NEW_NODES_PER_WINDOW {
+            register(&relay, new()).unwrap();
+        }
+        let refused = register(&relay, new()).err().unwrap();
+        assert_eq!(refused, Refusal::TOO_MANY_NEW);
+        assert_eq!(
+            proto::parse_retry_after(refused.reason),
+            Some(CONNECT_WINDOW.as_secs())
+        );
+        let count = relay.mesh.nodes.lock().unwrap().len();
+        assert_eq!(count, MAX_NEW_NODES_PER_WINDOW);
+        // Known nodes, one-off clients (never stored) and other accounts are
+        // not held up.
+        register(&relay, first).unwrap();
+        let mut one_off = new();
+        one_off.ephemeral = true;
+        register(&relay, one_off).unwrap();
+        register(&relay, node(NodeKind::Client, client_of("bob", None))).unwrap();
+    }
+
+    #[test]
+    fn an_accounts_connects_are_limited_whatever_its_keys() {
+        let mesh = MeshState::open(None).unwrap();
+        let t0 = Instant::now();
+        for _ in 0..MAX_ACCOUNT_CONNECTS_PER_WINDOW {
+            mesh.admit_account("ada", t0).unwrap();
+        }
+        assert_eq!(mesh.admit_account("ada", t0), Err(61));
+        assert!(mesh.admit_account("bob", t0).is_ok());
+        assert!(mesh.admit_account("ada", t0 + CONNECT_WINDOW).is_ok());
+    }
+
+    #[test]
+    fn a_registry_over_the_account_limit_is_trimmed_when_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.mesh.json");
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let old: Vec<PublicKey> = (0..5)
+            .map(|_| offline(&relay, client_of("ada", None), 5_000))
+            .collect();
+        for _ in 0..MAX_CLIENTS_PER_ACCOUNT {
+            offline(&relay, client_of("ada", None), 10);
+        }
+        let bob = offline(&relay, client_of("bob", None), 9_000);
+        let json = relay.mesh.encode().unwrap();
+        std::fs::write(&path, json).unwrap();
+        let mesh = MeshState::open(Some(path)).unwrap();
+        let nodes = mesh.nodes.lock().unwrap();
+        assert_eq!(nodes.len(), MAX_CLIENTS_PER_ACCOUNT + 1);
+        assert!(nodes.contains_key(&bob));
+        assert!(old.iter().all(|k| !nodes.contains_key(k)));
+    }
+
+    fn pair_from(source: &PairSource, client: PublicKey, now: Instant) -> PendingPair {
+        PendingPair {
+            client,
+            source: source.clone(),
+            machine_id: "machine-0001".into(),
+            machine_key: client,
+            expires: now + PAIR_ANSWER_WITHIN,
+        }
+    }
+
+    #[test]
+    fn one_client_cannot_use_up_the_pairing_requests() {
+        let mesh = MeshState::open(None).unwrap();
+        let now = Instant::now();
+        let key = || SecretKey::generate().public();
+        let source = |ip: &str| PairSource::new(&Owner::Static, Some(ip.parse().unwrap()), key());
+        // One node, then one /64 with a new key and address each time.
+        let greedy = key();
+        for _ in 0..MAX_PENDING_PAIRS_PER_NODE {
+            let p = pair_from(&source("2001:db8::1"), greedy, now);
+            mesh.hold_pair(p, now).unwrap();
+        }
+        let p = pair_from(&source("2001:db8::1"), greedy, now);
+        assert!(mesh.hold_pair(p, now).is_err());
+        for i in MAX_PENDING_PAIRS_PER_NODE..MAX_PENDING_PAIRS_PER_SOURCE {
+            let p = pair_from(&source(&format!("2001:db8::{i:x}:1")), key(), now);
+            mesh.hold_pair(p, now).unwrap();
+        }
+        let p = pair_from(&source("2001:db8::ffff"), key(), now);
+        assert!(mesh.hold_pair(p, now).is_err());
+        // Others still pair, up to the relay's own limit.
+        let mut held = MAX_PENDING_PAIRS_PER_SOURCE;
+        for i in 0.. {
+            let from = source(&format!("198.51.{}.{}", i / 250, i % 250));
+            if mesh.hold_pair(pair_from(&from, key(), now), now).is_err() {
+                break;
+            }
+            held += 1;
+        }
+        assert_eq!(held, MAX_PENDING_PAIRS);
+        // What nobody answered in time makes room.
+        let later = now + PAIR_ANSWER_WITHIN;
+        let p = pair_from(&source("2001:db8::1"), greedy, later);
+        assert!(mesh.hold_pair(p, later).is_ok());
+        assert_eq!(mesh.pending.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pairing_requests_count_against_the_account_or_the_network() {
+        let key = SecretKey::generate().public();
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let of = |ip| PairSource::new(&Owner::Static, ip, key);
+        assert_eq!(of(ip("2001:db8:0:1::1")), of(ip("2001:db8:0:1:ffff::2")));
+        assert_ne!(of(ip("2001:db8:0:1::1")), of(ip("2001:db8:0:2::1")));
+        assert_ne!(of(ip("198.51.100.1")), of(ip("198.51.100.2")));
+        assert_eq!(of(None), PairSource::Node(key));
+        assert_eq!(
+            PairSource::new(&client_of("ada", None), ip("198.51.100.1"), key),
+            PairSource::Account("ada".into())
+        );
+    }
+
+    #[test]
+    fn only_the_asked_machine_takes_a_pairing_request_and_in_time() {
+        let mesh = MeshState::open(None).unwrap();
+        let now = Instant::now();
+        let machine = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let id = mesh
+            .hold_pair(pair_from(&PairSource::Node(machine), machine, now), now)
+            .unwrap();
+        assert!(mesh.take_pair(&id, "machine-0002", &machine, now).is_none());
+        assert!(mesh.take_pair(&id, "machine-0001", &other, now).is_none());
+        let late = now + PAIR_ANSWER_WITHIN;
+        assert!(mesh
+            .take_pair(&id, "machine-0001", &machine, late)
+            .is_none());
+        assert!(mesh
+            .take_pair("other", "machine-0001", &machine, now)
+            .is_none());
+        // None of those used it up; the right answer does.
+        assert!(mesh.take_pair(&id, "machine-0001", &machine, now).is_some());
+        assert!(mesh.take_pair(&id, "machine-0001", &machine, now).is_none());
     }
 }

@@ -167,7 +167,7 @@ class TestLinuxFromRegistry:
     async def test_ubuntu_22(self):
         # from_registry with plain images only works if the image runs a guest daemon cua-sandbox can talk to.
         # Use the cua base image which always has it.
-        image = Image.from_registry("docker.io/trycua/cua-xfce:latest")
+        image = Image.from_registry("ghcr.io/trycua/linux:24.04")
         out = await _run(image, "cat /etc/os-release")
         assert "ubuntu" in out.lower() or "linux" in out.lower()
 

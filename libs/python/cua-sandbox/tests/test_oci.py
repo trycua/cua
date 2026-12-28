@@ -23,10 +23,10 @@ class TestParseRef:
         )
 
     def test_org_name(self):
-        assert parse_ref("trycua/cua-xfce:v2") == ("ghcr.io", "trycua", "cua-xfce", "v2")
+        assert parse_ref("acme/desktop:v2") == ("ghcr.io", "acme", "desktop", "v2")
 
     def test_short_name(self):
-        assert parse_ref("cua-xfce") == ("ghcr.io", "trycua", "cua-xfce", "latest")
+        assert parse_ref("linux") == ("ghcr.io", "trycua", "linux", "latest")
 
     def test_short_name_with_tag(self):
-        assert parse_ref("cua-xfce:nightly") == ("ghcr.io", "trycua", "cua-xfce", "nightly")
+        assert parse_ref("linux:24.04") == ("ghcr.io", "trycua", "linux", "24.04")

@@ -11,6 +11,7 @@ import json
 import logging
 from pathlib import Path
 
+from ..schema import app_id_of
 from .shared_memory import append_learning, init_memory, read_memory
 
 logger = logging.getLogger(__name__)
@@ -143,8 +144,10 @@ async def run_orchestrator(
     skipped_os = 0
     work = []
     for entry in entries:
-        app_id = entry.get("id", entry.get("name", "").lower().replace(" ", "_"))
-        if not app_id:
+        try:
+            app_id = app_id_of(entry)
+        except ValueError as e:
+            logger.warning("Skipping catalog entry: %s", e)
             continue
         # Skip webapps and libraries — nothing to install/run as end-user software
         if entry.get("app_type") in ("webapp", "library"):

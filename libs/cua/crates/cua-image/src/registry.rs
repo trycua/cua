@@ -163,11 +163,12 @@ impl RegistryClient {
         }
     }
 
-    /// A client that authenticates with `creds` (for the registry they are
-    /// scoped to, or any registry when unscoped) before the usual chain.
-    pub fn with_credentials(creds: cua_vmm::RegistryCredentials) -> Self {
+    /// A client for `reference` that authenticates with `creds` before the
+    /// usual chain, on the registry they name (`reference`'s when they name
+    /// none) and no other.
+    pub fn with_credentials(creds: &cua_vmm::RegistryCredentials, reference: &str) -> Self {
         Self {
-            creds: Some(creds),
+            creds: Some(creds.bound_to(reference)),
             ..Self::default()
         }
     }

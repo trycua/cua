@@ -832,7 +832,8 @@ fn sign_in_hint(image: &str, through_cua: Option<VmmError>) -> VmmError {
         None => format!(
             "{image} is private or needs a registry sign-in. Cua pulls with the credentials \
              it holds (CUA_REGISTRY_USERNAME and CUA_REGISTRY_PASSWORD in the daemon's \
-             environment, `docker login`, or GITHUB_TOKEN for ghcr.io)"
+             environment, with CUA_REGISTRY_HOST for a registry other than ghcr.io, \
+             `docker login`, or GITHUB_TOKEN for ghcr.io)"
         ),
     })
 }

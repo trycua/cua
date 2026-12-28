@@ -2287,7 +2287,10 @@ impl LumeRuntime {
         // background after a cancelled create is still the SDK's base (the
         // cache GC can remove it); a cancelled pull's record goes with it.
         OwnedVms::default().mark(base_name, OwnedKind::Base, Some(pinned));
-        let pulled = match creds.filter(|c| c.applies_to(crate::registry_of(reference))) {
+        let creds = creds
+            .map(|c| c.bound_to(reference))
+            .filter(|c| c.applies_to(&crate::registry_of(reference)));
+        let pulled = match &creds {
             // `lume serve`'s pull API takes no credentials: the `lume pull`
             // CLI reads them from its environment (never argv).
             Some(c) => match self.lume()? {

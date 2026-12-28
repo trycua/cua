@@ -1,8 +1,9 @@
 //! Registry credentials: env → docker config (`auths` / credential helpers) →
 //! anonymous.
 //!
-//! * `CUA_REGISTRY_USERNAME` + `CUA_REGISTRY_PASSWORD` (optionally scoped with
-//!   `CUA_REGISTRY_HOST`).
+//! * `CUA_REGISTRY_USERNAME` + `CUA_REGISTRY_PASSWORD`, for one host only:
+//!   `CUA_REGISTRY_HOST`, else `ghcr.io` ([`cua_vmm::registry_auth`], the
+//!   rule the container engine's pulls share).
 //! * `GITHUB_TOKEN` for `ghcr.io` (user `GITHUB_ACTOR`, else `x-access-token`).
 //! * `$DOCKER_CONFIG/config.json` or `~/.docker/config.json`: inline `auths`,
 //!   then `credHelpers`/`credsStore` via `docker-credential-<helper> get`
@@ -20,6 +21,7 @@
 use std::path::PathBuf;
 
 use base64::Engine;
+pub use cua_vmm::registry_auth::{env_credentials, normalize_registry, registry_of};
 use oci_client::secrets::RegistryAuth;
 
 /// Where a credential came from (for logs; never contains the secret).
@@ -59,16 +61,10 @@ pub async fn resolve_helper(registry: &str) -> Option<(RegistryAuth, AuthSource)
 }
 
 async fn resolve_chain(registry: &str, helpers: bool) -> (RegistryAuth, AuthSource) {
-    if let (Ok(u), Ok(p)) = (
-        std::env::var("CUA_REGISTRY_USERNAME"),
-        std::env::var("CUA_REGISTRY_PASSWORD"),
-    ) {
-        let scoped = std::env::var("CUA_REGISTRY_HOST").ok();
-        if scoped.as_deref().is_none_or(|h| h == registry) {
-            return (RegistryAuth::Basic(u, p), AuthSource::Env);
-        }
+    if let Some(c) = env_credentials(registry) {
+        return (RegistryAuth::Basic(c.username, c.password), AuthSource::Env);
     }
-    if registry == "ghcr.io"
+    if normalize_registry(registry) == "ghcr.io"
         && let Ok(tok) = std::env::var("GITHUB_TOKEN")
     {
         let user = std::env::var("GITHUB_ACTOR").unwrap_or_else(|_| "x-access-token".into());

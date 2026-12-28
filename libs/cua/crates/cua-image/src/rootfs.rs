@@ -463,7 +463,7 @@ impl cua_vmm::RootfsResolver for RootfsLayerResolver {
         let scoped;
         let client = match creds {
             Some(c) => {
-                scoped = RegistryClient::with_credentials(c.clone());
+                scoped = RegistryClient::with_credentials(c, reference);
                 &scoped
             }
             None => &self.client,
@@ -481,7 +481,7 @@ impl cua_vmm::RootfsResolver for RootfsLayerResolver {
         let scoped;
         let client = match creds {
             Some(c) => {
-                scoped = RegistryClient::with_credentials(c.clone());
+                scoped = RegistryClient::with_credentials(c, reference);
                 &scoped
             }
             None => &self.client,

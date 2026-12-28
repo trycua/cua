@@ -18,6 +18,7 @@ use security_framework::os::macos::code_signing::{
 };
 use security_framework::os::macos::keychain::SecKeychain;
 use security_framework::os::macos::passwords::find_generic_password;
+use security_framework_sys::base::errSecItemNotFound;
 use zeroize::Zeroizing;
 
 use crate::caller::{CallerIdentity, PeerError, Signing, TrustPolicy};
@@ -120,6 +121,40 @@ impl Protector for KeychainProtector {
 /// directory cannot roll the counter back.
 pub const GENERATION_SERVICE: &str = "Cua Keyvault Generation";
 
+/// Fails unless macOS can read `keychain`.
+fn require_readable(keychain: &SecKeychain) -> Result<()> {
+    let mut status = 0;
+    // SAFETY: keychain is a valid SecKeychainRef; status is writable.
+    let rc = unsafe { SecKeychainGetStatus(keychain.as_concrete_TypeRef().cast(), &mut status) };
+    if rc != 0 {
+        let e = security_framework::base::Error::from_code(rc);
+        return Err(Error::Os(format!("read the keychain: {e}")));
+    }
+    Ok(())
+}
+
+/// The counter in a keychain lookup's outcome. Only `errSecItemNotFound` from a
+/// readable keychain means none was recorded yet: macOS also reports it for a
+/// keychain file that is missing, damaged or unreadable, which
+/// `require_readable` tells apart. That, a locked keychain, a refused prompt,
+/// any other failure or a damaged value is an error, or it would switch the
+/// rollback check off.
+fn stored_generation(
+    found: std::result::Result<impl AsRef<[u8]>, security_framework::base::Error>,
+    require_readable: impl FnOnce() -> Result<()>,
+) -> Result<u64> {
+    match found {
+        Ok(value) => std::str::from_utf8(value.as_ref())
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .ok_or_else(|| {
+                Error::Corrupt("the anti-rollback counter in the keychain is not a number".into())
+            }),
+        Err(e) if e.code() == errSecItemNotFound => require_readable().map(|()| 0),
+        Err(e) => Err(Error::Os(format!("read the generation counter: {e}"))),
+    }
+}
+
 /// A monotonic per-vault generation counter in a login-keychain item.
 pub struct KeychainGenerationAnchor {
     keychain_path: Option<PathBuf>,
@@ -153,14 +188,12 @@ impl KeychainGenerationAnchor {
 impl crate::rollback::GenerationAnchor for KeychainGenerationAnchor {
     fn last(&self, vault_id: &str) -> Result<u64> {
         let kc = self.open()?;
-        match find_generic_password(Some(&[kc]), GENERATION_SERVICE, vault_id) {
-            Ok((pw, _)) => Ok(std::str::from_utf8(pw.as_ref())
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .unwrap_or(0)),
-            // A missing item means no counter yet.
-            Err(_) => Ok(0),
-        }
+        let found = find_generic_password(
+            Some(std::slice::from_ref(&kc)),
+            GENERATION_SERVICE,
+            vault_id,
+        );
+        stored_generation(found.map(|(pw, _)| pw), || require_readable(&kc))
     }
 
     fn record(&self, vault_id: &str, generation: u64) -> Result<()> {
@@ -195,6 +228,7 @@ unsafe extern "C" {
         flags: u32,
         information: *mut CFDictionaryRef,
     ) -> i32;
+    fn SecKeychainGetStatus(keychain: *const std::ffi::c_void, status: *mut u32) -> i32;
     fn SecCertificateCopySubjectSummary(cert: *const std::ffi::c_void) -> CFStringRef;
     static kSecCodeInfoIdentifier: CFStringRef;
     static kSecCodeInfoTeamIdentifier: CFStringRef;
@@ -509,5 +543,68 @@ fn parent_pid(pid: i32) -> Option<i32> {
             size,
         );
         (n == size).then_some(info.pbi_ppid as i32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use security_framework::base::Error as KeychainError;
+    use security_framework::os::macos::keychain::CreateOptions;
+    use security_framework_sys::base::{errSecAuthFailed, errSecIO};
+
+    use super::*;
+    use crate::rollback::GenerationAnchor;
+
+    /// `errSecInteractionNotAllowed`: the keychain is locked and may not prompt.
+    const INTERACTION_NOT_ALLOWED: i32 = -25308;
+
+    #[test]
+    fn only_a_missing_keychain_item_means_no_generation_yet() {
+        let failed =
+            |code| stored_generation(Err::<&[u8], _>(KeychainError::from_code(code)), || Ok(()));
+        assert_eq!(failed(errSecItemNotFound).unwrap(), 0);
+        for code in [INTERACTION_NOT_ALLOWED, errSecAuthFailed, errSecIO] {
+            assert!(matches!(failed(code), Err(Error::Os(_))), "{code}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_keychain_counter_is_refused() {
+        let stored = |value: &'static [u8]| stored_generation(Ok(value), || Ok(()));
+        assert_eq!(stored(b"42").unwrap(), 42);
+        for damaged in [&b""[..], b"x", b"-1", b"\xff"] {
+            assert!(matches!(stored(damaged), Err(Error::Corrupt(_))));
+        }
+    }
+
+    #[test]
+    fn a_missing_or_damaged_keychain_is_refused() {
+        // macOS answers errSecItemNotFound for each of these.
+        let d = tempfile::tempdir().unwrap();
+        let garbage = d.path().join("garbage.keychain");
+        std::fs::write(&garbage, b"not a keychain").unwrap();
+        let empty = d.path().join("empty.keychain");
+        std::fs::write(&empty, b"").unwrap();
+        for path in [d.path().join("missing.keychain"), garbage, empty] {
+            let a = KeychainGenerationAnchor::new(Some(path.clone()));
+            assert!(matches!(a.last("v"), Err(Error::Os(_))), "{path:?}");
+            assert!(matches!(a.record("v", 1), Err(Error::Os(_))), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_throwaway_keychain_keeps_the_generation() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("throwaway.keychain");
+        let _keychain = CreateOptions::new()
+            .password("throwaway")
+            .create(&path)
+            .unwrap();
+        let a = KeychainGenerationAnchor::new(Some(path));
+        assert_eq!(a.last("v").unwrap(), 0);
+        a.record("v", 5).unwrap();
+        a.record("v", 3).unwrap();
+        assert_eq!(a.last("v").unwrap(), 5);
+        assert_eq!(a.last("other").unwrap(), 0);
     }
 }

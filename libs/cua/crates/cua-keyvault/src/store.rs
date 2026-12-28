@@ -13,6 +13,9 @@
 //! ```
 //!
 //! Every file is written 0600 through a temporary file, `fsync` and rename.
+//! The `meta.sealed` rename is made durable before the anti-rollback counter
+//! (see [`crate::rollback`]) advances: a counter that outlived the index it
+//! counts would make an honest vault look rolled back after a power cut.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -110,7 +113,6 @@ struct StoredMeta<M, P> {
 
 struct MetaCommit {
     generation: u64,
-    needs_dir_sync: bool,
     plan: Option<Vec<AuditEntry>>,
 }
 
@@ -141,6 +143,8 @@ impl std::fmt::Debug for Vault {
 }
 
 /// Writes `bytes` to `path` with mode 0600, atomically (tmp, fsync, rename).
+/// An error means `path` was not replaced. The rename itself may still be
+/// lost to a power cut until [`sync_replaced`] succeeds.
 pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path
         .parent()
@@ -161,11 +165,39 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
         let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        #[cfg(test)]
+        io_trace::push("flush", path);
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
     }
+    #[cfg(test)]
+    io_trace::push("rename", path);
+    Ok(())
+}
+
+/// The directory holding `path` (`.` for a bare file name).
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Makes the rename that last replaced `path` survive power loss.
+pub(crate) fn sync_replaced(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    io_trace::sync(path)?;
+    #[cfg(unix)]
+    sync_dir(parent_dir(path))?;
+    // Windows has no directory sync. A file's name is part of its own
+    // metadata there, so flushing the renamed file commits the rename, and
+    // with it every rename the filesystem journaled earlier.
+    #[cfg(not(unix))]
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()?;
     Ok(())
 }
 
@@ -304,6 +336,7 @@ impl Vault {
         anchor: Box<dyn crate::rollback::GenerationAnchor>,
     ) -> Result<Self> {
         if let Some(meta) = &self.meta {
+            sync_replaced(&self.meta_path())?;
             anchor.record(&self.header.vault_id, meta.generation)?;
         }
         self.anchor = Some(anchor);
@@ -341,7 +374,9 @@ impl Vault {
                         meta,
                         pending_delivery,
                     } = self.load_current_meta(&keys)?;
-                    self.record_generation(meta.generation)?;
+                    // The process that wrote this index may have died before
+                    // syncing it.
+                    self.commit_generation(meta.generation)?;
                     self.keys = Some(keys);
                     self.meta = Some(meta);
                     if let Err(error) = self.settle_staged_records() {
@@ -405,8 +440,12 @@ impl Vault {
         self.keys.as_ref().ok_or(Error::Locked)
     }
 
+    fn meta_path(&self) -> PathBuf {
+        self.dir.join("meta.sealed")
+    }
+
     fn load_meta(&self, keys: &Keys) -> Result<StoredMeta<Meta, Vec<AuditEntry>>> {
-        let raw = std::fs::read(self.dir.join("meta.sealed"))?;
+        let raw = std::fs::read(self.meta_path())?;
         let sealed: Sealed = serde_json::from_slice(&raw)
             .map_err(|e| Error::Corrupt(format!("meta.sealed: {e}")))?;
         let plain = crypto::open(&keys.meta, &meta_aad(&self.header.vault_id), &sealed)
@@ -445,21 +484,19 @@ impl Vault {
         head: crate::audit::Head,
     ) -> Result<()> {
         let next = self.meta()?.clone();
-        let (generation, needs_dir_sync) = self.write_meta(next, pending_delivery, head)?;
-        if needs_dir_sync {
-            self.sync_meta_dir()?;
-        }
-        self.record_generation(generation)
+        let generation = self.write_meta(next, pending_delivery, head)?;
+        self.commit_generation(generation)
     }
 
     /// Seals `next` as the following generation and adopts it once the write
     /// lands. On error nothing was committed and the loaded metadata is kept.
+    /// The caller finishes with [`Self::commit_generation`].
     fn write_meta(
         &mut self,
         mut next: Meta,
         pending_delivery: &[AuditEntry],
         head: crate::audit::Head,
-    ) -> Result<(u64, bool)> {
+    ) -> Result<u64> {
         next.generation += 1;
         // Preserve the sealed evidence on unrelated metadata writes, including
         // pruning on unlock. A mismatched log must never become the new anchor.
@@ -469,7 +506,6 @@ impl Vault {
             next.audit_head = head;
             pending_delivery
         };
-        let needs_dir_sync = !pending_delivery.is_empty();
         let plain = Zeroizing::new(if pending_delivery.is_empty() {
             serde_json::to_vec(&next)?
         } else {
@@ -480,19 +516,18 @@ impl Vault {
         });
         let keys = self.keys.as_ref().ok_or(Error::Locked)?;
         let sealed = crypto::seal(&keys.meta, &meta_aad(&self.header.vault_id), &plain)?;
-        write_private(&self.dir.join("meta.sealed"), &serde_json::to_vec(&sealed)?)?;
+        write_private(&self.meta_path(), &serde_json::to_vec(&sealed)?)?;
         let generation = next.generation;
         self.meta = Some(next);
-        Ok((generation, needs_dir_sync))
+        Ok(generation)
     }
 
-    fn sync_meta_dir(&self) -> Result<()> {
-        sync_dir(&self.dir)
-    }
-
-    /// Advances the external anti-rollback high-water mark after a metadata
-    /// write lands (red-team F5).
-    fn record_generation(&self, generation: u64) -> Result<()> {
+    /// Makes the `meta.sealed` rename durable, then advances the external
+    /// anti-rollback high-water mark (red-team F5). The order matters: if a
+    /// power cut kept the mark but lost the rename, the vault would be refused
+    /// as rolled back for good.
+    fn commit_generation(&self, generation: u64) -> Result<()> {
+        sync_replaced(&self.meta_path())?;
         if let Some(anchor) = &self.anchor {
             anchor.record(&self.header.vault_id, generation)?;
         }
@@ -510,19 +545,12 @@ impl Vault {
         };
         let head = self.audit.head().clone();
         let pending = plan.as_deref().unwrap_or(&[]);
-        let (generation, needs_dir_sync) = self.write_meta(draft, pending, head)?;
-        Ok(MetaCommit {
-            generation,
-            needs_dir_sync,
-            plan,
-        })
+        let generation = self.write_meta(draft, pending, head)?;
+        Ok(MetaCommit { generation, plan })
     }
 
     fn finish_meta_commit(&mut self, commit: MetaCommit) -> Result<()> {
-        if commit.needs_dir_sync {
-            self.sync_meta_dir()?;
-        }
-        self.record_generation(commit.generation)?;
+        self.commit_generation(commit.generation)?;
         if let Some(plan) = commit.plan {
             self.try_delivery_recovery(plan);
         }
@@ -600,12 +628,14 @@ impl Vault {
         }
         let hash = hex::encode(crypto::sha256(bytes));
         let path = self.blob_path(&hash)?;
-        if path.exists() {
-            return Ok(hash);
+        if !path.exists() {
+            private_dir(&self.dir.join("blobs"))?;
+            let sealed = crypto::seal(&keys.blob, &blob_aad(&self.header.vault_id, &hash), bytes)?;
+            write_private(&path, &serde_json::to_vec(&sealed)?)?;
         }
-        private_dir(&self.dir.join("blobs"))?;
-        let sealed = crypto::seal(&keys.blob, &blob_aad(&self.header.vault_id, &hash), bytes)?;
-        write_private(&path, &serde_json::to_vec(&sealed)?)?;
+        // Before the durable index names it. A blob already there may be left
+        // from a call that failed at this very step.
+        sync_replaced(&path)?;
         Ok(hash)
     }
 
@@ -895,15 +925,14 @@ impl Vault {
             }
             self.write_meta_with_deferred(draft)
         });
-        let mut commit = match res {
+        let commit = match res {
             Ok(commit) => commit,
             Err(e) => return Err(fail(self, &created_files, &overwritten, e)),
         };
-        // Persist the `meta.sealed` rename before `Backup::discard` unlinks
-        // any `.prev` record the previous index still trusts.
-        commit.needs_dir_sync |= !overwritten.is_empty();
         // The committed index now references every written payload, so a
-        // later failure must not delete or restore them.
+        // later failure must not delete or restore them. This also persists
+        // the `meta.sealed` rename before `Backup::discard` unlinks any
+        // `.prev` record the previous index still trusts.
         self.finish_meta_commit(commit)?;
         let mut discard_err = None;
         for (_, backup) in &overwritten {
@@ -1328,11 +1357,7 @@ impl Backup {
         };
         // Persist the staged directory entry before the caller replaces `path`
         // so a power loss cannot reorder the rename ahead of the backup.
-        let dir = staged
-            .parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if let Err(e) = sync_dir(dir) {
+        if let Err(e) = sync_dir(parent_dir(&staged)) {
             let _ = std::fs::remove_file(&staged);
             return Err(e);
         }
@@ -1369,6 +1394,40 @@ impl Backup {
             )));
         }
         Ok(())
+    }
+}
+
+/// The order of durability steps on this thread, and a switch to fail syncs.
+#[cfg(test)]
+pub(crate) mod io_trace {
+    use std::cell::{Cell, RefCell};
+    use std::path::Path;
+
+    thread_local! {
+        static STEPS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static FAIL_SYNC: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn push(step: &str, path: &Path) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        STEPS.with_borrow_mut(|s| s.push(format!("{step} {name}")));
+    }
+
+    pub(crate) fn sync(path: &Path) -> std::io::Result<()> {
+        if FAIL_SYNC.get() {
+            return Err(std::io::Error::other("injected sync failure"));
+        }
+        push("sync", path);
+        Ok(())
+    }
+
+    pub(crate) fn fail_sync(on: bool) {
+        FAIL_SYNC.set(on);
+    }
+
+    /// The steps since the last call.
+    pub(crate) fn take() -> Vec<String> {
+        STEPS.take()
     }
 }
 
@@ -1815,6 +1874,119 @@ mod tests {
         let mut unguarded = Vault::open(&dir).unwrap();
         unguarded.unlock(&pp()).unwrap();
         assert!(!unguarded.meta().unwrap().settings.disabled);
+    }
+
+    /// The steps that make `name` durable, in order.
+    fn durable(name: &str) -> [String; 3] {
+        ["flush", "rename", "sync"].map(|step| format!("{step} {name}"))
+    }
+
+    #[test]
+    fn the_index_is_durable_before_the_generation_anchor_advances() {
+        use crate::rollback::FileGenerationAnchor;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let anchor = || Box::new(FileGenerationAnchor::new(d.path().join("gen.json")));
+        let saved = [durable("meta.sealed"), durable("gen.json")].concat();
+
+        let v = Vault::create(&dir, &[&pp()]).unwrap();
+        io_trace::take();
+        let mut v = v.with_anchor(anchor()).unwrap();
+        assert_eq!(
+            io_trace::take(),
+            [vec!["sync meta.sealed".into()], durable("gen.json").into()].concat()
+        );
+
+        // An ordinary save, with no delivery pending and nothing overwritten.
+        v.update_meta(|m| {
+            m.settings.disabled = true;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(io_trace::take(), saved);
+        v.save_meta().unwrap();
+        assert_eq!(io_trace::take(), saved);
+
+        // Unlocking may adopt an index whose writer died before syncing it.
+        drop(v);
+        let mut v = Vault::open(&dir).unwrap().with_anchor(anchor()).unwrap();
+        v.unlock(&pp()).unwrap();
+        assert_eq!(
+            io_trace::take(),
+            [vec!["sync meta.sealed".into()], durable("gen.json").into()].concat()
+        );
+
+        // A big file's blob is durable before the index that names it.
+        let bytes = vec![1u8; crate::record::INLINE_FILE_LIMIT + 1];
+        let big = crate::record::file_record("Default/History", 0o600, &bytes)
+            .unwrap()
+            .into_item("chrome", "Chrome", "Default", "full");
+        v.upsert_items(vec![big]).unwrap();
+        let steps = io_trace::take();
+        let at = |prefix: &str, suffix: &str| {
+            steps
+                .iter()
+                .position(|s| s.starts_with(prefix) && s.ends_with(suffix))
+                .unwrap_or_else(|| panic!("no {prefix} {suffix} in {steps:?}"))
+        };
+        assert!(at("sync", ".sealed") < at("rename", "meta.sealed"));
+        assert!(steps.ends_with(&saved), "{steps:?}");
+    }
+
+    #[test]
+    fn a_failed_index_sync_leaves_the_generation_anchor_behind() {
+        use crate::rollback::{FileGenerationAnchor, GenerationAnchor};
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let anchor = FileGenerationAnchor::new(d.path().join("gen.json"));
+        let mut v = Vault::create(&dir, &[&pp()])
+            .unwrap()
+            .with_anchor(Box::new(FileGenerationAnchor::new(
+                d.path().join("gen.json"),
+            )))
+            .unwrap();
+        let vault_id = v.header().vault_id.clone();
+        let before = v.meta().unwrap().generation;
+        let old_index = std::fs::read(dir.join("meta.sealed")).unwrap();
+
+        io_trace::fail_sync(true);
+        let err = v.save_meta();
+        io_trace::fail_sync(false);
+        assert!(matches!(err, Err(Error::Io(_))), "{err:?}");
+        assert_eq!(anchor.last(&vault_id).unwrap(), before);
+
+        // Power is cut and the rename is lost: the old index still opens.
+        drop(v);
+        std::fs::write(dir.join("meta.sealed"), &old_index).unwrap();
+        let mut v = Vault::open(&dir)
+            .unwrap()
+            .with_anchor(Box::new(anchor))
+            .unwrap();
+        v.unlock(&pp()).unwrap();
+        assert_eq!(v.meta().unwrap().generation, before);
+    }
+
+    #[test]
+    fn a_damaged_generation_anchor_refuses_to_unlock() {
+        use crate::rollback::FileGenerationAnchor;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let path = d.path().join("gen.json");
+        drop(
+            Vault::create(&dir, &[&pp()])
+                .unwrap()
+                .with_anchor(Box::new(FileGenerationAnchor::new(&path)))
+                .unwrap(),
+        );
+        std::fs::write(&path, b"{").unwrap();
+        let mut v = Vault::open(&dir)
+            .unwrap()
+            .with_anchor(Box::new(FileGenerationAnchor::new(&path)))
+            .unwrap();
+        assert!(matches!(v.verify(&pp()), Err(Error::Corrupt(_))));
+        assert!(matches!(v.unlock(&pp()), Err(Error::Corrupt(_))));
+        assert!(!v.is_unlocked());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{");
     }
 
     #[test]

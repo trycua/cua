@@ -5,7 +5,85 @@
 //! sandboxed app, and the indicator of a shared window.
 
 use super::*;
-use std::collections::HashMap;
+type ProcessStartStamp = (u64, u64);
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
+const MAX_PANEL_SERVICE_CACHE_ENTRIES: usize = 2048;
+const PANEL_SERVICE_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedPanelService {
+    stamp: ProcessStartStamp,
+    is_panel: bool,
+    fetched_at: Instant,
+    last_used: u64,
+}
+
+struct PanelServiceCache {
+    clock: u64,
+    entries: HashMap<i32, CachedPanelService>,
+}
+
+impl PanelServiceCache {
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn lookup(&mut self, pid: i32, stamp: ProcessStartStamp, now: Instant) -> Option<bool> {
+        let entry = self.entries.get_mut(&pid)?;
+        if entry.stamp != stamp
+            || now
+                .checked_duration_since(entry.fetched_at)
+                .unwrap_or(Duration::ZERO)
+                >= PANEL_SERVICE_CACHE_TTL
+        {
+            self.entries.remove(&pid);
+            return None;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_used = self.clock;
+        Some(entry.is_panel)
+    }
+
+    fn remember(&mut self, pid: i32, stamp: ProcessStartStamp, is_panel: bool, now: Instant) {
+        if !self.entries.contains_key(&pid) && self.entries.len() >= MAX_PANEL_SERVICE_CACHE_ENTRIES
+        {
+            self.entries.retain(|_, entry| {
+                now.checked_duration_since(entry.fetched_at)
+                    .unwrap_or(Duration::ZERO)
+                    < PANEL_SERVICE_CACHE_TTL
+            });
+            if self.entries.len() >= MAX_PANEL_SERVICE_CACHE_ENTRIES {
+                if let Some((&oldest, _)) =
+                    self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+                {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(
+            pid,
+            CachedPanelService {
+                stamp,
+                is_panel,
+                fetched_at: now,
+                last_used: self.clock,
+            },
+        );
+    }
+}
+
+fn panel_service_cache() -> &'static Mutex<PanelServiceCache> {
+    static CACHE: OnceLock<Mutex<PanelServiceCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PanelServiceCache::new()))
+}
 
 /// AppKit's theme-widget XPC service. While something holds a window-sharing
 /// capture on an app, macOS attaches a small indicator window to that app,
@@ -92,9 +170,121 @@ fn path_is_open_save_panel_service(path: &str) -> bool {
         && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
 }
 
-/// Whether `pid` is AppKit's Open and Save Panel Service.
+fn is_open_save_panel_service_with(
+    cache: &Mutex<PanelServiceCache>,
+    pid: i32,
+    now: Instant,
+    get_stamp: impl FnOnce(i32) -> Option<ProcessStartStamp>,
+    executable_path: impl FnOnce(i32) -> Option<String>,
+) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let stamp = get_stamp(pid);
+    if let Some(stamp) = stamp {
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lookup(pid, stamp, now)
+        {
+            return hit;
+        }
+    }
+    let Some(path) = executable_path(pid) else {
+        return false;
+    };
+    let is_panel = path_is_open_save_panel_service(&path);
+    if let Some(stamp) = stamp {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remember(pid, stamp, is_panel, now);
+    }
+    is_panel
+}
+
+/// Whether `pid` is AppKit's Open and Save Panel Service. Cached by
+/// `(pid, kernel start stamp)` with bounded LRU eviction and a 60 s TTL so
+/// PID reuse invalidates immediately without calling `proc_pidpath` on every
+/// process for every click.
 fn is_open_save_panel_service(pid: i32) -> bool {
-    executable_for_pid(pid).is_some_and(|path| path_is_open_save_panel_service(&path))
+    is_open_save_panel_service_with(
+        panel_service_cache(),
+        pid,
+        Instant::now(),
+        crate::ax::enablement::process_start_stamp,
+        executable_for_pid,
+    )
+}
+
+fn current_user_pids() -> Option<Vec<i32>> {
+    // `<sys/proc_info.h>`: `#define PROC_UID_ONLY 4`.
+    const PROC_UID_ONLY: u32 = 4;
+    unsafe extern "C" {
+        fn proc_listpids(
+            kind: u32,
+            typeinfo: u32,
+            buffer: *mut std::ffi::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+    let uid = unsafe { libc::geteuid() };
+    current_user_pids_with(|buf| {
+        let (ptr, len) = match buf {
+            Some(slice) => (
+                slice.as_mut_ptr().cast(),
+                libc::c_int::try_from(std::mem::size_of_val(slice)).ok()?,
+            ),
+            None => (std::ptr::null_mut(), 0),
+        };
+        let ret = unsafe { proc_listpids(PROC_UID_ONLY, uid, ptr, len) };
+        (ret >= 0).then_some(ret as usize)
+    })
+}
+
+fn current_user_pids_with(
+    mut query: impl FnMut(Option<&mut [i32]>) -> Option<usize>,
+) -> Option<Vec<i32>> {
+    let pid_size = std::mem::size_of::<i32>();
+    let mut min_capacity = 0usize;
+    // Retry once with a larger buffer if new processes spawned between sizing
+    // and filling; fail closed (`None`) if still filled to capacity so trailing
+    // PIDs can never be silently truncated.
+    for slack in [32usize, 256usize] {
+        let needed = query(None)?;
+        if needed == 0 {
+            return Some(Vec::new());
+        }
+        let capacity = needed
+            .div_ceil(pid_size)
+            .max(min_capacity)
+            .checked_add(slack)?;
+        let cap_bytes = capacity.checked_mul(pid_size)?;
+        let _ = libc::c_int::try_from(cap_bytes).ok()?;
+        let mut pids = vec![0i32; capacity];
+        let written = query(Some(&mut pids))?;
+        if written >= cap_bytes {
+            min_capacity = capacity;
+            continue;
+        }
+        pids.truncate(written / pid_size);
+        pids.retain(|pid| *pid > 0);
+        return Some(pids);
+    }
+    None
+}
+
+/// Return `true` when any process running as the current effective UID is
+/// AppKit's `openAndSavePanelService` XPC helper (or `true` fail-closed if
+/// `proc_listpids` fails). Avoids calling `CGWindowListCopyWindowInfo` for the
+/// full non-desktop window list on every pixel click when no panel service is
+/// alive.
+fn any_open_save_panel_service_for_current_user() -> bool {
+    match current_user_pids() {
+        Some(pids) => pids.into_iter().any(is_open_save_panel_service),
+        // Fail closed to the full WindowServer window-list check when `proc_listpids` fails.
+        None => true,
+    }
 }
 
 fn is_theme_widget_service(pid: i32) -> bool {
@@ -103,10 +293,31 @@ fn is_theme_widget_service(pid: i32) -> bool {
 
 /// Whether `window` is an Open or Save panel: owned by AppKit's panel service,
 /// or an app's own panel frame, which the service shadows with a window of the
-/// same bounds. Only the owner of such a window is asked what it runs: asking
-/// every process of the user costs more than the window list.
+/// same bounds. Checks `window.pid` and whether the current user even has an
+/// `openAndSavePanelService` process before reading the full non-desktop
+/// WindowServer window list.
 pub(crate) fn is_open_save_panel(window: &WindowDescription) -> bool {
-    is_open_save_panel_in(&all_descriptions(), window, is_open_save_panel_service)
+    is_open_save_panel_with(
+        window,
+        is_open_save_panel_service,
+        any_open_save_panel_service_for_current_user,
+        all_descriptions,
+    )
+}
+
+fn is_open_save_panel_with(
+    window: &WindowDescription,
+    is_panel_service: impl Fn(i32) -> bool,
+    any_panel_service: impl FnOnce() -> bool,
+    fetch_windows: impl FnOnce() -> Vec<WindowDescription>,
+) -> bool {
+    if is_panel_service(window.pid) {
+        return true;
+    }
+    if !any_panel_service() {
+        return false;
+    }
+    is_open_save_panel_in(&fetch_windows(), window, is_panel_service)
 }
 
 fn is_open_save_panel_in(
@@ -127,12 +338,31 @@ fn is_open_save_panel_in(
 /// does not report them as on screen even while the panel is showing (seen on
 /// a macOS 26.5 guest), so an on-screen-only list never finds them.
 pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
-    let mut windows = all_descriptions();
+    panel_key_recipient_with(
+        any_open_save_panel_service_for_current_user,
+        all_descriptions,
+        pid,
+        window,
+        |candidate| {
+            let app = unsafe { responsibility_get_pid_responsible_for_pid(candidate) };
+            app == pid && is_open_save_panel_service(candidate)
+        },
+    )
+}
+
+fn panel_key_recipient_with(
+    any_panel_service: impl FnOnce() -> bool,
+    fetch_windows: impl FnOnce() -> Vec<WindowDescription>,
+    pid: i32,
+    window: u32,
+    is_panel_for_app: impl Fn(i32) -> bool,
+) -> Option<i32> {
+    if !any_panel_service() {
+        return None;
+    }
+    let mut windows = fetch_windows();
     windows.retain(|window| window.layer == 0);
-    panel_key_recipient_in(&windows, pid, window, |candidate| {
-        let app = unsafe { responsibility_get_pid_responsible_for_pid(candidate) };
-        app == pid && is_open_save_panel_service(candidate)
-    })
+    panel_key_recipient_in(&windows, pid, window, is_panel_for_app)
 }
 
 fn panel_key_recipient_in(
@@ -460,5 +690,116 @@ mod tests {
             })
         );
         assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn is_open_save_panel_and_recipient_short_circuit_without_window_list_ipc() {
+        const APP: i32 = 10;
+        const SERVICE: i32 = 20;
+        let target = cover_window(1, APP, 0, 1.0, 0.0);
+        let owned = WindowDescription {
+            pid: SERVICE,
+            ..target.clone()
+        };
+        let shadow = cover_window(2, SERVICE, 0, 1.0, 0.0);
+
+        // Window owned by the panel service returns true without scanning processes or windows.
+        assert!(is_open_save_panel_with(
+            &owned,
+            |pid| pid == SERVICE,
+            || panic!("must not scan user pids for service-owned window"),
+            || panic!("must not call all_descriptions"),
+        ));
+
+        // No panel service running for the current user skips `all_descriptions` completely.
+        assert!(!is_open_save_panel_with(
+            &target,
+            |pid| pid == SERVICE,
+            || false,
+            || panic!("must not call all_descriptions when no panel service runs"),
+        ));
+        assert_eq!(
+            panel_key_recipient_with(
+                || false,
+                || panic!("must not call all_descriptions when no panel service runs"),
+                APP,
+                1,
+                |_| true,
+            ),
+            None
+        );
+
+        // When a panel service exists (or `proc_listpids` fails closed to `true`),
+        // `all_descriptions` is inspected and a matching shadow returns true.
+        assert!(is_open_save_panel_with(
+            &target,
+            |pid| pid == SERVICE,
+            || true,
+            || vec![shadow],
+        ));
+    }
+
+    #[test]
+    fn panel_service_cache_and_current_user_pids_handle_reuse_ttl_and_growth() {
+        let cache = Mutex::new(PanelServiceCache::new());
+        let t0 = Instant::now();
+        let panel_path = "/System/Library/Frameworks/AppKit.framework/Versions/C/XPCServices/com.apple.appkit.xpc.openAndSavePanelService.xpc/Contents/MacOS/com.apple.appkit.xpc.openAndSavePanelService";
+
+        assert!(is_open_save_panel_service_with(
+            &cache,
+            50,
+            t0,
+            |_| Some((1, 2)),
+            |_| Some(panel_path.into()),
+        ));
+        assert!(is_open_save_panel_service_with(
+            &cache,
+            50,
+            t0 + Duration::from_secs(1),
+            |_| Some((1, 2)),
+            |_| panic!("cache hit must skip proc_pidpath"),
+        ));
+        // PID reuse (different start stamp) re-probes immediately.
+        assert!(!is_open_save_panel_service_with(
+            &cache,
+            50,
+            t0 + Duration::from_secs(2),
+            |_| Some((9, 9)),
+            |_| Some("/usr/bin/true".into()),
+        ));
+        // Expired TTL re-probes.
+        assert!(is_open_save_panel_service_with(
+            &cache,
+            50,
+            t0 + Duration::from_secs(2) + PANEL_SERVICE_CACHE_TTL,
+            |_| Some((9, 9)),
+            |_| Some(panel_path.into()),
+        ));
+
+        // Sizing retry and fail-closed None on persistent overflow.
+        let pid_size = std::mem::size_of::<i32>();
+        let mut attempts = 0;
+        let pids = current_user_pids_with(|buf| match buf {
+            None => Some(pid_size * 2),
+            Some(slice) => {
+                attempts += 1;
+                if attempts == 1 {
+                    Some(std::mem::size_of_val(slice))
+                } else {
+                    slice[0] = 101;
+                    slice[1] = 0;
+                    slice[2] = 202;
+                    Some(pid_size * 3)
+                }
+            }
+        });
+        assert_eq!(pids, Some(vec![101, 202]));
+        assert_eq!(
+            current_user_pids_with(|buf| match buf {
+                None => Some(pid_size),
+                Some(slice) => Some(std::mem::size_of_val(slice)),
+            }),
+            None
+        );
     }
 }

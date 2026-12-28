@@ -24,14 +24,18 @@ Set CUA_INSTALL_NONINTERACTIVE=1 to never prompt. Add -Verbose to see every
 step (manifest, downloads, signature checks).
 
 Reads release-artifacts.json (see scripts/install/README.md), downloads the
-artifacts for this machine, verifies their sha256 (and a minisign or cosign
-signature when available), installs `cua` to %LOCALAPPDATA%\Programs\cua\bin
+artifacts for this machine, verifies their sha256 and signatures (cosign, or
+minisign with a key set, must verify wherever one is available; without either,
+-RequireSignature refuses to go on), checks that the programs carry a valid
+Authenticode signature by Cua AI, Inc., installs `cua` to
+%LOCALAPPDATA%\Programs\cua\bin
 (or -Prefix\bin) and adds that directory to your user PATH (-NoModifyPath
 skips it), then runs `cua auth login` when a user is at the console (not
 with -CliOnly, -Pair or -NoOnboarding).
 -AppOnly, -Mode and the `spaces` item install the Cua Spaces app: its signed
-setup.exe for this machine's architecture, run silently (/S) after checking sha256,
-cosign (when available) and its Authenticode signature (signer Cua AI, Inc.).
+setup.exe (or .msi) for this machine's architecture, run silently after checking
+sha256, cosign (when available) and its Authenticode signature (signer Cua AI,
+Inc.), which is always required.
 
 .PARAMETER Select
 Preselect items (comma list: spaces, cua-driver, host); the list still shows.
@@ -52,7 +56,8 @@ CUA_INSTALL_REINSTALL=1 install anyway.
 .PARAMETER Relay
 Relay for -Pair (default https://relay.cua.ai).
 .PARAMETER Version
-Install this CLI release (default: latest).
+Install this CLI release (default: latest). A release manifest that lists
+another CLI version is refused.
 .PARAMETER Prefix
 Install the CLI under Prefix\bin.
 .PARAMETER ModifyPath
@@ -69,7 +74,8 @@ Add this computer without creating Spaces for your other devices on it
 .PARAMETER NoSkills
 With cua-driver, add only its MCP server to your agents, not its skill (by default both are added).
 .PARAMETER RequireSignature
-Fail unless a signature verifies.
+Fail unless a cosign or minisign signature verifies. With cosign installed, or
+CUA_INSTALL_MINISIGN_PUBKEY set, that is already so.
 .PARAMETER Installer
 App installer to use: nsis (default, the Electron app's setup.exe) or msi (used only when a release has one).
 .PARAMETER DryRun
@@ -118,13 +124,23 @@ if ($PSVersionTable.PSEdition -eq 'Desktop') {
 $Repo = if ($env:CUA_INSTALL_REPO) { $env:CUA_INSTALL_REPO } else { 'trycua/cua' }
 $BaseUrl = if ($env:CUA_INSTALL_BASE_URL) { $env:CUA_INSTALL_BASE_URL } else { "https://github.com/$Repo/releases/download" }
 $LatestTag = 'cua-install-latest'
+# Releases are signed with cosign and publish no minisign signatures, so there
+# is no built-in key. A mirror that signs its own copies sets one; from then on
+# an artifact without a verified signature is refused.
 $MinisignPubkey = $env:CUA_INSTALL_MINISIGN_PUBKEY
+# The subject of the Azure Artifact Signing certificate on every Windows
+# release (cd-cua-spaces.yml, cd-cua-sdk.yml). Not configurable. The
+# certificate is renewed every few days, so its thumbprint cannot be pinned.
+$AuthenticodePublisher = 'Cua AI, Inc.'
 $CuaItems = @('spaces', 'cua-driver', 'host')
 $script:Picked = $false
 # Cua Spaces ships for Windows as the Electron app's NSIS setup.exe
 # (cd-cua-spaces.yml). Set this to $false to skip a selected `spaces` with a note.
 $script:SpacesSupported = $true
 $script:SigNoted = $false
+# Whether the CLI and the app had a signature verified, for the summary.
+$script:CliSigned = $false
+$script:AppSigned = $false
 $script:DidCli = $null
 $script:DidApp = $false
 $script:DidDriver = $false
@@ -425,44 +441,105 @@ function Get-ManifestUrl {
     return "$BaseUrl/$LatestTag/release-artifacts.json"
 }
 
-# HTTPS only. Plain HTTP is allowed only to a loopback host (tests, local
-# mirrors); file:// only when the manifest itself is a local file.
+# HTTPS only. Plain HTTP is allowed only to a loopback host, and only when the
+# manifest itself is unset or local (tests, local mirrors); file:// only when
+# the manifest itself is a local file.
 function Assert-DownloadUrl([string]$Url, [string]$ManifestUrl = '') {
     $uri = $null
     if (-not [Uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$uri) -or $Url -match '\s') {
         Stop-Install "refusing a malformed download URL: $Url"
     }
     if ($uri.Scheme -eq 'https') { return }
-    if ($uri.Scheme -eq 'http' -and $uri.IsLoopback -and -not $uri.UserInfo) { return }
+    $from = $null
+    if ($ManifestUrl) { [void][Uri]::TryCreate($ManifestUrl, [UriKind]::Absolute, [ref]$from) }
+    if ($uri.Scheme -eq 'http' -and $uri.IsLoopback -and -not $uri.UserInfo) {
+        if ($ManifestUrl -and -not ($from -and ($from.Scheme -eq 'file' -or ($from.Scheme -eq 'http' -and $from.IsLoopback)))) {
+            Stop-Install "refusing a loopback http:// URL from a remote manifest: $Url"
+        }
+        return
+    }
     if ($uri.Scheme -eq 'file') {
-        if ($ManifestUrl -and $ManifestUrl -notlike 'file://*') { Stop-Install "refusing a file:// URL from a remote manifest: $Url" }
+        if ($ManifestUrl -and -not ($from -and $from.Scheme -eq 'file')) { Stop-Install "refusing a file:// URL from a remote manifest: $Url" }
         return
     }
     Stop-Install "refusing a non-HTTPS download: $Url"
 }
 
+# TLS 1.2 or newer. Windows PowerShell 5.1 may default to TLS 1.0/1.1. TLS 1.3
+# is added where Windows supports it (Windows 11, Windows Server 2022).
+function Get-DownloadTlsProtocol {
+    $tls = [Net.SecurityProtocolType]::Tls12
+    if ([Environment]::OSVersion.Platform -eq 'Win32NT' -and [Environment]::OSVersion.Version.Build -ge 20348 -and
+        [Enum]::GetNames([Net.SecurityProtocolType]) -contains 'Tls13') {
+        $tls = $tls -bor [Net.SecurityProtocolType]'Tls13'
+    }
+    return $tls
+}
+
+# Downloads Url to Dest, a new file. Redirects are followed here, one at a
+# time, so that every hop is checked before it is requested: from an https URL
+# only https, never plain HTTP, loopback or file.
 function Get-Remote([string]$Url, [string]$Dest, [string]$ManifestUrl = '') {
     Assert-DownloadUrl $Url $ManifestUrl
-    if ($Url -like 'file://*') {
-        Copy-Item -LiteralPath ([Uri]$Url).LocalPath -Destination $Dest
+    if (([Uri]$Url).Scheme -eq 'file') {
+        # Never overwrites: an existing file (or link) at Dest is an error.
+        [IO.File]::Copy(([Uri]$Url).LocalPath, $Dest, $false)
         return
     }
     try {
-        # Windows PowerShell 5.1 may default to TLS 1.0/1.1.
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-        $resp = Invoke-WebRequest -Uri $Url -OutFile $Dest -UseBasicParsing -PassThru
-        # The final URL after redirects: ResponseUri (5.1), RequestMessage (7+).
-        $br = $resp.BaseResponse
-        $final = $null
-        if ($br.PSObject.Properties['ResponseUri']) { $final = $br.ResponseUri }
-        elseif ($br.PSObject.Properties['RequestMessage'] -and $br.RequestMessage) { $final = $br.RequestMessage.RequestUri }
-        if ($final -and $final.Scheme -ne 'https' -and -not ($final.Scheme -eq 'http' -and $final.IsLoopback)) {
-            Remove-Item -Force -LiteralPath $Dest -ErrorAction SilentlyContinue
-            Stop-Install "refusing a redirect to a non-HTTPS URL: $Url"
+        [Net.ServicePointManager]::SecurityProtocol = Get-DownloadTlsProtocol
+        $at = [Uri]$Url
+        $resp = $null
+        for ($hop = 0; -not $resp; $hop++) {
+            if ($hop -gt 10) { throw 'too many redirects' }
+            $req = [Net.WebRequest]::Create($at)
+            $req.AllowAutoRedirect = $false
+            $req.UserAgent = 'cua-install'
+            $resp = $req.GetResponse()
+            if (@(301, 302, 303, 307, 308) -contains [int]$resp.StatusCode) {
+                $location = $resp.Headers['Location']
+                $resp.Close()
+                $resp = $null
+                if (-not $location) { throw 'a redirect without a location' }
+                $next = [Uri]::new($at, $location)
+                try { Assert-DownloadUrl $next.AbsoluteUri $at.AbsoluteUri }
+                catch { throw "refusing a redirect to a non-HTTPS URL: $($next.AbsoluteUri)" }
+                $at = $next
+            }
         }
+        try {
+            if ([int]$resp.StatusCode -ne 200) { throw "HTTP status $([int]$resp.StatusCode)" }
+            $in = $resp.GetResponseStream()
+            # CreateNew: an existing file (or link) at Dest is an error.
+            $out = [IO.FileStream]::new($Dest, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $in.CopyTo($out) } finally { $out.Dispose(); $in.Dispose() }
+            if ($resp.ContentLength -ge 0 -and (Get-Item -LiteralPath $Dest).Length -ne $resp.ContentLength) { throw 'the download is incomplete' }
+        } finally { $resp.Close() }
     } catch {
         Stop-Install "download failed: $Url ($($_.Exception.Message))"
     }
+}
+
+# A new directory with an unpredictable name for the downloads. On Windows only
+# this user, administrators and SYSTEM can write to it: the shared temporary
+# directory of an elevated or SYSTEM shell lets other users add files.
+function New-StagingDir {
+    $path = Join-Path ([IO.Path]::GetTempPath()) ('cua-install-' + [Guid]::NewGuid().ToString('N'))
+    if (Test-Path -LiteralPath $path) { Stop-Install "cannot create ${path}: it already exists" }
+    if ([Environment]::OSVersion.Platform -ne 'Win32NT') {
+        New-Item -ItemType Directory -Path $path | Out-Null
+        return $path
+    }
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    foreach ($sid in @($me, [Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544')) {
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+    }
+    # The directory gets its permissions as it is created, not afterwards.
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { [void][IO.Directory]::CreateDirectory($path, $acl) }
+    else { [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($path), $acl) }
+    return $path
 }
 
 function Resolve-ArtifactUrl([string]$Value, [string]$ManifestUrl) {
@@ -477,12 +554,38 @@ function Find-Artifact($Manifest, [string]$Component, [string]$Platform, [string
     return $hit[0]
 }
 
+# A string field of a manifest entry, or '' when it is missing.
+function Get-EntryField($Entry, [string]$Name) {
+    $field = $Entry.PSObject.Properties[$Name]
+    if ($field -and $field.Value -is [string]) { return $field.Value }
+    return ''
+}
+
+# Refuses a manifest entry that is incomplete, whose name is not a plain file
+# name of the expected type (no path, drive letter, alternate stream, leading
+# dash or dot, or device name), or, with -Version, whose CLI is another version.
+function Assert-ManifestEntry($Entry, [string]$Component, [string]$Kind) {
+    $name = Get-EntryField $Entry 'name'
+    $extension = switch ($Kind) { 'zip' { '.zip' } 'msi' { '.msi' } 'nsis' { '.exe' } default { Stop-Install "unknown artifact kind: $Kind" } }
+    if ($name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._+-]*\z' -or $name.Contains('..') -or
+        $name -match '^(con|prn|aux|nul|com[0-9]|lpt[0-9])(\.|\z)' -or
+        -not $name.EndsWith($extension, [StringComparison]::OrdinalIgnoreCase)) {
+        Stop-Install "bad artifact name in manifest: $name"
+    }
+    if (-not (Get-EntryField $Entry 'url')) { Stop-Install "no download URL for $name in the release manifest" }
+    if ((Get-EntryField $Entry 'sha256') -notmatch '^[0-9a-f]{64}\z') { Stop-Install "no valid sha256 for $name in the release manifest" }
+    if ($Version -and $Component -eq 'cli') {
+        $have = Get-EntryField $Entry 'version'
+        if ($have -cne $Version.TrimStart('v')) { Stop-Install "the release manifest has cua '$have', not the requested -Version $Version; refusing to install it" }
+    }
+}
+
 # The exact Sigstore identity that must have signed a manifest entry: the CLI
 # by cd-cua-sdk.yml at refs/tags/cua-sdk-v<version>, the app by
 # cd-cua-spaces.yml at refs/tags/cua-spaces-v<version>.
 function Get-CosignIdentity($Entry) {
     $v = [string]$Entry.version
-    if ($v -notmatch '^[0-9A-Za-z.+-]+$') { return $null }
+    if ($v -notmatch '^[0-9A-Za-z.+-]+\z') { return $null }
     switch ([string]$Entry.component) {
         'cli' { return "https://github.com/$Repo/.github/workflows/cd-cua-sdk.yml@refs/tags/cua-sdk-v$v" }
         'app' { return "https://github.com/$Repo/.github/workflows/cd-cua-spaces.yml@refs/tags/cua-spaces-v$v" }
@@ -496,6 +599,22 @@ function Get-CosignIdentity($Entry) {
 # (Test-RebuildClaim) and the workflow_dispatch trigger.
 function Get-RebuiltIdentity { return "https://github.com/$Repo/.github/workflows/cd-cua-spaces.yml@refs/heads/main" }
 
+# The full path of an installed signature tool, or '' (never an alias or function).
+function Find-Verifier([string]$Name) {
+    $tool = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($tool) { return $tool.Source }
+    return ''
+}
+
+# Runs a signature tool without its output; true only when it exits with 0.
+function Test-VerifierExit([string]$Tool, [string[]]$ToolArgs) {
+    # cosign reports success on stderr, which Windows PowerShell 5.1 turns
+    # into an error when redirected under 'Stop'.
+    $ErrorActionPreference = 'Continue'
+    try { & $Tool @ToolArgs *> $null } catch { return $false }
+    return ($LASTEXITCODE -eq 0)
+}
+
 function Test-CosignBundle([string]$Cosign, [string]$File, [string]$Bundle, [string]$Identity, [bool]$Rebuilt) {
     $cosignArgs = @('verify-blob', '--bundle', $Bundle, '--certificate-identity', $Identity,
         '--certificate-oidc-issuer', 'https://token.actions.githubusercontent.com')
@@ -505,8 +624,7 @@ function Test-CosignBundle([string]$Cosign, [string]$File, [string]$Bundle, [str
             '--certificate-github-workflow-ref', 'refs/heads/main',
             '--certificate-github-workflow-trigger', 'workflow_dispatch')
     }
-    & $Cosign @cosignArgs $File *> $null
-    return ($LASTEXITCODE -eq 0)
+    return (Test-VerifierExit $Cosign ($cosignArgs + $File))
 }
 
 # rebuild-claim.txt, next to the artifact and signed by the same run, ties a
@@ -521,56 +639,105 @@ function Test-RebuildClaim([string]$Cosign, [string]$File, [string]$BundleUrl, [
     if (-not (Test-CosignBundle $Cosign $claim "$claim.sigstore.json" (Get-RebuiltIdentity) $true)) { return $false }
     $lines = @(Get-Content -LiteralPath $claim)
     if ($lines -cnotcontains "tag cua-spaces-v$Version") { return $false }
-    $sha = (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sha = Get-Sha256Hex $File
     return ($lines -ccontains "$sha  $(Split-Path -Leaf $File)")
 }
 
+# True when a cosign or minisign signature verified. A computer that can check
+# signatures (cosign, or a minisign key) must see one verify: a manifest that
+# lists none is refused, not trusted. Only a computer with neither goes on with
+# the sha256 alone, and the summary says so.
 function Test-Signature([string]$File, $Entry, [string]$ManifestUrl) {
-    $ok = $false
-    $minisign = Get-Command minisign -ErrorAction SilentlyContinue
-    if ($Entry.PSObject.Properties['minisig'] -and $MinisignPubkey -and $minisign) {
-        Get-Remote (Resolve-ArtifactUrl $Entry.minisig $ManifestUrl) "$File.minisig" $ManifestUrl
-        & $minisign.Source -Vqm $File -x "$File.minisig" -P $MinisignPubkey | Out-Null
-        if ($LASTEXITCODE -ne 0) { Stop-Install "minisign signature check failed for $(Split-Path -Leaf $File)" }
-        $ok = $true
+    $name = Split-Path -Leaf $File
+    $minisig = Get-EntryField $Entry 'minisig'
+    $minisign = Find-Verifier 'minisign'
+    if ($minisig -and $MinisignPubkey -and $minisign) {
+        Get-Remote (Resolve-ArtifactUrl $minisig $ManifestUrl) "$File.minisig" $ManifestUrl
+        if (-not (Test-VerifierExit $minisign @('-Vqm', $File, '-x', "$File.minisig", '-P', $MinisignPubkey))) {
+            Stop-Install "minisign signature check failed for $name"
+        }
+        return $true
     }
-    $cosign = Get-Command cosign -ErrorAction SilentlyContinue
-    if (-not $ok -and $Entry.PSObject.Properties['cosign_bundle'] -and $cosign) {
-        Get-Remote (Resolve-ArtifactUrl $Entry.cosign_bundle $ManifestUrl) "$File.sigstore.json" $ManifestUrl
-        $identity = Get-CosignIdentity $Entry
-        if (-not $identity) { Stop-Install "no release identity for $(Split-Path -Leaf $File) in the manifest" }
+    $cosign = Find-Verifier 'cosign'
+    if ($cosign) {
+        $bundle = Get-EntryField $Entry 'cosign_bundle'
+        if (-not $bundle) { Stop-Install "the release manifest lists no cosign signature for $name; refusing to install it" }
+        $bundleUrl = Resolve-ArtifactUrl $bundle $ManifestUrl
         $bundlePath = "$File.sigstore.json"
-        $verified = Test-CosignBundle $cosign.Source $File $bundlePath $identity $false
+        Get-Remote $bundleUrl $bundlePath $ManifestUrl
+        $identity = Get-CosignIdentity $Entry
+        if (-not $identity) { Stop-Install "no release identity for $name in the manifest" }
+        $verified = Test-CosignBundle $cosign $File $bundlePath $identity $false
         if (-not $verified -and [string]$Entry.component -eq 'app' -and
-            (Test-CosignBundle $cosign.Source $File $bundlePath (Get-RebuiltIdentity) $true)) {
-            $bundleUrl = Resolve-ArtifactUrl $Entry.cosign_bundle $ManifestUrl
-            $verified = Test-RebuildClaim $cosign.Source $File $bundleUrl ([string]$Entry.version) $ManifestUrl
+            (Test-CosignBundle $cosign $File $bundlePath (Get-RebuiltIdentity) $true)) {
+            $verified = Test-RebuildClaim $cosign $File $bundleUrl ([string]$Entry.version) $ManifestUrl
         }
-        if (-not $verified) { Stop-Install "cosign signature check failed for $(Split-Path -Leaf $File)" }
-        $ok = $true
+        if (-not $verified) { Stop-Install "cosign signature check failed for $name" }
+        return $true
     }
-    if (-not $ok -and $RequireSignature) {
-        Stop-Install "no verifiable signature for $(Split-Path -Leaf $File) (install minisign or cosign)"
+    if ($MinisignPubkey) {
+        if (-not $minisig) { Stop-Install "a minisign key is set, but the release manifest lists no minisign signature for $name; refusing to install it" }
+        Stop-Install "a minisign key is set, but minisign is not installed; cannot check the signature of $name"
     }
-    if (-not $ok -and ($Entry.PSObject.Properties['minisig'] -or $Entry.PSObject.Properties['cosign_bundle'])) {
-        # sha256 is checked either way; the closing summary says so. The
-        # detail is for -Verbose.
-        if (-not $script:SigNoted) {
-            $script:SigNoted = $true
-            Write-Info 'release signatures were not checked: neither minisign nor cosign is installed (-RequireSignature makes that an error)'
-        }
+    if ($minisig -and $minisign) {
+        Stop-Install "no minisign key to check the signature of $name (set CUA_INSTALL_MINISIGN_PUBKEY, or install cosign)"
     }
+    if ($RequireSignature) { Stop-Install "no verifiable signature for $name (install cosign)" }
+    # The closing summary says signatures were not checked; the detail is for
+    # -Verbose.
+    if (-not $script:SigNoted) {
+        $script:SigNoted = $true
+        Write-Info 'release signatures were not checked, only sha256: cosign is not installed (-RequireSignature makes that an error)'
+    }
+    return $false
 }
 
+# Refuses a program or installer that is not signed by Cua AI, Inc.: Windows
+# must find the Authenticode signature valid (intact, from a trusted authority),
+# and the certificate must name exactly Cua as its common name and organization.
+function Assert-Authenticode([string]$File, [string]$What) {
+    try {
+        $sig = Get-AuthenticodeSignature -LiteralPath $File -ErrorAction Stop
+    } catch {
+        Stop-Install "$What Authenticode signature verification failed: $($_.Exception.Message); refusing to install it."
+    }
+    if (-not $sig -or $sig.Status -ne 'Valid') {
+        $why = if ($sig) { "$($sig.Status): $($sig.StatusMessage)" } else { 'no result' }
+        Stop-Install "$What Authenticode signature is not valid ($why); refusing to install it."
+    }
+    # One "CN=..." or "O=..." line per name, without quotes.
+    $names = @()
+    if ($sig.SignerCertificate) {
+        $names = @($sig.SignerCertificate.SubjectName.Decode(
+                [Security.Cryptography.X509Certificates.X500DistinguishedNameFlags]'UseNewLines, DoNotUseQuotes') -split '\r?\n')
+    }
+    foreach ($attribute in 'CN', 'O') {
+        $values = @($names | Where-Object { $_ -clike "$attribute=*" })
+        if ($values.Count -ne 1 -or $values[0] -cne "$attribute=$AuthenticodePublisher") {
+            Stop-Install "$What Authenticode signature signer is not $AuthenticodePublisher; refusing to install it."
+        }
+    }
+    Write-Info "verified the Authenticode signature of $(Split-Path -Leaf $File) ($AuthenticodePublisher)"
+}
+
+# Whether the CLI's programs must carry Cua's Authenticode signature, which
+# every trycua/cua release has. Staging builds may be unsigned
+# (cd-cua-sdk.yml), and a manifest on this computer lists the user's own build.
+function Test-CliAuthenticodeRequired([string]$ManifestUrl) {
+    return ($Repo -eq 'trycua/cua' -and ([Uri]$ManifestUrl).Scheme -ne 'file')
+}
+
+# Downloads an artifact and checks its sha256 and signature. Returns its Path
+# and whether a signature verified (Signed).
 function Get-Artifact($Manifest, [string]$ManifestUrl, [string]$Component, [string]$Platform, [string]$Kind, [string]$Tmp) {
     $entry = Find-Artifact $Manifest $Component $Platform $Kind
     if (-not $entry) { Stop-Install "no $Component $Kind artifact for $Platform in the release manifest" }
-    if ($entry.name -match '[\\/]' -or $entry.name.StartsWith('.')) { Stop-Install "bad artifact name in manifest: $($entry.name)" }
+    Assert-ManifestEntry $entry $Component $Kind
     $url = Resolve-ArtifactUrl $entry.url $ManifestUrl
     $dest = Join-Path $Tmp $entry.name
     if ($DryRun) {
         Write-Host "[dry-run] download $url (sha256 $($entry.sha256))"
-        return $dest
+        return @{ Path = $dest; Signed = $false }
     }
     Write-Info "downloading $($entry.name)"
     Get-Remote $url $dest $ManifestUrl
@@ -578,8 +745,7 @@ function Get-Artifact($Manifest, [string]$ManifestUrl, [string]$Component, [stri
     if ($actual -ne $entry.sha256.ToLowerInvariant()) {
         Stop-Install "checksum mismatch for $($entry.name) (the download is damaged or was changed; expected $($entry.sha256), got $actual); nothing was installed"
     }
-    Test-Signature $dest $entry $ManifestUrl
-    return $dest
+    return @{ Path = $dest; Signed = (Test-Signature $dest $entry $ManifestUrl) }
 }
 
 function Get-CliBinDir {
@@ -654,7 +820,8 @@ function Install-Cli($Manifest, [string]$ManifestUrl, [string]$Platform, [string
         }
     }
     Write-Step "Installing the command-line tools to $target"
-    $zip = Get-Artifact $Manifest $ManifestUrl 'cli' $Platform 'zip' $Tmp
+    $download = Get-Artifact $Manifest $ManifestUrl 'cli' $Platform 'zip' $Tmp
+    $zip = $download.Path
     if ($DryRun) {
         Write-Host "[dry-run] install cua.exe -> $target"
     } else {
@@ -662,6 +829,11 @@ function Install-Cli($Manifest, [string]$ManifestUrl, [string]$Platform, [string
         Expand-Archive -LiteralPath $zip -DestinationPath $out -Force
         $exe = Get-ChildItem -LiteralPath $out -Recurse -Filter 'cua.exe' | Select-Object -First 1
         if (-not $exe) { Stop-Install "no cua.exe inside $(Split-Path -Leaf $zip)" }
+        $script:CliSigned = $download.Signed
+        if (Test-CliAuthenticodeRequired $ManifestUrl) {
+            foreach ($program in @(Get-ChildItem -LiteralPath $out -Recurse -Filter '*.exe')) { Assert-Authenticode $program.FullName "cua $($program.Name)" }
+            $script:CliSigned = $true
+        }
         New-Item -ItemType Directory -Force -Path $bin | Out-Null
         Copy-Item -LiteralPath $exe.FullName -Destination $target -Force
         # QEMU VMs' network gateway, and the static cua-spacesd injected into
@@ -709,27 +881,15 @@ function Install-App($Manifest, [string]$ManifestUrl, [string]$Platform, [string
     if (-not (Find-Artifact $Manifest 'app' $Platform $kind)) {
         $kind = if ($kind -eq 'msi') { 'nsis' } else { 'msi' }
     }
-    $file = Get-Artifact $Manifest $ManifestUrl 'app' $Platform $kind $Tmp
+    $file = (Get-Artifact $Manifest $ManifestUrl 'app' $Platform $kind $Tmp).Path
     $cmd = Get-AppInstallCommand $file $kind $Mode
     if ($DryRun) {
         Write-Host "[dry-run] $($cmd.FilePath) $($cmd.ArgumentList -join ' ')"
         return
     }
-    if ($kind -eq 'nsis') {
-        try {
-            $sig = Get-AuthenticodeSignature -LiteralPath $file -ErrorAction Stop
-        } catch {
-            Stop-Install "Cua Spaces Authenticode signature verification failed: $($_.Exception.Message); refusing to run installer."
-        }
-        if ($sig.Status -ne 'Valid') {
-            Stop-Install "Cua Spaces Authenticode signature is not valid ($($sig.Status): $($sig.StatusMessage)); refusing to run installer."
-        }
-        if (-not $sig.SignerCertificate -or
-            $sig.SignerCertificate.GetNameInfo([System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false) -cne 'Cua AI, Inc.') {
-            Stop-Install 'Cua Spaces Authenticode signature signer is not Cua AI, Inc.; refusing to run installer.'
-        }
-        Write-Info "verified the Authenticode signature of $(Split-Path -Leaf $file) (Cua AI, Inc.)"
-    }
+    # Setup.exe and .msi alike, right before it runs.
+    Assert-Authenticode $file 'Cua Spaces'
+    $script:AppSigned = $true
     Write-Info "installing Cua Spaces ($kind, silent)"
     $proc = Start-Process -FilePath $cmd.FilePath -ArgumentList $cmd.ArgumentList -Wait -PassThru
     if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) { Stop-Install "Cua Spaces installer exited with $($proc.ExitCode)" }
@@ -867,6 +1027,19 @@ function Join-And([string[]]$Items) {
     return (($Items[0..($Items.Count - 2)] -join ', ') + " and $($Items[-1])")
 }
 
+# How the CLI and app downloads were checked, for the summary. Their sha256
+# always was; a signature counts only when one verified.
+function Get-CheckedNote {
+    $signed = @()
+    $unsigned = @()
+    if ($script:DidCli) { if ($script:CliSigned) { $signed += 'the command-line tools' } else { $unsigned += 'the command-line tools' } }
+    if ($script:DidApp) { if ($script:AppSigned) { $signed += 'the app' } else { $unsigned += 'the app' } }
+    if (-not ($signed.Count + $unsigned.Count)) { return '' }
+    if (-not $unsigned.Count) { return ' (signatures verified)' }
+    if (-not $signed.Count) { return ' (checksums verified, signatures not checked)' }
+    return " (checksums verified, signature verified only for $($signed -join ' and '))"
+}
+
 # The closing lines: what was installed, then what to do next, in plain words.
 function Write-CuaSummary($Sel) {
     if ($DryRun -or $Pair) { return }
@@ -876,8 +1049,7 @@ function Write-CuaSummary($Sel) {
     if ($script:DidDriver) { $did += 'Cua Driver' }
     Write-Host ''
     if ($did.Count -gt 0) {
-        $checked = if ($script:DidCli -or $script:DidApp) { ' (downloads checked)' } else { '' }
-        Write-Host "Installed $(Join-And $did)$checked."
+        Write-Host "Installed $(Join-And $did)$(Get-CheckedNote)."
     }
     if ($script:DidHost) { Write-Host 'This computer is added to your account. It shows up in Cua Spaces on your other devices.' }
     if ($script:DidApp) {
@@ -906,6 +1078,7 @@ function Invoke-CuaInstall {
     $sel = Get-CuaSelection
     Initialize-CuaTelemetry
     $script:TelStage = 'platform'
+    $savedTls = [Net.ServicePointManager]::SecurityProtocol
     try {
         Invoke-CuaInstallSteps $sel
         $script:TelStage = 'other'
@@ -916,6 +1089,7 @@ function Invoke-CuaInstall {
     } finally {
         # Stopped without an error (Ctrl+C): cancelled.
         Send-CuaInstallerStep $sel 'installer_failed' $script:TelStage 'cancelled'
+        [Net.ServicePointManager]::SecurityProtocol = $savedTls
     }
 }
 
@@ -924,7 +1098,7 @@ function Invoke-CuaInstallSteps($sel) {
         Write-Step 'Cua Spaces is not available on this platform; skipping the app'
         $sel.spaces = $false
     }
-    if ($Version -and $Version.TrimStart('v') -notmatch '^\d+\.\d+\.\d+') { Stop-Install "-Version must look like 1.2.3, not '$Version'" }
+    if ($Version -and $Version.TrimStart('v') -notmatch '^\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]+)?\z') { Stop-Install "-Version must look like 1.2.3, not '$Version'" }
     $platform = Get-CuaPlatform
     Send-CuaInstallerStep $sel 'installer_started'
     if (Test-WantsChecklist) {
@@ -932,8 +1106,7 @@ function Invoke-CuaInstallSteps($sel) {
         foreach ($k in @($picked.Keys)) { $sel[$k] = $picked[$k] }
     }
     if ($DryRun) { Write-Step 'Dry run: nothing will be changed' }
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ("cua-install-" + [Guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    $tmp = New-StagingDir
     try {
         $cua = $null
         $existing = Find-ExistingCua

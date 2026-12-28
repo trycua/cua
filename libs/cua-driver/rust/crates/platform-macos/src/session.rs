@@ -63,6 +63,9 @@ use std::time::Duration;
 /// `CGSSessionScreenIsLocked` live; locked (`true`) results are never cached.
 const SCREEN_LOCK_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// Bound on the one-shot startup pre-warm of [`UNLOCKED`].
+const SCREEN_LOCK_PREWARM_TIMEOUT: Duration = Duration::from_secs(5);
+
 const DISTRIBUTED_INVALIDATION_NOTIFICATIONS: &[&str] = &[
     "com.apple.screenIsLocked",
     "com.apple.screenIsUnlocked",
@@ -88,6 +91,7 @@ static UNLOCKED: EventCache<()> = EventCache::new();
 pub(crate) fn handle_screen_lock_invalidation() {
     UNLOCKED.invalidate();
     crate::input::skylight::invalidate_primed_key_windows();
+    crate::windows::invalidate_window_description_cache();
 }
 
 pub(crate) fn install_screen_lock_observer() -> bool {
@@ -131,6 +135,7 @@ pub(crate) fn install_screen_lock_observer() -> bool {
         fn on_session_became_active() {
             UNLOCKED.invalidate();
             crate::input::skylight::invalidate_space_cache();
+            crate::windows::invalidate_window_description_cache();
         }
 
         // SAFETY: `+[NSDistributedNotificationCenter defaultCenter]` returns an
@@ -403,6 +408,43 @@ pub(crate) fn screen_locked_fresh_bounded(timeout: Duration) -> Option<bool> {
     })
 }
 
+fn prewarm_screen_lock_cache_with(
+    has_graphic: bool,
+    install_observer: impl FnOnce() -> bool,
+    spawn: impl FnOnce(Duration),
+) -> bool {
+    if !has_graphic || !install_observer() {
+        return false;
+    }
+    spawn(SCREEN_LOCK_PREWARM_TIMEOUT);
+    true
+}
+
+/// Spawn one non-blocking bounded probe after [`install_screen_lock_observer`]
+/// succeeds so [`UNLOCKED`] is populated before the first interactive action
+/// instead of hitting a cold `CGSessionCopyCurrentDictionary` burst under load.
+/// No-op without graphic access, and concurrent callers coalesce onto the same
+/// in-flight probe via [`screen_locked_fresh_bounded`].
+pub(crate) fn prewarm_screen_lock_cache() {
+    static STARTED: Once = Once::new();
+    if STARTED.is_completed() {
+        return;
+    }
+    prewarm_screen_lock_cache_with(
+        has_graphic_access(),
+        install_screen_lock_observer,
+        |timeout| {
+            STARTED.call_once(|| {
+                let _ = std::thread::Builder::new()
+                    .name("cua-lock-prewarm".into())
+                    .spawn(move || {
+                        let _ = screen_locked_fresh_bounded(timeout);
+                    });
+            });
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +465,35 @@ mod tests {
     #[test]
     fn graphic_access_probe_does_not_abort() {
         let _ = has_graphic_access();
+    }
+
+    #[test]
+    fn prewarm_screen_lock_cache_requires_graphic_access_and_observer() {
+        assert!(!prewarm_screen_lock_cache_with(
+            false,
+            || panic!("headless must not install observer"),
+            |_| panic!("headless must not spawn probe"),
+        ));
+        assert!(!prewarm_screen_lock_cache_with(
+            true,
+            || false,
+            |_| panic!("failed observer install must not spawn probe"),
+        ));
+        let order = std::cell::RefCell::new(Vec::new());
+        let mut seen_timeout = None;
+        assert!(prewarm_screen_lock_cache_with(
+            true,
+            || {
+                order.borrow_mut().push("observer");
+                true
+            },
+            |timeout| {
+                order.borrow_mut().push("spawn");
+                seen_timeout = Some(timeout);
+            },
+        ));
+        assert_eq!(order.into_inner(), vec!["observer", "spawn"]);
+        assert_eq!(seen_timeout, Some(SCREEN_LOCK_PREWARM_TIMEOUT));
     }
 
     #[test]

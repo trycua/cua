@@ -80,6 +80,56 @@ async fn vm_follows_the_variants_annotation() {
     assert_eq!(got.reference, LINUX);
 }
 
+/// Whoever published an image wrote its annotation: a link to another
+/// registry is not followed, even when that registry has the variant.
+#[tokio::test]
+async fn variant_links_never_leave_the_registry() {
+    let image = "ghcr.io/example/app:1";
+    for host in [
+        "evil.example",
+        "ghcr.io.evil.example",
+        "ghcr.io:8443",
+        "docker.io",
+    ] {
+        let mut r = FakeRegistry::default();
+        let away = r.index(&format!("{host}/x/disk:1"), &["amd64"], true, None);
+        let link = json!({"containerdisk": format!("{host}/x/disk@{away}")}).to_string();
+        r.index(
+            image,
+            &["amd64"],
+            false,
+            Some(json!({VARIANTS_ANNOTATION: link})),
+        );
+        let e = go(&r, image, Backend::Vm, "amd64").await.unwrap_err();
+        assert!(
+            matches!(e, ImageError::UnsupportedVariant { .. }),
+            "{host}: {e:?}"
+        );
+        // The image's own sibling still serves.
+        let own = r.index("ghcr.io/example/app:1-disk", &["amd64"], true, None);
+        let got = go(&r, image, Backend::Vm, "amd64").await.unwrap();
+        assert_eq!(got.pinned_ref, format!("ghcr.io/example/app@{own}"));
+    }
+}
+
+/// Another repository on the same registry is fine, however its host is spelt.
+#[tokio::test]
+async fn variant_links_may_name_another_repository_on_the_registry() {
+    let mut r = FakeRegistry::default();
+    let disk = r.index("GHCR.io/example/disks:1", &["amd64"], true, None);
+    let link = json!({"containerdisk": format!("GHCR.io/example/disks@{disk}")}).to_string();
+    r.index(
+        "ghcr.io/example/app:1",
+        &["amd64"],
+        false,
+        Some(json!({VARIANTS_ANNOTATION: link})),
+    );
+    let got = go(&r, "ghcr.io/example/app:1", Backend::Vm, "amd64")
+        .await
+        .unwrap();
+    assert_eq!(got.digest, disk);
+}
+
 #[tokio::test]
 async fn vm_falls_back_to_the_disk_sibling_tag() {
     let (r, _, disk) = canonical(false);

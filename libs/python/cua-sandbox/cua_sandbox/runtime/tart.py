@@ -55,6 +55,9 @@ def _has_tart() -> bool:
 
 #: The ownership record in the directory of each VM this runtime creates.
 OWNER_FILE = ".cua-sandbox.json"
+#: The VM's pinned SSH host key. It is next to the record, so it lives exactly
+#: as long as the VM: a new VM of the same name gets a new pin.
+HOST_KEY_FILE = ".cua-sandbox-host-key"
 
 
 def _vm_dir(name: str) -> Path:
@@ -268,6 +271,7 @@ class TartRuntime(Runtime):
             ssh_port=22,
             ssh_username=self.ssh_username,
             ssh_password=self.ssh_password,
+            ssh_host_key_file=str(_vm_dir(name) / HOST_KEY_FILE),
             name=name,
             environment=env,
         )

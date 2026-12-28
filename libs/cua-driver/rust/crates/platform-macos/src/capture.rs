@@ -236,6 +236,17 @@ fn no_image(detail: String) -> Refusal {
 /// Capture `seen`. An image without a rectangle WindowServer confirmed after
 /// the capture is no use, so it comes with one.
 pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotRequest) -> ShotRead {
+    window_with_description(seen, off_space, request).0
+}
+
+/// Like [`window`], also returning the post-capture [`WindowDescription`]
+/// confirmed by WindowServer so `get_window_state` can reuse it for
+/// `window_facts` instead of issuing another `describe_window` IPC.
+pub(crate) fn window_with_description(
+    seen: &WindowDescription,
+    off_space: bool,
+    request: ShotRequest,
+) -> (ShotRead, Option<WindowDescription>) {
     let ShotRequest { cap, deadline, .. } = request;
     let started = Instant::now();
     let left = deadline.saturating_duration_since(started);
@@ -252,10 +263,13 @@ pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotReq
             retake: false,
             detail: Some(reason.clone()),
         };
-        return ShotRead {
-            shot: Err(no_image(reason)),
-            attempts: vec![attempt],
-        };
+        return (
+            ShotRead {
+                shot: Err(no_image(reason)),
+                attempts: vec![attempt],
+            },
+            None,
+        );
     }
     let id = seen.window_id;
     let unplaced = |image: CapturedImage| {
@@ -287,9 +301,11 @@ pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotReq
     let (taken, attempts) = route(off_space, tool::disabled(), deadline, Instant::now, ask);
     let confirmed = |now: Option<WindowDescription>| now.or_else(|| windows::describe_window(id));
     let gone = || Err(windows::gone(id));
+    let mut verified = None;
     let shot = match taken {
         Some((pixels, now)) => confirmed(now).map_or_else(gone, |now| {
-            let b = now.bounds;
+            let b = now.bounds.clone();
+            verified = Some(now);
             Ok(WindowShot {
                 pixels,
                 extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
@@ -300,7 +316,7 @@ pub(crate) fn window(seen: &WindowDescription, off_space: bool, request: ShotReq
         None if confirmed(None).is_none() => gone(),
         None => Err(failure(id, off_space, &attempts, started.elapsed())),
     };
-    ShotRead { shot, attempts }
+    (ShotRead { shot, attempts }, verified)
 }
 
 impl From<sck::Shot> for RawCapture {

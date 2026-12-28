@@ -1196,13 +1196,13 @@ Permission: `runs:run`.
 
 ### `space_runs`
 
-A run's progress and results (pass `run`: its summary, counts by state, done, and its jobs with machine, attempt, exit code, stdout, stderr), one job with its output (`run` and `job`), or the recent runs (neither; on="local" for this machine's, else your machines'). With cancel=true it cancels the run (or the job).
+A run's progress and results (pass `run`: its summary, counts by state, done, and its jobs with machine, attempt, exit code, stdout, stderr), one job with its output (`run` and `job`), or the recent runs (neither; on="local" for this machine's, else your machines'). With cancel=true it cancels the run (or the job), which needs the permission runs:cancel.
 
 Permission: `runs:read`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="space_runs--cancel"></span>`cancel` | `boolean` |  | Cancel the run or the job. |
+| <span id="space_runs--cancel"></span>`cancel` | `boolean` |  | Cancel the run or the job (permission runs:cancel). |
 | <span id="space_runs--job"></span>`job` | `integer` |  | One job of the run. |
 | <span id="space_runs--on"></span>`on` | `string` |  | Without run: local or auto (default). |
 | <span id="space_runs--run"></span>`run` | `string` |  | A run id from space_run. |
@@ -1217,9 +1217,9 @@ Tools are gated by `--permissions` (or `CUA_MCP_PERMISSIONS`), a comma-separated
 | `computer:all` | 12 permissions | `computer:screenshot` |
 | `connect:all` | `connect:status` | `connect:status` |
 | `images:all` | `images:list` | `images:list` |
-| `runs:all` | `runs:run`, `runs:read` | `runs:read` |
+| `runs:all` | `runs:run`, `runs:read`, `runs:cancel` | `runs:read` |
 | `sandbox:all` | 11 permissions | `sandbox:list`, `sandbox:get` |
 | `share:all` | `share:create`, `share:read`, `share:stop` | `share:read` |
 | `skills:all` | `skills:list`, `skills:read`, `skills:record`, `skills:delete` | `skills:list`, `skills:read` |
-| `spaces:all` | 119 permissions | 39 permissions |
+| `spaces:all` | 120 permissions | 38 permissions |
 | `teleport:all` | `teleport:browser` | none |

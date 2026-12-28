@@ -1098,6 +1098,7 @@ pub struct ThreadRead {
     #[serde(default)]
     pub limit: Option<u32>,
     /// Advance your read cursor to the last entry returned. Default false.
+    /// Over `cua mcp` it needs the permission `spaces:thread_mark_read`.
     #[serde(default)]
     pub mark_read: Option<bool>,
     /// With `after`: wait up to this many milliseconds (at most 25000) for

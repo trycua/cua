@@ -17,6 +17,15 @@ use crate::window_change_detector::{
 };
 use crate::windows::OnScreenWindows;
 use cursor_overlay::{OverlayCommand, OVERLAY};
+use std::time::Instant;
+
+/// Separate wall-clock durations for [`run_guarded_with_snapshot`] so
+/// post-action window-change detection is never folded into `deliver_ms`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct GuardedTimings {
+    pub(super) deliver_ms: u64,
+    pub(super) watch_detect_ms: u64,
+}
 
 /// Runs one blocking input off the async runtime. An error, a panicked worker
 /// included, becomes its refusal.
@@ -49,6 +58,7 @@ pub(super) async fn run_guarded<T: Send + 'static>(
             (result, changes_since(before).await)
         }
         Err(error) => {
+            crate::windows::invalidate_window_description_cache();
             apps::invalidate_frontmost_pid_cache();
             let error = anyhow::anyhow!("task error: {error}");
             (Err(error), Changes::no_change())
@@ -56,21 +66,53 @@ pub(super) async fn run_guarded<T: Send + 'static>(
     }
 }
 
-/// [`run_guarded`] with a snapshot captured before.
+/// [`run_guarded`] with a snapshot captured before, evaluating `on_screen`
+/// lazily inside the key-focus guard and returning separate delivery and
+/// window-change-detection timings.
 pub(super) async fn run_guarded_with_snapshot<T: Send + 'static>(
     suppressed_pid: Option<i32>,
     prior_front: Option<i32>,
     origin: &'static str,
     snapshot: WindowChangeSnapshot,
-    stack: Option<WindowStack>,
+    mut on_screen: OnScreenWindows,
     action: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
-) -> (anyhow::Result<T>, Changes) {
-    let turn =
-        spawn_blocking(move || hold_focus(suppressed_pid, prior_front, origin, stack, action));
+) -> (anyhow::Result<T>, Changes, GuardedTimings) {
+    let deliver_started = Instant::now();
+    let turn = spawn_blocking(move || {
+        let guard = suppressed_pid
+            .map(|pid| {
+                KEY_FOCUS.guard_lazy(pid, prior_front, origin, || {
+                    stacked(on_screen.get_or_capture())
+                })
+            })
+            .unwrap_or_default();
+        let result = Dispatch::current().check().and_then(|()| action());
+        guard.finish();
+        result
+    });
     let result = turn
         .await
         .unwrap_or_else(|error| Err(anyhow::anyhow!("task error: {error}")));
-    (result, changes_since(snapshot).await)
+    let deliver_ms = deliver_started
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    crate::windows::invalidate_window_description_cache();
+    let detect_started = Instant::now();
+    let changes = changes_since(snapshot).await;
+    let watch_detect_ms = detect_started
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    apps::invalidate_frontmost_pid_cache();
+    (
+        result,
+        changes,
+        GuardedTimings {
+            deliver_ms,
+            watch_detect_ms,
+        },
+    )
 }
 
 /// The blocking part of [`run_guarded`], for a caller that is off the runtime already. The result
@@ -108,6 +150,7 @@ pub(super) fn hold_focus<T>(
 /// What changed since `before`. The action can have moved the front, so a front read earlier no
 /// longer counts; the detector reads it anew.
 pub(super) async fn changes_since(before: WindowChangeSnapshot) -> Changes {
+    crate::windows::invalidate_window_description_cache();
     apps::invalidate_frontmost_pid_cache();
     before.detect_async().await
 }
@@ -284,5 +327,39 @@ mod tests {
             .await;
         assert!(result.unwrap_err().to_string().contains("task error"));
         assert!(!changes.needs_restore());
+    }
+
+    #[tokio::test]
+    async fn run_guarded_with_snapshot_splits_deliver_and_watch_detect_timings() {
+        let mut windows = crate::windows::OnScreenWindows::default();
+        let snapshot = cua_driver_core::desktop_state::DesktopMode::Foreground
+            .scope(async {
+                crate::window_change_detector::WindowChangeDetector::snapshot_with_windows(
+                    None,
+                    &mut windows,
+                )
+            })
+            .await;
+        let (result, _changes, timings) = cua_driver_core::desktop_state::DesktopMode::Foreground
+            .scope(async {
+                super::run_guarded_with_snapshot(
+                    None,
+                    None,
+                    "test.press_key",
+                    snapshot,
+                    windows,
+                    || {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        Ok(9usize)
+                    },
+                )
+                .await
+            })
+            .await;
+        assert_eq!(result.expect("guarded action ok"), 9);
+        assert!(
+            timings.deliver_ms >= 20,
+            "expected deliver_ms >= 20, got {timings:?}"
+        );
     }
 }

@@ -142,6 +142,23 @@ def create_overlay(backing: Path, overlay: Path) -> Path:
     return overlay
 
 
+def check_overlay(overlay: Path) -> None:
+    """Refuse an overlay that is not a sound qcow2 in cua's image storage."""
+    disk = admit_boot_disk(overlay)
+    if disk.format != QCOW2:
+        raise RuntimeError(f"The build left no qcow2 disk at {overlay}")
+    try:
+        subprocess.run(
+            [_qemu_img(), "check", "-q", "-f", QCOW2, str(disk.path)],
+            check=True,
+            capture_output=True,
+        )
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 3:  # 3: leaked clusters, which only waste space
+            detail = (exc.stderr or b"").decode(errors="replace").strip()
+            raise RuntimeError(f"The built disk {overlay} is damaged: {detail}") from exc
+
+
 def commit_overlay(overlay: Path) -> None:
     """Commit an overlay's changes into its backing file (flattens one level)."""
     disk = admit_boot_disk(overlay)

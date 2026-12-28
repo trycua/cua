@@ -1282,6 +1282,7 @@ static MANAGED_SPACES: EventCache<ManagedSpaces> = EventCache::new();
 pub(crate) fn invalidate_space_cache() {
     MANAGED_SPACES.invalidate();
     invalidate_primed_key_windows();
+    crate::windows::invalidate_window_description_cache();
 }
 
 pub(crate) fn ensure_active_space_observer() -> bool {
@@ -1548,6 +1549,15 @@ impl SpaceQuery {
 
     pub(crate) fn current_space_id(&self) -> Option<u64> {
         self.current_space_id
+    }
+
+    /// True when every managed display has exactly one Space and it matches
+    /// that display's active Space, read strictly from the observer-fenced
+    /// cache with zero IPC (`false` when cold or expired).
+    pub(crate) fn cached_all_displays_single_space() -> bool {
+        MANAGED_SPACES
+            .peek(MANAGED_SPACE_CACHE_TTL)
+            .is_some_and(|(_, managed)| managed.all_displays_single_space)
     }
 
     /// True when every managed display has exactly one Space and it matches
@@ -4128,8 +4138,13 @@ mod press_key_ipc_tests {
 
     #[test]
     fn workspace_space_and_screen_lock_invalidation_clear_primed_key_windows() {
+        let _guard = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let before = thread_primed_invalidations_for_test();
-        crate::apps::handle_workspace_invalidation_notification();
+        crate::apps::handle_workspace_invalidation_notification(
+            "NSWorkspaceDidHideApplicationNotification",
+        );
         assert_eq!(thread_primed_invalidations_for_test(), before + 1);
 
         let before = thread_primed_invalidations_for_test();

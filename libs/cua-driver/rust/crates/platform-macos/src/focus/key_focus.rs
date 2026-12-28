@@ -506,6 +506,39 @@ impl KeyFocus {
         self.guard_with_front(target, prior, prior.map(Some), origin, stack)
     }
 
+    /// Like [`Self::guard`], evaluating `stack` lazily only when `target` is
+    /// behind a different frontmost app and no active watch already covers it.
+    pub fn guard_lazy(
+        self,
+        target: i32,
+        prior: Option<i32>,
+        origin: &'static str,
+        stack: impl FnOnce() -> WindowStack,
+    ) -> FocusGuard {
+        self.guard_with_front_lazy(target, prior, prior.map(Some), origin, stack)
+    }
+
+    /// Like [`Self::guard_with_front`], obtaining the window stack lazily via
+    /// `stack` only when needed.
+    pub fn guard_with_front_lazy(
+        self,
+        target: i32,
+        restore_to: Option<i32>,
+        known_front: Option<Option<i32>>,
+        origin: &'static str,
+        stack: impl FnOnce() -> WindowStack,
+    ) -> FocusGuard {
+        if DesktopMode::foreground() || restore_to == Some(target) {
+            return FocusGuard::default();
+        }
+        let undo = UndoWatch::arm_on(|| self.desktop());
+        FocusGuard {
+            lease: restore_to
+                .and_then(|prior| self.suppress(Some(target), None, prior, origin, undo)),
+            _key_focus: self.protect_with_front_lazy(target, known_front, stack),
+        }
+    }
+
     /// Like [`Self::guard`], distinguishing the `restore_to` pid passed to
     /// activation suppression from the caller's live `known_front` observation
     /// passed to [`Self::protect_with_front`] (`None` reads live frontmost).

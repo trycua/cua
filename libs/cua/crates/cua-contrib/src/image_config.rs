@@ -114,7 +114,7 @@ impl ImageConfigSource for RegistryConfigSource {
         creds: Option<&RegistryCredentials>,
     ) -> Result<ImageConfig> {
         let client = match creds {
-            Some(c) => cua_image::RegistryClient::with_credentials(c.clone()),
+            Some(c) => cua_image::RegistryClient::with_credentials(c, &image.pinned_ref),
             None => cua_image::RegistryClient::default(),
         };
         let reg = |e: cua_image::ImageError| {

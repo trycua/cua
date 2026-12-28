@@ -79,8 +79,8 @@ pub struct ServerConfig {
     pub downloads_dir: Option<PathBuf>,
     /// Home directory app-session imports land in (default `$HOME`).
     pub teleport_home: Option<PathBuf>,
-    /// Where import ledgers live (default `/run/cua/teleport-ledger` when
-    /// `/run/cua` is writable, else `<data_dir>/teleport/ledger`).
+    /// Where import ledgers, and the files imports replaced, live (default
+    /// `<data_dir>/teleport/ledger`).
     pub teleport_ledger_dir: Option<PathBuf>,
     /// Force the polling filesystem watcher (for filesystems without inotify
     /// / FSEvents support, e.g. some gVisor and network mounts).

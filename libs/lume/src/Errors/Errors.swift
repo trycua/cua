@@ -14,6 +14,10 @@ enum HomeError: Error, LocalizedError {
     case cannotCreateDirectory(String)
     case cannotGetVMsDirectory
     case vmDirectoryNotFound(String)
+    case invalidVMName(String)
+    case notADirectory(path: String)
+    case directoryChanged(path: String)
+    case unsupportedVMFile(path: String)
     
     var errorDescription: String? {
         switch self {
@@ -43,6 +47,16 @@ enum HomeError: Error, LocalizedError {
             return "Cannot determine the VMs directory."
         case .vmDirectoryNotFound(let path):
             return "VM directory not found: \(path)"
+        case .invalidVMName(let name):
+            return "Invalid VM name: \(name.debugDescription). A name cannot be empty, '.' or '..', "
+                + "contain '/' or control characters, or be longer than 200 bytes."
+        case .notADirectory(let path):
+            return "Not a VM directory: \(path) is a symbolic link or a file. "
+                + "Lume only uses real directories inside the storage location."
+        case .directoryChanged(let path):
+            return "The VM directory at \(path) was changed by another process; nothing was replaced."
+        case .unsupportedVMFile(let path):
+            return "Cannot copy \(path): a VM can only be copied when its files are regular files."
         }
     }
 }
@@ -60,6 +74,8 @@ enum PullError: Error, LocalizedError {
     case reassemblySetupFailed(path: String, underlyingError: Error)
     case missingUncompressedSizeAnnotation
     case invalidMediaType
+    case invalidDigest(String)
+    case invalidRepositoryName(String)
     
     var errorDescription: String? {
         switch self {
@@ -90,6 +106,10 @@ enum PullError: Error, LocalizedError {
             return "Could not find the required uncompressed disk size annotation in the image config.json."
         case .invalidMediaType:
             return "Invalid media type"
+        case .invalidDigest(let digest):
+            return "The registry returned an invalid digest: \(digest.debugDescription)"
+        case .invalidRepositoryName(let name):
+            return "Invalid image repository name: \(name.debugDescription)"
         }
     }
 }

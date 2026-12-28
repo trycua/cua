@@ -284,17 +284,57 @@ final class RegistryRequestCredentialTests {
         #expect(network.hostsWithCredentials == ["ghcr.io"])
     }
 
+    @Test("a forced pull that fails keeps the VM it would have replaced")
+    func failedForcedPullKeepsVM() async throws {
+        let storage = directory.appendingPathComponent("storage")
+        let vm = VMDirectory(Path(storage.appendingPathComponent("vm").path))
+        try FileManager.default.createDirectory(at: vm.dir.url, withIntermediateDirectories: true)
+        try Data("precious".utf8).write(to: vm.diskPath.url)
+        network.set("GET ghcr.io/token", tokenReply)
+        network.set("GET ghcr.io/v2/org/img/manifests/latest", FakeReply(status: 500))
+
+        await #expect(throws: PullError.self) {
+            _ = try await client("ghcr.io").pull(
+                image: "img:latest", name: "vm", locationName: storage.path, force: true)
+        }
+        await #expect(throws: VMError.self) {
+            _ = try await client("ghcr.io").pull(
+                image: "img:latest", name: "vm", locationName: storage.path, force: false)
+        }
+        #expect(try String(contentsOf: vm.diskPath.url, encoding: .utf8) == "precious")
+    }
+
+    @Test("a digest that would leave the image cache is refused",
+          arguments: ["../../../../victim", "sha256:../../../victim", "sha256:abc"])
+    func traversalDigest(digest: String) async throws {
+        let valid = "sha256:" + String(repeating: "a", count: 64)
+        let layer = #"{"mediaType":"x","size":1,"digest":"\#(digest)"}"#
+        let manifest = { (layers: String) in
+            Data(#"{"schemaVersion":2,"mediaType":"m","layers":[\#(layers)]}"#.utf8)
+        }
+        for (header, body) in [(digest, manifest("")), (valid, manifest(layer))] {
+            network.set(
+                "GET ghcr.io/v2/org/img/manifests/latest",
+                FakeReply(headers: ["Docker-Content-Digest": header], body: body))
+            await #expect(throws: PullError.self) {
+                _ = try await client("ghcr.io").fetchManifest(
+                    repository: "org/img", tag: "latest", token: "t")
+            }
+        }
+    }
+
     @Test("a manifest request carries the registry token, also over a same-origin redirect")
     func manifestSameOriginRedirect() async throws {
+        let manifestDigest = "sha256:" + String(repeating: "a", count: 64)
         network.set(
             "GET ghcr.io/v2/org/img/manifests/latest",
             FakeReply(status: 307, headers: ["Location": "/v2/org/img/manifests/moved"]))
         network.set(
             "GET ghcr.io/v2/org/img/manifests/moved",
-            FakeReply(headers: ["Docker-Content-Digest": "sha256:m"], body: emptyManifest))
+            FakeReply(headers: ["Docker-Content-Digest": manifestDigest], body: emptyManifest))
         let (_, digest) = try await client("ghcr.io").fetchManifest(
             repository: "org/img", tag: "latest", token: "registry-token")
-        #expect(digest == "sha256:m")
+        #expect(digest == manifestDigest)
         #expect(
             try authorization("GET ghcr.io/v2/org/img/manifests/latest") == "Bearer registry-token")
         #expect(

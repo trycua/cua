@@ -593,13 +593,20 @@ final class LumeController {
                 return
             }
 
-            // Update MAC address in the cloned VM to ensure uniqueness
-            let clonedVM = try get(name: normalizedNewName, storage: destLocation)
-            try clonedVM.setMacAddress(VZMACAddress.randomLocallyAdministered().string)
+            let cloned = try VMStorage.identity(of: destinationVmDir)
+            do {
+                // Update MAC address in the cloned VM to ensure uniqueness
+                let clonedVM = try get(name: normalizedNewName, storage: destLocation)
+                try clonedVM.setMacAddress(VZMACAddress.randomLocallyAdministered().string)
 
-            // Update MAC Identifier in the cloned VM to ensure uniqueness
-            try clonedVM.setMachineIdentifier(
-                DarwinVirtualizationService.generateMachineIdentifier())
+                // Update MAC Identifier in the cloned VM to ensure uniqueness
+                try clonedVM.setMachineIdentifier(
+                    DarwinVirtualizationService.generateMachineIdentifier())
+            } catch {
+                // A clone that kept its source's identity must not stay behind.
+                if let cloned { try? VMStorage.remove(destinationVmDir, ifStill: cloned) }
+                throw error
+            }
 
             Logger.info(
                 "VM cloned successfully",
@@ -732,13 +739,9 @@ final class LumeController {
         // Create target VM directory early with provisioning marker
         // so VM appears in list immediately with "provisioning" status
         let vmDir = try home.getVMDirectory(name, storage: storage)
+        let created = try createVMDirectory(vmDir, name: name)
 
         do {
-            try FileManager.default.createDirectory(
-                atPath: vmDir.dir.path,
-                withIntermediateDirectories: true
-            )
-
             // Create minimal config so VM shows up in list
             let config = try VMConfig(
                 os: os,
@@ -755,7 +758,7 @@ final class LumeController {
             Logger.info("Provisioning marker created", metadata: ["name": name])
         } catch {
             // Clean up if we fail to set up provisioning marker
-            try? vmDir.delete()
+            try? created.remove()
             Logger.error("Failed to create VM", metadata: ["error": error.localizedDescription])
             throw error
         }
@@ -783,7 +786,7 @@ final class LumeController {
                 debugDir: debugDir,
                 noDisplay: noDisplay,
                 vncPort: vncPort,
-                vmDir: vmDir,
+                created: created,
                 networkMode: networkMode
             )
 
@@ -802,7 +805,7 @@ final class LumeController {
         } catch {
             // Clean up the pre-created directory on failure. If deletion fails, keep the
             // provisioning marker intact so the leftover VM remains discoverable.
-            cleanupFailedCreateVMDirectory(vmDir, context: "creation")
+            cleanupFailedCreateVMDirectory(created, context: "creation")
             Logger.error("Failed to create VM", metadata: ["error": error.localizedDescription])
             TelemetryClient.shared.recordProvisioningCompleted(
                 transport: .cli,
@@ -859,13 +862,9 @@ final class LumeController {
         // Create VM directory and provisioning marker BEFORE spawning background task
         // so VM appears in list immediately with "provisioning" status
         let vmDir = try home.getVMDirectory(name, storage: storage)
+        let created = try createVMDirectory(vmDir, name: name)
 
         do {
-            try FileManager.default.createDirectory(
-                atPath: vmDir.dir.path,
-                withIntermediateDirectories: true
-            )
-
             // Create minimal config so VM shows up in list
             let config = try VMConfig(
                 os: os,
@@ -882,7 +881,7 @@ final class LumeController {
             Logger.info("Provisioning marker created", metadata: ["name": name])
         } catch {
             // Clean up if we fail to set up provisioning marker
-            try? vmDir.delete()
+            try? created.remove()
             Logger.error("Failed to create VM", metadata: ["error": error.localizedDescription])
             throw error
         }
@@ -914,7 +913,7 @@ final class LumeController {
                     ipsw: ipsw,
                     storage: storage,
                     unattendedConfig: unattendedConfig,
-                    vmDir: vmDir,
+                    created: created,
                     networkMode: networkMode
                 )
 
@@ -933,7 +932,7 @@ final class LumeController {
             } catch {
                 // Clean up the pre-created directory on failure. If deletion fails, keep the
                 // provisioning marker intact so the leftover VM remains discoverable.
-                controller.cleanupFailedCreateVMDirectory(vmDir, context: "async creation")
+                controller.cleanupFailedCreateVMDirectory(created, context: "async creation")
                 Logger.error("Async VM creation failed",
                             metadata: ["name": name, "error": error.localizedDescription])
                 TelemetryClient.shared.recordProvisioningCompleted(
@@ -948,18 +947,29 @@ final class LumeController {
         }
     }
 
-    private func cleanupFailedCreateVMDirectory(_ vmDir: VMDirectory, context: String) {
+    /// Creates the directory of a new VM. Of two creations of one name, the
+    /// second fails here and leaves the first one's directory alone.
+    @MainActor
+    private func createVMDirectory(_ vmDir: VMDirectory, name: String) throws -> CreatedVMDirectory {
         do {
-            if vmDir.exists() {
-                try vmDir.delete()
-            }
+            return try CreatedVMDirectory(creating: vmDir)
+        } catch HomeError.directoryAlreadyExists {
+            throw VMError.alreadyExists(name)
+        }
+    }
+
+    @MainActor
+    private func cleanupFailedCreateVMDirectory(_ created: CreatedVMDirectory, context: String) {
+        do {
+            try created.remove()
         } catch let cleanupError {
             Logger.error("Failed to clean up VM directory after \(context) failure",
                        metadata: ["error": cleanupError.localizedDescription])
         }
     }
 
-    /// Internal create method that skips validation (used by createAsync)
+    /// Internal create method that skips validation. The caller removes
+    /// `created` when this throws.
     @MainActor
     private func createInternal(
         name: String,
@@ -975,7 +985,7 @@ final class LumeController {
         debugDir: String? = nil,
         noDisplay: Bool = true,
         vncPort: Int = 0,
-        vmDir: VMDirectory? = nil,
+        created: CreatedVMDirectory,
         networkMode: NetworkMode = .nat
     ) async throws {
         Logger.info(
@@ -1007,14 +1017,8 @@ final class LumeController {
                 display: display
             )
 
-            // If vmDir was pre-created (async flow), we need to handle finalization differently
-            if let existingVmDir = vmDir {
-                // Delete the pre-created directory (with just config and marker)
-                // and let finalize create it fresh with all the VM files
-                try existingVmDir.delete()
-            }
-
-            try vm.finalize(to: name, home: home, storage: storage)
+            // Replaces the pre-created directory (just the config and the marker)
+            try vm.finalize(to: created)
         } catch {
             // Clean up the temporary VM directory on setup/finalize failure
             Logger.info("Cleaning up temporary VM directory after failed creation",
@@ -1045,28 +1049,14 @@ final class LumeController {
 
             // Run the unattended installer
             let installer = UnattendedInstaller()
-            do {
-                try await installer.install(
-                    vm: finalVM,
-                    config: config,
-                    vncPort: vncPort,
-                    noDisplay: noDisplay,
-                    debug: debug,
-                    debugDir: debugDir
-                )
-            } catch {
-                // Clean up the finalized VM directory on unattended setup failure
-                Logger.info("Cleaning up VM after failed unattended setup",
-                           metadata: ["name": name])
-                do {
-                    let vmDirToDelete = try home.getVMDirectory(name, storage: storage)
-                    try vmDirToDelete.delete()
-                } catch let cleanupError {
-                    Logger.error("Failed to clean up VM after unattended setup failure",
-                               metadata: ["error": cleanupError.localizedDescription])
-                }
-                throw error
-            }
+            try await installer.install(
+                vm: finalVM,
+                config: config,
+                vncPort: vncPort,
+                noDisplay: noDisplay,
+                debug: debug,
+                debugDir: debugDir
+            )
 
             Logger.info("Offline unattended setup completed", metadata: ["name": name])
         }
@@ -1342,7 +1332,7 @@ final class LumeController {
     public func renameVM(name: String, newName: String, storage: String? = nil) throws {
         let from = normalizeVMName(name: name)
         let to = normalizeVMName(name: newName)
-        guard !to.isEmpty, !to.contains("/"), to != ".", to != "..", !to.hasPrefix(".") else {
+        guard !to.hasPrefix("."), (try? VMStorage.validateName(to)) != nil else {
             throw ValidationError("Invalid VM name: \(newName)")
         }
         let location = try validateVMExists(from, storage: storage)
@@ -1360,7 +1350,7 @@ final class LumeController {
             throw VMError.internalError(
                 "VM '\(from)' runs in another process; stop it before renaming it")
         }
-        try FileManager.default.moveItem(at: source.dir.url, to: destination.dir.url)
+        try VMStorage.install(source.dir.url, at: destination)
         if let vm = hosted {
             vm.relocate(to: destination)
             SharedVM.shared.removeVM(name: from)
@@ -1392,6 +1382,7 @@ final class LumeController {
         organization: String = "trycua",
         vncPort: Int = 0,
         vncPassword: String? = nil,
+        vncListen: VNCListen = .loopback,
         recoveryMode: Bool = false,
         storage: String? = nil,
         diskPath: Path? = nil,
@@ -1413,7 +1404,8 @@ final class LumeController {
             policy: vncPolicy,
             displayMode: effectiveDisplayMode,
             vncPort: vncPort,
-            vncPassword: vncPassword
+            vncPassword: vncPassword,
+            vncListen: vncListen
         ) {
             throw VMError.vncDisabledConflict(option)
         }
@@ -1565,6 +1557,7 @@ final class LumeController {
                 mount: mount,
                 vncPort: vncPort,
                 vncPassword: vncPassword,
+                vncListen: vncListen,
                 recoveryMode: recoveryMode,
                 usbMassStoragePaths: usbMassStoragePaths,
                 additionalDiskPaths: additionalDiskPaths,
@@ -1627,7 +1620,8 @@ final class LumeController {
             let tag = String(components[1])
 
             // Set default VM name if not provided
-            let vmName = name ?? "\(imageName)_\(tag)"
+            let vmName =
+                name ?? "\(imageName.replacingOccurrences(of: "/", with: "_"))_\(tag)"
 
             Logger.info("Pulling \(image)")
             Logger.debug(
@@ -1649,17 +1643,18 @@ final class LumeController {
                 force: force
             )
 
-            let targetDir = try? pullTargetDirectory(name: vmName, storage: storage)
-            try await Self.removingNewVMDirectoryOnCancel(targetDir) {
+            let targetDir = try pullTargetDirectory(name: vmName, storage: storage)
+            try await Self.removingNewVMDirectoryOnCancel(targetDir) { pulled in
                 let imageRegistry = try RegistryFactory.createRegistry(
                     registry: registry, organization: organization,
                     username: username, password: password)
-                let _ = try await imageRegistry.pull(
+                let pulledDir = try await imageRegistry.pull(
                     image: image,
                     name: vmName,
                     locationName: storage,
                     force: force,
                     progressHandler: progressHandler)
+                try pulled(pulledDir)
 
                 Logger.debug(
                     "Setting new VM mac address",
@@ -2036,6 +2031,9 @@ final class LumeController {
             return foundVM.locationName
         }
 
+        // A name that cannot be a VM, or a symbolic link in its place, says so.
+        _ = try home.getVMDirectory(name)
+
         // VM not found in any location
         throw VMError.notFound(name)
     }
@@ -2121,24 +2119,30 @@ final class LumeController {
     }
 
     /// Runs a pull and, if the task is cancelled, removes the VM directory the
-    /// pull created. A directory that existed before the pull is never removed.
-    /// A cancel that arrives after the pull finished still removes what it made,
-    /// so a cancelled pull never leaves a VM behind.
+    /// pull created. `body` reports that directory once it is in place, so one
+    /// that existed before the pull, or that something else created meanwhile,
+    /// is never removed. A cancel that arrives after the pull finished still
+    /// removes what it made, so a cancelled pull never leaves a VM behind.
     @MainActor
     static func removingNewVMDirectoryOnCancel(
-        _ vmDir: VMDirectory?,
-        _ body: @MainActor () async throws -> Void
+        _ vmDir: VMDirectory,
+        _ body: @MainActor (_ pulled: @MainActor (VMDirectory) throws -> Void) async throws -> Void
     ) async throws {
-        let existedBefore = vmDir.map { FileManager.default.fileExists(atPath: $0.dir.path) } ?? true
+        let existedBefore = try VMStorage.identity(of: vmDir) != nil
+        var pulled: (directory: VMDirectory, identity: DirectoryIdentity)?
         func removeIfNew() {
-            guard !existedBefore, let vmDir,
-                FileManager.default.fileExists(atPath: vmDir.dir.path)
-            else { return }
-            Logger.info("Removing the VM directory of a cancelled pull", metadata: ["path": vmDir.dir.path])
-            try? FileManager.default.removeItem(atPath: vmDir.dir.path)
+            guard !existedBefore, let pulled else { return }
+            Logger.info(
+                "Removing the VM directory of a cancelled pull",
+                metadata: ["path": pulled.directory.dir.path])
+            try? VMStorage.remove(pulled.directory, ifStill: pulled.identity)
         }
         do {
-            try await body()
+            try await body { directory in
+                if let identity = try VMStorage.identity(of: directory) {
+                    pulled = (directory, identity)
+                }
+            }
         } catch {
             if Task.isCancelled || error is CancellationError {
                 removeIfNew()
@@ -2196,8 +2200,10 @@ final class LumeController {
             vmDir = try home.getVMDirectory(name, storage: storage)
         }
 
-        if vmDir.exists() && !force {
-            throw VMError.alreadyExists(name)
+        if vmDir.exists() {
+            guard force else { throw VMError.alreadyExists(name) }
+            // Refused before the download; the replacement checks it again.
+            try vmDir.requireUnused()
         }
     }
 

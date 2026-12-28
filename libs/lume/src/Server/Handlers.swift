@@ -559,6 +559,7 @@ extension Server {
 
             let networkMode = try request.parseNetworkMode()
             let vncPolicy = try request.validatedVNCPolicy(noDisplayDefault: false)
+            let vncListen = try request.parsedVNCListen()
             let noDisplay = request.noDisplay ?? false
             let hostDevices = try request.validatedHostDevices()
             let guestTimePort = try request.validatedTimeVsockPort()
@@ -594,6 +595,7 @@ extension Server {
                 networkMode: networkMode,
                 clipboard: request.clipboard ?? false,
                 vncPolicy: vncPolicy,
+                vncListen: vncListen,
                 forwards: request.forwards ?? [],
                 hostDevices: hostDevices,
                 guestTimePort: guestTimePort
@@ -1064,6 +1066,7 @@ extension Server {
         networkMode: NetworkMode? = nil,
         clipboard: Bool = false,
         vncPolicy: VNCPolicy = .enabled,
+        vncListen: VNCListen = .loopback,
         forwards: [UInt16] = [],
         hostDevices: HostDeviceOptions = .all,
         guestTimePort: UInt32? = nil
@@ -1095,6 +1098,7 @@ extension Server {
                     name: name,
                     noDisplay: noDisplay,
                     sharedDirectories: sharedDirectories,
+                    vncListen: vncListen,
                     recoveryMode: recoveryMode,
                     storage: storage,
                     diskPath: diskPath,

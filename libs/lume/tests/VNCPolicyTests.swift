@@ -313,6 +313,34 @@ func disabledRunClearsMarkerOnStartFailure() async throws {
 }
 
 @MainActor
+@Test("a run asks for a loopback VNC server unless told otherwise", arguments: [nil, VNCListen.all])
+func runForwardsVNCListen(requested: VNCListen?) async throws {
+  let (root, context) = try makeVMTestDirectory()
+  defer { try? FileManager.default.removeItem(at: root) }
+
+  let service = MockVMVirtualizationService()
+  let vnc = MockVNCService(vmDirectory: context.dir)
+  let presenter = RecordingPresenter()
+  presenter.showError = VNCPolicyTestError.presenterFailed
+  let vm = MockVM(
+    vmDirContext: context,
+    virtualizationServiceFactory: { _ in service },
+    vncServiceFactory: { _ in vnc },
+    displayPresenterFactory: { _, _ in presenter }
+  )
+
+  await #expect(throws: VNCPolicyTestError.self) {
+    if let requested {
+      try await vm.run(
+        displayMode: .none, sharedDirectories: [], mount: nil, vncListen: requested)
+    } else {
+      try await vm.run(displayMode: .none, sharedDirectories: [], mount: nil)
+    }
+  }
+  #expect(vnc.requestedListen == requested ?? .loopback)
+}
+
+@MainActor
 @Test("VM.run refuses a VNC-disabled run that needs a VNC server")
 func vmRunRefusesConflictingVNCPolicy() async throws {
   let (root, context) = try makeVMTestDirectory()

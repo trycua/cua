@@ -821,10 +821,10 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             return vmDir
         }
 
-        // If force is set and directory exists, remove it before re-downloading
-        if force && vmDir.exists() {
-            Logger.info("Force flag set, removing existing VM directory")
-            try FileManager.default.removeItem(at: vmDir.dir.url)
+        if vmDir.exists() {
+            // With force, the existing VM stays until the new one is complete.
+            guard force else { throw VMError.alreadyExists(vmName) }
+            try vmDir.requireUnused()
         }
 
         // Optimize network early in the process
@@ -838,6 +838,8 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
 
         let imageName = String(components.first!)
         let imageTag = String(tag)
+        try OCIReference.validateRepository("\(self.organization)/\(imageName)")
+        try OCIReference.validateTag(imageTag)
 
         Logger.debug(
             "Pulling image",
@@ -1142,15 +1144,10 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
             }
         }
 
-        // Only move to final location once everything is complete
-        if FileManager.default.fileExists(atPath: vmDir.dir.path) {
-            try FileManager.default.removeItem(at: URL(fileURLWithPath: vmDir.dir.path))
-        }
-
-        // Ensure parent directory exists
-        try FileManager.default.createDirectory(
-            at: URL(fileURLWithPath: vmDir.dir.path).deletingLastPathComponent(),
-            withIntermediateDirectories: true)
+        // Write manifest digest to mark this as a complete cached image
+        try manifestDigest.write(
+            to: tempVMDir.appendingPathComponent(".manifest-digest"),
+            atomically: true, encoding: .utf8)
 
         // Log the final destination
         Logger.debug(
@@ -1160,18 +1157,15 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
                 "location": locationName ?? "home",
             ])
 
-        // Move files to final location
-        try FileManager.default.moveItem(at: tempVMDir, to: URL(fileURLWithPath: vmDir.dir.path))
+        // Only move to final location once everything is complete
+        try Task.checkCancellation()
+        try vmDir.install(tempVMDir, replacing: force)
 
         // If caching is disabled, clean up the cache entry
         if !cachingEnabled {
             Logger.debug("Caching disabled - cleaning up temporary cache entry")
             try? cleanupCacheEntry(manifestId: manifestId)
         }
-
-        // Write manifest digest to mark this as a complete cached image
-        let digestFilePath = URL(fileURLWithPath: vmDir.dir.path).appendingPathComponent(".manifest-digest")
-        try manifestDigest.write(to: digestFilePath, atomically: true, encoding: .utf8)
 
         Logger.debug("Download complete: Files extracted to \(vmDir.dir.path)")
         Logger.debug(
@@ -2174,6 +2168,11 @@ class ImageContainerRegistry: ImageRegistry, @unchecked Sendable {
         }
 
         let manifest = try JSONDecoder().decode(Manifest.self, from: data)
+        // Digests become file names in the image cache.
+        try OCIReference.validateDigest(digest)
+        for layer in manifest.layers + (manifest.config.map { [$0] } ?? []) {
+            try OCIReference.validateDigest(layer.digest)
+        }
         return (manifest, digest)
     }
 

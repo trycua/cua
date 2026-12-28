@@ -68,6 +68,12 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
             vmDir = try home.getVMDirectory(vmName, storage: locationName)
         }
 
+        if vmDir.exists() {
+            // With force, the existing VM stays until the new one is complete.
+            guard force else { throw VMError.alreadyExists(vmName) }
+            try vmDir.requireUnused()
+        }
+
         // Get signed download URL from Richmond API
         Logger.info("Getting download URL from API")
         let downloadInfo = try await getDownloadURL(imageName: imageName, tag: imageTag)
@@ -102,12 +108,14 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
             Logger.info("Checksum verified")
         }
 
-        // Ensure VM directory exists
-        try FileManager.default.createDirectory(at: vmDir.dir.url, withIntermediateDirectories: true)
-
-        // Extract the archive to VM directory
-        Logger.info("Extracting image to VM directory")
-        try await extractArchive(archivePath, to: vmDir.dir.url)
+        // Extract next to the VM directory, and move it into place when complete
+        Logger.info("Extracting image")
+        let staging = try VMStorage.createStaging(for: vmDir)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try await extractArchive(archivePath, to: staging)
+        try Self.requireOrdinaryFiles(in: staging)
+        try Task.checkCancellation()
+        try vmDir.install(staging, replacing: force)
 
         Logger.info("Pull complete", metadata: ["vm_path": vmDir.dir.path])
 
@@ -565,6 +573,20 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         }
     }
 
+    /// Refuses an image that holds a symbolic link, a device or any other
+    /// special file: Lume would open whatever a link names on this host.
+    static func requireOrdinaryFiles(in directory: URL) throws {
+        guard
+            let paths = FileManager.default.enumerator(atPath: directory.path)
+        else { throw GCSRegistryError.extractionFailed(directory.path) }
+        while let path = paths.nextObject() as? String {
+            let type = paths.fileAttributes?[.type] as? FileAttributeType
+            guard type == .typeRegular || type == .typeDirectory else {
+                throw GCSRegistryError.unsupportedFile(path)
+            }
+        }
+    }
+
     private func createArchive(from source: URL, to destination: URL) async throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
@@ -593,6 +615,7 @@ public enum GCSRegistryError: Error, LocalizedError {
     case checksumMismatch(expected: String, actual: String)
     case extractionFailed(String)
     case archiveCreationFailed(String)
+    case unsupportedFile(String)
     case vmDirectoryNotFound(String)
     case noTagsProvided
 
@@ -618,6 +641,8 @@ public enum GCSRegistryError: Error, LocalizedError {
             return "Failed to extract archive: \(path)"
         case .archiveCreationFailed(let path):
             return "Failed to create archive from: \(path)"
+        case .unsupportedFile(let path):
+            return "The image holds a file Lume does not accept (a link or a special file): \(path)"
         case .vmDirectoryNotFound(let path):
             return "VM directory not found: \(path)"
         case .noTagsProvided:

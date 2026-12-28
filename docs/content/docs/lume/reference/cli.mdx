@@ -145,7 +145,8 @@ lume run [OPTIONS] <name>
 | <span id="lume-run--organization"></span>`--organization` |  | string | `trycua` | Organization to pull images from. |
 | <span id="lume-run--vnc"></span>`--vnc` |  | `enabled` \| `disabled` | `enabled` | VNC server policy. disabled starts the VM with no VNC listener and reports a null vncUrl. |
 | <span id="lume-run--vnc-port"></span>`--vnc-port` |  | integer | `0` | Port for the VNC server (0 picks a free port). |
-| <span id="lume-run--vnc-password"></span>`--vnc-password` |  | string |  | Password for the VNC server (default: a random passphrase). |
+| <span id="lume-run--vnc-password"></span>`--vnc-password` |  | string |  | Password for the VNC server (default: a random password). Other local users can read command arguments: prefer the LUME_VNC_PASSWORD environment variable. VNC uses only the first 8 characters. |
+| <span id="lume-run--vnc-listen"></span>`--vnc-listen` |  | `loopback` \| `all` | `loopback` | Who can reach the VNC server: loopback (this Mac only) or all (every network interface, including the guest, the LAN and VPNs). |
 | <span id="lume-run--recovery-mode"></span>`--recovery-mode` |  | boolean | `false` | For macOS VMs only, boot into recovery mode. |
 | <span id="lume-run--storage"></span>`--storage` |  | string |  | VM storage location name, or a direct path to the VM location. |
 | <span id="lume-run--disk-path"></span>`--disk-path` |  | string |  | Use this disk image instead of disk.img in the VM directory. |

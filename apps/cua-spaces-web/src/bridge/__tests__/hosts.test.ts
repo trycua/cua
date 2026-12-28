@@ -261,6 +261,42 @@ describe("tauri adapter", () => {
     expect(createTauriAdapter(tauriHost({}, false).win).pollSpacesMs).toBe(10_000);
   });
 
+  it("decodes teleport_run SentItem entries to destination paths", async () => {
+    const { win } = tauriHost({
+      teleport_run: {
+        app_id: "vscode",
+        installed: ["vscode"],
+        sent: [
+          { source: "/host/notes.txt", dest: "/home/cua/Downloads/Teleported/notes.txt" },
+          { source: "/host/notes.txt", dest: "/home/cua/Downloads/Teleported/notes (1).txt" },
+          "/home/cua/Downloads/Teleported/legacy.txt",
+          null,
+          42,
+          {},
+          { source: "/host/missing-dest.txt" },
+          { dest: 123 },
+        ],
+        imported: [],
+        skipped: [],
+        launched: true,
+      },
+    });
+    const report = await createTauriAdapter(win).call("teleport.run", {
+      spaceId: "s",
+      plan: { json: "{}" } as never,
+      consent: { approved: true, acknowledgeSensitive: false },
+      runId: "r1",
+    });
+    expect(report).toEqual({
+      appId: "vscode",
+      installed: ["vscode"],
+      sent: ["/home/cua/Downloads/Teleported/notes.txt", "/home/cua/Downloads/Teleported/notes (1).txt", "/home/cua/Downloads/Teleported/legacy.txt"],
+      imported: [],
+      skipped: [],
+      launched: true,
+    });
+  });
+
   it("passes errors through", async () => {
     const { win } = tauriHost({ list_spaces: new Error("daemon down") });
     await expect(createTauriAdapter(win).call("spaces.list", {})).rejects.toThrow("daemon down");

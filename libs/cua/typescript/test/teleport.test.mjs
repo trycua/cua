@@ -134,8 +134,30 @@ test("core JSON converts to the SDK record shape", () => {
   assert.equal(plan.totalBytes, 18)
   const ev = runEventFromCore({ step: 1, steps: 3, kind: "files", phase: "progress", detail: "/tmp/project", done_bytes: 9, total_bytes: 18 })
   assert.equal(ev.doneBytes, 9)
-  const r = runReportFromCore({ app_id: "vscode", installed: ["vscode"], sent: ["/x"], imported: [], skipped: [], launched: true })
+  const r = runReportFromCore({
+    app_id: "vscode",
+    installed: ["vscode"],
+    sent: [
+      { source: "/host/a.txt", dest: "/home/cua/Downloads/Teleported/a.txt" },
+      { source: "/host/a.txt", dest: "/home/cua/Downloads/Teleported/a (1).txt" },
+      "/x",
+      null,
+      42,
+      {},
+      { source: "/host/missing-dest.txt" },
+      { dest: 123 },
+    ],
+    imported: [],
+    skipped: [],
+    launched: true,
+  })
   assert.equal(r.launched, true)
+  assert.deepEqual(r.sent, [
+    "/home/cua/Downloads/Teleported/a.txt",
+    "/home/cua/Downloads/Teleported/a (1).txt",
+    "/x",
+  ])
+  assert.deepEqual(runReportFromCore({ app_id: "vscode", sent: "not-a-list" }).sent, [])
 })
 
 test("the picker walks pick, options, consent, run, done", () => {

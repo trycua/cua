@@ -110,7 +110,7 @@ see the `Walkthrough` type in `ui/src/api.ts`.
 ```sh
 pnpm test                    # vitest: 57 tests (image dropdown, wizard, thread cards, Space section, media wire, PiP, drop zone, error messages)
 cd src-tauri
-cargo test -p openkoalabot-example-core -- --test-threads=4   # 34 unit + 8 hermetic + 4 plan
+cargo test -p openkoalabot-example-core -- --test-threads=4   # 34 unit + 9 hermetic + 4 plan
 cargo build -p openkoalabot-example-tauri --features custom-protocol  # the shell, serving ui/dist (run `pnpm build` first)
 OKB_WEBVIEW_ISOLATION=1 cargo test -p openkoalabot-example-tauri --features custom-protocol --test webview_isolation  # macOS: a temp-HOME run writes nothing under the real ~/Library
 ```
@@ -119,9 +119,11 @@ Webview data stays in the app's data directory (`$HOME/Library/Application Suppo
 
 The hermetic tests run against the SDK's in-process mock cua-spacesd
 (`cua_spacesd_client::testing`) on loopback: processes are simulated and
-files live in memory, so nothing runs on or writes to the host. The mock has
-no file transfers, so there a drop is checked to fail loudly; the docker lane
-of the scenario covers real drops. Teleport is checked to refuse with the
+files live in memory, so nothing runs on or writes to the host. The mock
+implements file transfers into its in-memory files (SHA-256 verified,
+keep-both on conflict only), so drops are checked for verified delivery and
+for refusal; the docker lane of the scenario covers real host-to-guest disk
+drops. Teleport is checked to refuse with the
 Cua Spaces message. `tests/plan.rs`
 checks that a wizard plan reaches the SDK as the right call (a recording fake
 `LocalRuntime`, no container or VM is started).

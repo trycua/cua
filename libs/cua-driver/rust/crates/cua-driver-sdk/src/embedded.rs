@@ -1783,6 +1783,7 @@ mod tests {
             capture_ready: None,
             capture_ready_reason: None,
             capture_warmup_ms: None,
+            display_frame_handoff: None,
         };
         assert!(validate_metadata(&metadata, 42, "com.example.host").is_ok());
         assert!(validate_metadata(&metadata, 43, "com.example.host").is_err());

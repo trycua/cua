@@ -40,6 +40,12 @@ pub struct DaemonMetadata {
     /// Duration of the startup capture warm-up probe in milliseconds, when run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_warmup_ms: Option<u64>,
+    /// Whether this daemon accepts an optional `display_frame_path` on
+    /// `get_window_state` calls pointing at a verified, pre-captured display
+    /// PNG beneath the socket directory. Omitted on default sockets, other
+    /// platforms, and older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_frame_handoff: Option<bool>,
 }
 
 pub fn current_daemon_metadata() -> DaemonMetadata {
@@ -58,6 +64,7 @@ pub fn current_daemon_metadata() -> DaemonMetadata {
         capture_ready: None,
         capture_ready_reason: None,
         capture_warmup_ms: None,
+        display_frame_handoff: None,
     }
 }
 
@@ -100,6 +107,13 @@ pub struct DaemonRequest {
     /// are never accepted here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_kind: Option<DaemonClientKind>,
+    /// Optional path to a caller-staged, pre-captured main-display PNG for a
+    /// `get_window_state` call. Ignored unless the daemon explicitly enables
+    /// display-frame handoff on a custom socket and the file passes ownership,
+    /// containment, and window-eligibility checks. Older peers ignore this
+    /// additive field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_frame_path: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -123,6 +137,7 @@ impl DaemonRequest {
             session_id: None,
             observation_origin: None,
             client_kind: None,
+            display_frame_path: None,
         }
     }
 
@@ -445,6 +460,7 @@ mod tests {
             session_id: None,
             observation_origin: Some(ToolObservationOrigin::Direct),
             client_kind: Some(DaemonClientKind::TypescriptSdk),
+            display_frame_path: None,
         };
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["client_kind"], "typescript_sdk");
@@ -469,6 +485,27 @@ mod tests {
         assert_eq!(metadata.capture_ready, None);
         assert_eq!(metadata.capture_ready_reason, None);
         assert_eq!(metadata.capture_warmup_ms, None);
+        assert_eq!(metadata.display_frame_handoff, None);
+    }
+
+    #[test]
+    fn display_frame_path_is_additive_and_omitted_when_none() {
+        let bare = serde_json::to_value(DaemonRequest::new("call")).unwrap();
+        assert!(bare.get("display_frame_path").is_none());
+        let with_frame = DaemonRequest {
+            display_frame_path: Some("/var/tmp/sock/stage/frame.png".into()),
+            ..DaemonRequest::new("call")
+        };
+        let encoded = serde_json::to_value(&with_frame).unwrap();
+        assert_eq!(
+            encoded["display_frame_path"],
+            "/var/tmp/sock/stage/frame.png"
+        );
+        let decoded: DaemonRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(
+            decoded.display_frame_path.as_deref(),
+            Some("/var/tmp/sock/stage/frame.png")
+        );
     }
 
     #[cfg(unix)]

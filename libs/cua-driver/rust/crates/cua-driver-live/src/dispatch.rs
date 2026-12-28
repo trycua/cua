@@ -51,8 +51,11 @@ pub async fn invoke_daemon_tool(sdk: &SdkAdapter, request: DaemonRequest) -> Dae
     let mut args = request.args.unwrap_or_else(|| json!({}));
     cua_driver_core::tool_args::sanitize_reserved_args(&mut args);
     let transport_session = request.session_id.as_deref();
-    let effective_session =
-        cua_driver_core::tool_args::apply_session_identity(&mut args, transport_session);
+    let effective_session = args["session"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or(transport_session)
+        .map(str::to_owned);
     let observation = observed_as.map(|transport| Observation {
         timer: ToolObservationTimer::start_with_operation(
             tool_name.clone(),
@@ -84,7 +87,7 @@ pub async fn invoke_daemon_tool(sdk: &SdkAdapter, request: DaemonRequest) -> Dae
             // The same tool result the in-process runtime returns, so every
             // socket client can branch on the `session_ended` code.
             let refusal =
-                serde_json::to_value(cua_driver_core::tool::session_ended_refusal(public_label))
+                serde_json::to_value(cua_driver_core::wire::session_ended_refusal(public_label))
                     .expect("tool result is serializable");
             return finish(observation, refusal);
         }
@@ -92,10 +95,13 @@ pub async fn invoke_daemon_tool(sdk: &SdkAdapter, request: DaemonRequest) -> Dae
     if !known_tool {
         return fail(observation, format!("Unknown tool: {tool_name}"), 64);
     }
-    if let Err(error) = cua_driver_core::authorization::authorize_tool_call(&tool_name, &args) {
+    if let Err(error) = cua_driver_core::restrictions::authorize_tool_call(&tool_name, &args) {
         return fail(observation, error.to_string(), 1);
     }
-    match sdk.invoke_raw(&tool_name, args).await {
+    match sdk
+        .invoke_transport(&tool_name, args, transport_session)
+        .await
+    {
         Ok(result) => finish(observation, result),
         Err(error) => fail(observation, error, 1),
     }

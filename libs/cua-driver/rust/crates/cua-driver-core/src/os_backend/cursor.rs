@@ -4,9 +4,7 @@
 //! Live cursor controls use the same public or transport session as input.
 //! Saved cursor defaults do not enable the foreground overlay.
 
-use crate::{
-    agent_cursor::cursor_session, protocol::ToolResult, tool_args::parse_typed_projection,
-};
+use crate::{protocol::ToolResult, tool_args::parse_typed_projection};
 use cua_driver_contract::{SetAgentCursorInput, ToolInput};
 use serde_json::Value;
 
@@ -32,19 +30,17 @@ pub enum CursorAnswer {
 }
 
 impl CursorCommand {
-    pub fn set(mut args: Value) -> Result<Self, ToolResult> {
-        if args.get("session").is_none() {
-            if let Some(session) = cursor_session(&args) {
-                args["session"] = session.into();
-            }
+    pub fn set(mut args: Value, session: Option<&str>) -> Result<Self, ToolResult> {
+        if let (Some(map), Some(id)) = (args.as_object_mut(), session) {
+            map.insert("session".into(), id.into());
         }
         let input: SetAgentCursorInput = parse_typed_projection("set_agent_cursor", &args)?;
         input.validate().map_err(ToolResult::error)?;
         Ok(Self::Set(Box::new(input)))
     }
 
-    pub fn get(args: &Value) -> Result<Self, ToolResult> {
-        cursor_session(args)
+    pub fn get(session: Option<&str>) -> Result<Self, ToolResult> {
+        session
             .map(|id| Self::Get(id.into()))
             .ok_or_else(|| ToolResult::error("A cursor session is required."))
     }

@@ -8,15 +8,10 @@ use super::cdp::{CdpConnection, CdpMethodPolicy, Dialog};
 use super::session::{refuse, BrowserEngine, BrowserRefusalCode as Code};
 use super::session::{Caller, IsolatedProfile, Preparation, Prepared};
 use crate::protocol::ToolResult;
-use crate::tool::{
-    current_dispatch_authorization_context, ProtectedResourceOwnership,
-    ProtectedResourceScopeError, Tool, ToolDef, ToolRegistry,
-};
 use crate::tool_args::ArgsExt;
-use async_trait::async_trait;
+use crate::wire::ToolDef;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,16 +21,8 @@ pub(super) enum Kind {
     Cdp,
 }
 
-pub(super) struct BrowserTool {
-    kind: Kind,
-    def: ToolDef,
-    engine: Arc<BrowserEngine>,
-}
-
-pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRegistry) {
-    for kind in [Kind::State, Kind::Prepare, Kind::Cdp] {
-        registry.register(Box::new(BrowserTool::new(kind, engine.clone())));
-    }
+pub(crate) fn definitions() -> [ToolDef; 3] {
+    [Kind::State.def(), Kind::Prepare.def(), Kind::Cdp.def()]
 }
 
 // ── Definitions ─────────────────────────────────────────────────────────
@@ -172,27 +159,6 @@ const CDP_TEXT: &str = "Send one policy-filtered Chrome DevTools Protocol comman
 
 // ── Shared arguments ────────────────────────────────────────────────────
 
-/// Targets and launched browsers belong to a session whose end cleans them
-/// up, so the caller must name one.
-fn caller(args: &Value) -> Result<Caller, ToolResult> {
-    let session = args
-        .opt_str("session")
-        .or_else(|| args.opt_str("_session_id"))
-        .filter(|session| !session.is_empty() && session != "default")
-        .ok_or_else(|| {
-            ToolResult::error(
-                "Browser targets and tabs belong to a session. Declare one with start_session \
-                 and pass its id on this call.",
-            )
-        })?;
-    let transport = args.opt_str("_transport_session_id");
-    Ok(Caller {
-        session,
-        transport: transport.filter(|id| !id.is_empty()),
-    })
-}
-
-/// Whether the caller accepts the browser coming to the front.
 fn invalid_arguments(tool: &str, detail: &str) -> ToolResult {
     let code = json!({"code":"invalid_arguments", "tool":tool, "detail":detail});
     ToolResult::error(format!("{tool}: {detail}")).with_structured(code)
@@ -209,79 +175,137 @@ fn foreground(args: &Value) -> Result<bool, ToolResult> {
     }
 }
 
-// ── The tool ────────────────────────────────────────────────────────────
-
-#[async_trait]
-impl Tool for BrowserTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn protected_resource_ownership(
-        &self,
-        adapter: &str,
+pub(crate) struct BrowserCommand(Caller, Action);
+enum Action {
+    State(i64, u64, Option<String>),
+    Prepare(Preparation, bool),
+    Cdp(String, String, String, Value, bool),
+}
+impl BrowserCommand {
+    pub(crate) fn decode(
+        name: &str,
         args: &Value,
-    ) -> ProtectedResourceOwnership {
-        let known = [
-            (Kind::State, "private_observation"),
-            (Kind::Cdp, "browser_bound_input"),
-        ];
-        if known.contains(&(self.kind, adapter)) && drives_own_browser(&self.engine, args) {
-            ProtectedResourceOwnership::DriverOwned
-        } else {
-            ProtectedResourceOwnership::UserOwned
-        }
-    }
-
-    async fn protected_resource_scope(
-        &self,
-        adapter: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, ProtectedResourceScopeError> {
-        match (self.kind, adapter) {
-            (Kind::Cdp, "browser_bound_input") => tab_scope(&self.engine, args).await.map(Some),
-            _ => Ok(None),
-        }
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let result = match self.kind {
-            Kind::State => self.state(&args).await,
-            Kind::Prepare => self.prepare(&args).await,
-            Kind::Cdp => self.cdp(&args).await,
+        session: &str,
+        owner: &str,
+        mode: crate::restrictions::PermissionMode,
+        restrictions: crate::restrictions::Restrictions,
+        host: bool,
+    ) -> Result<Self, ToolResult> {
+        let caller = Caller {
+            session: session.to_owned(),
+            transport: Some(owner.to_owned()),
+            mode,
+            restrictions,
+            approved: false,
+            host,
         };
-        result.unwrap_or_else(|refused| refused)
+        let action = match name {
+            "get_browser_state" => {
+                let invalid = |detail: &str| invalid_arguments("get_browser_state", detail);
+                let known = ["pid", "window_id", "session", "refresh_target_id"];
+                let mut fields = args.as_object().into_iter().flat_map(|args| args.keys());
+                if let Some(field) =
+                    fields.find(|k| !k.starts_with('_') && !known.contains(&k.as_str()))
+                {
+                    return Err(invalid(&format!(
+                        "unexpected field {field}. Use browser_cdp to inspect a bound tab"
+                    )));
+                }
+                let refresh = args
+                    .get("refresh_target_id")
+                    .map(|id| id.as_str().unwrap_or_default());
+                if refresh.is_some_and(|id| id.trim().is_empty()) {
+                    return Err(invalid("refresh_target_id must be a non-empty target id"));
+                }
+                let (Some(pid), Some(window_id)) = (args.opt_i64("pid"), args.opt_u64("window_id"))
+                else {
+                    return Err(invalid("pass pid and window_id of a native browser window"));
+                };
+                Action::State(pid, window_id, refresh.map(str::to_owned))
+            }
+            "browser_prepare" => {
+                let invalid = |detail: &str| invalid_arguments("browser_prepare", detail);
+                let given = |name: &str| args.get(name).filter(|value| !value.is_null());
+                let profile = given("profile").map(|value| serde_json::from_value(value.clone()));
+                let profile: Option<IsolatedProfile> = profile.transpose().map_err(|error| {
+                    invalid(&format!("invalid browser profile request: {error}"))
+                })?;
+                let strategy = given("strategy");
+                if strategy.is_some_and(|strategy| *strategy != json!({"kind":"existing_profile"}))
+                {
+                    return Err(invalid(
+                "invalid browser preparation strategy. Pass an object: \"strategy\": {\"kind\": \
+                 \"existing_profile\"}, with pid and window_id from list_windows.",
+            ));
+                }
+                let allow_launch = args.bool_or("allow_launch", false);
+                let launches = strategy.is_none() && profile.is_some() && allow_launch;
+                let pid = match args.get("pid") {
+                    None if launches => None,
+                    _ if strategy.is_some() => args.opt_i64("pid"),
+                    _ => Some(args.require_i64("pid")?),
+                };
+                let persists = matches!(profile, Some(IsolatedProfile::IsolatedNamed { .. }));
+                let foreground = foreground(args)?;
+                let window_id = args.opt_u64("window_id");
+                let existing =
+                    match (strategy, pid, window_id, &profile) {
+                        (None, ..) => None,
+                        (_, Some(pid), Some(window_id), None) if !allow_launch => {
+                            Some((pid, window_id))
+                        }
+                        _ => return Err(invalid(
+                            "strategy existing_profile needs the pid and window_id of the running \
+                     browser, and no profile or allow_launch",
+                        )),
+                    };
+                let ask = Preparation {
+                    pid,
+                    window_id,
+                    existing,
+                    profile,
+                    allow_launch,
+                    foreground,
+                };
+                Action::Prepare(ask, persists)
+            }
+            _ => {
+                let (target, tab) = (args.require_str("target_id")?, args.require_str("tab_id")?);
+                let method = args.require_str("method")?;
+                let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+                validate_command(&method, &params).map_err(ToolResult::error)?;
+                let foreground = foreground(args)?;
+                Action::Cdp(target, tab, method, params, foreground)
+            }
+        };
+        Ok(Self(caller, action))
+    }
+    pub(crate) fn approved(&mut self) {
+        self.0.approved = true;
     }
 }
-
-impl BrowserTool {
-    pub fn new(kind: Kind, engine: Arc<BrowserEngine>) -> Self {
-        let def = kind.def();
-        Self { kind, def, engine }
+impl BrowserEngine {
+    pub(crate) async fn run(&self, BrowserCommand(caller, action): BrowserCommand) -> ToolResult {
+        match action {
+            Action::State(pid, window, refresh) => {
+                self.state(caller, pid, window, refresh.as_deref()).await
+            }
+            Action::Prepare(ask, persists) => self.prepare_browser(caller, ask, persists).await,
+            Action::Cdp(target, tab, method, params, foreground) => {
+                self.cdp(caller, target, tab, &method, params, foreground)
+                    .await
+            }
+        }
+        .unwrap_or_else(|r| r)
     }
-
-    async fn state(&self, args: &Value) -> Result<ToolResult, ToolResult> {
-        let invalid = |detail: &str| invalid_arguments("get_browser_state", detail);
-        let known = ["pid", "window_id", "session", "refresh_target_id"];
-        let mut fields = args.as_object().into_iter().flat_map(|args| args.keys());
-        if let Some(field) = fields.find(|k| !k.starts_with('_') && !known.contains(&k.as_str())) {
-            return Err(invalid(&format!(
-                "unexpected field {field}. Use browser_cdp to inspect a bound tab"
-            )));
-        }
-        let refresh = args
-            .get("refresh_target_id")
-            .map(|id| id.as_str().unwrap_or_default());
-        if refresh.is_some_and(|id| id.trim().is_empty()) {
-            return Err(invalid("refresh_target_id must be a non-empty target id"));
-        }
-        let (Some(pid), Some(window_id)) = (args.opt_i64("pid"), args.opt_u64("window_id")) else {
-            return Err(invalid("pass pid and window_id of a native browser window"));
-        };
-        let window = self
-            .engine
-            .bind(&caller(args)?, pid, window_id, refresh)
-            .await?;
+    async fn state(
+        &self,
+        caller: Caller,
+        pid: i64,
+        window_id: u64,
+        refresh: Option<&str>,
+    ) -> Result<ToolResult, ToolResult> {
+        let window = self.bind(&caller, pid, window_id, refresh).await?;
         let (id, tabs) = (&window.id, &window.tabs);
         let mut text = format!("bound target {id} (exact) with {} tab(s)", tabs.len());
         for tab in tabs {
@@ -304,50 +328,14 @@ impl BrowserTool {
         })))
     }
 
-    async fn prepare(&self, args: &Value) -> Result<ToolResult, ToolResult> {
-        let invalid = |detail: &str| invalid_arguments("browser_prepare", detail);
-        let given = |name: &str| args.get(name).filter(|value| !value.is_null());
-        let profile = given("profile").map(|value| serde_json::from_value(value.clone()));
-        let profile: Option<IsolatedProfile> = profile
-            .transpose()
-            .map_err(|error| invalid(&format!("invalid browser profile request: {error}")))?;
-        let strategy = given("strategy");
-        if strategy.is_some_and(|strategy| *strategy != json!({"kind":"existing_profile"})) {
-            return Err(invalid(
-                "invalid browser preparation strategy. Pass an object: \"strategy\": {\"kind\": \
-                 \"existing_profile\"}, with pid and window_id from list_windows.",
-            ));
-        }
-        let allow_launch = args.bool_or("allow_launch", false);
-        let launches = strategy.is_none() && profile.is_some() && allow_launch;
-        let pid = match args.get("pid") {
-            None if launches => None,
-            _ if strategy.is_some() => args.opt_i64("pid"),
-            _ => Some(args.require_i64("pid")?),
-        };
-        let persists = matches!(profile, Some(IsolatedProfile::IsolatedNamed { .. }));
-        let caller = caller(args)?;
-        let foreground = foreground(args)?;
-        let window_id = args.opt_u64("window_id");
-        let existing = match (strategy, pid, window_id, &profile) {
-            (None, ..) => None,
-            (_, Some(pid), Some(window_id), None) if !allow_launch => Some((pid, window_id)),
-            _ => {
-                return Err(invalid(
-                    "strategy existing_profile needs the pid and window_id of the running \
-                     browser, and no profile or allow_launch",
-                ))
-            }
-        };
-        let ask = Preparation {
-            pid,
-            window_id,
-            existing,
-            profile,
-            allow_launch,
-            foreground,
-        };
-        let prepared = self.engine.prepare(&caller, ask).await;
+    async fn prepare_browser(
+        &self,
+        caller: Caller,
+        ask: Preparation,
+        persists: bool,
+    ) -> Result<ToolResult, ToolResult> {
+        let pid = ask.pid;
+        let prepared = self.prepare(&caller, ask).await;
         let (prepared, window) = prepared.map_err(|refusal| {
             if refusal.code != Code::BackgroundUnavailable {
                 return ToolResult::from(refusal);
@@ -414,16 +402,18 @@ impl BrowserTool {
         Ok(ToolResult::text(format!("browser_prepare: {message}")).with_structured(result))
     }
 
-    async fn cdp(&self, args: &Value) -> Result<ToolResult, ToolResult> {
-        let (target, tab) = (args.require_str("target_id")?, args.require_str("tab_id")?);
-        let method = &args.require_str("method")?;
-        let caller = caller(args)?;
-        let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
-        validate_command(method, &params).map_err(ToolResult::error)?;
-        let foreground = foreground(args)?;
-        let (window, tab) = self.engine.tab(&caller.session, &target, &tab)?;
+    async fn cdp(
+        &self,
+        caller: Caller,
+        target: String,
+        tab: String,
+        method: &str,
+        params: Value,
+        foreground: bool,
+    ) -> Result<ToolResult, ToolResult> {
+        let (window, tab) = self.tab(&caller.session, &target, &tab)?;
         let input = method.starts_with("Input.") && !window.embedded;
-        let activates = input && self.engine.platform.input_activates();
+        let activates = input && self.platform.input_activates();
         if (activates || method == "Page.bringToFront") && !foreground {
             let message = format!(
                 "{method} may activate the browser. Foreground delivery requires host approval."
@@ -445,7 +435,8 @@ impl BrowserTool {
             refuse(Code::BrowserTabNotFound, message)
         })?;
         let _turn = page.turn.lock().await;
-        self.engine.authorize_origin(cdp, &tab).await?;
+        self.authorize_origin(&caller.restrictions, cdp, &tab)
+            .await?;
         let before = page.settled(None).await;
         let full_tree = method == "Accessibility.getFullAXTree" && params == json!({});
         let result = match (page.dialog(), method == "Page.handleJavaScriptDialog") {
@@ -659,42 +650,23 @@ async fn pdf_viewer_tree(conn: &CdpConnection, session: &str) -> Option<Value> {
     viewer
 }
 
-// ── Authorization facts for the dispatcher ──────────────────────────────
-
-fn runtime_session(session: &str) -> String {
-    current_dispatch_authorization_context().map_or_else(
-        || session.to_owned(),
-        |context| context.runtime_session_key(session),
-    )
-}
-
-/// Whether the call concerns a browser the driver started for its session.
-fn drives_own_browser(engine: &BrowserEngine, args: &Value) -> bool {
-    let session = args["session"].as_str().unwrap_or_default();
-    let runtime = runtime_session(session);
-    // A tab command's browser comes from its binding, never from its caller.
-    let pid = match args.get("target_id") {
-        Some(id) => engine
-            .window(&runtime, id.as_str().unwrap_or_default())
-            .map_or(None, |window| Some(window.pid)),
-        None => args["pid"].as_i64(),
-    };
-    let owned = |pid| engine.owns_browser(&runtime, pid) || engine.owns_browser(session, pid);
-    !session.is_empty() && pid.is_some_and(owned)
-}
-
-/// What an approval of a command on this tab covers.
-async fn tab_scope(
+pub(crate) async fn tab_scope(
+    session: &str,
     engine: &BrowserEngine,
     args: &Value,
-) -> Result<Value, ProtectedResourceScopeError> {
+) -> Result<Value, String> {
     let given = |name: &str| {
         let value = args[name].as_str().filter(|value| !value.is_empty());
         value.ok_or_else(|| format!("the browser operation requires {name}"))
     };
-    let session = runtime_session(given("session")?);
-    let (window, tab) = engine.tab(&session, given("target_id")?, given("tab_id")?)?;
-    let live = engine.live_url(&window.cdp, &tab).await?;
+
+    let (window, tab) = engine
+        .tab(session, given("target_id")?, given("tab_id")?)
+        .map_err(|e| e.message)?;
+    let live = engine
+        .live_url(&window.cdp, &tab)
+        .await
+        .map_err(|e| e.message)?;
     let navigates = args["method"] == "Page.navigate";
     let requested = match args["params"]["url"].as_str().filter(|_| navigates) {
         Some(url) if url.to_ascii_lowercase().starts_with("about:") => Some("about:".to_owned()),

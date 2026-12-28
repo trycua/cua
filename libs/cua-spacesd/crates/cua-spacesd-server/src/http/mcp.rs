@@ -244,7 +244,19 @@ mod tests {
         }
 
         async fn invoke_tool(&self, _name: &str, arguments: Value) -> Result<Value, String> {
-            let session = arguments["_session_id"].as_str().unwrap_or("").to_owned();
+            self.invoke_with_transport(_name, arguments, None).await
+        }
+        async fn invoke_with_transport(
+            &self,
+            _name: &str,
+            arguments: Value,
+            owner: Option<&str>,
+        ) -> Result<Value, String> {
+            let session = arguments["session"]
+                .as_str()
+                .or(owner)
+                .unwrap_or("")
+                .to_owned();
             self.0.lock().unwrap().push(session);
             Ok(json!({"content": [], "isError": false}))
         }
@@ -324,30 +336,10 @@ mod tests {
         assert_eq!(*tools.0.lock().unwrap(), vec![a, b, c]);
     }
 
-    /// A session-owning tool through the real registry, which keys the
-    /// caller's session (and so its overlay cursor) runtime-privately.
-    struct CursorTool {
-        def: cua_driver_core::tool::ToolDef,
-        seen: Arc<Mutex<Vec<String>>>,
-    }
-
-    #[async_trait::async_trait]
-    impl cua_driver_core::tool::Tool for CursorTool {
-        fn def(&self) -> &cua_driver_core::tool::ToolDef {
-            &self.def
-        }
-
-        async fn invoke(&self, args: Value) -> cua_driver_core::protocol::ToolResult {
-            let session = args["_session_id"].as_str().unwrap_or("").to_owned();
-            self.seen.lock().unwrap().push(session);
-            cua_driver_core::protocol::ToolResult::text("moved")
-        }
-    }
-
     fn registry_state(seen: Arc<Mutex<Vec<String>>>) -> McpState {
-        let mut registry = cua_driver_core::tool::ToolRegistry::new();
-        registry.register(Box::new(CursorTool {
-            def: cua_driver_core::tool::ToolDef {
+        let mut registry = cua_driver_core::wire::Wire::new();
+        registry.register_call_handler(
+            cua_driver_core::wire::ToolDef {
                 name: "hover".into(),
                 description: "test cursor".into(),
                 input_schema: json!({"type": "object"}),
@@ -356,8 +348,11 @@ mod tests {
                 idempotent: true,
                 open_world: false,
             },
-            seen,
-        }));
+            move |call, _, _| {
+                seen.lock().unwrap().push(call.session().unwrap().into());
+                async { cua_driver_core::protocol::ToolResult::text("moved") }
+            },
+        );
         McpState {
             ctx: ServerContext::new(ServerConfig::default(), Some(TOKEN.into())),
             tools: Arc::new(registry),

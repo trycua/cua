@@ -4,7 +4,7 @@
 //! `run_steps`: run an ordered list of existing action tools in one call.
 //!
 //! The tool owns no input logic and finds nothing. Every step is dispatched
-//! through the same [`ToolRegistry`] entry point a direct call uses, inside
+//! through the same [`Wire`] entry point a direct call uses, inside
 //! the batch's own authorization scope. Policy, permission mode, capability
 //! manifest, protected-resource consent, desktop coordination and recording
 //! therefore run once per step exactly as for a single call, and a batch
@@ -18,10 +18,11 @@ use serde_json::{json, Map, Value};
 use tokio::time::Instant;
 
 use crate::{
-    delivery::DeliveryMode,
+    command::DeliveryMode,
     desktop_state::Dispatch,
+    driver::{Backend, Session},
     protocol::{Content, ToolResult},
-    tool::{RegistrySlot, ToolDef, ToolRegistry},
+    wire::ToolDef,
 };
 
 /// Public name of the batch tool.
@@ -71,7 +72,7 @@ const MESSAGE_LIMIT: usize = 300;
 /// followed it. The step report goes first and whole; the read is trimmed.
 const ERROR_TEXT_BUDGET: usize = 3_500;
 
-fn def() -> ToolDef {
+pub(crate) fn def() -> ToolDef {
     ToolDef {
         name: RUN_STEPS_TOOL.into(),
         description: "Run up to 64 known actions in order (60 s total). Each step takes the same \
@@ -142,35 +143,23 @@ fn def() -> ToolDef {
     }
 }
 
-async fn run_steps(registry: RegistrySlot, args: Value) -> ToolResult {
-    let Some(registry) = registry.lock().unwrap().upgrade() else {
-        return ToolResult::error("run_steps is not available: registry not initialised yet.");
-    };
-    match Plan::parse(&registry, &args) {
-        Ok(plan) => plan.run(&registry).await,
-        Err((step, detail)) => {
-            let location = step.map_or(String::new(), |index| {
-                format!("step {} of the batch: ", index + 1)
-            });
-            ToolResult::error(format!(
-                "run_steps rejected before running anything: {location}{detail}"
-            ))
-            .with_structured(json!({
-                "ok": false,
-                "code": "invalid_batch",
-                "executed": 0,
-                "failed_step": step,
-                "detail": detail,
-            }))
-        }
-    }
+pub(crate) fn parse(registry: &Session<impl Backend>, args: &Value) -> Result<Plan, ToolResult> {
+    Plan::parse(registry, args).map_err(|(step, detail)| {
+        let location = step.map_or(String::new(), |index| {
+            format!("step {} of the batch: ", index + 1)
+        });
+        ToolResult::error(format!(
+            "run_steps rejected before running anything: {location}{detail}"
+        ))
+        .with_structured(json!({
+            "ok": false,
+            "code": "invalid_batch",
+            "executed": 0,
+            "failed_step": step,
+            "detail": detail,
+        }))
+    })
 }
-
-pub(crate) fn register(registry: &mut ToolRegistry) {
-    let slot = registry.registry_slot.clone();
-    registry.register_handler(def(), move |args| run_steps(slot.clone(), args));
-}
-
 /// Why a batch is refused, and the step at fault.
 type PlanError = (Option<usize>, String);
 
@@ -202,7 +191,7 @@ struct Step {
     window: Option<Window>,
 }
 
-struct Plan {
+pub(crate) struct Plan {
     steps: Vec<Step>,
     delay: Duration,
     /// The batch's own `pid` and `window_id`.
@@ -213,7 +202,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn parse(registry: &ToolRegistry, args: &Value) -> Result<Self, PlanError> {
+    fn parse(registry: &Session<impl Backend>, args: &Value) -> Result<Self, PlanError> {
         let raw_steps = args["steps"]
             .as_array()
             .filter(|steps| (1..=MAX_STEPS).contains(&steps.len()))
@@ -245,7 +234,7 @@ impl Plan {
         };
         // The trusted label the dispatcher recorded for this call's public
         // session. Every step runs in that one session.
-        let session = args["_public_session_label"].as_str();
+        let session = args["session"].as_str();
 
         // The read a batch ends with is what `observe` is for. Explicit
         // `observe` arguments win over that step's own.
@@ -297,7 +286,7 @@ impl Plan {
         })
     }
 
-    async fn run(self, registry: &ToolRegistry) -> ToolResult {
+    pub(crate) async fn run(self, registry: &Session<impl Backend>) -> ToolResult {
         let total = self.steps.len();
         let started = Instant::now();
         let mut reports = Vec::with_capacity(total);
@@ -386,12 +375,12 @@ impl Plan {
 
 /// Dispatch one step, returning its report and the text of its line.
 async fn run_step(
-    registry: &ToolRegistry,
+    registry: &Session<impl Backend>,
     index: usize,
     step: &Step,
     foreground_fallback: bool,
 ) -> (Value, String) {
-    let mut result = registry.invoke(step.tool, step.args.clone()).await;
+    let mut result = registry.nested(step.tool, step.args.clone()).await;
     let refused_in_background = result.is_error == Some(true)
         && wants_foreground(&result)
         && DeliveryMode::from_args(&step.args).allows_escalation()
@@ -400,7 +389,7 @@ async fn run_step(
     if fell_back {
         let mut retry = step.args.clone();
         retry["delivery_mode"] = json!("foreground");
-        result = registry.invoke(step.tool, retry).await;
+        result = registry.nested(step.tool, retry).await;
     }
     if let (Some(slot), Some(record)) = (Dispatch::current().step_result, &result.action_record) {
         if let Ok(action) = record.public_result() {
@@ -456,7 +445,7 @@ async fn run_step(
 
 /// Read the window the batch ended in: the report, its line and the content.
 async fn observe(
-    registry: &ToolRegistry,
+    registry: &Session<impl Backend>,
     mut args: Map<String, Value>,
     window: Option<Window>,
 ) -> (Value, String, Vec<Content>) {
@@ -466,7 +455,7 @@ async fn observe(
             args.entry("window_id").or_insert(json!(window_id));
         }
     }
-    let result = registry.invoke(OBSERVE_TOOL, Value::Object(args)).await;
+    let result = registry.nested(OBSERVE_TOOL, Value::Object(args)).await;
     if result.is_error == Some(true) {
         let message = bounded_message(&result);
         let line = format!("observation: {OBSERVE_TOOL} ERROR: {message}");
@@ -556,7 +545,7 @@ fn split_step(raw: &Value) -> Result<(&str, Value), String> {
 
 /// Turn one step into the complete arguments of a direct call and check them.
 fn parse_step(
-    registry: &ToolRegistry,
+    registry: &Session<impl Backend>,
     raw: &Value,
     session: Option<&str>,
     delivery: &Value,
@@ -588,7 +577,7 @@ fn parse_step(
 /// inherits, else the one its live token was read from. The last two are
 /// written into the arguments.
 fn bind_window(
-    registry: &ToolRegistry,
+    registry: &Session<impl Backend>,
     args: &mut Value,
     inherited: &mut Option<Window>,
 ) -> Option<Window> {
@@ -622,7 +611,7 @@ fn bind_window(
 }
 
 fn parse_observe(
-    registry: &ToolRegistry,
+    registry: &Session<impl Backend>,
     fields: Map<String, Value>,
     has_window: bool,
     session: Option<&str>,
@@ -660,16 +649,16 @@ fn parse_observe(
 /// Accept the argument spellings a direct call accepts, reject runtime-private
 /// fields and pin the call to the batch's session.
 fn prepare_args(
-    registry: &ToolRegistry,
+    registry: &Session<impl Backend>,
     tool: &str,
     args: &mut Value,
     session: Option<&str>,
 ) -> Result<(), String> {
     cua_driver_contract::window_id::normalize_window_id_args(args);
     if let Some(def) = registry.get_def(tool) {
-        crate::tool::coerce_string_scalars(&def.input_schema, args);
+        crate::wire::coerce_string_scalars(&def.input_schema, args);
     }
-    crate::tool::normalize_argument_aliases(tool, args)?;
+    crate::wire::normalize_argument_aliases(tool, args)?;
     let fields = args.as_object_mut().expect("object");
     if let Some(key) = fields.keys().find(|key| key.starts_with('_')) {
         return Err(format!("`{key}` is reserved and cannot be set"));
@@ -687,20 +676,20 @@ fn prepare_args(
     Ok(())
 }
 
-fn accepts(registry: &ToolRegistry, tool: &str, field: &str) -> bool {
+fn accepts(registry: &Session<impl Backend>, tool: &str, field: &str) -> bool {
     registry
         .get_def(tool)
         .is_some_and(|def| def.input_schema["properties"].get(field).is_some())
 }
 
-fn validate(registry: &ToolRegistry, tool: &str, args: &Value) -> Result<(), String> {
+fn validate(registry: &Session<impl Backend>, tool: &str, args: &Value) -> Result<(), String> {
     let def = registry
         .get_def(tool)
         .ok_or_else(|| format!("tool `{tool}` is not available on this platform"))?;
-    if let Some(detail) = crate::tool::unknown_argument(def, args) {
+    if let Some(detail) = crate::wire::unknown_argument(def, args) {
         return Err(format!("unknown {detail}"));
     }
-    let schema = crate::tool::advertised_runtime_input_schema(&def.name, &def.input_schema);
+    let schema = crate::wire::advertised_runtime_input_schema(&def.name, &def.input_schema);
     let validator = jsonschema::validator_for(&schema)
         .map_err(|error| format!("input schema is unusable: {error}"))?;
     validator.validate(args).map_err(|error| {

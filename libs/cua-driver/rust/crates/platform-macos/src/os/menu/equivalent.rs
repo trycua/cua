@@ -18,7 +18,7 @@ use crate::os::{
 };
 use cua_driver_core::{
     background_input::BackgroundAction,
-    call::Call,
+    command::Call,
     desktop_state::spawn_blocking,
     os_backend::{DeliveryOutcome, FocusClick, Refusal},
 };

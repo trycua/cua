@@ -17,7 +17,7 @@
 //! page without the user's pointer, instead of recommending foreground.
 //! Points over no window, or over the frontmost app, are unchanged.
 
-use crate::{action_record::EscalationKind, delivery::DeliveryMode, os_backend::Refusal};
+use crate::{action_record::EscalationKind, command::DeliveryMode, os_backend::Refusal};
 
 /// The window under a desktop point, as the guard needs it.
 #[derive(Clone, Debug, PartialEq)]

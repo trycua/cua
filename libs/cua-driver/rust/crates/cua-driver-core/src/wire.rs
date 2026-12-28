@@ -524,3 +524,21 @@ mod tests {
         );
     }
 }
+
+mod delegation;
+pub use delegation::*;
+mod reply;
+pub use reply::*;
+mod schema;
+pub use schema::*;
+mod runtime;
+pub use runtime::*;
+mod dispatch;
+pub(crate) use dispatch::*;
+mod consent;
+pub use consent::*;
+mod inventory;
+pub use inventory::*;
+mod sessions;
+pub use crate::lanes::{DesktopCall, DesktopLease};
+pub use sessions::*;

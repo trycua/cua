@@ -3,7 +3,7 @@
 
 use crate::{
     action_record::ActionTransport, os_backend::DeliveryOutcome, protocol::ToolResult,
-    tool::ToolDef, tool_args::ArgsExt,
+    tool_args::ArgsExt, wire::ToolDef,
 };
 use serde_json::{json, Value};
 

@@ -47,7 +47,7 @@ fn window_under_point(
 /// [`desktop_pointer::check`] with the captured on-screen window list, which the caller can reuse.
 pub(crate) async fn check(
     tool: &'static str,
-    call: &cua_driver_core::call::Call,
+    call: &cua_driver_core::command::Call,
     points: Vec<(f64, f64)>,
 ) -> Result<Option<Vec<WindowDescription>>, Refusal> {
     desktop_pointer::check(

@@ -43,6 +43,17 @@ impl OsBackend for Native {
     const PLATFORM: Platform = Platform::Linux;
 
     type Snapshot = crate::atspi::snapshot::AtspiSnapshot;
+    fn scoped(&self, rows: Arc<crate::atspi::Snapshots>, captures: Arc<CaptureService>) -> Self {
+        let mut state = (*self.state).clone();
+        state.snapshots = rows;
+        state.capture_service = captures;
+        Self {
+            state: Arc::new(state),
+        }
+    }
+    fn resolver(&self, op: Operation) -> Option<cua_driver_core::window_target::TargetResolver> {
+        crate::registry::resolver(&self.state.snapshots, op)
+    }
     fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
     }

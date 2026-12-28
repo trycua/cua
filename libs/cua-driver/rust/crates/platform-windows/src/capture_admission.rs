@@ -49,7 +49,7 @@ impl WindowsCaptureBridge {
 
     pub(crate) fn admit_click(
         &self,
-        call: &cua_driver_core::call::Call,
+        call: &cua_driver_core::command::Call,
         target: WindowsCaptureTarget,
         screenshot_x: f64,
         screenshot_y: f64,
@@ -63,7 +63,7 @@ impl WindowsCaptureBridge {
 
     fn admit_click_with_size(
         &self,
-        call: &cua_driver_core::call::Call,
+        call: &cua_driver_core::command::Call,
         target: WindowsCaptureTarget,
         (width, height): (u32, u32),
         screenshot_x: f64,
@@ -119,8 +119,8 @@ fn live_size(_target: WindowsCaptureTarget) -> anyhow::Result<(u32, u32)> {
 mod tests {
     use std::sync::Arc;
 
-    use cua_driver_core::call::Call;
     use cua_driver_core::capture_runtime::{admission_error_code, CaptureService};
+    use cua_driver_core::command::Call;
     use serde_json::json;
 
     use super::{round_action_point, WindowsCaptureBridge, WindowsCaptureTarget};
@@ -130,7 +130,7 @@ mod tests {
     }
 
     fn call(capture_id: Option<String>) -> Call {
-        let mut call = Call::parse(&json!({"_session_id": "capture-test"}));
+        let mut call = Call::parse(&json!({"session": "capture-test"}));
         call.capture_id = capture_id;
         call
     }
@@ -221,7 +221,7 @@ mod tests {
         let capture_id = publish(&bridge, target);
         let request = Call::parse(&json!({
             "capture_id": capture_id,
-            "_session_id": "another-session",
+            "session": "another-session",
         }));
         let admission = bridge.admit_click_with_size(&request, target, (1, 1), 0.0, 0.0);
         assert_eq!(

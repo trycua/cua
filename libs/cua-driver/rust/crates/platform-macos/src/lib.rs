@@ -91,7 +91,7 @@ pub mod windows;
 #[cfg(target_os = "macos")]
 pub use ax::main_thread::{run_main_runloop, stop_main_runloop};
 
-use cua_driver_core::tool::ToolRegistry;
+use cua_driver_core::wire::Wire;
 
 /// Install the macOS presence pointer-shape backend (AX hit-test, NSCursor
 /// readout, pointer warp) into `cua_driver_core::pointer_shape`. Returns
@@ -109,16 +109,16 @@ pub fn install_pointer_shape_backend() -> bool {
 
 /// Register all macOS tools.  For programs that don't restructure `main`
 /// (e.g. test harnesses), the overlay is skipped.
-pub fn register_tools() -> ToolRegistry {
+pub fn register_tools() -> Wire {
     #[cfg(target_os = "macos")]
     {
-        let mut r = ToolRegistry::new();
+        let mut r = Wire::new();
         registry::register_all(&mut r, false, false, None);
         r
     }
     #[cfg(not(target_os = "macos"))]
     {
-        ToolRegistry::new()
+        Wire::new()
     }
 }
 
@@ -131,7 +131,7 @@ pub fn register_tools_with_cursor(
     cfg: cursor_overlay::CursorConfig,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
-) -> ToolRegistry {
+) -> Wire {
     register_tools_with_cursor_and_provider(None, cfg, host_owns_permission_ux, host_bundle_id)
 }
 
@@ -140,11 +140,11 @@ pub fn register_tools_with_cursor(
 /// This is used by the canonical SDK runtime. The original public constructor
 /// remains unchanged for callers that do not host protected consent.
 pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
-) -> ToolRegistry {
+) -> Wire {
     #[cfg(target_os = "macos")]
     {
         let graphic_access = session::has_graphic_access();
@@ -170,7 +170,7 @@ pub fn register_tools_with_cursor_and_provider(
         // Keep the display awake while tools run, so the screen saver and
         // display sleep do not lock the session mid-task.
         display_awake::install();
-        let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
+        let mut r = Wire::new_with_protected_consent_provider(provider);
         registry::register_all_with_overlay_reason(
             &mut r,
             cursor_overlay_available,
@@ -186,7 +186,7 @@ pub fn register_tools_with_cursor_and_provider(
         let _ = host_owns_permission_ux;
         let _ = host_bundle_id;
         let _ = provider;
-        ToolRegistry::new()
+        Wire::new()
     }
 }
 

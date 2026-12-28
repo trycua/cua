@@ -29,10 +29,9 @@
 //! integration test. Here we assert the hooks those registries hang off of fire on
 //! both paths, which is the cross-platform half of the contract.
 
-use cua_driver_core::session::{
-    active_session_count, begin_session_dispatch, end_session, evict_idle_with_prefix,
-    is_session_ended, register_session_end_hook, revive_session, SessionClientKind,
-    SessionTransport,
+use cua_driver_core::{
+    session::{self, end_session, is_session_ended, register_session_end_hook},
+    wire::Wire,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -52,32 +51,37 @@ fn eviction_lock() -> MutexGuard<'static, ()> {
 }
 
 /// The sweep of every session in the process.
+fn runtime() -> &'static Wire {
+    static RUNTIME: OnceLock<Wire> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        let mut w = Wire::new();
+        w.register_session_tools();
+        w
+    })
+}
 fn evict_idle(ttl: Duration) -> Vec<String> {
-    evict_idle_with_prefix(ttl, "")
+    runtime().sweep(ttl)
 }
-
-/// One completed session-requiring call, the only production path that
-/// refreshes a session's idle clock.
-fn use_session(session_id: &str) {
-    drop(
-        begin_session_dispatch(
-            session_id,
-            None,
-            session_id,
-            false,
-            SessionTransport::Daemon,
-            SessionClientKind::Direct,
-        )
-        .unwrap(),
-    );
+fn active_session_count() -> usize {
+    session::list_session_snapshots_with_prefix("", Duration::ZERO).len()
 }
-
+fn use_session(id: &str) -> bool {
+    let result = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(runtime().invoke(
+            "start_session",
+            serde_json::json!({"session":id.split_once(':').unwrap().1}),
+        ));
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    result.structured_content.unwrap()["revived"] == true
+}
 /// Process-global session state is shared across every test in this binary, so
 /// each test uses its own unique session id and hooks that filter on it.
 fn unique_id(tag: &str) -> String {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("test-lifecycle-{tag}-{}-{n}", std::process::id())
+    runtime().runtime_session_key(&format!("test-lifecycle-{tag}-{}-{n}", std::process::id()))
 }
 
 /// The three disposal side-effects a session owns, each modelling one real
@@ -157,7 +161,7 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
     //    clock. The agent cursor is created on the session's first action; in core
     //    the trackable, not-ended, counted state is the proxy for "registered /
     //    cursor present" (the CursorRegistry is platform-macos, daemon-level only).
-    revive_session(&sid);
+
     use_session(&sid);
     assert!(
         !is_session_ended(&sid),
@@ -193,10 +197,7 @@ fn end_session_disposes_then_id_reuse_starts_fresh() {
     disposal.assert_fully_disposed_once("end_session is idempotent (no double-dispose)");
 
     // 4. Reuse the same id: it must start FRESH, not a leaked/poisoned remnant.
-    assert!(
-        revive_session(&sid),
-        "re-declaring a recycled id revives it"
-    );
+    assert!(use_session(&sid), "re-declaring a recycled id revives it");
     use_session(&sid);
     assert!(
         !is_session_ended(&sid),
@@ -281,15 +282,10 @@ fn a_process_surface_ends_any_session_left_idle_past_its_ttl() {
     let idle = unique_id("surface-idle");
     let busy = unique_id("surface-busy");
     let disposal = Disposal::wire(&idle);
-    let surface = cua_driver_core::driver_surface::DriverSurface::for_process(|| {
-        Ok::<_, std::convert::Infallible>(cua_driver_core::tool::ToolRegistry::new())
-    })
-    .unwrap();
-
     use_session(&idle);
     std::thread::sleep(Duration::from_millis(400));
     use_session(&busy);
-    let ended = surface.end_idle_sessions(Duration::from_millis(300));
+    let ended = evict_idle(Duration::from_millis(300));
 
     assert!(ended.contains(&idle), "an idle session ends at its TTL");
     disposal.assert_fully_disposed_once("surface sweep");

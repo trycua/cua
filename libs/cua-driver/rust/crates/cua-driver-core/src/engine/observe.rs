@@ -9,8 +9,8 @@ pub(crate) mod window;
 pub(crate) use window::Walked;
 
 use crate::{
-    call::Call,
     capture_runtime::CaptureTarget,
+    command::Call,
     desktop_state::spawn_blocking,
     image_utils::ScreenshotEncoding,
     os_backend::{DesktopDetail, OsBackend, RawDesktop, Refusal, RefusalCode},
@@ -142,12 +142,35 @@ fn capture_desktop<B: OsBackend>(
 /// `frame_note` on a display-only desktop response.
 const DESKTOP_DISPLAY_ONLY_FRAME_NOTE: &str = "Display-only preview; not registered for input actions. Obtain a normal get_desktop_state screenshot before acting.";
 
-pub(crate) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolResult, ToolResult> {
-    let call = Call::parse(&args);
-    let display_only = args["display_only"] == true;
-    let observation_only = display_only || args["_observation_only"] == true;
-    let encoding = screenshot_encoding("get_desktop_state", &args);
-    let input = desktop_state_input(args)?;
+pub struct DesktopRead {
+    call: Call,
+    display_only: bool,
+    encoding: Result<ScreenshotEncoding, ToolResult>,
+    input: cua_driver_contract::GetDesktopStateInput,
+}
+impl DesktopRead {
+    pub(crate) fn parse(args: Value, call: Call) -> Result<Self, ToolResult> {
+        let display_only = args["display_only"] == true;
+        let encoding = screenshot_encoding("get_desktop_state", &args);
+        Ok(Self {
+            display_only,
+            encoding,
+            input: desktop_state_input(args)?,
+            call,
+        })
+    }
+}
+pub(crate) async fn desktop<B: OsBackend>(
+    os: &B,
+    read: DesktopRead,
+) -> Result<ToolResult, ToolResult> {
+    let DesktopRead {
+        input,
+        encoding,
+        call,
+        display_only,
+    } = read;
+    let observation_only = display_only;
     match input.metadata_only {
         Some(DesktopMetadata::Display) => {
             let os = os.clone();

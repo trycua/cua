@@ -8,13 +8,8 @@ use std::sync::Arc;
 use cua_driver_contract::{
     ClipboardReadInput, ClipboardReadOutput, ClipboardWriteInput, ClipboardWriteOutput,
 };
-use serde_json::Value;
 
-use crate::{
-    protocol::ToolResult,
-    tool::{ToolDef, ToolRegistry},
-    tool_args::parse_typed_input,
-};
+use crate::protocol::ToolResult;
 
 pub trait ClipboardBackend: Send + Sync {
     fn available_formats(&self) -> Result<Vec<String>, String>;
@@ -22,22 +17,6 @@ pub trait ClipboardBackend: Send + Sync {
     fn write_text(&self, text: String) -> Result<(), String>;
     fn write_image(&self, absolute_path: &str) -> Result<(), String>;
     fn write_file_url(&self, absolute_path: &str) -> Result<(), String>;
-}
-
-pub fn register_clipboard_tools(registry: &mut ToolRegistry, backend: Arc<dyn ClipboardBackend>) {
-    let reader = backend.clone();
-    registry.register_handler(contract_def("clipboard_read"), move |args| {
-        read(reader.clone(), args)
-    });
-    registry.register_handler(contract_def("clipboard_write"), move |args| {
-        write(backend.clone(), args)
-    });
-}
-
-fn contract_def(name: &str) -> ToolDef {
-    let contract = cua_driver_contract::tool_contract(name)
-        .unwrap_or_else(|| panic!("missing {name} clipboard contract"));
-    ToolDef::from_contract(&contract)
 }
 
 fn normalize_types(mut types: Vec<String>) -> Vec<String> {
@@ -60,11 +39,10 @@ fn unavailable(operation: &str, error: impl Into<String>) -> ToolResult {
     )
 }
 
-async fn read(backend: Arc<dyn ClipboardBackend>, args: Value) -> ToolResult {
-    let input = match parse_typed_input::<ClipboardReadInput>("clipboard_read", args) {
-        Ok(input) => input,
-        Err(result) => return result,
-    };
+pub(crate) async fn read(
+    backend: Arc<dyn ClipboardBackend>,
+    input: ClipboardReadInput,
+) -> ToolResult {
     let result = tokio::task::spawn_blocking(move || {
         let types = normalize_types(backend.available_formats()?);
         let text = if input.include_text {
@@ -100,11 +78,10 @@ async fn read(backend: Arc<dyn ClipboardBackend>, args: Value) -> ToolResult {
     .with_structured(serde_json::to_value(output).expect("clipboard output serializes"))
 }
 
-async fn write(backend: Arc<dyn ClipboardBackend>, args: Value) -> ToolResult {
-    let input = match parse_typed_input::<ClipboardWriteInput>("clipboard_write", args) {
-        Ok(input) => input,
-        Err(result) => return result,
-    };
+pub(crate) async fn write(
+    backend: Arc<dyn ClipboardBackend>,
+    input: ClipboardWriteInput,
+) -> ToolResult {
     let supplied = usize::from(input.text.is_some())
         + usize::from(input.image_path.is_some())
         + usize::from(input.file_path.is_some());
@@ -226,7 +203,7 @@ mod tests {
         let backend: Arc<dyn ClipboardBackend> = Arc::new(FakeClipboard::default());
         let write = write(
             backend.clone(),
-            serde_json::json!({"text": "private value"}),
+            serde_json::from_value(serde_json::json!({"text": "private value"})).unwrap(),
         )
         .await;
         assert_ne!(write.is_error, Some(true));
@@ -235,7 +212,11 @@ mod tests {
             serde_json::json!(["text/plain"])
         );
 
-        let read = read(backend, serde_json::json!({"include_text": true})).await;
+        let read = read(
+            backend,
+            serde_json::from_value(serde_json::json!({"include_text": true})).unwrap(),
+        )
+        .await;
         let output = read.structured_content.unwrap();
         assert_eq!(output["text"], "private value");
         assert_eq!(output["privacy_sensitive"], true);
@@ -248,14 +229,22 @@ mod tests {
             serde_json::json!({}),
             serde_json::json!({"text": "x", "file_path": "/tmp/x"}),
         ] {
-            let result = write(Arc::new(FakeClipboard::default()), args).await;
+            let result = write(
+                Arc::new(FakeClipboard::default()),
+                serde_json::from_value(args).unwrap(),
+            )
+            .await;
             assert_eq!(result.is_error, Some(true));
         }
     }
 
     #[tokio::test]
     async fn unavailable_backend_returns_an_explicit_content_free_status() {
-        let result = read(Arc::new(UnavailableClipboard), serde_json::json!({})).await;
+        let result = read(
+            Arc::new(UnavailableClipboard),
+            serde_json::from_value(serde_json::json!({})).unwrap(),
+        )
+        .await;
         assert_eq!(result.is_error, Some(true));
         let output = result.structured_content.unwrap();
         assert_eq!(output["supported"], false);

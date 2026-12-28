@@ -234,7 +234,7 @@ fn arch_label() -> &'static str {
 mod tests {
     use super::*;
     use cua_driver_core::health_report::HealthReportTool;
-    use cua_driver_core::tool::Tool;
+
     use std::sync::Arc;
 
     // End-to-end through the dispatcher: every Windows canonical name

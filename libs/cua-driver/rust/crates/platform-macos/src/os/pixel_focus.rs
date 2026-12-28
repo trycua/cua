@@ -297,8 +297,9 @@ mod tests {
         os::{native::State, testing::published},
     };
     use cua_driver_core::{
-        call::Call, observations::NATIVE_WINDOW_PIXELS_ARG, os_backend::Operation,
-        protocol::ToolResult, tool::Tool,
+        command::{Call, Pixels},
+        os_backend::Operation,
+        protocol::ToolResult,
     };
     use serde_json::json;
     use std::sync::Arc;
@@ -415,15 +416,20 @@ mod tests {
             (true, false, "window_not_found"),
             (true, true, "window_not_found"),
         ] {
-            let mut click = json!({
+            let click = json!({
                 "pid": pid, "window_id": window, "x": 12, "y": 34, "session": "focus-refusal",
                 "delivery_mode": if foreground { "foreground" } else { "background" },
                 "action": if foreground { "press" } else { "focus" },
             });
-            if native {
-                click[NATIVE_WINDOW_PIXELS_ARG] = json!(true);
-            }
-            let expected = state.tool(Operation::Click).invoke(click).await;
+            let pixels = if native {
+                Pixels::Native
+            } else {
+                Pixels::Screenshot
+            };
+            let expected = state
+                .tool(Operation::Click)
+                .invoke_typed(click, Default::default(), pixels)
+                .await;
             assert_eq!(expected.structured_content.as_ref().unwrap()["code"], code);
             let os = Native {
                 state: state.clone(),

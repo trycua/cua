@@ -62,24 +62,16 @@ use crate::{
     background_input::{BackgroundAction, BackgroundTargetFacts},
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
-    clipboard::{register_clipboard_tools, ClipboardBackend},
-    delivery::DeliveryMode,
     engine::{act, activate, apps, extra, frame, launch, observe, windows},
     protocol::ToolResult,
     recording::{DispatchClick, EvidenceSource},
     security_prompt::PromptInput,
-    tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef, ToolRegistry},
     tool_args::parse_typed_input,
-    wire,
 };
 use async_trait::async_trait;
 use cua_driver_contract::Platform;
 use serde_json::Value;
-use std::{
-    future::Future,
-    sync::{Arc, OnceLock},
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
@@ -117,6 +109,18 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     type Snapshot: crate::observations::SnapshotPayload<Element: Send + Sync>;
     fn snapshots(&self) -> &crate::observations::Observations<Self::Snapshot>;
 
+    /// A session gets fresh observations and capture generations. Everything
+    /// else (native queues, configuration and overlay) remains shared.
+    fn scoped(
+        &self,
+        _rows: Arc<crate::observations::Observations<Self::Snapshot>>,
+        _captures: Arc<CaptureService>,
+    ) -> Self {
+        self.clone()
+    }
+    fn resolver(&self, _op: Operation) -> Option<crate::window_target::TargetResolver> {
+        None
+    }
     fn capabilities(&self) -> OsCapabilities;
 
     /// Refuse a process that input may not reach, before anything about the
@@ -259,107 +263,146 @@ pub trait OsBackend: EvidenceSource + Clone + Send + Sync + 'static {
     }
 }
 
-pub struct DesktopTool<B> {
-    backend: B,
-    pub operation: Operation,
-    definition: OnceLock<ToolDef>,
+use crate::engine::observe::{window::WindowRead, DesktopRead};
+use crate::{
+    browser::ProcessFingerprint,
+    command::Call,
+    driver::{Backend, Outcome},
+};
+/// A fully decoded native operation. No dispatch metadata lives in its arguments.
+pub enum NativeCommand<B: Desktop> {
+    Click(Input<B, Click>),
+    Hover(Input<B, Hover>),
+    Drag(Input<B, Drag>),
+    Scroll(Input<B, Scroll>),
+    Key(Input<B, Key>),
+    Text(Input<B, Text>),
+    Value(Input<B, String>),
+    Menu(Menu),
+    Extra(Extra),
+    Cursor(CursorCommand),
+    Permissions(PermissionRequest),
+    Desktop(DesktopRead),
+    Window(Box<WindowRead>),
+    Apps,
+    Windows(WindowFilter),
+    Launch(Launch),
+    Kill(u32),
+    Activate(ActivateWindow),
+    Frame(cua_driver_contract::SetWindowFrameInput),
 }
 
-impl<B: Desktop> DesktopTool<B> {
-    pub fn new(backend: B, operation: Operation) -> Self {
-        Self {
-            backend,
-            operation,
-            definition: OnceLock::new(),
-        }
-    }
-
-    /// Defer the OS prompt check until the input has been parsed. Invalid
-    /// requests cannot trigger display enumeration. The exact same resolved
-    /// element is used for dispatch after the check.
-    pub async fn invoke_checked(
+#[async_trait]
+impl<B: Desktop> Backend for B {
+    type Rows = B::Snapshot;
+    type Action = NativeCommand<B>;
+    fn bind(
         &self,
-        args: Value,
-        check: impl Future<Output = Result<(), Refusal>>,
-        recorded: Option<Arc<DispatchClick>>,
-    ) -> ToolResult {
-        self.dispatch(args, check, recorded)
-            .await
-            .unwrap_or_else(|response| response)
+        rows: Arc<crate::observations::Observations<B::Snapshot>>,
+        captures: Arc<CaptureService>,
+    ) -> Self {
+        self.scoped(rows, captures)
     }
-
-    async fn dispatch(
-        &self,
-        args: Value,
-        check: impl Future<Output = Result<(), Refusal>>,
-        recorded: Option<Arc<DispatchClick>>,
-    ) -> Result<ToolResult, ToolResult> {
+    fn resolver_for(&self, operation: Operation) -> Option<crate::window_target::TargetResolver> {
+        self.resolver(operation)
+    }
+    fn independent_drag(&self) -> bool {
+        self.capabilities().independent_drag
+    }
+    fn prompts(&self) -> bool {
+        self.capabilities().prompts_for_permissions
+    }
+    async fn fingerprint(&self, pid: i64) -> Option<ProcessFingerprint> {
+        self.processes().process_fingerprint(pid).await
+    }
+    fn app_bundle(&self, pid: u32) -> Option<String> {
+        self.app_names(pid).bundle_id
+    }
+    fn pids(&self) -> Option<Vec<i64>> {
+        let apps = self.applications();
+        let pids: Vec<_> = apps
+            .into_iter()
+            .map(|(a, _)| a)
+            .filter(|a| a.running && a.pid > 0)
+            .map(|a| i64::from(a.pid))
+            .collect();
+        (!pids.is_empty()).then_some(pids)
+    }
+    fn decode(&self, op: Operation, args: Value, call: Call) -> Result<Self::Action, ToolResult> {
+        use NativeCommand as N;
         use Operation::*;
-        let os = &self.backend;
-        Ok(match self.operation {
-            Click => {
-                let mut input = Input::click(os, &args)?;
-                check.await?;
-                input.action.recorded = recorded;
-                said(&input).of(act::click(os, input).await)?
-            }
-            Hover => {
-                let input = Input::hover(os, &args)?;
-                check.await?;
-                said(&input).of(act::hover(os, input).await)?
-            }
-            Drag => {
-                let input = Input::drag(os, &args)?;
-                check.await?;
-                said(&input).of(act::drag(os, input).await)?
-            }
-            Scroll => {
-                let input = Input::scroll(os, &args)?;
-                check.await?;
-                said(&input).of(act::scroll(os, input).await)?
-            }
-            PressKey => {
-                let input = Input::key(os, &args)?;
-                check.await?;
-                said(&input).of(act::key(os, input).await)?
-            }
-            TypeText => {
-                let input = Input::text(os, &args)?;
-                check.await?;
-                said(&input).of(act::type_text(os, input).await)?
-            }
-            SetValue => {
-                let input = Input::value(os, &args)?;
-                check.await?;
-                said(&input).of(act::set_value(os, input).await)?
-            }
-            AgentDisplay | ParallelDrag | WindowReport => {
-                extra::run(os, self.operation, &args).await?
-            }
-            Permissions => os.permissions(PermissionRequest::parse(&args)).await.into(),
-            SetCursor => wire::cursor(os.cursor(CursorCommand::set(args)?).await?),
-            CursorState => wire::cursor(os.cursor(CursorCommand::get(&args)?).await?),
-            Desktop => observe::desktop(os, args).await?,
-            Window => observe::window::window(os, &args).await?,
-            Activate => {
-                let target = ActivateWindow::parse(&args, &os.capabilities())?;
-                activate::bring_to_front(os, target).await?
-            }
-            ListApps => apps::list(os).await?,
-            ListWindows => windows::list(os, WindowFilter::parse(&args)?).await?,
-            Launch => launch::launch(os, &args).await?,
-            Kill => apps::kill(os, &args).await?,
+        Ok(match op {
+            Click => N::Click(Input::click(self, &args, call)?),
+            Hover => N::Hover(Input::hover(self, &args, call)?),
+            Drag => N::Drag(Input::drag(self, &args, call)?),
+            Scroll => N::Scroll(Input::scroll(self, &args, call)?),
+            PressKey => N::Key(Input::key(self, &args, call)?),
+            TypeText => N::Text(Input::text(self, &args, call)?),
+            SetValue => N::Value(Input::value(self, &args, call)?),
             Menu => {
-                let menu = windows::Menu::parse(args, |pid| os.default_window(pid))?;
-                check.await?;
-                let (pid, window, path) = (menu.pid, menu.window_id, menu.path.clone());
-                let sent = act::menu(os, menu).await?;
-                // The system picks how a menu command is delivered.
+                let mut m = windows::Menu::parse(args, |pid| self.default_window(pid))?;
+                m.prompt = call.prompt;
+                N::Menu(m)
+            }
+            AgentDisplay | ParallelDrag | WindowReport => N::Extra(extra::parse(op, &args)?),
+            Permissions => N::Permissions(PermissionRequest::parse(&args)),
+            SetCursor => N::Cursor(CursorCommand::set(args, call.session())?),
+            CursorState => N::Cursor(CursorCommand::get(call.session())?),
+            Desktop => N::Desktop(DesktopRead::parse(args, call)?),
+            Window => {
+                let mut w = WindowRead::parse(&args, &self.capabilities(), B::WALK_LIMITS)?;
+                w.call = call;
+                N::Window(Box::new(w))
+            }
+            Activate => {
+                let mut a = ActivateWindow::parse(&args, &self.capabilities())?;
+                a.call = call;
+                N::Activate(a)
+            }
+            ListApps => N::Apps,
+            ListWindows => N::Windows(WindowFilter::parse(&args)?),
+            Launch => N::Launch(launch::Launch::parse(&args)?),
+            Kill => N::Kill(
+                args["pid"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|pid| *pid > 0 && self.capabilities().addresses(*pid, 0))
+                    .ok_or_else(|| ToolResult::error("kill_app: pid must be a positive integer"))?,
+            ),
+            SetFrame => N::Frame(parse_typed_input("set_window_frame", args)?),
+        })
+    }
+    async fn execute(
+        &self,
+        action: Self::Action,
+        click: Option<Arc<DispatchClick>>,
+        expected: Option<ProcessFingerprint>,
+    ) -> Result<Outcome, ToolResult> {
+        use NativeCommand as N;
+        macro_rules! act {
+            ($name:ident,$input:ident) => {
+                return said(&$input).of(act::$name(self, $input).await)
+            };
+        }
+        Ok(Outcome::Reply(match action {
+            N::Click(mut input) => {
+                input.action.recorded = click;
+                act!(click, input)
+            }
+            N::Hover(input) => act!(hover, input),
+            N::Drag(input) => act!(drag, input),
+            N::Scroll(input) => act!(scroll, input),
+            N::Key(input) => act!(key, input),
+            N::Text(input) => act!(type_text, input),
+            N::Value(input) => act!(set_value, input),
+            N::Menu(m) => {
+                let (pid, window, path) = (m.pid, m.window_id, m.path.clone());
+                let sent = act::menu(self, m).await?;
                 let requested = match sent.record.actual_delivery {
                     Some(ActualDelivery::Foreground) => RequestedDelivery::Foreground,
                     _ => RequestedDelivery::Background,
                 };
-                let said = Said {
+                return Said {
                     did: Did::Menu(path),
                     place: Place {
                         pid: Some(pid),
@@ -367,14 +410,32 @@ impl<B: Desktop> DesktopTool<B> {
                         ..Place::default()
                     },
                     requested,
-                };
-                said.of(Ok(sent))?
+                }
+                .of(Ok(sent));
             }
-            SetFrame => frame::set_frame(os, parse_typed_input("set_window_frame", args)?).await?,
-        })
+            N::Extra(c) => extra::run(self, c).await?,
+            N::Cursor(c) => return Ok(Outcome::Cursor(self.cursor(c).await?)),
+            N::Permissions(r) => return Ok(Outcome::Permissions(self.permissions(r).await)),
+            N::Desktop(read) => observe::desktop(self, read).await?,
+            N::Window(read) => observe::window::window(self, *read).await?,
+            N::Activate(a) => activate::bring_to_front(self, a).await?,
+            N::Apps => return Ok(Outcome::Apps(apps::list(self).await?)),
+            N::Windows(filter) => windows::list(self, filter).await?,
+            N::Launch(l) => {
+                return Ok(Outcome::Launched(
+                    launch::launch(self, l.validate()?).await?,
+                ))
+            }
+            N::Kill(pid) => {
+                return Ok(Outcome::Terminated(
+                    pid,
+                    apps::kill(self, pid, expected).await?,
+                ))
+            }
+            N::Frame(f) => frame::set_frame(self, f).await?,
+        }))
     }
 }
-
 /// What a call asked for, kept while the native steps consume it.
 struct Said {
     did: Did,
@@ -392,12 +453,12 @@ fn said<B: OsBackend, T: outcome::Describe>(input: &Input<B, T>) -> Said {
 
 impl Said {
     /// The refusal keeps the mode that was asked for in its record.
-    fn of(self, done: Result<DeliveryOutcome, Refusal>) -> Result<ToolResult, ToolResult> {
+    fn of(self, done: Result<DeliveryOutcome, Refusal>) -> Result<Outcome, ToolResult> {
         match done {
-            Ok(sent) => Ok(wire::delivered(
-                &self.did,
-                &self.place,
-                sent,
+            Ok(sent) => Ok(Outcome::Delivered(
+                self.did,
+                self.place,
+                Box::new(sent),
                 self.requested,
             )),
             Err(refusal) => {
@@ -411,102 +472,36 @@ impl Said {
     }
 }
 
-#[async_trait]
-impl<B: Desktop> Tool for DesktopTool<B> {
-    fn def(&self) -> &ToolDef {
-        self.definition
-            .get_or_init(|| self.operation.definition(B::PLATFORM))
+/// Direct backend fixture for platform tests which use a simulated desktop.
+#[doc(hidden)]
+pub struct TestOperation<B: Desktop>(B, Operation);
+impl<B: Desktop> TestOperation<B> {
+    pub fn new(os: B, op: Operation) -> Self {
+        Self(os, op)
     }
-
-    fn has_independent_input_lane(&self, args: &Value) -> bool {
-        self.operation == Operation::Drag
-            && args["scope"] != "desktop"
-            && DeliveryMode::from_args(args).is_background()
-            && self.backend.capabilities().independent_drag
+    pub async fn invoke(&self, args: Value) -> ToolResult {
+        self.invoke_with_prompt(args, PromptInput::Refuse).await
     }
-
-    /// A driver that never prompts leaves its host's prompts alone.
-    async fn protected_resource_ownership(
+    pub async fn invoke_with_prompt(&self, args: Value, prompt: PromptInput) -> ToolResult {
+        self.invoke_typed(args, prompt, Default::default()).await
+    }
+    pub async fn invoke_typed(
         &self,
-        _adapter_id: &str,
-        _args: &Value,
-    ) -> ProtectedResourceOwnership {
-        let silent = !self.backend.capabilities().prompts_for_permissions;
-        if self.operation == Operation::Permissions && B::PLATFORM == Platform::Macos && silent {
-            ProtectedResourceOwnership::DriverOwned
-        } else {
-            ProtectedResourceOwnership::UserOwned
-        }
-    }
-
-    async fn protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, ProtectedResourceScopeError> {
-        if self.operation != Operation::Kill || adapter_id != "process_control" {
-            return Ok(None);
-        }
-        apps::process_scope(&self.backend, args).await.map(Some)
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        self.invoke_recorded(args, None).await
-    }
-
-    async fn invoke_recorded(&self, args: Value, click: Option<Arc<DispatchClick>>) -> ToolResult {
-        self.invoke_checked(args, std::future::ready(Ok(())), click)
+        args: Value,
+        prompt: PromptInput,
+        pixels: crate::command::Pixels,
+    ) -> ToolResult {
+        use crate::driver::Backend;
+        let id = args["session"].as_str();
+        let call = crate::command::Call::decode(&args, id, None, prompt, pixels);
+        let action = match self.0.decode(self.1, args, call) {
+            Ok(action) => action,
+            Err(e) => return e,
+        };
+        self.0
+            .execute(action, None, None)
             .await
+            .map(crate::wire::encode)
+            .unwrap_or_else(|e| e)
     }
-}
-
-pub fn register<B: Desktop>(
-    registry: &mut ToolRegistry,
-    backend: B,
-    clipboard: Arc<dyn ClipboardBackend>,
-    guard: impl Fn(DesktopTool<B>) -> Box<dyn Tool>,
-) {
-    use Operation::*;
-    registry.recording.observe_with(Arc::new(backend.clone()));
-    let os = backend.clone();
-    registry.retain_hook(crate::session::register_scoped_session_end_hook(
-        move |id| {
-            os.snapshots().retire_session_screenshots(id);
-            crate::agent_cursor::forget_input_origin(id);
-        },
-    ));
-    let tool = |operation| DesktopTool::new(backend.clone(), operation);
-    // Keep the ordered tools/list response stable, including the native
-    // extension that each platform advertises alongside its related action.
-    let mut extension = backend.extension();
-    let mut add = |registry: &mut ToolRegistry, operations: &[Operation]| {
-        for &op in operations {
-            registry.register(guard(tool(op)));
-            if let Some((_, native)) = extension.take_if(|(after, _)| *after == op) {
-                registry.register(guard(tool(native)));
-            }
-        }
-    };
-    add(
-        registry,
-        &[
-            ListApps,
-            ListWindows,
-            Window,
-            Launch,
-            Kill,
-            Activate,
-            SetFrame,
-            Menu,
-            Click,
-            Hover,
-            Drag,
-            TypeText,
-            PressKey,
-            SetValue,
-            Scroll,
-        ],
-    );
-    register_clipboard_tools(registry, clipboard);
-    add(registry, &[Desktop, SetCursor, CursorState, Permissions]);
 }

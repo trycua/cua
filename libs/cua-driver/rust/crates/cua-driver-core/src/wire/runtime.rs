@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Transport routing is erased once, at the boundary around the entire driver.
+use super::*;
+use crate::{
+    browser::{BrowserEngine, BrowserPlatform, ProcessFingerprint},
+    capture_runtime::CaptureService,
+    clipboard::ClipboardBackend,
+    command::Call,
+    config_tools::Settings,
+    driver::{Backend, Command, Driver, Life, Outcome},
+    health_report::{HealthCheckProvider, HealthReportTool},
+    observations::Observations,
+    os_backend::{Desktop, Operation},
+    perception_client::PerceptionClientHandle,
+    perception_tools::Perception,
+    protocol::ToolResult,
+    recording::{DispatchClick, RecordingSession},
+    restrictions::{self, PermissionMode, Restrictions},
+    session,
+};
+use async_trait::async_trait;
+use futures_util::future::BoxFuture;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, HashMap},
+    future::Future,
+    ops::{Deref, DerefMut},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
+
+type HostHandler = Box<
+    dyn Fn(Call, Value, Option<Arc<DispatchClick>>) -> BoxFuture<'static, ToolResult> + Send + Sync,
+>;
+type Release = Box<dyn Fn(&str) + Send + Sync>;
+type Probe = Arc<dyn Fn(&Value) -> Result<(), crate::os_backend::Refusal> + Send + Sync>;
+#[derive(Default)]
+pub struct Services {
+    pub(crate) instance: String,
+    defs: Vec<ToolDef>,
+    pub(crate) operations: HashMap<String, Operation>,
+    pub recording: Arc<RecordingSession>,
+    pub(crate) settings: Option<Arc<Settings>>,
+    pub(crate) clipboard: Option<Arc<dyn ClipboardBackend>>,
+    pub(crate) provider: Option<Arc<dyn ProtectedConsentProvider>>,
+    pub(crate) browser: Option<Arc<BrowserEngine>>,
+    pub(crate) health: Option<HealthReportTool>,
+    pub(crate) perception: Option<Perception>,
+    pub(crate) running_pids: Option<Arc<dyn Fn() -> Option<Vec<i64>> + Send + Sync>>,
+    pub(crate) owned_resources: Vec<Release>,
+    hooks: Vec<session::HookRegistration>,
+    pub(crate) action_cursor: crate::window_observation::ActionCursor,
+    pub(crate) host: HashMap<String, HostHandler>,
+    pub lock_probe: Option<Probe>,
+    pub prompt_probe: Option<Probe>,
+}
+impl Services {
+    pub(crate) fn new() -> Self {
+        Self {
+            instance: uuid::Uuid::new_v4().simple().to_string(),
+            ..Default::default()
+        }
+    }
+    pub fn describe(&mut self, def: ToolDef) {
+        self.defs.push(def)
+    }
+    fn contract(&mut self, name: &str) {
+        self.describe(ToolDef::from_contract(
+            &cua_driver_contract::tool_contract(name).expect("driver contract"),
+        ))
+    }
+    pub fn get_def(&self, name: &str) -> Option<&ToolDef> {
+        self.defs.iter().find(|d| d.name == name)
+    }
+    pub fn iter_defs(&self) -> impl Iterator<Item = (&str, &ToolDef)> {
+        self.defs.iter().map(|d| (d.name.as_str(), d))
+    }
+    pub fn tool_names(&self) -> impl Iterator<Item = &str> {
+        self.defs.iter().map(|d| d.name.as_str())
+    }
+    pub fn is_known_tool(&self, name: &str) -> bool {
+        self.get_def(name).is_some()
+    }
+    pub fn retain_hook(&mut self, h: session::HookRegistration) {
+        self.hooks.push(h)
+    }
+    pub fn on_session_end(&mut self, f: impl Fn(&str) + Send + Sync + 'static) {
+        self.owned_resources.push(Box::new(f))
+    }
+    pub fn set_running_pids_resolver(
+        &mut self,
+        f: Arc<dyn Fn() -> Option<Vec<i64>> + Send + Sync>,
+    ) {
+        self.running_pids = Some(f)
+    }
+    pub fn register_handler<
+        F: Fn(Value) -> R + Send + Sync + 'static,
+        R: Future<Output = ToolResult> + Send + 'static,
+    >(
+        &mut self,
+        def: ToolDef,
+        f: F,
+    ) {
+        self.register_recorded_handler(def, move |v, _| f(v))
+    }
+    pub fn register_recorded_handler<
+        F: Fn(Value, Option<Arc<DispatchClick>>) -> R + Send + Sync + 'static,
+        R: Future<Output = ToolResult> + Send + 'static,
+    >(
+        &mut self,
+        def: ToolDef,
+        f: F,
+    ) {
+        self.register_call_handler(def, move |_, args, click| f(args, click))
+    }
+    pub fn register_call_handler<F, R>(&mut self, def: ToolDef, f: F)
+    where
+        F: Fn(Call, Value, Option<Arc<DispatchClick>>) -> R + Send + Sync + 'static,
+        R: Future<Output = ToolResult> + Send + 'static,
+    {
+        self.operations.remove(&def.name);
+        self.defs.retain(|d| d.name != def.name);
+        self.host.insert(
+            def.name.clone(),
+            Box::new(move |call, v, c| Box::pin(f(call, v, c))),
+        );
+        self.describe(def)
+    }
+    pub(crate) async fn host_call(
+        &self,
+        name: &str,
+        call: Call,
+        args: Value,
+        click: Option<Arc<DispatchClick>>,
+    ) -> ToolResult {
+        self.host[name](call, args, click).await
+    }
+    pub fn register_health(&mut self, provider: Arc<dyn HealthCheckProvider>) {
+        let health = HealthReportTool::new(provider);
+        self.describe(health.def().clone());
+        self.health = Some(health)
+    }
+    pub fn register_browser(&mut self, platform: Arc<dyn BrowserPlatform>) {
+        self.browser = Some(BrowserEngine::new(platform));
+        self.defs.extend(crate::browser::definitions())
+    }
+    pub fn register_recording_tools(&mut self) {
+        self.defs.extend(crate::recording::tools::definitions())
+    }
+    pub fn register_session_tools(&mut self) {
+        self.describe(crate::batch_tools::def());
+        for name in [
+            "start_session",
+            "get_session",
+            "list_sessions",
+            "end_session",
+        ] {
+            self.contract(name)
+        }
+    }
+    pub fn register_perception_tool(&mut self, client: impl Into<PerceptionClientHandle>) {
+        self.contract("parse_visual_regions");
+        self.perception = Some(Perception {
+            client: client.into(),
+        });
+    }
+    pub(crate) async fn check_screen<B: Backend>(
+        &self,
+        c: &Command<B>,
+        mode: PermissionMode,
+    ) -> Result<(), ToolResult> {
+        let physical = crate::lanes::is_physical_desktop_action(&c.name);
+        if physical
+            || matches!(
+                c.name.as_str(),
+                "get_window_state" | "get_desktop_state" | "debug_window_info"
+            )
+        {
+            if let Some(check) = &self.lock_probe {
+                check(&c.args)?
+            }
+        }
+        if physical && mode != PermissionMode::Unrestricted {
+            if let Some(check) = &self.prompt_probe {
+                check(&c.args)?
+            }
+        }
+        Ok(())
+    }
+    pub fn input_conformance_violations(&self, open: &[&str]) -> Vec<String> {
+        let mut violations = Vec::new();
+        for def in &self.defs {
+            let name = &def.name;
+            let schema = advertised_runtime_input_schema(name, &def.input_schema);
+            if schema["additionalProperties"] != false {
+                if !open.contains(&name.as_str()) {
+                    violations.push(format!("{name}: input schema is not closed"));
+                }
+                continue;
+            }
+            if schema.pointer("/properties/session").is_none() {
+                violations.push(format!("{name}: input schema does not accept `session`"));
+            }
+            let properties = &schema["properties"];
+            for field in schema["required"].as_array().into_iter().flatten() {
+                let field = field.as_str().unwrap_or_default();
+                if properties.get(field).is_none() {
+                    violations.push(format!("{name}: required `{field}` is not advertised"));
+                }
+            }
+        }
+        violations
+    }
+}
+pub(super) trait Factory: Send + Sync {
+    fn services(&self) -> &Services;
+    fn services_mut(&mut self) -> &mut Services;
+    fn base(&self) -> &Restrictions;
+    fn narrow(&mut self, extra: &Restrictions);
+    fn session(
+        self: Arc<Self>,
+        life: Life,
+        r: Restrictions,
+        mode: PermissionMode,
+    ) -> Arc<dyn Bound>;
+}
+impl<B: Backend> Factory for Driver<B> {
+    fn services(&self) -> &Services {
+        &self.services
+    }
+    fn services_mut(&mut self) -> &mut Services {
+        &mut self.services
+    }
+    fn narrow(&mut self, extra: &Restrictions) {
+        self.restrictions = self.restrictions.intersect(extra);
+    }
+    fn base(&self) -> &Restrictions {
+        &self.restrictions
+    }
+    fn session(
+        self: Arc<Self>,
+        life: Life,
+        r: Restrictions,
+        mode: PermissionMode,
+    ) -> Arc<dyn Bound> {
+        self.open(life, r, mode)
+    }
+}
+#[derive(Clone)]
+struct Headless(#[cfg(test)] bool);
+#[async_trait]
+impl Backend for Headless {
+    type Rows = ();
+    type Action = std::convert::Infallible;
+    fn bind(&self, _rows: Arc<Observations<()>>, _: Arc<CaptureService>) -> Self {
+        #[cfg(test)]
+        if self.0 {
+            _rows.publish_as(1, 42, 9, ());
+        }
+        self.clone()
+    }
+    fn decode(&self, _: Operation, _: Value, _: Call) -> Result<Self::Action, ToolResult> {
+        Err(ToolResult::error("no desktop backend"))
+    }
+    async fn execute(
+        &self,
+        a: Self::Action,
+        _: Option<Arc<DispatchClick>>,
+        _: Option<ProcessFingerprint>,
+    ) -> Result<Outcome, ToolResult> {
+        match a {}
+    }
+}
+pub struct Wire {
+    pub(super) driver: Arc<dyn Factory>,
+    pub(super) sessions: Mutex<BTreeMap<String, Arc<dyn Bound>>>,
+    pub(super) prefix: String,
+    pub mode: PermissionMode,
+    pub ceiling: Option<SessionModeCeiling>,
+    running: AtomicBool,
+}
+impl Deref for Wire {
+    type Target = Services;
+    fn deref(&self) -> &Services {
+        self.driver.services()
+    }
+}
+impl DerefMut for Wire {
+    fn deref_mut(&mut self) -> &mut Services {
+        Arc::get_mut(&mut self.driver)
+            .expect("finish configuration before serving requests")
+            .services_mut()
+    }
+}
+impl Default for Wire {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Wire {
+    #[cfg(test)]
+    pub(crate) fn seed_snapshot(&mut self) {
+        let mut seeded = Self::build(Headless(true));
+        std::mem::swap(&mut *seeded, &mut **self);
+        self.driver = seeded.driver.clone();
+    }
+    #[cfg(test)]
+    pub(crate) fn for_browser(
+        engine: Arc<BrowserEngine>,
+        provider: Option<Arc<dyn ProtectedConsentProvider>>,
+        direct: bool,
+    ) -> Self {
+        let mut w = Self::new_with_protected_consent_provider(provider);
+        if direct {
+            w.prefix.clear()
+        }
+        w.browser = Some(engine);
+        w.defs.extend(crate::browser::definitions());
+        w
+    }
+    pub fn for_process<E>(build: impl FnOnce() -> Result<Wire, E>) -> Result<Arc<Self>, E> {
+        let wire = with_runtime_scope(uuid::Uuid::new_v4().simple().to_string(), build)?;
+        Ok(wire.shared())
+    }
+    pub fn shared(self) -> Arc<Self> {
+        let wire = Arc::new(self);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let weak = Arc::downgrade(&wire);
+            let ttl = std::env::var("CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|v| *v > 0)
+                .map(std::time::Duration::from_secs)
+                .unwrap_or(session::DEFAULT_SESSION_IDLE_TTL);
+            handle.spawn(async move {
+                loop {
+                    tokio::time::sleep(ttl.min(std::time::Duration::from_secs(30))).await;
+                    let Some(wire) = weak.upgrade() else { break };
+                    if !wire.is_running() {
+                        break;
+                    }
+                    wire.sweep(ttl);
+                }
+            });
+        }
+        wire
+    }
+    pub fn runtime_session_key(&self, label: &str) -> String {
+        format!("{}{label}", self.prefix)
+    }
+    pub fn new() -> Self {
+        Self::new_with_protected_consent_provider(None)
+    }
+    pub fn new_with_protected_consent_provider(
+        provider: Option<Arc<dyn ProtectedConsentProvider>>,
+    ) -> Self {
+        let mut wire = Self::build(Headless(
+            #[cfg(test)]
+            false,
+        ));
+        wire.provider = provider;
+        wire
+    }
+    fn build<B: Backend>(os: B) -> Self {
+        let base = restrictions::configured_restrictions().unwrap_or_else(|_| Restrictions {
+            default_decision: restrictions::Decision::Deny,
+            ..Default::default()
+        });
+        let mut driver = Driver::new(os, base);
+        driver.services.instance = current_dispatch_runtime_scope()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let prefix = format!("__cua_runtime_{}:", driver.instance);
+
+        Self {
+            driver: Arc::new(driver),
+            prefix,
+            sessions: Default::default(),
+            mode: restrictions::configured_permission_mode().unwrap_or(PermissionMode::Standard),
+            ceiling: None,
+            running: AtomicBool::new(true),
+        }
+    }
+    pub fn install_desktop<B: Desktop>(&mut self, os: B, clipboard: Arc<dyn ClipboardBackend>) {
+        use Operation::*;
+        let mut wire = Self::build(os.clone());
+        wire.provider = self.provider.take();
+        wire.recording.observe_with(Arc::new(os.clone()));
+        wire.clipboard = Some(clipboard);
+        let mut extension = os.extension();
+        for op in [
+            ListApps,
+            ListWindows,
+            Window,
+            Launch,
+            Kill,
+            Activate,
+            SetFrame,
+            Menu,
+            Click,
+            Hover,
+            Drag,
+            TypeText,
+            PressKey,
+            SetValue,
+            Scroll,
+            Desktop,
+            SetCursor,
+            CursorState,
+            Permissions,
+        ] {
+            if op == Desktop {
+                wire.contract("clipboard_read");
+                wire.contract("clipboard_write")
+            }
+            for item in std::iter::once(op).chain(
+                extension
+                    .take_if(|(after, _)| *after == op)
+                    .map(|(_, native)| native),
+            ) {
+                wire.operations.insert(item.name().into(), item);
+                wire.describe(item.definition(B::PLATFORM));
+            }
+        }
+        *self = wire;
+    }
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+    pub async fn drain(&self) {
+        self.running.store(false, Ordering::Release);
+        let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        for s in &sessions {
+            s.end(session::SessionEndReason::ProcessExit)
+        }
+        for s in sessions {
+            s.life().wait().await
+        }
+        self.sessions.lock().unwrap().clear();
+        crate::observations::retire_runtime_scope(&self.instance);
+    }
+    pub fn shutdown(&self) {
+        self.running.store(false, Ordering::Release);
+        let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
+        for s in sessions.into_values() {
+            s.end(session::SessionEndReason::ProcessExit)
+        }
+    }
+    pub fn narrow(&mut self, extra: &Restrictions) {
+        Arc::get_mut(&mut self.driver)
+            .expect("configuration is sealed")
+            .narrow(extra)
+    }
+    pub fn runtime_scope_key(&self) -> &str {
+        &self.instance
+    }
+    pub fn tools_list(&self) -> Value {
+        let tools: Vec<_> = self
+            .defs
+            .iter()
+            .filter(|d| self.is_running() && self.driver.base().listable(&d.name))
+            .map(ToolDef::to_list_entry)
+            .collect();
+        json!({"tools":tools,"capability_version":CAPABILITY_VERSION,"schema_version":TOOLS_LIST_SCHEMA_VERSION,"enforcement_adapters":enforcement_adapter_inventory_json()})
+    }
+    pub async fn tools_list_live(&self) -> Value {
+        let mut list = self.tools_list();
+        if let Some(perception) = &self.perception {
+            if let Some(note) = perception.list_description_note().await {
+                if let Some(e) = list["tools"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|e| e["name"] == "parse_visual_regions")
+                {
+                    e["description"] = json!(format!(
+                        "{note} {}",
+                        e["description"].as_str().unwrap_or_default()
+                    ))
+                }
+            }
+        }
+        list
+    }
+}
+impl Drop for Wire {
+    fn drop(&mut self) {
+        self.shutdown()
+    }
+}
+
+thread_local! {static CONSTRUCTION_RUNTIME_SCOPE:std::cell::RefCell<Option<String>>=const{std::cell::RefCell::new(None)};}
+pub fn current_dispatch_runtime_scope() -> Option<String> {
+    CONSTRUCTION_RUNTIME_SCOPE.with(|s| s.borrow().clone())
+}
+#[doc(hidden)]
+pub fn with_runtime_scope<T>(scope: String, action: impl FnOnce() -> T) -> T {
+    struct RestoreScope(Option<String>);
+    impl Drop for RestoreScope {
+        fn drop(&mut self) {
+            CONSTRUCTION_RUNTIME_SCOPE.with(|scope| {
+                scope.replace(self.0.take());
+            });
+        }
+    }
+    let previous = CONSTRUCTION_RUNTIME_SCOPE.with(|current| current.replace(Some(scope)));
+    let _restore = RestoreScope(previous);
+    action()
+}

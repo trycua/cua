@@ -7,17 +7,16 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use tracing::warn;
 
-use crate::authorization::authorize_tool_call;
-use crate::driver_surface::DriverSurface;
 use crate::mcp_result::{conforming_tool_result, tool_error_result};
 use crate::protocol::{initialize_result, InitializeMetadata, Request, Response, ResponseBody};
+use crate::restrictions::authorize_tool_call;
 use crate::session::SessionTransport;
-use crate::tool::ToolRegistry;
+use crate::wire::Wire;
 
 /// Runtime contract consumed by protocol adapters such as MCP.
 ///
 /// The standalone server implements this with the public Cua Driver SDK; the
-/// `ToolRegistry` implementation remains for core-level tests and embedders.
+/// `Wire` implementation remains for core-level tests and embedders.
 /// Keeping the protocol dependent on this small contract prevents transports
 /// from reaching through the SDK into its private platform registry.
 #[async_trait::async_trait]
@@ -40,20 +39,30 @@ pub trait ToolProvider: Send + Sync {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String>;
+
+    /// The connection lease is authenticated by the transport and cannot be supplied by clients.
+    async fn invoke_with_transport(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        _owner: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        self.invoke_tool(name, arguments).await
+    }
 }
 
 #[async_trait::async_trait]
-impl ToolProvider for ToolRegistry {
+impl ToolProvider for Wire {
     async fn tools_list(&self) -> serde_json::Value {
-        ToolRegistry::tools_list_live(self).await
+        Wire::tools_list_live(self).await
     }
 
     fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
-        std::borrow::Cow::Owned(ToolRegistry::tools_list(self))
+        std::borrow::Cow::Owned(Wire::tools_list(self))
     }
 
     fn is_known_tool(&self, name: &str) -> bool {
-        ToolRegistry::is_known_tool(self, name)
+        self.get_def(name).is_some()
     }
 
     async fn invoke_tool(
@@ -61,38 +70,16 @@ impl ToolProvider for ToolRegistry {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        serde_json::to_value(self.invoke_from_trusted_adapter(name, arguments).await)
+        self.invoke_with_transport(name, arguments, None).await
+    }
+    async fn invoke_with_transport(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        owner: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        serde_json::to_value(self.invoke_transport(name, arguments, owner).await)
             .map_err(|error| format!("Serialize error: {error}"))
-    }
-}
-
-/// A shut-down surface offers no tools and answers no call.
-#[async_trait::async_trait]
-impl ToolProvider for DriverSurface {
-    async fn tools_list(&self) -> serde_json::Value {
-        if !self.is_running() {
-            return serde_json::json!({"tools": []});
-        }
-        self.registry().tools_list_live().await
-    }
-
-    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
-        std::borrow::Cow::Owned(self.registry().tools_list())
-    }
-
-    fn is_known_tool(&self, name: &str) -> bool {
-        DriverSurface::is_known_tool(self, name)
-    }
-
-    async fn invoke_tool(
-        &self,
-        name: &str,
-        arguments: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
-        let result = DriverSurface::invoke_from_trusted_adapter(self, name, arguments)
-            .await
-            .ok_or("the Cua Driver runtime has been shut down")?;
-        serde_json::to_value(result).map_err(|error| format!("Serialize error: {error}"))
     }
 }
 
@@ -419,7 +406,7 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
 /// per-call telemetry one definition without retaining selectors, text, URLs,
 /// or any other tool argument.
 pub fn is_computer_action(tool_name: &str) -> bool {
-    crate::tool::default_capabilities_for(tool_name)
+    crate::wire::default_capabilities_for(tool_name)
         .iter()
         .any(|capability| {
             capability.starts_with("input.pointer.")
@@ -888,31 +875,13 @@ async fn dispatch_request(
                     );
                 }
 
-                let public_session = call
-                    .args
-                    .get("session")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|session| !session.is_empty())
-                    .map(str::to_owned);
-                if let Some(arguments) = call.args.as_object_mut() {
-                    if let Some(session) = public_session.as_deref().or(transport_session) {
-                        arguments.insert(
-                            "_session_id".to_owned(),
-                            serde_json::Value::String(session.to_owned()),
-                        );
-                    }
-                    if let Some(owner) = transport_session.or(public_session.as_deref()) {
-                        arguments.insert(
-                            "_transport_session_id".to_owned(),
-                            serde_json::Value::String(owner.to_owned()),
-                        );
-                    }
-                }
-
                 // Both arms answer through the shared boundary, so a tool
                 // payload and an invocation failure are held to the same
                 // advertised `outputSchema`.
-                let result = match provider.invoke_tool(&call.name, call.args).await {
+                let result = match provider
+                    .invoke_with_transport(&call.name, call.args, transport_session)
+                    .await
+                {
                     Ok(result) => result,
                     Err(error) => tool_error_result(error, serde_json::json!({"exit_code": 1})),
                 };
@@ -1103,6 +1072,7 @@ mod observation_tests {
     use std::sync::Mutex;
 
     struct CapturingProvider {
+        owner: Mutex<Option<String>>,
         arguments: Mutex<Option<serde_json::Value>>,
     }
 
@@ -1125,6 +1095,15 @@ mod observation_tests {
             _name: &str,
             arguments: serde_json::Value,
         ) -> Result<serde_json::Value, String> {
+            self.invoke_with_transport(_name, arguments, None).await
+        }
+        async fn invoke_with_transport(
+            &self,
+            _name: &str,
+            arguments: serde_json::Value,
+            owner: Option<&str>,
+        ) -> Result<serde_json::Value, String> {
+            *self.owner.lock().unwrap() = owner.map(str::to_owned);
             self.arguments.lock().unwrap().replace(arguments);
             Ok(serde_json::json!({"content": [], "isError": false}))
         }
@@ -1137,6 +1116,7 @@ mod observation_tests {
     #[tokio::test]
     async fn mcp_boundary_replaces_forged_reserved_fields_with_host_evidence() {
         let provider = CapturingProvider {
+            owner: Default::default(),
             arguments: Mutex::new(None),
         };
         let request: Request = serde_json::from_value(serde_json::json!({
@@ -1158,14 +1138,19 @@ mod observation_tests {
         assert!(matches!(response.body, ResponseBody::Result { .. }));
 
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
-        assert_eq!(arguments["_session_id"], "public");
-        assert_eq!(arguments["_transport_session_id"], "public");
+        assert!(
+            arguments.get("_session_id").is_none()
+                && arguments.get("_transport_session_id").is_none()
+        );
+        assert_eq!(arguments["session"].as_str(), Some("public"));
+        assert_eq!(provider.owner.lock().unwrap().as_deref(), None);
         assert!(arguments.get("_protected_process_fingerprint").is_none());
     }
 
     #[tokio::test]
     async fn trusted_transport_boundary_keeps_public_label_separate_from_owner() {
         let provider = CapturingProvider {
+            owner: Default::default(),
             arguments: Mutex::new(None),
         };
         let request: Request = serde_json::from_value(serde_json::json!({
@@ -1193,14 +1178,22 @@ mod observation_tests {
         assert!(matches!(response.body, ResponseBody::Result { .. }));
 
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
-        assert_eq!(arguments["_session_id"], "public");
-        assert_eq!(arguments["_transport_session_id"], "mcp-trusted-lease");
+        assert!(
+            arguments.get("_session_id").is_none()
+                && arguments.get("_transport_session_id").is_none()
+        );
+        assert_eq!(arguments["session"].as_str(), Some("public"));
+        assert_eq!(
+            provider.owner.lock().unwrap().as_deref(),
+            Some("mcp-trusted-lease")
+        );
         assert!(arguments.get("_protected_process_fingerprint").is_none());
     }
 
     #[tokio::test]
     async fn trusted_transport_boundary_mints_implicit_identity_from_lease() {
         let provider = CapturingProvider {
+            owner: Default::default(),
             arguments: Mutex::new(None),
         };
         let request: Request = serde_json::from_value(serde_json::json!({
@@ -1226,8 +1219,15 @@ mod observation_tests {
         assert!(matches!(response.body, ResponseBody::Result { .. }));
 
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
-        assert_eq!(arguments["_session_id"], "mcp-trusted-lease");
-        assert_eq!(arguments["_transport_session_id"], "mcp-trusted-lease");
+        assert!(
+            arguments.get("_session_id").is_none()
+                && arguments.get("_transport_session_id").is_none()
+        );
+        assert_eq!(arguments["session"].as_str(), None);
+        assert_eq!(
+            provider.owner.lock().unwrap().as_deref(),
+            Some("mcp-trusted-lease")
+        );
     }
 
     #[test]

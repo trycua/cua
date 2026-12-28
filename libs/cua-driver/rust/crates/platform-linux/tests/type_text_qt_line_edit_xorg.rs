@@ -45,7 +45,7 @@ t = QtCore.QTimer(); t.timeout.connect(dump); t.start(50)
 win.show(); other.setFocus(); app.exec()
 "#;
 
-fn token(registry: &cua_driver_core::tool::ToolRegistry, qt: &Fixture, label: &str) -> Value {
+fn token(registry: &cua_driver_core::wire::Wire, qt: &Fixture, label: &str) -> Value {
     let state = runtime().block_on(registry.invoke(
         "get_window_state",
         json!({"pid": qt.pid(), "window_id": qt.window, "tree_format": "elements"}),
@@ -63,7 +63,7 @@ fn token(registry: &cua_driver_core::tool::ToolRegistry, qt: &Fixture, label: &s
 }
 
 fn type_text(
-    registry: &cua_driver_core::tool::ToolRegistry,
+    registry: &cua_driver_core::wire::Wire,
     qt: &Fixture,
     token: &Value,
     text: &str,

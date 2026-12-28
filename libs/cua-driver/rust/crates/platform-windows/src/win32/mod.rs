@@ -16,7 +16,7 @@ pub(crate) use apps::{
 pub(crate) use installed_apps::{list_installed_apps, InstalledApp};
 pub(crate) use windows::{
     capture_foreground_target, find_new_explorer_windows, foreground_after_click_matches,
-    foreground_matches_target_or_owned_window, hosted_app_pid, launch_or_reuse_packaged_app,
+    foreground_matches_target_or_owned_window, launch_or_reuse_packaged_app,
     list_windows_via_win32, lookup_window_for_pid, owned_windows, probe_packaged_launch_windows,
     snapshot_visible_explorer_windows, visible_windows, window_closed_or_hidden,
     window_display_scale, window_monitor_dpi, window_owner, window_owner_pid, PidWindowLookup,

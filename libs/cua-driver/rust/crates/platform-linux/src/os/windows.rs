@@ -49,7 +49,7 @@ pub(crate) fn list(scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
 #[cfg(test)]
 mod tests {
     use crate::{test_env, wayland::ENABLE_WAYLAND_ENV};
-    use cua_driver_core::{os_backend::Operation, tool::Tool};
+    use cua_driver_core::os_backend::Operation;
     use serde_json::json;
 
     #[tokio::test]

@@ -6,7 +6,7 @@
 //! decided here.
 
 use super::Dispatch;
-use crate::tool::DesktopLease;
+use crate::lanes::DesktopLease;
 use anyhow::{bail, Result};
 use std::time::{Duration, Instant};
 

@@ -16,7 +16,6 @@ use crate::{
     recording::{EvidenceSource, StateCaptureBudget},
     screen_lock::{admit, LockScope, LockState},
     snapshot_test_support::Payload,
-    tool::Tool,
     walk_budget::WalkOutcome,
 };
 use async_trait::async_trait;
@@ -355,10 +354,10 @@ impl<const OS: char> Fake<OS> {
     fn answer(&self, mut args: Value) -> Value {
         args["pid"] = json!(4);
         args["window_id"] = json!(9);
-        if args["_session_id"].is_null() {
-            args["_session_id"] = json!(SESSION);
+        if args["session"].is_null() {
+            args["session"] = json!(SESSION);
         }
-        let tool = DesktopTool::new(self.clone(), Operation::Window);
+        let tool = TestOperation::new(self.clone(), Operation::Window);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let answer = runtime.block_on(tool.invoke(args));
         // A native call that is still running keeps its thread.
@@ -544,13 +543,17 @@ fn an_image_is_registered_only_when_actions_may_name_it() {
     for (args, mime, registered) in [
         (json!({}), "image/png", true),
         (json!({"screenshot_format": "jpeg"}), "image/jpeg", false),
-        (json!({"_observation_only": true}), "image/png", false),
+        (
+            json!({"display_only": true,"include_accessibility_tree":false}),
+            "image/png",
+            false,
+        ),
         (
             json!({"display_only": true, "include_accessibility_tree": false}),
             "image/png",
             false,
         ),
-        (json!({"_session_id": ended}), "image/png", false),
+        (json!({"session": ended}), "image/png", false),
     ] {
         let response = Fake::<WINDOWS>::default().answer(args.clone());
         let image = parts(&response)
@@ -693,7 +696,7 @@ fn a_walk_that_never_returns_leaves_the_image() {
 fn an_unanswered_walk_ends_the_call_only_without_an_image() {
     let os = Fake::<MACOS>::default();
     let answer = |shot: Shot| {
-        let args = json!({"pid": 4, "window_id": 9, "_session_id": SESSION});
+        let args = json!({"pid": 4, "window_id": 9, "session": SESSION});
         let read =
             WindowRead::parse(&args, &OsCapabilities::MACOS, Fake::<MACOS>::WALK_LIMITS).unwrap();
         let waited = Duration::from_secs(11);
@@ -763,7 +766,7 @@ fn a_capture_is_retaken_once_when_it_does_not_match_the_window() {
 fn an_observation_only_read_leaves_the_window_s_state_alone() {
     let os = Fake::<LINUX>::default();
     let id = os.seed(Some(3.));
-    let response = os.answer(json!({"_observation_only": true}));
+    let response = os.answer(json!({"display_only": true}));
     assert!(response["structuredContent"].get("snapshot_id").is_none());
     assert_eq!(os.frame(), Ok(3.0));
     let token = crate::element_token::token_for(id, 0);
@@ -914,12 +917,12 @@ fn a_click_after_a_tree_only_read_uses_the_earlier_screenshot() {
         max_elements: 20,
         max_depth: None,
     };
-    let click = Call::parse(&json!({"pid":1,"window_id":2,"x":40,"y":30,"_session_id":"a"}));
+    let click = Call::parse(&json!({"pid":1,"window_id":2,"x":40,"y":30,"session":"a"}));
     for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
         let store = Observations::new();
         let read = |screenshot: bool, (size, display_scale)| {
             let args = json!({
-                "pid": 1, "window_id": 2, "include_screenshot": screenshot, "_session_id": "a",
+                "pid": 1, "window_id": 2, "include_screenshot": screenshot, "session": "a",
             });
             let read = WindowRead::parse(&args, &OsCapabilities::of(platform), limits).unwrap();
             let image = read.should_capture.then_some((2., (800, 600)));

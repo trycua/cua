@@ -244,3 +244,48 @@ pub fn ensure_nested_session() {
         }
     });
 }
+
+/// Retain a real in-flight operation for the worker cancellation tests.
+#[cfg(test)]
+async fn admitted_worker() -> (
+    cua_driver_core::wire::Wire,
+    String,
+    cua_driver_core::session::WorkerLease,
+) {
+    use cua_driver_core::{
+        protocol::ToolResult,
+        session,
+        wire::{ToolDef, Wire},
+    };
+    let mut wire = Wire::new();
+    let (send, recv) = tokio::sync::oneshot::channel();
+    let send = std::sync::Mutex::new(Some(send));
+    wire.register_call_handler(
+        ToolDef {
+            name: "worker".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type":"object"}),
+            read_only: true,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        },
+        move |call, _, _| {
+            let id = call.session().unwrap();
+            let lease = session::retain_worker(id, id).unwrap();
+            send.lock()
+                .unwrap()
+                .take()
+                .unwrap()
+                .send(lease)
+                .ok()
+                .unwrap();
+            async { ToolResult::text("ok") }
+        },
+    );
+    let _ = wire
+        .invoke("worker", serde_json::json!({"session":"test-worker"}))
+        .await;
+    let id = wire.runtime_session_key("test-worker");
+    (wire, id, recv.await.unwrap())
+}

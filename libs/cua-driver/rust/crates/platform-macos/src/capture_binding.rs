@@ -31,7 +31,7 @@ impl MacCaptureBindings {
     pub(crate) fn admit_window_click(
         &self,
         capture_id: &str,
-        call: &cua_driver_core::call::Call,
+        call: &cua_driver_core::command::Call,
         pid: i32,
         window_id: u32,
         native: (u32, u32),
@@ -49,7 +49,7 @@ impl MacCaptureBindings {
     pub(crate) fn admit_desktop_click(
         &self,
         capture_id: &str,
-        call: &cua_driver_core::call::Call,
+        call: &cua_driver_core::command::Call,
         x: f64,
         y: f64,
     ) -> Result<(f64, f64), Refusal> {
@@ -73,7 +73,7 @@ impl MacCaptureBindings {
     fn admit_with_live_dimensions(
         &self,
         capture_id: &str,
-        call: &cua_driver_core::call::Call,
+        call: &cua_driver_core::command::Call,
         target: CaptureTarget,
         current_native_action_dimensions: NativeActionDimensions,
         x: f64,
@@ -99,12 +99,9 @@ impl MacCaptureBindings {
             .map_err(|error: CaptureActionError| Refusal::capture(&error.into()))
     }
 
-    pub(crate) fn retire_session(&self, session_id: &str) {
+    #[cfg(test)]
+    fn retire_session(&self, session_id: &str) {
         self.service.retire_session_id(session_id);
-    }
-
-    pub(crate) fn retire_runtime(&self) {
-        self.service.retire_runtime();
     }
 }
 
@@ -117,8 +114,8 @@ mod tests {
     use super::*;
     use crate::os::testing::Published;
 
-    fn args(session: &str) -> cua_driver_core::call::Call {
-        cua_driver_core::call::Call::parse(&serde_json::json!({ "_session_id": session }))
+    fn args(session: &str) -> cua_driver_core::command::Call {
+        cua_driver_core::command::Call::parse(&serde_json::json!({ "session": session }))
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {
@@ -132,7 +129,7 @@ mod tests {
 
     fn publish(
         bindings: &MacCaptureBindings,
-        call: &cua_driver_core::call::Call,
+        call: &cua_driver_core::command::Call,
         target: CaptureTarget,
         encoded: (u32, u32),
         native: (u32, u32),
@@ -147,7 +144,7 @@ mod tests {
     fn admit_desktop(
         bindings: &MacCaptureBindings,
         capture_id: &str,
-        args: &cua_driver_core::call::Call,
+        args: &cua_driver_core::command::Call,
         x: f64,
         y: f64,
         native: (u32, u32),
@@ -165,7 +162,7 @@ mod tests {
     fn admit_window(
         bindings: &MacCaptureBindings,
         capture_id: &str,
-        args: &cua_driver_core::call::Call,
+        args: &cua_driver_core::command::Call,
         (pid, window_id): (u32, u64),
         x: f64,
         y: f64,

@@ -11,8 +11,8 @@ use crate::{
         background_input_capability_report, BackgroundAction, BackgroundTargetFacts,
         ExactWindowTarget,
     },
-    call::Call,
     capture_runtime::CaptureTarget,
+    command::Call,
     desktop_state::spawn_blocking,
     image_utils::{capped_dimensions, ScreenshotEncoding},
     observations::{FrameUpdate, Rows, SnapshotUpdate, WindowGeometry},
@@ -51,7 +51,7 @@ const SHOT_GRACE: Duration = Duration::from_millis(250);
 /// landed a uniform 0.94x short.
 const MODEL_PIXELS: u64 = 1_150_000;
 
-pub(super) struct WindowRead {
+pub struct WindowRead {
     pub call: Call,
     pub pid: u32,
     pub window_id: Option<u64>,
@@ -63,7 +63,7 @@ pub(super) struct WindowRead {
     pub max_image_dimension: Option<u32>,
     pub encoding: ScreenshotEncoding,
     pub defaults: WalkDefaults,
-    pub view: WindowView,
+    pub(crate) view: WindowView,
 }
 
 pub(crate) struct WindowView {
@@ -80,7 +80,7 @@ impl WindowRead {
         limits: WalkLimits,
     ) -> Result<Self, ToolResult> {
         let display_only = window_state_view::display_only(args)?;
-        let observation_only = display_only || args["_observation_only"] == true;
+        let observation_only = display_only;
         let pid = args.require_u32("pid")?;
         let window_id = match args.opt_u64("window_id") {
             None if !os.finds_window => Some(args.require_u64("window_id")?),
@@ -459,8 +459,10 @@ pub(super) struct Observed<S> {
     pub timings: Timings,
 }
 
-pub(crate) async fn window<B: OsBackend>(os: &B, args: &Value) -> Result<ToolResult, ToolResult> {
-    let read = WindowRead::parse(args, &os.capabilities(), B::WALK_LIMITS)?;
+pub(crate) async fn window<B: OsBackend>(
+    os: &B,
+    read: WindowRead,
+) -> Result<ToolResult, ToolResult> {
     let observed = observe(os, &read).await?;
     let os = os.clone();
     let done = spawn_blocking(move || finish(&os, read, observed)).await;

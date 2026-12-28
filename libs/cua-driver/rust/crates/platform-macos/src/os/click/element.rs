@@ -38,7 +38,7 @@ use crate::{
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
     background_input::BackgroundAction,
-    delivery::DeliveryMode,
+    command::DeliveryMode,
     desktop_state::{desktop, Dispatch},
     element_token::STALE_TOKEN_ERROR,
     interactive_input::PointerButton,

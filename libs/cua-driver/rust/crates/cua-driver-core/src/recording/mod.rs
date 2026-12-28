@@ -832,3 +832,39 @@ fn validate_video_metadata(meta: VideoMetadata) -> anyhow::Result<VideoMetadata>
 
 #[cfg(test)]
 mod tests;
+
+impl RecordingSession {
+    pub(crate) fn begin_turn_if_armed<B: crate::driver::Backend>(
+        &self,
+        id: &str,
+        owner: &str,
+        cmd: &crate::driver::Command<B>,
+        captures: &crate::capture_runtime::CaptureService,
+    ) -> Option<PendingTurn> {
+        if !self.is_armed()
+            || cmd.read_only
+            || matches!(
+                cmd.name.as_str(),
+                "start_recording" | "stop_recording" | "run_steps"
+            )
+        {
+            return None;
+        }
+        let name = &cmd.name;
+        let args = crate::wire::recording_args_for(name, &cmd.args);
+        let caller = RecordingCaller {
+            session: Some(id),
+            transport: Some(owner),
+        };
+        crate::blocking::run_blocking_section(|| {
+            if name == "browser_cdp" || crate::wire::is_existing_profile_prepare(name, &cmd.args) {
+                self.begin_private_turn(name, &args, now_ms(), caller)
+            } else {
+                let hint = (name == "click")
+                    .then(|| captures.predict_for_session(&args, Some(id)))
+                    .flatten();
+                self.begin_turn_with_refusal_hint(name, &args, now_ms(), caller, hint)
+            }
+        })
+    }
+}

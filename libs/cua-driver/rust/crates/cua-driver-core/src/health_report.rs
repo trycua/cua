@@ -33,10 +33,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use crate::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
+use crate::{protocol::ToolResult, wire::ToolDef};
 
 // ── Canonical check names ────────────────────────────────────────────────────
 //
@@ -505,13 +502,12 @@ Stability: schema_version="1" is the contract. Future breaking changes will be `
     }
 }
 
-#[async_trait]
-impl Tool for HealthReportTool {
-    fn def(&self) -> &ToolDef {
+impl HealthReportTool {
+    pub fn def(&self) -> &ToolDef {
         &self.def
     }
 
-    async fn invoke(&self, args: Value) -> ToolResult {
+    pub async fn invoke(&self, args: Value) -> ToolResult {
         let include = parse_string_set(args.get("include"));
         let skip = parse_string_set(args.get("skip"));
 

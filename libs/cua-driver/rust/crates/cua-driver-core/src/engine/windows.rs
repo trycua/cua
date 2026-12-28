@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::{
-    call::Call,
-    delivery::DeliveryMode,
+    command::Call,
+    command::DeliveryMode,
     engine::apps::WindowFilter,
     os_backend::{
         OsBackend, OsCapabilities, Refusal, RefusalCode, WindowInventory, WindowRecord, WindowScope,
@@ -30,7 +30,7 @@ impl Menu {
         mut args: Value,
         default_window: impl FnOnce(u32) -> Option<u64>,
     ) -> Result<Self, ToolResult> {
-        let prompt = PromptInput::from_args(&args);
+        let prompt = PromptInput::Refuse;
         let delivery = DeliveryMode::from_args(&args);
         if args["window_id"].is_null() {
             let pid = args["pid"].as_u64().and_then(|pid| pid.try_into().ok());

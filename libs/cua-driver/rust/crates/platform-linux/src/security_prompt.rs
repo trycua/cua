@@ -13,9 +13,7 @@
 //! layer-shell prompts are not yet enumerated and are therefore not detected by
 //! this guard.
 
-use cua_driver_core::security_prompt::{
-    self, LinuxProcessIdentity, PromptTarget, SecurityPromptGuardTool,
-};
+use cua_driver_core::security_prompt::{self, LinuxProcessIdentity};
 use serde_json::Value;
 
 use crate::x11::WindowInfo;
@@ -112,14 +110,17 @@ fn owner_among(args: &Value, windows: anyhow::Result<Vec<WindowInfo>>) -> Option
     on_screen.chain(targeted).find_map(prompt_owner_for_window)
 }
 
-pub(crate) fn guard<T: PromptTarget>(tool: T) -> SecurityPromptGuardTool<T> {
-    SecurityPromptGuardTool::new(
-        tool,
-        |pid| prompt_owner_for(Some(pid), None),
-        |args| owner_among(args, crate::wayland::list_windows_checked(None)),
-    )
+pub(crate) fn check(args: &Value) -> Result<(), cua_driver_core::os_backend::Refusal> {
+    let owner = args["pid"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .and_then(|p| prompt_owner_for(Some(p), None))
+        .or_else(|| owner_among(args, crate::wayland::list_windows_checked(None)));
+    if let Some(owner) = owner {
+        return Err(security_prompt::refusal(&owner));
+    }
+    Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,7 +9,7 @@ pub mod foreground;
 mod loan;
 mod machine;
 mod undo;
-use crate::tool::DesktopLease;
+use crate::lanes::DesktopLease;
 pub(crate) use loan::acquired;
 use loan::Owner;
 pub use loan::{

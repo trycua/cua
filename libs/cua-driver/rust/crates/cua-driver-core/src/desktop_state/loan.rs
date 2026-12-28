@@ -7,7 +7,7 @@
 
 use super::machine::{initialized, isolated, unpoisoned, DesktopSnapshot, State};
 use super::{desktop, DesktopMode, DesktopState, Dispatch, Event, Window};
-use crate::tool::DesktopLease;
+use crate::lanes::DesktopLease;
 use anyhow::{bail, ensure, Result};
 use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -1115,7 +1115,7 @@ mod tests {
     fn foreground_cursor_is_scoped_to_a_live_opt_in() {
         use crate::agent_cursor::{forget_input_origin, overlay_suppressed, set_explicit_cursor};
         let key = "test.explicit.foreground.cursor";
-        let args = serde_json::json!({"_session_id":key});
+        let args = serde_json::json!({"session":key});
         let visible = || {
             Dispatch {
                 mode: DesktopMode::Foreground,
@@ -1126,7 +1126,7 @@ mod tests {
                 use cua_driver_contract::Platform::{Linux, Macos, Windows};
                 let visible = !overlay_suppressed(key);
                 for platform in [Linux, Macos, Windows] {
-                    let id = crate::call::Call::parse(&args).cursor_key(platform);
+                    let id = crate::command::Call::parse(&args).cursor_key(platform);
                     assert_eq!(id, if visible { key } else { "" });
                 }
                 visible

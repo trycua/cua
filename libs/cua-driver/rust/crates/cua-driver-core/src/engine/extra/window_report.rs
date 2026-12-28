@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::{protocol::ToolResult, tool::ToolDef};
+use crate::{protocol::ToolResult, wire::ToolDef};
 use serde::Serialize;
 use serde_json::{json, Value};
 

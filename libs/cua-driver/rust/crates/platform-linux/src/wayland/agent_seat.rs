@@ -50,10 +50,6 @@ pub(crate) fn end_session(owner: &str) {
     transport::cleanup_session(owner);
 }
 
-pub(crate) fn end_runtime(prefix: &str) {
-    transport::cleanup_runtime(prefix);
-}
-
 /// Coordinates are window-local logical units. Hyprland's existing capture()
 /// normalizes physical buffers to logical dimensions; tool routes undo only
 /// the later preview resize (or zoom), so no additional scale division belongs

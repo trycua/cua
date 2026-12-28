@@ -663,7 +663,7 @@ impl ObserveDispatcher {
     }
 
     fn run_loop(self: Arc<Self>) {
-        self.run_loop_with(|| crate::tool::DesktopLease::try_claim().is_some());
+        self.run_loop_with(|| crate::lanes::DesktopLease::try_claim().is_some());
     }
 
     fn run_loop_with(self: Arc<Self>, can_claim_lane: impl Fn() -> bool) {
@@ -862,7 +862,7 @@ impl DesktopState {
         let Some(feeder) = feeder else {
             return;
         };
-        let Some(_lease) = crate::tool::DesktopLease::try_claim() else {
+        let Some(_lease) = crate::lanes::DesktopLease::try_claim() else {
             return;
         };
         drop(_lease);
@@ -1771,7 +1771,7 @@ mod tests {
     async fn a_read_cannot_redirect_the_feeder_while_activation_is_starting() {
         let state = DesktopState::default();
         state.install(|_| panic!("changed an active subscription"));
-        let _call = crate::tool::DesktopCall::acquire().await.unwrap();
+        let _call = crate::lanes::DesktopCall::acquire().await.unwrap();
         state.observe_target(Window { id: 3, pid: 4 });
     }
 

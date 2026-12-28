@@ -395,7 +395,7 @@ async fn detached_worker_keeps_only_admitted_target_and_geometry() {
 
 #[test]
 fn recording_metadata_uses_snapshot_without_native_geometry() {
-    cua_driver_core::tool::with_runtime_scope("windows-recording-metadata-test".into(), || {
+    cua_driver_core::wire::with_runtime_scope("windows-recording-metadata-test".into(), || {
         let hits = Box::leak(Box::new(AtomicUsize::new(0)));
         let native = crate::os::backend::Native::for_test();
         let cache = &native.state.snapshots;

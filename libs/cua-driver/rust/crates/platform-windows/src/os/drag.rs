@@ -179,7 +179,7 @@ impl Native {
 
 #[cfg(test)]
 mod drag_modifier_tests {
-    use cua_driver_core::{os_backend::Operation, tool::Tool};
+    use cua_driver_core::os_backend::Operation;
     use serde_json::json;
 
     // A background drag posts mouse messages or injects pen input, neither of

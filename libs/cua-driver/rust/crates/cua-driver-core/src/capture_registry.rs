@@ -1230,13 +1230,21 @@ impl CaptureService {
     /// recording evidence) for calls that cannot dispatch. The refusals it
     /// reports are monotonic: an unknown, expired, or superseded capture never
     /// becomes admissible again.
-    pub fn predict_action_refusal(&self, args: &serde_json::Value) -> Option<&'static str> {
+    #[cfg(test)]
+    fn predict_action_refusal(&self, args: &serde_json::Value) -> Option<&'static str> {
+        self.predict_for_session(args, args["session"].as_str())
+    }
+    pub(crate) fn predict_for_session(
+        &self,
+        args: &serde_json::Value,
+        session: Option<&str>,
+    ) -> Option<&'static str> {
         let capture_id = args.get("capture_id")?.as_str()?;
         let id = match capture_id.parse::<CaptureId>() {
             Ok(id) => id,
             Err(error) => return Some(error.wire_code()),
         };
-        let Ok(binding) = self.session_binding(args["_session_id"].as_str()) else {
+        let Ok(binding) = self.session_binding(session) else {
             return Some("capture_binding_failed");
         };
         self.registry
@@ -2195,7 +2203,7 @@ mod tests {
         assert_eq!(
             service.predict_action_refusal(&serde_json::json!({
                 "capture_id": id.to_string(),
-                "_session_id": "session-a",
+                "session": "session-a",
             })),
             None
         );
@@ -2607,10 +2615,8 @@ mod tests {
     fn refusal_prediction_matches_admission_without_consuming_the_capture() {
         let clock = Arc::new(ManualClock::default());
         let service = CaptureService::with_clock(config(4, 10_000), clock.clone()).unwrap();
-        let args = serde_json::json!({"_session_id": "predict"});
-        let binding = service
-            .session_binding(args["_session_id"].as_str())
-            .unwrap();
+        let args = serde_json::json!({"session": "predict"});
+        let binding = service.session_binding(args["session"].as_str()).unwrap();
         let publish = || {
             service
                 .publish(CapturePublication {
@@ -2627,7 +2633,7 @@ mod tests {
         let with_capture = |id: &str, session: Option<&str>| {
             let mut value = serde_json::json!({"capture_id": id, "x": 0, "y": 0});
             if let Some(session) = session {
-                value["_session_id"] = serde_json::json!(session);
+                value["session"] = serde_json::json!(session);
             }
             value
         };

@@ -1,21 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use std::io::Write;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
-
-use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::{io::Write, time::Duration};
 
 use crate::{
-    authorization::PermissionMode,
-    observations::Observations,
     protocol::ToolResult,
-    session_authorization::{
-        EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
-    },
-    tool::{Tool, ToolDef, ToolRegistry},
+    restrictions::PermissionMode,
+    wire::{ToolDef, Wire},
 };
 
 /// A stand-in platform tool that records every call it receives and fails
@@ -27,18 +20,7 @@ struct Probe {
     pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>>,
 }
 
-#[async_trait]
-impl Tool for Probe {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    fn has_independent_input_lane(&self, _args: &Value) -> bool {
-        // Probes never send native input. Exact-window calls need not wait
-        // behind another test's physical desktop action and its retry timer.
-        true
-    }
-
+impl Probe {
     async fn invoke(&self, args: Value) -> ToolResult {
         self.calls.lock().unwrap().push(args.clone());
         self.pacings
@@ -72,14 +54,14 @@ impl Tool for Probe {
 }
 
 struct Harness {
-    registry: Arc<ToolRegistry>,
+    registry: Arc<Wire>,
     calls: std::collections::HashMap<&'static str, Arc<Mutex<Vec<Value>>>>,
     pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>>,
 }
 
 impl Harness {
     fn new() -> Self {
-        let mut registry = ToolRegistry::new();
+        let mut registry = Wire::new();
         let mut calls = std::collections::HashMap::new();
         let pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>> = Arc::default();
         for name in super::BATCHABLE_TOOLS
@@ -89,7 +71,7 @@ impl Harness {
         {
             let log = Arc::new(Mutex::new(Vec::new()));
             calls.insert(name, log.clone());
-            registry.register(Box::new(Probe {
+            let probe = Arc::new(Probe {
                 def: ToolDef {
                     name: name.into(),
                     description: "probe".into(),
@@ -133,16 +115,16 @@ impl Harness {
                 },
                 calls: log,
                 pacings: pacings.clone(),
-            }));
+            });
+            registry.register_handler(probe.def.clone(), move |args| {
+                let p = probe.clone();
+                async move { p.invoke(args).await }
+            });
         }
-        // Snapshot 1 is live and was taken of window 9 of pid 42; any other
-        // token is stale.
-        let reads = Arc::new(Observations::new());
-        reads.publish_as(1, 42, 9, ());
-        registry.set_observations(reads);
+        registry.mode = PermissionMode::Unrestricted;
+        registry.seed_snapshot();
         registry.register_session_tools();
         let registry = Arc::new(registry);
-        registry.init_self_weak();
         Self {
             registry,
             calls,
@@ -164,35 +146,28 @@ impl Harness {
     }
 
     async fn run(&self, args: Value) -> ToolResult {
-        self.registry
-            .invoke_with_context(super::RUN_STEPS_TOOL, args, context(None))
-            .await
+        self.registry.invoke(super::RUN_STEPS_TOOL, args).await
     }
 }
 
-fn context(manifest: Option<&str>) -> Arc<EffectiveAuthorizationContext> {
-    let mode = if manifest.is_some() {
-        PermissionMode::Bounded
-    } else {
-        PermissionMode::Unrestricted
-    };
-    let ceiling = SessionModeCeiling::for_trusted_sessions(
-        [mode],
-        mode == PermissionMode::Unrestricted,
-        Duration::from_secs(60),
-        Duration::from_secs(30),
-    )
-    .unwrap();
-    let manifest = manifest.map(|source| {
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(source.as_bytes()).unwrap();
-        Arc::new(crate::session_manifest::load_manifest(file.path()).expect("manifest loads"))
-    });
-    SessionAuthorizationRegistry::with_ceiling(ceiling)
-        .compatibility_context(mode, manifest)
-        .unwrap()
+async fn restricted(harness: &Harness, tool: &str, args: Value, source: &str) -> ToolResult {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(source.as_bytes()).unwrap();
+    let manifest = crate::restrictions::load_manifest(file.path()).unwrap();
+    let mut wire = Wire::new();
+    wire.mode = PermissionMode::Bounded;
+    wire.narrow(&manifest);
+    wire.register_session_tools();
+    for (name, log) in &harness.calls {
+        let def = harness.registry.get_def(name).unwrap().clone();
+        let log = log.clone();
+        wire.register_handler(def, move |args| {
+            log.lock().unwrap().push(args);
+            async { ToolResult::text("done") }
+        });
+    }
+    wire.invoke(tool, args).await
 }
-
 fn text(result: &ToolResult) -> String {
     result
         .content
@@ -536,18 +511,17 @@ async fn every_step_runs_in_the_batch_session() {
 async fn each_step_is_held_to_the_capability_manifest() {
     let harness = Harness::new();
     let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_steps, click]\n";
-    let result = harness
-        .registry
-        .invoke_with_context(
-            super::RUN_STEPS_TOOL,
-            json!({"steps": [
-                {"tool": "click", "args": {"pid": 42}},
-                {"tool": "set_value", "args": {"pid": 42, "text": "secret"}},
-                {"tool": "click", "args": {"pid": 42}},
-            ]}),
-            context(Some(manifest)),
-        )
-        .await;
+    let result = restricted(
+        &harness,
+        super::RUN_STEPS_TOOL,
+        json!({"steps": [
+            {"tool": "click", "args": {"pid": 42}},
+            {"tool": "set_value", "args": {"pid": 42, "text": "secret"}},
+            {"tool": "click", "args": {"pid": 42}},
+        ]}),
+        manifest,
+    )
+    .await;
     assert_eq!(result.is_error, Some(true));
     let message = text(&result);
     let structured = result.structured_content.unwrap();
@@ -565,14 +539,13 @@ async fn each_step_is_held_to_the_capability_manifest() {
 async fn the_batch_itself_needs_the_manifest_to_allow_it() {
     let harness = Harness::new();
     let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [click]\n";
-    let result = harness
-        .registry
-        .invoke_with_context(
-            super::RUN_STEPS_TOOL,
-            json!({"steps": [{"tool": "click", "args": {"pid": 42}}]}),
-            context(Some(manifest)),
-        )
-        .await;
+    let result = restricted(
+        &harness,
+        super::RUN_STEPS_TOOL,
+        json!({"steps": [{"tool": "click", "args": {"pid": 42}}]}),
+        manifest,
+    )
+    .await;
     assert_eq!(result.is_error, Some(true));
     assert_eq!(harness.hits("click"), 0);
 }
@@ -582,14 +555,13 @@ async fn the_batch_itself_needs_the_manifest_to_allow_it() {
 async fn a_manifest_that_allows_a_batch_still_checks_each_step() {
     let harness = Harness::new();
     let manifest = "version: 2\nmode: bounded\nexpires_after: 1h\nidle_timeout: 30m\nallow:\n  tools: [run_steps, click]\n";
-    let result = harness
-        .registry
-        .invoke_with_context(
-            super::RUN_STEPS_TOOL,
-            json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7}}]}),
-            context(Some(manifest)),
-        )
-        .await;
+    let result = restricted(
+        &harness,
+        super::RUN_STEPS_TOOL,
+        json!({"steps": [{"tool": "click", "args": {"pid": 42, "window_id": 7}}]}),
+        manifest,
+    )
+    .await;
     // The batch itself is allowed: the refusal comes from its first step,
     // whose pid the manifest does not declare.
     let message = text(&result);
@@ -847,11 +819,7 @@ async fn numeric_set_value_matches_direct_and_batched_string_arguments() {
         let harness = Harness::new();
         harness
             .registry
-            .invoke_with_context(
-                "set_value",
-                json!({"pid": 42, "value": value}),
-                context(None),
-            )
+            .invoke("set_value", json!({"pid": 42, "value": value}))
             .await;
         assert_eq!(harness.last("set_value")["value"], expected);
         let result = harness
@@ -867,7 +835,7 @@ async fn numeric_set_value_matches_direct_and_batched_string_arguments() {
     let unrelated = Harness::new();
     unrelated
         .registry
-        .invoke_with_context("type_text", json!({"value": 4.5}), context(None))
+        .invoke("type_text", json!({"value": 4.5}))
         .await;
     assert_eq!(unrelated.last("type_text")["value"], json!(4.5));
     // Text must remain byte-for-byte unchanged, even when it looks numeric.

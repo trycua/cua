@@ -58,10 +58,7 @@ app.connect("activate", activate)
 raise SystemExit(app.run([]))
 "#;
 
-fn entry_tokens(
-    registry: &cua_driver_core::tool::ToolRegistry,
-    fixture: &Fixture,
-) -> (Value, Value) {
+fn entry_tokens(registry: &cua_driver_core::wire::Wire, fixture: &Fixture) -> (Value, Value) {
     let state = runtime().block_on(registry.invoke(
         "get_window_state",
         json!({"pid": fixture.pid(), "window_id": fixture.window, "tree_format": "elements"}),
@@ -86,7 +83,7 @@ fn entry_tokens(
 }
 
 fn type_text(
-    registry: &cua_driver_core::tool::ToolRegistry,
+    registry: &cua_driver_core::wire::Wire,
     fixture: &Fixture,
     token: &Value,
     text: &str,

@@ -12,7 +12,7 @@ use cua_driver_core::{
     agent_cursor::{overlay_suppressed, set_explicit_cursor, OverlayUnavailableReason},
     os_backend::{CursorAnswer, CursorCommand, Refusal},
     session,
-    tool::ToolRegistry,
+    wire::Wire,
 };
 
 /// The live cursor controls of one tool runtime.
@@ -25,27 +25,15 @@ pub struct SessionCursors {
 
 /// Retire a session's record and cursor when the session ends. A runtime only
 /// tears down its own sessions.
-pub fn bind_sessions(tools: &mut ToolRegistry, registry: Arc<CursorRegistry>) {
+pub fn bind_sessions(tools: &mut Wire, registry: Arc<CursorRegistry>) {
     let records = registry.clone();
     tools.retain_hook(session::register_scoped_cursor_visibility(Arc::new(
         move |id| records.get(id).is_some_and(|record| record.enabled) && OVERLAY.is_visible(id),
     )));
-    let records = registry.clone();
-    tools.retain_hook(session::register_scoped_session_end_hook(move |id| {
-        records.remove(id);
+    tools.on_session_end(move |id| {
+        registry.remove(id);
         OVERLAY.remove(id);
-    }));
-    if let Some(scope) = cua_driver_core::tool::current_dispatch_runtime_scope() {
-        let prefix = format!("__cua_runtime_{scope}:");
-        tools.retain_runtime_cleanup(move || {
-            for id in registry.sessions() {
-                if id.starts_with(&prefix) {
-                    registry.remove(&id);
-                    OVERLAY.remove(&id);
-                }
-            }
-        });
-    }
+    });
 }
 
 impl SessionCursors {
@@ -122,8 +110,8 @@ mod tests {
         let change = json!({"session": session, "enabled": false});
         for expected in ["not_enabled_by_host", "suppressed_for_session"] {
             for command in [
-                CursorCommand::set(change.clone()),
-                CursorCommand::get(&change),
+                CursorCommand::set(change.clone(), Some(session)),
+                CursorCommand::get(Some(session)),
             ] {
                 let refused = cursors.apply(command.ok().unwrap()).await.unwrap_err();
                 assert_eq!(refused.fault().unwrap().reason, Some(expected));
@@ -141,7 +129,7 @@ mod tests {
             json!({"session": "A"}),
             json!({"session": "A", "badge": {}}),
         ] {
-            assert!(CursorCommand::set(args).is_err());
+            assert!(CursorCommand::set(args, None).is_err());
         }
     }
 }

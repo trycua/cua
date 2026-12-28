@@ -39,7 +39,7 @@ use async_trait::async_trait;
 use cua_driver_core::{
     action_record::ActionTransport,
     background_input::BackgroundAction,
-    call::Call,
+    command::Call,
     desktop_state::{desktop, spawn_blocking, Dispatch, UndoWatch},
     element_token::ResolvedElement,
     interactive_input::PointerButton,

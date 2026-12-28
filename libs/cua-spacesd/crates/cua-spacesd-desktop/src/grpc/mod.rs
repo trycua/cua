@@ -599,16 +599,30 @@ impl cua_driver_core::server::ToolProvider for InputTools {
         name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        self.invoke_with_transport(name, arguments, None).await
+    }
+    async fn invoke_with_transport(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        owner: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
         if !injects_input(name) {
-            return self.inner.invoke_tool(name, arguments).await;
+            return self
+                .inner
+                .invoke_with_transport(name, arguments, owner)
+                .await;
         }
-        let session = arguments["_session_id"].as_str().unwrap_or("default");
+        let session = arguments["session"].as_str().or(owner).unwrap_or("default");
         let guard = self
             .activity
             .announce(&format!("cua-driver:{session}"))
             .acquire()
             .await;
-        let result = self.inner.invoke_tool(name, arguments).await;
+        let result = self
+            .inner
+            .invoke_with_transport(name, arguments, owner)
+            .await;
         drop(guard);
         result
     }

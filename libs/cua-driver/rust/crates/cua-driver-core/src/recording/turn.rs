@@ -48,7 +48,7 @@ pub(super) enum DispatchClickCapture {
 }
 
 /// The click a recorded turn is about to dispatch. The registry hands it to
-/// the tool ([`Tool::invoke_recorded`](crate::tool::Tool::invoke_recorded)),
+/// the tool ([`Tool::invoke_recorded`](crate::wire::Tool::invoke_recorded)),
 /// so a backend that moves the aim while it prepares the target can record
 /// where the input really lands. Unrecorded and private calls have none.
 pub struct DispatchClick {
@@ -102,7 +102,7 @@ pub(super) fn point_in_image(png: &[u8], x: f64, y: f64) -> bool {
 }
 
 /// A reserved recording turn captured immediately before tool dispatch.
-/// `ToolRegistry` passes this token back after dispatch so both phases share
+/// `Wire` passes this token back after dispatch so both phases share
 /// one stable `turn-NNNNN` directory even when calls complete out of order.
 pub struct PendingTurn {
     pub(super) generation: u64,

@@ -7,9 +7,9 @@
 use crate::{
     config_file, image_defaults,
     protocol::ToolResult,
-    tool::{ToolDef, ToolRegistry},
     tool_args::ArgsExt,
     walk_defaults::{self, WalkLimits},
+    wire::{ToolDef, Wire},
 };
 use serde_json::{json, Map, Value};
 use std::{
@@ -79,7 +79,7 @@ pub trait CursorDefaults: Send + Sync {
     ) -> Result<(), String>;
 }
 
-struct Settings {
+pub(crate) struct Settings {
     config: Arc<RwLock<DriverConfig>>,
     sessions: Option<Arc<SessionConfigRegistry>>,
     limits: WalkLimits,
@@ -88,7 +88,7 @@ struct Settings {
 }
 
 pub fn register(
-    registry: &mut ToolRegistry,
+    registry: &mut Wire,
     config: Arc<RwLock<DriverConfig>>,
     sessions: Option<Arc<SessionConfigRegistry>>,
     limits: WalkLimits,
@@ -133,18 +133,13 @@ pub fn register(
             read_only: false, destructive: false, idempotent: true, open_world: false,
         },
     ] {
-        let settings = settings.clone();
-        let read_only = def.read_only;
-        registry.register_handler(def, move |args| std::future::ready(settings.invoke(&args, read_only)));
+        registry.describe(def);
     }
+    registry.settings = Some(settings);
 }
-
 impl Settings {
-    fn invoke(&self, args: &Value, read_only: bool) -> ToolResult {
-        let session = self
-            .sessions
-            .as_deref()
-            .zip(args.get("_session_id").and_then(Value::as_str));
+    pub(crate) fn invoke(&self, args: &Value, read_only: bool, id: Option<&str>) -> ToolResult {
+        let session = self.sessions.as_deref().zip(id);
         let message = if read_only {
             "Driver configuration".to_owned()
         } else {

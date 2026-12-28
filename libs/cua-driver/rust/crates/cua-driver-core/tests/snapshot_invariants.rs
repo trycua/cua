@@ -5,7 +5,7 @@ use cua_driver_core::element_token::{token_for, ResolvedElement, LRU_CAP_PER_PID
 use cua_driver_core::observations::{
     register_runtime_store, retire_runtime_scope, Observations, SnapshotPayload,
 };
-use cua_driver_core::tool::with_runtime_scope;
+use cua_driver_core::wire::with_runtime_scope;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 

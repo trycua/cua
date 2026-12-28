@@ -96,8 +96,8 @@ fn live_at(dir: &Path) -> Live {
 fn pixel_mappers_follow_registry_lifetimes_and_concurrent_runtime_state() {
     use std::sync::atomic::AtomicU32;
 
-    fn registry(ratio: &Arc<AtomicU32>) -> (crate::tool::ToolRegistry, tempfile::TempDir) {
-        let registry = crate::tool::ToolRegistry::new();
+    fn registry(ratio: &Arc<AtomicU32>) -> (crate::wire::Wire, tempfile::TempDir) {
+        let registry = crate::wire::Wire::new();
         let output = tempfile::tempdir().unwrap();
         {
             let mut inner = registry.recording.inner.lock().unwrap();
@@ -114,7 +114,7 @@ fn pixel_mappers_follow_registry_lifetimes_and_concurrent_runtime_state() {
         (registry, output)
     }
 
-    fn point(registry: &crate::tool::ToolRegistry) -> Option<(f64, f64)> {
+    fn point(registry: &crate::wire::Wire) -> Option<(f64, f64)> {
         registry
             .recording
             .begin_private_turn(
@@ -1862,53 +1862,30 @@ fn recorder_is_armed_from_start_until_it_is_idle_again() {
     assert!(!session.is_armed());
 }
 
-/// Moves its aim one pixel while it prepares the target, as a backend that
-/// scrolls an element into view does.
-struct MovedClick(crate::tool::ToolDef);
-
-#[async_trait::async_trait]
-impl crate::tool::Tool for MovedClick {
-    fn def(&self) -> &crate::tool::ToolDef {
-        &self.0
-    }
-
-    async fn invoke(&self, args: Value) -> crate::protocol::ToolResult {
-        self.invoke_recorded(args, None).await
-    }
-
-    async fn invoke_recorded(
-        &self,
-        _args: Value,
-        click: Option<Arc<DispatchClick>>,
-    ) -> crate::protocol::ToolResult {
-        if let Some(click) = click {
-            click.capture(902, 901, || Some((moved_window(), 1.0, 1.0)));
-        }
-        crate::protocol::ToolResult::text("clicked")
-    }
-}
-
 fn moved_window() -> Vec<u8> {
     crate::image_utils::encode_rgba_to_png(&[9; 16], 2, 2).unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn registry_hands_the_recorded_click_through_the_window_guard() {
-    let mut registry = crate::tool::ToolRegistry::new();
-    registry.register(Box::new(
-        crate::window_target::PidOnlyWindowTargetGuard::new(
-            Box::new(MovedClick(crate::tool::ToolDef {
-                name: "click".into(),
-                description: "fake click".into(),
-                input_schema: serde_json::json!({"type": "object"}),
-                read_only: false,
-                destructive: false,
-                idempotent: false,
-                open_world: false,
-            })),
-            Arc::new(|_| vec![]),
-        ),
-    ));
+    let mut registry = crate::wire::Wire::new();
+    registry.register_recorded_handler(
+        crate::wire::ToolDef {
+            name: "click".into(),
+            description: "fake click".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        },
+        |_args, click| async move {
+            if let Some(click) = click {
+                click.capture(902, 901, || Some((moved_window(), 1.0, 1.0)));
+            }
+            crate::protocol::ToolResult::text("clicked")
+        },
+    );
     registry.recording.observe_with(Arc::new(Platform {
         screenshot: Box::new(|| {
             Some(crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap())

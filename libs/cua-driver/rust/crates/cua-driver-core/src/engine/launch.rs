@@ -14,7 +14,6 @@ use crate::{
     os_backend::{LaunchBy, OsBackend, Refusal, RefusalCode, WindowRecord},
     protocol::ToolResult,
     tool_args::ArgsExt,
-    wire,
 };
 use serde_json::{json, Map, Value};
 use std::path::PathBuf;
@@ -41,7 +40,7 @@ pub fn is_protected_host(bundle_id: &str) -> bool {
 }
 
 impl Launch {
-    fn parse(args: &Value) -> Result<Self, ToolResult> {
+    pub(crate) fn parse(args: &Value) -> Result<Self, ToolResult> {
         let launch = Self {
             launch_path: args.opt_str("launch_path"),
             path: args.opt_str("path"),
@@ -54,6 +53,10 @@ impl Launch {
             creates_new_instance: args.bool_or("creates_new_application_instance", false),
             webkit_inspector_port: args.opt_u64("webkit_inspector_port").map(|v| v as u16),
         };
+        launch.validate()
+    }
+    pub(crate) fn validate(self) -> Result<Self, ToolResult> {
+        let launch = self;
         if launch
             .launch_path
             .iter()
@@ -128,11 +131,10 @@ impl Launch {
     }
 }
 
-pub(crate) async fn launch<B: OsBackend>(os: &B, args: &Value) -> Result<ToolResult, ToolResult> {
-    let launch = Launch::parse(args)?;
+pub(crate) async fn launch<B: OsBackend>(os: &B, launch: Launch) -> Result<Launched, Refusal> {
     crate::desktop_state::desktop().note_activation();
     let launch = launch.admit(os.capabilities().launch_by)?;
-    Ok(wire::launched(os.launch(launch).await?))
+    os.launch(launch).await
 }
 
 /// What a launch the OS accepted came to.

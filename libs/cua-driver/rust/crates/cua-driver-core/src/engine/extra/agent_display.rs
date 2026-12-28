@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::{protocol::ToolResult, tool::ToolDef, tool_args::ArgsExt};
+use crate::{protocol::ToolResult, tool_args::ArgsExt, wire::ToolDef};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 

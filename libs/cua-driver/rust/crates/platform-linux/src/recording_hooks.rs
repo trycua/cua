@@ -142,7 +142,7 @@ impl EvidenceSource for Native {
             if let Ok(ratio) = self.state.snapshots.screenshot_scale(
                 u32::try_from(pid).ok()? as i32,
                 args["window_id"].as_u64(),
-                &cua_driver_core::call::Call::parse(args),
+                &cua_driver_core::command::Call::parse(args),
             ) {
                 x *= ratio;
                 y *= ratio;

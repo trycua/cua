@@ -805,7 +805,7 @@ pub(crate) fn platform_tools() -> Option<Arc<dyn cua_driver_core::server::ToolPr
         let register = platform_macos::register_tools;
         #[cfg(target_os = "windows")]
         let register = platform_windows::register_tools;
-        let Ok(driver) = cua_driver_core::driver_surface::DriverSurface::for_process(|| {
+        let Ok(driver) = cua_driver_core::wire::Wire::for_process(|| {
             Ok::<_, std::convert::Infallible>(register())
         });
         Some(driver)

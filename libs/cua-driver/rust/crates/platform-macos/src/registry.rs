@@ -9,18 +9,14 @@ use crate::{
     os::{
         cursor::resolve_cursor_key,
         native::{Native, State},
-        window_target::{pid_keyboard_guarded, pid_window_guarded, pid_window_target_candidates},
     },
 };
-use cua_driver_core::{
-    agent_cursor::OverlayUnavailableReason, tool::ToolRegistry,
-    window_target::WindowTargetCandidates,
-};
+use cua_driver_core::{agent_cursor::OverlayUnavailableReason, wire::Wire};
 use std::sync::Arc;
 
 /// Register all macOS tools into the registry.
 pub(crate) fn register_all(
-    registry: &mut ToolRegistry,
+    registry: &mut Wire,
     cursor_overlay_available: bool,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
@@ -35,7 +31,7 @@ pub(crate) fn register_all(
 }
 
 pub(crate) fn register_all_with_overlay_reason(
-    registry: &mut ToolRegistry,
+    registry: &mut Wire,
     cursor_overlay_available: bool,
     cursor_overlay_unavailable_reason: Option<OverlayUnavailableReason>,
     host_owns_permission_ux: bool,
@@ -50,53 +46,25 @@ pub(crate) fn register_all_with_overlay_reason(
     }
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(State::new_with_runtime_services(
-        registry.capture_service(),
+        Arc::default(),
         cursor_overlay_available,
         cursor_overlay_unavailable_reason,
         host_owns_permission_ux,
         host_bundle_id,
     ));
-    registry.set_observations(state.snapshots.clone());
-    cursor_overlay::tools::bind_sessions(registry, state.cursor_registry.clone());
-    if cua_driver_core::tool::current_dispatch_runtime_scope().is_some() {
-        let bindings = state.capture_bindings.clone();
-        registry.retain_runtime_cleanup(move || bindings.retire_runtime());
-    }
     cua_driver_core::observations::register_runtime_store(&state.snapshots);
-    cua_driver_core::video::set_video_backend(crate::video_sckit::start);
-
-    let sessions = state.session_config.clone();
-    let bindings = state.capture_bindings.clone();
-    registry.retain_hook(cua_driver_core::session::register_scoped_session_end_hook(
-        move |id| {
-            sessions.clear(id);
-            bindings.retire_session(id);
-        },
-    ));
-
-    let pid_window_candidates: WindowTargetCandidates = Arc::new(pid_window_target_candidates);
-    use cua_driver_core::os_backend::{self, Operation::*};
-    os_backend::register(
-        registry,
+    registry.install_desktop(
         Native {
             state: state.clone(),
         },
         Arc::new(MacosClipboard::new()),
-        |tool| match tool.operation {
-            TypeText | PressKey => pid_keyboard_guarded(tool, &pid_window_candidates),
-            Activate | Click | Hover | Drag | SetValue | Scroll => {
-                pid_window_guarded(tool, &pid_window_candidates)
-            }
-            _ => Box::new(tool),
-        },
     );
-    // `health_report` — single-call end-to-end diagnostics. Stable
-    // schema_version="1" contract aimed at downstream consumers who must
-    // not have to know cua-driver internals. Provider is platform-specific; tool plumbing is in
-    // `cua_driver_core::health_report`.
-    registry.register(Box::new(
-        cua_driver_core::health_report::HealthReportTool::new(Arc::new(MacosHealthProvider)),
-    ));
+    cursor_overlay::tools::bind_sessions(registry, state.cursor_registry.clone());
+    cua_driver_core::video::set_video_backend(crate::video_sckit::start);
+
+    let sessions = state.session_config.clone();
+    registry.on_session_end(move |id| sessions.clear(id));
+    registry.register_health(Arc::new(MacosHealthProvider));
     let cursors = state.cursor_registry.clone();
     cua_driver_core::config_tools::register(
         registry,
@@ -106,19 +74,14 @@ pub(crate) fn register_all_with_overlay_reason(
         cursor_overlay::settings::SavedCursorDefaults,
         move |args| {
             cursors
-                .get(&resolve_cursor_key(&cua_driver_core::call::Call::parse(
+                .get(&resolve_cursor_key(&cua_driver_core::command::Call::parse(
                     args,
                 )))
                 .or_else(|| cursors.get("default"))
                 .is_none_or(|cursor| cursor.enabled)
         },
     );
-    let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
-        Arc::new(crate::browser::MacOsBrowserPlatform),
-        registry.approval_broker(),
-        registry.protected_resource_ownership(),
-    );
-    cua_driver_core::browser::register_browser_tools(&browser_engine, registry);
+    registry.register_browser(Arc::new(crate::browser::MacOsBrowserPlatform));
     // Recording and session lifecycle tools are platform-independent.
     registry.register_recording_tools();
     registry.register_session_tools();
@@ -129,10 +92,13 @@ mod security_prompt_target_tests {
     use super::*;
     use crate::security_prompt::fixture::{PromptShown, PROMPT_PID};
     use cua_driver_core::os_backend::Operation;
-    use cua_driver_core::security_prompt::{ALLOW_ARG, SECURITY_PROMPT_PROTECTED};
-    use cua_driver_core::tool::Tool;
+    use cua_driver_core::security_prompt::{PromptInput, SECURITY_PROMPT_PROTECTED};
 
-    fn tools() -> Vec<(&'static str, Box<dyn Tool>, serde_json::Value)> {
+    fn tools() -> Vec<(
+        &'static str,
+        Box<cua_driver_core::os_backend::TestOperation<Native>>,
+        serde_json::Value,
+    )> {
         let state = Arc::new(State::new(false, false, None));
         let pid = PROMPT_PID;
         vec![
@@ -212,9 +178,8 @@ mod security_prompt_target_tests {
     #[tokio::test]
     async fn unrestricted_mode_lets_the_call_past_the_prompt_guard() {
         let _prompt = PromptShown::start();
-        for (name, tool, mut args) in tools() {
-            args[ALLOW_ARG] = serde_json::json!(true);
-            let result = tool.invoke(args).await;
+        for (name, tool, args) in tools() {
+            let result = tool.invoke_with_prompt(args, PromptInput::Allow).await;
             // The fixture pid is not a real process, so the call fails later
             // for that reason; it must not fail for the prompt.
             assert_ne!(
@@ -230,7 +195,7 @@ mod security_prompt_target_tests {
 mod cursor_overlay_facility_tests {
     use super::*;
     use cua_driver_core::agent_cursor::OverlayUnavailableReason;
-    use cua_driver_core::{os_backend::Operation, tool::Tool};
+    use cua_driver_core::os_backend::Operation;
     use serde_json::json;
 
     #[tokio::test]

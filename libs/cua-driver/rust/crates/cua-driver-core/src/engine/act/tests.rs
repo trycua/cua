@@ -6,8 +6,8 @@
 use super::*;
 use crate::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
-    call::Call,
-    delivery::DeliveryMode,
+    command::Call,
+    command::DeliveryMode,
     element_token::ResolvedElement,
     engine::observe::window::tests::{Desktop as Screen, Fake},
     os_backend::*,

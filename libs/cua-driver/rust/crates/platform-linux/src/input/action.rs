@@ -207,7 +207,7 @@ pub struct Request<'a> {
     pub(crate) action: Option<&'a Arc<Action>>,
     pub(crate) target: Option<cua_driver_core::desktop_state::Window>,
     pub(crate) gate: Option<&'a dyn crate::wayland::gate::InputGate>,
-    pub(crate) transaction: Option<&'a cua_driver_core::tool::DesktopLease>,
+    pub(crate) transaction: Option<&'a cua_driver_core::lanes::DesktopLease>,
 }
 
 impl<'a> Request<'a> {
@@ -332,7 +332,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_timed_out_call_holds_the_desktop_until_its_late_cleanup_is_done() {
-        use cua_driver_core::tool::DesktopCall;
+        use cua_driver_core::lanes::DesktopCall;
         // niri: call 1 focused its window, then waited in niri past its budget.
         // Its worker gives focus back afterwards. Desktop typing that started in
         // between would have focus moved away under it.
@@ -370,7 +370,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn input_that_cannot_be_cancelled_never_overlaps_the_next_desktop_action() {
-        use cua_driver_core::tool::DesktopCall;
+        use cua_driver_core::lanes::DesktopCall;
         // A wtype child does not read the call's action, and an abandoned XTest
         // call still sends its releases: a worker whose call timed out, or whose
         // caller went away, can still send input. That input must not reach
@@ -638,7 +638,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cleanup_that_outlives_a_timed_out_worker_ends_before_the_next_call() {
-        use cua_driver_core::tool::DesktopCall;
+        use cua_driver_core::lanes::DesktopCall;
         let events = Arc::new(Mutex::new(Vec::new()));
         let cleanup = Arc::new(Mutex::new(None));
         let call_1 = {

@@ -1,0 +1,923 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Immutable driver services and one revocable, independently drained session.
+use crate::window_target::TargetResolver;
+use crate::{
+    action_record::RequestedDelivery,
+    browser::ProcessFingerprint,
+    capture_runtime::CaptureService,
+    command::Call,
+    observations::{Observations, SnapshotPayload},
+    os_backend::{
+        CursorAnswer, DeliveryOutcome, Did, Launched, Operation, PermissionReport, Pid, Place,
+        Terminated,
+    },
+    protocol::ToolResult,
+    recording::{DispatchClick, StopBy},
+    restrictions::{Decision, Evidence, PermissionMode, Restrictions},
+    session::{self, SessionEndReason},
+    wire::{self, protected_refusal, ConsentRequest, Services},
+};
+use async_trait::async_trait;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    sync::{atomic::AtomicU64, Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+#[async_trait]
+pub trait Backend: Clone + Send + Sync + 'static {
+    type Rows: SnapshotPayload;
+    type Action: Send + Sync;
+    fn bind(&self, rows: Arc<Observations<Self::Rows>>, captures: Arc<CaptureService>) -> Self;
+    fn resolver_for(&self, _op: Operation) -> Option<TargetResolver> {
+        None
+    }
+    fn independent_drag(&self) -> bool {
+        false
+    }
+    fn prompts(&self) -> bool {
+        false
+    }
+    fn app_bundle(&self, _pid: u32) -> Option<String> {
+        None
+    }
+    fn pids(&self) -> Option<Vec<i64>> {
+        None
+    }
+    async fn fingerprint(&self, _pid: i64) -> Option<ProcessFingerprint> {
+        None
+    }
+    fn decode(&self, op: Operation, args: Value, call: Call) -> Result<Self::Action, ToolResult>;
+    async fn execute(
+        &self,
+        action: Self::Action,
+        click: Option<Arc<DispatchClick>>,
+        expected: Option<ProcessFingerprint>,
+    ) -> Result<Outcome, ToolResult>;
+}
+pub struct Driver<Os> {
+    pub(crate) os: Os,
+    pub(crate) services: Services,
+    pub(crate) restrictions: Restrictions,
+    ui_tree_revision: Arc<AtomicU64>,
+}
+impl<Os> std::ops::Deref for Driver<Os> {
+    type Target = Services;
+    fn deref(&self) -> &Services {
+        &self.services
+    }
+}
+pub struct SnapshotRing<S: SnapshotPayload> {
+    pub rows: Arc<Observations<S>>,
+    pub captures: Arc<CaptureService>,
+    pub(crate) frames: crate::coordinate_space::Frames,
+}
+impl<Os: Backend> Driver<Os> {
+    pub fn new(os: Os, restrictions: Restrictions) -> Self {
+        Self {
+            os,
+            restrictions,
+            services: Services::new(),
+            ui_tree_revision: Arc::default(),
+        }
+    }
+    pub fn session(self: &Arc<Self>, restrictions: Restrictions) -> Arc<Session<Os>> {
+        let id = format!("__cua_runtime_{}:{}", self.instance, uuid::Uuid::new_v4());
+        let session = self.open(
+            Life::new(id.clone(), id, None, None, None),
+            restrictions,
+            PermissionMode::Standard,
+        );
+        session::track(&(session.clone() as Arc<dyn crate::wire::Bound>));
+        session
+    }
+    pub(crate) fn open(
+        self: &Arc<Self>,
+        life: Life,
+        restrictions: Restrictions,
+        mode: PermissionMode,
+    ) -> Arc<Session<Os>> {
+        let rows = Observations::scoped(&life.id, self.ui_tree_revision.clone());
+        let captures = Arc::new(CaptureService::default());
+        let os = self.os.bind(rows.clone(), captures.clone());
+        Arc::new(Session {
+            driver: self.clone(),
+            os,
+            life,
+            mode,
+            restrictions: self.restrictions.intersect(&restrictions),
+            snapshots: SnapshotRing {
+                rows,
+                captures,
+                frames: Default::default(),
+            },
+        })
+    }
+}
+
+#[derive(Default)]
+struct GrantSet {
+    approvals: HashMap<String, Instant>,
+    launched_apps: HashMap<Pid, ProcessFingerprint>,
+}
+pub struct Grant {
+    pub(crate) session: String,
+    pub(crate) key: String,
+    pub(crate) expires: Instant,
+}
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum Phase {
+    Open,
+    Ending,
+    Cleaning,
+    Ended,
+}
+struct SessionState {
+    phase: Phase,
+    in_flight: usize,
+    last: Instant,
+    grants: GrantSet,
+    reason: SessionEndReason,
+    failures: Vec<session::SessionCleanupFailure>,
+}
+pub(crate) struct Life {
+    pub generation: String,
+    pub id: String,
+    pub owner: String,
+    pub label: Option<String>,
+    created: Instant,
+    expires: Option<Instant>,
+    idle: Option<Duration>,
+    state: Mutex<SessionState>,
+    drained: tokio::sync::Notify,
+}
+impl Life {
+    pub fn new(
+        id: String,
+        owner: String,
+        label: Option<String>,
+        ttl: Option<Duration>,
+        idle: Option<Duration>,
+    ) -> Self {
+        let now = Instant::now();
+        Self {
+            generation: uuid::Uuid::new_v4().to_string(),
+            id,
+            owner,
+            label,
+            created: now,
+            expires: ttl.map(|d| now + d),
+            idle,
+            drained: Default::default(),
+            state: Mutex::new(SessionState {
+                phase: Phase::Open,
+                in_flight: 0,
+                last: now,
+                grants: Default::default(),
+                reason: SessionEndReason::Unknown,
+                failures: vec![],
+            }),
+        }
+    }
+    pub async fn wait(&self) {
+        loop {
+            let notified = self.drained.notified();
+            if self.finished() {
+                return;
+            }
+            notified.await
+        }
+    }
+    pub fn closed(&self) -> bool {
+        self.state.lock().unwrap().phase != Phase::Open
+    }
+    pub fn finished(&self) -> bool {
+        self.state.lock().unwrap().phase == Phase::Ended
+    }
+    pub fn reason(&self) -> SessionEndReason {
+        self.state.lock().unwrap().reason
+    }
+    pub fn failures(&self) -> Vec<session::SessionCleanupFailure> {
+        self.state.lock().unwrap().failures.clone()
+    }
+    pub fn delegated(&self) -> bool {
+        self.expires.is_some()
+    }
+    pub fn expired(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        self.expires.is_some_and(|t| Instant::now() >= t)
+            || self.idle.is_some_and(|ttl| state.last.elapsed() >= ttl)
+    }
+    pub fn snapshot(&self, ttl: Duration) -> Option<session::LifecycleSessionSnapshot> {
+        let state = self.state.lock().unwrap();
+        if state.phase == Phase::Ended {
+            return None;
+        }
+        let (transport, client_kind) = session::infer_transport_metadata(&self.owner);
+        let idle = state.last.elapsed();
+        let ttl = self.idle.unwrap_or(ttl);
+        Some(session::LifecycleSessionSnapshot {
+            runtime_id: self.id.clone(),
+            public_label: self.label.clone(),
+            implicit: self.label.is_none(),
+            transport,
+            client_kind,
+            owner_transport: self.owner.clone(),
+            ending: state.phase != Phase::Open,
+            started_for: self.created.elapsed(),
+            idle,
+            idle_ttl: ttl,
+            expires_in: ttl.saturating_sub(idle),
+        })
+    }
+}
+pub struct Session<Os: Backend> {
+    pub(crate) driver: Arc<Driver<Os>>,
+    pub(crate) os: Os,
+    pub(crate) life: Life,
+    pub(crate) mode: PermissionMode,
+    pub(crate) restrictions: Restrictions,
+    pub(crate) snapshots: SnapshotRing<Os::Rows>,
+}
+struct CallGuard<'a, Os: Backend>(&'a Session<Os>);
+impl<Os: Backend> Drop for CallGuard<'_, Os> {
+    fn drop(&mut self) {
+        self.0.transition(None, None)
+    }
+}
+impl<Os: Backend> Drop for Session<Os> {
+    fn drop(&mut self) {
+        self.end()
+    }
+}
+#[derive(Debug)]
+pub enum Refusal {
+    SessionEnded,
+    NeedsConsent(Box<ConsentRequest>),
+    Denied(String),
+    Failed(Box<ToolResult>),
+}
+impl From<ToolResult> for Refusal {
+    fn from(result: ToolResult) -> Self {
+        Self::Failed(Box::new(result))
+    }
+}
+pub enum Outcome {
+    Apps(crate::os_backend::AppList),
+    Delivered(Did, Place, Box<DeliveryOutcome>, RequestedDelivery),
+    Launched(Launched),
+    Terminated(u32, Terminated),
+    Cursor(CursorAnswer),
+    Permissions(PermissionReport),
+    Reply(ToolResult),
+}
+/// Convert a native request to its operation and project the matching result.
+pub trait Request<Os: Backend>: Send {
+    type Output;
+    fn command(self) -> Command<Os>;
+    fn output(outcome: Outcome) -> Result<Self::Output, Refusal>;
+}
+pub struct Command<Os: Backend> {
+    pub(crate) name: String,
+    pub(crate) body: Body<Os>,
+    pub(crate) args: Value,
+    pub(crate) read_only: bool,
+    pub(crate) internal_view: bool,
+}
+pub(crate) enum Body<Os: Backend> {
+    Native(Os::Action),
+    Read(cua_driver_contract::ClipboardReadInput),
+    Write(cua_driver_contract::ClipboardWriteInput),
+    Perceive(
+        cua_driver_contract::ParseVisualRegionsInput,
+        crate::capture_runtime::CaptureBinding,
+    ),
+    Browser(crate::browser::BrowserCommand),
+    Config(bool),
+    Health,
+    Start,
+    Stop,
+    Recording,
+    Steps(crate::batch_tools::Plan),
+    Host(Call),
+}
+impl<Os: Backend> Request<Os> for Command<Os> {
+    type Output = Outcome;
+    fn command(self) -> Self {
+        self
+    }
+    fn output(o: Outcome) -> Result<Outcome, Refusal> {
+        Ok(o)
+    }
+}
+impl<Os: Backend> Session<Os> {
+    pub fn id(&self) -> &str {
+        &self.life.id
+    }
+    pub fn end(&self) {
+        self.transition(Some(SessionEndReason::Explicit), None)
+    }
+    pub(crate) fn transition(&self, reason: Option<SessionEndReason>, idle: Option<Duration>) {
+        let mut state = self.life.state.lock().unwrap();
+        if let Some(reason) = reason {
+            if state.phase != Phase::Open
+                || idle.is_some_and(|ttl| state.in_flight != 0 || state.last.elapsed() < ttl)
+            {
+                return;
+            }
+            state.phase = Phase::Ending;
+            state.reason = reason;
+        } else {
+            state.in_flight -= 1;
+            state.last = Instant::now();
+        }
+        if state.in_flight != 0 || state.phase != Phase::Ending {
+            return;
+        }
+        state.phase = Phase::Cleaning;
+        state.grants = GrantSet::default();
+        drop(state);
+        let id = self.id();
+        self.snapshots.rows.clear();
+        self.snapshots.captures.retire_runtime();
+        self.snapshots.frames.clear();
+        crate::agent_cursor::forget_input_origin(id);
+        let mut failures = Vec::new();
+        if self.driver.recording.is_armed() {
+            if let Err(e) = self.driver.recording.stop(StopBy::Owner(id)) {
+                failures.push(session::SessionCleanupFailure {
+                    hook: "recording".into(),
+                    error: e.to_string(),
+                })
+            }
+        }
+        if let Some(browser) = &self.driver.browser {
+            browser.end_session(id)
+        }
+        for release in &self.driver.owned_resources {
+            release(id)
+        }
+        failures.extend(session::cleanup(id));
+
+        let mut state = self.life.state.lock().unwrap();
+        state.failures = failures;
+        state.phase = Phase::Ended;
+        self.life.drained.notify_waiters();
+    }
+    pub fn grant(&self, g: Grant) -> Result<(), Refusal> {
+        let mut state = self.life.state.lock().unwrap();
+        if state.phase != Phase::Open {
+            return Err(Refusal::SessionEnded);
+        }
+        if g.session != self.life.generation || g.expires <= Instant::now() {
+            return Err(Refusal::Denied("invalid or expired approval".into()));
+        }
+        state
+            .grants
+            .approvals
+            .retain(|_, expiration| *expiration > Instant::now());
+        state.grants.approvals.insert(g.key, g.expires);
+        Ok(())
+    }
+    pub(crate) fn retain_call(&self) -> bool {
+        let mut state = self.life.state.lock().unwrap();
+        if state.phase != Phase::Open || state.in_flight == 0 {
+            return false;
+        }
+        state.in_flight += 1;
+        true
+    }
+    fn admit(&self) -> Result<CallGuard<'_, Os>, Refusal> {
+        let mut state = self.life.state.lock().unwrap();
+        if state.phase != Phase::Open {
+            return Err(Refusal::SessionEnded);
+        }
+        if self.life.expires.is_some_and(|end| end <= Instant::now())
+            || self
+                .life
+                .idle
+                .is_some_and(|ttl| state.last.elapsed() >= ttl)
+            || self.restrictions.is_expired()
+        {
+            return Err(
+                protected_refusal("permission_denied", "session authorization expired").into(),
+            );
+        }
+        state.in_flight += 1;
+        Ok(CallGuard(self))
+    }
+    async fn authorize(&self, cmd: &Command<Os>) -> Result<Option<ProcessFingerprint>, Refusal> {
+        let (name, a) = (cmd.name.as_str(), &cmd.args);
+        let pid = a["pid"].as_i64();
+        if pid == Some(i64::from(std::process::id())) {
+            return Err(Refusal::Denied(
+                "cannot target the authorization process".into(),
+            ));
+        }
+        if name == "check_permissions" && a["prompt"] == true && self.os.prompts() {
+            return Err(protected_refusal(
+                "os_permission_prompt_requires_trusted_host",
+                "operating-system permission prompts must be initiated by a trusted host",
+            )
+            .into());
+        }
+        let kill = name == "kill_app";
+        let process = match pid {
+            Some(pid)
+                if kill
+                    || self.restrictions.bounded()
+                    || wire::is_existing_profile_prepare(name, a) =>
+            {
+                self.os.fingerprint(pid).await
+            }
+            _ => None,
+        };
+        let launched = process.as_ref().is_some_and(|p| {
+            p.start_time.is_some()
+                && self
+                    .life
+                    .state
+                    .lock()
+                    .unwrap()
+                    .grants
+                    .launched_apps
+                    .get(&Pid(p.pid as u32))
+                    .is_some_and(|old| old.matches(p))
+        });
+        if kill && self.mode == PermissionMode::Standard && !launched {
+            return Err(protected_refusal(
+                "foreign_process_termination_denied",
+                "only a process launched by this session can be terminated in standard mode",
+            )
+            .into());
+        }
+        if kill
+            && self.mode != PermissionMode::Unrestricted
+            && process.as_ref().is_none_or(|p| p.start_time.is_none())
+        {
+            return Err(Refusal::Denied("cannot identify process instance".into()));
+        }
+        let bundle = if self.restrictions.bounded() {
+            pid.and_then(|p| self.os.app_bundle(p as u32))
+        } else {
+            None
+        };
+        let facts = Evidence {
+            launched,
+            process: process.as_ref(),
+            internal_view: cmd.internal_view,
+            bundle: bundle.as_deref(),
+        };
+        let decision = self.restrictions.check(name, a, &facts);
+        if decision == Decision::Deny {
+            return Err(Refusal::Denied(format!(
+                "tool '{name}' is outside the configured restrictions or capability manifest"
+            )));
+        }
+        if name == "browser_cdp" && self.restrictions.bounded() {
+            let scope =
+                crate::browser::tab_scope(self.id(), self.driver.browser.as_ref().unwrap(), a)
+                    .await
+                    .map_err(ToolResult::error)?;
+            if scope["live_origin"]
+                .as_str()
+                .is_none_or(|s| self.restrictions.authorize_browser_url(s).is_err())
+            {
+                return Err(protected_refusal(
+                    "bounded_resource_outside_manifest",
+                    "browser origin outside the capability manifest",
+                )
+                .into());
+            }
+        }
+        let attach = wire::is_existing_profile_prepare(name, a);
+        let mut ask = decision == Decision::Ask;
+        if attach && self.mode == PermissionMode::Standard && self.driver.provider.is_some() {
+            if let (Some(engine), Some(pid), Some(window)) =
+                (&self.driver.browser, pid, a["window_id"].as_u64())
+            {
+                ask |= engine
+                    .needs_approval(pid, window, a["delivery_mode"] == "foreground")
+                    .await
+                    .map_err(|e| {
+                        if e.code.as_str() == "background_unavailable" {
+                            wire::browser_not_prepared(&e)
+                        } else {
+                            ToolResult::from(e)
+                        }
+                    })?;
+            }
+        }
+        if ask {
+            let prompt = wire::ConsentRequest::new(self, name, a, process.as_ref());
+            if !self
+                .life
+                .state
+                .lock()
+                .unwrap()
+                .grants
+                .approvals
+                .get(&prompt.key)
+                .is_some_and(|until| *until > Instant::now())
+            {
+                return Err(Refusal::NeedsConsent(Box::new(prompt)));
+            }
+        }
+        Ok(process)
+    }
+
+    /// Admission and end linearize on the same lock. No lock is held while
+    /// awaiting an OS call, the input lane, or the host's decision.
+    pub async fn run<R: Request<Os>>(&self, req: R) -> Result<R::Output, Refusal> {
+        let _call = self.admit()?;
+        let mut command = req.command();
+        let process = self.authorize(&command).await?;
+        if let Body::Browser(c) = &mut command.body {
+            if self.driver.provider.is_some()
+                && wire::is_existing_profile_prepare(&command.name, &command.args)
+                && self
+                    .life
+                    .state
+                    .lock()
+                    .unwrap()
+                    .grants
+                    .approvals
+                    .get(
+                        &ConsentRequest::new(self, &command.name, &command.args, process.as_ref())
+                            .key,
+                    )
+                    .is_some_and(|until| *until > Instant::now())
+            {
+                c.approved()
+            }
+        }
+        self.driver.check_screen(&command, self.mode).await?;
+        let lanes = self.lanes(&command).await?;
+        if let Some(expected) = crate::ui_tree_revision::parse(&command.name, &command.args)? {
+            crate::ui_tree_revision::check(
+                self.observations(),
+                &command.name,
+                expected,
+                &command.args,
+            )?;
+        }
+        let name = &command.name;
+        if name != "end_session" && (name != "check_permissions" || command.args["prompt"] == true)
+        {
+            crate::tool_activity::note_tool_activity()
+        }
+        let turn = self.driver.recording.begin_turn_if_armed(
+            self.id(),
+            &self.life.owner,
+            &command,
+            &self.snapshots.captures,
+        );
+        let click = turn
+            .as_ref()
+            .and_then(crate::recording::PendingTurn::dispatch_click);
+        let event = crate::cursor_events::begin_tool(name, &command.args);
+        let action = Box::pin(self.dispatch(command, click, process));
+        let result = match &lanes.desktop {
+            Some(call) => call.scope(action).await,
+            None => action.await,
+        };
+        crate::cursor_events::end_tool(event);
+        drop(lanes);
+        if let Some(turn) = turn {
+            wire::finish_recording(&self.driver.recording, turn, &result)
+        }
+        R::output(result?)
+    }
+    async fn lanes(&self, cmd: &Command<Os>) -> Result<crate::lanes::InputAdmission, Refusal> {
+        use crate::lanes::*;
+        let mut lanes = InputAdmission::default();
+        let name = &cmd.name;
+        let args = &cmd.args;
+        if let Some(lane) = Lane::for_text_input(name, args) {
+            lanes.admit(lane).await?
+        }
+        if is_physical_desktop_action(name) {
+            let dispatch = crate::desktop_state::Dispatch::current().for_tool(name, args);
+            let lease = dispatch
+                .prepare(cmd.target(), args["delivery_mode"] == "foreground")
+                .await
+                .map_err(|e| protected_refusal("input_interrupted", &e.to_string()))?;
+            lanes.desktop = lease.map(|l| DesktopCall(Some(l)));
+            if lanes.desktop.is_none()
+                && requires_desktop_coordination(
+                    name,
+                    args,
+                    name == "drag" && self.os.independent_drag(),
+                )
+            {
+                lanes.admit(Lane::Desktop).await?
+            }
+        }
+        Ok(lanes)
+    }
+    async fn dispatch(
+        &self,
+        cmd: Command<Os>,
+        click: Option<Arc<DispatchClick>>,
+        process: Option<ProcessFingerprint>,
+    ) -> Result<Outcome, Refusal> {
+        let d = &self.driver;
+        let target = cmd.target();
+        let name = cmd.name.as_str();
+        let dispatch = crate::desktop_state::Dispatch::current().for_tool(name, &cmd.args);
+        if crate::lanes::is_physical_desktop_action(name) {
+            dispatch.start_action(target)
+        } else if name == "get_window_state" {
+            dispatch.start_view(target)
+        }
+        let work = async {
+            let result = match cmd.body {
+                Body::Native(action) => {
+                    let before = if name == "launch_app" {
+                        let os = self.os.clone();
+                        let resolver = d.running_pids.clone();
+                        tokio::task::spawn_blocking(move || match resolver {
+                            Some(f) => f(),
+                            None => os.pids(),
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                    } else {
+                        None
+                    };
+                    let result = self.os.execute(action, click, process).await?;
+                    if let (Some(before), Outcome::Launched(Launched { pid: Some(pid), .. })) =
+                        (before, &result)
+                    {
+                        if !before.contains(&i64::from(*pid)) {
+                            if let Some(p) = self
+                                .os
+                                .fingerprint((*pid).into())
+                                .await
+                                .filter(|p| p.start_time.is_some())
+                            {
+                                self.life
+                                    .state
+                                    .lock()
+                                    .unwrap()
+                                    .grants
+                                    .launched_apps
+                                    .insert(Pid(*pid), p);
+                            }
+                        }
+                    }
+                    return Ok(result);
+                }
+                Body::Read(input) => {
+                    crate::clipboard::read(d.clipboard.clone().unwrap(), input).await
+                }
+                Body::Write(input) => {
+                    crate::clipboard::write(d.clipboard.clone().unwrap(), input).await
+                }
+                Body::Perceive(input, binding) => {
+                    d.perception
+                        .as_ref()
+                        .unwrap()
+                        .invoke(&self.snapshots.captures, binding, input)
+                        .await
+                }
+                Body::Health => d.health.as_ref().unwrap().invoke(cmd.args).await,
+                Body::Config(read) => d.settings.as_ref().unwrap().invoke(
+                    &cmd.args,
+                    read,
+                    self.life.label.as_ref().map(|_| self.id()),
+                ),
+                Body::Start => {
+                    crate::recording::tools::start_owned(&d.recording, &cmd.args, Some(self.id()))
+                }
+                Body::Stop => crate::recording::tools::stop_recording(&d.recording),
+                Body::Recording => crate::recording::tools::get_recording_state(&d.recording),
+                Body::Browser(c) => Box::pin(d.browser.as_ref().unwrap().run(c)).await,
+                Body::Steps(plan) => Box::pin(plan.run(self)).await,
+                Body::Host(call) => d.host_call(name, call, cmd.args, click).await,
+            };
+            Ok(Outcome::Reply(result))
+        };
+        dispatch.for_target(target).scope(work).await
+    }
+}
+impl<Os: Backend> Command<Os> {
+    fn target(&self) -> crate::desktop_state::Window {
+        crate::desktop_state::Window {
+            pid: self.args["pid"].as_u64().unwrap_or_default() as u32,
+            id: self.args["window_id"].as_u64().unwrap_or_default(),
+        }
+    }
+}
+
+/// A typed inventory query. The caller receives native application records.
+pub struct ListApps;
+
+fn native<B: crate::os_backend::Desktop>(
+    op: Operation,
+    action: crate::os_backend::NativeCommand<B>,
+    args: Value,
+    read_only: bool,
+) -> Command<B> {
+    Command {
+        name: op.name().into(),
+        body: Body::Native(action),
+        args,
+        read_only,
+        internal_view: false,
+    }
+}
+impl<B: crate::os_backend::Desktop> Request<B> for ListApps {
+    type Output = crate::os_backend::AppList;
+    fn command(self) -> Command<B> {
+        native(
+            Operation::ListApps,
+            crate::os_backend::NativeCommand::Apps,
+            Value::Null,
+            true,
+        )
+    }
+    fn output(outcome: Outcome) -> Result<Self::Output, Refusal> {
+        let Outcome::Apps(apps) = outcome else {
+            unreachable!("list_apps returned a different operation")
+        };
+        Ok(apps)
+    }
+}
+impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::PermissionRequest {
+    type Output = PermissionReport;
+    fn command(self) -> Command<B> {
+        let facts =
+            serde_json::json!({"prompt":self.prompt,"probe_direct_capture":self.probe_capture});
+        native(
+            Operation::Permissions,
+            crate::os_backend::NativeCommand::Permissions(self),
+            facts,
+            true,
+        )
+    }
+    fn output(outcome: Outcome) -> Result<Self::Output, Refusal> {
+        let Outcome::Permissions(report) = outcome else {
+            unreachable!("check_permissions returned a different operation")
+        };
+        Ok(report)
+    }
+}
+impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::Launch {
+    type Output = Launched;
+    fn command(self) -> Command<B> {
+        let facts = serde_json::json!({"launch_path":self.launch_path,"path":self.path,"bundle_id":self.bundle_id,"name":self.name,"aumid":self.aumid,"urls":self.urls,"additional_arguments":self.additional_arguments,"start_minimized":self.start_minimized,"creates_new_application_instance":self.creates_new_instance,"webkit_inspector_port":self.webkit_inspector_port});
+        native(
+            Operation::Launch,
+            crate::os_backend::NativeCommand::Launch(self),
+            facts,
+            false,
+        )
+    }
+    fn output(outcome: Outcome) -> Result<Self::Output, Refusal> {
+        let Outcome::Launched(app) = outcome else {
+            unreachable!("launch_app returned a different operation")
+        };
+        Ok(app)
+    }
+}
+pub struct KillApp(pub std::num::NonZeroU32);
+impl<B: crate::os_backend::Desktop> Request<B> for KillApp {
+    type Output = Terminated;
+    fn command(self) -> Command<B> {
+        native(
+            Operation::Kill,
+            crate::os_backend::NativeCommand::Kill(self.0.get()),
+            serde_json::json!({"pid":self.0}),
+            false,
+        )
+    }
+    fn output(outcome: Outcome) -> Result<Self::Output, Refusal> {
+        let Outcome::Terminated(_, status) = outcome else {
+            unreachable!("kill_app returned a different operation")
+        };
+        Ok(status)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::atomic::Ordering;
+    #[derive(Clone, Default)]
+    struct Fake(Arc<AtomicU64>);
+    #[async_trait]
+    impl Backend for Fake {
+        type Rows = ();
+        type Action = ();
+        fn bind(&self, _: Arc<Observations<()>>, _: Arc<CaptureService>) -> Self {
+            self.clone()
+        }
+        fn decode(&self, _: Operation, _: Value, _: Call) -> Result<(), ToolResult> {
+            unreachable!()
+        }
+        async fn execute(
+            &self,
+            _: (),
+            _: Option<Arc<DispatchClick>>,
+            _: Option<ProcessFingerprint>,
+        ) -> Result<Outcome, ToolResult> {
+            Ok(Outcome::Launched(Launched {
+                pid: Some(42),
+                running: Some(true),
+                ..Default::default()
+            }))
+        }
+        fn pids(&self) -> Option<Vec<i64>> {
+            Some(vec![])
+        }
+        async fn fingerprint(&self, pid: i64) -> Option<ProcessFingerprint> {
+            Some(ProcessFingerprint {
+                pid,
+                start_time: Some(self.0.load(Ordering::Acquire)),
+                executable: None,
+            })
+        }
+    }
+    fn command(name: &str, args: Value) -> Command<Fake> {
+        Command {
+            name: name.into(),
+            args,
+            body: Body::Native(()),
+            read_only: false,
+            internal_view: false,
+        }
+    }
+    #[tokio::test]
+    async fn approval_matches_only_the_request_and_generation() {
+        let driver = Arc::new(Driver::new(
+            Fake::default(),
+            Restrictions {
+                default_decision: Decision::Ask,
+                ..Default::default()
+            },
+        ));
+        let a = driver.session(Default::default());
+        let b = driver.session(Default::default());
+        let request = || command("launch_app", json!({"name":"editor"}));
+        let Err(Refusal::NeedsConsent(prompt)) = a.run(request()).await else {
+            panic!("expected a consent request")
+        };
+        assert!(b.grant(prompt.approve()).is_err());
+        a.grant(prompt.approve()).unwrap();
+        assert!(a.run(request()).await.is_ok());
+        assert!(matches!(
+            a.run(command("launch_app", json!({"name":"other"}))).await,
+            Err(Refusal::NeedsConsent(_))
+        ));
+        a.end();
+        assert!(matches!(a.run(request()).await, Err(Refusal::SessionEnded)));
+        assert!(matches!(
+            a.grant(prompt.approve()),
+            Err(Refusal::SessionEnded)
+        ));
+    }
+    #[tokio::test]
+    async fn process_reuse_revokes_launch_authority() {
+        let driver = Arc::new(Driver::new(Fake::default(), Default::default()));
+        let session = driver.session(Default::default());
+        session.run(command("launch_app", json!({}))).await.unwrap();
+        let kill = || command("kill_app", json!({"pid":42}));
+        assert!(session.authorize(&kill()).await.is_ok());
+        assert!(driver
+            .session(Default::default())
+            .authorize(&kill())
+            .await
+            .is_err());
+        driver.os.0.fetch_add(1, Ordering::Release);
+        assert!(session.authorize(&kill()).await.is_err());
+    }
+    #[tokio::test]
+    async fn end_waits_for_last_call_then_retires_only_its_snapshots() {
+        let driver = Arc::new(Driver::new(Fake::default(), Default::default()));
+        let first = driver.session(Default::default());
+        let second = driver.session(Default::default());
+        let token = first.snapshots.rows.publish(1, 2, ());
+        let other = second.snapshots.rows.publish(1, 2, ());
+        assert_ne!(token, other);
+        assert!(second
+            .snapshots
+            .rows
+            .window_for_snapshot(1, token)
+            .is_none());
+        let guard = first.admit().unwrap();
+        first.end();
+        assert!(first.life.closed() && !first.life.finished());
+        assert!(first.admit().is_err());
+        assert_eq!(first.snapshots.rows.window_for_snapshot(1, token), Some(2));
+        drop(guard);
+        assert!(first.life.finished());
+        assert!(first.snapshots.rows.window_for_snapshot(1, token).is_none());
+        assert_eq!(second.snapshots.rows.window_for_snapshot(1, other), Some(2));
+    }
+}

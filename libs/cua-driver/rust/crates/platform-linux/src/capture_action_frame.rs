@@ -20,7 +20,7 @@ enum CaptureSpend {
 
 fn admit(
     service: &CaptureService,
-    call: &cua_driver_core::call::Call,
+    call: &cua_driver_core::command::Call,
     capture_id: &str,
     target: CaptureTarget,
     screenshot_point: (f64, f64),
@@ -40,7 +40,7 @@ fn admit(
 
 fn admit_with_live_dimensions(
     service: &CaptureService,
-    call: &cua_driver_core::call::Call,
+    call: &cua_driver_core::command::Call,
     capture_id: &str,
     target: CaptureTarget,
     current_native_action_dimensions: NativeActionDimensions,
@@ -118,7 +118,7 @@ fn select_desktop_action_dimensions(
 
 pub fn admit_window_click(
     service: &CaptureService,
-    call: &cua_driver_core::call::Call,
+    call: &cua_driver_core::command::Call,
     capture_id: &str,
     pid: u32,
     window_id: u64,
@@ -140,7 +140,7 @@ pub fn admit_window_click(
 /// [`admit_window_click`] once the click has been dispatched.
 pub fn preview_window_click(
     service: &CaptureService,
-    call: &cua_driver_core::call::Call,
+    call: &cua_driver_core::command::Call,
     capture_id: &str,
     pid: u32,
     window_id: u64,
@@ -159,7 +159,7 @@ pub fn preview_window_click(
 
 pub fn admit_desktop_click(
     service: &CaptureService,
-    call: &cua_driver_core::call::Call,
+    call: &cua_driver_core::command::Call,
     capture_id: &str,
     screenshot_x: f64,
     screenshot_y: f64,
@@ -174,10 +174,6 @@ pub fn admit_desktop_click(
     )
 }
 
-pub fn retire_runtime(service: &CaptureService) {
-    service.retire_runtime();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,13 +185,13 @@ mod tests {
             .expect("encode fixture")
     }
 
-    fn args(session: &str) -> cua_driver_core::call::Call {
-        cua_driver_core::call::Call::parse(&serde_json::json!({"_session_id": session}))
+    fn args(session: &str) -> cua_driver_core::command::Call {
+        cua_driver_core::command::Call::parse(&serde_json::json!({"session": session}))
     }
 
     fn publish_window(
         service: &CaptureService,
-        call: &cua_driver_core::call::Call,
+        call: &cua_driver_core::command::Call,
         png: &[u8],
         pid: u32,
         window_id: u64,
@@ -208,7 +204,7 @@ mod tests {
 
     fn publish_desktop(
         service: &CaptureService,
-        call: &cua_driver_core::call::Call,
+        call: &cua_driver_core::command::Call,
         png: &[u8],
         encoded: (u32, u32),
         native: (u32, u32),
@@ -219,7 +215,7 @@ mod tests {
 
     fn admit_window(
         service: &CaptureService,
-        args: &cua_driver_core::call::Call,
+        args: &cua_driver_core::command::Call,
         capture_id: &str,
         pid: u32,
         window_id: u64,
@@ -239,7 +235,7 @@ mod tests {
 
     fn admit_desktop(
         service: &CaptureService,
-        args: &cua_driver_core::call::Call,
+        args: &cua_driver_core::command::Call,
         capture_id: &str,
         point: (f64, f64),
         native: (u32, u32),

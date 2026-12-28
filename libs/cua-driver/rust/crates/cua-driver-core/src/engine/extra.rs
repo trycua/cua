@@ -15,7 +15,7 @@ use crate::{
     action_record::ActionTransport,
     os_backend::{Operation, OsBackend},
     protocol::ToolResult,
-    tool::ToolDef,
+    wire::ToolDef,
 };
 use serde_json::Value;
 
@@ -43,22 +43,24 @@ pub(crate) fn definition(operation: Operation) -> Option<ToolDef> {
     })
 }
 
-pub(crate) async fn run<B: OsBackend>(
-    os: &B,
-    operation: Operation,
-    args: &Value,
-) -> Result<ToolResult, ToolResult> {
-    let mut count = 0;
+pub(crate) fn parse(operation: Operation, args: &Value) -> Result<Extra, ToolResult> {
     let command = match operation {
         Operation::AgentDisplay => Extra::AgentDisplay(agent_display::parse(args)?),
         Operation::ParallelDrag => {
             let drags = parallel_drag::parse(args)?;
-            count = drags.drags.len();
+
             Extra::ParallelDrag(drags)
         }
         _ => Extra::WindowReport {
             pid: window_report::parse(args)?,
         },
+    };
+    Ok(command)
+}
+pub(crate) async fn run<B: OsBackend>(os: &B, command: Extra) -> Result<ToolResult, ToolResult> {
+    let count = match &command {
+        Extra::ParallelDrag(d) => d.drags.len(),
+        _ => 0,
     };
     Ok(match os.extra(command).await? {
         ExtraAnswer::AgentDisplay(answer) => agent_display::answered(answer),

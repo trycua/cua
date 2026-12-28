@@ -654,6 +654,109 @@ test("McpHttpTransport maps an accepted notification with a body to null", async
   })
 })
 
+for (const status of [301, 302, 303, 307, 308]) {
+  test(`McpHttpTransport does not follow a ${status}`, async () => {
+    const elsewhere = []
+    const other = createServer((req, res) => {
+      elsewhere.push(req.url)
+      res.writeHead(200, { "content-type": "application/json" }).end("{}")
+    })
+    await new Promise((r) => other.listen(0, "127.0.0.1", r))
+    try {
+      // Same origin and another one, on a call that carries the session id.
+      for (const location of ["/other", `http://127.0.0.1:${other.address().port}/mcp`]) {
+        await withMcpServer(async (url, seen) => {
+          const t = new McpHttpTransport({ url, token: "daemon-token" })
+          const s = new McpSession(t)
+          await s.initialize()
+          await assert.rejects(
+            s.listTools(),
+            (e) => e instanceof TransportError && e.code === status && /redirect, which is not followed/.test(e.message),
+          )
+          assert.equal(t.sessionId, "sess-1")
+          assert.ok(seen.every((r) => r.url === "/mcp"), JSON.stringify(seen.map((r) => r.url)))
+        }, (m, res) => {
+          if (m.method !== "tools/list") return false
+          res.writeHead(status, { location }).end()
+          return true
+        })
+      }
+      assert.deepEqual(elsewhere, [])
+    } finally {
+      other.closeAllConnections()
+      await new Promise((r) => other.close(r))
+    }
+  })
+}
+
+test("McpHttpTransport does not follow a redirect when it ends the session", async () => {
+  const seen = []
+  const server = createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`)
+    req.resume()
+    if (req.method === "DELETE") return res.writeHead(307, { location: "/other" }).end()
+    res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "sess-1" })
+    res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: {} }))
+  })
+  await new Promise((r) => server.listen(0, "127.0.0.1", r))
+  try {
+    const t = new McpHttpTransport({ url: `http://127.0.0.1:${server.address().port}`, token: "daemon-token" })
+    await t.send({ jsonrpc: "2.0", id: 1, method: "initialize" })
+    await t.close()
+    assert.deepEqual(seen, ["POST /mcp", "DELETE /mcp"])
+  } finally {
+    server.closeAllConnections()
+    await new Promise((r) => server.close(r))
+  }
+})
+
+test("McpHttpTransport refuses redirects from an injected fetch too", async () => {
+  const reply = { status: 200, ok: true, headers: { get: () => null }, text: async () => '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  const message = { jsonrpc: "2.0", id: 1, method: "ping" }
+  // A browser's opaque reply, and a fetch that followed the redirect anyway.
+  for (const fake of [{ ...reply, status: 0, ok: false, type: "opaqueredirect" }, { ...reply, redirected: true }]) {
+    const inits = []
+    const t = new McpHttpTransport({ url: "http://127.0.0.1:1", fetch: async (_url, init) => (inits.push(init), fake) })
+    await assert.rejects(t.send(message), (e) => e instanceof TransportError && /redirect/.test(e.message))
+    assert.deepEqual(inits.map((i) => i.redirect), ["manual"])
+  }
+  const t = new McpHttpTransport({ url: "http://127.0.0.1:1", fetch: async () => reply })
+  assert.deepEqual((await t.send(message)).result, {})
+})
+
+test("McpHttpTransport takes a bearer only for https or a loopback host", async () => {
+  const seen = []
+  const fetch = async (url) => {
+    seen.push(url)
+    return { status: 200, ok: true, headers: { get: () => null }, text: async () => '{"jsonrpc":"2.0","id":1,"result":{}}' }
+  }
+  const ping = { jsonrpc: "2.0", id: 1, method: "ping" }
+  for (const url of [
+    "http://daemon.example.com:5123",
+    "http://192.0.2.5:5123/mcp",
+    "http://0.0.0.0:5123",
+    "http://localhost.example.com",
+    "http://127.0.0.1.example.com",
+    "http://127.0.0.1@example.com",
+    "ws://127.0.0.1:5123",
+    "/daemon",
+  ]) {
+    assert.throws(
+      () => new McpHttpTransport({ url, token: "daemon-token", fetch }),
+      (e) => e instanceof TransportError && !e.message.includes("daemon-token"),
+      url,
+    )
+  }
+  assert.deepEqual(seen, [])
+  for (const url of ["http://127.0.0.1:5123", "http://localhost:5123", "http://[::1]:5123", "https://daemon.example.com"]) {
+    await new McpHttpTransport({ url, token: "daemon-token", fetch }).send(ping)
+    assert.equal(seen.pop(), `${url}/mcp`)
+  }
+  // The rule is about the bearer: without one, any URL still works.
+  await new McpHttpTransport({ url: "http://daemon.example.com", fetch }).send(ping)
+  assert.deepEqual(seen, ["http://daemon.example.com/mcp"])
+})
+
 // -- host presentation ------------------------------------------------------
 
 async function withControlServer(handler, body) {

@@ -165,6 +165,12 @@ describe("cua:// links", () => {
       expect(routeForDeepLink(bad)).toBeNull();
     }
   });
+  it("ignores a malformed percent-encoding instead of throwing", () => {
+    for (const bad of ["cua://add/%E0", "cua://add/%", "cua://add/%zz", "cua://add/K7QM-4XPB-2RHD%E0", "cua://add/%E0?code=K7QM-4XPB-2RHD"]) {
+      expect(routeForDeepLink(bad), bad).toBeNull();
+    }
+    expect(routeForDeepLink("cua://add/K7QM%2D4XPB%2D2RHD")).toBe("/spaces?join=K7QM4XPB2RHD");
+  });
   it("finds the link among a command line's arguments", () => {
     expect(deepLinkInArgv(["/app/Cua Spaces.exe", "--flag", "cua://add/K7QM-4XPB-2RHD"])).toBe("cua://add/K7QM-4XPB-2RHD");
     expect(deepLinkInArgv(["/app/Cua Spaces.exe"])).toBeNull();

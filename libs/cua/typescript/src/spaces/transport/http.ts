@@ -44,6 +44,33 @@ export interface McpHttpOptions {
 
 export const SESSION_HEADER = "mcp-session-id"
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"])
+
+// The absolute URL a bearer may be sent to: https anywhere, plain http only on
+// this machine. The caller fetches the returned URL, so what was checked is
+// what is used. A webview may pass a path, resolved against its own page.
+function bearerEndpoint(endpoint: string): string {
+  let url: URL
+  try {
+    url = new URL(endpoint, globalThis.location?.href)
+  } catch {
+    throw new TransportError("a bearer token needs an absolute https: or loopback http: URL")
+  }
+  if (url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname))) return url.href
+  throw new TransportError(`refusing to send a bearer token to ${url.origin}: use https: or a loopback host`)
+}
+
+// Whether a reply is a redirect, or came from following one (an injected
+// fetch may ignore `redirect`). Browsers report an unfollowed redirect as an
+// opaque reply with status 0, Node as the 3xx itself.
+function isRedirect(response: { status: number; type?: string; redirected?: boolean }): boolean {
+  return (
+    response.type === "opaqueredirect" ||
+    response.redirected === true ||
+    (response.status >= 300 && response.status < 400)
+  )
+}
+
 export class McpHttpTransport implements Transport {
   readonly kind = "http"
   private readonly endpoint: string
@@ -53,11 +80,17 @@ export class McpHttpTransport implements Transport {
 
   constructor(options: McpHttpOptions) {
     const base = options.url.replace(/\/+$/, "")
-    this.endpoint = base.endsWith("/mcp") ? base : `${base}/mcp`
+    const endpoint = base.endsWith("/mcp") ? base : `${base}/mcp`
+    this.endpoint = options.token ? bearerEndpoint(endpoint) : endpoint
     this.token = options.token
     const f = options.fetch ?? (globalThis.fetch as unknown as FetchFn | undefined)
     if (!f) throw new TransportError("no fetch available; pass options.fetch")
-    this.doFetch = f
+    // Every request: a followed redirect would repeat the session id and the
+    // request body wherever it leads.
+    this.doFetch = (input, init) => {
+      const direct = { ...init, redirect: "manual" as const }
+      return f(input, direct)
+    }
   }
 
   /** The session id the daemon minted, once initialized. */
@@ -99,6 +132,12 @@ export class McpHttpTransport implements Transport {
     } finally {
       if (timer) clearTimeout(timer)
       options.signal?.removeEventListener("abort", onAbort)
+    }
+    if (isRedirect(response)) {
+      throw new TransportError(
+        `${message.method}: the daemon at ${this.endpoint} answered with a redirect, which is not followed`,
+        response.status || undefined,
+      )
     }
     if (response.status === 404 && this.session) {
       // The daemon forgot the session (it restarted): make the next call

@@ -791,10 +791,10 @@ mod platform {
     }
 
     impl Mounted {
-        /// An NFS mount from this machine: a Cua Volume mount, possibly
-        /// left by a daemon that stopped without unmounting.
-        pub fn ours(&self) -> bool {
-            self.fstype == "nfs" && NfsServer::is_mount_source(&self.from)
+        /// `server`'s mount, possibly left by a daemon of this home that
+        /// stopped without unmounting.
+        pub fn ours(&self, server: &NfsServer) -> bool {
+            self.fstype == "nfs" && server.is_mount_source(&self.from)
         }
     }
 
@@ -807,6 +807,38 @@ mod platform {
                 .unwrap_or_else(|_| path.to_path_buf()),
             _ => path.to_path_buf(),
         }
+    }
+
+    /// Refuses a link at `point`: the volume mounts on a folder at the path
+    /// itself, never on what a link there leads to. Not for a path with
+    /// something mounted: that is no link (the mount table has resolved
+    /// paths), and looking could wait for a server that is gone.
+    fn refuse_link(point: &Path) -> Result<()> {
+        match std::fs::symlink_metadata(point) {
+            Ok(m) if m.is_symlink() => Err(Error::Invalid(format!(
+                "{} is a link; the drive mounts on a folder",
+                point.display()
+            ))),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes the empty folder at `path` that the volume mounts on. Returns
+    /// it as the mount table will spell it.
+    fn mount_folder(path: &Path) -> Result<PathBuf> {
+        refuse_link(&table_path(path))?;
+        std::fs::create_dir_all(path)?;
+        // Its parent may be new.
+        let table = table_path(path);
+        refuse_link(&table)?;
+        if std::fs::read_dir(&table)?.next().is_some() {
+            return Err(Error::Invalid(format!(
+                "{} is not empty; the drive mounts on an empty folder",
+                path.display()
+            )));
+        }
+        Ok(table)
     }
 
     pub(super) fn mounted_at(path: &Path) -> Option<Mounted> {
@@ -879,6 +911,10 @@ mod platform {
     }
 
     pub async fn mount(vfs: Arc<Vfs>, path: &Path, state: &Path) -> Result<Active> {
+        let table = table_path(path);
+        if mounted_at(&table).is_none() {
+            refuse_link(&table)?;
+        }
         let mut rec = NfsState::load(state);
         // A mount from before handles carried a secret cannot be served.
         let known = rec.handle_key.is_some();
@@ -887,9 +923,8 @@ mod platform {
         // server as soon as it listens.
         let server = NfsServer::start_host(vfs, state, key.clone()).await?;
         rec.handle_key = Some(key);
-        let table = table_path(path);
-        if let Some(m) = mounted_at(path) {
-            if !m.ours() {
+        if let Some(m) = mounted_at(&table) {
+            if !m.ours(&server) {
                 let _ = server.stop().await;
                 return Err(Error::Invalid(format!(
                     "{} already has another file system mounted ({} from {})",
@@ -904,7 +939,7 @@ mod platform {
                 .mount
                 .as_ref()
                 .is_some_and(|r| r.fsid == m.fsid && table_path(&r.path) == table);
-            if known && recorded && responds(path, ADOPT_WAIT).await {
+            if known && recorded && responds(&table, ADOPT_WAIT).await {
                 tracing::info!(path = %path.display(), "drive: serving the mount the previous daemon left");
                 rec.save(state);
                 return Ok(Active::Nfs(server));
@@ -912,9 +947,11 @@ mod platform {
             // A mount whose server is gone for good (an older daemon's, or
             // it does not answer): unmount and mount again.
             tracing::info!(path = %path.display(), "drive: unmounting a stale Cua Volume mount");
-            let p = path.to_string_lossy().to_string();
-            let _ = run("/sbin/umount", &["-f", &p]).await;
-            if mounted_at(path).is_some() {
+            // Only the mount judged above: another may be there by now.
+            if mounted_at(&table).as_ref() == Some(&m) {
+                let _ = run("/sbin/umount", &["-f", &table.to_string_lossy()]).await;
+            }
+            if mounted_at(&table).is_some() {
                 let _ = server.stop().await;
                 return Err(Error::Backend(format!(
                     "a stale Cua Volume mount at {} could not be unmounted",
@@ -923,25 +960,24 @@ mod platform {
             }
         }
         rec.mount = None;
-        std::fs::create_dir_all(path)?;
-        if std::fs::read_dir(path)?.next().is_some() {
-            let _ = server.stop().await;
-            return Err(Error::Invalid(format!(
-                "{} is not empty; the drive mounts on an empty folder",
-                path.display()
-            )));
-        }
-        let p = path.to_string_lossy().to_string();
+        let table = match mount_folder(path) {
+            Ok(table) => table,
+            Err(e) => {
+                let _ = server.stop().await;
+                return Err(e);
+            }
+        };
+        let p = table.to_string_lossy();
         let Some((options, source)) = server.mount_args() else {
             return Err(Error::Backend("nfs: no socket to mount".into()));
         };
         if let Err(e) = run("/sbin/mount_nfs", &["-o", &options, &source, &p]).await {
             let _ = server.stop().await;
-            let _ = std::fs::remove_dir(path);
+            let _ = std::fs::remove_dir(&table);
             rec.save(state);
             return Err(e);
         }
-        rec.mount = mounted_at(path).map(|m| MountRecord {
+        rec.mount = mounted_at(&table).map(|m| MountRecord {
             path: path.to_path_buf(),
             fsid: m.fsid,
         });
@@ -956,16 +992,21 @@ mod platform {
         };
         // Uploads land before the volume goes away.
         let flushed = server.vfs().flush_all().await;
-        let p = path.to_string_lossy().to_string();
-        if run("/sbin/umount", &[&p]).await.is_err() {
-            // Something still has a file open: uploads are done, force it.
-            run("/sbin/umount", &["-f", &p]).await?;
+        let table = table_path(path);
+        // Nothing to do when it was unmounted by hand, and whatever was
+        // mounted there since is not ours to unmount.
+        if mounted_at(&table).is_some_and(|m| m.ours(&server)) {
+            let p = table.to_string_lossy();
+            if run("/sbin/umount", &[&p]).await.is_err() {
+                // Something still has a file open: uploads are done, force it.
+                run("/sbin/umount", &["-f", &p]).await?;
+            }
         }
         let mut rec = NfsState::load(state);
         rec.mount = None;
         rec.save(state);
         let stopped = server.stop().await;
-        let _ = std::fs::remove_dir(path);
+        let _ = std::fs::remove_dir(&table);
         flushed.and(stopped)
     }
 }
@@ -1135,9 +1176,61 @@ mod tests {
         assert_eq!(mounted_at(&a.path().join("nothing-mounted")), None);
     }
 
+    /// A link at the mount path is refused before anything is made, mounted
+    /// or unmounted, and what it leads to is left alone.
+    #[cfg(all(feature = "nfs", target_os = "macos"))]
+    #[tokio::test]
+    async fn the_volume_never_mounts_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive::open_local(&dir.path().join("home"));
+        let state = dir.path().join("state");
+        let theirs = dir.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        let nothing = dir.path().join("nothing");
+        for to in [theirs.as_path(), &nothing, Path::new("/")] {
+            let link = dir.path().join("Cua Volume");
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            let vfs = Vfs::new(&drive, Context::user(), None, None, &dir.path().join("m"));
+            let e = platform::mount(vfs.unwrap(), &link, &state).await.err();
+            let e = e.expect("refused").to_string();
+            assert!(e.contains("is a link"), "{e}");
+            assert_eq!(std::fs::read_link(&link).unwrap(), to);
+            std::fs::remove_file(&link).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 0);
+        assert!(!nothing.exists());
+        assert!(!state.join("nfs").exists(), "no server was started");
+    }
+
+    #[cfg(all(feature = "nfs", target_os = "macos"))]
+    #[tokio::test]
+    async fn only_an_nfs_mount_of_this_home_is_ours() {
+        use crate::nfs::{HandleKey, NfsServer};
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive::open_local(&dir.path().join("home"));
+        let vfs = Vfs::new(&drive, Context::user(), None, None, &dir.path().join("m")).unwrap();
+        let server = NfsServer::start_host(vfs, &dir.path().join("s"), HandleKey::new())
+            .await
+            .unwrap();
+        let (_, own) = server.mount_args().unwrap();
+        let ours = |fstype: &str, from: &str| {
+            platform::Mounted {
+                fstype: fstype.into(),
+                from: from.into(),
+                fsid: [1, 2],
+            }
+            .ours(&server)
+        };
+        assert!(ours("nfs", &own));
+        assert!(ours("nfs", "127.0.0.1:/"));
+        assert!(!ours("smbfs", "127.0.0.1:/"));
+        assert!(!ours("nfs", "127.0.0.1:/other-export"));
+        assert!(!ours("nfs", "</home/ada/.cua/volume/nfs/sock>:/"));
+    }
+
     #[test]
     fn the_default_mount_folder_follows_the_channel() {
-        let home = Path::new("/Users/ada");
+        let home = Path::new("/home/ada");
         // Stable is what it always was.
         assert_eq!(
             default_mount_path(CuaChannel::Stable, home, true),
@@ -1176,7 +1269,7 @@ mod tests {
     #[test]
     fn the_mount_path_override_beats_a_saved_path_and_the_channel() {
         use std::ffi::OsStr;
-        let home = Path::new("/Users/ada");
+        let home = Path::new("/home/ada");
         let saved = Path::new("/Volumes/Big/Cua");
         for c in CuaChannel::ALL {
             // CUA_DRIVE_MOUNT_PATH wins over everything, for both channels.

@@ -93,9 +93,10 @@ fn random_key() -> String {
     hex::encode(rand::random::<[u8; 16]>())
 }
 
-/// Compares without stopping at the first difference.
+/// Compares in a time that does not depend on where the two differ.
 fn same_key(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0, |d, (x, y)| d | (x ^ y)) == 0
+    use subtle::ConstantTimeEq as _;
+    a.ct_eq(b).into()
 }
 
 struct NfsFs {
@@ -563,31 +564,50 @@ fn socket_path(state: &Path) -> std::io::Result<PathBuf> {
         .join(SOCKET))
 }
 
-/// Makes `dir` a folder only this user can enter.
+/// Makes `dir` a folder only this user can enter. The folder is checked and
+/// changed through one descriptor, and a link in its place is refused: no
+/// other folder is ever changed.
 #[cfg(unix)]
 fn private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::{
+        DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
+    };
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
     // One that was there already may be another user's, or a link.
-    let m = std::fs::symlink_metadata(dir)?;
-    if !m.is_dir() || m.uid() != owner().0 {
+    let folder = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+    // SAFETY: geteuid never fails.
+    if folder.metadata()?.uid() != unsafe { libc::geteuid() } {
         return Err(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,
             format!("{} is not this user's folder", dir.display()),
         ));
     }
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    folder.set_permissions(std::fs::Permissions::from_mode(0o700))
 }
 
 /// Listens at `path`, in place of a socket a crashed daemon left. While
 /// another daemon still answers there, waits a little for it to stop.
 #[cfg(unix)]
 async fn listen(path: &Path) -> std::io::Result<UnixListener> {
+    let dir = path.parent().unwrap_or(Path::new("/"));
+    cua_home::guard_write(dir)?;
+    private_dir(dir)?;
+    // From here on only this user changes what is in the folder, so this
+    // holds for the connect and the bind below.
     cua_home::guard_write(path)?;
-    private_dir(path.parent().unwrap_or(Path::new("/")))?;
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is a link", path.display()),
+        ));
+    }
     let mut tries = 0;
     while UnixStream::connect(path).await.is_ok() {
         tries += 1;
@@ -791,11 +811,16 @@ impl NfsServer {
         ))
     }
 
-    /// Whether `source`, as the mount table has it, is a server of
-    /// [`NfsServer::start_host`]'s: this one's or an earlier daemon's. Those
-    /// before it had a socket listened on a loopback port.
-    pub fn is_mount_source(source: &str) -> bool {
-        source.starts_with("127.0.0.1:") || source.starts_with('<') && source.ends_with("/sock>:/")
+    /// Whether `source`, as the mount table has it, is this server's mount
+    /// or one an earlier daemon with the same state left. Those before the
+    /// socket mounted a loopback port's root. Nothing else on this machine
+    /// is: another export of a local NFS server and the socket of another
+    /// cua home are someone else's mounts, which are never unmounted.
+    #[cfg(unix)]
+    pub fn is_mount_source(&self, source: &str) -> bool {
+        const BEFORE_SOCKETS: &str = "127.0.0.1:/";
+        self.mount_args()
+            .is_some_and(|(_, own)| source == own || source == BEFORE_SOCKETS)
     }
 
     /// Uploads what is pending and stops serving.
@@ -993,7 +1018,7 @@ mod tests {
         let (options, source) = first.mount_args().unwrap();
         let at = socket.display();
         assert_eq!(source, format!("<{at}>:/"));
-        assert!(NfsServer::is_mount_source(&source));
+        assert!(first.is_mount_source(&source));
         assert!(
             options.contains(&format!("port={at},mountport={at},")),
             "{options}"
@@ -1034,11 +1059,95 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_this_homes_mounts_are_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = async |home: &str| {
+            let vfs = fs(dir.path(), Context::user(), home).vfs;
+            NfsServer::start_host(vfs, &dir.path().join(home), HandleKey::new())
+                .await
+                .unwrap()
+        };
+        let (mine, other) = (start("a").await, start("b").await);
+        let source = |s: &NfsServer| s.mount_args().unwrap().1;
+        assert!(mine.is_mount_source(&source(&mine)));
+        assert!(mine.is_mount_source("127.0.0.1:/"), "an older daemon's");
+        for foreign in [
+            source(&other).as_str(),
+            "</home/ada/.cua/volume/nfs/sock>:/",
+            "</tmp/sock>:/",
+            "127.0.0.1:/other-export",
+            "127.0.0.1:/cua-volume-ab",
+            "127.0.0.1:",
+            "localhost:/",
+            "nas.local:/share",
+            "/dev/disk3s1",
+            "",
+        ] {
+            assert!(!mine.is_mount_source(foreign), "{foreign}");
+        }
+        // A guest's server is never mounted here.
+        let vfs = fs(dir.path(), Context::user(), "g").vfs;
+        let guest = NfsServer::start_for_guest(vfs).await.unwrap();
+        assert!(!guest.is_mount_source("127.0.0.1:/"));
+    }
+
+    /// A link where the socket or its folder belongs is refused, and what it
+    /// points to is left as it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_to_the_socket_or_its_folder_is_refused() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let theirs = dir.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let folder = dir.path().join("nfs");
+        symlink(&theirs, &folder).unwrap();
+        assert!(private_dir(&folder).is_err());
+        assert!(listen(&folder.join(SOCKET)).await.is_err());
+        assert_eq!(mode(&theirs), 0o755);
+        assert_eq!(std::fs::read_dir(&theirs).unwrap().count(), 0);
+        // Neither is a file, or a link to nothing.
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"kept").unwrap();
+        assert!(private_dir(&file).is_err());
+        let dangling = dir.path().join("dangling");
+        symlink(dir.path().join("nothing"), &dangling).unwrap();
+        assert!(private_dir(&dangling).is_err());
+        assert!(!dir.path().join("nothing").exists());
+
+        // A link for the socket: to a file, to nothing, to a live socket.
+        let folder = dir.path().join("own");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let live = dir.path().join("live");
+        let _live = UnixListener::bind(&live).unwrap();
+        let socket = folder.join(SOCKET);
+        for to in [&file, &dir.path().join("nothing"), &live] {
+            symlink(to, &socket).unwrap();
+            let e = listen(&socket).await.unwrap_err();
+            assert!(e.to_string().contains("is a link"), "{e}");
+            assert_eq!(
+                mode(&folder),
+                0o700,
+                "closed before the socket is looked at"
+            );
+            assert_eq!(std::fs::read_link(&socket).unwrap(), *to);
+            std::fs::remove_file(&socket).unwrap();
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"kept");
+        listen(&socket).await.unwrap();
+    }
+
     #[test]
-    fn an_older_daemons_mount_is_known() {
-        assert!(NfsServer::is_mount_source("127.0.0.1:/"));
-        assert!(!NfsServer::is_mount_source("nas.local:/share"));
-        assert!(!NfsServer::is_mount_source("/dev/disk3s1"));
+    fn keys_compare_whole() {
+        assert!(same_key(b"", b"") && same_key(b"abc", b"abc"));
+        for other in [&b"abd"[..], b"xbc", b"ab", b"abcd", b""] {
+            assert!(!same_key(b"abc", other), "{other:?}");
+        }
     }
 
     /// The port nfsserve itself listens on is no way in: it mounts nothing

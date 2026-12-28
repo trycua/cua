@@ -189,6 +189,24 @@ async fn fragment<R: AsyncBufRead + Unpin>(r: &mut R) -> io::Result<Option<(usiz
     Ok(Some((len, header & LAST != 0)))
 }
 
+/// Drops the rest of a record: `rest` more bytes of this fragment and, unless
+/// it is the `last`, the fragments after it.
+async fn discard<R: AsyncBufRead + Unpin>(
+    r: &mut R,
+    mut rest: usize,
+    mut last: bool,
+) -> io::Result<()> {
+    loop {
+        forward(r, &mut tokio::io::sink(), rest).await?;
+        if last {
+            return Ok(());
+        }
+        (rest, last) = fragment(r)
+            .await?
+            .ok_or(io::Error::from(io::ErrorKind::UnexpectedEof))?;
+    }
+}
+
 impl Gate {
     /// Carries one client's connection until either side closes it. With an
     /// `owner`, only that user's and root's calls reach the server.
@@ -224,12 +242,14 @@ impl Gate {
                 match judge(&head, last && rest == 0, &self.mount_key, owner) {
                     Verdict::Pass => {}
                     Verdict::Replace(record) => head = record,
-                    Verdict::Deny(xid) if last => {
-                        forward(&mut r, &mut tokio::io::sink(), rest).await?;
+                    Verdict::Deny(xid) => {
+                        // The whole record goes, or its other fragments would
+                        // be read as calls.
+                        discard(&mut r, rest, last).await?;
                         to_client.lock().await.write_all(&denied(xid)).await?;
                         continue;
                     }
-                    Verdict::Deny(_) | Verdict::Hangup => {
+                    Verdict::Hangup => {
                         return Err(invalid("refused an RPC record"));
                     }
                 }
@@ -411,5 +431,44 @@ mod tests {
         let mut reply = c.clone();
         reply[7] = 1;
         assert_eq!(judge(&reply, true, "KEY", Some(501)), Verdict::Hangup);
+    }
+
+    /// The kernel sends every user's calls on one connection: refusing a
+    /// call that came in several fragments must not end it for the others.
+    #[tokio::test]
+    async fn a_refused_call_in_fragments_leaves_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gate = Gate {
+            port: listener.local_addr().unwrap().port(),
+            mount_key: "KEY".into(),
+        };
+        let (mut kernel, far) = tokio::io::duplex(1 << 20);
+        tokio::spawn(async move { gate.relay(far, Some(501)).await });
+        let (mut server, _) = listener.accept().await.unwrap();
+
+        // The first fragment is longer than the header the gate reads, and
+        // the later ones look like nothing a call starts with.
+        let mut refused = call(7, NFS, testing::GETATTR, Some(502), &[]);
+        refused.resize(HEAD + 1000, 0xff);
+        let rest = vec![0xffu8; 5000];
+        for (part, last) in [(&refused[..], 0), (&rest, 0), (&[], 0), (&rest, LAST)] {
+            kernel.write_u32(part.len() as u32 | last).await.unwrap();
+            kernel.write_all(part).await.unwrap();
+        }
+        let mut reply = vec![0u8; denied(7).len()];
+        kernel.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, denied(7));
+
+        // The next call goes through, and is the first the server sees.
+        let allowed = call(8, NFS, testing::GETATTR, Some(501), &opaque(b"h"));
+        kernel.write_u32(LAST | allowed.len() as u32).await.unwrap();
+        kernel.write_all(&allowed).await.unwrap();
+        assert_eq!(
+            server.read_u32().await.unwrap(),
+            LAST | allowed.len() as u32
+        );
+        let mut seen = vec![0u8; allowed.len()];
+        server.read_exact(&mut seen).await.unwrap();
+        assert_eq!(seen, allowed);
     }
 }

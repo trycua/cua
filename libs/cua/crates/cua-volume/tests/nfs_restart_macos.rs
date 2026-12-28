@@ -337,6 +337,29 @@ fn a_second_daemon_does_not_take_the_mount() {
     assert_eq!(mounted(&h.mnt), None);
 }
 
+/// A daemon of another cua home set to the same mount path leaves the mount
+/// it finds there alone.
+#[test]
+fn another_homes_mount_is_left_alone() {
+    let Some(base) = enabled() else { return };
+    let h = Home::new(&base);
+    let a = h.spawn();
+    assert_eq!(a.ready(Duration::from_secs(60))["state"], "mounted");
+    let before = mounted(&h.mnt).unwrap();
+    write_through_mount(&h.mnt, "z.txt", b"z");
+
+    let mut other = Home::new(&base);
+    other.mnt = h.mnt.clone();
+    let b = other.spawn();
+    let st = b.ready(Duration::from_secs(60));
+    assert_ne!(st["state"], "mounted", "{st}");
+    b.terminate();
+    assert_eq!(mounted(&h.mnt), Some(before));
+    read_until(&h.mnt.join("public/z.txt"), b"z", Duration::from_secs(10));
+    a.terminate();
+    assert_eq!(mounted(&h.mnt), None);
+}
+
 /// A large file goes through the kernel whole, and a rename over it replaces
 /// it.
 #[test]

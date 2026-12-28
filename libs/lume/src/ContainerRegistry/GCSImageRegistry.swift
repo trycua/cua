@@ -1,4 +1,3 @@
-import CommonCrypto
 import Foundation
 
 /// GCS-backed image registry that uses Richmond API for signed URLs
@@ -68,6 +67,12 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
             vmDir = try home.getVMDirectory(vmName, storage: locationName)
         }
 
+        if vmDir.exists() {
+            // With force, the existing VM stays until the new one is complete.
+            guard force else { throw VMError.alreadyExists(vmName) }
+            try vmDir.requireUnused()
+        }
+
         // Get signed download URL from Richmond API
         Logger.info("Getting download URL from API")
         let downloadInfo = try await getDownloadURL(imageName: imageName, tag: imageTag)
@@ -92,22 +97,30 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         Logger.info("Downloading image from GCS")
         try await downloadFile(from: downloadInfo.url, to: archivePath, expectedSize: downloadInfo.sizeBytes)
 
-        // Verify checksum if provided
-        if let expectedChecksum = downloadInfo.checksum {
-            Logger.info("Verifying checksum")
-            let actualChecksum = try calculateSHA256(fileAt: archivePath)
-            guard actualChecksum == expectedChecksum else {
-                throw GCSRegistryError.checksumMismatch(expected: expectedChecksum, actual: actualChecksum)
-            }
-            Logger.info("Checksum verified")
+        // The API is the only source of what the archive must be, so an image it
+        // gives no checksum for cannot be trusted.
+        guard let expectedChecksum = downloadInfo.checksum?.lowercased() else {
+            throw GCSRegistryError.missingChecksum(image)
         }
+        Logger.info("Verifying checksum")
+        let actualChecksum = try sha256OfFile(at: archivePath)
+        guard actualChecksum == expectedChecksum else {
+            throw GCSRegistryError.checksumMismatch(
+                expected: expectedChecksum, actual: actualChecksum)
+        }
+        Logger.info("Checksum verified")
 
-        // Ensure VM directory exists
-        try FileManager.default.createDirectory(at: vmDir.dir.url, withIntermediateDirectories: true)
-
-        // Extract the archive to VM directory
-        Logger.info("Extracting image to VM directory")
-        try await extractArchive(archivePath, to: vmDir.dir.url)
+        // Extract next to the VM directory, and move it into place when complete
+        Logger.info("Extracting image")
+        let staging = try VMStorage.createStaging(for: vmDir)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try await extractArchive(archivePath, to: staging)
+        try Self.requireOrdinaryFiles(in: staging)
+        let vm = try Self.vmDirectory(in: staging)
+        // The archive matched its checksum, so its disk has the size it was pushed with.
+        try PulledImage.requireComplete(vm, diskSize: nil)
+        try Task.checkCancellation()
+        try vmDir.install(vm, replacing: force)
 
         Logger.info("Pull complete", metadata: ["vm_path": vmDir.dir.path])
 
@@ -159,7 +172,7 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         // Calculate size and checksum
         let fileAttributes = try FileManager.default.attributesOfItem(atPath: archivePath.path)
         let fileSize = fileAttributes[.size] as! Int64
-        let checksum = try calculateSHA256(fileAt: archivePath)
+        let checksum = try sha256OfFile(at: archivePath)
 
         Logger.info(
             "Archive created",
@@ -520,36 +533,20 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
         // Verify size
         let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
         let actualSize = attributes[.size] as! Int64
-        if actualSize != expectedSize {
-            Logger.info("Downloaded file size mismatch", metadata: [
-                "expected": "\(expectedSize)",
-                "actual": "\(actualSize)"
-            ])
+        guard actualSize == expectedSize else {
+            throw GCSRegistryError.sizeMismatch(expected: expectedSize, actual: actualSize)
         }
     }
 
-    private func calculateSHA256(fileAt path: URL) throws -> String {
-        let fileHandle = try FileHandle(forReadingFrom: path)
-        defer { try? fileHandle.close() }
-
-        var context = CC_SHA256_CTX()
-        CC_SHA256_Init(&context)
-
-        let bufferSize = 1024 * 1024 // 1MB chunks
-        while autoreleasepool(invoking: {
-            guard let data = try? fileHandle.read(upToCount: bufferSize), !data.isEmpty else {
-                return false
-            }
-            data.withUnsafeBytes { bytes in
-                _ = CC_SHA256_Update(&context, bytes.baseAddress, CC_LONG(data.count))
-            }
-            return true
-        }) {}
-
-        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
-        CC_SHA256_Final(&digest, &context)
-
-        return digest.map { String(format: "%02x", $0) }.joined()
+    /// Where the VM's files are in an extracted archive: at its top, or in the
+    /// one directory `push` puts them in.
+    static func vmDirectory(in extracted: URL) throws -> URL {
+        let names = try FileManager.default.contentsOfDirectory(atPath: extracted.path)
+        guard names.count == 1 else { return extracted }
+        let inner = extracted.appendingPathComponent(names[0], isDirectory: true)
+        var isDirectory: ObjCBool = false
+        _ = FileManager.default.fileExists(atPath: inner.path, isDirectory: &isDirectory)
+        return isDirectory.boolValue ? inner : extracted
     }
 
     private func extractArchive(_ archive: URL, to destination: URL) async throws {
@@ -562,6 +559,20 @@ class GCSImageRegistry: ImageRegistry, @unchecked Sendable {
 
         guard process.terminationStatus == 0 else {
             throw GCSRegistryError.extractionFailed(archive.path)
+        }
+    }
+
+    /// Refuses an image that holds a symbolic link, a device or any other
+    /// special file: Lume would open whatever a link names on this host.
+    static func requireOrdinaryFiles(in directory: URL) throws {
+        guard
+            let paths = FileManager.default.enumerator(atPath: directory.path)
+        else { throw GCSRegistryError.extractionFailed(directory.path) }
+        while let path = paths.nextObject() as? String {
+            let type = paths.fileAttributes?[.type] as? FileAttributeType
+            guard type == .typeRegular || type == .typeDirectory else {
+                throw GCSRegistryError.unsupportedFile(path)
+            }
         }
     }
 
@@ -591,8 +602,11 @@ public enum GCSRegistryError: Error, LocalizedError {
     case downloadFailed(url: String, statusCode: Int)
     case uploadFailed(partURL: String, statusCode: Int)
     case checksumMismatch(expected: String, actual: String)
+    case missingChecksum(String)
+    case sizeMismatch(expected: Int64, actual: Int64)
     case extractionFailed(String)
     case archiveCreationFailed(String)
+    case unsupportedFile(String)
     case vmDirectoryNotFound(String)
     case noTagsProvided
 
@@ -614,10 +628,16 @@ public enum GCSRegistryError: Error, LocalizedError {
             return "Upload failed (HTTP \(statusCode)) to: \(partURL)"
         case .checksumMismatch(let expected, let actual):
             return "Checksum mismatch. Expected: \(expected), Got: \(actual)"
+        case .missingChecksum(let image):
+            return "The registry gave no checksum for \(image), so the image cannot be verified"
+        case .sizeMismatch(let expected, let actual):
+            return "The downloaded image has \(actual) bytes instead of \(expected)"
         case .extractionFailed(let path):
             return "Failed to extract archive: \(path)"
         case .archiveCreationFailed(let path):
             return "Failed to create archive from: \(path)"
+        case .unsupportedFile(let path):
+            return "The image holds a file Lume does not accept (a link or a special file): \(path)"
         case .vmDirectoryNotFound(let path):
             return "VM directory not found: \(path)"
         case .noTagsProvided:

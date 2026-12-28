@@ -10034,7 +10034,7 @@
      "usage": "cua trajectory clean [OPTIONS]"
     },
     {
-     "abstract": "(internal) Serve a directory for the viewer",
+     "abstract": "(internal) Serve one archive to the viewer",
      "aliases": [],
      "arguments": [
       {
@@ -10042,7 +10042,7 @@
        "help": "",
        "hidden": false,
        "is_optional": false,
-       "name": "DIR",
+       "name": "ARCHIVE",
        "possible_values": [],
        "repeatable": false,
        "type": "path"
@@ -10072,7 +10072,7 @@
      ],
      "subcommand_optional": false,
      "subcommands": [],
-     "usage": "cua trajectory serve [OPTIONS] <DIR>"
+     "usage": "cua trajectory serve [OPTIONS] <ARCHIVE>"
     }
    ],
    "usage": "cua trajectory [OPTIONS] <COMMAND>"

@@ -29,10 +29,15 @@ final class DarwinVM: VM {
     
     override func setup(ipswPath: String, cpuCount: Int, memorySize: UInt64, diskSize: UInt64, display: String) async throws {
         let imagePath: Path
+        var downloadedImage: Path?
+        // Each download is a file of its own, many gigabytes large.
+        defer {
+            if let downloadedImage { try? FileManager.default.removeItem(at: downloadedImage.url) }
+        }
         if ipswPath == "latest" {
             Logger.info("Downloading latest supported Image...")
-            let downloadedPath = try await self.imageLoader.downloadLatestImage()
-            imagePath = Path(downloadedPath.path)
+            imagePath = try await self.imageLoader.downloadLatestImage()
+            downloadedImage = imagePath
         } else {
             imagePath = Path(ipswPath)
         }

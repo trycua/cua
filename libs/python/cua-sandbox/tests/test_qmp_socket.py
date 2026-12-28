@@ -28,7 +28,7 @@ from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime
 from cua_sandbox.sandbox import _fallback_transport
 from cua_sandbox.transport.qmp import QMPTransport
 
-from ._disks import qcow2
+from ._disks import fake_qemu_img_create, qcow2
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs AF_UNIX")
 
@@ -845,11 +845,23 @@ async def test_ready_check_and_boot_key_use_the_socket(vm, monkeypatch):
     assert vm.commands[-1] == ["qmp_capabilities", *["send-key"] * 5]
 
 
-async def test_suspend_finds_the_socket_and_removes_it(vm):
+@pytest.fixture
+def saves(monkeypatch):
+    """suspend() without the snapshot itself, which test_qemu_suspend.py covers."""
+
+    async def nothing(*_args):
+        return []
+
+    monkeypatch.setattr(qemu, "_query_block", nothing)
+    monkeypatch.setattr(qemu, "_snapshot_nodes", lambda blocks: ["disk"])
+    monkeypatch.setattr(qemu, "_save_snapshot", nothing)
+
+
+async def test_suspend_finds_the_socket_and_removes_it(vm, saves):
     # Sandbox.create writes no qmp_port for a VM it reaches through cua-spacesd.
     sandbox_state.save("vm", runtime_type="qemu-baremetal", image={}, host="localhost", api_port=1)
     await QEMUBaremetalRuntime(use_sdk=False).suspend("vm")
-    assert [commands[1] for commands in vm.commands] == ["stop", "savevm", "quit"]
+    assert vm.commands == [["qmp_capabilities", "query-status", "stop", "quit"]]
     assert not vm.path.parent.exists() and _qmp.port_of_sandbox("vm") is None
     state = sandbox_state.load("vm")
     assert state["status"] == "suspended" and state["qmp_port"] is None
@@ -877,23 +889,23 @@ async def test_suspend_never_guesses_a_tcp_port(monkeypatch, status):
         await QEMUBaremetalRuntime(use_sdk=False).suspend("vm")
 
 
-async def test_suspend_reaches_a_running_vm_of_an_older_release(monkeypatch):
-    sent = []
-
-    async def command(host, port, name, arguments=None):
-        sent.append((host, port, name))
-
-    monkeypatch.setattr(qemu, "_qmp_command", command)
+async def test_suspend_reaches_a_running_vm_of_an_older_release(saves):
+    stranger = Stranger(json.dumps(GREETING).encode() + b"\r\n" + b'{"return": {}}\r\n' * 4)
     sandbox_state.save(
         "vm",
         runtime_type="qemu-baremetal",
         image={},
         host="localhost",
         api_port=1,
-        qmp_port=4460,
+        qmp_port=stranger.port,
     )
-    await QEMUBaremetalRuntime(use_sdk=False).suspend("vm")
-    assert sent == [("localhost", 4460, name) for name in ("stop", "savevm", "quit")]
+    try:
+        await QEMUBaremetalRuntime(use_sdk=False).suspend("vm")
+        assert await asyncio.to_thread(stranger.closed.acquire, timeout=5)
+    finally:
+        stranger.close()
+    sent = [json.loads(line)["execute"] for line in stranger.received[0].splitlines()]
+    assert sent == ["qmp_capabilities", "query-status", "stop", "quit"]
     assert sandbox_state.load("vm")["qmp_port"] is None
 
 
@@ -905,6 +917,9 @@ async def test_a_failed_launch_removes_its_socket(monkeypatch, tmp_path, launch)
     launched = []
 
     def run(cmd, **_):
+        if "create" in cmd:
+            fake_qemu_img_create(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         launched.append(Path(cmd[cmd.index("-qmp") + 1].split(":")[1].split(",")[0]))
         assert launched[-1].parent.is_dir()
         return subprocess.CompletedProcess(cmd, 1, "", "no such machine")
@@ -912,6 +927,7 @@ async def test_a_failed_launch_removes_its_socket(monkeypatch, tmp_path, launch)
     monkeypatch.setenv("CUA_SANDBOX_LEGACY_QEMU", "1")
     monkeypatch.setattr("platform.system", lambda: "Linux")
     monkeypatch.setattr(qemu.subprocess, "run", run)
+    monkeypatch.setattr("cua_sandbox.builder.overlay._qemu_img", lambda: "qemu-img")
     monkeypatch.setattr(QEMUBaremetalRuntime, "_qemu_bin", lambda self: "qemu-system-x86_64")
     sandbox_state.save(
         "vm",
@@ -921,12 +937,13 @@ async def test_a_failed_launch_removes_its_socket(monkeypatch, tmp_path, launch)
         api_port=1,
         vnc_display=1,
         disk_path=str(disk),
-        qmp_port=4444,
+        status="suspended",
     )
     with pytest.raises(RuntimeError, match="no such machine"):
         await getattr(QEMUBaremetalRuntime(), launch)(image, "vm")
     [path] = launched
     assert not path.parent.exists() and _qmp.port_of_sandbox("vm") is None
+    assert sandbox_state.load("vm")["status"] == "suspended"  # it can be tried again
 
 
 QEMU = shutil.which("qemu-system-aarch64") or shutil.which("qemu-system-x86_64")

@@ -143,11 +143,9 @@ class LayerExecutor:
             rc = result.get("return_code", result.get("returncode", -1))
             success = result.get("success", rc == 0)
             if not success or rc not in (0, None):
-                logger.error(f"Layer {lt} failed (rc={rc}): {result.get('stderr', '')}")
-                raise RuntimeError(
-                    f"Layer {i + 1} ({lt}) failed with exit code {rc}: "
-                    f"{result.get('stderr', '')}"
-                )
+                detail = result.get("stderr") or result.get("error") or ""
+                logger.error(f"Layer {lt} failed (rc={rc}): {detail}")
+                raise RuntimeError(f"Layer {i + 1} ({lt}) failed with exit code {rc}: {detail}")
             logger.info(f"Layer {lt} completed successfully")
             results.append(result)
         return results
@@ -312,8 +310,12 @@ class LayerExecutor:
             remote_path = f"/data/local/tmp/{os.path.basename(apk_path)}"
             with open(apk_path, "rb") as f:
                 content_b64 = base64.b64encode(f.read()).decode()
-            await self.write_file(remote_path, content_b64)
+            r = await self.write_file(remote_path, content_b64)
+            if not r.get("success", False):
+                return r
             r = await self.run_command(f"pm install -r {remote_path}", timeout=120)
+            if not r.get("success", False):
+                return r
             results.append(r)
         return results[-1] if results else {"success": True, "return_code": 0}
 

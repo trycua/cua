@@ -27,7 +27,7 @@ from cua_sandbox.runtime.qemu import (
     QEMUWSL2Runtime,
 )
 
-from ._disks import FakeProcesses
+from ._disks import FakeProcesses, fake_qemu_img_create
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +57,8 @@ def launches(monkeypatch, tmp_path):
                 out = host.wsl(inner)
             except RuntimeError as exc:
                 code, err = 1, str(exc)
+        elif cmd[1] == "create":
+            fake_qemu_img_create(cmd)
         return subprocess.CompletedProcess(cmd, code, out, err)
 
     def signal(self, pid, force):
@@ -72,6 +74,7 @@ def launches(monkeypatch, tmp_path):
 
     monkeypatch.setenv("CUA_SANDBOX_LEGACY_QEMU", "1")
     monkeypatch.setattr(qemu.subprocess, "run", run)
+    monkeypatch.setattr("cua_sandbox.builder.overlay._qemu_img", lambda: "qemu-img")
     monkeypatch.setattr(QemuProcesses, "_command", lambda self, pid: host.commands.get(pid))
     monkeypatch.setattr(QemuProcesses, "_signal", signal)
     # Always take the daemonize branch, whatever the host is.
@@ -87,9 +90,12 @@ def launches(monkeypatch, tmp_path):
     monkeypatch.setattr(build, "create_overlay", overlay)
     # Deliberately not under a directory called "sessions".
     monkeypatch.setattr(build, "session_overlay_path", lambda name: tmp_path / "ovl" / f"{name}.q")
-    monkeypatch.setattr(build, "user_image_path", lambda *a: tmp_path / "user.qcow2")
+
+    async def cached_user_image(image, base_path):
+        return tmp_path / "user.qcow2"
+
+    monkeypatch.setattr(build, "build_user_image", cached_user_image)
     (tmp_path / "user.qcow2").write_bytes(b"user layer")
-    (tmp_path / "user.json").write_text("{}")
     return calls
 
 
@@ -144,12 +150,20 @@ async def test_stop_keeps_the_iso_install_disk(runtime, tmp_path):
     if isinstance(runtime, QEMUWSL2Runtime):
         pytest.skip("only the bare-metal launcher creates ISO install disks")
     iso = _disk(tmp_path / "install.iso")
-    installed = _disk(tmp_path / "storage" / "my-sessions-vm" / "disk.qcow2")
+    storage = tmp_path / "storage" / "my-sessions-vm"
+    installed = _disk(storage / "disk.qcow2")
+
+    await runtime.start(Image.linux(), "my-sessions-vm", disk_path=str(iso), ephemeral=False)
+    [fresh] = [disk for disk in storage.glob("*.qcow2") if disk != installed]
+    await runtime.stop("my-sessions-vm")
+    assert fresh.exists()
 
     await runtime.start(Image.linux(), "my-sessions-vm", disk_path=str(iso))
+    [mine] = [disk for disk in storage.glob("*.qcow2") if disk not in (installed, fresh)]
     await runtime.stop("my-sessions-vm")
+    assert not mine.exists()  # an ephemeral VM takes its install disk with it
 
-    assert installed.exists() and iso.exists()
+    assert installed.read_bytes() == b"caller data" and fresh.exists() and iso.exists()
 
 
 async def test_persistent_mode_keeps_the_overlay(runtime, tmp_path):
@@ -953,7 +967,7 @@ async def test_baremetal_popen_concurrent_same_name_start_keeps_winner_proc_and_
 async def test_failed_duplicate_start_against_running_vm_keeps_live_overlay_tracked(
     monkeypatch, tmp_path, kind
 ):
-    _patch_uuid_tokens(monkeypatch, "cccc3333" * 4)
+    _patch_uuid_tokens(monkeypatch, "cccc3333" * 4, "eeee5555" * 4)
     should_fail = False
     if kind == "native":
 
@@ -998,7 +1012,7 @@ async def test_failed_duplicate_start_against_running_vm_keeps_live_overlay_trac
     with pytest.raises(RuntimeError, match="already running"):
         await rt.start(Image.from_file(str(caller)), "dup")
     assert caller.read_bytes() == b"caller data"
-    assert live_overlay.exists()
+    assert [p.name for p in live_overlay.parent.iterdir()] == ["dup.q"]
 
     await teardown("dup")
     assert not live_overlay.exists()
@@ -1441,7 +1455,7 @@ async def test_cross_backend_native_to_legacy_with_stale_native_state_routes_and
     runtime, monkeypatch, launches, tmp_path
 ):
     monkeypatch.delenv("CUA_SANDBOX_LEGACY_QEMU", raising=False)
-    _patch_uuid_tokens(monkeypatch, "12121212" * 4)
+    _patch_uuid_tokens(monkeypatch, "12121212" * 4, "56565656" * 4)
     deleted = _patch_native_sdk(monkeypatch)
     states: dict[str, dict] = {
         "vm": {"name": "vm", "runtime_type": "qemu", "services": {"env": 3211}},
@@ -1476,15 +1490,16 @@ async def test_cross_backend_native_to_legacy_with_stale_native_state_routes_and
     assert runtime._native._retired_session_disks == {}
     assert "vm" not in runtime._legacy_names
 
-    # Direct caller-disk legacy start (no overlay, no Popen entry) also overrides stale state.
+    # A caller's disk without layers (no Popen entry) also overrides stale state.
     launches.clear()
     await runtime.start(Image.from_file(str(android_disk), os_type="android"), "vm-direct")
-    assert "vm-direct" not in runtime._session_disks
+    ovl_direct = runtime._session_disks["vm-direct"]
+    assert ovl_direct.exists() and ovl_direct != android_disk
     assert "vm-direct" not in runtime._processes
     await runtime.stop("vm-direct")
     assert deleted == []
     assert _stop_commands(launches)
-    assert android_disk.read_bytes() == b"caller data"
+    assert android_disk.read_bytes() == b"caller data" and not ovl_direct.exists()
     assert "vm-direct" not in runtime._legacy_names
 
 
@@ -2002,19 +2017,23 @@ async def test_windows_efivars_preserves_persistent_caller_preexisting_and_dangl
     assert (tmp_path / "ovl" / "win-persist.q").exists()
     assert (tmp_path / "ovl" / "win-persist.efivars.fd").exists()
 
-    # Caller disk booted directly keeps both pre-existing and newly created sidecars.
+    # A caller's sidecar is copied for the overlay, and nothing is put next to a caller's disk.
     caller_existing = _disk(tmp_path / "caller-a" / "win.qcow2")
     caller_existing_efi = _disk(tmp_path / "caller-a" / "win.efivars.fd")
     await runtime.start(Image.from_file(str(caller_existing), os_type="windows"), "win-caller-a")
+    copied = runtime._session_disks["win-caller-a"].with_suffix(".efivars.fd")
+    assert copied.read_bytes() == b"caller data"
+    copied.write_bytes(b"guest data")
     await runtime.stop("win-caller-a")
+    assert not copied.exists()
     assert caller_existing_efi.read_bytes() == b"caller data"
 
     caller_fresh = _disk(tmp_path / "caller-b" / "win.qcow2")
     caller_fresh_efi = tmp_path / "caller-b" / "win.efivars.fd"
     await runtime.start(Image.from_file(str(caller_fresh), os_type="windows"), "win-caller-b")
-    assert caller_fresh_efi.exists()
+    assert not caller_fresh_efi.exists()
     await runtime.stop("win-caller-b")
-    assert caller_fresh_efi.exists()
+    assert [p.name for p in caller_fresh.parent.iterdir()] == ["win.qcow2"]
 
     # Pre-existing sidecar matching a new ephemeral overlay name is neither overwritten nor removed.
     pre_efi = _disk(tmp_path / "ovl" / "win-pre.efivars.fd")

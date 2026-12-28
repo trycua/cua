@@ -61,7 +61,9 @@ fn front<B: Perform<T>, T: Send + Sync + 'static>(os: &B, act: &Aimed<B, T>) -> 
 }
 
 /// Run `send` while a guard holds the foreground. What the guard saw is added
-/// once the foreground was given back.
+/// once the foreground was given back, strictly inside `in_turn` on its
+/// blocking thread: `AfterRelease` hooks may block or call `block_on`, so they
+/// must never escape across `.await` onto a tokio async worker thread.
 async fn held<B: OsBackend>(
     os: &B,
     front: B::Front,

@@ -23,7 +23,8 @@ class MockVM: VM {
 
     override func run(
         displayMode: DisplayMode = .vnc, sharedDirectories: [SharedDirectory], mount: Path?,
-        vncPort: Int = 0, vncPassword: String? = nil, recoveryMode: Bool = false,
+        vncPort: Int = 0, vncPassword: String? = nil, vncListen: VNCListen = .loopback,
+        recoveryMode: Bool = false,
         usbMassStoragePaths: [Path]? = nil, additionalDiskPaths: [Path]? = nil,
         networkMode: NetworkMode? = nil, clipboard: Bool = false,
         vncPolicy: VNCPolicy = .enabled, forwards: [UInt16] = [],
@@ -34,7 +35,8 @@ class MockVM: VM {
         mockIsRunning = true
         try await super.run(
             displayMode: displayMode, sharedDirectories: sharedDirectories, mount: mount,
-            vncPort: vncPort, vncPassword: vncPassword, recoveryMode: recoveryMode,
+            vncPort: vncPort, vncPassword: vncPassword, vncListen: vncListen,
+            recoveryMode: recoveryMode,
             usbMassStoragePaths: usbMassStoragePaths,
             additionalDiskPaths: additionalDiskPaths,
             networkMode: networkMode, clipboard: clipboard,

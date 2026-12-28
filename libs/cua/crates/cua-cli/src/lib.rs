@@ -708,10 +708,10 @@ enum TrajCmd {
         #[arg(short, long)]
         yes: bool,
     },
-    /// (internal) Serve a directory for the viewer.
+    /// (internal) Serve one archive to the viewer.
     #[command(hide = true)]
     Serve {
-        dir: PathBuf,
+        archive: PathBuf,
         #[arg(long, default_value_t = 8089)]
         port: u16,
     },
@@ -1675,7 +1675,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     machine,
                     yes,
                 } => trajectory::cmd_clean(*older_than, machine.clone(), *yes, out),
-                TrajCmd::Serve { dir, port } => trajectory::serve(dir.clone(), *port).await,
+                TrajCmd::Serve { archive, port } => trajectory::serve(archive.clone(), *port).await,
             };
         }
         Command::Skills(s)

@@ -42,7 +42,7 @@ INSTALL_AUTO_UPDATER=false
 UPDATE_ON_LOGIN=false
 
 # Release selection:
-#   LUME_VERSION=0.3.10 pins a specific stable `lume-v0.3.10` release.
+#   LUME_VERSION=0.11.8 pins a specific stable `lume-v0.11.8` release.
 #   LUME_VERSION=nightly-lume-v0.3.11-nightly.20260812.42 pins an exact
 #   immutable nightly release. Stable discovery never selects nightlies.
 #   LUME_BAKED_VERSION is updated in the release PR so the default
@@ -52,7 +52,7 @@ LUME_HOME="${LUME_HOME:-$HOME/.lume}"
 LUME_CHANNEL=""
 LUME_CHANNEL_EXPLICIT=false
 # ~~~ BAKED_VERSION: auto-updated in the release PR — do not edit ~~~
-LUME_BAKED_VERSION="0.11.9" # x-release-please-version
+LUME_BAKED_VERSION="0.11.10" # x-release-please-version
 # ~~~ END_BAKED_VERSION ~~~
 
 # Default port for lume serve (default: 7777)
@@ -211,7 +211,22 @@ create_temp_dir() {
   echo "Using temporary directory: $TEMP_DIR"
 
   # Make sure we clean up on exit
-  trap 'rm -rf "$TEMP_DIR"' EXIT
+  APP_STAGE_DIR=""
+  WRAPPER_TMP=""
+  trap clean_up EXIT
+}
+
+# Runs on every exit. An install interrupted between moving the old app away
+# and moving the new one into place puts the old one back.
+clean_up() {
+  rm -rf "$TEMP_DIR"
+  if [ -n "$WRAPPER_TMP" ]; then rm -f "$WRAPPER_TMP"; fi
+  if [ -n "$APP_STAGE_DIR" ]; then
+    if [ -e "$APP_STAGE_DIR/previous.app" ] && [ ! -e "$APP_INSTALL_DIR/lume.app" ]; then
+      mv "$APP_STAGE_DIR/previous.app" "$APP_INSTALL_DIR/lume.app" || return 0
+    fi
+    rm -rf "$APP_STAGE_DIR"
+  fi
 }
 
 # Get the latest lume release tag
@@ -311,53 +326,94 @@ get_latest_lume_tag() {
   echo "$LUME_TAG"
 }
 
+# Download URL to FILE over HTTPS, redirects included. HTTP errors fail.
+fetch() {
+  curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 --connect-timeout 30 \
+    --progress-bar "$1" -o "$2"
+}
+
+# Print the SHA-256 that release manifest FILE publishes for ASSET of TAG.
+published_sha256() {
+  local manifest="$1" tag="$2" asset="$3" index=0 name digest
+  if [ "$(plutil -extract tag raw -o - "$manifest" 2>/dev/null)" != "$tag" ]; then
+    echo "${RED}Error: the release manifest is not for $tag.${NORMAL}" >&2
+    return 1
+  fi
+  while name=$(plutil -extract "assets.$index.name" raw -o - "$manifest" 2>/dev/null); do
+    if [ "$name" = "$asset" ]; then
+      digest=$(plutil -extract "assets.$index.sha256" raw -o - "$manifest" 2>/dev/null) || digest=""
+      if [[ "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "$digest"
+        return 0
+      fi
+      break
+    fi
+    index=$((index + 1))
+  done
+  echo "${RED}Error: the release manifest has no valid checksum for $asset.${NORMAL}" >&2
+  return 1
+}
+
 # Download the latest release
 download_release() {
+  local release_url
   LUME_TAG=$(get_latest_lume_tag)
 
   if [ -z "$LUME_TAG" ]; then
     echo "${RED}Error: Could not determine latest Lume release tag.${NORMAL}"
     exit 1
   fi
-
-  echo "Downloading Lume release $LUME_TAG..."
-
-  # Use the direct download link with the lume release tag
-  DOWNLOAD_URL="https://github.com/$GITHUB_REPO/releases/download/$LUME_TAG/lume.tar.gz"
-  echo "Downloading from: $DOWNLOAD_URL"
-
-  # Download the tarball
-  if command -v curl &> /dev/null; then
-    curl -L --progress-bar "$DOWNLOAD_URL" -o "$TEMP_DIR/lume.tar.gz"
-
-    # Verify the download was successful
-    if [ ! -s "$TEMP_DIR/lume.tar.gz" ]; then
-      echo "${RED}Error: Failed to download Lume.${NORMAL}"
-      echo "The download URL may be incorrect or the file may not exist."
-      exit 1
-    fi
-
-    # Verify the file is a valid archive
-    if ! tar -tzf "$TEMP_DIR/lume.tar.gz" > /dev/null 2>&1; then
-      echo "${RED}Error: The downloaded file is not a valid tar.gz archive.${NORMAL}"
-      echo "Let's try the alternative URL..."
-
-      # Try alternative URL with platform-specific name
-      ALT_DOWNLOAD_URL="https://github.com/$GITHUB_REPO/releases/download/$LUME_TAG/lume-darwin.tar.gz"
-      echo "Downloading from alternative URL: $ALT_DOWNLOAD_URL"
-      curl -L --progress-bar "$ALT_DOWNLOAD_URL" -o "$TEMP_DIR/lume.tar.gz"
-
-      # Check again
-      if ! tar -tzf "$TEMP_DIR/lume.tar.gz" > /dev/null 2>&1; then
-        echo "${RED}Error: Could not download a valid Lume archive.${NORMAL}"
-        echo "Please try installing Lume manually from: https://github.com/$GITHUB_REPO/releases/tag/$LUME_TAG"
-        exit 1
-      fi
-    fi
-  else
+  if ! command -v curl > /dev/null 2>&1; then
     echo "${RED}Error: curl is required but not installed.${NORMAL}"
     exit 1
   fi
+
+  release_url="https://github.com/$GITHUB_REPO/releases/download/$LUME_TAG"
+  echo "Downloading Lume release $LUME_TAG from: $release_url"
+
+  if ! fetch "$release_url/release-manifest.json" "$TEMP_DIR/release-manifest.json"; then
+    echo "${RED}Error: Could not download the checksums of $LUME_TAG, so it cannot be verified.${NORMAL}"
+    echo "Very old releases publish none and can no longer be installed with this script."
+    exit 1
+  fi
+  if ! fetch "$release_url/lume.tar.gz" "$TEMP_DIR/lume.tar.gz"; then
+    echo "${RED}Error: Failed to download Lume.${NORMAL}"
+    exit 1
+  fi
+}
+
+# Verify the download against its published checksum, and the app against
+# Cua's Developer ID signature. Nothing is installed unless both match.
+verify_release() {
+  local expected actual requirement
+  if ! expected=$(published_sha256 "$TEMP_DIR/release-manifest.json" "$LUME_TAG" "lume.tar.gz"); then
+    exit 1
+  fi
+  actual=$(shasum -a 256 "$TEMP_DIR/lume.tar.gz" | awk '{ print $1 }')
+  if [ "$actual" != "$expected" ]; then
+    echo "${RED}Error: the checksum of lume.tar.gz does not match the published one.${NORMAL}"
+    echo "  Published: $expected"
+    echo "  Downloaded: $actual"
+    exit 1
+  fi
+
+  # Its own directory: the archive must not be able to touch the other files here.
+  mkdir "$TEMP_DIR/release"
+  if ! tar -xzf "$TEMP_DIR/lume.tar.gz" -C "$TEMP_DIR/release"; then
+    echo "${RED}Error: Could not extract lume.tar.gz.${NORMAL}"
+    exit 1
+  fi
+  if [ -L "$TEMP_DIR/release/lume.app" ] || [ ! -d "$TEMP_DIR/release/lume.app" ]; then
+    echo "${RED}Error: the release does not contain lume.app.${NORMAL}"
+    exit 1
+  fi
+
+  requirement='=anchor apple generic and identifier "com.trycua.lume" and certificate leaf[subject.OU] = "YCK386LBJ7"'
+  if ! codesign --verify --deep --strict -R "$requirement" "$TEMP_DIR/release/lume.app"; then
+    echo "${RED}Error: lume.app is not signed by Cua AI, Inc.${NORMAL}"
+    exit 1
+  fi
+  echo "Verified the checksum and signature of $LUME_TAG"
 }
 
 persist_release_channel() {
@@ -370,60 +426,44 @@ persist_release_channel() {
   fi
 }
 
-# Extract and install
+# Install the verified app
 install_binary() {
-  echo "Extracting archive..."
-  tar -xzf "$TEMP_DIR/lume.tar.gz" -C "$TEMP_DIR"
-
-  # Create directories
   mkdir -p "$INSTALL_DIR"
   mkdir -p "$APP_INSTALL_DIR"
 
-  if [ -d "$TEMP_DIR/lume.app" ]; then
-    # --- New .app bundle format ---
-    echo "Installing lume.app bundle..."
+  if [ -d "$INSTALL_DIR/lume" ] && [ ! -L "$INSTALL_DIR/lume" ]; then
+    echo "${RED}Error: $INSTALL_DIR/lume is a directory; move it away and run this again.${NORMAL}"
+    exit 1
+  fi
 
-    # Remove old standalone binary and resource bundle if present (migration)
-    if [ -f "$INSTALL_DIR/lume" ] && [ ! -L "$INSTALL_DIR/lume" ]; then
-      # It's a regular file (old standalone binary), not a symlink or script
-      if file "$INSTALL_DIR/lume" | grep -q "Mach-O"; then
-        echo "Migrating from standalone binary to .app bundle..."
-        rm -f "$INSTALL_DIR/lume"
-      fi
-    fi
-    rm -rf "$INSTALL_DIR/lume_lume.bundle"
-
-    # Install the .app bundle
-    rm -rf "$APP_INSTALL_DIR/lume.app"
-    mv "$TEMP_DIR/lume.app" "$APP_INSTALL_DIR/"
-
-    # Create wrapper script so lume is callable from the command line
-    cat > "$INSTALL_DIR/lume" <<WRAPPER_EOF
+  echo "Installing lume.app bundle..."
+  # Copied next to its destination first, so the swap below is two renames.
+  APP_STAGE_DIR=$(mktemp -d "$APP_INSTALL_DIR/.install.XXXXXX")
+  mv "$TEMP_DIR/release/lume.app" "$APP_STAGE_DIR/lume.app"
+  # A wrapper written aside and moved into place replaces a link or an old
+  # standalone binary instead of writing through it.
+  WRAPPER_TMP=$(mktemp "$INSTALL_DIR/.lume.XXXXXX")
+  cat > "$WRAPPER_TMP" <<WRAPPER_EOF
 #!/bin/sh
 exec "$APP_INSTALL_DIR/lume.app/Contents/MacOS/lume" "\$@"
 WRAPPER_EOF
-    chmod +x "$INSTALL_DIR/lume"
+  chmod 755 "$WRAPPER_TMP"
 
-    echo "${GREEN}Installation complete!${NORMAL}"
-    echo "Lume installed to ${BOLD}$APP_INSTALL_DIR/lume.app${NORMAL}"
-    echo "CLI available at ${BOLD}$INSTALL_DIR/lume${NORMAL}"
-  else
-    # --- Legacy standalone binary format ---
-    echo "Installing lume binary..."
-
-    mv "$TEMP_DIR/lume" "$INSTALL_DIR/"
-    chmod +x "$INSTALL_DIR/lume"
-
-    # Move the resource bundle if it exists (contains unattended presets)
-    if [ -d "$TEMP_DIR/lume_lume.bundle" ]; then
-      rm -rf "$INSTALL_DIR/lume_lume.bundle"
-      mv "$TEMP_DIR/lume_lume.bundle" "$INSTALL_DIR/"
-      echo "Resource bundle installed to ${BOLD}$INSTALL_DIR/lume_lume.bundle${NORMAL}"
-    fi
-
-    echo "${GREEN}Installation complete!${NORMAL}"
-    echo "Lume has been installed to ${BOLD}$INSTALL_DIR/lume${NORMAL}"
+  if [ -e "$APP_INSTALL_DIR/lume.app" ] || [ -L "$APP_INSTALL_DIR/lume.app" ]; then
+    mv "$APP_INSTALL_DIR/lume.app" "$APP_STAGE_DIR/previous.app"
   fi
+  mv "$APP_STAGE_DIR/lume.app" "$APP_INSTALL_DIR/lume.app"
+  mv -fh "$WRAPPER_TMP" "$INSTALL_DIR/lume"
+  WRAPPER_TMP=""
+  rm -rf "$APP_STAGE_DIR"
+  APP_STAGE_DIR=""
+
+  # The resource bundle of the old standalone binary
+  rm -rf "$INSTALL_DIR/lume_lume.bundle"
+
+  echo "${GREEN}Installation complete!${NORMAL}"
+  echo "Lume installed to ${BOLD}$APP_INSTALL_DIR/lume.app${NORMAL}"
+  echo "CLI available at ${BOLD}$INSTALL_DIR/lume${NORMAL}"
 
   # Check if the installation directory is in PATH
   if [ -n "${PATH##*$INSTALL_DIR*}" ]; then
@@ -565,6 +605,7 @@ main() {
   detect_platform
   create_temp_dir
   download_release
+  verify_release
   persist_release_channel
   install_binary
   record_installation_telemetry

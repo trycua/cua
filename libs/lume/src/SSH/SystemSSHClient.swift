@@ -261,7 +261,11 @@ public final class SystemSSHClient: Sendable {
     }
 
     /// Execute a command on the remote host using Apple's `/usr/bin/ssh`.
-    public func execute(command: String, timeout: TimeInterval = 60) throws -> SSHResult {
+    /// `standardInput` is sent to the command; a secret belongs there, not in
+    /// `command`, which other users can read in the process list.
+    public func execute(
+        command: String, standardInput: Data? = nil, timeout: TimeInterval = 60
+    ) throws -> SSHResult {
         let askpassPath = try createAskpassScript()
         defer { try? FileManager.default.removeItem(atPath: askpassPath) }
 
@@ -271,16 +275,19 @@ public final class SystemSSHClient: Sendable {
             timeout: timeout
         )
 
-        return try Self.runCommand(process, timeout: timeout)
+        return try Self.runCommand(process, standardInput: standardInput, timeout: timeout)
     }
 
     /// Execute a command on the remote host using `/usr/bin/ssh` without blocking
     /// the caller's executor.
-    public func executeAsync(command: String, timeout: TimeInterval = 60) async throws -> SSHResult {
+    public func executeAsync(
+        command: String, standardInput: Data? = nil, timeout: TimeInterval = 60
+    ) async throws -> SSHResult {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 do {
-                    let result = try self.execute(command: command, timeout: timeout)
+                    let result = try self.execute(
+                        command: command, standardInput: standardInput, timeout: timeout)
                     continuation.resume(returning: result)
                 } catch {
                     continuation.resume(throwing: error)
@@ -320,6 +327,7 @@ public final class SystemSSHClient: Sendable {
     /// Capture both streams while the child runs: either pipe can fill before it exits.
     static func runCommand(
         _ process: Process,
+        standardInput: Data? = nil,
         timeout: TimeInterval,
         killGracePeriod: TimeInterval = 2,
         outputDrainGracePeriod: TimeInterval = 0.5,
@@ -337,9 +345,22 @@ public final class SystemSSHClient: Sendable {
         process.standardOutput = stdoutPipe
         process.standardError = stderrPipe
         // Detach from controlling terminal so SSH_ASKPASS is used
-        process.standardInput = FileHandle.nullDevice
+        let input = standardInput.map { _ in Pipe() }
+        if let input {
+            // A child that exits without reading must not raise SIGPIPE here.
+            _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+            process.standardInput = input
+        } else {
+            process.standardInput = FileHandle.nullDevice
+        }
 
         try process.run()
+        if let standardInput, let input {
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? input.fileHandleForWriting.write(contentsOf: standardInput)
+                try? input.fileHandleForWriting.close()
+            }
+        }
 
         let timeoutController = CommandTimeoutController(
             process: process,

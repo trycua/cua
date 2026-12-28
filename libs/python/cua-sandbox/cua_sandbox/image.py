@@ -21,11 +21,16 @@ Usage::
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import re
 import shlex
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
+from urllib.parse import urlsplit
 
 from cua_sandbox._paths import cua_home, patched_or
 
@@ -84,28 +89,100 @@ _CACHED_DISK_NAMES = tuple(
 )
 
 
-def _download_image(url: str) -> str:
+#: Bump it when an entry an older version made cannot be trusted: v1 entries may
+#: have been downloaded, or redirected, over plain HTTP.
+_DOWNLOAD_CACHE_VERSION = "v2"
+#: Seconds a download may stall before it fails.
+_DOWNLOAD_TIMEOUT = 60
+
+
+def _require_https(url: str) -> None:
+    if urlsplit(url).scheme.lower() != "https":
+        raise ValueError(
+            f"Refusing to download a disk image over an insecure connection: {url}. Use https://"
+        )
+
+
+class _HttpsRedirects(urllib.request.HTTPRedirectHandler):
+    """Refuses a redirect to anything but https."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _require_https(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch(url: str, dest: Path) -> str:
+    """Download ``url`` to the file ``dest`` over https only, and return the
+    SHA-256 of what was received."""
+    _require_https(url)
+    digest = hashlib.sha256()
+    received = 0
+    opener = urllib.request.build_opener(_HttpsRedirects)
+    with opener.open(url, timeout=_DOWNLOAD_TIMEOUT) as response, open(dest, "wb") as out:
+        expected = response.headers.get("Content-Length")
+        while chunk := response.read(1 << 20):
+            digest.update(chunk)
+            received += len(chunk)
+            out.write(chunk)
+    if expected is not None and received != int(expected):
+        raise RuntimeError(f"The download of {url} ended after {received} of {expected} bytes")
+    return digest.hexdigest()
+
+
+def _checked_sha256(sha256: str) -> str:
+    value = sha256.strip().lower().removeprefix("sha256:")
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise ValueError(f"Invalid sha256 {sha256!r}: expected 64 hexadecimal digits")
+    return value
+
+
+def _require_sha256(what: str, got: str, expected: str) -> None:
+    if got != expected:
+        raise ValueError(f"{what} does not match its sha256 (expected {expected}, got {got})")
+
+
+def _download_image(url: str, sha256: Optional[str] = None) -> str:
     """Download an image URL to the local cache, extract if zipped.
 
     Returns the path of the disk in the cache (``disk.qcow2``, ``disk.raw`` or
     ``disk.iso``), admitted by its header before it gets there. Nothing in the
     path comes from the URL or the archive.
+
+    With ``sha256``, the downloaded file has to match it, and a cached disk has
+    to be the one that was verified.
     """
-    import hashlib
     import os
     import tempfile
-    import urllib.request
-    from urllib.parse import unquote, urlsplit
+    from urllib.parse import unquote
 
+    from cua_sandbox._atomic import atomic_file, sha256_file
     from cua_sandbox.disk_image import QCOW2, admit, admit_iso
     from cua_sandbox.runtime.compat import _arch_hint_from_text
 
+    _require_https(url)
     cache = _image_cache()
-    entry = cache / hashlib.sha256(url.encode()).hexdigest()
+    key = json.dumps([_DOWNLOAD_CACHE_VERSION, url, sha256])
+    entry = cache / hashlib.sha256(key.encode()).hexdigest()
+    # The digest of the disk that came out of the verified download.
+    verified = entry / "verified.sha256"
     for name in _CACHED_DISK_NAMES:
         cached = entry / name
         if cached.exists():
             admit(cached)
+            if sha256 is not None:
+                try:
+                    recorded = verified.read_text().strip()
+                except OSError as exc:
+                    raise ValueError(
+                        f"The cached disk image {cached} cannot have its sha256 verified "
+                        f"because {verified} could not be read; move it away if you need it, "
+                        f"or delete it, to download {url} again"
+                    ) from exc
+                if recorded != sha256_file(cached):
+                    raise ValueError(
+                        f"The cached disk image {cached} changed after its sha256 was verified; "
+                        f"move it away if you need it, or delete it, to download {url} again"
+                    )
             logger.info(f"Using cached image: {cached}")
             return str(cached)
 
@@ -115,7 +192,9 @@ def _download_image(url: str) -> str:
     with tempfile.TemporaryDirectory(dir=cache, prefix="download-") as tmp:
         disk = Path(tmp) / "download"
         logger.info(f"Downloading {url}")
-        urllib.request.urlretrieve(url, str(disk))
+        got = _fetch(url, disk)
+        if sha256 is not None:
+            _require_sha256(url, got, sha256)
         if source_name.lower().endswith(".zip"):
             archive, disk = disk, Path(tmp) / "disk"
             source_name = _extract_disk(archive, disk)
@@ -124,6 +203,9 @@ def _download_image(url: str) -> str:
         arch = _arch_hint_from_text(source_name)
         target = entry / f"disk{f'-{arch}' if arch else ''}{ext}"
         entry.mkdir(parents=True, exist_ok=True)
+        if sha256 is not None:
+            with atomic_file(verified) as partial:
+                partial.write_text(sha256_file(disk))
         os.replace(disk, target)
     logger.info(f"Downloaded disk image: {target}")
     return str(target)
@@ -383,6 +465,7 @@ class Image:
         os_type: str = "windows",
         kind: str = "vm",
         agent_type: Optional[str] = None,
+        sha256: Optional[str] = None,
     ) -> Image:
         """Create an image from a local disk, ISO file, or URL.
 
@@ -390,19 +473,27 @@ class Image:
         format is read from the header, and an image that names other files
         (a backing file, VMDK, VHD, VHDX and so on) is refused; convert it with
         ``qemu-img convert -O qcow2`` first, if you trust it.
-        URLs (http/https) are downloaded automatically. A zip file has to hold
-        exactly one disk image.
+        An https URL is downloaded and cached; http, also after a redirect, is
+        refused. A zip file has to hold exactly one disk image.
         For ISOs, the runtime will create a qcow2 disk and attach the ISO
         as a CD-ROM for installation/boot.
 
         Args:
-            path: Local file path or URL (http/https).
+            path: Local file path or https URL.
             os_type: OS type hint ("linux", "windows", "macos", "android").
             kind: "vm" or "container".
             agent_type: Agent type hint (e.g. "osworld" for OSWorld Flask server).
+            sha256: The expected SHA-256 of the file at ``path`` (the archive,
+                for a zip). ``ValueError`` when it does not match.
         """
-        if path.startswith(("http://", "https://")):
-            path = _download_image(path)
+        if sha256 is not None:
+            sha256 = _checked_sha256(sha256)
+        if path.lower().startswith(("http://", "https://")):
+            path = _download_image(path, sha256)
+        elif sha256 is not None:
+            from cua_sandbox._atomic import sha256_file
+
+            _require_sha256(path, sha256_file(Path(path)), sha256)
         return cls(
             os_type=os_type,
             distro="local",

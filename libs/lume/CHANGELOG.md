@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.10](https://github.com/trycua/cua/compare/lume-v0.11.9...lume-v0.11.10) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** keep VNC on loopback, confine VM paths and verify installs ([#10840](https://github.com/trycua/cua/issues/10840)) ([812c4b1](https://github.com/trycua/cua/commit/812c4b1a7a6623efb14ca51f03a571f99545c707))
+
 ## [0.11.9](https://github.com/trycua/cua/compare/lume-v0.11.8...lume-v0.11.9) (2026-12-28)
 
 

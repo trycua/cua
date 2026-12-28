@@ -19,10 +19,9 @@ enum GuestPowerAction: Sendable {
     }
   }
 
-  func remoteCommand(password: String) -> String {
-    let escapedPassword = password.replacingOccurrences(of: "'", with: "'\\''")
-    return
-      "printf '%s\\n' '\(escapedPassword)' | sudo -S -p '' /bin/sh -c 'nohup /bin/sh -c \"sleep 1; /sbin/shutdown \(shutdownFlag) now\" >/dev/null 2>&1 &'"
+  /// Runs with the password on its standard input, where sudo reads it.
+  var remoteCommand: String {
+    "sudo -S -p '' /bin/sh -c 'nohup /bin/sh -c \"sleep 1; /sbin/shutdown \(shutdownFlag) now\" >/dev/null 2>&1 &'"
   }
 }
 
@@ -54,7 +53,7 @@ private func requestGuestPowerAction(
   }
 
   let result = try await executeGuestPowerCommand(
-    action.remoteCommand(password: password),
+    action.remoteCommand,
     host: ipAddress,
     user: user,
     password: password,
@@ -80,6 +79,7 @@ private func executeGuestPowerCommand(
       let client = SSHClient(host: host, port: 22, user: user, password: password)
       return try await client.execute(
         command: command,
+        standardInput: Data("\(password)\n".utf8),
         timeout: TimeInterval(timeout)
       )
     } catch let error as SSHError {
@@ -99,7 +99,8 @@ private func executeGuestPowerCommand(
     port: 22,
     user: user,
     password: password
-  ).execute(command: command, timeout: TimeInterval(timeout))
+  ).execute(
+    command: command, standardInput: Data("\(password)\n".utf8), timeout: TimeInterval(timeout))
 }
 
 struct Shutdown: AsyncParsableCommand {

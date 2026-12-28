@@ -54,6 +54,9 @@ mod virtualdesk;
 #[cfg(any(target_os = "windows", test))]
 mod keycodes;
 
+#[cfg(any(target_os = "windows", test))]
+mod keyboard_turn;
+
 // Cross-platform: pure math for packing `(x, y)` into the `LPARAM` payload
 // every `WM_MOUSE*` / `WM_*BUTTON*` message carries. Lives outside the
 // Windows-only `input` module for the same reason as `virtualdesk` — the
@@ -61,6 +64,11 @@ mod keycodes;
 // property we want to pin with cross-platform unit tests (the #1979 audit
 // pass that lives in this commit).
 mod lparam;
+
+// Pure point-ownership decision for coordinate-routed foreground clicks;
+// cfg-independent so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod foreground_hit;
 
 #[cfg(target_os = "windows")]
 mod pointer_shape;
@@ -93,6 +101,11 @@ mod hybrid_chromium;
 // cfg-independent so its tests run on any host.
 #[cfg(any(target_os = "windows", test))]
 mod unfocused_text;
+
+// Pure foreground-shield and post-write focus decisions for `set_value`;
+// cfg-independent so its tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod value_focus;
 
 #[cfg(target_os = "windows")]
 pub mod win32;

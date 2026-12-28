@@ -773,6 +773,34 @@ async fn a_machine_that_keeps_no_copy_reads_through_its_peers() {
     sim.shutdown().await;
 }
 
+/// One answer carries a few MiB at most. A larger file still reads whole on
+/// a machine that keeps no copy.
+#[tokio::test]
+async fn a_machine_that_keeps_no_copy_reads_large_files_too() {
+    let sim = Sim::new(&[("studio", 9000), ("mini", 7000), ("laptop", 2000)]).await;
+    group_ready(&sim, "studio").await;
+    let big: Vec<u8> = (0..9u32 << 20).map(|i| (i % 251) as u8).collect();
+    let studio = &sim.get("studio").backend;
+    let put = studio.put("public/big.bin", big.clone(), Condition::None);
+    let put = put.await.unwrap();
+    let laptop = &sim.get("laptop").backend;
+    for version in [None, Some(put.version.as_str())] {
+        let (bytes, meta) = laptop.get("public/big.bin", version).await.unwrap();
+        assert!(bytes == big, "{} bytes", bytes.len());
+        assert_eq!(meta.etag, put.etag);
+    }
+    let end = big.len() as u64;
+    for (offset, len, want) in [
+        (0, end, &big[..]),
+        (5, u64::MAX, &big[5..]),
+        (end, 9, &big[..0]),
+    ] {
+        let got = laptop.get_range("public/big.bin", &put.version, offset, len);
+        assert!(got.await.unwrap() == want, "{offset} {len}");
+    }
+    sim.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_restart_keeps_the_log_and_the_outbox() {
     let mut sim = Sim::new(&[("studio", 9000), ("laptop", 2000)]).await;

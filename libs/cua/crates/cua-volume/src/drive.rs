@@ -235,14 +235,9 @@ impl Drive {
             };
             let dst = format!("{new}{rel}");
             let internal = is_internal(rel);
-            if b.head(&dst).await?.is_some() {
+            let Some(meta) = move_to_free_name(b.as_ref(), &m.key, &dst).await? else {
                 continue;
-            }
-            let meta = b.copy(&m.key, &dst).await?;
-            match b.delete(&m.key, Condition::None).await {
-                Ok(()) | Err(Error::NotFound(_)) => {}
-                Err(e) => return Err(e),
-            }
+            };
             self.notify(Change::Put(meta));
             self.notify(Change::Delete(m.key));
             if !internal {
@@ -281,8 +276,8 @@ impl Drive {
         T: Serialize + for<'de> Deserialize<'de>,
     {
         let path = self.inner.state.join(file);
-        fs::create_dir_all(&self.inner.state)?;
         cua_home::guard_write(&path)?;
+        crate::create_private_dir(&self.inner.state)?;
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -321,6 +316,18 @@ impl Drive {
         expires_ms: Option<u64>,
         note: &str,
     ) -> Result<Grant> {
+        let (who, key) = self.confirm_grant(principal, prefix, mode, expires_ms)?;
+        self.store_grant(who, key, mode, expires_ms, note)
+    }
+
+    /// Asks the user, who is there, for a grant. Nothing is granted yet.
+    fn confirm_grant(
+        &self,
+        principal: &str,
+        prefix: &str,
+        mode: Mode,
+        expires_ms: Option<u64>,
+    ) -> Result<(Principal, String)> {
         let (who, key) = acl::validate_grant(principal, prefix, mode)?;
         let reason = format!(
             "Let {} {} {}{}",
@@ -345,7 +352,7 @@ impl Drive {
             .presence
             .confirm(&reason)
             .map_err(Error::NotConfirmed)?;
-        self.store_grant(who, key, mode, expires_ms, note)
+        Ok((who, key))
     }
 
     /// A grant the daemon makes by itself while it moves an existing Space
@@ -485,23 +492,22 @@ impl Drive {
         Ok(req)
     }
 
-    /// Approves a request (the user, with presence): it becomes a grant.
+    /// Approves a request (the user, with presence): it becomes a grant. One
+    /// that was declined or approved while the user was asked does not.
     pub fn approve(&self, request_id: &str, expires_ms: Option<u64>) -> Result<Grant> {
         let req = self
             .requests()?
             .into_iter()
             .find(|r| r.id == request_id)
             .ok_or_else(|| Error::NotFound(format!("request {request_id}")))?;
-        let g = self.grant(
-            &req.principal,
-            &req.prefix,
-            req.mode,
-            expires_ms,
-            &req.reason,
-        )?;
-        self.with_json::<AccessRequest, _>("requests.json", |all| {
-            all.retain(|r| r.id != request_id);
-            Ok(())
+        let (who, key) = self.confirm_grant(&req.principal, &req.prefix, req.mode, expires_ms)?;
+        let g = self.with_json::<AccessRequest, _>("requests.json", |all| {
+            let i = all
+                .iter()
+                .position(|r| r.id == request_id)
+                .ok_or_else(|| Error::NotFound(format!("request {request_id}")))?;
+            all.remove(i);
+            self.store_grant(who, key, req.mode, expires_ms, &req.reason)
         })?;
         self.log(
             "user",
@@ -538,6 +544,39 @@ impl Drive {
             .filter(|g| g.is_live(now))
             .collect()
     }
+}
+
+/// Moves `key` to `dst` unless something is there, following a write that
+/// lands on `key` meanwhile. `None`: `dst` is taken, or `key` is gone.
+async fn move_to_free_name(b: &dyn Backend, key: &str, dst: &str) -> Result<Option<ObjectMeta>> {
+    const TRIES: usize = 16;
+    let mut copied: Option<ObjectMeta> = None;
+    for _ in 0..TRIES {
+        let Some(src) = b.head(key).await? else {
+            return Ok(copied);
+        };
+        let cond = match &copied {
+            None => Condition::IfNoneMatch,
+            Some(m) => Condition::IfMatch(m.etag.clone()),
+        };
+        let meta = match b.copy_version(&src, dst, cond).await {
+            Ok(meta) => meta,
+            Err(Error::Precondition(_)) => {
+                let there = b.head(dst).await?.map(|m| m.etag);
+                if there.is_some() && there != copied.as_ref().map(|m| m.etag.clone()) {
+                    return Ok(copied);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        match b.delete(key, Condition::IfMatch(src.etag)).await {
+            Ok(()) | Err(Error::NotFound(_)) => return Ok(Some(meta)),
+            Err(Error::Precondition(_)) => copied = Some(meta),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::Backend(format!("{key} keeps changing")))
 }
 
 /// A blocking reader over a version's ranges (for the streaming scanner).
@@ -1408,6 +1447,49 @@ mod tests {
         }
     }
 
+    /// The user declines the request (in another window, say) while the
+    /// prompt of an approval is still up, or approves it there as well.
+    struct Meanwhile {
+        drive: Mutex<Option<Drive>>,
+        approve: bool,
+    }
+
+    impl Presence for Meanwhile {
+        fn confirm(&self, _: &str) -> std::result::Result<(), String> {
+            // Once: the inner approval's own prompt is just confirmed.
+            let drive = self.drive.lock().unwrap().take();
+            if let Some(d) = drive {
+                let id = d.requests().unwrap()[0].id.clone();
+                if self.approve {
+                    d.approve(&id, None).unwrap();
+                } else {
+                    d.deny(&id).unwrap();
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_request_settled_during_the_prompt_is_not_granted_again() {
+        for approve in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let there = Arc::new(Meanwhile {
+                drive: Mutex::default(),
+                approve,
+            });
+            let d = Drive::open_local(dir.path()).with_presence(there.clone());
+            *there.drive.lock().unwrap() = Some(d.clone());
+            let ada = Context::agent("ada", None);
+            let r = d
+                .request_access(&ada, "agents/bob/", Mode::Read, "")
+                .unwrap();
+            assert_eq!(d.approve(&r.id, None).unwrap_err().tag(), "not_found");
+            assert_eq!(d.grants().unwrap().len(), usize::from(approve));
+            assert!(d.requests().unwrap().is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn grants_need_presence() {
         let dir = tempfile::tempdir().unwrap();
@@ -2127,6 +2209,96 @@ mod tests {
         .unwrap();
         assert!(kid.read("public/rules.md", None).await.is_ok());
         assert!(stranger.read("public/rules.md", None).await.is_err());
+    }
+
+    /// Writes to a file the moment it has been copied, once.
+    struct Busy {
+        store: FsBackend,
+        written: std::sync::atomic::AtomicBool,
+        /// Where the write lands: the file moved, or its new name.
+        at: &'static str,
+    }
+
+    impl Busy {
+        async fn write(&self) -> Result<()> {
+            if !self.written.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                let late = b"late".to_vec();
+                self.store.put(self.at, late, Condition::None).await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Busy {
+        fn kind(&self) -> &'static str {
+            "busy"
+        }
+        async fn put(&self, k: &str, b: Vec<u8>, c: Condition) -> Result<ObjectMeta> {
+            self.store.put(k, b, c).await
+        }
+        async fn get(&self, k: &str, v: Option<&str>) -> Result<(Vec<u8>, ObjectMeta)> {
+            self.store.get(k, v).await
+        }
+        async fn head(&self, k: &str) -> Result<Option<ObjectMeta>> {
+            let found = self.store.head(k).await?;
+            if k == self.at && found.is_none() {
+                self.write().await?;
+            }
+            Ok(found)
+        }
+        async fn list(&self, p: &str) -> Result<Vec<ObjectMeta>> {
+            self.store.list(p).await
+        }
+        async fn delete(&self, k: &str, c: Condition) -> Result<()> {
+            self.store.delete(k, c).await
+        }
+        async fn versions(&self, k: &str) -> Result<Vec<VersionInfo>> {
+            self.store.versions(k).await
+        }
+        async fn copy_version(
+            &self,
+            src: &ObjectMeta,
+            to: &str,
+            c: Condition,
+        ) -> Result<ObjectMeta> {
+            // A name taken at the last moment.
+            if self.at == to {
+                self.write().await?;
+            }
+            let m = self.store.copy_version(src, to, c).await?;
+            self.write().await?;
+            Ok(m)
+        }
+    }
+
+    /// A file written while its Space's folder moves is neither lost with
+    /// the old name nor lost under the new one.
+    #[tokio::test]
+    async fn moving_a_space_folder_keeps_what_is_written_meanwhile() {
+        const OLD: &str = "spaces/local-work/a.txt";
+        const NEW: &str = "spaces/local-work--0a0a0a0a/a.txt";
+        for (at, old, new) in [(OLD, None, "late"), (NEW, Some("first"), "late")] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = FsBackend::new(dir.path().join("data"));
+            let first = b"first".to_vec();
+            store.put(OLD, first, Condition::None).await.unwrap();
+            let busy = Busy {
+                store: store.clone(),
+                written: Default::default(),
+                at,
+            };
+            let d = Drive::new(Arc::new(busy), dir.path().join("state"));
+            d.migrate_space_folder("local:work", "local:work--0a0a0a0a")
+                .await
+                .unwrap();
+            let read = async |key| match store.get(key, None).await {
+                Ok((b, _)) => Some(String::from_utf8(b).unwrap()),
+                Err(_) => None,
+            };
+            assert_eq!(read(OLD).await.as_deref(), old, "{at}");
+            assert_eq!(read(NEW).await.as_deref(), Some(new), "{at}");
+        }
     }
 
     #[tokio::test]

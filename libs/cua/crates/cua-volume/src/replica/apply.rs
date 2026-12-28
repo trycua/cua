@@ -27,6 +27,12 @@ enum Offer {
     Known(Option<String>),
 }
 
+/// The `len` bytes at `at`, if `data` has them (both came from a peer).
+pub(super) fn part_of(data: &[u8], at: u64, len: u64) -> Option<&[u8]> {
+    let end = at.checked_add(len)?;
+    data.get(usize::try_from(at).ok()?..usize::try_from(end).ok()?)
+}
+
 impl Inner {
     /// Where the bytes of `meta` can come from without the network, if
     /// anywhere on this machine.
@@ -174,7 +180,7 @@ impl Inner {
                     }
                     expect = r.pos;
                     let (o, l) = r.body.expect("a body");
-                    let Some(bytes) = data.get(o as usize..(o + l) as usize) else {
+                    let Some(bytes) = part_of(&data, o, l) else {
                         gap = true;
                         break;
                     };
@@ -233,7 +239,7 @@ impl Inner {
             }
             let inline = rw
                 .body
-                .and_then(|(o, l)| data.get(o as usize..(o + l) as usize).map(<[u8]>::to_vec));
+                .and_then(|(o, l)| part_of(&data, o, l).map(<[u8]>::to_vec));
             let r: Result<()> = async {
                 match &rw.op {
                     Op::Put { meta, .. } => {

@@ -373,8 +373,9 @@ impl std::fmt::Display for NoRoute {
 }
 
 /// Picks the route of a share: the Space's own cloud host when it can
-/// publish, else a share edge in a linked cloud, else Cua's relay, within
-/// the settings and what was asked for.
+/// publish, else a share edge in a linked cloud (unless the settings prefer
+/// Cua's relay), else Cua's relay, within the settings and what was asked
+/// for.
 pub fn choose(
     location: &SpaceLocation,
     clouds: &[LinkedCloud],
@@ -436,11 +437,7 @@ pub fn choose(
             }
         }
         RouteRequest::Auto => {
-            if settings.landing == Landing::AllowRelay
-                && relay_ok
-                && host.is_none()
-                && edge.is_none()
-            {
+            if settings.landing == Landing::AllowRelay && relay_ok && host.is_none() {
                 return Ok(relay_plan());
             }
             if let Some(p) = host {
@@ -793,6 +790,32 @@ mod tests {
             title: "AWS".into(),
             can_edge: true,
         }
+    }
+
+    #[test]
+    fn preferring_the_relay_uses_it_even_with_a_cloud_linked() {
+        let s = ShareSettings {
+            landing: Landing::AllowRelay,
+            ..ShareSettings::default()
+        };
+        let clouds = [cloud_with_edge()];
+        let local = SpaceLocation::Local;
+        let p = choose(&local, &clouds, &s, RouteRequest::Auto).unwrap();
+        assert_eq!((p.route, p.needs_consent), (Route::Relay, false));
+        // Not a Space that has a cloud host of its own.
+        let hosted = SpaceLocation::Cloud {
+            provider: "aws".into(),
+            can_publish: true,
+        };
+        let p = choose(&hosted, &clouds, &s, RouteRequest::Auto).unwrap();
+        assert_eq!(p.route, Route::Host);
+        // And not when the relay is turned off.
+        let off = ShareSettings {
+            relay_fallback: false,
+            ..s
+        };
+        let p = choose(&local, &clouds, &off, RouteRequest::Auto).unwrap();
+        assert_eq!(p.route, Route::Edge);
     }
 
     #[test]

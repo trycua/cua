@@ -312,6 +312,12 @@ impl RemoteFs {
         q.id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(q.id, tx);
+        // Closed since the check above: whoever wakes the callers may have
+        // been through already.
+        if self.is_closed() {
+            self.pending.lock().unwrap().remove(&q.id);
+            return Err(Error::Backend("the volume's host went away".into()));
+        }
         let json = serde_json::to_vec(&q)?;
         {
             let mut w = self.writer.lock().await;
@@ -600,7 +606,9 @@ impl FsOps for WriteBack {
         self.inner.read(ino, offset, len).await
     }
     async fn write(&self, ino: u64, offset: u64, data: &[u8]) -> Result<Attr> {
-        let end = offset + data.len() as u64;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| Error::Invalid(format!("a write at {offset}")))?;
         let acknowledged = Attr {
             ino,
             is_dir: false,

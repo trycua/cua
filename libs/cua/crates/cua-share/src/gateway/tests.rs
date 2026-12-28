@@ -476,3 +476,135 @@ async fn dropping_handle_does_not_unlink_replaced_socket() {
     h2.stop().await;
     assert!(std::fs::symlink_metadata(&sock).is_err());
 }
+
+/// Answers every request with the start of a body that never ends.
+async fn endless_upstream() -> u16 {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                    )
+                    .await;
+                let mut rest = Vec::new();
+                let _ = s.read_to_end(&mut rest).await;
+            });
+        }
+    });
+    port
+}
+
+/// Opens `path` and reads until the body's first bytes are in.
+async fn open_stream(sock: &Path, path: &str) -> tokio::net::UnixStream {
+    let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nhost: s1.share.test\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    while !String::from_utf8_lossy(&got).contains("hello") {
+        let n = tokio::time::timeout(Duration::from_secs(5), s.read_buf(&mut got))
+            .await
+            .expect("the stream started")
+            .unwrap();
+        assert_ne!(n, 0, "{}", String::from_utf8_lossy(&got));
+    }
+    s
+}
+
+#[tokio::test]
+async fn a_stopped_share_ends_the_responses_it_is_sending() {
+    let r = rig(GatewayConfig::default()).await;
+    let port = endless_upstream().await;
+    let s = mk(Access::Public, Target::Port { port }, None);
+    r.store.add(s.clone()).unwrap();
+    let mut stream = open_stream(&r.sock, &format!("/share/pub/{}/events", s.key)).await;
+    r.store.remove_where(|o| o.handle == s.handle).unwrap();
+    let mut rest = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut rest)).await;
+    assert!(end.is_ok(), "the response outlived its share");
+}
+
+#[tokio::test]
+async fn a_connection_that_is_done_with_a_share_outlives_it() {
+    let r = rig(GatewayConfig::default()).await;
+    let d = tempfile::tempdir().unwrap();
+    let path = std::fs::canonicalize(d.path()).unwrap().join("a.txt");
+    std::fs::write(&path, "hello").unwrap();
+    let a = mk(Access::Public, Target::File { path: path.clone() }, None);
+    let b = mk(Access::Public, Target::File { path }, None);
+    r.store.add(a.clone()).unwrap();
+    r.store.add(b.clone()).unwrap();
+    // The relay sends requests for other shares over one connection.
+    let mut conn = open_stream(&r.sock, &format!("/share/pub/{}/", a.key)).await;
+    r.store.remove_where(|o| o.handle == a.handle).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let next = format!(
+        "GET /share/pub/{}/ HTTP/1.1\r\nhost: s1.share.test\r\nconnection: close\r\n\r\n",
+        b.key
+    );
+    conn.write_all(next.as_bytes()).await.unwrap();
+    let mut got = String::new();
+    conn.read_to_string(&mut got).await.unwrap();
+    assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+}
+
+#[tokio::test]
+async fn a_public_link_has_a_limit_on_open_responses() {
+    let r = rig(GatewayConfig {
+        public_open: 2,
+        ..Default::default()
+    })
+    .await;
+    let port = endless_upstream().await;
+    let s = mk(Access::Public, Target::Port { port }, None);
+    r.store.add(s.clone()).unwrap();
+    let path = format!("/share/pub/{}/events", s.key);
+    let first = open_stream(&r.sock, &path).await;
+    let _second = open_stream(&r.sock, &path).await;
+    assert_eq!(req(&r.sock, "GET", &path, &[]).await.0, 429);
+    // One that ends makes room for the next.
+    drop(first);
+    let room = async {
+        while req(&r.sock, "HEAD", &path, &[]).await.0 == 429 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), room)
+        .await
+        .expect("the place was given back");
+}
+
+#[tokio::test]
+async fn only_redirects_to_the_app_itself_come_back_to_the_link() {
+    for (to, back) in [
+        ("", "https://s1.share.test"),
+        ("/next?a=1", "https://s1.share.test/next?a=1"),
+        // Another port that starts with the same digits.
+        ("1/next", ""),
+    ] {
+        let r = rig(GatewayConfig::default()).await;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let location = format!("http://127.0.0.1:{port}{to}");
+        let answer = format!(
+            "HTTP/1.1 302 Found\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(answer.as_bytes()).await;
+        });
+        let s = mk(Access::Public, Target::Port { port }, None);
+        r.store.add(s.clone()).unwrap();
+        let (code, head, _) = req(&r.sock, "GET", &format!("/share/pub/{}/", s.key), &[]).await;
+        assert_eq!(code, 302);
+        let want = if back.is_empty() { &location } else { back };
+        assert!(head.contains(&format!("location: {want}\r\n")), "{head}");
+    }
+}

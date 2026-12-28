@@ -13,6 +13,7 @@ keywords = ["cua","share","links","gateway"]
 categories = ["network-programming","web-programming::http-server"]
 
 [dependencies]
+cua-home.workspace = true
 cua-sandbox-core.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
@@ -41,3 +42,4 @@ libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }

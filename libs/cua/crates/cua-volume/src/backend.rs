@@ -147,6 +147,13 @@ pub trait Backend: Send + Sync {
         let src = current(self, from).await?;
         self.copy_version(&src, to, Condition::IfNoneMatch).await
     }
+    /// Whether the store itself keeps both contents when two machines write
+    /// one file at once. A writer then needs no condition to lose nothing,
+    /// and has reason not to set one: such a store takes unconditional
+    /// writes while it cannot reach the machine that orders them.
+    fn keeps_both(&self) -> bool {
+        false
+    }
     /// Whether reads cross a network (the block cache only sits in front of
     /// remote backends).
     fn remote(&self) -> bool {
@@ -167,6 +174,10 @@ pub trait Backend: Send + Sync {
         Ok(out)
     }
 }
+
+/// No store holds a larger object. A size or an offset past it is a mistake
+/// or an attack.
+pub(crate) const MAX_OBJECT: u64 = 64 << 40;
 
 async fn current<B: Backend + ?Sized>(b: &B, key: &str) -> Result<ObjectMeta> {
     b.head(key)

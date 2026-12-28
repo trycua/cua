@@ -308,7 +308,10 @@ impl DriveService {
         channel: CuaChannel,
     ) -> Result<Arc<DriveService>> {
         let state = state_dir(home);
-        std::fs::create_dir_all(&state)?;
+        crate::create_private_dir(&state)?;
+        // One that was made before, for everyone to read.
+        #[cfg(unix)]
+        std::fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
         let settings: MountSettings = std::fs::read(settings_path(home))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -390,7 +393,7 @@ impl DriveService {
         let s = self.settings.lock().unwrap().clone();
         let p = settings_path(&self.home);
         cua_home::guard_write(&p)?;
-        std::fs::write(p, serde_json::to_vec_pretty(&s)?)?;
+        cua_home::write_private(&p, &serde_json::to_vec_pretty(&s)?)?;
         Ok(())
     }
 
@@ -1052,6 +1055,38 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn state_is_private_and_settings_are_replaced_whole() {
+        let home = tempfile::tempdir().unwrap();
+        let state = state_dir(home.path());
+        std::fs::create_dir_all(&state).unwrap();
+        #[cfg(unix)]
+        let mode = |to: Option<u32>| {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Some(m) = to {
+                std::fs::set_permissions(&state, std::fs::Permissions::from_mode(m)).unwrap();
+            }
+            std::fs::metadata(&state).unwrap().permissions().mode() & 0o777
+        };
+        // As an earlier version left it.
+        #[cfg(unix)]
+        mode(Some(0o755));
+        let drive = Drive::open_local(home.path());
+        let svc = DriveService::new(drive, home.path(), Arc::new(EnvKeys)).unwrap();
+        #[cfg(unix)]
+        assert_eq!(mode(None), 0o700);
+
+        // The old file stays whole until the new one is there.
+        svc.cache_set(1 << 30).unwrap();
+        let p = settings_path(home.path());
+        let before = std::fs::read(&p).unwrap();
+        let old = home.path().join("old");
+        std::fs::hard_link(&p, &old).unwrap();
+        svc.cache_set(2 << 30).unwrap();
+        assert_ne!(std::fs::read(&p).unwrap(), before);
+        assert_eq!(std::fs::read(&old).unwrap(), before);
+    }
 
     #[tokio::test]
     async fn storage_cache_and_sync_answer_the_app() {

@@ -330,6 +330,15 @@ pub struct Distorted {
 pub struct RawCapture {
     pub image: CapturedImage,
     /// Its size in capture pixels. The image is smaller when the OS already
-    /// scaled it.
+    /// scaled it, and larger when it holds the output pixels of a scaled
+    /// window, which core then delivers no larger than this.
     pub native: (u32, u32),
+}
+
+impl RawCapture {
+    /// An image whose pixels are the capture pixels.
+    pub fn whole(image: CapturedImage) -> anyhow::Result<Self> {
+        let native = image.dimensions()?;
+        Ok(Self { image, native })
+    }
 }

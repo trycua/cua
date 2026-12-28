@@ -1207,3 +1207,25 @@ fn shoot_preserves_recorded_attempts_on_timeout_and_retake_timeout() {
     assert!(shot2.attempts[1].retake);
     assert_eq!(shot2.attempts[1].outcome, AttemptOutcome::Error);
 }
+
+/// Output pixels of a scaled window are delivered at the window's size, or
+/// at the caller's cap when that is smaller, and clicks follow either one.
+#[test]
+fn output_pixels_are_delivered_at_the_size_of_the_window() {
+    fn scaled() -> Shot {
+        let mut shot = image();
+        shot.pixels.native = (2, 1);
+        Ok(shot)
+    }
+    for (cap, size, scale) in [(None, (2, 1), 1.0), (Some(1), (1, 1), 2.0)] {
+        let os = Fake::<LINUX>::shooting(scaled);
+        let mut args = json!({});
+        if let Some(cap) = cap {
+            args["max_image_dimension"] = json!(cap);
+        }
+        let data = os.answer(args)["structuredContent"].clone();
+        assert_eq!(data["screenshot_width"], size.0);
+        assert_eq!(data["screenshot_height"], size.1);
+        assert_eq!(os.frame().unwrap(), scale);
+    }
+}

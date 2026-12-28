@@ -12,6 +12,7 @@ use super::shm;
 use crate::capture::{pixels, rgba_frame};
 use crate::routes::{Backend, Outcome, PREVIEW_ROUTES};
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::os::RawCapture;
 
 // ── Capture (native screencopy + grim fallback) ──────────────────────────────
 
@@ -196,15 +197,15 @@ impl Backend {
         xid: u64,
         pid: Option<u32>,
     ) -> Outcome<(
-        CapturedImage,
+        RawCapture,
         Option<cursor_overlay::capture_exclusion::AgentOverlayCapture>,
     )> {
         match self.compositor() {
             Some(compositor) => compositor
-                .capture_window(xid, pid)
-                .map(|image| (image, None)),
+                .capture_window_pixels(xid, pid)
+                .map(|capture| (capture, None)),
             None => crate::capture::screenshot_window_image_with_overlay_report(xid)
-                .map(|(image, report)| (image, Some(report)))
+                .and_then(|(image, report)| Ok((RawCapture::whole(image)?, Some(report))))
                 .into(),
         }
     }

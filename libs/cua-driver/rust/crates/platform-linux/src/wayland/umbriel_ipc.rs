@@ -13,14 +13,14 @@
 use super::capture::{exact_toplevel, screencopy_output};
 use super::compositor::{focus_in_tree, focused_pid, Focused, Listing, WaylandCompositor};
 use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
-use super::geometry::{fit_window, Rect};
+use super::geometry::Rect;
 use super::identity::windows as ids;
 use super::windows::{apply_pid_filter, window_info};
 use crate::input::Request;
 use crate::routes::{Backend, Outcome};
 use cua_driver_core::desktop_state::foreground::operation_deadline;
-use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
-use cua_driver_core::os::Monitor;
+use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::os::{Monitor, RawCapture};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -403,15 +403,13 @@ fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
     Ok(())
 }
 
-/// A copied toplevel in logical pixels. Umbriel copies the window together with
-/// any popup that reaches past it, at the output scale rounded up, so the copy
-/// can be larger than the window and is divided by the scale instead of being
-/// fitted to the window's size.
-fn logical_capture(frame: RgbaFrame, scale: f64) -> Result<RgbaFrame> {
+/// The logical size of a copied toplevel. Umbriel copies the window together
+/// with any popup that reaches past it, at the output scale rounded up, so this
+/// can be larger than the window.
+fn logical_size((width, height): (u32, u32), scale: f64) -> (u32, u32) {
     // The tolerance keeps an inexact quotient from losing a whole pixel.
     let logical = |pixels: u32| ((f64::from(pixels) / scale + 1e-3) as u32).max(1);
-    let size = (logical(frame.width), logical(frame.height));
-    fit_window(frame, size, image::imageops::FilterType::Triangle)
+    (logical(width), logical(height))
 }
 
 /// Umbriel as a [`WaylandCompositor`]: exact ids, layout and focus over IPC,
@@ -475,7 +473,7 @@ impl WaylandCompositor for Adapter {
 
     /// Copy the toplevel through its ext-foreign-toplevel-list identifier,
     /// for the live, verified owner of the window only.
-    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    fn capture_window_pixels(&self, id: u64, pid: Option<u32>) -> Outcome<RawCapture> {
         if !is_session() {
             return Outcome::NotApplicable;
         }
@@ -495,15 +493,17 @@ impl WaylandCompositor for Adapter {
             if let Err(error) =
                 crate::foreign_toplevel_pid::verify_capture_ownership(pid, id, ownership)
             {
-                return exact_toplevel(id, Err(error));
+                return exact_toplevel(id, Err(error)).and_then(RawCapture::whole);
             }
         }
         match window.map(|window| window.surface) {
-            Some(Surface::Umbriel { identifier, scale }) => exact_toplevel(
-                id,
-                super::ext_screencopy::screenshot_toplevel(&identifier)
-                    .and_then(|frame| logical_capture(frame, scale)),
-            ),
+            Some(Surface::Umbriel { identifier, scale }) => {
+                let copy = super::ext_screencopy::screenshot_toplevel(&identifier);
+                exact_toplevel(id, copy).and_then(|image| {
+                    let native = logical_size(image.dimensions()?, scale);
+                    Ok(RawCapture { image, native })
+                })
+            }
             _ => Outcome::NotApplicable,
         }
     }
@@ -740,7 +740,8 @@ mod tests {
         handle.join().expect("server thread");
     }
 
-    fn captured(scale: f64, (width, height): (u32, u32)) -> (u32, u32) {
+    /// The logical size of a copy of an 820x712 window on an output at `scale`.
+    fn copied(scale: f64, pixels: (u32, u32)) -> (u32, u32) {
         let outputs = json!([{
             "name": "eDP-1", "enabled": true, "scale": scale,
             "logical_size": {"width": 1280, "height": 720}
@@ -753,18 +754,11 @@ mod tests {
         let Surface::Umbriel { scale, .. } = parsed[0].surface else {
             panic!("not an Umbriel window");
         };
-        let frame = RgbaFrame {
-            rgba: vec![0x44; width as usize * height as usize * 4],
-            width,
-            height,
-        };
-        let fitted = logical_capture(frame, scale).expect("fit capture");
-        assert_eq!(&fitted.rgba[..4], &[0x44; 4]);
-        (fitted.width, fitted.height)
+        logical_size(pixels, scale)
     }
 
     #[test]
-    fn window_capture_is_divided_by_its_output_scale() {
+    fn window_capture_is_measured_by_its_output_scale() {
         // Umbriel rounds the scaled size up.
         for (scale, physical) in [
             (1.0, (820, 712)),
@@ -772,14 +766,14 @@ mod tests {
             (1.5, (1230, 1068)),
             (1.600000023841858, (1313, 1140)),
         ] {
-            assert_eq!(captured(scale, physical), (820, 712), "scale {scale}");
+            assert_eq!(copied(scale, physical), (820, 712), "scale {scale}");
         }
     }
 
     #[test]
-    fn popup_past_the_window_edge_does_not_squeeze_the_capture() {
+    fn popup_past_the_window_edge_counts_in_the_capture_size() {
         // The same window with a menu that ends 100 pixels below it.
-        assert_eq!(captured(1.0, (820, 812)), (820, 812));
-        assert_eq!(captured(1.5, (1230, 1218)), (820, 812));
+        assert_eq!(copied(1.0, (820, 812)), (820, 812));
+        assert_eq!(copied(1.5, (1230, 1218)), (820, 812));
     }
 }

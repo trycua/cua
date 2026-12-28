@@ -59,32 +59,60 @@ pub mod volume;
 
 use crate::{Ctx, Recorder};
 
-/// Runs every group in dependency order.
+/// Runs every group in dependency order. A group that does not come back is
+/// abandoned a while after the run's deadline and reported.
 pub async fn run_all(ctx: &Ctx, rec: &mut Recorder<'_>) {
-    meta::run(ctx, rec).await;
-    capabilities::run(ctx, rec).await;
-    driver::run(ctx, rec).await;
-    mcp::run(ctx, rec).await;
-    build::run(ctx, rec).await;
-    process::run(ctx, rec).await;
-    files::run(ctx, rec).await;
-    teleport::run(ctx, rec).await;
-    network::run(ctx, rec).await;
-    tunnel::run(ctx, rec).await;
-    volume::run(ctx, rec).await;
-    auth::run(ctx, rec).await;
-    time::run(ctx, rec).await;
-    resources::run(ctx, rec).await;
-    init::run(ctx, rec).await;
-    services::run(ctx, rec).await;
-    software::run(ctx, rec).await;
-    viewer::run(ctx, rec).await;
-    compat::run(ctx, rec).await;
-    annotations::run(ctx, rec).await;
-    stream::run(ctx, rec).await;
-    desktop::run(ctx, rec).await;
-    audio::run(ctx, rec).await;
-    presence::run(ctx, rec).await;
+    macro_rules! groups {
+        ($($group:ident),* $(,)?) => {$(
+            let limit = ctx.remaining() + crate::GROUP_GRACE;
+            // On the heap: the groups' futures are large, and a poll goes
+            // through all that hold them on one worker's stack.
+            let group = Box::pin($group::run(ctx, rec));
+            if tokio::time::timeout(limit, group).await.is_err() {
+                group_hung(rec, stringify!($group)).await;
+            }
+        )*};
+    }
+    groups!(
+        meta,
+        capabilities,
+        driver,
+        mcp,
+        build,
+        process,
+        files,
+        teleport,
+        network,
+        tunnel,
+        volume,
+        auth,
+        time,
+        resources,
+        init,
+        services,
+        software,
+        viewer,
+        compat,
+        annotations,
+        stream,
+        desktop,
+        audio,
+        presence,
+    );
+}
+
+async fn group_hung(rec: &mut Recorder<'_>, group: &str) {
+    use cua_spacesd_client::diagnose::{Check, Status};
+    rec.push(
+        Check::new(
+            format!("{group}.finished"),
+            Status::Fail,
+            "the group was still running long after the run's deadline",
+        )
+        .fix("a service hangs; see the spacesd log"),
+        &["core"],
+    )
+    .await;
 }
 
 /// Short helper: `pass` / `fail` with a message.

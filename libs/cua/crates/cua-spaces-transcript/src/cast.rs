@@ -7,7 +7,7 @@
 //! our parser.
 
 use crate::emulator::TerminalEmulator;
-use crate::screen::ScreenBuffer;
+use crate::screen::{MAX_CELLS, MAX_SIDE, ScreenBuffer, size_is_supported};
 use serde_json::Value;
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +83,13 @@ impl CastRecording {
                 "unsupported cast version {version}"
             )));
         }
+        let (width, height) = (width.max(0) as usize, height.max(0) as usize);
+        if !size_is_supported(width, height) {
+            return Err(TranscriptError::MalformedCast(format!(
+                "terminal size {width}x{height} is not supported \
+                 (at most {MAX_SIDE} columns or rows and {MAX_CELLS} cells)"
+            )));
+        }
         let string = |key: &str| {
             object
                 .get(key)
@@ -104,8 +111,8 @@ impl CastRecording {
         };
         let header = CastHeader {
             version,
-            width: width.max(0) as usize,
-            height: height.max(0) as usize,
+            width,
+            height,
             timestamp: object.get("timestamp").and_then(Value::as_i64),
             cli: string("cua_cli"),
             cli_version: string("cua_cli_version"),

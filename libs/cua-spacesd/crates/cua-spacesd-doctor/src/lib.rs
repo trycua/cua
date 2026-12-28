@@ -16,9 +16,11 @@
 //! Safety: effectful checks run only with [`Effects::VirtualOnly`], only on
 //! a sandboxed runtime (never a bare host), and only against fixture
 //! windows the doctor launched itself (matched by pid and a per-run title).
-//! Every check has a timeout and every loop a bound.
+//! Every check has a timeout and every loop a bound; a guest whose service
+//! stops answering ends the run, it does not hang it.
 
 pub mod checks;
+pub mod redact;
 pub mod sys;
 
 /// The image manifest model (shared with the host-side doctors).
@@ -35,6 +37,24 @@ pub use manifest::{Loaded, Manifest};
 
 /// Overall budget when the request sets none.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Longest overall budget; a longer request is cut to it.
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What an effectful check gets, after its own time is up, to undo what it
+/// started.
+const UNDO_GRACE: Duration = Duration::from_secs(45);
+
+/// What a group gets past the run's deadline before it is abandoned. Every
+/// step in a group has its own shorter bound; this holds for one that does
+/// not.
+const GROUP_GRACE: Duration = Duration::from_secs(60);
+
+/// Least time the report's `fidelity` block gets, however late the run is.
+const FIDELITY_TIME: Duration = Duration::from_secs(30);
+
+/// Longest one call made to tidy up may take.
+pub(crate) const TIDY_TIME: Duration = Duration::from_secs(10);
 
 /// Options for one run.
 #[derive(Clone, Debug, Default)]
@@ -82,8 +102,14 @@ impl Options {
                 .map(|d| Duration::new(d.seconds.max(0) as u64, d.nanos.max(0) as u32))
                 .filter(|d| !d.is_zero()),
             host_time: options.host_time.as_ref().map(|t| {
+                // A time past what the clock can hold is as wrong as any
+                // other far-off one: the epoch, a skew `time` reports.
                 std::time::UNIX_EPOCH
-                    + Duration::new(t.seconds.max(0) as u64, t.nanos.max(0) as u32)
+                    .checked_add(Duration::new(
+                        t.seconds.max(0) as u64,
+                        t.nanos.max(0) as u32,
+                    ))
+                    .unwrap_or(std::time::UNIX_EPOCH)
             }),
             ..Options::default()
         }
@@ -188,6 +214,18 @@ impl Ctx {
         self.deadline.saturating_duration_since(Instant::now())
     }
 
+    /// Awaits `call` for at most `limit` (scaled) and not past the run's
+    /// deadline; `None` when it did not finish. For calls made outside a
+    /// check: the client itself waits as long as the service takes.
+    pub async fn within<T>(
+        &self,
+        limit: Duration,
+        call: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let limit = scaled(limit).min(self.remaining());
+        tokio::time::timeout(limit, call).await.ok()
+    }
+
     /// Guest OS family ("linux", "macos", "windows").
     pub fn os(&self) -> &'static str {
         match self
@@ -263,6 +301,14 @@ impl<'a> Recorder<'a> {
     where
         F: std::future::Future<Output = Check>,
     {
+        let budget = scaled(timeout).min(self.ctx.remaining());
+        self.run_for(id, claims, budget, check).await;
+    }
+
+    async fn run_for<F>(&mut self, id: &str, claims: &[&str], budget: Duration, check: F)
+    where
+        F: std::future::Future<Output = Check>,
+    {
         if !self.wants(id) {
             return;
         }
@@ -274,8 +320,7 @@ impl<'a> Recorder<'a> {
         ))
         .await;
         let started = Instant::now();
-        let budget = scaled(timeout).min(self.ctx.remaining());
-        let mut result = match tokio::time::timeout(budget, check).await {
+        let mut result = match tokio::time::timeout(budget, Box::pin(check)).await {
             Ok(check) => check,
             Err(_) => Check::new(
                 id,
@@ -318,7 +363,30 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    /// Runs an effectful check that starts something it must undo (a mount,
+    /// a proxy, files in Downloads). `check` is told how long it may work and
+    /// undoes its effects itself after that; dropping it at the deadline, as
+    /// [`Self::run`] does, would leave them in the guest.
+    pub async fn run_undoing<F, Fut>(
+        &mut self,
+        id: &str,
+        claims: &[&str],
+        timeout: Duration,
+        check: F,
+    ) where
+        F: FnOnce(Duration) -> Fut,
+        Fut: std::future::Future<Output = Check>,
+    {
+        if let Some((reason, message)) = self.ctx.effects_refusal() {
+            return self.skip(id, claims, reason, message).await;
+        }
+        let work = scaled(timeout).min(self.ctx.remaining());
+        self.run_for(id, claims, work + UNDO_GRACE, check(work))
+            .await;
+    }
+
     async fn finish(&mut self, mut check: Check, claims: &[&str]) {
+        redact::check(&mut check, self.ctx.token.as_deref());
         let severity = self.ctx.manifest.severity(claims);
         check.severity = severity;
         check.claimed_by = claims
@@ -351,14 +419,19 @@ pub async fn diagnose(
     let started_wall = SystemTime::now();
     let mut connect = match cua_spacesd_client::ConnectOptions::parse(url) {
         Ok(o) => o,
-        Err(error) => return connect_failure(url, error.to_string(), &options, started),
+        Err(error) => {
+            return connect_failure(url, error.to_string(), token.as_deref(), &options, started);
+        }
     };
     let token_for_ctx = token.clone();
     connect.token = token;
     connect = connect.probe_timeout(Duration::from_secs(10));
-    let client = match SpacesdClient::connect(connect).await {
+    let connected = answered(&options, SpacesdClient::connect(connect)).await;
+    let client = match connected {
         Ok(client) => client,
-        Err(error) => return connect_failure(url, error.to_string(), &options, started),
+        Err(error) => {
+            return connect_failure(url, error, token_for_ctx.as_deref(), &options, started);
+        }
     };
     let mut report = run(client, token_for_ctx, options, events.as_ref()).await;
     report.started_at = Some(timestamp(started_wall));
@@ -396,7 +469,34 @@ fn timestamp(t: SystemTime) -> pbjson_types::Timestamp {
     }
 }
 
-fn connect_failure(url: &str, error: String, options: &Options, started: Instant) -> Report {
+/// The run's overall budget.
+fn budget(options: &Options) -> Duration {
+    options.timeout.unwrap_or(DEFAULT_TIMEOUT).min(MAX_TIMEOUT)
+}
+
+/// The result of a first call to the service, which may never answer.
+async fn answered<T>(
+    options: &Options,
+    call: impl std::future::Future<Output = cua_spacesd_client::Result<T>>,
+) -> Result<T, String> {
+    let limit = scaled(Duration::from_secs(30)).min(budget(options));
+    match tokio::time::timeout(limit, call).await {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(_) => Err(format!("no answer in {} ms", limit.as_millis())),
+    }
+}
+
+fn connect_failure(
+    url: &str,
+    error: String,
+    token: Option<&str>,
+    options: &Options,
+    started: Instant,
+) -> Report {
+    let message = redact::text(
+        &format!("cannot reach cua-spacesd at {url}: {error}"),
+        token,
+    );
     let mut report = Report {
         schema_version: cua_spacesd_client::diagnose::SCHEMA_VERSION,
         producer: "cua-spacesd".into(),
@@ -407,7 +507,7 @@ fn connect_failure(url: &str, error: String, options: &Options, started: Instant
             ..Check::new(
                 "meta.spacesd.reachable",
                 Status::Fail,
-                format!("cannot reach cua-spacesd at {url}: {error}"),
+                message,
             )
             .fix("start the service (supervisorctl start cua-spacesd / systemctl start cua-spacesd) or pass --target and --token-file")
         }],
@@ -426,13 +526,14 @@ pub async fn run(
 ) -> Report {
     let started = Instant::now();
     let started_wall = SystemTime::now();
-    let budget = options.timeout.unwrap_or(DEFAULT_TIMEOUT);
-    let caps = match client.refresh_capabilities().await {
+    let budget = budget(&options);
+    let caps = match answered(&options, client.refresh_capabilities()).await {
         Ok(caps) => caps,
         Err(error) => {
             return connect_failure(
                 &client.endpoint().to_string(),
-                error.to_string(),
+                error,
+                token.as_deref(),
                 &options,
                 started,
             );
@@ -476,7 +577,7 @@ pub async fn run(
         started_wall,
     });
     let mut recorder = Recorder::new(&ctx, events);
-    checks::run_all(&ctx, &mut recorder).await;
+    Box::pin(checks::run_all(&ctx, &mut recorder)).await;
     // Always tear down what this run started, even after a timeout.
     checks::desktop::teardown(&ctx).await;
     let checks = recorder.checks;

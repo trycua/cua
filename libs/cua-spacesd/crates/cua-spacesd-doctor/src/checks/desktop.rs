@@ -57,6 +57,9 @@ pub struct Fixture {
 pub struct FixtureSet {
     /// Started fixtures.
     pub started: Vec<Fixture>,
+    /// Tag of every process asked for, whether or not its start was
+    /// confirmed: all of them are killed at the end.
+    pub tags: Vec<String>,
     /// Their log directory.
     pub log_dir: String,
 }
@@ -125,10 +128,15 @@ pub async fn start_fixture(ctx: &Ctx, name: &str) -> Result<Fixture, String> {
         .env("CUA_FORM_TITLE", &title)
         .env("CUA_TONE_CYCLES", "0")
         .tag(&tag);
+    {
+        let mut set = ctx.fixtures.lock().await;
+        set.log_dir = dir.clone();
+        set.tags.push(tag.clone());
+    }
     let handle = ctx
-        .client
-        .spawn(cmd)
+        .within(Duration::from_secs(20), ctx.client.spawn(cmd))
         .await
+        .ok_or_else(|| format!("start {name}: no answer"))?
         .map_err(|e| format!("start {name}: {e}"))?;
     let pid = handle.pid();
     handle.detach();
@@ -139,11 +147,7 @@ pub async fn start_fixture(ctx: &Ctx, name: &str) -> Result<Fixture, String> {
         log: format!("{dir}/{fixture_name}.jsonl"),
         pid,
     };
-    {
-        let mut set = ctx.fixtures.lock().await;
-        set.log_dir = dir;
-        set.started.push(fixture.clone());
-    }
+    ctx.fixtures.lock().await.started.push(fixture.clone());
     if wait_event(
         ctx,
         &fixture,
@@ -163,13 +167,16 @@ pub async fn start_fixture(ctx: &Ctx, name: &str) -> Result<Fixture, String> {
 
 /// Every record of a fixture's log (bounded).
 pub async fn events(ctx: &Ctx, fixture: &Fixture) -> Vec<Value> {
-    match ctx.client.download(&fixture.log).await {
-        Ok(bytes) => String::from_utf8_lossy(&bytes)
+    let log = ctx
+        .within(Duration::from_secs(10), ctx.client.download(&fixture.log))
+        .await;
+    match log {
+        Some(Ok(bytes)) => String::from_utf8_lossy(&bytes)
             .lines()
             .take(20_000)
             .filter_map(|l| serde_json::from_str(l).ok())
             .collect(),
-        Err(_) => Vec::new(),
+        _ => Vec::new(),
     }
 }
 
@@ -208,21 +215,20 @@ async fn wait_event(
 /// Kills every fixture this run started and removes their logs.
 pub async fn teardown(ctx: &Ctx) {
     let set = std::mem::take(&mut *ctx.fixtures.lock().await);
-    for fixture in &set.started {
-        let _ = ctx
-            .client
-            .process()
-            .signal_process(pb::SignalProcessRequest {
-                process: Some(pb::ProcessSelector {
-                    selector: Some(pb::process_selector::Selector::Tag(fixture.tag.clone())),
-                }),
-                signal: pb::Signal::Kill as i32,
-                process_group: true,
-            })
-            .await;
+    for tag in set.tags {
+        let mut process = ctx.client.process();
+        let kill = process.signal_process(pb::SignalProcessRequest {
+            process: Some(pb::ProcessSelector {
+                selector: Some(pb::process_selector::Selector::Tag(tag)),
+            }),
+            signal: pb::Signal::Kill as i32,
+            process_group: true,
+        });
+        let _ = tokio::time::timeout(crate::TIDY_TIME, kill).await;
     }
     if !set.log_dir.is_empty() {
-        let _ = ctx.client.remove(&set.log_dir, true).await;
+        let remove = ctx.client.remove(&set.log_dir, true);
+        let _ = tokio::time::timeout(crate::TIDY_TIME, remove).await;
     }
 }
 
@@ -359,7 +365,7 @@ pub fn artifact(ctx: &Ctx, name: &str, media_type: &str, data: &[u8]) -> Artifac
     let mut path = String::new();
     if let Some(dir) = &ctx.options.artifacts_dir {
         let file = dir.join(name);
-        if std::fs::create_dir_all(dir).is_ok() && std::fs::write(&file, data).is_ok() {
+        if write_private(&file, data).is_ok() {
             path = file.to_string_lossy().into_owned();
         }
     }
@@ -373,6 +379,19 @@ pub fn artifact(ctx: &Ctx, name: &str, media_type: &str, data: &[u8]) -> Artifac
         },
         path,
     }
+}
+
+/// Writes `file` readable by its owner only, replacing what has that name: a
+/// screenshot shows whatever was on the screen, and the directory is often
+/// under /tmp, where a planted link would send a root doctor's write anywhere.
+fn write_private(file: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let dir = file.parent().unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
+    temporary.write_all(data)?;
+    temporary.persist(file)?;
+    Ok(())
 }
 
 fn display_claims(ctx: &Ctx) -> Vec<&'static str> {
@@ -1363,6 +1382,25 @@ mod tests {
         let plain: cua_spacesd_client::manifest::LaunchApp =
             serde_json::from_value(serde_json::json!({"app": "firefox"})).unwrap();
         assert!(plain.limits.is_empty() && plain.limit_for("gvisor", "x86_64").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn evidence_files_are_private_and_replace_planted_links() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        let file = dir.path().join("artifacts").join("shot.png");
+        write_private(&file, b"one").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&victim, &file).unwrap();
+        write_private(&file, b"two").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        assert_eq!(std::fs::read(&file).unwrap(), b"two");
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

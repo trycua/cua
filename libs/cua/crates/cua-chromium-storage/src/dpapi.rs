@@ -12,6 +12,7 @@
 //! [`Local State`](local_state_key) reading and the key bookkeeping around it
 //! are plain code.
 
+use std::io::Read as _;
 use std::path::Path;
 
 use cua_teleport_bundle::chromium_crypto::gcm;
@@ -29,23 +30,56 @@ pub trait Dpapi: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemDpapi;
 
+/// `data` as the blob a DPAPI call reads.
+#[cfg(windows)]
+fn input(
+    data: &[u8],
+) -> Result<windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB, String> {
+    Ok(
+        windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB {
+            cbData: u32::try_from(data.len()).map_err(|_| "too large for DPAPI".to_string())?,
+            pbData: data.as_ptr() as *mut u8,
+        },
+    )
+}
+
+/// Copies what a DPAPI call returned, then blanks and frees its buffer.
+///
+/// # Safety
+///
+/// `out` must be what a successful call wrote, and must not be used again.
+#[cfg(windows)]
+unsafe fn take_output(
+    out: windows_sys::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB,
+) -> Zeroizing<Vec<u8>> {
+    use zeroize::Zeroize as _;
+    if out.pbData.is_null() {
+        return Zeroizing::default();
+    }
+    // SAFETY: on success `pbData` points at `cbData` bytes that are ours
+    // until `LocalFree`.
+    unsafe {
+        let bytes = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
+        let data = Zeroizing::new(bytes.to_vec());
+        bytes.zeroize();
+        windows_sys::Win32::Foundation::LocalFree(out.pbData as _);
+        data
+    }
+}
+
 #[cfg(windows)]
 impl Dpapi for SystemDpapi {
     fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-        use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptUnprotectData};
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: blob.len() as u32,
-            pbData: blob.as_ptr() as *mut u8,
-        };
+        let input = input(blob)?;
         let mut out = CRYPT_INTEGER_BLOB {
             cbData: 0,
             pbData: std::ptr::null_mut(),
         };
         // SAFETY: `input` borrows `blob` for the call; `out` is written by the
-        // API and freed with `LocalFree` below.
-        let ok = unsafe {
-            CryptUnprotectData(
+        // API and freed by `take_output`.
+        unsafe {
+            if CryptUnprotectData(
                 &input,
                 std::ptr::null_mut(),
                 std::ptr::null(),
@@ -53,31 +87,26 @@ impl Dpapi for SystemDpapi {
                 std::ptr::null(),
                 0,
                 &mut out,
-            )
-        };
-        if ok == 0 {
-            return Err("CryptUnprotectData failed (a different Windows user or computer?)".into());
+            ) == 0
+            {
+                return Err(
+                    "CryptUnprotectData failed (a different Windows user or computer?)".into(),
+                );
+            }
+            Ok(take_output(out))
         }
-        // SAFETY: on success `pbData` points at `cbData` bytes we now own.
-        let data = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
-        unsafe { LocalFree(out.pbData as _) };
-        Ok(Zeroizing::new(data))
     }
 
     fn protect(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
-        use windows_sys::Win32::Foundation::LocalFree;
         use windows_sys::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CryptProtectData};
-        let input = CRYPT_INTEGER_BLOB {
-            cbData: plain.len() as u32,
-            pbData: plain.as_ptr() as *mut u8,
-        };
+        let input = input(plain)?;
         let mut out = CRYPT_INTEGER_BLOB {
             cbData: 0,
             pbData: std::ptr::null_mut(),
         };
         // SAFETY: as in `unprotect`.
-        let ok = unsafe {
-            CryptProtectData(
+        unsafe {
+            if CryptProtectData(
                 &input,
                 std::ptr::null(),
                 std::ptr::null(),
@@ -85,14 +114,12 @@ impl Dpapi for SystemDpapi {
                 std::ptr::null(),
                 0,
                 &mut out,
-            )
-        };
-        if ok == 0 {
-            return Err("CryptProtectData failed".into());
+            ) == 0
+            {
+                return Err("CryptProtectData failed".into());
+            }
+            Ok(take_output(out).to_vec())
         }
-        let data = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize) }.to_vec();
-        unsafe { LocalFree(out.pbData as _) };
-        Ok(data)
     }
 }
 
@@ -106,14 +133,39 @@ impl Dpapi for SystemDpapi {
     }
 }
 
+/// The largest `Local State` read. A browser's is a few MiB at most.
+const MAX_LOCAL_STATE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The `Local State` file's bytes, or `None` when there is none. A symlink or
+/// anything else that is not a file is an error.
+fn read_local_state(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let fail = |e: std::io::Error| format!("reading {}: {e}", path.display());
+    let file = match crate::env::open_regular(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => other.map_err(fail)?,
+    };
+    let mut json = Vec::new();
+    file.take(MAX_LOCAL_STATE_BYTES + 1)
+        .read_to_end(&mut json)
+        .map_err(fail)?;
+    if json.len() as u64 > MAX_LOCAL_STATE_BYTES {
+        return Err(format!("{} is too large", path.display()));
+    }
+    Ok(Some(json))
+}
+
 /// The AES-256-GCM key a `Local State` file holds, unwrapped with `dpapi`.
 pub fn local_state_key(
     local_state: &Path,
     dpapi: &dyn Dpapi,
 ) -> Result<Zeroizing<[u8; gcm::KEY_LEN]>, String> {
-    let json = std::fs::read(local_state)
-        .map_err(|e| format!("reading {}: {e}", local_state.display()))?;
-    let enc = gcm::encrypted_key_of(&json)
+    let json = read_local_state(local_state)?
+        .ok_or_else(|| format!("{} does not exist", local_state.display()))?;
+    unwrap_key(&json, dpapi)
+}
+
+fn unwrap_key(json: &[u8], dpapi: &dyn Dpapi) -> Result<Zeroizing<[u8; gcm::KEY_LEN]>, String> {
+    let enc = gcm::encrypted_key_of(json)
         .ok_or_else(|| "Local State has no os_crypt.encrypted_key".to_string())?;
     let blob = gcm::dpapi_blob(&enc).map_err(|e| e.to_string())?;
     let key = dpapi.unprotect(&blob)?;
@@ -126,33 +178,48 @@ pub fn local_state_key(
 
 /// The destination's key: the one its `Local State` already holds, or a fresh
 /// random one wrapped with `dpapi` and written into `Local State` (creating
-/// the file, keeping every other field of an existing one). Returns the key and
+/// the file, keeping every other field of an existing one). A `Local State`
+/// that cannot be read is left as it is, and is an error. Returns the key and
 /// whether it was created.
 pub fn ensure_local_state_key(
     local_state: &Path,
     dpapi: &dyn Dpapi,
     random: [u8; gcm::KEY_LEN],
 ) -> Result<(Zeroizing<[u8; gcm::KEY_LEN]>, bool), String> {
-    if local_state.is_file() {
-        let json = std::fs::read(local_state).map_err(|e| e.to_string())?;
-        if gcm::encrypted_key_of(&json).is_some() {
-            return Ok((local_state_key(local_state, dpapi)?, false));
+    // An empty file is what a browser stopped at its first write leaves.
+    let json = read_local_state(local_state)?.filter(|b| !b.iter().all(u8::is_ascii_whitespace));
+    let mut doc = match &json {
+        Some(json) if gcm::encrypted_key_of(json).is_some() => {
+            return Ok((unwrap_key(json, dpapi)?, false));
         }
-    }
+        Some(json) => serde_json::from_slice(json).map_err(|e| {
+            format!(
+                "{} is not valid JSON (line {}); it was left as it is",
+                local_state.display(),
+                e.line()
+            )
+        })?,
+        None => serde_json::json!({}),
+    };
     let blob = dpapi.protect(&random)?;
-    let mut doc: serde_json::Value = std::fs::read(local_state)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    doc["os_crypt"]["encrypted_key"] = serde_json::Value::String(gcm::encrypted_key_value(&blob));
+    doc.as_object_mut()
+        .map(|o| o.entry("os_crypt").or_insert_with(|| serde_json::json!({})))
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| {
+            format!(
+                "{} is not a browser's Local State; it was left as it is",
+                local_state.display()
+            )
+        })?
+        .insert(
+            "encrypted_key".into(),
+            gcm::encrypted_key_value(&blob).into(),
+        );
+    let doc = serde_json::to_vec(&doc).map_err(|e| e.to_string())?;
     if let Some(dir) = local_state.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        cua_home::create_private_dir(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(
-        local_state,
-        serde_json::to_vec(&doc).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    cua_home::write_private(local_state, &doc).map_err(|e| e.to_string())?;
     Ok((Zeroizing::new(random), true))
 }
 

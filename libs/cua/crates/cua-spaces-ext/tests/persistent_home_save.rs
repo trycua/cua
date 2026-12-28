@@ -30,6 +30,8 @@ enum Fault {
     ListingCut,
     /// The archive stops after its first file.
     ArchiveCut,
+    /// The list says two files have half the largest number of bytes each.
+    HugeSizes,
 }
 
 struct Fx {
@@ -66,6 +68,20 @@ impl Fx {
                     let (sizes, hashes) = text.split_once("--cua-manifest-hashes--\n").unwrap();
                     let first = hashes.lines().next().unwrap();
                     out = format!("{sizes}--cua-manifest-hashes--\n{first}\n").into_bytes();
+                }
+                Fault::HugeSizes if line.contains("--cua-manifest-hashes--") => {
+                    let text = String::from_utf8(out).unwrap();
+                    let (sizes, hashes) = text.split_once("--cua-manifest-hashes--\n").unwrap();
+                    let sizes: String = sizes
+                        .lines()
+                        .map(|l| match l.split_once('\t') {
+                            Some((_, path)) if !path.ends_with("drop.md") => {
+                                format!("{}\t{path}\n", 1u64 << 63)
+                            }
+                            _ => format!("{l}\n"),
+                        })
+                        .collect();
+                    out = format!("{sizes}--cua-manifest-hashes--\n{hashes}").into_bytes();
                 }
                 Fault::ArchiveCut if line.contains("tar -cf") => {
                     for (path, data) in state.files() {
@@ -303,6 +319,15 @@ async fn a_listing_cut_short_deletes_nothing() {
     assert!(e.contains("incomplete"), "{e}");
     fx.assert_all_stored().await;
     assert_eq!(fx.manifest().await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sizes_that_add_up_past_the_largest_number_are_too_large() {
+    let fx = Fx::new().await;
+    *fx.fault.lock().unwrap() = Fault::HugeSizes;
+    let e = fx.p.save("ada").await.unwrap_err().to_string();
+    assert!(e.contains("the limit per transfer is"), "{e}");
+    fx.assert_all_stored().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

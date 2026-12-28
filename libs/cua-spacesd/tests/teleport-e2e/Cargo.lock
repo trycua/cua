@@ -1259,9 +1259,13 @@ name = "cua-chromium-storage"
 version = "0.36.8"
 dependencies = [
  "base64 0.22.1",
+ "crc32c",
+ "cua-home",
  "cua-teleport-bundle",
+ "libc",
  "rusty-leveldb",
  "serde_json",
+ "snap",
  "tempfile",
  "thiserror 2.0.20",
  "tracing",

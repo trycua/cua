@@ -10,6 +10,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# Files opened without following a symlink, and written for the owner only.
+cua-home.workspace = true
 cua-teleport-bundle.workspace = true
 base64.workspace = true
 thiserror.workspace = true
@@ -19,6 +21,14 @@ zeroize = "1"
 serde_json.workspace = true
 # A maintained, pure-Rust LevelDB (reads Chromium's Snappy tables and log).
 rusty-leveldb = "4"
+# The checksums and compression of the tables checked before it reads them (it
+# uses the same two crates).
+crc32c = "0.6"
+snap = "1"
+
+[target.'cfg(unix)'.dependencies]
+# The lock a running browser on Linux holds, which std does not see.
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 # DPAPI (`CryptProtectData`/`CryptUnprotectData`) for Chromium's Windows key.

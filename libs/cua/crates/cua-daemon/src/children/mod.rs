@@ -370,7 +370,7 @@ async fn child_env_passthrough(
         Ok(env) => env,
         Err(e) => return crate::passthrough::error_response(e.into(), grpc),
     };
-    crate::passthrough::forward(env, headers, &rest, req, ws).await
+    crate::passthrough::forward(env, headers, req, ws).await
 }
 
 /// Serves `app` on one relayed stream (HTTP/1.1 or h2c).

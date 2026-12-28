@@ -589,7 +589,8 @@ message ConnectSpaceResponse {
   // env passthrough base URL (speaks `cua.env.v1`, gRPC and gRPC-Web, and
   // relays the `/media` and `/tunnel` WebSockets).
   string env_url = 2;
-  // Bearer for `env_url` (the daemon's loopback token).
+  // Bearer for `env_url`: opens this env only, until the Space stops, is
+  // suspended or is deleted. Empty when `env_url` is.
   string token = 3;
   // `cua.env.v1.GetCapabilitiesResponse` of the Space, protobuf-encoded.
   bytes capabilities = 4;

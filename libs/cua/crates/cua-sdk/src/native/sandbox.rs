@@ -1,6 +1,7 @@
 //! Daemon-agnostic sandboxes: one API over the embedded runtime and the
 //! daemon client.
 
+use super::env_access::{EnvAccess, EnvToken};
 use super::{Backend, SpacesdClient, ms, run};
 use crate::types::{ExitInfo, ImageFormat, ProcessOutput, Screenshot};
 use crate::{CuaError, Result};
@@ -1667,6 +1668,27 @@ pub struct Sandbox {
     info: SandboxInfo,
 }
 
+/// The env route of a sandbox through the daemon.
+struct SandboxAccess {
+    daemon: cua_daemon_core::client::DaemonClient,
+    name: String,
+    token: Arc<EnvToken>,
+}
+
+impl EnvAccess for SandboxAccess {
+    fn token(&self) -> &EnvToken {
+        &self.token
+    }
+
+    fn ask(&self) -> futures_util::future::BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            let ep = self.daemon.env_endpoint(&self.name, None).await?;
+            self.token.set(ep.token);
+            Ok(())
+        })
+    }
+}
+
 #[uniffi::export]
 impl Sandbox {
     /// Name.
@@ -1757,17 +1779,24 @@ impl Sandbox {
                 }
                 Backend::Daemon(d) => {
                     let ep = d.env_endpoint(&name, timeout).await?;
-                    let mut o = cua_spacesd_client::ConnectOptions::parse(&ep.url)?
-                        .transport(cua_spacesd_client::TransportPreference::Native)
-                        .probe(false);
-                    o.token = Some(ep.token.clone());
+                    let token = EnvToken::new(ep.token);
+                    let o = token.connect_options(&ep.url)?;
                     let client = cua_spacesd_client::SpacesdClient::connect(o).await?;
+                    let headers = token.headers();
+                    let current = token.clone();
+                    let access = SandboxAccess {
+                        daemon: d.clone(),
+                        name,
+                        token,
+                    };
                     Ok(Arc::new(
-                        SpacesdClient::new(
-                            client,
-                            vec![("authorization".into(), format!("Bearer {}", ep.token))],
-                        )
-                        .at(&location),
+                        SpacesdClient::new(client, headers)
+                            .at(&location)
+                            .with_ws_refresh(Arc::new(move || {
+                                let headers = current.headers();
+                                Box::pin(async move { Ok(headers) })
+                            }))
+                            .with_access(Arc::new(access)),
                     ))
                 }
             }
@@ -1838,7 +1867,7 @@ impl Sandbox {
     /// results; runs outlive this handle.
     pub async fn agents(&self) -> Result<Arc<super::Agents>> {
         let guest = self.spacesd(None).await?;
-        super::Agents::over(guest.client.clone(), &self.info.location).await
+        super::Agents::over(&guest, &self.info.location).await
     }
 
     /// A named service (for example `"server"` or `"env"`).

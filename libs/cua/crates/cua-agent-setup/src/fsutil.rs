@@ -26,9 +26,37 @@ pub fn write_target(path: &Path) -> PathBuf {
     p
 }
 
-/// Writes `bytes` to `path` atomically: a temporary file in the same
-/// directory, flushed, given the old file's permissions (0600 for a new
-/// file on Unix, configs can hold secrets), then renamed over the target.
+/// Creates a file that did not exist, named `base` or `base-1`, `base-2` and so on.
+/// Nothing already at a name is opened, and a symlink there is not followed.
+/// Owner-only on Unix from the start (configs can hold secrets); Windows
+/// keeps the default ACL.
+fn create_private(base: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut path = base.to_path_buf();
+    let mut n = 0;
+    loop {
+        match opts.open(&path) {
+            Ok(f) => return Ok((f, path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {
+                n += 1;
+                let mut name = base.as_os_str().to_os_string();
+                name.push(format!("-{n}"));
+                path = name.into();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Writes `bytes` to `path` atomically: an owner-only temporary file in the
+/// same directory, given the old file's permissions (a new file stays 0600 on
+/// Unix), flushed, then renamed over the target.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let target = write_target(path);
@@ -43,20 +71,14 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "config".into());
     let tmp = dir.join(format!(".{name}.cua-tmp-{}", std::process::id()));
+    let (mut f, tmp) = create_private(&tmp).map_err(|e| Error::io(&target, e))?;
     let res = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
         f.write_all(bytes)?;
+        if let Some(p) = old_perms {
+            f.set_permissions(p)?;
+        }
         f.sync_all()?;
         drop(f);
-        // New files are owner-only on Unix; Windows keeps the default ACL.
-        #[cfg(unix)]
-        let old_perms = old_perms.or_else(|| {
-            use std::os::unix::fs::PermissionsExt;
-            Some(std::fs::Permissions::from_mode(0o600))
-        });
-        if let Some(p) = old_perms {
-            std::fs::set_permissions(&tmp, p)?;
-        }
         std::fs::rename(&tmp, &target)
     })();
     if let Err(e) = res {
@@ -66,27 +88,50 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Copies `path` to `<path>.cua-backup-<UTC timestamp>` and returns the
-/// backup path. `None` when `path` does not exist.
-pub fn backup(path: &Path) -> Result<Option<PathBuf>> {
-    let target = write_target(path);
-    if !target.is_file() {
-        return Ok(None);
-    }
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+/// The start of the file name of every backup of `target`.
+fn backup_prefix(target: &Path) -> String {
     let name = target
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
-    let mut dest = target.with_file_name(format!("{name}.cua-backup-{stamp}"));
-    // Two backups in the same second get a numeric suffix.
-    let mut n = 1;
-    while dest.exists() && n < 1000 {
-        dest = target.with_file_name(format!("{name}.cua-backup-{stamp}-{n}"));
-        n += 1;
+    format!("{name}.cua-backup-")
+}
+
+/// Copies `path` to `<path>.cua-backup-<UTC timestamp>` (owner-only on Unix)
+/// and returns the backup path. `None` when `path` does not exist.
+pub fn backup(path: &Path) -> Result<Option<PathBuf>> {
+    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+    backup_as(path, &stamp.to_string())
+}
+
+fn backup_as(path: &Path, stamp: &str) -> Result<Option<PathBuf>> {
+    use std::io::Write;
+    let target = write_target(path);
+    let bytes = match std::fs::read(&target) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io(&target, e)),
+    };
+    let base = target.with_file_name(format!("{}{stamp}", backup_prefix(&target)));
+    let (mut f, dest) = create_private(&base).map_err(|e| Error::io(&base, e))?;
+    if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(&dest);
+        return Err(Error::io(&dest, e));
     }
-    std::fs::copy(&target, &dest).map_err(|e| Error::io(&target, e))?;
     Ok(Some(dest))
+}
+
+/// Whether `recorded` is a backup of the file a write to `path` lands in: a
+/// regular file (not a symlink) next to it, under a backup name. False once
+/// the backup was deleted, or a symlinked config points at another file.
+pub fn is_backup_of(path: &Path, recorded: &Path) -> bool {
+    let target = write_target(path);
+    recorded.parent() == target.parent()
+        && recorded
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(&backup_prefix(&target)))
+        && std::fs::symlink_metadata(recorded).is_ok_and(|m| m.is_file())
 }
 
 /// SHA-256 of bytes, hex.
@@ -194,6 +239,62 @@ mod tests {
         let b2 = backup(&f).unwrap().unwrap();
         assert_ne!(b1, b2);
         assert_eq!(std::fs::read_to_string(b1).unwrap(), "a = 1");
+    }
+
+    #[test]
+    fn a_recorded_backup_must_be_a_file_next_to_the_config() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.toml");
+        std::fs::write(&f, "a = 1").unwrap();
+        let b = backup(&f).unwrap().unwrap();
+        assert!(is_backup_of(&f, &b));
+        assert!(!is_backup_of(&f, &f));
+        assert!(!is_backup_of(&d.path().join("other.toml"), &b));
+        std::fs::remove_file(&b).unwrap();
+        assert!(!is_backup_of(&f, &b));
+        std::fs::create_dir(&b).unwrap();
+        assert!(!is_backup_of(&f, &b));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backups_are_private_and_never_written_through_a_symlink() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.toml");
+        std::fs::write(&f, "token = 1").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        // One link dangles, the other points at a file.
+        let missing = d.path().join("missing");
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        symlink(&missing, d.path().join("c.toml.cua-backup-T")).unwrap();
+        symlink(&victim, d.path().join("c.toml.cua-backup-T-1")).unwrap();
+
+        let b = backup_as(&f, "T").unwrap().unwrap();
+        assert_eq!(b, d.path().join("c.toml.cua-backup-T-2"));
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "token = 1");
+        let mode = std::fs::metadata(&b).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!missing.exists());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_does_not_follow_a_symlink_at_its_temporary_name() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.toml");
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let tmp = d
+            .path()
+            .join(format!(".c.toml.cua-tmp-{}", std::process::id()));
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        atomic_write(&f, b"a = 1").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        assert!(std::fs::symlink_metadata(&f).unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "a = 1");
     }
 
     #[test]

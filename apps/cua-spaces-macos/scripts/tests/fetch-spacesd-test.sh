@@ -27,26 +27,42 @@ cat >"$work/stub.c" <<'STUB'
 int main(void) {
   FILE *f = fopen(RAN, "w");
   if (f) fclose(f);
-  puts("cua-spacesd " VERSION);
+  puts(PROG " " VERSION);
   return 0;
 }
 STUB
-release() { # version: serve that release, with a matching checksum beside it
-  cc -arch arm64 -arch x86_64 -DVERSION="\"$1\"" -DRAN="\"$work/ran\"" -o "$work/src/cua-spacesd" "$work/stub.c"
+release() { # version [prog] [arch-flags...]: serve that release, with a matching checksum beside it
+  local ver="$1" prog="${2:-cua-spacesd}"
+  shift
+  if [ "$#" -gt 0 ]; then shift; fi
+  local arch_flags=(-arch arm64 -arch x86_64)
+  if [ "$#" -gt 0 ]; then arch_flags=("$@"); fi
+  cc "${arch_flags[@]}" -DPROG="\"$prog\"" -DVERSION="\"$ver\"" -DRAN="\"$work/ran\"" -o "$work/src/cua-spacesd" "$work/stub.c"
   codesign -s - -f -i com.trycua.cua-env-driver "$work/src/cua-spacesd" 2>/dev/null
   tar -czf "$work/srv/$asset" -C "$work/src" cua-spacesd
   (cd "$work/srv" && shasum -a 256 "$asset" >"$asset.sha256")
 }
-# codesign that accepts a signature only for the requirement the script must
-# ask for, and shows the flags in SHIM_FLAGS.
+# codesign that accepts a signature only for the exact Developer ID requirement
+# (including both Apple Developer ID OIDs) and per-arch invocation.
+want_req='-R=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "YCK386LBJ7" and identifier "com.trycua.cua-env-driver"'
 cat >"$work/shims/codesign" <<'SHIM'
 #!/bin/bash
-case "$*" in
-  "--verify --strict -R=anchor apple generic and certificate leaf[subject.OU] = \"YCK386LBJ7\" and identifier \"com.trycua.cua-env-driver\" "*)
-    exit "${SHIM_VERIFY:-0}" ;;
-  "-dv "*) echo "CodeDirectory v=20500 size=1 flags=${SHIM_FLAGS:-0x10000(runtime)} hashes=1" >&2 ;;
-  *) echo "unexpected codesign $*" >&2; exit 1 ;;
-esac
+if [ -n "${SHIM_CODESIGN_LOG:-}" ]; then printf '%s\n' "$*" >>"$SHIM_CODESIGN_LOG"; fi
+want='-R=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = "YCK386LBJ7" and identifier "com.trycua.cua-env-driver"'
+if [ "$#" -eq 5 ] && [ "$1" = --verify ] && [ "$2" = --strict ] && [ "${3#--arch=}" != "$3" ] && [ "$4" = "$want" ]; then
+  arch="${3#--arch=}"
+  if [ -n "${SHIM_VERIFY_FAIL_ARCH:-}" ] && [ "$arch" = "$SHIM_VERIFY_FAIL_ARCH" ]; then exit 1; fi
+  exit "${SHIM_VERIFY:-0}"
+elif [ "$#" -eq 3 ] && [ "$1" = -dv ] && [ "${2#--arch=}" != "$2" ]; then
+  arch="${2#--arch=}"
+  flags="${SHIM_FLAGS:-0x10000(runtime)}"
+  if [ -n "${SHIM_FLAGS_FAIL_ARCH:-}" ] && [ "$arch" = "$SHIM_FLAGS_FAIL_ARCH" ]; then flags="0x0(none)"; fi
+  echo "CodeDirectory v=20500 size=1 flags=$flags hashes=1" >&2
+  exit 0
+else
+  echo "unexpected codesign $*" >&2
+  exit 1
+fi
 SHIM
 chmod 0755 "$work/shims/codesign"
 
@@ -58,7 +74,10 @@ refuses() { # label expected-message [env...]
   if out="$(fetch "$@")"; then echo "FAIL: $label: accepted" >&2; exit 1; fi
   case "$out" in *"$want"*) echo "ok: refuses $label" ;; *) echo "FAIL: $label: wanted '$want', got: $out" >&2; exit 1 ;; esac
 }
-not_cached() { [ ! -e "$cached" ] || { echo "FAIL: a refused download was kept" >&2; exit 1; }; }
+not_cached() {
+  [ ! -e "$cached" ] && [ ! -L "$cached" ] || { echo "FAIL: a refused download was kept" >&2; exit 1; }
+  ! ls "$app/.build/spacesd/9.9.9"/.cua-spacesd.* >/dev/null 2>&1 || { echo "FAIL: staging file left behind" >&2; exit 1; }
+}
 
 release 9.9.9
 refuses "an ad hoc signed binary whose published checksum matches" "is not cua-spacesd signed by Cua's Developer ID (team YCK386LBJ7)"
@@ -75,24 +94,115 @@ release 9.9.9
 refuses "a signature without the hardened runtime" "not signed with the hardened runtime (0x0(none))" "${signed[@]}" "SHIM_FLAGS=0x0(none)"
 not_cached
 
+refuses "a universal binary whose x86_64 slice fails signature verification" "is not cua-spacesd signed by Cua's Developer ID" "${signed[@]}" SHIM_VERIFY_FAIL_ARCH=x86_64
+not_cached
+
+refuses "a universal binary whose x86_64 slice lacks hardened runtime" "(x86_64) is not signed with the hardened runtime" "${signed[@]}" SHIM_FLAGS_FAIL_ARCH=x86_64
+not_cached
+
+if out="$(env -u CUA_SPACESD_BIN CUA_SPACESD_RELEASE_BASE_URL="file://$work/srv" "${signed[@]}" SHIM_VERIFY_FAIL_ARCH=x86_64 "$app/scripts/fetch-spacesd.sh" arm64 2>&1)"; then
+  echo "FAIL: single-arch fetch accepted a universal binary with an invalid x86_64 slice" >&2
+  exit 1
+fi
+not_cached
+echo "ok: refuses a universal binary with an invalid unrequested slice before caching"
+
+release 9.9.9 cua-spacesd -arch arm64
+refuses "a binary missing a requested architecture before caching" "has no x86_64 slice" "${signed[@]}"
+not_cached
+[ ! -e "$work/ran" ] || { echo "FAIL: a binary missing a requested slice was run" >&2; exit 1; }
+echo "ok: and does not run it"
+
 release 9.9.8
-refuses "an older signed release under the pinned version" "reports version '9.9.8', libs/cua-spacesd/VERSION says 9.9.9" "${signed[@]}"
+refuses "an older signed release under the pinned version" "reports version 'cua-spacesd 9.9.8', expected 'cua-spacesd 9.9.9'" "${signed[@]}"
+not_cached
+
+release 9.9.9 other-tool
+refuses "a binary reporting a different program name with the same version" "reports version 'other-tool 9.9.9', expected 'cua-spacesd 9.9.9'" "${signed[@]}"
 not_cached
 
 tar -czf "$work/srv/$asset" -C "$work" stub.c
 refuses "an archive without cua-spacesd" "lacks cua-spacesd" "${signed[@]}"
 not_cached
 
+# Tarball symlink: rejected before chmod can dereference it.
+mkdir -p "$work/sym"
+printf 'secret\n' >"$work/sym-target"
+chmod 0600 "$work/sym-target"
+ln -s "$work/sym-target" "$work/sym/cua-spacesd"
+tar -czf "$work/srv/$asset" -C "$work/sym" cua-spacesd
+refuses "an archive whose cua-spacesd entry is a symlink" "cua-spacesd is not a regular file" "${signed[@]}"
+not_cached
+[ "$(stat -f %Lp "$work/sym-target")" = "600" ] || { echo "FAIL: symlink target permissions were changed" >&2; exit 1; }
+echo "ok: and never chmods the symlink target"
+
+# Scheme enforcement and curl TLS/protocol flags.
+mkdir -p "$work/curl-shims"
+cat >"$work/curl-shims/curl" <<'CURL'
+#!/bin/bash
+printf '%s\n' "$*" >>"$SHIM_CURL_LOG"
+exit 42
+CURL
+chmod 0755 "$work/curl-shims/curl"
+: >"$work/curl.log"
+for bad_url in "http://example.invalid/release" "ftp://example.invalid/release"; do
+  refuses "a non-HTTPS release base URL ($bad_url)" "must start with https:// or file://" \
+    CUA_SPACESD_RELEASE_BASE_URL="$bad_url" PATH="$work/curl-shims:$PATH" SHIM_CURL_LOG="$work/curl.log"
+done
+[ ! -s "$work/curl.log" ] || { echo "FAIL: curl was called for a disallowed URL scheme" >&2; exit 1; }
+echo "ok: never invokes curl for http:// or ftp://"
+
+for url_case in "default" "https://example.invalid/release"; do
+  : >"$work/curl.log"
+  if [ "$url_case" = default ]; then
+    env -u CUA_SPACESD_BIN -u CUA_SPACESD_RELEASE_BASE_URL PATH="$work/curl-shims:$PATH" SHIM_CURL_LOG="$work/curl.log" \
+      "$app/scripts/fetch-spacesd.sh" arm64 >/dev/null 2>&1 || true
+  else
+    env -u CUA_SPACESD_BIN CUA_SPACESD_RELEASE_BASE_URL="$url_case" PATH="$work/curl-shims:$PATH" SHIM_CURL_LOG="$work/curl.log" \
+      "$app/scripts/fetch-spacesd.sh" arm64 >/dev/null 2>&1 || true
+  fi
+  grep -F >/dev/null -- "--proto =https --proto-redir =https --tlsv1.2" "$work/curl.log" ||
+    { echo "FAIL: $url_case did not pass strict HTTPS curl flags: $(cat "$work/curl.log")" >&2; exit 1; }
+done
+echo "ok: passes --proto =https --proto-redir =https --tlsv1.2 for HTTPS downloads"
+
+# Empty VERSION file.
+: >"$work/repo/libs/cua-spacesd/VERSION"
+refuses "an empty VERSION file" "is empty" "${signed[@]}"
+echo 9.9.9 >"$work/repo/libs/cua-spacesd/VERSION"
+
 release 9.9.9
 rm "$work/srv/$asset.sha256"
-out="$(fetch "${signed[@]}")"
+: >"$work/codesign.log"
+out="$(fetch "${signed[@]}" SHIM_CODESIGN_LOG="$work/codesign.log")"
 if [ "$out" != "$cached" ] || ! cmp -s "$cached" "$work/src/cua-spacesd"; then echo "FAIL: pinned release: $out" >&2; exit 1; fi
-echo "ok: accepts the pinned release, asking for no checksum file"
+! ls "$app/.build/spacesd/9.9.9"/.cua-spacesd.* >/dev/null 2>&1 || { echo "FAIL: staging file left behind after install" >&2; exit 1; }
+for arch in arm64 x86_64; do
+  grep -F >/dev/null -- "--verify --strict --arch=$arch $want_req " "$work/codesign.log" ||
+    { echo "FAIL: missing per-arch verify with both OIDs for $arch" >&2; exit 1; }
+  grep -F >/dev/null -- "-dv --arch=$arch " "$work/codesign.log" ||
+    { echo "FAIL: missing per-arch -dv for $arch" >&2; exit 1; }
+done
+if ! grep -F >/dev/null -- "1.2.840.113635.100.6.2.6" "$work/codesign.log" ||
+  ! grep -F >/dev/null -- "1.2.840.113635.100.6.1.13" "$work/codesign.log"; then
+  echo "FAIL: Developer ID OIDs missing from codesign -R" >&2
+  exit 1
+fi
+echo "ok: accepts the pinned release, asking for no checksum file, verifying both OIDs on every slice"
 
 rm "$work/srv/$asset"
 [ "$(fetch "${signed[@]}")" = "$cached" ] || { echo "FAIL: the downloaded copy was not reused" >&2; exit 1; }
 echo "ok: reuses the downloaded copy"
 refuses "a downloaded copy whose signature no longer verifies" "remove $cached to download it again" "${signed[@]}" SHIM_VERIFY=1
+
+# Cache-hit symlink guard (valid target and dangling).
+rm "$cached"
+ln -s "$work/src/cua-spacesd" "$cached"
+refuses "a cached entry that is a symlink to a file" "is a symlink" "${signed[@]}"
+rm "$cached"
+ln -s "$work/does-not-exist" "$cached"
+refuses "a cached entry that is a dangling symlink" "is a symlink" "${signed[@]}"
+rm "$cached"
 
 [ "$(fetch CUA_SPACESD_BIN="$work/src/cua-spacesd")" = "$work/src/cua-spacesd" ] || { echo "FAIL: CUA_SPACESD_BIN" >&2; exit 1; }
 echo "ok: CUA_SPACESD_BIN names a build of your own"

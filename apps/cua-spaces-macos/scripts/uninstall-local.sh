@@ -143,11 +143,12 @@ echo "This removes Cua Spaces Local. The released Cua Spaces, ~/.cua, ~/.local/b
 echo "  helper login item:  $LOCAL_HELPER_LABEL"
 echo "  app:                $APP_DEST"
 echo "  CLI:                $CLI_LINK"
-echo "  state:              $LOCAL_HOME (except the volume's files) and $LOCAL_APP_SUPPORT"
 if [ "$DELETE_VOLUME" = 1 ]; then
+    echo "  state:              $LOCAL_HOME and $LOCAL_APP_SUPPORT"
     echo "  volume:             DELETED FOR GOOD (--delete-volume-data): every file in $LOCAL_VOLUME_NAME kept on this Mac,"
     echo "                      its version history and the changes not uploaded yet"
 else
+    echo "  state:              $LOCAL_HOME (except the volume's files) and $LOCAL_APP_SUPPORT"
     echo "  volume:             kept, with its version history and the changes not uploaded yet"
 fi
 echo "  macOS leftovers:    the $LOCAL_BUNDLE_ID preferences, caches, web view data and window state in ~/Library"
@@ -321,11 +322,13 @@ stop_local_daemons() {
 
 # Succeeds when Cua Volume Local is mounted at its folder: an NFS mount served
 # from this Mac, nothing else. Reads the mount table only, so a mount whose
-# daemon is gone cannot block it.
+# daemon is gone cannot block it. Fails closed (returns 0, mounted) if `mount`
+# cannot be read so --delete-volume-data never deletes under an unknown state.
 local_volume_mounted() {
-    local parent
-    parent="$(canonicalize_path "$HOME")" || return 1
-    mount | grep -F "127.0.0.1:/ on $parent/$LOCAL_VOLUME_NAME (nfs" >/dev/null
+    local parent table
+    parent="$(canonicalize_path "$HOME")" || return 0
+    table="$(mount 2>/dev/null)" || return 0
+    printf '%s\n' "$table" | grep -F "127.0.0.1:/ on $parent/$LOCAL_VOLUME_NAME (nfs" >/dev/null
 }
 
 # Unmounts a volume its daemon left mounted (it crashed, or was stopped the
@@ -434,7 +437,7 @@ remove_local_home() {
         for state in "${LOCAL_VOLUME_STATE_NAMES[@]}"; do
             [ "$name" = "$state" ] || continue
             if [ "$DELETE_VOLUME" = 1 ]; then
-                rm -rf "$entry"
+                rm -rf -- "$entry"
                 log "deleted the volume's files in $entry"
             elif [ -L "$entry" ] || ! rmdir "$entry" 2>/dev/null; then
                 KEPT_VOLUMES+=("$entry")
@@ -444,7 +447,7 @@ remove_local_home() {
         if [ "$name" = envs ] && [ -d "$entry" ] && [ ! -L "$entry" ]; then
             remove_local_envs "$entry"
         else
-            rm -rf "$entry"
+            rm -rf -- "$entry"
         fi
     done < <(find "$home" -mindepth 1 -maxdepth 1 -print0)
     rmdir "$home" 2>/dev/null || true
@@ -456,7 +459,7 @@ remove_local_envs() {
         if [ -d "$entry" ] && [ ! -L "$entry" ]; then
             remove_local_home "$entry"
         else
-            rm -f "$entry"
+            rm -f -- "$entry"
         fi
     done < <(find "$envs" -mindepth 1 -maxdepth 1 -print0)
     rmdir "$envs" 2>/dev/null || true
@@ -542,7 +545,7 @@ ok "Cua Spaces Local was removed; the released Cua Spaces was left untouched."
 for kept in ${KEPT_VOLUMES[@]+"${KEPT_VOLUMES[@]}"}; do
     echo "Kept: $kept ($LOCAL_VOLUME_NAME's files, their version history and the changes not uploaded yet)."
 done
-if [ -e "$LOCAL_VOLUME_MOUNT" ] || [ -L "$LOCAL_VOLUME_MOUNT" ]; then
+if local_volume_mounted || [ -L "$LOCAL_VOLUME_MOUNT" ] || [ -e "$LOCAL_VOLUME_MOUNT" ]; then
     echo "Kept: $LOCAL_VOLUME_MOUNT"
 fi
 if [ "${#KEPT_VOLUMES[@]}" -gt 0 ]; then

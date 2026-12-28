@@ -792,9 +792,48 @@ fn press_at(at: (i32, i32), press: Press<'_>) -> Result<()> {
     held.release()
 }
 
+fn click_point_allowed(same_root: bool, owned_by_target: bool, menu_of_target_pid: bool) -> bool {
+    same_root || owned_by_target || menu_of_target_pid
+}
+
 /// A click in the window that is in front, through the system input queue,
 /// which Chromium and retained-mode frameworks such as WPF read (#1623).
 pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result<()> {
+    // A coordinate-routed click goes to whichever window is on top at `at`.
+    // The desktop can hold foreground while staying behind other windows, so
+    // foreground alone does not prove the target receives the click (#10704).
+    let target_root = root_of(front.hwnd);
+    let step = Duration::from_millis(15);
+    let uncovered = || {
+        let cover = root_of(unsafe { WindowFromPoint(POINT { x: at.0, y: at.1 }) });
+        let cover_id = cover.0 as u64;
+        let same_root = !cover.0.is_null() && cover == target_root;
+        click_point_allowed(
+            same_root,
+            !cover.0.is_null()
+                && crate::win32::foreground_matches_target_or_owned_window(front.target, cover_id),
+            crate::win32::is_menu_of(front.target.pid, cover_id),
+        )
+        .then_some(())
+    };
+    desktop()
+        .await_fact(
+            Instant::now() + DRAG_START_HIT_TEST_TIMEOUT,
+            step,
+            step,
+            uncovered,
+        )
+        .ok_or_else(|| {
+            let cover = root_of(unsafe { WindowFromPoint(POINT { x: at.0, y: at.1 }) });
+            let detail = format!(
+                "{} covers the click point ({},{}); no mouse input was sent",
+                window_label(cover),
+                at.0,
+                at.1
+            );
+            Refusal::new(RefusalCode::TargetOccluded, detail)
+                .target(front.target.pid, front.hwnd.0 as u64)
+        })?;
     let refused = |detail: String| foreground_refused(front.hwnd, detail);
     // What the click opens, as opposed to what was there before it.
     let visible = crate::win32::visible_windows(front.target.pid);
@@ -1545,5 +1584,13 @@ mod posted_click_tests {
             posted_press_message(WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, 1, false),
             WM_LBUTTONDOWN
         );
+    }
+
+    #[test]
+    fn click_point_allows_target_owned_window_or_pid_menu_only() {
+        assert!(click_point_allowed(true, false, false));
+        assert!(click_point_allowed(false, true, false));
+        assert!(click_point_allowed(false, false, true));
+        assert!(!click_point_allowed(false, false, false));
     }
 }

@@ -36,6 +36,7 @@ pub(crate) struct Acts {
     /// Even a foreground call reaches the target from behind.
     behind: bool,
     pub(crate) refuse_release_once: std::sync::atomic::AtomicBool,
+    pub(crate) uncertain_press: bool,
     /// The input itself fails.
     fails: bool,
     /// `acquire_foreground` returns this refusal detail.
@@ -1050,6 +1051,25 @@ async fn a_failed_release_stays_owned_until_cleanup_retries_it() {
     assert_eq!(steps(&desk), ["down left", "up left"]);
     assert!(button(&second, 2, "left", "down").await);
     drop(second);
+    assert_eq!(steps(&desk), ["down left", "up left"]);
+}
+
+#[tokio::test]
+async fn a_lost_press_reply_requires_an_up_even_if_immediate_release_fails() {
+    let desk = os(Acts {
+        uncertain_press: true,
+        ..Acts::default()
+    });
+    let driver = with_tools(&desk, &[Operation::Click]);
+    let first = driver.session(Default::default());
+    assert!(!button(&first, 2, "left", "down").await);
+    assert_eq!(steps(&desk), ["down left", "up left"]);
+    desk.0
+        .acts
+        .refuse_release_once
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!button(&first, 2, "left", "down").await);
+    first.end();
     assert_eq!(steps(&desk), ["down left", "up left"]);
 }
 

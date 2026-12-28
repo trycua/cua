@@ -3519,11 +3519,7 @@ pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> R
         local_x: button.local.0 as i16,
         local_y: button.local.1 as i16,
     };
-    let name = match button.name.as_str() {
-        "right" => 3,
-        "middle" => 2,
-        _ => 1,
-    };
+    let name = crate::os::element::parse_mouse_button(&button.name);
     let event = receiver.button(
         conn.setup().roots[0].root,
         name,
@@ -3535,9 +3531,16 @@ pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> R
     }
     // As in send_click_with_modifiers, even the release payload must go
     // to the client that selected ButtonPress on this exact window.
-    conn.send_event(false, receiver.window, EventMask::BUTTON_PRESS, event)?
-        .check()?;
-    Ok(())
+    let request = conn.send_event(false, receiver.window, EventMask::BUTTON_PRESS, event)?;
+    match request.check() {
+        // The server might have delivered the event before the connection
+        // closed. Only an X11 error confirms that the request failed.
+        Err(x11rb::errors::ReplyError::ConnectionError(e)) => {
+            Err(cua_driver_core::os::Refusal::uncertain(e.to_string()).into())
+        }
+        Err(e) => Err(e.into()),
+        Ok(()) => Ok(()),
+    }
 }
 
 pub fn send_button_down(req: Request<'_>, xid: u64, x: i32, y: i32, button: u8) -> Result<()> {

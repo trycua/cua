@@ -415,9 +415,23 @@ impl<O: Os> Session<O> {
         // concurrent end waits for our CallGuard before draining held buttons.
         crate::blocking::run_blocking_section(|| {
             if let Some(lease) = lease {
-                let sent = self.os.pointer_down(&button)?;
-                self.life.state.lock().unwrap().held.push((button, lease));
-                Ok(sent)
+                let sent = self.os.pointer_down(&button);
+                // Losing the acknowledgement after dispatch is not proof
+                // that the target saw no press. Undo it or retain the lease.
+                let retain = match &sent {
+                    Ok(_) => true,
+                    Err(e)
+                        if e.fault()
+                            .is_some_and(|f| f.effect == crate::os::Effect::Uncertain) =>
+                    {
+                        self.os.pointer_up(&button).is_err()
+                    }
+                    Err(_) => false,
+                };
+                if retain {
+                    self.life.state.lock().unwrap().held.push((button, lease));
+                }
+                sent
             } else {
                 let mut state = self.life.state.lock().unwrap();
                 let index = state

@@ -55,7 +55,7 @@ pub(crate) fn watch_displays() -> bool {
 }
 
 /// Convert uncapped native pixels from `get_desktop_state` into logical points.
-/// Capped coordinates are scaled back by `desktop_capture_scale` at dispatch.
+/// Session frames have already been mapped to points at dispatch.
 pub(crate) fn desktop_screenshot_point(
     call: &cua_driver_core::command::Call,
     x: f64,

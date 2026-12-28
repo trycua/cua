@@ -137,7 +137,7 @@ pub fn desktop_metadata_schema() -> Value {
 
 /// Shared `get_desktop_state.max_image_dimension`: a long-edge cap whose
 /// downsizing is mapped back for later desktop-scope actions
-/// (`crate::desktop_capture_scale`) and by the capture's `capture_id`.
+/// (`crate::coordinate_space`) and by the capture's `capture_id`.
 pub fn desktop_max_image_dimension_schema() -> Value {
     json!({
         "type": "integer",

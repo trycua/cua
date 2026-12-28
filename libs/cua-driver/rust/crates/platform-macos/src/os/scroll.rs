@@ -39,7 +39,6 @@ use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::ActionTransport,
     background_input::BackgroundAction,
-    desktop_capture_scale::require_desktop_state,
     desktop_state::{spawn_blocking, Dispatch},
     os::{Aimed, Attempt, DeliveryOutcome, Input, Refusal, RefusalCode, Scroll},
     pacing::poll_until,
@@ -140,7 +139,7 @@ impl Native {
             .point
             .ok_or_else(|| bad_argument("a desktop scroll needs x and y"))?;
         // Pixels mean nothing before the session has seen the desktop.
-        require_desktop_state("scroll", &input.call)?;
+        input.call.require_desktop_state("scroll")?;
         let (x, y) = screen::desktop_screenshot_point(&input.call, point.0, point.1);
         cover::check("scroll", &input.call, vec![(x, y)]).await?;
         let (delta_y, delta_x) = wheel_delta(&input.action);

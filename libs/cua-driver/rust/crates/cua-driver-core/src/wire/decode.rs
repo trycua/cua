@@ -292,7 +292,6 @@ impl Call {
             delivery: DeliveryMode::from_args(args),
             desktop_scope,
             desktop_frame: desktop_scope || args["coordinate_frame"] == "desktop",
-            desktop_read: None,
             capture_id: text("capture_id"),
         }
     }

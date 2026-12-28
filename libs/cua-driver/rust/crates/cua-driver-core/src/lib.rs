@@ -99,7 +99,6 @@ pub mod cursor_hook;
 pub mod cursor_sampler;
 pub mod cursor_shape;
 pub mod daemon;
-pub mod desktop_capture_scale;
 pub mod desktop_pointer;
 pub mod desktop_state;
 pub mod drag_path;

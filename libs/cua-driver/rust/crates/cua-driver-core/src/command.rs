@@ -2,10 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Typed identity and delivery facts carried to native operations.
-use crate::{
-    action_record::RequestedDelivery, desktop_capture_scale::DesktopRead,
-    security_prompt::PromptInput,
-};
+use crate::{action_record::RequestedDelivery, security_prompt::PromptInput};
 use cua_driver_contract::Platform;
 
 /// Which pixels a call's coordinates count.
@@ -33,11 +30,35 @@ pub struct Call {
     pub desktop_scope: bool,
     /// `x,y` are screen pixels: `scope:"desktop"` or `coordinate_frame:"desktop"`.
     pub desktop_frame: bool,
-    pub(crate) desktop_read: Option<DesktopRead>,
     pub capture_id: Option<String>,
 }
 
 impl Call {
+    /// An input that needs a desktop read may also carry an explicit image
+    /// binding, or native points already resolved by the session.
+    pub fn require_desktop_state(&self, tool: &'static str) -> Result<(), crate::os::Refusal> {
+        use crate::{element_token::SESSION_SCOPED_SNAPSHOTS, observations::ObservationRefusal};
+        if !self.desktop_frame || self.capture_id.is_some() || self.pixels == Pixels::Native {
+            return Ok(());
+        }
+        let (reason, why) = if self.session().is_some() {
+            (
+                "desktop_never_read",
+                "this session has read no desktop screenshot",
+            )
+        } else {
+            ("session_missing", "the call names no session")
+        };
+        let message=format!("{tool}: desktop coordinates are pixels of a desktop screenshot, and {why}. Call get_desktop_state and take x,y from its image. {SESSION_SCOPED_SNAPSHOTS}");
+        Err(ObservationRefusal::capture(
+            "screenshot_context_missing",
+            message,
+            Some(SESSION_SCOPED_SNAPSHOTS),
+        )
+        .because(reason)
+        .into())
+    }
+
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
     }

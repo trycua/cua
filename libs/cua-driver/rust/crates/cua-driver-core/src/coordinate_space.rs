@@ -18,9 +18,9 @@
 //! delivered screenshot dimensions (and inspects the exact `capture_id`'s
 //! encoded dimensions when one is supplied), validates and strips
 //! `coordinate_space` at dispatch, and scales each axis from the caller's
-//! declared space into the driver's returned screenshot space before
-//! `desktop_capture_scale` and the platform adapter apply their own
-//! screenshot-to-native scaling.
+//! declared space. Desktop and cropped images map straight to native input
+//! units. Explicit capture ids always go through atomic admission in their
+//! own encoded grid, independent of the latest delivered image.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -62,10 +62,18 @@ pub(crate) struct Frame {
 }
 impl Frame {
     fn read(data: &Value, desktop: bool) -> Option<Self> {
+        if data["screenshot_original_width"].is_null()
+            != data["screenshot_original_height"].is_null()
+            || data["screenshot_frame_valid"] == false
+        {
+            return None;
+        }
         let side = |axis: &str| {
             let delivered = positive_f64(data.get(format!("screenshot_{axis}")))?;
-            let original =
-                positive_f64(data.get(format!("screenshot_original_{axis}"))).unwrap_or(delivered);
+            let original = match data.get(format!("screenshot_original_{axis}")) {
+                None | Some(Value::Null) => delivered,
+                other => positive_f64(other)?,
+            };
             let native = if desktop && data["platform"] != "windows" {
                 positive_f64(data.get(format!("screen_{axis}"))).unwrap_or(original)
             } else {
@@ -87,7 +95,6 @@ impl Frame {
 
 #[derive(Default)]
 struct SessionFrames {
-    scale: Option<(f64, f64)>,
     desktop: Option<Frame>,
     windows: HashMap<(i64, u64), RecordedWindowFrame>,
     next_seq: u64,
@@ -185,7 +192,6 @@ impl Frames {
             }
             "get_desktop_state" if args.get("metadata_only").is_none() => {
                 frames.desktop = result.and_then(|data| Frame::read(data, true));
-                frames.scale = crate::desktop_capture_scale::factor(result);
             }
             _ => {}
         }
@@ -202,55 +208,59 @@ impl Frames {
         captures: &CaptureService,
         call: &mut Call,
     ) -> Result<(), ToolResult> {
-        if call.pixels == Pixels::Native {
+        if !accepts(tool) || call.pixels == Pixels::Native {
             return Ok(());
         }
-        let frames = self.inner.lock().unwrap();
-        if accepts(tool) {
-            let source = parse(tool, args)?;
-            if let Some(object) = args.as_object_mut() {
-                object.remove(COORDINATE_SPACE_ARG);
-            }
-            let targeted = args["x"].is_number() && args["y"].is_number() || tool == "drag";
-            if targeted {
-                let frame = if let Some(value) = args.get("capture_id") {
-                    if source.is_none() {
-                        return Ok(());
-                    }
-                    let capture = value
-                        .as_str()
-                        .ok_or_else(|| invalid_arguments(tool, "capture_id must be a string"))?;
-                    // Unknown, expired and cross-session ids are refused at
-                    // admission, with the same error as an unscaled action.
-                    let Some(frame) = named_frame(captures, Some(id), capture, None) else {
-                        return Ok(());
-                    };
-                    Some(Frame {
-                        region: None,
-                        ..frame
-                    })
-                } else {
-                    frames.image(args, call.desktop_frame)
-                };
-                if let Some(frame) = frame {
-                    if source.is_some() || frame.region.is_some() {
-                        map_args(tool, args, source, frame)?
-                    }
-                    if frame.region.is_some() {
-                        call.pixels = Pixels::Native;
-                        return Ok(());
-                    }
-                } else if source.is_some() {
-                    let reason = if call.desktop_frame {
-                        "desktop_never_read"
-                    } else {
-                        "window_never_read"
-                    };
-                    return Err(missing_context(format!("{tool}: no unambiguous screenshot for coordinate_space. Read the target first. {SESSION_SCOPED_SNAPSHOTS}"),reason,args["pid"].as_i64(),args["window_id"].as_u64()));
+        let source = parse(tool, args)?;
+        if let Some(object) = args.as_object_mut() {
+            object.remove(COORDINATE_SPACE_ARG);
+        }
+        if tool != "drag" && !(args["x"].is_number() && args["y"].is_number()) {
+            return Ok(());
+        }
+        if let Some(value) = args.get("capture_id") {
+            if source.is_some() {
+                let capture = value
+                    .as_str()
+                    .ok_or_else(|| invalid_arguments(tool, "capture_id must be a string"))?;
+                // Unknown, expired and cross-session ids are refused at
+                // admission with the same error as an unscaled action.
+                if let Some(frame) = named_frame(captures, Some(id), capture, None) {
+                    map_args(
+                        tool,
+                        args,
+                        source,
+                        Frame {
+                            region: None,
+                            ..frame
+                        },
+                        false,
+                    )?;
                 }
             }
+            return Ok(());
         }
-        call.desktop_read = crate::desktop_capture_scale::map_desktop_args(args, frames.scale);
+        let Some(frame) = self.frame(args, call.desktop_frame) else {
+            if source.is_none() {
+                return Ok(());
+            }
+            let reason = if call.desktop_frame {
+                "desktop_never_read"
+            } else {
+                "window_never_read"
+            };
+            return Err(missing_context(
+                format!("{tool}: no unambiguous screenshot for coordinate_space. Read the target first. {SESSION_SCOPED_SNAPSHOTS}"),
+                reason, args["pid"].as_i64(),args["window_id"].as_u64(),
+            ));
+        };
+        let native = call.desktop_frame || frame.region.is_some();
+        if native || source.is_some() {
+            map_args(tool, args, source, frame, native)?;
+        }
+        if native {
+            call.pixels = Pixels::Native;
+        }
         Ok(())
     }
 }
@@ -291,14 +301,19 @@ fn map_args(
     args: &mut Value,
     source: Option<CoordinateSpace>,
     frame: Frame,
+    native: bool,
 ) -> Result<(), ToolResult> {
     let (width, height) = source.map_or(frame.size, |s| (s.width, s.height));
-    let dest = frame.region.unwrap_or(Region {
-        x: 0.,
-        y: 0.,
-        width: frame.size.0,
-        height: frame.size.1,
-    });
+    let dest = if native {
+        frame.region.unwrap_or_else(|| Region::full(frame.native))
+    } else {
+        Region {
+            x: 0.,
+            y: 0.,
+            width: frame.size.0,
+            height: frame.size.1,
+        }
+    };
     let bound = frame.region.is_some() || args.get("capture_id").is_some();
     let map = |x: f64, y: f64| -> Result<_, ToolResult> {
         let axis = |point: f64, side: f64, start: f64, span: f64| {
@@ -489,6 +504,40 @@ mod tests {
         frames.clear();
         assert!(map(&frames).is_err());
     }
+    #[test]
+    fn desktop_drag_maps_each_waypoint_once_and_skips_capture_bound_pixels() {
+        let frames = Frames::default();
+        let captures = CaptureService::default();
+        let drag = json!({"scope":"desktop", "path":[[10,20],[15,25],[30,40]]});
+        let map = |mut args: Value| {
+            let mut call = Call::parse(&args);
+            frames
+                .map("drag", &mut args, "test", &captures, &mut call)
+                .unwrap();
+            (args, call.pixels)
+        };
+        assert_eq!(map(drag.clone()), (drag.clone(), Pixels::Screenshot));
+        // A Retina desktop's native *input* is measured in points.
+        frames.remember(
+            "get_desktop_state",
+            &json!({}),
+            Some(&json!({
+               "platform":"macos","screenshot_width":500,"screenshot_height":400,
+               "screenshot_original_width":2000,"screenshot_original_height":1600,
+               "screen_width":1000,"screen_height":800
+            })),
+        );
+        let mut bound = drag.clone();
+        bound["capture_id"] = json!("capture");
+        assert_eq!(map(bound.clone()), (bound, Pixels::Screenshot));
+        let (mapped, pixels) = map(drag);
+        assert_eq!(pixels, Pixels::Native);
+        assert_eq!(
+            mapped["path"],
+            json!([[20.0, 40.0], [30.0, 50.0], [60.0, 80.0]])
+        );
+    }
+
     #[test]
     fn native_pixels_never_inherit_the_screenshot_scale() {
         let frames = Frames::default();

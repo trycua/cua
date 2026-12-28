@@ -136,7 +136,6 @@ impl FocusClick<'_> {
         // Placing the focus never answers a security prompt.
         call.prompt = PromptInput::Refuse;
         call.capture_id = None;
-        call.desktop_read = None;
         call
     }
 

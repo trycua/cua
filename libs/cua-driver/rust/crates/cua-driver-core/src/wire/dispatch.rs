@@ -181,6 +181,23 @@ impl<B: Os> Session<B> {
                 "cannot target the authorization process",
             ));
         }
+        let mut call = Call::decode(
+            &args,
+            Some(self.id()),
+            Some(&self.life.owner),
+            PromptInput::for_mode(self.mode),
+            pixels,
+        );
+        // A desktop point can disambiguate the target window. Map it before
+        // hit-testing. Window points need the resolved id to select a frame.
+        let map = |args: &mut Value, call: &mut Call| {
+            self.snapshots
+                .frames
+                .map(name, args, self.id(), &self.snapshots.captures, call)
+        };
+        if call.desktop_frame {
+            map(&mut args, &mut call)?;
+        }
         use crate::wire::Operation::*;
         let candidate = match (operation, B::TARGETS) {
             (
@@ -200,20 +217,9 @@ impl<B: Os> Session<B> {
             }
             _ => None,
         };
-        let mut call = Call::decode(
-            &args,
-            Some(self.id()),
-            Some(&self.life.owner),
-            PromptInput::for_mode(self.mode),
-            pixels,
-        );
-        self.snapshots.frames.map(
-            name,
-            &mut args,
-            self.id(),
-            &self.snapshots.captures,
-            &mut call,
-        )?;
+        if !call.desktop_frame {
+            map(&mut args, &mut call)?;
+        }
         let decode = || {
             let body = if let Some(op) = operation {
                 Body::Native(super::decode(

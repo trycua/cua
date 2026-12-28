@@ -2,11 +2,12 @@
 
 import json
 import subprocess
+import threading
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-
 from cua_bench import registry
 from cua_bench.registry import DatasetEntry, RegistryError, TaskRef
 
@@ -301,3 +302,41 @@ def test_index_redirect_must_stay_on_https():
 def test_bundled_index_is_valid():
     for item in json.loads(Path(registry.BUNDLED_INDEX).read_text())["datasets"]:
         registry._validated(TaskRef("", item["git_url"], item["git_commit_id"], item["path"]))
+
+
+def test_concurrent_downloads_do_not_clobber_each_other(monkeypatch, tmp_path):
+    """Two callers of one dataset overlap: both get the complete checkout."""
+    fetching = []
+    overlap = threading.Event()
+
+    def fake_git(args, cwd=None):
+        if args[0] == "fetch":
+            (cwd / "data").write_text("x")
+            fetching.append(cwd)
+            if len(fetching) > 1:
+                overlap.set()
+            overlap.wait(0.5)  # give the other caller time to interfere
+        elif "checkout" in args:
+            assert (cwd / "data").read_text() == "x"
+        return COMMIT if args[0] == "rev-parse" else ""
+
+    monkeypatch.setattr(registry, "_git", fake_git)
+    dest = tmp_path / "base" / "repo"
+    stale = tmp_path / "base" / "repo.partial-killed"
+    stale.mkdir(parents=True)
+    with ThreadPoolExecutor(2) as pool:
+        calls = [pool.submit(registry.fetch_pinned, URL, COMMIT, ["t"], dest) for _ in range(2)]
+        assert [call.result(timeout=30) for call in calls] == [dest, dest]
+    assert len(fetching) == 1
+    assert (dest / "data").read_text() == "x"
+    assert sorted(p.name for p in dest.parent.iterdir()) == [".repo.lock", "repo"]
+
+
+def test_failed_download_leaves_no_partial_copy(monkeypatch, tmp_path):
+    def fake_git(args, cwd=None):
+        raise RegistryError("network down")
+
+    monkeypatch.setattr(registry, "_git", fake_git)
+    with pytest.raises(RegistryError, match="network down"):
+        registry.fetch_pinned(URL, COMMIT, ["t"], tmp_path / "repo")
+    assert [p.name for p in tmp_path.iterdir()] == [".repo.lock"]

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.14](https://github.com/trycua/cua/compare/lume-v0.11.13...lume-v0.11.14) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** bound guest-facing connections and keep SSH passwords off disk ([#10958](https://github.com/trycua/cua/issues/10958)) ([654df43](https://github.com/trycua/cua/commit/654df43a1fae4dd2b5ecd030408652d7687f02f3))
+* **lume:** read passwords from stdin and reject bad create/run arguments ([#10961](https://github.com/trycua/cua/issues/10961)) ([43f821b](https://github.com/trycua/cua/commit/43f821b401dfa9d60743f14dbc9b40e4b2af8a8f))
+
 ## [0.11.13](https://github.com/trycua/cua/compare/lume-v0.11.12...lume-v0.11.13) (2026-12-28)
 
 

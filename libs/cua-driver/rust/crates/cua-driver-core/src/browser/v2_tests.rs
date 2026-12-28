@@ -672,6 +672,7 @@ async fn an_electron_app_without_an_endpoint_names_the_isolated_copy() {
 #[tokio::test]
 async fn an_isolated_browser_and_its_profile_end_with_the_session() {
     let f = fixture(CHROME, |_, _| {}).await;
+    let points = record_window_cursor(&f);
     let (run, transport) = (session("isolated"), session("transport"));
     crate::session::activate_session(
         &run,
@@ -691,6 +692,7 @@ async fn an_isolated_browser_and_its_profile_end_with_the_session() {
     );
     let pid = prepared["prepared_pid"].as_i64().unwrap();
     assert_eq!(pid, PID + 1, "the pid the browser itself reports");
+    assert_eq!(*points.lock().unwrap(), [(run.clone(), pid, 7)]);
     let life = &prepared["lifecycle"];
     assert_eq!(life["process_ends_with_session"], true);
     assert_eq!(life["profile_persists_after_session"], false);
@@ -924,16 +926,56 @@ async fn an_open_dialog_blocks_every_command_but_its_answer() {
     assert!(f.eval(&tab, "1").await.0);
 }
 
+fn record_window_cursor(f: &Fixture) -> Arc<Mutex<Vec<(String, i64, u64)>>> {
+    let points = Arc::new(Mutex::new(Vec::new()));
+    let seen = points.clone();
+    f.engine.set_window_cursor(move |session, pid, window| {
+        seen.lock().unwrap().push((session.to_owned(), pid, window));
+    });
+    points
+}
+
+#[tokio::test]
+async fn browser_feedback_follows_the_bound_window_without_probing_the_page() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    let run = session("cursor");
+    let points = record_window_cursor(&f);
+    let tab = f.tab(&run).await;
+    let point = (run.clone(), PID, 7);
+    assert_eq!(points.lock().unwrap().last(), Some(&point));
+    points.lock().unwrap().clear();
+    let probes = f.calls("Runtime.evaluate");
+    let mut other = tab.clone();
+    other["session"] = json!(session("other"));
+    let (_, refused) = f.eval(&other, "1").await;
+    assert_eq!(refused["refusal"]["code"], "browser_binding_stale");
+    assert!(points.lock().unwrap().is_empty());
+    assert!(
+        f.cdp(&tab, "Input.insertText", json!({"text":"hi"}))
+            .await
+            .0
+    );
+    let (_, navigation) = f
+        .cdp(&tab, "Page.navigate", json!({"url":"https://a.test/next"}))
+        .await;
+    assert_eq!(navigation["status"], "ok", "{navigation}");
+    assert_eq!(f.calls("Page.navigate"), 1);
+    assert_eq!(*points.lock().unwrap(), [point.clone(), point]);
+    assert_eq!(f.calls("Runtime.evaluate"), probes);
+}
+
 #[tokio::test]
 async fn trusted_input_that_raises_the_window_needs_foreground_delivery() {
     let f = fixture(CHROME, |os, _| os.input_activates = true).await;
     let mut tab = f.tab(&session("input")).await;
+    let points = record_window_cursor(&f);
     let text = json!({"text":"hi"});
     for method in ["Input.insertText", "Page.bringToFront"] {
         let (_, refused) = f.cdp(&tab, method, text.clone()).await;
         assert_eq!(refused["refusal"]["code"], "background_unavailable");
         assert_eq!(f.calls(method), 0);
     }
+    assert!(points.lock().unwrap().is_empty());
     tab["delivery_mode"] = json!("foreground");
     assert!(f.cdp(&tab, "Input.insertText", text).await.0);
 }

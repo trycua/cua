@@ -405,13 +405,17 @@ fn digest32(of: &str) -> String {
 
 /// Options for a file of the host's own: only its user reads it.
 pub(crate) fn private_file() -> std::fs::OpenOptions {
-    let mut o = std::fs::OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
+        let mut o = std::fs::OpenOptions::new();
         o.mode(0o600);
+        o
     }
-    o
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+    }
 }
 
 pub(crate) fn create_with(dir: &Path, mode: u32) -> std::io::Result<()> {

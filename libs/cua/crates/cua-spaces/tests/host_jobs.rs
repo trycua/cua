@@ -29,6 +29,7 @@ struct FakeRuntime {
     started: Mutex<Vec<LocalStartSpec>>,
     deleted: Mutex<Vec<String>>,
     /// The result file is this link instead of a file.
+    #[cfg(unix)]
     result_link: Mutex<Option<std::path::PathBuf>>,
     /// Deletes that fail before one works (a runtime that does not answer yet).
     fail_deletes: Mutex<u32>,
@@ -47,11 +48,14 @@ impl LocalRuntime for FakeRuntime {
         // The guest writes its result into its mounted work directory.
         if let Some(work) = spec.mounts.iter().find(|m| m.guest == "/cua/job") {
             let out = work.host.join("out.json");
-            match &*self.result_link.lock().unwrap() {
-                #[cfg(unix)]
-                Some(to) => std::os::unix::fs::symlink(to, out).unwrap(),
-                _ => std::fs::write(out, b"{\"ok\":true}").unwrap(),
+            #[cfg(unix)]
+            if let Some(to) = &*self.result_link.lock().unwrap() {
+                std::os::unix::fs::symlink(to, out).unwrap();
+            } else {
+                std::fs::write(out, b"{\"ok\":true}").unwrap();
             }
+            #[cfg(not(unix))]
+            std::fs::write(out, b"{\"ok\":true}").unwrap();
         }
         self.running.lock().unwrap().insert(spec.name.clone(), true);
         Ok(LocalInstance {
@@ -155,6 +159,7 @@ async fn fixture_with(dedicated: bool) -> Fixture {
         port: env.addr.port(),
         started: Mutex::default(),
         deleted: Mutex::default(),
+        #[cfg(unix)]
         result_link: Mutex::default(),
         fail_deletes: Mutex::default(),
         running: Mutex::default(),

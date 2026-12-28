@@ -6,6 +6,7 @@
 use cua_daemon::server::{ServerConfig, start};
 use cua_daemon::{Runtime as DaemonRuntime, RuntimeConfig};
 use cua_proto::env::v1 as pb;
+#[cfg(unix)]
 use cua_proto::env::v1::host_jobs_service_client::HostJobsServiceClient;
 use cua_proto::env::v1::host_snapshots_service_client::HostSnapshotsServiceClient;
 use std::time::Duration;

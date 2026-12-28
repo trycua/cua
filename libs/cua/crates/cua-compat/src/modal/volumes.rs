@@ -594,23 +594,14 @@ impl Modal {
     }
 }
 
-/// Installs AWS Mountpoint for S3 (Apache-2.0) from AWS's release bucket.
+/// Installs AWS Mountpoint for S3 from its pinned release.
 fn mount_s3_install() -> String {
-    format!("{}{}", super::image::FIX_APT_SOURCES, MOUNT_S3_INSTALL)
+    format!(
+        "{}{}\n",
+        super::image::FIX_APT_SOURCES,
+        cua_image::pinned::install_mount_s3()
+    )
 }
-
-const MOUNT_S3_INSTALL: &str = r#"set -e
-case "$(uname -m)" in
-  x86_64) arch=x86_64 ;;
-  aarch64|arm64) arch=arm64 ;;
-  *) echo "no Mountpoint for S3 build for $(uname -m)" >&2; exit 1 ;;
-esac
-tmp=$(mktemp -d)
-curl -fsSL "https://s3.amazonaws.com/mountpoint-s3-release/latest/$arch/mount-s3.deb" -o "$tmp/mount-s3.deb"
-(apt-get update -qq >/dev/null 2>&1 || true)
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$tmp/mount-s3.deb" >/dev/null
-rm -rf "$tmp"
-"#;
 
 #[cfg(test)]
 mod tests {

@@ -29,6 +29,7 @@ use crate::backend::{CreateSpec, Placement, Source};
 use crate::modal::Modal;
 use crate::modal::db::{Tags, now_s};
 use crate::modal::dockerfile::{self, Exec, Instr};
+use cua_image::pinned;
 use cua_spacesd_client::{Command, ProcessEvent, SpacesdClient};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -39,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 /// Bump to invalidate every cached layer when the build logic changes.
-pub const RECIPE_VERSION: u32 = 2;
+pub const RECIPE_VERSION: u32 = 3;
 
 pub type BuildFuture = Shared<BoxFuture<'static, Result<Arc<Built>, String>>>;
 
@@ -136,7 +137,12 @@ pub fn spec_hash(spec: &Spec, parents: &[String], extra: &[String]) -> String {
     let v = serde_json::json!({
         "recipe": RECIPE_VERSION,
         // The preludes are part of what a layer contains.
-        "preludes": hex::encode(sha2::Sha256::digest(format!("{}{}", plain_distro_script(), python_script("3")))),
+        "preludes": hex::encode(sha2::Sha256::digest(format!(
+            "{}{}{}",
+            plain_distro_script(),
+            python_script("3"),
+            micromamba_script("").unwrap_or_default(),
+        ))),
         "commands": spec.commands,
         "context": spec.context_files,
         "mount": spec.context_mount_id,
@@ -322,6 +328,7 @@ pub fn python_script(v: &str) -> String {
             [] => "3".into(),
         }
     };
+    let install_uv = pinned::install_uv("");
     format!(
         r#"set -e
 V='{v}'
@@ -332,9 +339,7 @@ if [ -x /usr/local/bin/python ] && /usr/local/bin/python -c "import sys; v='{min
   case "$(readlink -f /usr/local/bin/python)" in /usr/bin/*|/bin/*) ;; *) exit 0 ;; esac
 fi
 export UV_PYTHON_INSTALL_DIR=/opt/uv-python
-if ! command -v uv >/dev/null 2>&1; then
-  curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
-fi
+{install_uv}
 uv python install "$V"
 P="$(uv python find --managed-python "$V")"
 # What a python:* image has: the interpreter lives under /usr/local, so pip's console scripts
@@ -357,18 +362,19 @@ python --version
 /// and the scripts Modal's micromamba images build with (`SHELL
 /// ["/usr/local/bin/_dockerfile_shell.sh"]`, which runs a command with the
 /// base environment active).
-pub fn micromamba_script(v: &str) -> String {
-    let ver = if v.is_empty() || v == "3" {
-        "latest".to_string()
+///
+/// Fails for a version whose binary is not pinned.
+pub fn micromamba_script(v: &str) -> Result<String, String> {
+    // `3` is [`python_version`]'s reading of a tag without a version.
+    let tag = if v.is_empty() || v == "3" {
+        "latest"
     } else {
-        v.to_string()
+        v
     };
-    format!(
+    let install = pinned::install_micromamba(tag).map_err(|e| e.to_string())?;
+    Ok(format!(
         r#"set -e
-if ! command -v micromamba >/dev/null 2>&1; then
-  case "$(uname -m)" in x86_64) P=linux-64;; aarch64|arm64) P=linux-aarch64;; *) echo "no micromamba build for $(uname -m)" >&2; exit 1;; esac
-  curl -fLs "https://micro.mamba.pm/api/micromamba/$P/{ver}" | tar -xj -C /usr/local bin/micromamba
-fi
+{install}
 mkdir -p /opt/conda /usr/local/bin
 cat > /usr/local/bin/_activate_current_env.sh <<'EOS'
 eval "$(micromamba shell hook --shell=bash)"
@@ -381,7 +387,7 @@ exec /bin/bash -c "$*"
 EOS
 chmod 0755 /usr/local/bin/_dockerfile_shell.sh
 "#
-    )
+    ))
 }
 
 fn log_line(log: &BuildLog, s: &str) {
@@ -781,7 +787,7 @@ impl Modal {
             if let (Some(v), Some(sp)) = (&mamba_prelude, &space) {
                 log.push(format!("Installing micromamba {v}"));
                 sp.run(
-                    &["/bin/sh".into(), "-c".into(), micromamba_script(v)],
+                    &["/bin/sh".into(), "-c".into(), micromamba_script(v)?],
                     &BTreeMap::new(),
                     "/",
                     "root",
@@ -1236,8 +1242,9 @@ impl Modal {
 
     /// `COPY --from=ghcr.io/astral-sh/uv:<tag> /uv <dest>`: how Modal's
     /// `uv_pip_install` and `uv_sync` put `uv` in an image. The image holds
-    /// only the binary, so the same release is installed from Astral's
-    /// installer into the destination. Any other `--from` source is refused.
+    /// only the binary, so the same release's, checked against its pinned
+    /// SHA-256, is written to the destination. A release without a pin and any
+    /// other `--from` source are refused.
     async fn copy_from_uv(
         &self,
         sp: &BuildSpace,
@@ -1254,26 +1261,9 @@ impl Modal {
                 "COPY --from={from} needs a multi-stage build; only the uv binary (`COPY --from=ghcr.io/astral-sh/uv:<tag> /uv <dest>`, what uv_pip_install writes) is supported in image layers"
             ));
         }
-        if !tag
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-')
-        {
-            return Err(format!("the uv tag {tag:?} is not a version"));
-        }
         let sc = scope(envs, args);
         let dest = dockerfile::expand(&c.dest, &sc);
-        let url = if tag == "latest" {
-            "https://astral.sh/uv/install.sh".to_string()
-        } else {
-            format!("https://astral.sh/uv/{tag}/install.sh")
-        };
-        let bin = &srcs[0][1..];
-        let quoted = format!("'{}'", dest.replace('\'', "'\\''"));
-        let script = format!(
-            "set -e; T=$(mktemp -d); curl -LsSf {url} | env UV_UNMANAGED_INSTALL=\"$T\" sh >/dev/null; \
-             D={quoted}; case \"$D\" in */) mkdir -p \"$D\"; D=\"$D{bin}\";; *) mkdir -p \"$(dirname \"$D\")\";; esac; \
-             cp -f \"$T/{bin}\" \"$D\"; chmod 0755 \"$D\"; rm -rf \"$T\"",
-        );
+        let script = pinned::copy_uv(tag, &srcs[0][1..], &dest).map_err(|e| e.to_string())?;
         sp.run(
             &["/bin/sh".into(), "-c".into(), script],
             &BTreeMap::new(),
@@ -1450,6 +1440,26 @@ impl Modal {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn tools_come_from_pinned_releases() {
+        let py = python_script("3.12");
+        assert!(py.contains(&pinned::install_uv("")));
+        for (tag, version) in [
+            ("latest", "2.9.0-0"),
+            ("2.1.1-debian12-slim", "2.1.1-0"),
+            ("1.5.10-bookworm-slim", "1.5.10-0"),
+        ] {
+            let s = micromamba_script(&python_version(tag)).unwrap();
+            assert!(
+                s.contains(&format!("/download/{version}/micromamba-")),
+                "{s}"
+            );
+            assert!(s.contains("micromamba activate \"${ENV_NAME:-base}\""));
+        }
+        let e = micromamba_script("9.9.9").unwrap_err();
+        assert!(e.contains("no pinned SHA-256"), "{e}");
+    }
 
     #[test]
     fn standalone_mount_names() {

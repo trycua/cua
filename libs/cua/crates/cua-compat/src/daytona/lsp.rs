@@ -12,6 +12,8 @@
 //! shutdown). A server that is not installed is installed on first start
 //! (pip or npm) when the guest has network; otherwise `start` fails with the
 //! daemon's `LSP_SERVER_NOT_INITIALIZED` style error naming what is missing.
+//! The packages come from the lock files in `lsp/`: every one, dependencies
+//! included, at one version and checked against its hash.
 
 use super::stdio::{Out, Stdio};
 use super::toolbox::{error, sandbox, workdir};
@@ -191,6 +193,58 @@ impl Server {
     }
 }
 
+/// Installs `python-lsp-server` for the current user from `lsp/python.txt`, in
+/// a directory of its own: the pinned dependencies must not replace versions
+/// the user's own packages need. The command appears in `~/.local/bin` last,
+/// so a failed install leaves none.
+const INSTALL_PYLSP: &str = concat!(
+    r#"exec 2>&1
+set -e
+base="$HOME/.local/share/cua-lsp"
+mkdir -p "$base" "$HOME/.local/bin"
+dir="$(mktemp -d "$base/python.XXXXXX")"
+trap 'rm -rf "${dir:?}"' EXIT
+cat >"$dir/requirements.txt" <<'CUA_LSP_LOCK'
+"#,
+    include_str!("lsp/python.txt"),
+    r#"CUA_LSP_LOCK
+python3 -m pip install --disable-pip-version-check --no-input --require-hashes --only-binary :all: \
+  --target "$dir/site" -r "$dir/requirements.txt"
+cat >"$dir/pylsp" <<EOF
+#!/bin/sh
+PYTHONPATH="$dir/site\${PYTHONPATH:+:\$PYTHONPATH}" exec "$dir/site/bin/pylsp" "\$@"
+EOF
+chmod 0755 "$dir/pylsp"
+mv -f "$dir/pylsp" "$HOME/.local/bin/pylsp"
+trap - EXIT
+"#
+);
+
+/// Installs `typescript-language-server`, and the last TypeScript that has the
+/// `tsserver` it drives, for the current user from `lsp/typescript/`. Laid out
+/// like [`INSTALL_PYLSP`].
+const INSTALL_TYPESCRIPT: &str = concat!(
+    r#"exec 2>&1
+set -e
+base="$HOME/.local/share/cua-lsp"
+mkdir -p "$base" "$HOME/.local/bin"
+dir="$(mktemp -d "$base/typescript.XXXXXX")"
+trap 'rm -rf "${dir:?}"' EXIT
+cat >"$dir/package.json" <<'CUA_LSP_LOCK'
+"#,
+    include_str!("lsp/typescript/package.json"),
+    r#"CUA_LSP_LOCK
+cat >"$dir/package-lock.json" <<'CUA_LSP_LOCK'
+"#,
+    include_str!("lsp/typescript/package-lock.json"),
+    r#"CUA_LSP_LOCK
+(cd "$dir" && npm ci --ignore-scripts --no-audit --no-fund)
+ln -s "$dir/node_modules/.bin/typescript-language-server" "$dir/link"
+mv -f "$dir/link" "$HOME/.local/bin/typescript-language-server"
+trap - EXIT
+"#
+);
+
 /// The server command and how to install it, per `languageId`.
 pub fn server_for(
     language: &str,
@@ -201,16 +255,11 @@ pub fn server_for(
     &'static str,
 )> {
     match language {
-        "python" => Some((
-            "pylsp",
-            &[],
-            "python3 -m pip install --user --break-system-packages python-lsp-server 2>&1 || python3 -m pip install --user python-lsp-server 2>&1",
-            "python-lsp-server (pylsp)",
-        )),
+        "python" => Some(("pylsp", &[], INSTALL_PYLSP, "python-lsp-server (pylsp)")),
         "typescript" | "javascript" => Some((
             "typescript-language-server",
             &["--stdio"],
-            "npm install -g typescript-language-server typescript 2>&1 || sudo -n npm install -g typescript-language-server typescript 2>&1",
+            INSTALL_TYPESCRIPT,
             "typescript-language-server",
         )),
         _ => None,
@@ -828,6 +877,69 @@ mod tests {
         assert_eq!(doc_path("/home/u/p", "file:///abs/a.ts"), "/abs/a.ts");
         assert_eq!(server_for("python").unwrap().0, "pylsp");
         assert!(server_for("rust").is_none());
+    }
+
+    /// Every package is at one exact version with a hash, dependencies too.
+    #[test]
+    fn language_servers_are_locked() {
+        let lock = include_str!("lsp/python.txt").replace("\\\n", " ");
+        let reqs: Vec<&str> = lock.lines().filter(|l| !l.starts_with('#')).collect();
+        assert!(reqs.iter().any(|r| r.starts_with("python-lsp-server==")));
+        for r in &reqs {
+            assert!(r.contains("==") && r.contains("--hash=sha256:"), "{r}");
+        }
+
+        let lock: Value =
+            serde_json::from_str(include_str!("lsp/typescript/package-lock.json")).unwrap();
+        let manifest: Value =
+            serde_json::from_str(include_str!("lsp/typescript/package.json")).unwrap();
+        for (at, p) in lock["packages"].as_object().unwrap() {
+            if at.is_empty() {
+                assert_eq!(p["dependencies"], manifest["dependencies"]);
+                continue;
+            }
+            assert!(p["integrity"].as_str().unwrap().starts_with("sha512-"));
+            let name = at.strip_prefix("node_modules/").unwrap();
+            assert_eq!(p["version"], manifest["dependencies"][name], "{name}");
+        }
+    }
+
+    /// The install scripts in a real shell, with a pip and an npm that refuse:
+    /// no command is left behind for the next start to find.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_install_leaves_no_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        for (tool, flags) in [
+            ("python3", "--require-hashes --only-binary :all:"),
+            ("npm", "ci --ignore-scripts"),
+        ] {
+            let p = bin.join(tool);
+            std::fs::write(
+                &p,
+                format!("#!/bin/sh\ncase \"$*\" in *\"{flags}\"*) echo hash mismatch >&2 ;; esac\nexit 1\n"),
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for language in ["python", "typescript"] {
+            let (cmd, _, install, _) = server_for(language).unwrap();
+            let o = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(install)
+                .env("HOME", d.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            assert!(!o.status.success());
+            assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "hash mismatch");
+            assert!(!d.path().join(".local/bin").join(cmd).exists());
+            let left = std::fs::read_dir(d.path().join(".local/share/cua-lsp")).unwrap();
+            assert_eq!(left.count(), 0);
+        }
     }
 
     proptest! {

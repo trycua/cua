@@ -1,0 +1,8 @@
+{
+  "name": "cua-typescript-lsp",
+  "private": true,
+  "dependencies": {
+    "typescript": "6.0.3",
+    "typescript-language-server": "5.3.0"
+  }
+}

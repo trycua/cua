@@ -129,14 +129,13 @@ pub fn python_script(v: &str) -> String {
             [] => "3".into(),
         }
     };
+    let install_uv = cua_image::pinned::install_uv("");
     format!(
         r#"set -e
 V='{v}'
 if [ -x /usr/local/bin/python ] && /usr/local/bin/python -c "import sys; v='{minor}'.split('.'); sys.exit(0 if all(a == str(b) for a, b in zip(v, sys.version_info[:len(v)])) else 1)" 2>/dev/null; then exit 0; fi
 export UV_PYTHON_INSTALL_DIR=/opt/uv-python
-if ! command -v uv >/dev/null 2>&1; then
-  curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
-fi
+{install_uv}
 uv python install "$V"
 P="$(uv python find "$V")"
 B="$(dirname "$P")"

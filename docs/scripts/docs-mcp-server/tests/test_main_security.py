@@ -1,6 +1,7 @@
 """Security unit tests for docs/scripts/docs-mcp-server/main.py."""
 
 import asyncio
+import base64
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import importlib.util
@@ -376,10 +377,15 @@ def test_open_readonly_sqlite_encodes_uri_special_chars(server_env):
         "PRAGMA table_info(pages)",
         "PRAGMA query_only = OFF",
         "PRAGMA user_version = 1",
+        "PRAGMA hard_heap_limit = 0",
+        "PRAGMA hard_heap_limit = 1",
+        "PRAGMA soft_heap_limit = 1",
         "PRAGMA data_version",
         "PRAGMA main.data_version",
         "PRAGMA main.data_version = 1",
         "SELECT * FROM pragma_database_list",
+        "SELECT * FROM pragma_hard_heap_limit",
+        "SELECT * FROM pragma_soft_heap_limit",
         "SELECT COUNT(*) FROM pragma_database_list",
         "SELECT * FROM pragma_table_info('pages')",
         "SELECT * FROM pragma_data_version('main')",
@@ -458,6 +464,7 @@ def test_raw_readonly_connection_blocks_attach_pragma_and_writes(server_env):
         "last_insert_rowid()",
         "changes()",
         "random()",
+        "unhex('deadbeef')",
     ],
 )
 def test_authorizer_blocks_non_allowlisted_functions(server_env, expr):
@@ -503,6 +510,94 @@ def test_recursive_cte_timeout_and_step_limits(server_env):
     long_pattern = "a%" * (main.SQLITE_MAX_LIKE_PATTERN_LENGTH + 1)
     with pytest.raises(sqlite3.OperationalError, match="LIKE or GLOB pattern too complex"):
         main.query_docs_db(f"SELECT url FROM pages WHERE content LIKE '{long_pattern}'")
+
+
+def test_sqlite_heap_limit_blocks_ephemeral_distinct_and_order_by(server_env):
+    main = server_env.main
+    assert main.SQLITE_HARD_HEAP_LIMIT_BYTES == 67_108_864
+    assert main.SQLITE_SOFT_HEAP_LIMIT_BYTES == 33_554_432
+
+    with closing(main.open_readonly_sqlite(server_env.docs_db)):
+        pass
+
+    with closing(sqlite3.connect(":memory:")) as probe:
+        hard_limit = probe.execute("PRAGMA hard_heap_limit").fetchone()[0]
+        soft_limit = probe.execute("PRAGMA soft_heap_limit").fetchone()[0]
+    assert hard_limit == main.SQLITE_HARD_HEAP_LIMIT_BYTES
+    assert soft_limit == main.SQLITE_SOFT_HEAP_LIMIT_BYTES
+
+    cte_prefix = (
+        "WITH RECURSIVE "
+        "s(v) AS (SELECT 'a' UNION ALL SELECT v || v FROM s WHERE length(v) < 524288), "
+        "big(b) AS (SELECT v FROM s WHERE length(v) >= 524288 LIMIT 1), "
+        "r(i, v) AS ("
+        "  SELECT 1, CAST(1 AS TEXT) || b FROM big "
+        "  UNION ALL "
+        "  SELECT i + 1, CAST(i + 1 AS TEXT) || b FROM r, big WHERE i < 200"
+        ") "
+    )
+    for tail in (
+        "SELECT COUNT(*) FROM (SELECT DISTINCT v FROM r)",
+        "SELECT COUNT(*) FROM (SELECT v FROM r ORDER BY v LIMIT 200)",
+        "SELECT COUNT(*) FROM (SELECT v FROM r GROUP BY v)",
+    ):
+        with pytest.raises(ValueError, match="memory budget"):
+            main.query_docs_db(cte_prefix + tail)
+
+    # Normal queries succeed cleanly after hitting the SQLite heap limit.
+    assert main.query_docs_db("SELECT COUNT(*) AS c FROM pages") == [{"c": 2}]
+
+    # OperationalError variants for SQLITE_NOMEM and SQLITE_FULL map to clean ValueErrors.
+    class _FailingCursor:
+        def __init__(self, exc: Exception, fail_on_fetch: bool = False):
+            self._exc = exc
+            self._fail_on_fetch = fail_on_fetch
+            self.description = [("x", None, None, None, None, None, None)]
+
+        def execute(self, _sql: str):
+            if not self._fail_on_fetch:
+                raise self._exc
+
+        def fetchone(self):
+            raise self._exc
+
+        def close(self):
+            pass
+
+    class _FailingConn:
+        def __init__(self, exc: Exception, fail_on_fetch: bool = False):
+            self._exc = exc
+            self._fail_on_fetch = fail_on_fetch
+
+        def set_authorizer(self, _fn):
+            pass
+
+        def set_progress_handler(self, _fn, _interval):
+            pass
+
+        def cursor(self):
+            return _FailingCursor(self._exc, fail_on_fetch=self._fail_on_fetch)
+
+    nomem_exc = sqlite3.OperationalError("out of memory")
+    nomem_exc.sqlite_errorcode = sqlite3.SQLITE_NOMEM
+    ioerr_nomem = sqlite3.OperationalError("disk I/O error")
+    ioerr_nomem.sqlite_errorcode = sqlite3.SQLITE_IOERR_NOMEM
+    full_exc = sqlite3.OperationalError("database or disk is full")
+    full_exc.sqlite_errorcode = sqlite3.SQLITE_FULL
+
+    for exc, fail_on_fetch, pattern in (
+        (nomem_exc, False, "memory budget"),
+        (ioerr_nomem, False, "memory budget"),
+        (sqlite3.OperationalError("out of memory"), True, "memory budget"),
+        (MemoryError(), True, "memory budget"),
+        (full_exc, False, "temporary storage budget"),
+        (sqlite3.OperationalError("database or disk is full"), True, "temporary storage budget"),
+    ):
+        with pytest.raises(ValueError, match=pattern):
+            main.execute_readonly_sql(
+                _FailingConn(exc, fail_on_fetch=fail_on_fetch),
+                "SELECT 1",
+            )
 
 
 def test_concurrent_timeout_does_not_interrupt_other_queries(server_env, monkeypatch):
@@ -588,10 +683,33 @@ def test_sql_length_row_and_response_byte_limits(server_env, monkeypatch):
                 max_response_bytes=25,
             )
 
-    # BLOB values serialize cleanly during byte sizing
+    # BLOB values normalize to base64 strings matching byte sizing
+    expected_b64 = base64.b64encode(b"\xde\xad\xbe\xef").decode("ascii")
+    expected_blob_payload = [{"b": expected_b64}]
+    expected_blob_bytes = len(
+        json.dumps(expected_blob_payload, separators=(",", ":")).encode("utf-8")
+    )
     with closing(main.open_readonly_sqlite(server_env.docs_db)) as conn:
-        blob_rows = main.execute_readonly_sql(conn, "SELECT X'deadbeef' AS b")
-        assert blob_rows == [{"b": b"\xde\xad\xbe\xef"}]
+        blob_rows = main.execute_readonly_sql(
+            conn, "SELECT X'deadbeef' AS b", max_response_bytes=expected_blob_bytes
+        )
+        assert blob_rows == expected_blob_payload
+        assert json.dumps(blob_rows, separators=(",", ":")).encode("utf-8")
+        with pytest.raises(ValueError, match="maximum of"):
+            main.execute_readonly_sql(
+                conn, "SELECT X'deadbeef' AS b", max_response_bytes=expected_blob_bytes - 1
+            )
+
+    row_dict, row_bytes = main._build_bounded_row(
+        ["ba", "mv"],
+        [bytearray(b"\xde\xad\xbe\xef"), memoryview(b"\x01\x02\x03\x04").cast("H")],
+        1024,
+    )
+    assert row_dict == {
+        "ba": expected_b64,
+        "mv": base64.b64encode(b"\x01\x02\x03\x04").decode("ascii"),
+    }
+    assert row_bytes == len(json.dumps(row_dict, separators=(",", ":")).encode("utf-8"))
 
     # Invalid budget arguments fail closed
     with closing(main.open_readonly_sqlite(server_env.docs_db)) as conn:
@@ -633,6 +751,36 @@ def test_path_traversal_and_symlink_guards(server_env, monkeypatch):
         SimpleNamespace(
             root=server_env.docs_root,
             get=lambda: (None, None, {"build_id": escape_id}),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="unavailable"):
+        main.query_docs_db("SELECT 1")
+
+    # Symlinked docs.sqlite pointing to a different generation's docs.sqlite
+    cross_gen_id = "c" * 32
+    cross_gen_dir = server_env.docs_root / "generations" / cross_gen_id
+    cross_gen_dir.mkdir(parents=True)
+    (cross_gen_dir / "docs.sqlite").symlink_to(server_env.docs_db)
+    monkeypatch.setattr(
+        main,
+        "docs_reader",
+        SimpleNamespace(
+            root=server_env.docs_root,
+            get=lambda: (None, None, {"build_id": cross_gen_id}),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="unavailable"):
+        main.query_docs_db("SELECT 1")
+
+    # Symlinked generation directory pointing to a different generation
+    symlink_gen_id = "d" * 32
+    (server_env.docs_root / "generations" / symlink_gen_id).symlink_to(server_env.docs_db.parent)
+    monkeypatch.setattr(
+        main,
+        "docs_reader",
+        SimpleNamespace(
+            root=server_env.docs_root,
+            get=lambda: (None, None, {"build_id": symlink_gen_id}),
         ),
     )
     with pytest.raises(RuntimeError, match="unavailable"):
@@ -689,6 +837,47 @@ def test_vector_query_validation_and_injection_fixes(server_env, monkeypatch):
         with pytest.raises(ValueError):
             main.query_docs_vectors(bad_query)
 
+    for good_where in (
+        "category = 'guides'",
+        "CATEGORY = 'guides'",
+        "category != 'guides'",
+        "category <> 'guides'",
+        "chunk_index >= 0 AND chunk_index < 10",
+        "chunk_index = -1 OR chunk_index = +2",
+        "_distance <= 0.25 AND _distance > 1.5e-2",
+        "category IN ('guides', 'tutorials')",
+        "category NOT IN ('guides', 'tutorials')",
+        "category IN('guides','tutorials')",
+        "chunk_index IN (-1, 0, 1)",
+        "title LIKE '%agent%'",
+        "title NOT LIKE '%agent%'",
+        "title ILIKE '%Agent%'",
+        "title NOT ILIKE '%Agent%'",
+        "category IS NULL",
+        "category IS NOT NULL",
+        "category IS NOT TRUE",
+        "chunk_index BETWEEN 0 AND 10",
+        "chunk_index NOT BETWEEN -5 AND 5",
+        "chunk_index BETWEEN 1 AND 5 AND category = 'guides'",
+        "NOT (category = 'guides' OR category = 'tutorials')",
+        "NOT(category = 'guides')",
+        "NOT category = 'guides'",
+        "NOT (NOT category = 'guides')",
+        "TRUE",
+        "NOT FALSE",
+        "category = 'guides' AND TRUE",
+        "((category = 'guides') AND (chunk_index < 5)) OR (title IS NOT NULL)",
+        "category = '-- not comment /* not comment */ ; $$'",
+        "(" * 16 + "category = 'a'" + ")" * 16,
+        "(" * 15 + "category IN ('a', 'b')" + ")" * 15,
+    ):
+        assert main.validate_vector_where(good_where, main.DOCS_VECTOR_COLUMNS) == good_where
+        main.query_docs_vectors("agent", where=good_where)
+
+    assert main.validate_vector_where(None, main.DOCS_VECTOR_COLUMNS) is None
+    assert main.validate_vector_where("", main.DOCS_VECTOR_COLUMNS) is None
+    assert main.validate_vector_where("   ", main.DOCS_VECTOR_COLUMNS) is None
+
     for bad_where in (
         "1=1) OR (1=1",
         "(category = 'a'",
@@ -699,6 +888,60 @@ def test_vector_query_validation_and_injection_fixes(server_env, monkeypatch):
         "category = 'a'; DROP TABLE docs",
         "a\x00b",
         "a" * (main.MAX_VECTOR_WHERE_LENGTH + 1),
+        "repeat('a', 1000000000) = text",
+        "REPEAT('a', 1000000000) = text",
+        "repeat ('a', 1000000000) = text",
+        "lpad(text, 1000000000, 'a') = text",
+        "category = repeat('a', 10)",
+        "category IN (repeat('a', 10))",
+        "text('a') = 'a'",
+        "text ('a') = 'a'",
+        "like('%a%')",
+        "is(null)",
+        "between(1)",
+        "unknown_col = 'a'",
+        "vector = 'a'",
+        "component = 'agent'",
+        "category = E'foo\\nbar'",
+        "category = e'foo'",
+        "category = X'41'",
+        "category = B'10'",
+        "category = R'raw'",
+        "category = U&'foo'",
+        "category = $$foo$$",
+        "category = $tag$foo$tag$",
+        "category = 'a' || 'b'",
+        'category = "guides"',
+        "chunk_index::TEXT = '1'",
+        "chunk_index + 1 = 2",
+        "chunk_index = 1 - 2",
+        "chunk_index = - -1",
+        "category = -'a'",
+        "category",
+        "'guides'",
+        "NULL",
+        "()",
+        "category IN ()",
+        "category IN ('a',)",
+        "category IN ('a' 'b')",
+        "category IN (SELECT 'a')",
+        "category IS 'a'",
+        "category LIKE 123",
+        "category NOT = 'a'",
+        "NOT NOT category = 'a'",
+        "chunk_index BETWEEN 1 OR 10",
+        "chunk_index BETWEEN (1) AND (10)",
+        "category = 'a' = 'b'",
+        "category = 'a' AND",
+        "AND category = 'a'",
+        "category = 'a' 'b'",
+        "chunk_index = 1.2.3",
+        "chunk_index = 0x10",
+        "chunk_index = 1e",
+        "docs.category = 'a'",
+        "category\u00a0=\u00a0'a'",
+        "(" * 17 + "category = 'a'" + ")" * 17,
+        "(" * 16 + "category IN ('a', 'b')" + ")" * 16,
     ):
         with pytest.raises(ValueError):
             main.query_docs_vectors("agent", where=bad_where)
@@ -730,6 +973,18 @@ def test_vector_query_validation_and_injection_fixes(server_env, monkeypatch):
         "(component = 'agent'' OR ''1''=''1') AND (version = '1' OR version = '2')"
     ]
 
+    main.query_code_vectors(
+        "screenshot",
+        where="component = 'agent' AND language IN ('python', 'typescript') AND file_path LIKE '%.py'",
+    )
+    for bad_code_where in (
+        "category = 'guides'",
+        "repeat('a', 1000000000) = text",
+        "lpad(file_path, 1000, 'x') = file_path",
+    ):
+        with pytest.raises(ValueError):
+            main.query_code_vectors("screenshot", where=bad_code_where)
+
     with pytest.raises(ValueError):
         main.query_code_vectors("screenshot", component="a" * (main.MAX_COMPONENT_LENGTH + 1))
 
@@ -757,6 +1012,11 @@ def test_parse_cors_origins_validation(server_env):
         "javascript:alert(1)",
         "file:///etc/passwd",
         "https://cua.ai/docs",
+        "https://cua.ai?",
+        "https://cua.ai#",
+        "https://cua.ai/?",
+        "https://cua.ai/#",
+        "https://cua.ai?#",
         "https://cua.ai?x=1",
         "https://cua.ai#frag",
         "https://user:pass@cua.ai",

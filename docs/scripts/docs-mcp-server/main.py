@@ -54,6 +54,8 @@ SQLITE_MAX_VM_STEPS = 50_000_000
 SQLITE_CONNECT_TIMEOUT_SECONDS = 1.0
 SQLITE_CACHE_SIZE_KIB = 16_384
 SQLITE_TEMP_MAX_PAGE_COUNT = 4_096
+SQLITE_HARD_HEAP_LIMIT_BYTES = 64 * 1024 * 1024
+SQLITE_SOFT_HEAP_LIMIT_BYTES = 32 * 1024 * 1024
 SQLITE_MAX_COLUMNS = 32
 SQLITE_MAX_EXPR_DEPTH = 100
 SQLITE_MAX_COMPOUND_SELECT = 20
@@ -66,6 +68,7 @@ SQLITE_MAX_VDBE_OPS = 25_000
 MAX_VECTOR_LIMIT = 100
 MAX_VECTOR_QUERY_LENGTH = 8_192
 MAX_VECTOR_WHERE_LENGTH = 2_048
+MAX_VECTOR_WHERE_PAREN_DEPTH = 16
 MAX_COMPONENT_LENGTH = 256
 DOCS_VECTOR_COLUMNS = frozenset(
     {"text", "url", "title", "category", "build_id", "chunk_index", "_distance"}
@@ -88,6 +91,28 @@ CORS_EXPOSE_HEADERS = ("Mcp-Session-Id", "Mcp-Protocol-Version")
 _BUILD_ID_RE = re.compile(r"[a-f0-9]{32}")
 _SQL_FIRST_KEYWORD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)\b")
 _ALLOWED_SQL_KEYWORDS = frozenset({"SELECT", "WITH"})
+_VECTOR_WHERE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_VECTOR_WHERE_NUMBER_RE = re.compile(r"(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
+_VECTOR_WHERE_KEYWORDS = frozenset(
+    {
+        "AND",
+        "OR",
+        "NOT",
+        "IN",
+        "IS",
+        "LIKE",
+        "ILIKE",
+        "BETWEEN",
+        "TRUE",
+        "FALSE",
+        "NULL",
+    }
+)
+_VECTOR_WHERE_LPAREN_KEYWORDS = frozenset({"AND", "OR", "NOT", "IN"})
+_VECTOR_WHERE_TWO_CHAR_OPS = frozenset({"!=", "<>", "<=", ">="})
+_VECTOR_WHERE_ONE_CHAR_OPS = frozenset({"=", "<", ">"})
+_VECTOR_WHERE_IS_LITERALS = frozenset({"NULL", "TRUE", "FALSE"})
+_VECTOR_WHERE_BOOL_LITERALS = frozenset({"TRUE", "FALSE"})
 
 # Allowlist of deterministic/read-only SQLite functions needed for docs and code queries.
 # Excludes extension loaders, filesystem helpers, blob/padding allocators (zeroblob,
@@ -122,7 +147,6 @@ ALLOWED_SQLITE_FUNCTIONS = frozenset(
         "substring",
         "trim",
         "typeof",
-        "unhex",
         "unicode",
         "upper",
         # Math functions
@@ -229,7 +253,13 @@ def _normalize_origin(raw_origin: str) -> str:
         raise ValueError(f"CORS origin must use http or https: {origin!r}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError(f"CORS origin must not include credentials: {origin!r}")
-    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+    if (
+        parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or "?" in origin
+        or "#" in origin
+    ):
         raise ValueError(f"CORS origin must not include a path, query, or fragment: {origin!r}")
     hostname = parsed.hostname
     if not hostname:
@@ -390,6 +420,17 @@ def open_readonly_sqlite(db_path: Path | str) -> sqlite3.Connection:
         conn.execute("PRAGMA temp_store = MEMORY")
         conn.execute(f"PRAGMA cache_size = -{SQLITE_CACHE_SIZE_KIB}")
         conn.execute(f"PRAGMA temp.max_page_count = {SQLITE_TEMP_MAX_PAGE_COUNT}")
+        # SQLite heap limits are process-wide and hard_heap_limit cannot be raised once set.
+        hard_limit = conn.execute(
+            f"PRAGMA hard_heap_limit = {SQLITE_HARD_HEAP_LIMIT_BYTES}"
+        ).fetchone()
+        if hard_limit is None or hard_limit[0] <= 0 or hard_limit[0] > SQLITE_HARD_HEAP_LIMIT_BYTES:
+            raise RuntimeError("SQLite did not enforce hard_heap_limit.")
+        soft_limit = conn.execute(
+            f"PRAGMA soft_heap_limit = {SQLITE_SOFT_HEAP_LIMIT_BYTES}"
+        ).fetchone()
+        if soft_limit is None or soft_limit[0] <= 0 or soft_limit[0] > SQLITE_SOFT_HEAP_LIMIT_BYTES:
+            raise RuntimeError("SQLite did not enforce soft_heap_limit.")
 
         conn.setconfig(sqlite3.SQLITE_DBCONFIG_DEFENSIVE, True)
         conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION, False)
@@ -420,6 +461,12 @@ def open_readonly_sqlite(db_path: Path | str) -> sqlite3.Connection:
         raise
 
 
+def _normalize_cell_value(value: object) -> object:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return base64.b64encode(bytes(value)).decode("ascii")
+    return value
+
+
 def _json_size_fallback(value: object) -> str:
     if isinstance(value, (bytes, bytearray, memoryview)):
         return base64.b64encode(bytes(value)).decode("ascii")
@@ -436,7 +483,8 @@ def _estimate_value_bytes(value: object) -> int:
     if isinstance(value, str):
         return len(value.encode("utf-8")) + 2
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return ((len(value) + 2) // 3) * 4 + 2
+        nbytes = value.nbytes if isinstance(value, memoryview) else len(value)
+        return ((nbytes + 2) // 3) * 4 + 2
     return len(str(value).encode("utf-8")) + 2
 
 
@@ -448,7 +496,7 @@ def _build_bounded_row(columns: list[str], values, remaining_budget: int) -> tup
         raw_size += _estimate_value_bytes(value)
         if raw_size > remaining_budget:
             raise _ResponseTooLargeError
-    row_dict = dict(zip(columns, values))
+    row_dict = {column: _normalize_cell_value(value) for column, value in zip(columns, values)}
     encoded = json.dumps(
         row_dict,
         ensure_ascii=False,
@@ -458,6 +506,22 @@ def _build_bounded_row(columns: list[str], values, remaining_budget: int) -> tup
     if len(encoded) > remaining_budget:
         raise _ResponseTooLargeError
     return row_dict, len(encoded)
+
+
+def _is_sqlite_memory_error(exc: sqlite3.Error) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None and (
+        code == sqlite3.SQLITE_IOERR_NOMEM or (code & 0xFF) == sqlite3.SQLITE_NOMEM
+    ):
+        return True
+    return "out of memory" in str(exc).lower()
+
+
+def _is_sqlite_full_error(exc: sqlite3.Error) -> bool:
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None and (code & 0xFF) == sqlite3.SQLITE_FULL:
+        return True
+    return "database or disk is full" in str(exc).lower()
 
 
 def execute_readonly_sql(
@@ -509,8 +573,14 @@ def execute_readonly_sql(
     conn.set_authorizer(_sqlite_authorizer)
     conn.set_progress_handler(_progress_handler, effective_interval)
     cursor = conn.cursor()
+    memory_error_msg = (
+        f"SQL query exceeded maximum memory budget of {SQLITE_HARD_HEAP_LIMIT_BYTES} bytes."
+    )
     try:
-        cursor.execute(validated_sql)
+        try:
+            cursor.execute(validated_sql)
+        except MemoryError:
+            raise ValueError(memory_error_msg) from None
         if cursor.description is None:
             return []
         columns = [desc[0] for desc in cursor.description]
@@ -519,7 +589,10 @@ def execute_readonly_sql(
         while True:
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"SQL query exceeded timeout of {timeout}s.")
-            row = cursor.fetchone()
+            try:
+                row = cursor.fetchone()
+            except MemoryError:
+                raise ValueError(memory_error_msg) from None
             if row is None:
                 break
             if len(rows) >= row_limit:
@@ -539,13 +612,17 @@ def execute_readonly_sql(
             total_bytes += separator + row_bytes
             rows.append(row_dict)
         return rows
-    except sqlite3.OperationalError:
+    except sqlite3.OperationalError as exc:
         if abort_reason == "timeout":
             raise TimeoutError(f"SQL query exceeded timeout of {timeout}s.") from None
         if abort_reason == "steps":
             raise ValueError(
                 f"SQL query exceeded maximum execution budget of {vm_step_limit} steps."
             ) from None
+        if _is_sqlite_memory_error(exc):
+            raise ValueError(memory_error_msg) from None
+        if _is_sqlite_full_error(exc):
+            raise ValueError("SQL query exceeded maximum temporary storage budget.") from None
         raise
     finally:
         cursor.close()
@@ -565,8 +642,229 @@ def validate_vector_query(query: str) -> str:
     return query
 
 
-def validate_vector_where(where: Optional[str]) -> Optional[str]:
-    """Validate a LanceDB filter string for length, balanced syntax, and disallowed tokens."""
+def _tokenize_vector_where(text: str, allowed_columns: frozenset[str]) -> list[tuple[str, str]]:
+    """Tokenize a LanceDB filter using a strict allowlist of SQL predicate tokens."""
+    tokens: list[tuple[str, str]] = []
+    depth = 0
+    index = 0
+    length = len(text)
+    while index < length:
+        ch = text[index]
+        if ch in " \t\r\n":
+            index += 1
+            continue
+        if text.startswith(("--", "/*", "*/"), index):
+            raise ValueError("Filter must not contain SQL comments.")
+        if ch == ";":
+            raise ValueError("Filter must not contain semicolons.")
+        if ch == "'":
+            index += 1
+            start = index
+            closed = False
+            while index < length:
+                if text[index] == "'":
+                    if index + 1 < length and text[index + 1] == "'":
+                        index += 2
+                        continue
+                    closed = True
+                    index += 1
+                    break
+                index += 1
+            if not closed:
+                raise ValueError("Filter contains an unterminated quoted string.")
+            tokens.append(("STRING", text[start : index - 1]))
+            continue
+        two_char = text[index : index + 2]
+        if two_char in _VECTOR_WHERE_TWO_CHAR_OPS:
+            tokens.append(("OP", two_char))
+            index += 2
+            continue
+        if ch in _VECTOR_WHERE_ONE_CHAR_OPS:
+            tokens.append(("OP", ch))
+            index += 1
+            continue
+        if ch in ("+", "-"):
+            tokens.append(("SIGN", ch))
+            index += 1
+            continue
+        if ch == "(":
+            depth += 1
+            if depth > MAX_VECTOR_WHERE_PAREN_DEPTH:
+                raise ValueError(
+                    "Filter exceeds maximum parenthesis nesting depth of "
+                    f"{MAX_VECTOR_WHERE_PAREN_DEPTH}."
+                )
+            tokens.append(("LPAREN", ch))
+            index += 1
+            continue
+        if ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Filter contains unbalanced parentheses.")
+            tokens.append(("RPAREN", ch))
+            index += 1
+            continue
+        if ch == ",":
+            tokens.append(("COMMA", ch))
+            index += 1
+            continue
+        num_match = _VECTOR_WHERE_NUMBER_RE.match(text, index)
+        if num_match is not None:
+            index = num_match.end()
+            if index < length and (text[index].isalnum() or text[index] in ("_", ".", "'")):
+                raise ValueError("Filter contains an invalid numeric literal.")
+            tokens.append(("NUMBER", num_match.group(0)))
+            continue
+        ident_match = _VECTOR_WHERE_IDENT_RE.match(text, index)
+        if ident_match is not None:
+            word = ident_match.group(0)
+            index = ident_match.end()
+            if index < length and text[index] == "'":
+                raise ValueError("Prefixed string literals are not allowed in filter.")
+            upper = word.upper()
+            if upper in _VECTOR_WHERE_KEYWORDS:
+                tokens.append(("KW", upper))
+            elif word.lower() in allowed_columns:
+                tokens.append(("IDENT", word))
+            else:
+                lookahead = index
+                while lookahead < length and text[lookahead] in " \t\r\n":
+                    lookahead += 1
+                if lookahead < length and text[lookahead] == "(":
+                    raise ValueError("Function calls are not allowed in filter.")
+                raise ValueError(f"Unsupported column or keyword in filter: {word!r}.")
+            continue
+        raise ValueError(f"Unsupported character in filter: {ch!r}.")
+    if depth != 0:
+        raise ValueError("Filter contains unbalanced parentheses.")
+    for pos in range(len(tokens) - 1):
+        kind, value = tokens[pos]
+        if tokens[pos + 1][0] == "LPAREN" and (
+            kind == "IDENT" or (kind == "KW" and value not in _VECTOR_WHERE_LPAREN_KEYWORDS)
+        ):
+            raise ValueError("Function calls are not allowed in filter.")
+    return tokens
+
+
+class _VectorWhereParser:
+    """Recursive-descent parser for allowlisted LanceDB boolean filter predicates."""
+
+    def __init__(self, tokens: list[tuple[str, str]]) -> None:
+        self._tokens = tokens
+        self._pos = 0
+
+    def _peek(self) -> Optional[tuple[str, str]]:
+        if self._pos < len(self._tokens):
+            return self._tokens[self._pos]
+        return None
+
+    def _advance(self) -> tuple[str, str]:
+        tok = self._peek()
+        if tok is None:
+            raise ValueError("Unexpected end of filter expression.")
+        self._pos += 1
+        return tok
+
+    def _match_kw(self, *keywords: str) -> Optional[str]:
+        tok = self._peek()
+        if tok is not None and tok[0] == "KW" and tok[1] in keywords:
+            self._pos += 1
+            return tok[1]
+        return None
+
+    def parse(self) -> None:
+        self._parse_or()
+        trailing = self._peek()
+        if trailing is not None:
+            raise ValueError(f"Unexpected token in filter: {trailing[1]!r}.")
+
+    def _parse_or(self) -> None:
+        self._parse_and()
+        while self._match_kw("OR") is not None:
+            self._parse_and()
+
+    def _parse_and(self) -> None:
+        self._parse_not()
+        while self._match_kw("AND") is not None:
+            self._parse_not()
+
+    def _parse_not(self) -> None:
+        self._match_kw("NOT")
+        self._parse_primary()
+
+    def _parse_primary(self) -> None:
+        tok = self._peek()
+        if tok is None:
+            raise ValueError("Unexpected end of filter expression.")
+        if tok[0] == "LPAREN":
+            self._advance()
+            self._parse_or()
+            closing_tok = self._advance()
+            if closing_tok[0] != "RPAREN":
+                raise ValueError(f"Unexpected token in filter: {closing_tok[1]!r}.")
+            return
+        is_bool_literal = self._parse_value()
+        next_tok = self._peek()
+        if next_tok is not None and next_tok[0] == "OP":
+            self._advance()
+            self._parse_value()
+            return
+        if self._match_kw("IS") is not None:
+            self._match_kw("NOT")
+            if self._match_kw(*_VECTOR_WHERE_IS_LITERALS) is None:
+                raise ValueError("IS must be followed by NULL, TRUE, or FALSE in filter.")
+            return
+        negated = self._match_kw("NOT") is not None
+        if self._match_kw("IN") is not None:
+            open_tok = self._advance()
+            if open_tok[0] != "LPAREN":
+                raise ValueError("IN must be followed by a parenthesized list in filter.")
+            self._parse_value()
+            while True:
+                sep = self._advance()
+                if sep[0] == "RPAREN":
+                    break
+                if sep[0] != "COMMA":
+                    raise ValueError("Expected ',' or ')' in IN list.")
+                self._parse_value()
+            return
+        if self._match_kw("LIKE", "ILIKE") is not None:
+            pattern = self._advance()
+            if pattern[0] != "STRING":
+                raise ValueError("LIKE and ILIKE require a string literal pattern in filter.")
+            return
+        if self._match_kw("BETWEEN") is not None:
+            self._parse_value()
+            if self._match_kw("AND") is None:
+                raise ValueError("BETWEEN must include AND in filter.")
+            self._parse_value()
+            return
+        if negated:
+            raise ValueError("NOT must be followed by IN, LIKE, ILIKE, or BETWEEN in filter.")
+        if is_bool_literal:
+            return
+        raise ValueError("Expected comparison or predicate operator in filter.")
+
+    def _parse_value(self) -> bool:
+        """Parse an allowlisted column or literal. Return True if it is TRUE or FALSE."""
+        kind, value = self._advance()
+        if kind in ("IDENT", "STRING", "NUMBER"):
+            return False
+        if kind == "SIGN":
+            num_tok = self._advance()
+            if num_tok[0] != "NUMBER":
+                raise ValueError("Unary sign must precede a numeric literal in filter.")
+            return False
+        if kind == "KW":
+            if value in _VECTOR_WHERE_BOOL_LITERALS:
+                return True
+            if value == "NULL":
+                return False
+        raise ValueError(f"Expected column or literal in filter, got {value!r}.")
+
+
+def validate_vector_where(where: Optional[str], allowed_columns: frozenset[str]) -> Optional[str]:
+    """Validate a LanceDB filter string against an allowlisted SQL predicate grammar."""
     if where is None:
         return None
     if not isinstance(where, str):
@@ -578,40 +876,9 @@ def validate_vector_where(where: Optional[str]) -> Optional[str]:
     stripped = where.strip()
     if not stripped:
         return None
-
-    depth = 0
-    quote: Optional[str] = None
-    index = 0
-    length = len(stripped)
-    while index < length:
-        ch = stripped[index]
-        if quote is not None:
-            if ch == quote:
-                if index + 1 < length and stripped[index + 1] == quote:
-                    index += 2
-                    continue
-                quote = None
-            index += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            index += 1
-            continue
-        if stripped.startswith(("--", "/*", "*/"), index):
-            raise ValueError("Filter must not contain SQL comments.")
-        if ch == ";":
-            raise ValueError("Filter must not contain semicolons.")
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth < 0:
-                raise ValueError("Filter contains unbalanced parentheses.")
-        index += 1
-    if quote is not None:
-        raise ValueError("Filter contains an unterminated quoted string.")
-    if depth != 0:
-        raise ValueError("Filter contains unbalanced parentheses.")
+    normalized_columns = frozenset(col.lower() for col in allowed_columns)
+    tokens = _tokenize_vector_where(stripped, normalized_columns)
+    _VectorWhereParser(tokens).parse()
     return stripped
 
 
@@ -844,8 +1111,18 @@ def _get_docs_sqlite_path() -> Path:
     if not isinstance(build_id, str) or not _BUILD_ID_RE.fullmatch(build_id):
         raise RuntimeError("Invalid active docs generation build id.")
     generations_root = (docs_reader.root / "generations").resolve()
-    db_path = (generations_root / build_id / "docs.sqlite").resolve()
-    if not db_path.is_relative_to(generations_root) or not db_path.is_file():
+    expected_generation_dir = generations_root / build_id
+    generation_dir = expected_generation_dir.resolve()
+    if generation_dir != expected_generation_dir or not generation_dir.is_relative_to(
+        generations_root
+    ):
+        raise RuntimeError("Active docs SQLite database is unavailable.")
+    db_path = (generation_dir / "docs.sqlite").resolve()
+    if (
+        not db_path.is_relative_to(generations_root)
+        or not db_path.is_relative_to(generation_dir)
+        or not db_path.is_file()
+    ):
         raise RuntimeError("Active docs SQLite database is unavailable.")
     return db_path
 
@@ -981,7 +1258,7 @@ def query_docs_vectors(
     status = "success"
     try:
         validated_query = validate_vector_query(query)
-        validated_where = validate_vector_where(where)
+        validated_where = validate_vector_where(where, DOCS_VECTOR_COLUMNS)
         validated_select = validate_vector_select(select, DOCS_VECTOR_COLUMNS)
         if isinstance(limit, bool):
             raise ValueError("limit must be an integer.")
@@ -1099,7 +1376,7 @@ def query_code_vectors(
     status = "success"
     try:
         validated_query = validate_vector_query(query)
-        validated_where = validate_vector_where(where)
+        validated_where = validate_vector_where(where, CODE_VECTOR_COLUMNS)
         validated_select = validate_vector_select(select, CODE_VECTOR_COLUMNS)
         validated_component = validate_component(component)
         if isinstance(limit, bool):

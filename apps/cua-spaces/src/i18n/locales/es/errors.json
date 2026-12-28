@@ -5,5 +5,8 @@
   "errors.spaces.create_failed": "No se pudo crear un Space",
   "errors.spaces.refresh_failed": "No se pudieron actualizar los Spaces. Es posible que las filas cargadas antes estén desactualizadas.",
   "errors.spaces.load_failed": "No se pudieron cargar los Spaces. Intenta actualizar de nuevo.",
-  "errors.settings.sign_in_start_failed": "No se pudo iniciar sesión"
+  "errors.settings.sign_in_start_failed": "No se pudo iniciar sesión",
+  "errors.settings.sign_out_failed": "No se pudo cerrar sesión. Inténtalo de nuevo.",
+  "errors.settings.sign_out_failed_reason": "No se pudo cerrar sesión: {reason}",
+  "errors.settings.sign_in_failed_reason": "No se pudo iniciar sesión: {reason}"
 }

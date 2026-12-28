@@ -502,6 +502,82 @@ describe("MainWindow", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
+  it("a failed sign-out keeps the account, and follows what the shell says", async () => {
+    let identity: string | undefined = "ada@example.com";
+    const status = vi.fn(async () => ({
+      configured: Boolean(identity),
+      authMode: identity ? ("user" as const) : ("none" as const),
+      identity,
+    }));
+    const signOut = vi.fn(async () => {
+      throw "could not sign out: the keychain is locked";
+    });
+    const onSignedIn = vi.fn(async () => () => {});
+    setup({ status, signOut, onSignedIn });
+    fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sign out" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Could not sign out: the keychain is locked");
+    expect(screen.getAllByText("ada@example.com")).toHaveLength(2);
+    expect(screen.queryByText("Not signed in")).toBeNull();
+
+    // The window rendered several times; each listener subscribed once
+    // (the Spaces sync, the window, Settings).
+    expect(onSignedIn).toHaveBeenCalledTimes(3);
+
+    // The session went away meanwhile (the CLI signed out): both places say so.
+    identity = undefined;
+    fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+    expect(await screen.findByText("Not signed in")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sign in to Cua" })).toBeInTheDocument();
+  });
+
+  it("an account read from before the sign-out does not bring the user back", async () => {
+    const reads: Array<(identity?: string) => void> = [];
+    let signedOut: () => void = () => {};
+    setup({
+      status: () =>
+        new Promise((resolve) =>
+          reads.push((identity) => resolve({ configured: Boolean(identity), authMode: "user", identity })),
+        ),
+      onSignedOut: async (handler) => {
+        signedOut = handler;
+        return () => {};
+      },
+    });
+    await screen.findByText("Not signed in");
+    await act(async () => signedOut());
+    expect(reads).toHaveLength(2);
+    await act(async () => reads[1]!());
+    await act(async () => reads[0]!("ada@example.com"));
+    expect(screen.getByText("Not signed in")).toBeInTheDocument();
+  });
+
+  it("the sidebar's sign-in says why it failed, also after the browser opened", async () => {
+    const failed: Array<(reason: string) => void> = [];
+    const beginSignIn = vi.fn(async () => ({ verificationUri: "https://auth.cua.ai" }));
+    setup({
+      status: async () => ({ configured: false, authMode: "none" }),
+      beginSignIn: beginSignIn as never,
+      onSignInFailed: async (handler) => {
+        failed.push(handler);
+        return () => {};
+      },
+    });
+    const fail = (reason: string) => act(async () => failed.forEach((handler) => handler(reason)));
+    const signIn = await screen.findByRole("button", { name: "Sign in" });
+    // An attempt this button did not start is not reported here.
+    await fail("someone else's");
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    await act(async () => fireEvent.click(signIn));
+    await fail("access denied");
+    expect(screen.getByRole("alert")).toHaveTextContent("Sign-in failed: access denied");
+
+    beginSignIn.mockRejectedValueOnce("no network");
+    await act(async () => fireEvent.click(signIn));
+    expect(screen.getByRole("alert")).toHaveTextContent("Sign-in failed: no network");
+  });
+
   it("a failed delete says why", async () => {
     const deleteSpace = vi.fn(async () => {
       throw new Error("the disk is busy");

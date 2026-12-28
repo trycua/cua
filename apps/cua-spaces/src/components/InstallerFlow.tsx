@@ -769,6 +769,9 @@ function SignInStep({
   const [error, setError] = useState<string | null>(null);
   const [waiting, setWaiting] = useState(false);
   const [signedIn, setSignedIn] = useState(false);
+  // The attempt whose answer still counts: an event can settle it before
+  // `beginSignIn` itself has answered.
+  const attempt = useRef(0);
   const done = Boolean(identity) || signedIn;
 
   useEffect(() => {
@@ -778,14 +781,18 @@ function SignInStep({
     let cancelled = false;
     void auth
       .onSignedIn((who) => {
+        attempt.current += 1;
         onSignedIn(who);
+        setError(null);
         setSignedIn(true);
         setWaiting(false);
       })
       .then((off) => (cancelled ? off() : (offOk = off)));
     void auth
       .onSignInFailed((reason) => {
+        attempt.current += 1;
         setError(reason);
+        setCode(null);
         setWaiting(false);
       })
       .then((off) => (cancelled ? off() : (offFail = off)));
@@ -798,12 +805,17 @@ function SignInStep({
 
   const begin = () => {
     if (!auth || waiting) return;
+    const mine = ++attempt.current;
     setError(null);
+    setCode(null);
     setWaiting(true);
     auth
       .beginSignIn()
-      .then(setCode)
+      .then((start) => {
+        if (mine === attempt.current) setCode(start);
+      })
       .catch((err: unknown) => {
+        if (mine !== attempt.current) return;
         setError(message(err));
         setWaiting(false);
       });

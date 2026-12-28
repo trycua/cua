@@ -78,6 +78,8 @@ export interface SpacesSync {
   rosterError: string | null;
   /** Signed-in user identity (email/subject), when a user session is active. */
   identity?: string;
+  /** Asks the shell again who is signed in. */
+  refreshAccount: () => Promise<void>;
   /** Re-read the registry and sync the reducer now. */
   refresh: () => Promise<void>;
   /** Where new Spaces go when a create names no location. */
@@ -297,11 +299,14 @@ export function useSpacesSync(
     };
   }, [bridge]);
 
+  // Only the latest read counts: one started before a sign-out may answer after it.
+  const statusRead = useRef(0);
   const applyStatus = useCallback(() => {
+    const read = ++statusRead.current;
     return bridge
       .status()
       .then((status) => {
-        setIdentity(status.identity);
+        if (read === statusRead.current) setIdentity(status.identity);
       })
       .catch(() => {});
   }, [bridge]);
@@ -479,6 +484,7 @@ export function useSpacesSync(
     live,
     rosterError,
     identity,
+    refreshAccount: applyStatus,
     refresh,
     defaultLocation,
     refreshDefaultLocation,

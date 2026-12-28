@@ -9,16 +9,29 @@ use super::*;
 /// window (`kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements`).
 ///
 /// Shared across strictly contiguous pre-action checks inside a single tool
-/// invocation so each check avoids repeating `CGWindowListCopyWindowInfo`.
-/// Never stored across calls or reused after any sleep, activation, or input
-/// dispatch.
+/// invocation (or seeded across a contiguous `list_windows` -> action boundary
+/// via [`cached_on_screen_for_observed_pid`] while all observer fences match)
+/// so each check avoids repeating `CGWindowListCopyWindowInfo`. Never reused
+/// after any sleep, activation, or input dispatch.
 #[derive(Clone, Default)]
 pub(crate) struct OnScreenWindows {
     windows: Option<std::sync::Arc<[WindowDescription]>>,
     captured_at: Option<(u64, u64)>,
+    fence: Option<Arc<OnScreenFence>>,
 }
 
 impl OnScreenWindows {
+    pub(super) fn from_shared_fenced(
+        windows: Arc<[WindowDescription]>,
+        fence: Arc<OnScreenFence>,
+    ) -> Self {
+        Self {
+            windows: Some(windows),
+            captured_at: Some((fence.windows_epoch, fence.epoch)),
+            fence: Some(fence),
+        }
+    }
+
     /// Wrap an on-screen window list together with the `(windows_epoch, epoch)`
     /// snapshot observed immediately before it was captured.
     #[cfg(test)]
@@ -26,7 +39,21 @@ impl OnScreenWindows {
         Self {
             windows: Some(std::sync::Arc::from(windows.into_boxed_slice())),
             captured_at: Some(captured_at),
+            fence: None,
         }
+    }
+
+    /// Wrap an on-screen window list together with the current [`OnScreenFence`]
+    /// for `snap` so cross-module tests can exercise fence-seeded snapshots.
+    #[cfg(test)]
+    pub(crate) fn from_captured_fenced_for_test(
+        windows: Vec<WindowDescription>,
+        snap: cua_driver_core::desktop_state::DesktopSnapshot,
+    ) -> Self {
+        Self::from_shared_fenced(
+            std::sync::Arc::from(windows.into_boxed_slice()),
+            Arc::new(current_on_screen_fence_for_snapshot(snap)),
+        )
     }
 
     /// Return the captured slice without querying WindowServer.
@@ -49,24 +76,54 @@ impl OnScreenWindows {
     pub(crate) fn get_or_capture(&mut self) -> &[WindowDescription] {
         if self.windows.is_none() {
             let snap = cua_driver_core::desktop_state::desktop().snapshot();
-            self.windows = Some(on_screen_descriptions().into());
+            self.windows = Some(on_screen_descriptions_shared());
             self.captured_at = Some((snap.windows_epoch, snap.epoch));
+            self.fence = None;
         }
         self.windows.as_deref().unwrap_or(&[])
     }
 
     /// Discard the captured snapshot when either `(windows_epoch, epoch)` has
     /// changed since it was captured or when no epoch stamp was recorded.
-    pub(crate) fn clear_if_stale(&mut self, current: (u64, u64)) {
+    pub(super) fn clear_if_stale(&mut self, current: (u64, u64)) {
         if self.captured_at != Some(current) {
             self.clear();
         }
+    }
+
+    pub(super) fn clear_if_stale_with_fence(
+        &mut self,
+        snap: cua_driver_core::desktop_state::DesktopSnapshot,
+        fence_for_snapshot: impl FnOnce(
+            cua_driver_core::desktop_state::DesktopSnapshot,
+        ) -> OnScreenFence,
+    ) {
+        if self.windows.is_none() {
+            return;
+        }
+        self.clear_if_stale((snap.windows_epoch, snap.epoch));
+        if let Some(fence) = self.fence.as_deref() {
+            if !snap.connected || fence_for_snapshot(snap) != *fence {
+                self.clear();
+            }
+        }
+    }
+
+    /// Discard the captured snapshot when `(windows_epoch, epoch)` no longer
+    /// matches `snap`, or (when seeded from the observer-fenced cache) if
+    /// `DesktopState` is disconnected or any [`OnScreenFence`] field changed.
+    pub(crate) fn clear_if_stale_for_snapshot(
+        &mut self,
+        snap: cua_driver_core::desktop_state::DesktopSnapshot,
+    ) {
+        self.clear_if_stale_with_fence(snap, current_on_screen_fence_for_snapshot);
     }
 
     /// Discard any captured snapshot before a sleeping or mutating step.
     pub(crate) fn clear(&mut self) {
         self.windows = None;
         self.captured_at = None;
+        self.fence = None;
     }
 }
 
@@ -130,9 +187,17 @@ impl ActionWindowSnapshot {
 
     /// Return a previously cached description for `window_id` without issuing
     /// WindowServer IPC.
+    ///
+    /// Does not fall back to a fence-seeded `on_screen` snapshot (from
+    /// `ON_SCREEN_CACHE`) so background exact-target gating keeps its
+    /// geometry-observer-backed speculative verification, post-AX re-check,
+    /// and retry-invalidation path.
     pub(crate) fn cached_window_description(&self, window_id: u32) -> Option<&WindowDescription> {
         if let Some(cached) = self.descriptions.get(&window_id) {
             return cached.as_ref();
+        }
+        if self.on_screen.fence.is_some() {
+            return None;
         }
         self.on_screen
             .as_deref()?
@@ -168,11 +233,15 @@ impl ActionWindowSnapshot {
     }
 
     /// Discard the cached on-screen window list if either `windows_epoch` or
-    /// `epoch` has advanced since it was captured.
+    /// `epoch` has advanced since it was captured, or (when seeded from the
+    /// observer-fenced cache) if `DesktopState` disconnected or any fence field
+    /// changed.
     pub(crate) fn invalidate_on_screen_if_epoch_changed(&mut self) {
+        if self.on_screen.windows.is_none() {
+            return;
+        }
         let snap = cua_driver_core::desktop_state::desktop().snapshot();
-        self.on_screen
-            .clear_if_stale((snap.windows_epoch, snap.epoch));
+        self.on_screen.clear_if_stale_for_snapshot(snap);
     }
 
     /// Seed the target application's `AXFocusedWindow` observed at `epoch`.

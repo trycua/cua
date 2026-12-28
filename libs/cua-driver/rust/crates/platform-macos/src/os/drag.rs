@@ -209,7 +209,7 @@ impl Drags for Native {
             let stack = windows.as_deref().map(stacked);
             let key_focus = KEY_FOCUS.protect(pid, stack.as_ref());
             let (target, known) = ((pid, wid), KnownTarget::default());
-            BackgroundPixelFocus::enter(undo, target, prior_front, known, &cursor_key, &windows)
+            BackgroundPixelFocus::enter(undo, target, prior_front, known, &cursor_key, &mut windows)
                 .map(|focus| (key_focus, focus))
         });
         let (key_focus, focus) = entered.await.map_err(Refusal::task)??;

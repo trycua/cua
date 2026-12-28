@@ -1036,13 +1036,17 @@ pub(crate) fn invalidate_frontmost_pid_cache() {
     FRONTMOST_PID.invalidate();
 }
 
-#[cfg(test)]
+/// Monotonic counter bumped whenever the cached frontmost process pid is
+/// invalidated (workspace activation/deactivation/hide/terminate/session
+/// notifications, AX activation events, explicit invalidation, or observer
+/// installation).
 pub(crate) fn frontmost_pid_cache_generation() -> u64 {
     FRONTMOST_PID.generation()
 }
 
 pub(crate) fn handle_workspace_invalidation_notification(name: &str) {
     invalidate_frontmost_pid_cache();
+    crate::windows::clear_on_screen_cache();
     crate::input::skylight::invalidate_primed_key_windows();
     if WORKSPACE_WINDOW_INVALIDATION_NOTIFICATIONS.contains(&name) {
         crate::windows::invalidate_window_description_cache();

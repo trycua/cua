@@ -752,12 +752,13 @@ impl Perform<Key> for Native {
     async fn aim(&self, input: &Input<Self, Key>) -> Result<KeyAim, Refusal> {
         let pid = input.pid as i32;
         let foreground = input.call.delivery.is_foreground();
-        let _cache_guard =
-            if !input.desktop && input.point.is_none() && !foreground && !input.action.locked {
-                InvalidateWindowCacheGuard::on_drop()
-            } else {
-                InvalidateWindowCacheGuard::new()
-            };
+        let allow_cached_window =
+            !input.desktop && input.point.is_none() && !foreground && !input.action.locked;
+        let _cache_guard = if allow_cached_window {
+            InvalidateWindowCacheGuard::on_drop()
+        } else {
+            InvalidateWindowCacheGuard::new()
+        };
         let (element_index, window, element) = self.target(input)?;
         validate_post_target(pid)?;
         let mut key = input.action.key.clone();
@@ -789,6 +790,18 @@ impl Perform<Key> for Native {
             steps: started_steps(input),
             _cache_guard,
         };
+        if allow_cached_window {
+            // Fence-seeded `on_screen` serves `on_screen()` consumers (popup,
+            // key-scope, and change-detector) without surfacing via
+            // `cached_window_description()`, so `admit_from_with_budget` keeps
+            // its observer-backed speculative verification path.
+            if let Some(cached) = u32::try_from(pid)
+                .ok()
+                .and_then(crate::windows::cached_on_screen_for_observed_pid)
+            {
+                aim.snapshot.seed_on_screen(cached);
+            }
+        }
         if !foreground && !input.action.locked {
             let started = Instant::now();
             if let Some((window, combo)) = window.zip(Combo::parse(&aim.modifiers, &aim.key)) {
@@ -846,6 +859,7 @@ impl Keys for Native {
         let Some((item, window_id)) = aim.menu.take().zip(aim.window) else {
             return Ok(Attempt::Fallback);
         };
+        let _invalidate = InvalidateWindowCacheGuard::new();
         let started = Instant::now();
         let subject = Subject {
             os: self,
@@ -889,6 +903,7 @@ impl Keys for Native {
         front: &Guard,
         Aimed { input, aim }: &Aimed<Self, Key>,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = InvalidateWindowCacheGuard::new();
         let (pid, prompt) = (input.pid as i32, input.call.prompt);
         let element = aim.element.as_ref().map(RetainedElement::as_ptr);
         let modifiers: Vec<&str> = aim.modifiers.iter().map(String::as_str).collect();
@@ -966,6 +981,7 @@ impl KeyAim {
                     probe
                         .phase
                         .store(GATE_PHASE_WINDOWSERVER, Ordering::Release);
+                    windows.clear_if_stale_for_snapshot(desktop().snapshot());
                     let cancel = &probe.cancel;
                     let mut ops = LivePopupCheckOps {
                         pid,
@@ -1070,6 +1086,7 @@ impl KeyAim {
             locked_input: input.action.locked,
             allow_cached_window: !foreground && input.point.is_none() && !input.action.locked,
         };
+        self.snapshot.invalidate_on_screen_if_epoch_changed();
         let element = self.element.as_ref().map(RetainedElement::as_ptr);
         let gate_outcome = asked
             .admit_from_with_budget(&mut self.snapshot, element, gate_started, &mut self.steps)
@@ -1078,6 +1095,7 @@ impl KeyAim {
         self.refuse_covered_popup(input, wid, gate_outcome, gate_deadline)
             .await?;
         if self.scope.is_none() && !self.under_lock {
+            self.snapshot.invalidate_on_screen_if_epoch_changed();
             let on_screen = self.snapshot.on_screen();
             let hints = KeyScopeHints {
                 focused_window: self.snapshot.cached_focused_window_with_epoch(),
@@ -1095,6 +1113,7 @@ impl KeyAim {
             .as_ref()
             .is_some_and(WindowKeyScope::mutated_focus)
         {
+            crate::windows::invalidate_window_description_cache();
             self.snapshot.clear_focus_after_scope_mutation();
         }
         if self.under_lock && input.point.is_some() {
@@ -1113,6 +1132,7 @@ impl KeyAim {
         let Some(point) = input.point else {
             return Ok(());
         };
+        crate::windows::invalidate_window_description_cache();
         self.snapshot.invalidate_after_mutation();
         let click = FocusClick {
             pid: input.pid,
@@ -1147,6 +1167,7 @@ impl KeyAim {
     /// Hand the key window back off the runtime.
     async fn release_scope(&mut self) {
         if let Some(scope) = self.scope.take() {
+            let _invalidate = InvalidateWindowCacheGuard::new();
             let started = Instant::now();
             scope.release_async().await;
             self.steps.add("key_scope_drop_ms", started);
@@ -1165,6 +1186,7 @@ impl KeyAim {
         let started = Instant::now();
         let mut snapshot = std::mem::take(&mut self.snapshot);
         let watched = spawn_blocking(move || {
+            snapshot.invalidate_on_screen_if_epoch_changed();
             let prior_front = snapshot.prior_front();
             let watch =
                 WindowChangeDetector::snapshot_with_windows(prior_front, snapshot.on_screen_mut());
@@ -2284,5 +2306,43 @@ mod tests {
         assert_eq!(fault.reason, Some(gate::WINDOWSERVER_BUSY));
         assert_eq!(fault.effect, Effect::Refused);
         assert!(fault.escalation.is_none());
+    }
+
+    #[test]
+    fn fenced_on_screen_seed_preserves_gate_speculative_window_path() {
+        let win = crate::windows::fixture(77, 42, 0, [0.0, 0.0, 400.0, 300.0]);
+        let snap = cua_driver_core::desktop_state::DesktopSnapshot {
+            connected: true,
+            windows_epoch: 5,
+            epoch: 9,
+            ..Default::default()
+        };
+        let mut action_snapshot = ActionWindowSnapshot::default();
+        action_snapshot.seed_on_screen(OnScreenWindows::from_captured_fenced_for_test(
+            vec![win.clone()],
+            snap,
+        ));
+        assert_eq!(
+            action_snapshot.on_screen().as_deref().map(<[_]>::len),
+            Some(1)
+        );
+        assert!(action_snapshot.cached_window_description(77).is_none());
+
+        let mut unfenced_snapshot = ActionWindowSnapshot::default();
+        unfenced_snapshot.seed_on_screen(OnScreenWindows::from_captured(vec![win.clone()], (5, 9)));
+        assert_eq!(
+            unfenced_snapshot
+                .cached_window_description(77)
+                .map(|w| w.window_id),
+            Some(77)
+        );
+
+        action_snapshot.seed_window_description(win);
+        assert_eq!(
+            action_snapshot
+                .cached_window_description(77)
+                .map(|w| w.window_id),
+            Some(77)
+        );
     }
 }

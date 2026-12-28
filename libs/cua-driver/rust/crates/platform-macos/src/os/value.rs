@@ -221,6 +221,7 @@ impl Values for Native {
         _held: &Held<'_, Self>,
         act: &Aimed<Self, String>,
     ) -> Result<(), Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         if act.aim.field.take_keyboard_focus() {
             Ok(())
         } else {

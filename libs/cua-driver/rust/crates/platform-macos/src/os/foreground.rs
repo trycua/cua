@@ -59,16 +59,25 @@ pub(crate) struct Guard {
     /// Armed before the window came forward, and how long that may take.
     fronting: Option<(AxWait<'static>, Duration)>,
     before: Cell<Option<Snapshot>>,
+    // Dropped last, after `hold`, `browser`, and `menu` release the foreground.
+    _invalidate: Option<crate::windows::InvalidateWindowCacheGuard>,
 }
 
 pub(crate) fn acquire(front: Front) -> Result<Guard, Refusal> {
+    let invalidate = crate::windows::InvalidateWindowCacheGuard::on_drop();
     let (target, undo_others, mut windows, typing) = match front {
-        Front::Pointer => return Ok(Guard::default()),
+        Front::Pointer => {
+            return Ok(Guard {
+                _invalidate: Some(invalidate),
+                ..Guard::default()
+            });
+        }
         Front::Menu { pid, window } => {
             return Ok(Guard {
                 menu: Some(MenuHold::acquire(pid, window)?),
+                _invalidate: Some(invalidate),
                 ..Guard::default()
-            })
+            });
         }
         Front::Window {
             target,
@@ -97,6 +106,7 @@ pub(crate) fn acquire(front: Front) -> Result<Guard, Refusal> {
         browser,
         fronting,
         before: Cell::new(Some(before)),
+        _invalidate: Some(invalidate),
         ..Guard::default()
     })
 }
@@ -170,6 +180,7 @@ impl Foreground for Guard {
     fn after(&self) -> AfterRelease {
         let before = self.before.take();
         Box::new(|sent| {
+            let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
             let Some(before) = before else {
                 return sent;
             };

@@ -286,6 +286,7 @@ impl Clicks for Native {
         front: &Guard,
         Aimed { input, aim }: &Aimed<Self, Click>,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = InvalidateWindowCacheGuard::new();
         match &aim.to {
             ClickTarget::Element(click) => click.click_in_front(front).inspect(|_| {
                 if let Some(center) = click.center().filter(|_| click.by_pointer) {
@@ -374,6 +375,14 @@ impl Native {
             .await?;
         let mut under_point = None;
         if let Some(wid) = window_id.filter(|_| !foreground) {
+            if snapshot.on_screen().as_deref().is_none() {
+                if let Some(cached) = u32::try_from(pid)
+                    .ok()
+                    .and_then(crate::windows::cached_on_screen_for_observed_pid)
+                {
+                    snapshot.seed_on_screen(cached);
+                }
+            }
             let menu_started = Instant::now();
             let context = button == "right";
             let checked = refuse_menu_at(&mut snapshot, pid, wid, aim.screen, context).await;
@@ -677,6 +686,7 @@ impl Native {
         let prefocus_started = Instant::now();
         let undo = UndoWatch::arm();
         let (mut snapshot, failed_press) = (facts.snapshot, facts.failed_press);
+        snapshot.invalidate_on_screen_if_epoch_changed();
         let current_front = snapshot.prior_front();
         let known_front = snapshot.cached_front_process_pid();
         let prior_front = effective_prior_front(failed_press.flatten(), current_front, pid);
@@ -708,7 +718,7 @@ impl Native {
                 pinned_window: Dispatch::draw_cursor().then_some(wid),
             };
             let key = resolve_cursor_key(&input.call);
-            let windows = snapshot.on_screen();
+            let windows = snapshot.on_screen_mut();
             let entered =
                 BackgroundPixelFocus::enter(undo, (pid, wid), prior_front, known, &key, windows);
             steps.add("focus_enter_ms", enter_started);
@@ -716,6 +726,8 @@ impl Native {
         }
         self.pulse(&input.call, click.aim.screen);
 
+        snapshot.invalidate_on_screen_if_epoch_changed();
+        let _invalidate = InvalidateWindowCacheGuard::new();
         let deliver_started = Instant::now();
         let guard = match activated {
             Some(_) => FocusGuard::default(),

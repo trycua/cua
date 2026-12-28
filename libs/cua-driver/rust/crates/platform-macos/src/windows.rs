@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Windows as WindowServer describes them, backed by a generation-fenced
-//! process-local description cache and single-flight coalescing.
+//! process-local description cache and single-flight coalescing. Direct reads
+//! and `list_windows` stay strictly 0-TTL; the latest on-screen scan may be
+//! retained in an observer-fenced cache solely for contiguous
+//! `list_windows` -> action pairs.
 
 mod action;
 mod cache;
@@ -46,8 +49,20 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     os::raw::c_void,
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant},
 };
+
+/// Safety TTL for the observer-fenced cross-call `OnScreenWindows` snapshot
+/// retained for strictly contiguous `list_windows` -> action pairs.
+pub(crate) const ON_SCREEN_CACHE_TTL: Duration = cache::WINDOW_DESCRIPTION_CACHE_TTL;
+/// Upper bound on cached WindowServer connection-id -> POSIX pid mappings.
+const CONNECTION_PID_CACHE_CAPACITY: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_ON_SCREEN_LIST_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowBounds {
@@ -181,25 +196,33 @@ fn parse_list(raw: CFArrayRef) -> Option<Vec<WindowDescription>> {
 /// Every window but the desktop's own, front to back; `None` when WindowServer
 /// does not answer. The list of all windows does not follow a raise (#3471);
 /// the one of on-screen windows does.
-fn read_list(on_screen_only: bool) -> Option<Vec<WindowDescription>> {
-    cache::ensure_window_description_observers();
-    let cache_fence = cache::window_description_cache_fence();
+fn read_list_raw(on_screen_only: bool) -> Option<Vec<WindowDescription>> {
     #[cfg(test)]
-    cache::note_full_window_list_call();
+    {
+        cache::note_full_window_list_call();
+        if on_screen_only {
+            THREAD_ON_SCREEN_LIST_CALLS.with(|c| c.set(c.get() + 1));
+        }
+    }
     let on_screen = if on_screen_only {
         kCGWindowListOptionOnScreenOnly
     } else {
         0
     };
     let options = kCGWindowListExcludeDesktopElements | on_screen;
-    let list = parse_list(unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) })?;
-    let full_snapshot_ids = (!on_screen_only).then(|| {
-        list.iter()
-            .filter(|window| cache::is_cacheable_description(window))
-            .map(|window| window.window_id)
-            .collect()
-    });
-    cache::record_window_descriptions(list.clone(), cache_fence, full_snapshot_ids.as_ref());
+    parse_list(unsafe { CGWindowListCopyWindowInfo(options, kCGNullWindowID) })
+}
+
+fn read_all_list() -> Option<Vec<WindowDescription>> {
+    let _ = cache::ensure_window_description_observers();
+    let cache_fence = cache::window_description_cache_fence();
+    let list = read_list_raw(false)?;
+    let full_snapshot_ids: HashSet<u32> = list
+        .iter()
+        .filter(|window| cache::is_cacheable_description(window))
+        .map(|window| window.window_id)
+        .collect();
+    cache::record_window_descriptions(list.clone(), cache_fence, Some(&full_snapshot_ids));
     Some(list)
 }
 
@@ -289,14 +312,415 @@ fn text(row: &Row, key: &str) -> String {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OnScreenFence {
+    pub(super) all_generation: u64,
+    pub(super) window_event_seq: u64,
+    pub(super) windows_epoch: u64,
+    pub(super) epoch: u64,
+    pub(super) frontmost_gen: u64,
+    pub(super) display_gen: u64,
+    pub(super) space_gen: u64,
+    pub(super) ax_callback_epoch: u64,
+}
+
+#[derive(Clone)]
+struct CachedOnScreen {
+    descriptions: Arc<[WindowDescription]>,
+    fence: Arc<OnScreenFence>,
+    started_at: Instant,
+}
+
+struct OnScreenCache {
+    clear_seq: u64,
+    entry: Option<CachedOnScreen>,
+}
+
+impl OnScreenCache {
+    const fn new() -> Self {
+        Self {
+            clear_seq: 0,
+            entry: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.clear_seq = self.clear_seq.wrapping_add(1);
+        self.entry = None;
+    }
+
+    fn store_if_unchanged(
+        &mut self,
+        expected_clear_seq: u64,
+        descriptions: Arc<[WindowDescription]>,
+        fence: OnScreenFence,
+        started_at: Instant,
+    ) {
+        if self.clear_seq != expected_clear_seq {
+            return;
+        }
+        if self
+            .entry
+            .as_ref()
+            .is_some_and(|existing| existing.started_at > started_at)
+        {
+            return;
+        }
+        self.entry = Some(CachedOnScreen {
+            descriptions,
+            fence: Arc::new(fence),
+            started_at,
+        });
+    }
+}
+
+static ON_SCREEN_CACHE: Mutex<OnScreenCache> = Mutex::new(OnScreenCache::new());
+
+fn lock_on_screen_cache() -> MutexGuard<'static, OnScreenCache> {
+    ON_SCREEN_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn clear_on_screen_cache_slot(cache: &Mutex<OnScreenCache>) {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+/// Immediately discard any retained observer-fenced on-screen snapshot and
+/// advance its clear sequence so an in-flight scan cannot write back a stale
+/// snapshot.
+pub(crate) fn clear_on_screen_cache() {
+    clear_on_screen_cache_slot(&ON_SCREEN_CACHE);
+}
+
+fn current_on_screen_fence_with_generations(
+    snap: cua_driver_core::desktop_state::DesktopSnapshot,
+    (all_generation, window_event_seq): (u64, u64),
+) -> OnScreenFence {
+    OnScreenFence {
+        all_generation,
+        window_event_seq,
+        windows_epoch: snap.windows_epoch,
+        epoch: snap.epoch,
+        frontmost_gen: crate::apps::frontmost_pid_cache_generation(),
+        display_gen: crate::os::screen::display_changes(),
+        space_gen: crate::input::skylight::space_cache_generation(),
+        ax_callback_epoch: crate::events::ax_callback_epoch(),
+    }
+}
+
+pub(super) fn current_on_screen_fence_for_snapshot(
+    snap: cua_driver_core::desktop_state::DesktopSnapshot,
+) -> OnScreenFence {
+    current_on_screen_fence_with_generations(snap, cache::window_cache_generations())
+}
+
+fn current_on_screen_fence() -> OnScreenFence {
+    current_on_screen_fence_for_snapshot(desktop().snapshot())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_on_screen_snapshot_with(
+    cache: &Mutex<OnScreenCache>,
+    observers_ok: bool,
+    clear_seq: u64,
+    fence_before: OnScreenFence,
+    fence_after: impl FnOnce() -> OnScreenFence,
+    descriptions: Arc<[WindowDescription]>,
+    started_at: Instant,
+) {
+    if observers_ok && fence_after() == fence_before {
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .store_if_unchanged(clear_seq, descriptions, fence_before, started_at);
+    }
+}
+
+#[derive(Clone)]
+struct OnScreenSnapshot {
+    descriptions: Arc<[WindowDescription]>,
+    snap: cua_driver_core::desktop_state::DesktopSnapshot,
+    is_null: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_on_screen_scan_with(
+    cache: &Mutex<OnScreenCache>,
+    observers_ok: bool,
+    clear_seq: u64,
+    fence_before: OnScreenFence,
+    fence_after: impl FnOnce() -> OnScreenFence,
+    snap: cua_driver_core::desktop_state::DesktopSnapshot,
+    started_at: Instant,
+    raw: Option<Vec<WindowDescription>>,
+) -> OnScreenSnapshot {
+    match raw {
+        Some(parsed) => {
+            let descriptions: Arc<[WindowDescription]> = Arc::from(parsed.into_boxed_slice());
+            record_on_screen_snapshot_with(
+                cache,
+                observers_ok,
+                clear_seq,
+                fence_before,
+                fence_after,
+                Arc::clone(&descriptions),
+                started_at,
+            );
+            OnScreenSnapshot {
+                descriptions,
+                snap,
+                is_null: false,
+            }
+        }
+        None => {
+            clear_on_screen_cache_slot(cache);
+            OnScreenSnapshot {
+                descriptions: Arc::from([]),
+                snap,
+                is_null: true,
+            }
+        }
+    }
+}
+
+type OnScreenFlightSlot<K, T> = Mutex<Option<Arc<OnScreenFlight<K, T>>>>;
+
+struct OnScreenFlight<K, T> {
+    fence_key: K,
+    /// `None` while running, `Some(Some(val))` on success, `Some(None)` if the
+    /// leader panicked so waiters retry and elect a new leader.
+    result: Mutex<Option<Option<T>>>,
+    done: Condvar,
+}
+
+fn run_on_screen_single_flight<K, T>(
+    slot: &OnScreenFlightSlot<K, T>,
+    mut current_fence: impl FnMut() -> K,
+    mut fetch: impl FnMut() -> T,
+) -> T
+where
+    K: Copy + Eq,
+    T: Clone,
+{
+    struct PanicCleanup<'a, K, T> {
+        slot: &'a OnScreenFlightSlot<K, T>,
+        flight: Arc<OnScreenFlight<K, T>>,
+        completed: bool,
+    }
+    impl<K, T> Drop for PanicCleanup<'_, K, T> {
+        fn drop(&mut self) {
+            if self.completed {
+                return;
+            }
+            {
+                let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+                {
+                    *guard = None;
+                }
+            }
+            let mut res = self.flight.result.lock().unwrap_or_else(|e| e.into_inner());
+            if res.is_none() {
+                *res = Some(None);
+            }
+            self.flight.done.notify_all();
+        }
+    }
+
+    loop {
+        let fence_key = current_fence();
+        let (flight, is_leader) = {
+            let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.as_ref().filter(|f| f.fence_key == fence_key) {
+                (Arc::clone(existing), false)
+            } else {
+                let created = Arc::new(OnScreenFlight {
+                    fence_key,
+                    result: Mutex::new(None),
+                    done: Condvar::new(),
+                });
+                *guard = Some(Arc::clone(&created));
+                (created, true)
+            }
+        };
+        if is_leader {
+            let mut cleanup = PanicCleanup {
+                slot,
+                flight: Arc::clone(&flight),
+                completed: false,
+            };
+            let value = fetch();
+            {
+                let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &flight)) {
+                    *guard = None;
+                }
+            }
+            {
+                let mut res = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+                *res = Some(Some(value.clone()));
+            }
+            cleanup.completed = true;
+            flight.done.notify_all();
+            return value;
+        }
+        let mut res = flight.result.lock().unwrap_or_else(|e| e.into_inner());
+        while res.is_none() {
+            res = flight.done.wait(res).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(Some(value)) = res.as_ref() {
+            return value.clone();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OnScreenFlightKey {
+    fence: OnScreenFence,
+    clear_seq: u64,
+    connected: bool,
+}
+
+static ON_SCREEN_FLIGHT: OnScreenFlightSlot<OnScreenFlightKey, OnScreenSnapshot> = Mutex::new(None);
+
+fn on_screen_fence_key() -> OnScreenFlightKey {
+    let clear_seq = lock_on_screen_cache().clear_seq;
+    let snap = desktop().snapshot();
+    OnScreenFlightKey {
+        fence: current_on_screen_fence_for_snapshot(snap),
+        clear_seq,
+        connected: snap.connected,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_on_screen_with(
+    pid: u32,
+    cache: &Mutex<OnScreenCache>,
+    ttl: Duration,
+    observers_installed: impl FnOnce() -> bool,
+    desktop_snapshot: impl FnOnce() -> cua_driver_core::desktop_state::DesktopSnapshot,
+    primed_observer_gen: impl FnOnce(u32) -> Option<u64>,
+    geometry_observer_gen: impl FnOnce(u32) -> Option<u64>,
+    fence_for_snapshot: impl FnOnce(cua_driver_core::desktop_state::DesktopSnapshot) -> OnScreenFence,
+    now: impl FnOnce() -> Instant,
+) -> Option<OnScreenWindows> {
+    if pid == 0 {
+        return None;
+    }
+    let entry = {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entry.clone()?
+    };
+    if !observers_installed() {
+        return None;
+    }
+    let snap = desktop_snapshot();
+    if !snap.connected {
+        return None;
+    }
+    let primed_gen = primed_observer_gen(pid)?;
+    let geometry_gen = geometry_observer_gen(pid)?;
+    if primed_gen != geometry_gen {
+        return None;
+    }
+    let age = now().checked_duration_since(entry.started_at)?;
+    if age >= ttl {
+        return None;
+    }
+    if fence_for_snapshot(snap) != *entry.fence {
+        return None;
+    }
+    Some(OnScreenWindows::from_shared_fenced(
+        entry.descriptions,
+        entry.fence,
+    ))
+}
+
+/// Return the latest retained `OnScreenWindows` snapshot when all lifecycle
+/// observers are installed, `DesktopState` is connected, `pid` has an active
+/// primed and geometry-registered (`AXMoved` and `AXResized`) `AXObserver` of
+/// the same generation, the snapshot's pre-scan age is strictly less than
+/// [`ON_SCREEN_CACHE_TTL`], and every field of [`OnScreenFence`] is unchanged
+/// since before the scan.
+pub(crate) fn cached_on_screen_for_observed_pid(pid: u32) -> Option<OnScreenWindows> {
+    cached_on_screen_with(
+        pid,
+        &ON_SCREEN_CACHE,
+        ON_SCREEN_CACHE_TTL,
+        cache::ensure_window_description_observers,
+        || desktop().snapshot(),
+        crate::events::active_primed_observer_generation,
+        crate::events::active_geometry_observer_generation,
+        current_on_screen_fence_for_snapshot,
+        Instant::now,
+    )
+}
+
+fn on_screen_descriptions_shared_inner() -> OnScreenSnapshot {
+    let _ = cache::ensure_window_description_observers();
+    run_on_screen_single_flight(&ON_SCREEN_FLIGHT, on_screen_fence_key, || {
+        let observers_ok = cache::ensure_window_description_observers();
+        let clear_seq = lock_on_screen_cache().clear_seq;
+        let snap = desktop().snapshot();
+        let cache_fence = cache::window_description_cache_fence();
+        let fence_before =
+            current_on_screen_fence_with_generations(snap, cache_fence.generations());
+        let started_at = Instant::now();
+        let (raw, effective_fence) = match read_list_raw(true) {
+            Some(parsed) => {
+                let updated_seq = cache::record_window_descriptions_and_track_seq(
+                    parsed.clone(),
+                    cache_fence,
+                    cache_fence.generations(),
+                );
+                let effective = updated_seq.map(|window_event_seq| OnScreenFence {
+                    window_event_seq,
+                    ..fence_before
+                });
+                (Some(parsed), effective)
+            }
+            None => (None, None),
+        };
+        finish_on_screen_scan_with(
+            &ON_SCREEN_CACHE,
+            observers_ok && effective_fence.is_some(),
+            clear_seq,
+            effective_fence.unwrap_or(fence_before),
+            current_on_screen_fence,
+            snap,
+            started_at,
+            raw,
+        )
+    })
+}
+
+/// Every on-screen window, front to back, coalescing strictly concurrent
+/// callers that share the same `(OnScreenFence, clear_seq, connected)` key
+/// (0-TTL: a fresh live scan always starts when no matching flight is active,
+/// and any invalidation starts a new flight). Also updates `ON_SCREEN_CACHE`
+/// consumed only by [`cached_on_screen_for_observed_pid`] if the fence still
+/// matches on completion.
+pub(crate) fn on_screen_descriptions_shared() -> Arc<[WindowDescription]> {
+    on_screen_descriptions_shared_inner().descriptions
+}
+
 /// Every on-screen window, front to back.
 pub(crate) fn on_screen_descriptions() -> Vec<WindowDescription> {
-    read_list(true).unwrap_or_default()
+    on_screen_descriptions_shared().to_vec()
 }
 
 /// Every window, off screen and on other Spaces too.
 pub(crate) fn all_descriptions() -> Vec<WindowDescription> {
-    read_list(false).unwrap_or_default()
+    read_all_list().unwrap_or_default()
 }
 
 /// Which of `ids` WindowServer still has; only a destroyed window is missing.
@@ -452,8 +876,15 @@ pub(crate) fn pid_layer0_windows(pid: i32) -> WindowEnumeration {
 
 fn with_spaces(pid: Option<i32>, layers: LayerFilter, on_screen_only: bool) -> WindowEnumeration {
     let spaces = SpaceQuery::new();
-    let seen = desktop().snapshot();
-    let described = read_list(on_screen_only);
+    let (seen, described) = if on_screen_only {
+        let shared = on_screen_descriptions_shared_inner();
+        (
+            shared.snap,
+            (!shared.is_null).then(|| shared.descriptions.to_vec()),
+        )
+    } else {
+        (desktop().snapshot(), read_all_list())
+    };
     if let Some(described) = described.as_ref().filter(|_| seen.connected) {
         let normal = described.iter().filter(|window| {
             window.layer == 0
@@ -482,7 +913,7 @@ fn with_spaces(pid: Option<i32>, layers: LayerFilter, on_screen_only: bool) -> W
 /// The normal windows of every app, off-screen ones included, unranked and
 /// without their Spaces. `cua-spacesd-desktop` lists what it can stream.
 pub fn all_windows() -> Vec<WindowInfo> {
-    let described = read_list(false).unwrap_or_default();
+    let described = read_all_list().unwrap_or_default();
     admitted(&described, LayerFilter::ZeroOnly, None)
 }
 
@@ -1114,5 +1545,709 @@ mod tests {
             assert_eq!(describe_window(window.window_id), Some(window));
         }
         assert_eq!(describe_window(u32::MAX), None);
+    }
+
+    #[test]
+    fn on_screen_single_flight_coalesces_fences_invalidation_and_recovers_from_panic() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        type TestSlot = Arc<OnScreenFlightSlot<(u64, u64), Arc<[u32]>>>;
+        let slot: TestSlot = Arc::new(Mutex::new(None));
+        let fence = Arc::new(AtomicU64::new(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let spawn_caller = |slot: TestSlot,
+                            fence: Arc<AtomicU64>,
+                            calls: Arc<AtomicUsize>,
+                            entered_tx: Option<mpsc::Sender<()>>,
+                            release_rx: Arc<Mutex<mpsc::Receiver<()>>>,
+                            block: bool| {
+            std::thread::spawn(move || {
+                run_on_screen_single_flight(
+                    &slot,
+                    || (fence.load(Ordering::Acquire), 0),
+                    || {
+                        let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some(ref tx) = entered_tx {
+                            let _ = tx.send(());
+                        }
+                        if block {
+                            let _ = release_rx.lock().unwrap().recv();
+                        }
+                        Arc::from([n as u32])
+                    },
+                )
+            })
+        };
+
+        // Two callers at fence 1 share a single scan.
+        let t1 = spawn_caller(
+            Arc::clone(&slot),
+            Arc::clone(&fence),
+            Arc::clone(&calls),
+            Some(entered_tx),
+            Arc::clone(&release_rx),
+            true,
+        );
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let t2 = spawn_caller(
+            Arc::clone(&slot),
+            Arc::clone(&fence),
+            Arc::clone(&calls),
+            None,
+            Arc::clone(&release_rx),
+            false,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(slot.lock().unwrap().as_ref().unwrap()) < 4 {
+            assert!(Instant::now() < deadline, "waiter did not join flight 1");
+            std::thread::yield_now();
+        }
+        // A third caller arriving after an invalidation (fence 2) runs its own scan.
+        fence.store(2, Ordering::Release);
+        let r3 = spawn_caller(
+            Arc::clone(&slot),
+            Arc::clone(&fence),
+            Arc::clone(&calls),
+            None,
+            Arc::clone(&release_rx),
+            false,
+        )
+        .join()
+        .unwrap();
+        assert_eq!(&*r3, &[2]);
+
+        let _ = release_tx.send(());
+        assert_eq!(&*t1.join().unwrap(), &[1]);
+        assert_eq!(&*t2.join().unwrap(), &[1]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 0-TTL: a caller arriving after completion starts a fresh scan.
+        let r4 = spawn_caller(
+            Arc::clone(&slot),
+            Arc::clone(&fence),
+            Arc::clone(&calls),
+            None,
+            Arc::clone(&release_rx),
+            false,
+        )
+        .join()
+        .unwrap();
+        assert_eq!(&*r4, &[3]);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Panicking leader clears the slot and wakes the waiter to run a fresh flight.
+        let (p_entered_tx, p_entered_rx) = mpsc::channel();
+        let (p_release_tx, p_release_rx) = mpsc::channel();
+        let slot_p = Arc::clone(&slot);
+        let leader = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_on_screen_single_flight(
+                    &slot_p,
+                    || (9, 0),
+                    || -> Arc<[u32]> {
+                        let _ = p_entered_tx.send(());
+                        let _ = p_release_rx.recv();
+                        panic!("simulated scan panic");
+                    },
+                )
+            }))
+        });
+        p_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let slot_w = Arc::clone(&slot);
+        let waiter = std::thread::spawn(move || {
+            run_on_screen_single_flight(&slot_w, || (9, 0), || Arc::from([42u32]))
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(slot.lock().unwrap().as_ref().unwrap()) < 4 {
+            assert!(
+                Instant::now() < deadline,
+                "waiter did not join panicking flight"
+            );
+            std::thread::yield_now();
+        }
+        let _ = p_release_tx.send(());
+        assert!(leader.join().unwrap().is_err());
+        assert_eq!(&*waiter.join().unwrap(), &[42]);
+        assert!(slot.lock().unwrap().is_none());
+
+        // Live cache invalidation and clear_on_screen_cache advance the flight key.
+        let _lock = WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = on_screen_fence_key();
+        invalidate_window_description_cache();
+        assert_ne!(on_screen_fence_key(), before);
+        let before_clear = on_screen_fence_key();
+        clear_on_screen_cache();
+        assert_ne!(on_screen_fence_key(), before_clear);
+    }
+
+    #[test]
+    fn cached_on_screen_enforces_every_fence_field_ttl_connection_and_observer() {
+        let base_fence = OnScreenFence {
+            all_generation: 1,
+            window_event_seq: 2,
+            windows_epoch: 3,
+            epoch: 4,
+            frontmost_gen: 5,
+            display_gen: 6,
+            space_gen: 7,
+            ax_callback_epoch: 8,
+        };
+        let t0 = Instant::now();
+        let cache = Mutex::new(OnScreenCache::new());
+        let window = cover_window(10, 42, 0, 1.0, 0.0);
+        let snap = |connected: bool, windows_epoch: u64, epoch: u64| {
+            cua_driver_core::desktop_state::DesktopSnapshot {
+                connected,
+                windows_epoch,
+                epoch,
+                ..Default::default()
+            }
+        };
+
+        // Empty cache misses before sampling `now()`.
+        assert!(cached_on_screen_with(
+            42,
+            &cache,
+            ON_SCREEN_CACHE_TTL,
+            || true,
+            || snap(true, 3, 4),
+            |_| Some(99),
+            |_| Some(99),
+            |_| base_fence,
+            || panic!("now() must not be called when cache is empty"),
+        )
+        .is_none());
+
+        cache
+            .lock()
+            .unwrap()
+            .store_if_unchanged(0, Arc::from([window.clone()]), base_fence, t0);
+
+        // Hits within TTL when all guards and fence fields match, and samples
+        // `now()` after releasing the cache lock (entry already cloned out).
+        let mut lock_released_before_now = false;
+        let hit = cached_on_screen_with(
+            42,
+            &cache,
+            ON_SCREEN_CACHE_TTL,
+            || true,
+            || snap(true, 3, 4),
+            |pid| (pid == 42).then_some(99),
+            |pid| (pid == 42).then_some(99),
+            |_| base_fence,
+            || {
+                lock_released_before_now = cache.try_lock().is_ok();
+                t0 + ON_SCREEN_CACHE_TTL - Duration::from_millis(1)
+            },
+        )
+        .expect("fresh fenced snapshot must hit");
+        assert!(
+            lock_released_before_now,
+            "now() must be sampled after cloning entry and dropping ON_SCREEN_CACHE lock"
+        );
+        assert_eq!(hit.as_deref().map(|w| w.len()), Some(1));
+        assert_eq!(hit.as_deref().unwrap()[0].window_id, 10);
+
+        // Stamp preserves (windows_epoch, epoch) for clear_if_stale.
+        let mut stale_check = hit.clone();
+        stale_check.clear_if_stale((3, 4));
+        assert!(stale_check.as_deref().is_some());
+        stale_check.clear_if_stale((3, 5));
+        assert!(stale_check.as_deref().is_none());
+
+        // Changing any single one of the 8 fence fields misses.
+        let mutations: &[(&str, OnScreenFence)] = &[
+            (
+                "all_generation",
+                OnScreenFence {
+                    all_generation: base_fence.all_generation + 1,
+                    ..base_fence
+                },
+            ),
+            (
+                "window_event_seq",
+                OnScreenFence {
+                    window_event_seq: base_fence.window_event_seq + 1,
+                    ..base_fence
+                },
+            ),
+            (
+                "windows_epoch",
+                OnScreenFence {
+                    windows_epoch: base_fence.windows_epoch + 1,
+                    ..base_fence
+                },
+            ),
+            (
+                "epoch",
+                OnScreenFence {
+                    epoch: base_fence.epoch + 1,
+                    ..base_fence
+                },
+            ),
+            (
+                "frontmost_gen",
+                OnScreenFence {
+                    frontmost_gen: base_fence.frontmost_gen + 1,
+                    ..base_fence
+                },
+            ),
+            (
+                "display_gen",
+                OnScreenFence {
+                    display_gen: base_fence.display_gen + 1,
+                    ..base_fence
+                },
+            ),
+            (
+                "space_gen",
+                OnScreenFence {
+                    space_gen: base_fence.space_gen + 1,
+                    ..base_fence
+                },
+            ),
+            (
+                "ax_callback_epoch",
+                OnScreenFence {
+                    ax_callback_epoch: base_fence.ax_callback_epoch + 1,
+                    ..base_fence
+                },
+            ),
+        ];
+        for (name, mutated) in mutations {
+            assert!(
+                cached_on_screen_with(
+                    42,
+                    &cache,
+                    ON_SCREEN_CACHE_TTL,
+                    || true,
+                    || snap(true, mutated.windows_epoch, mutated.epoch),
+                    |_| Some(99),
+                    |_| Some(99),
+                    |_| *mutated,
+                    || t0,
+                )
+                .is_none(),
+                "changing fence field {name} must miss ON_SCREEN_CACHE"
+            );
+            let mut fenced = hit.clone();
+            fenced.clear_if_stale_with_fence(
+                snap(true, mutated.windows_epoch, mutated.epoch),
+                |_| *mutated,
+            );
+            assert!(
+                fenced.as_deref().is_none(),
+                "changing fence field {name} must clear fenced OnScreenWindows"
+            );
+        }
+        let mut retained = hit.clone();
+        retained.clear_if_stale_with_fence(snap(true, 3, 4), |_| base_fence);
+        assert!(retained.as_deref().is_some());
+        retained.clear_if_stale_with_fence(snap(false, 3, 4), |_| base_fence);
+        assert!(retained.as_deref().is_none());
+
+        // Exact TTL expiry and past TTL miss (measured from pre-scan started_at).
+        for age in [
+            ON_SCREEN_CACHE_TTL,
+            ON_SCREEN_CACHE_TTL + Duration::from_secs(1),
+        ] {
+            assert!(cached_on_screen_with(
+                42,
+                &cache,
+                ON_SCREEN_CACHE_TTL,
+                || true,
+                || snap(true, 3, 4),
+                |_| Some(99),
+                |_| Some(99),
+                |_| base_fence,
+                || t0 + age,
+            )
+            .is_none());
+        }
+
+        // Negative clock delta (now < entry.started_at) strictly fails closed.
+        let future_cache = Mutex::new(OnScreenCache::new());
+        let future_started = t0 + Duration::from_millis(50);
+        future_cache.lock().unwrap().store_if_unchanged(
+            0,
+            Arc::from([window.clone()]),
+            base_fence,
+            future_started,
+        );
+        assert!(
+            cached_on_screen_with(
+                42,
+                &future_cache,
+                ON_SCREEN_CACHE_TTL,
+                || true,
+                || snap(true, 3, 4),
+                |_| Some(99),
+                |_| Some(99),
+                |_| base_fence,
+                || t0,
+            )
+            .is_none(),
+            "now < entry.started_at must fail closed"
+        );
+
+        // Disconnected, missing lifecycle observers, missing primed observer,
+        // missing geometry observer, mismatched observer generations, and
+        // pid == 0 all miss.
+        assert!(cached_on_screen_with(
+            42,
+            &cache,
+            ON_SCREEN_CACHE_TTL,
+            || true,
+            || snap(false, 3, 4),
+            |_| Some(99),
+            |_| Some(99),
+            |_| base_fence,
+            || t0,
+        )
+        .is_none());
+        assert!(cached_on_screen_with(
+            42,
+            &cache,
+            ON_SCREEN_CACHE_TTL,
+            || false,
+            || snap(true, 3, 4),
+            |_| Some(99),
+            |_| Some(99),
+            |_| base_fence,
+            || t0,
+        )
+        .is_none());
+        assert!(cached_on_screen_with(
+            42,
+            &cache,
+            ON_SCREEN_CACHE_TTL,
+            || true,
+            || snap(true, 3, 4),
+            |_| None,
+            |_| Some(99),
+            |_| base_fence,
+            || t0,
+        )
+        .is_none());
+        assert!(
+            cached_on_screen_with(
+                42,
+                &cache,
+                ON_SCREEN_CACHE_TTL,
+                || true,
+                || snap(true, 3, 4),
+                |_| Some(99),
+                |_| None,
+                |_| base_fence,
+                || t0,
+            )
+            .is_none(),
+            "missing geometry observer (AXMoved/AXResized) must miss"
+        );
+        assert!(
+            cached_on_screen_with(
+                42,
+                &cache,
+                ON_SCREEN_CACHE_TTL,
+                || true,
+                || snap(true, 3, 4),
+                |_| Some(99),
+                |_| Some(100),
+                |_| base_fence,
+                || t0,
+            )
+            .is_none(),
+            "mismatched primed and geometry observer generations must miss"
+        );
+        assert!(cached_on_screen_with(
+            0,
+            &cache,
+            ON_SCREEN_CACHE_TTL,
+            || true,
+            || snap(true, 3, 4),
+            |_| Some(99),
+            |_| Some(99),
+            |_| base_fence,
+            || panic!("pid == 0 must not sample now()"),
+        )
+        .is_none());
+
+        // Clearing drops the entry and bumps clear_seq so stale writebacks lose.
+        cache.lock().unwrap().clear();
+        assert!(cache.lock().unwrap().entry.is_none());
+        cache
+            .lock()
+            .unwrap()
+            .store_if_unchanged(0, Arc::from([window.clone()]), base_fence, t0);
+        assert!(cache.lock().unwrap().entry.is_none());
+
+        // Fence-seeded OnScreenWindows does not surface through
+        // ActionWindowSnapshot::cached_window_description(), while still
+        // serving on_screen() consumers and returning live-seeded descriptions.
+        let mut fenced_snap = ActionWindowSnapshot::default();
+        fenced_snap.seed_on_screen(hit.clone());
+        assert_eq!(fenced_snap.on_screen().as_deref().map(<[_]>::len), Some(1));
+        assert!(fenced_snap.cached_window_description(10).is_none());
+        fenced_snap.seed_window_description(cover_window(10, 42, 0, 1.0, 0.0));
+        assert!(fenced_snap.cached_window_description(10).is_some());
+
+        // Global invalidation hooks advance the live fence and clear ON_SCREEN_CACHE.
+        let _serial = WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert!((0..50).any(|_| {
+            let f0 = current_on_screen_fence();
+            let seq = lock_on_screen_cache().clear_seq;
+            lock_on_screen_cache().store_if_unchanged(seq, Arc::from([window.clone()]), f0, t0);
+            if lock_on_screen_cache().entry.is_none() {
+                return false;
+            }
+            invalidate_window_description_cache();
+            lock_on_screen_cache().entry.is_none()
+                && current_on_screen_fence().all_generation != f0.all_generation
+        }));
+
+        assert!((0..50).any(|_| {
+            let f1 = current_on_screen_fence();
+            let seq = lock_on_screen_cache().clear_seq;
+            lock_on_screen_cache().store_if_unchanged(seq, Arc::from([window.clone()]), f1, t0);
+            if lock_on_screen_cache().entry.is_none() {
+                return false;
+            }
+            invalidate_window_description(10);
+            lock_on_screen_cache().entry.is_none()
+                && current_on_screen_fence().window_event_seq != f1.window_event_seq
+        }));
+
+        assert!((0..50).any(|_| {
+            let f_guard = current_on_screen_fence();
+            let seq = lock_on_screen_cache().clear_seq;
+            lock_on_screen_cache().store_if_unchanged(
+                seq,
+                Arc::from([window.clone()]),
+                f_guard,
+                t0,
+            );
+            let deferred = InvalidateWindowCacheGuard::on_drop();
+            if lock_on_screen_cache().entry.is_none()
+                || current_on_screen_fence().all_generation != f_guard.all_generation
+            {
+                return false;
+            }
+            drop(deferred);
+            let after_deferred = current_on_screen_fence().all_generation;
+            if lock_on_screen_cache().entry.is_some() || after_deferred == f_guard.all_generation {
+                return false;
+            }
+            let eager = InvalidateWindowCacheGuard::new();
+            let during_eager = current_on_screen_fence().all_generation;
+            drop(eager);
+            let after_eager = current_on_screen_fence().all_generation;
+            during_eager != after_deferred && after_eager != during_eager
+        }));
+
+        // Workspace activation clears ON_SCREEN_CACHE immediately while keeping
+        // WindowDescriptionCache warm (tested in windows::cache).
+        assert!((0..50).any(|_| {
+            let f_ws = current_on_screen_fence();
+            let seq = lock_on_screen_cache().clear_seq;
+            lock_on_screen_cache().store_if_unchanged(seq, Arc::from([window.clone()]), f_ws, t0);
+            if lock_on_screen_cache().entry.is_none() {
+                return false;
+            }
+            crate::apps::handle_workspace_invalidation_notification(
+                "NSWorkspaceDidActivateApplicationNotification",
+            );
+            lock_on_screen_cache().entry.is_none()
+                && current_on_screen_fence().frontmost_gen != f_ws.frontmost_gen
+        }));
+
+        let f2 = current_on_screen_fence();
+        crate::apps::invalidate_frontmost_pid_cache();
+        assert_ne!(current_on_screen_fence().frontmost_gen, f2.frontmost_gen);
+
+        let f3 = current_on_screen_fence();
+        crate::os::screen::report_display_change_for_test();
+        assert_ne!(current_on_screen_fence().display_gen, f3.display_gen);
+
+        let f4 = current_on_screen_fence();
+        crate::input::skylight::invalidate_space_cache();
+        assert_ne!(current_on_screen_fence().space_gen, f4.space_gen);
+
+        let f5 = current_on_screen_fence();
+        crate::events::bump_ax_callback_epoch();
+        assert_ne!(
+            current_on_screen_fence().ax_callback_epoch,
+            f5.ax_callback_epoch
+        );
+
+        let mut req_snap = ActionWindowSnapshot::default();
+        let f6 = current_on_screen_fence();
+        req_snap.seed_on_screen(OnScreenWindows::from_shared_fenced(
+            Arc::from([cover_window(10, 42, 0, 1.0, 0.0)]),
+            Arc::new(f6),
+        ));
+        crate::events::bump_ax_callback_epoch();
+        req_snap.invalidate_on_screen_if_epoch_changed();
+        assert!(req_snap.on_screen().as_deref().is_none());
+    }
+
+    #[test]
+    fn on_screen_descriptions_shared_inner_stays_zero_ttl_while_cache_is_warm() {
+        let _serial = WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let t0 = Instant::now();
+        let fence = current_on_screen_fence();
+        let synthetic = cover_window(0x7FFF_0A01, 42, 0, 1.0, 0.0);
+
+        // Retry across any unrelated parallel test thread that might momentarily
+        // share `ON_SCREEN_FLIGHT` on the same fence.
+        let mut observed_two_live_scans = false;
+        for _ in 0..20 {
+            invalidate_window_description_cache();
+            let f = current_on_screen_fence();
+            let seq = lock_on_screen_cache().clear_seq;
+            lock_on_screen_cache().store_if_unchanged(seq, Arc::from([synthetic.clone()]), f, t0);
+            THREAD_ON_SCREEN_LIST_CALLS.with(|c| c.set(0));
+            let _ = on_screen_descriptions_shared_inner();
+            let first = THREAD_ON_SCREEN_LIST_CALLS.with(std::cell::Cell::get);
+            let _ = on_screen_descriptions_shared_inner();
+            let second = THREAD_ON_SCREEN_LIST_CALLS.with(std::cell::Cell::get);
+            if first == 1 && second == 2 {
+                observed_two_live_scans = true;
+                break;
+            }
+        }
+        assert!(
+            observed_two_live_scans,
+            "on_screen_descriptions_shared_inner must remain 0-TTL even when ON_SCREEN_CACHE is warm"
+        );
+        clear_on_screen_cache();
+
+        // Writeback stores only when observers are installed and the fence matches.
+        let local = Mutex::new(OnScreenCache::new());
+        record_on_screen_snapshot_with(
+            &local,
+            false,
+            0,
+            fence,
+            || fence,
+            Arc::from([synthetic.clone()]),
+            t0,
+        );
+        assert!(local.lock().unwrap().entry.is_none());
+
+        let drifted = OnScreenFence {
+            ax_callback_epoch: fence.ax_callback_epoch + 1,
+            ..fence
+        };
+        record_on_screen_snapshot_with(
+            &local,
+            true,
+            0,
+            fence,
+            || drifted,
+            Arc::from([synthetic.clone()]),
+            t0,
+        );
+        assert!(local.lock().unwrap().entry.is_none());
+
+        record_on_screen_snapshot_with(
+            &local,
+            true,
+            0,
+            fence,
+            || fence,
+            Arc::from([synthetic.clone()]),
+            t0,
+        );
+        assert_eq!(
+            local
+                .lock()
+                .unwrap()
+                .entry
+                .as_ref()
+                .map(|e| e.descriptions.len()),
+            Some(1)
+        );
+        // An older scan that started earlier must not overwrite a newer snapshot.
+        let newer_t = t0 + Duration::from_millis(10);
+        let newer_win = cover_window(0x7FFF_0A02, 42, 0, 1.0, 0.0);
+        record_on_screen_snapshot_with(
+            &local,
+            true,
+            0,
+            fence,
+            || fence,
+            Arc::from([newer_win]),
+            newer_t,
+        );
+        record_on_screen_snapshot_with(
+            &local,
+            true,
+            0,
+            fence,
+            || fence,
+            Arc::from([synthetic.clone()]),
+            t0,
+        );
+        assert_eq!(
+            local.lock().unwrap().entry.as_ref().unwrap().descriptions[0].window_id,
+            0x7FFF_0A02
+        );
+        // A null scan (`read_list_raw` -> `None`) clears ON_SCREEN_CACHE and
+        // bumps clear_seq so a stale entry cannot survive a WindowServer failure.
+        let seq_before_null = local.lock().unwrap().clear_seq;
+        let null_out = finish_on_screen_scan_with(
+            &local,
+            true,
+            seq_before_null,
+            fence,
+            || panic!("null scan must not re-read fence"),
+            cua_driver_core::desktop_state::DesktopSnapshot {
+                connected: true,
+                windows_epoch: fence.windows_epoch,
+                epoch: fence.epoch,
+                ..Default::default()
+            },
+            newer_t,
+            None,
+        );
+        assert!(null_out.is_null);
+        assert!(null_out.descriptions.is_empty());
+        assert!(local.lock().unwrap().entry.is_none());
+        assert_ne!(local.lock().unwrap().clear_seq, seq_before_null);
+
+        // A clear mid-fetch prevents writeback even if the fence matches.
+        let seq_after_null = local.lock().unwrap().clear_seq;
+        record_on_screen_snapshot_with(
+            &local,
+            true,
+            seq_after_null,
+            fence,
+            || fence,
+            Arc::from([synthetic]),
+            newer_t,
+        );
+        assert!(local.lock().unwrap().entry.is_some());
+        local.lock().unwrap().clear();
+        record_on_screen_snapshot_with(
+            &local,
+            true,
+            seq_after_null,
+            fence,
+            || fence,
+            Arc::from([cover_window(0x7FFF_0A03, 42, 0, 1.0, 0.0)]),
+            newer_t,
+        );
+        assert!(local.lock().unwrap().entry.is_none());
     }
 }

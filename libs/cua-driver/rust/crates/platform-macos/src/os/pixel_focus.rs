@@ -62,6 +62,7 @@ pub(crate) async fn focus_by_pixel(
         return Ok(false);
     }
 
+    let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
     if let Some(element) = target {
         // A self-activation is undone, so that a later one still records the user's app.
         let prior_front = KEY_FOCUS.prior();

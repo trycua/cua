@@ -1182,6 +1182,7 @@ impl Menus for Native {
     }
 
     fn menu_front(&self, menu: &Menu) -> Result<Front, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (pid, window) = native_target(menu)?;
         Ok(Front::Menu { pid, window })
     }

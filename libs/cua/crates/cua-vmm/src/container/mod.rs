@@ -14,6 +14,7 @@
 pub mod egress;
 pub mod engine;
 pub mod gvisor;
+pub mod rebind;
 pub mod snapshot;
 
 use std::collections::{BTreeMap, HashMap};
@@ -53,7 +54,7 @@ pub(crate) const SIDECAR_MEMORY_BYTES: i64 = 512 * 1024 * 1024;
 /// Engine repository of `ensure_base` images (pulled images re-tagged).
 pub const BASE_REPO: &str = "cua-vmm/base";
 /// Engine repository of checkpoints and of the intermediate images this
-/// backend commits for port rebinds and forks.
+/// backend commits for forks.
 pub const CKPT_REPO: &str = "cua-vmm/checkpoint";
 /// Engine repository of the filesystems of prepared warm-pool members
 /// ([`Runtime::save_prepared`]): the image a prepared member starts from.
@@ -107,6 +108,7 @@ pub fn image_kind(repo: &str, tag: &str) -> &'static str {
     match repo {
         CKPT_REPO if tag.ends_with("-rebind") || tag.starts_with("fork-") => "intermediate",
         CKPT_REPO => "checkpoint",
+        rebind::REBIND_REPO => "intermediate",
         BASE_REPO => "base",
         PREPARED_REPO => "prepared",
         _ => "build-image",
@@ -735,12 +737,12 @@ impl ContainerRuntime {
         labels.insert("cua.vmm.source".to_string(), source.to_string());
         // A fork inherits its source's egress policy and network settings
         // (applied at its start), and stays in its tree unless it is
-        // another account's.
-        if apart {
-            egress::copy_apart(source, new_name)?;
-        } else {
-            egress::copy(source, new_name)?;
+        // another account's. They are kept for it once it has the name.
+        let kept = match &src {
+            Some(_) => egress::kept(source),
+            None => egress::kept_for_checkpoint(source),
         }
+        .map(|k| k.copied(apart));
         // Memory: a running gVisor Space (checkpointed now) or a memory
         // checkpoint; the fork restores it when it starts.
         if let Some(OwnedContainer { info: i, .. }) = &src
@@ -751,13 +753,13 @@ impl ContainerRuntime {
             let rec = self
                 .mem_checkpoint(source, i, &format!("fork-{new_name}"))
                 .await?;
-            return self.create_restoring(new_name, &rec, labels).await;
+            return self.create_restoring(new_name, &rec, labels, kept).await;
         }
         if src.is_none()
             && let Some(rec) = snapshot::read_record("checkpoints", source)
             && rec.engine == self.endpoint.uri
         {
-            return self.create_restoring(new_name, &rec, labels).await;
+            return self.create_restoring(new_name, &rec, labels, kept).await;
         }
         let mut spec = StartSpec::new(new_name, ImageSource::Existing);
         let image = if let Some(OwnedContainer { id, info: i }) = src {
@@ -805,7 +807,7 @@ impl ContainerRuntime {
                 labels,
                 None,
                 None,
-                CreateEgress::Existing { resolv_key: None },
+                CreateEgress::Planned(kept),
             )
             .await?;
         Ok(())
@@ -1273,37 +1275,57 @@ impl ContainerRuntime {
         if spec.gpu.as_deref() == Some(crate::gpu::NVIDIA) && self.wsl_gpu().await {
             apply_wsl_gpu(&mut body);
         }
-        let is_fresh = matches!(egress_mode, CreateEgress::Fresh);
-        let (planned_kept, tree, net_settings, drops_raw, resolv_key_candidate) = match egress_mode
-        {
-            CreateEgress::Existing { resolv_key } => (
-                None,
+        // Keep all egress state in memory until `create_container_with_body`
+        // wins creation, so a racing loser hitting HTTP 409 never reads or
+        // clobbers a winner's egress policy, network settings, or resolv.conf.
+        let (mut planned_kept, replaced) = match egress_mode {
+            CreateEgress::Replace(carried) => (None, Some(carried)),
+            CreateEgress::Fresh => (Some(egress::planned_kept(spec)), None),
+            CreateEgress::Planned(kept) => (Some(kept), None),
+        };
+        let is_fresh = replaced.is_none();
+        let (tree, net_settings, drops_raw, resolv_key_candidate) = match &planned_kept {
+            None => (
                 egress::tree_of(name),
                 egress::settings(name),
                 egress::secure() || egress::policy_blocks(&spec.egress) || egress::blocks(name),
-                resolv_key.unwrap_or_else(|| name.to_string()),
+                replaced
+                    .as_ref()
+                    .and_then(|r| r.resolv_key.clone())
+                    .unwrap_or_else(|| name.to_string()),
             ),
-            CreateEgress::Fresh => {
-                // Keep all egress state in memory until `create_container_with_body`
-                // wins creation, so a racing loser hitting HTTP 409 never reads or
-                // clobbers a winner's egress policy, network settings, or resolv.conf.
-                let planned = egress::planned_kept(spec);
-                let tree = egress::tree_of_from(name, planned.as_ref());
-                let net = egress::settings_from(planned.as_ref());
-                let drops = egress::secure() || egress::policy_blocks(&spec.egress);
-                let cid = spec.labels.get(LABEL_CREATE).map(String::as_str);
-                let rkey = egress::resolv_key_for_fresh(name, cid);
-                (Some(planned), tree, net, drops, rkey)
-            }
+            Some(planned) => (
+                egress::tree_of_from(name, planned.as_ref()),
+                egress::settings_from(planned.as_ref()),
+                egress::secure()
+                    || egress::policy_blocks(&spec.egress)
+                    || planned
+                        .as_ref()
+                        .is_some_and(|k| egress::policy_blocks(&k.policy)),
+                egress::resolv_key_for_fresh(
+                    name,
+                    spec.labels.get(LABEL_CREATE).map(String::as_str),
+                ),
+            ),
         };
+        if let Some(carried) = &replaced {
+            carried.apply(&mut body);
+        }
         // Its own MAC, so egress rules can be keyed by it before it starts
         // ([`egress`]); no raw sockets under a policy that blocks anything.
-        if let Some((net, mac)) = boxed(|| self.mac_config_for(name, &tree)).await? {
-            body.networking_config = Some(net);
-            body.labels
-                .get_or_insert_with(Default::default)
-                .insert(egress::LABEL_MAC.into(), mac);
+        let mac = crate::egress::new_engine_mac()?;
+        let networking = boxed(|| self.mac_config(name, &tree, &mac)).await?;
+        let labels = body.labels.get_or_insert_with(Default::default);
+        if networking.is_some() {
+            labels.insert(egress::LABEL_MAC.into(), mac.clone());
+            if let Some(Some(k)) = planned_kept.as_mut() {
+                k.mac = Some(mac.clone());
+            }
+        } else {
+            // Not the replaced container's.
+            labels.remove(egress::LABEL_MAC);
         }
+        body.networking_config = networking;
         if drops_raw && let Some(hc) = body.host_config.as_mut() {
             hc.cap_drop = Some(vec!["NET_RAW".into()]);
         }
@@ -1353,7 +1375,13 @@ impl ContainerRuntime {
                 capped
             });
         }
-        let resp_id = match self.create_container_with_body(name, platform, body).await {
+        let container_name = replaced
+            .as_ref()
+            .map_or(name, |r| r.container_name.as_str());
+        let resp_id = match self
+            .create_container_with_body(container_name, platform, body)
+            .await
+        {
             Ok(id) => id,
             Err(e) => {
                 if let Some(g) = written_resolv.as_mut() {
@@ -1396,6 +1424,7 @@ impl ContainerRuntime {
             .and_then(egress::ResolvGuard::disarm);
         Ok(CreatedContainer {
             id: resp_id,
+            mac,
             resolv_key,
         })
     }
@@ -1510,17 +1539,12 @@ impl ContainerRuntime {
 
     /// Commit a container to `repo:tag`.
     async fn commit(&self, container: &str, repo: &str, tag: &str, pause: bool) -> Result<String> {
-        let opts = CommitContainerOptions {
-            container: Some(container.to_string()),
-            repo: Some(repo.to_string()),
-            tag: Some(tag.to_string()),
-            pause,
-            changes: Some(managed_label_change(repo, tag)),
-            ..Default::default()
-        };
         let id = self
             .bulk_docker()
-            .commit_container(opts, bollard::models::ContainerConfig::default())
+            .commit_container(
+                commit_options(container, repo, tag, pause),
+                bollard::models::ContainerConfig::default(),
+            )
             .await
             .map_err(|e| bulk_err("commit checkpoint", e))?;
         Ok(id.id)
@@ -1613,6 +1637,18 @@ impl ContainerRuntime {
             docker: self.docker.clone(),
             container: name.to_string(),
         }
+    }
+}
+
+/// The request that commits `container` to `repo:tag`.
+fn commit_options(container: &str, repo: &str, tag: &str, pause: bool) -> CommitContainerOptions {
+    CommitContainerOptions {
+        container: Some(container.to_string()),
+        repo: Some(repo.to_string()),
+        tag: Some(tag.to_string()),
+        pause,
+        changes: Some(managed_label_change(repo, tag)),
+        ..Default::default()
     }
 }
 
@@ -1771,15 +1807,20 @@ async fn connect_uri(uri: &str) -> Result<Docker> {
 }
 
 enum CreateEgress {
-    /// Recreating an existing container whose on-disk egress record is already in place.
-    Existing { resolv_key: Option<String> },
+    /// Replacing a stopped container ([`rebind`]): the sandbox's egress record is
+    /// read, and stays that of the container it replaces.
+    Replace(rebind::Carried),
     /// Fresh container create: compute egress in memory and persist only after
     /// `create_container_with_body` succeeds.
     Fresh,
+    /// A fork: [`CreateEgress::Fresh`] with its source's record.
+    Planned(Option<egress::Kept>),
 }
 
 struct CreatedContainer {
     id: String,
+    /// The MAC address it was given.
+    mac: String,
     resolv_key: Option<String>,
 }
 
@@ -1883,6 +1924,7 @@ impl Runtime for ContainerRuntime {
                     &spec.name,
                     &egress::Kept {
                         policy: spec.egress.clone(),
+                        mac: None,
                         table: None,
                         network: spec.network.clone(),
                         tree: spec.tree.clone(),
@@ -1939,51 +1981,24 @@ impl Runtime for ContainerRuntime {
                         .map_err(engine_err)?;
                 } else if st != Status::Running {
                     let have = Self::published(&i);
-                    if spec.ports.iter().any(|p| !have.contains(p))
-                        || self.needs_recreate(&spec.name, &i)
-                    {
-                        // Port bindings (and the MAC and capabilities an
-                        // egress policy needs) are fixed at create time:
-                        // recreate from a commit so filesystem changes
-                        // survive.
-                        let img = format!("{CKPT_REPO}:{}-rebind", spec.name);
-                        self.commit(&id, CKPT_REPO, &format!("{}-rebind", spec.name), false)
-                            .await?;
-                        self.docker
-                            .remove_container(
-                                &id,
-                                Some(RemoveContainerOptions {
-                                    force: true,
-                                    ..Default::default()
-                                }),
-                            )
-                            .await
-                            .map_err(engine_err)?;
-                        let labels = i
-                            .config
-                            .as_ref()
-                            .and_then(|c| c.labels.clone())
-                            .unwrap_or_default();
-                        let existing_resolv = egress::resolv_bind_key(
-                            i.host_config.as_ref().and_then(|h| h.binds.as_ref()),
-                        );
-                        id = boxed(|| {
-                            self.create(
-                                &spec.name,
-                                &img,
-                                spec,
-                                labels,
-                                None,
-                                None,
-                                CreateEgress::Existing {
-                                    resolv_key: existing_resolv,
-                                },
-                            )
-                        })
-                        .await?
-                        .id;
+                    // Port bindings (and the MAC and capabilities an egress
+                    // policy needs) are fixed at create time: another
+                    // container takes over its files ([`rebind`]).
+                    let mut replace = spec.ports.iter().any(|p| !have.contains(p))
+                        || self.needs_recreate(&spec.name, &i);
+                    if !replace && let Err(e) = self.start_policed(&spec.name, &id).await {
+                        // So are host ports chosen by number: one was taken
+                        // while it was stopped. (A memory restore is not in
+                        // the files; it keeps its container and the error.)
+                        if restored.is_some() || !is_port_conflict(&e.to_string()) {
+                            return Err(e);
+                        }
+                        tracing::info!(name = spec.name, error = %e, "host port taken while stopped; moving to new ones");
+                        replace = true;
                     }
-                    self.start_policed(&spec.name, &id).await?;
+                    if replace {
+                        id = boxed(|| self.replace_stopped(spec, &id)).await?;
+                    }
                 }
                 let info = self
                     .inspect(&id)
@@ -2070,8 +2085,12 @@ impl Runtime for ContainerRuntime {
                     if let Some(secret) = &secret
                         && let Err(e) = self.write_token_file(target, secret).await
                     {
-                        self.unpolice(&spec.name, created.resolv_key.as_deref())
-                            .await;
+                        self.unpolice(
+                            &spec.name,
+                            Some(&created.mac),
+                            created.resolv_key.as_deref(),
+                        )
+                        .await;
                         self.remove_force(target).await;
                         return Err(e);
                     }
@@ -2081,8 +2100,12 @@ impl Runtime for ContainerRuntime {
                     match boxed(|| self.start_policed(&spec.name, target)).await {
                         Ok(()) => break created.id,
                         Err(e) => {
-                            self.unpolice(&spec.name, created.resolv_key.as_deref())
-                                .await;
+                            self.unpolice(
+                                &spec.name,
+                                Some(&created.mac),
+                                created.resolv_key.as_deref(),
+                            )
+                            .await;
                             self.remove_force(target).await;
                             let msg = e.to_string();
                             if attempt < PORT_CONFLICT_ATTEMPTS && is_port_conflict(&msg) {
@@ -2253,7 +2276,7 @@ impl Runtime for ContainerRuntime {
         validate_name(checkpoint)?;
         let OwnedContainer { id, info: i } = self.verify_owned_container(name).await?;
         // Forks of the checkpoint inherit the policy.
-        egress::copy(name, checkpoint)?;
+        egress::keep_for_checkpoint(name, checkpoint)?;
         if Self::under_wrapper(&i)
             && Self::status_from(&i) == Status::Running
             && self.support().await.ok()
@@ -2326,7 +2349,7 @@ impl Runtime for ContainerRuntime {
     }
 
     async fn delete_checkpoint(&self, checkpoint: &str) -> Result<()> {
-        egress::forget(checkpoint);
+        egress::forget_checkpoint(checkpoint);
         if let Some(rec) = snapshot::read_record("checkpoints", checkpoint) {
             if rec.engine == self.endpoint.uri {
                 self.helper().ensure().await?;
@@ -2434,6 +2457,7 @@ impl Runtime for ContainerRuntime {
             name,
             &egress::Kept {
                 policy: policy.clone(),
+                mac: previous.as_ref().and_then(|k| k.mac.clone()),
                 table: previous.as_ref().and_then(|k| k.table.clone()),
                 // The lists are its network settings' own lists too.
                 network: Some(crate::network::NetworkSettings::with_lists(
@@ -2502,13 +2526,14 @@ impl Runtime for ContainerRuntime {
     }
 
     async fn delete(&self, name: &str) -> Result<()> {
+        let record = egress::kept(name);
         // An engine that cannot say whose container this is gets no delete.
         let Some(i) = self.inspect_named(name).await? else {
             // Already gone: what this home still has of it goes too.
             for sc in self.sidecar_ids(name, None).await.unwrap_or_default() {
                 self.remove_with_volumes(&sc).await;
             }
-            egress::forget(name);
+            egress::forget_unchanged(name, record.as_ref());
             return Err(VmmError::NotFound(name.into()));
         };
         let owned = Self::owned(name, i).ok_or_else(|| VmmError::NotFound(name.into()))?;
@@ -2660,15 +2685,11 @@ impl Runtime for ContainerRuntime {
                 .remove(&id);
             return Err(e);
         }
-        if egress::kept(member).is_some() {
-            egress::copy(member, new_name)?;
-            // The member sits on the network of ITS tree (its own name). Renamed, the Space is still on that
-            // network, so it keeps that tree: with `None` (its own, by its new name) the Space looked as if it were
-            // on the wrong network at its next start, and a warm-claimed Space could never be started again
-            // ("was made before its network settings ... recreate it and its files would be lost").
-            egress::keep_tree_of_claimed(member, new_name)?;
-            egress::forget(member);
-        }
+        // The member sits on the network of ITS tree (its own name) and its rules are keyed by the MAC it was made
+        // with. Renamed, the Space still has both, so its record moves along: with another tree the Space looked as
+        // if it were on the wrong network at its next start, and a warm-claimed Space could never be started again;
+        // without its table the rules stayed behind when it was deleted.
+        egress::rename_claimed(member, new_name)?;
         if let Err(e) = persisted {
             // Renamed to the Space but without its token on disk: it must
             // not become the Space. The caller starts it cold.
@@ -3019,6 +3040,8 @@ impl ContainerRuntime {
         let restored = restore_dir(&info);
         let resolv =
             egress::resolv_bind_key(info.host_config.as_ref().and_then(|h| h.binds.as_ref()));
+        let mac = egress::labelled_mac(&info);
+        let record = egress::kept(name);
         // Sidecars first: they hold the sandbox's network namespace. When
         // deleting only what one create owns, restrict to matching sidecars.
         for sc in self
@@ -3032,13 +3055,14 @@ impl ContainerRuntime {
             Ok(()) => {}
             Err(e) if is_not_found(&e) => {
                 if owned_create_id.is_none() {
-                    egress::forget(name);
+                    egress::forget_unchanged(name, record.as_ref());
                 }
                 return Err(VmmError::NotFound(name.into()));
             }
             Err(e) => return Err(engine_err(e)),
         }
-        self.unpolice(name, resolv.as_deref()).await;
+        self.unpolice(name, mac.as_deref(), resolv.as_deref()).await;
+        self.remove_carried_volumes(&info).await;
         if let Some(dir) = restored {
             let helper = self.helper();
             let _ = helper.forget(&[&id]).await;
@@ -3050,7 +3074,7 @@ impl ContainerRuntime {
             self.drop_orphaned_image(&image).await;
         }
         // Intermediate images this backend created for the instance (port
-        // rebinds, fork sources). Best effort: still-referenced images stay.
+        // rebinds before they had a repository of their own, fork sources). Best effort: still-referenced images stay.
         for tag in [format!("{name}-rebind"), format!("fork-{name}")] {
             let _ = self
                 .docker
@@ -3092,88 +3116,6 @@ impl ContainerRuntime {
             })
             .filter_map(|c| c.id.filter(|id| !id.is_empty()))
             .collect())
-    }
-
-    /// Replaces never-started container `name` (`id`, `i`) by one with `env` and
-    /// `ports` added to its published ports; everything else (image,
-    /// command, labels, runtime, restore annotation) is kept. Returns the
-    /// new container's id.
-    async fn recreate(
-        &self,
-        name: &str,
-        id: &str,
-        i: &bollard::models::ContainerInspectResponse,
-        env: Vec<String>,
-        ports: &[u16],
-    ) -> Result<String> {
-        let cfg = i.config.clone().unwrap_or_default();
-        let mut hc = i.host_config.clone().unwrap_or_default();
-        let mut bindings = hc.port_bindings.clone().unwrap_or_default();
-        let mut exposed = cfg.exposed_ports.clone().unwrap_or_default();
-        for p in ports {
-            let key = format!("{p}/tcp");
-            if !exposed.contains(&key) {
-                exposed.push(key.clone());
-            }
-            bindings.entry(key).or_insert_with(|| {
-                Some(vec![PortBinding {
-                    host_ip: Some("127.0.0.1".into()),
-                    host_port: Some(String::new()),
-                }])
-            });
-        }
-        hc.port_bindings = Some(bindings);
-        let mut labels = cfg.labels;
-        let networking_config = match self.mac_config(name).await? {
-            Some((net, mac)) => {
-                labels
-                    .get_or_insert_with(Default::default)
-                    .insert(egress::LABEL_MAC.into(), mac);
-                Some(net)
-            }
-            None => None,
-        };
-        if egress::blocks(name) {
-            hc.cap_drop = Some(vec!["NET_RAW".into()]);
-        }
-        let body = ContainerCreateBody {
-            image: cfg.image,
-            env: Some(env),
-            entrypoint: cfg.entrypoint,
-            cmd: cfg.cmd,
-            labels,
-            exposed_ports: (!exposed.is_empty()).then_some(exposed),
-            working_dir: cfg.working_dir,
-            user: cfg.user,
-            stop_signal: cfg.stop_signal,
-            // Kept as created (off, see `create_body`).
-            healthcheck: cfg.healthcheck.or_else(|| Some(no_healthcheck())),
-            host_config: Some(hc),
-            networking_config,
-            ..Default::default()
-        };
-        self.docker
-            .remove_container(
-                id,
-                Some(RemoveContainerOptions {
-                    force: true,
-                    ..Default::default()
-                }),
-            )
-            .await
-            .map_err(engine_err)?;
-        let made = self
-            .docker
-            .create_container(
-                Some(CreateContainerOptions {
-                    name: Some(name.to_string()),
-                    platform: String::new(),
-                }),
-                body,
-            )
-            .await
-            .map_err(engine_err)?;
-        created_id(name, made)
     }
 
     /// A fresh start served by golden checkpoint `rec`: the container is
@@ -3257,8 +3199,12 @@ impl ContainerRuntime {
         }
         .await;
         if booted.is_err() {
-            self.unpolice(&spec.name, created.resolv_key.as_deref())
-                .await;
+            self.unpolice(
+                &spec.name,
+                Some(&created.mac),
+                created.resolv_key.as_deref(),
+            )
+            .await;
             self.remove_force(target).await;
         }
         booted
@@ -4754,6 +4700,7 @@ mod tests {
         // Images the backend writes carry the label through a LABEL change.
         assert_eq!(image_kind(CKPT_REPO, "sb-rebind"), "intermediate");
         assert_eq!(image_kind(CKPT_REPO, "fork-x"), "intermediate");
+        assert_eq!(image_kind(rebind::REBIND_REPO, "sb.1f"), "intermediate");
         assert_eq!(image_kind(CKPT_REPO, "mine"), "checkpoint");
         assert_eq!(image_kind("cua-vmm/build", "cua-b-1"), "build-image");
         assert_eq!(
@@ -5783,6 +5730,7 @@ mod tests {
         winner_policy.allow.push("1.1.1.1/32".into());
         let winner = egress::Kept {
             policy: winner_policy,
+            mac: None,
             table: Some("cua_winner".into()),
             network: None,
             tree: Some("tree-winner".into()),

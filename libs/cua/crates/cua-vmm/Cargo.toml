@@ -79,6 +79,8 @@ thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 filetime = "0.2"
+# The OS's cryptographic generator (`host::random_bytes`), on every host.
+rand.workspace = true
 # RFB client for `vnc::capture_png` (MIT OR Apache-2.0).
 vnc = { package = "vnc-rs", version = "0.6", optional = true }
 png = { version = "0.18", optional = true }

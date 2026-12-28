@@ -261,7 +261,7 @@ final class Server: @unchecked Sendable {
                     }
                     Logger.info(
                         "Processing stop VM request",
-                        metadata: ["method": request.method, "path": request.path])
+                        metadata: Self.logMetadata(for: request))
                     var storage: String? = nil
                     var force = false
                     var timeout = VM.defaultStopTimeout

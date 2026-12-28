@@ -4,17 +4,36 @@
 export PULL_IN_PROGRESS=0
 
 # curl for the Lume API. The server accepts loopback Host names only, and
-# requires its API token: LUME_API_TOKEN, or the host's server.token mounted
-# at LUME_API_TOKEN_FILE.
+# requires its API token: LUME_API_TOKEN, or (for loopback hosts and
+# host.docker.internal) the host's server.token mounted at LUME_API_TOKEN_FILE.
 lume_curl() {
+    local api_host="${LUME_API_HOST:-host.docker.internal}"
+    local api_host_lc
+    api_host_lc="$(printf '%s' "$api_host" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
     local token="${LUME_API_TOKEN:-}"
     local token_file="${LUME_API_TOKEN_FILE:-/run/lume/server.token}"
-    if [ -z "$token" ] && [ -r "$token_file" ]; then
-        token=$(tr -d '[:space:]' < "$token_file")
+    token="${token#"${token%%[![:space:]]*}"}"
+    token="${token%"${token##*[![:space:]]}"}"
+    if [ -z "$token" ] && [ -r "$token_file" ] && [ ! -d "$token_file" ]; then
+        case "$api_host_lc" in
+            localhost|127.0.0.1|::1|"[::1]"|host.docker.internal)
+                token="$(< "$token_file")"
+                token="${token#"${token%%[![:space:]]*}"}"
+                token="${token%"${token##*[![:space:]]}"}"
+                ;;
+        esac
     fi
     if [ -z "$token" ]; then
         echo "Warning: no Lume API token. Mount ~/.lume/server.token at $token_file or set LUME_API_TOKEN." >&2
+        curl -H "Host: localhost:${LUME_API_PORT:-7777}" "$@"
+        return
     fi
+    case "$token" in
+        *\"*|*\\*|*[[:cntrl:]]*)
+            echo "Error: Lume API token contains unsupported characters." >&2
+            return 1
+            ;;
+    esac
     # Passed as a config file, so the token is not in the process arguments.
     curl -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") \
       -H "Host: localhost:${LUME_API_PORT:-7777}" "$@"

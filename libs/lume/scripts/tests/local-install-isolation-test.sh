@@ -73,7 +73,20 @@ cat > "$BIN/launchctl" <<'STUB'
 #!/bin/sh
 echo "launchctl $*" >> "$STUB_LOG_DIR/launchctl.log"
 STUB
-chmod +x "$BIN/swift" "$BIN/codesign" "$BIN/launchctl"
+cat > "$BIN/rm" <<'STUB'
+#!/bin/sh
+# Intercept legacy /tmp cleanup so this test never touches the host's /tmp.
+if [ "$#" -eq 2 ] && [ "$1" = "-f" ]; then
+  case "$2" in
+    /tmp/lume_daemon.local.log|/tmp/lume_daemon.local.error.log)
+      [ -n "${STUB_LOG_DIR:-}" ] && echo "rm $1 $2" >> "$STUB_LOG_DIR/rm.log"
+      exit 0
+      ;;
+  esac
+fi
+exec /bin/rm "$@"
+STUB
+chmod +x "$BIN/swift" "$BIN/codesign" "$BIN/launchctl" "$BIN/rm"
 
 # ---- helpers ---------------------------------------------------------------
 
@@ -101,8 +114,10 @@ same() { # description, before, after
 
 if stat -f %m / >/dev/null 2>&1; then
   mtime() { stat -f %m "$1"; }
+  mode() { stat -f %OLp "$1"; }
 else
   mtime() { stat -c %Y "$1"; }
+  mode() { stat -c %a "$1"; }
 fi
 
 # Every entry under the given paths, with content hash and mtime for files.
@@ -193,6 +208,7 @@ only_local_paths() {
       ./.local/share/lume-local/*) ;;
       ./.lume-local/*) ;;
       ./Library/LaunchAgents/com.trycua.lume_daemon.local.plist) ;;
+      ./Library/Logs/lume-local/*) ;;
       *) echo "unexpected path: $p" >&2; return 1 ;;
     esac
   done <<< "$1"
@@ -324,6 +340,8 @@ check "install without a service succeeds" test $? -eq 0
 check "the .local plist is gone" test ! -e "$H2/Library/LaunchAgents/com.trycua.lume_daemon.local.plist"
 check "the stable plist stays" test -f "$H2/Library/LaunchAgents/com.trycua.lume_daemon.plist"
 check "launchctl only saw the .local plist without a service" bash -c "! grep -v 'com.trycua.lume_daemon.local.plist' '$STUB_LOG_DIR/launchctl.log'"
+check "install without a service cleans legacy /tmp stdout log" grep -qx 'rm -f /tmp/lume_daemon.local.log' "$STUB_LOG_DIR/rm.log"
+check "install without a service cleans legacy /tmp error log" grep -qx 'rm -f /tmp/lume_daemon.local.error.log' "$STUB_LOG_DIR/rm.log"
 same "install without a service left the released Lume alone" \
   "$S2_BEFORE" "$(fingerprint $(stable_paths "$H2"))"
 H="$H_SAVE"
@@ -496,6 +514,94 @@ check "uninstall removed the daemon logs from the custom directory" test ! -e "$
 check "uninstall removed the custom home" test ! -e "$H6/real-vms/local home"
 check "uninstall kept the directory that held it" test -d "$H6/real-vms"
 same "uninstall of the custom home left the released Lume alone" "$S6_BEFORE" "$(fingerprint $(stable_paths "$H6"))"
+H="$H_SAVE"
+
+# ---- 3c. default log dir, private modes, legacy cleanup, symlink refusal -----
+
+H7="$TMP/home7"
+mkdir -p "$H7"
+seed_stable "$H7"
+S7_BEFORE="$(fingerprint $(stable_paths "$H7"))"
+I7_BEFORE="$(inventory "$H7")"
+run_default_logs() {
+  local script="$1"
+  shift
+  env -i HOME="$H7" PATH="$BIN:/usr/bin:/bin:/usr/sbin:/sbin" TERM=dumb \
+    STUB_LOG_DIR="$STUB_LOG_DIR" \
+    /bin/bash "$SRC/scripts/$script" "$@"
+}
+
+# Run with permissive umask 000 to verify log creation uses umask 077.
+reset_logs
+(umask 000 && run_default_logs install-local.sh) >/dev/null 2>&1
+check "default install without LUME_LOCAL_LOG_DIR succeeds" test $? -eq 0
+DEFAULT_LOGS7="$H7/Library/Logs/lume-local"
+P7="$H7/Library/LaunchAgents/com.trycua.lume_daemon.local.plist"
+ADDED7="$(diff <(printf '%s\n' "$I7_BEFORE") <(inventory "$H7") | sed -n 's/^> //p')"
+check "default install wrote only lume-local paths" only_local_paths "$ADDED7"
+check "default plist sets LUME_LOCAL_LOG_DIR to ~/Library/Logs/lume-local" test "$(plist_env "$P7" LUME_LOCAL_LOG_DIR)" = "$DEFAULT_LOGS7"
+check "default plist stdout log is under ~/Library/Logs/lume-local" grep -q "<string>$DEFAULT_LOGS7/lume_daemon.local.log</string>" "$P7"
+check "default plist stderr log is under ~/Library/Logs/lume-local" grep -q "<string>$DEFAULT_LOGS7/lume_daemon.local.error.log</string>" "$P7"
+check "default log directory mode is 700" test "$(mode "$DEFAULT_LOGS7")" = 700
+check "default stdout log mode is 600" test "$(mode "$DEFAULT_LOGS7/lume_daemon.local.log")" = 600
+check "default stderr log mode is 600" test "$(mode "$DEFAULT_LOGS7/lume_daemon.local.error.log")" = 600
+check "install cleans legacy /tmp stdout log" grep -qx 'rm -f /tmp/lume_daemon.local.log' "$STUB_LOG_DIR/rm.log"
+check "install cleans legacy /tmp error log" grep -qx 'rm -f /tmp/lume_daemon.local.error.log' "$STUB_LOG_DIR/rm.log"
+check "default wrapper exports ~/Library/Logs/lume-local" test \
+  "$(wrapper HOME="$H7" "$H7/.local/bin/lume-local" logs 2>&1)" = "stub-lume name=lume-local args=logs LUME_HOME=$H7/.lume-local LUME_LOCAL_LOG_DIR=$DEFAULT_LOGS7"
+
+# Pre-existing loose modes are tightened to 700/600.
+chmod 755 "$DEFAULT_LOGS7"
+chmod 644 "$DEFAULT_LOGS7/lume_daemon.local.log" "$DEFAULT_LOGS7/lume_daemon.local.error.log"
+run_default_logs install-local.sh >/dev/null 2>&1
+check "reinstall tightens log directory mode to 700" test "$(mode "$DEFAULT_LOGS7")" = 700
+check "reinstall tightens stdout log mode to 600" test "$(mode "$DEFAULT_LOGS7/lume_daemon.local.log")" = 600
+check "reinstall tightens stderr log mode to 600" test "$(mode "$DEFAULT_LOGS7/lume_daemon.local.error.log")" = 600
+
+# Default uninstall removes ~/Library/Logs/lume-local and legacy /tmp logs.
+reset_logs
+run_default_logs uninstall-local.sh --yes >/dev/null 2>&1
+check "default uninstall succeeds" test $? -eq 0
+check "default uninstall removed ~/Library/Logs/lume-local" test ! -e "$DEFAULT_LOGS7"
+check "default uninstall cleans legacy /tmp stdout log" grep -qx 'rm -f /tmp/lume_daemon.local.log' "$STUB_LOG_DIR/rm.log"
+check "default uninstall cleans legacy /tmp error log" grep -qx 'rm -f /tmp/lume_daemon.local.error.log' "$STUB_LOG_DIR/rm.log"
+same "default install and uninstall left the released Lume alone" "$S7_BEFORE" "$(fingerprint $(stable_paths "$H7"))"
+
+# Symlinks pointing to non-stable targets are refused (never followed or chmodded).
+VICTIM_DIR="$TMP/victim-dir"
+VICTIM_FILE="$TMP/victim-file"
+mkdir -p "$VICTIM_DIR"
+chmod 755 "$VICTIM_DIR"
+printf 'keep\n' > "$VICTIM_FILE"
+chmod 644 "$VICTIM_FILE"
+H_SAVE="$H"
+H="$H7"
+ln -s "$VICTIM_DIR" "$H7/log-dir-link"
+ln -s "$TMP/nonexistent-dir" "$H7/log-dir-dangling"
+expect_refused "install with symlinked LUME_LOCAL_LOG_DIR" LUME_LOCAL_LOG_DIR="$H7/log-dir-link" install-local.sh
+expect_refused "install with symlinked LUME_LOCAL_LOG_DIR (trailing slash)" LUME_LOCAL_LOG_DIR="$H7/log-dir-link/" install-local.sh
+expect_refused "install with symlinked LUME_LOCAL_LOG_DIR (trailing /.)" LUME_LOCAL_LOG_DIR="$H7/log-dir-link/." install-local.sh
+expect_refused "install with dangling symlink LUME_LOCAL_LOG_DIR" LUME_LOCAL_LOG_DIR="$H7/log-dir-dangling" install-local.sh
+expect_refused "install with relative LUME_LOCAL_LOG_DIR" LUME_LOCAL_LOG_DIR="relative/logs" install-local.sh
+expect_refused "uninstall with symlinked LUME_LOCAL_LOG_DIR" LUME_LOCAL_LOG_DIR="$H7/log-dir-link" uninstall-local.sh --yes
+mkdir -p "$H7/log-file-sym"
+ln -s "$VICTIM_FILE" "$H7/log-file-sym/lume_daemon.local.log"
+expect_refused "install with symlinked stdout log (non-stable target)" LUME_LOCAL_LOG_DIR="$H7/log-file-sym" install-local.sh
+expect_refused "uninstall with symlinked stdout log (non-stable target)" LUME_LOCAL_LOG_DIR="$H7/log-file-sym" uninstall-local.sh --yes
+rm "$H7/log-file-sym/lume_daemon.local.log"
+ln -s "$TMP/nonexistent-file" "$H7/log-file-sym/lume_daemon.local.error.log"
+expect_refused "install with dangling symlink stderr log" LUME_LOCAL_LOG_DIR="$H7/log-file-sym" install-local.sh
+rm "$H7/log-file-sym/lume_daemon.local.error.log"
+ln -s "$VICTIM_DIR" "$H7/Library/Logs/lume-local"
+reset_logs
+run_default_logs install-local.sh >/dev/null 2>&1
+check "default install refuses symlinked ~/Library/Logs/lume-local" test $? -eq 2
+check "default install symlink refusal ran no swift" test ! -e "$STUB_LOG_DIR/swift.log"
+rm "$H7/Library/Logs/lume-local"
+check "victim dir permissions unchanged" test "$(mode "$VICTIM_DIR")" = 755
+check "victim dir still empty" test -z "$(ls -A "$VICTIM_DIR")"
+check "victim file contents unchanged" test "$(cat "$VICTIM_FILE")" = "keep"
+check "victim file permissions unchanged" test "$(mode "$VICTIM_FILE")" = 644
 H="$H_SAVE"
 
 # ---- 4. bridged-entitlement build: an .app named lume-local -------------------

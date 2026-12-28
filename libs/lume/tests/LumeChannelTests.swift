@@ -40,8 +40,12 @@ struct LumeChannelTests {
         #expect(c.lumeAPI == "http://127.0.0.1:7787")
         #expect(c.lumeDir(userHome: fakeHome).path == "/Users/dev/.lume-local")
         #expect(c.lumeDaemonLabel == "com.trycua.lume_daemon.local")
-        #expect(c.lumeDaemonLogPath(environment: [:]) == "/tmp/lume_daemon.local.log")
-        #expect(c.lumeDaemonErrorLogPath(environment: [:]) == "/tmp/lume_daemon.local.error.log")
+        #expect(
+            c.lumeDaemonLogPath(environment: [:], userHome: fakeHome)
+                == fakeHome.path + "/Library/Logs/lume-local/lume_daemon.local.log")
+        #expect(
+            c.lumeDaemonErrorLogPath(environment: [:], userHome: fakeHome)
+                == fakeHome.path + "/Library/Logs/lume-local/lume_daemon.local.error.log")
         #expect(c.lumeLogDir(userHome: fakeHome).path == "/Users/dev/Library/Logs/lume-local")
         #expect(!c.supportsSelfUpdate)
     }
@@ -262,11 +266,13 @@ struct LumeChannelTests {
         #expect(
             LumeChannel.local.lumeDaemonLogPath(environment: ["LUME_LOCAL_LOG_DIR": "/var/tmp/lume-logs/"])
                 == "/var/tmp/lume-logs/lume_daemon.local.log")
-        // Unset, empty or relative falls back to /tmp.
+        // Unset, empty or relative falls back to ~/Library/Logs/lume-local.
         for value in [nil, "", "relative/logs"] {
             var e: [String: String] = [:]
             if let value { e["LUME_LOCAL_LOG_DIR"] = value }
-            #expect(LumeChannel.local.lumeDaemonLogDir(environment: e) == "/tmp")
+            #expect(
+                LumeChannel.local.lumeDaemonLogDir(environment: e, userHome: fakeHome)
+                    == fakeHome.path + "/Library/Logs/lume-local")
         }
         // Stable's logs do not move, and stay out of the shared /tmp.
         #expect(
@@ -302,9 +308,9 @@ struct LumeChannelTests {
         #expect(Logs.readLogFile(path: info) == "one\ntwo\nthree")
         #expect(Logs.readLogFile(path: error) == "boom")
 
-        // Without the variable the same readers look in /tmp, not in the custom directory.
-        let fallback = LumeChannel.local.lumeDaemonLogPath(environment: [:])
-        #expect(fallback == "/tmp/lume_daemon.local.log")
+        // Without the variable the same readers look in ~/Library/Logs/lume-local, not in the custom directory.
+        let fallback = LumeChannel.local.lumeDaemonLogPath(environment: [:], userHome: fakeHome)
+        #expect(fallback == fakeHome.path + "/Library/Logs/lume-local/lume_daemon.local.log")
         #expect(!fallback.hasPrefix(custom.path))
     }
 

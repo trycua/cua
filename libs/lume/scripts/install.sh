@@ -489,10 +489,22 @@ cleanup_deprecated_auto_updater() {
 # earlier versions wrote to /tmp: those were world-readable and could hold
 # request bodies and VNC passwords.
 prepare_daemon_logs() {
-  mkdir -p "$LOG_DIR"
-  chmod 700 "$LOG_DIR"
-  touch "$LOG_DIR/lume_daemon.log" "$LOG_DIR/lume_daemon.error.log"
-  chmod 600 "$LOG_DIR/lume_daemon.log" "$LOG_DIR/lume_daemon.error.log"
+  local raw p
+  for raw in "$LOG_DIR" "$LOG_DIR/lume_daemon.log" "$LOG_DIR/lume_daemon.error.log"; do
+    p="$raw"
+    while [ "$p" != "/" ]; do
+      case "$p" in
+        */) p="${p%/}"; p="${p:-/}" ;;
+        */.) p="${p%/.}"; p="${p:-/}" ;;
+        *) break ;;
+      esac
+    done
+    if [ -L "$p" ]; then
+      echo "${RED:-}Error: refusing daemon log path '$raw': path must not be a symlink.${NORMAL:-}" >&2
+      return 1
+    fi
+  done
+  (umask 077 && mkdir -p "$LOG_DIR" && chmod 700 "$LOG_DIR" && : >> "$LOG_DIR/lume_daemon.log" && : >> "$LOG_DIR/lume_daemon.error.log" && chmod 600 "$LOG_DIR/lume_daemon.log" "$LOG_DIR/lume_daemon.error.log")
   rm -f /tmp/lume_daemon.log 2>/dev/null || true
   rm -f /tmp/lume_daemon.error.log 2>/dev/null || true
 }
@@ -588,6 +600,8 @@ main() {
       rm -f "$WRAPPER_SCRIPT"
     fi
 
+    prepare_daemon_logs
+
     # Create the plist file - runs lume via the wrapper script
     # The wrapper delegates to lume.app/Contents/MacOS/lume
     cat <<EOF > "$PLIST_PATH"
@@ -631,7 +645,6 @@ EOF
 
     # Set permissions
     chmod 644 "$PLIST_PATH"
-    prepare_daemon_logs
 
     # Load the LaunchAgent
     echo "Loading LaunchAgent..."
@@ -655,6 +668,8 @@ EOF
     else
       echo "Skipping Lume background service (LaunchAgent) setup as requested (use --no-background-service)."
     fi
+    rm -f /tmp/lume_daemon.log 2>/dev/null || true
+    rm -f /tmp/lume_daemon.error.log 2>/dev/null || true
   fi
 
   cleanup_deprecated_auto_updater

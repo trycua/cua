@@ -111,6 +111,9 @@ struct ServerAuthTests {
         let refused: [String?] = [
             "text/plain", "text/plain;charset=UTF-8", "application/x-www-form-urlencoded",
             "multipart/form-data; boundary=x", "text/plain; application/json",
+            "application/json, text/plain", "text/plain, application/json",
+            "application/json; charset=utf-8, text/plain",
+            "application/json; charset=utf-8, application/json",
             "application/jsonx", "", nil,
         ]
         for type in refused {
@@ -132,6 +135,68 @@ struct ServerAuthTests {
         #expect(
             try await send("POST", "/lume/pull/cancel", ["Content-Type": nil]).statusCode
                 == .badRequest)
+        // Mixed-case duplicate Content-Type headers are joined and refused.
+        #expect(
+            try await send(
+                "POST", "/lume/pull/cancel",
+                [
+                    "Content-Type": "application/json; charset=utf-8",
+                    "content-type": "text/plain",
+                ],
+                body: "{}"
+            ).statusCode == .unsupportedMediaType)
+    }
+
+    @Test("HTTPRequest(data:) joins duplicate headers case-insensitively")
+    func legacyHTTPRequestJoinsDuplicateHeaders() async throws {
+        let dupHost = try #require(
+            HTTPRequest(
+                data: Data(
+                    ("GET /lume/config HTTP/1.1\r\n"
+                        + "Host: 127.0.0.1:7777\r\n"
+                        + "host: attacker.example\r\n"
+                        + "Authorization: Bearer \(testAPIToken)\r\n\r\n").utf8)))
+        #expect(dupHost.header("Host") == "127.0.0.1:7777, attacker.example")
+        #expect(try await server.handleRequest(dupHost).statusCode == .forbidden)
+
+        let dupAuth = try #require(
+            HTTPRequest(
+                data: Data(
+                    ("GET /lume/config HTTP/1.1\r\n"
+                        + "Host: 127.0.0.1:7777\r\n"
+                        + "Authorization: Bearer wrong\r\n"
+                        + "authorization: Bearer \(testAPIToken)\r\n\r\n").utf8)))
+        #expect(dupAuth.header("Authorization") == "Bearer wrong, Bearer \(testAPIToken)")
+        #expect(try await server.handleRequest(dupAuth).statusCode == .unauthorized)
+
+        let dupType = try #require(
+            HTTPRequest(
+                data: Data(
+                    ("POST /lume/pull/cancel HTTP/1.1\r\n"
+                        + "Host: 127.0.0.1:7777\r\n"
+                        + "Authorization: Bearer \(testAPIToken)\r\n"
+                        + "Content-Type: application/json; charset=utf-8\r\n"
+                        + "CONTENT-TYPE: text/plain\r\n\r\n{}").utf8)))
+        #expect(dupType.header("Content-Type") == "application/json; charset=utf-8, text/plain")
+        #expect(try await server.handleRequest(dupType).statusCode == .unsupportedMediaType)
+
+        let emptyOrigin = try #require(
+            HTTPRequest(
+                data: Data(
+                    ("GET /lume/config HTTP/1.1\r\n"
+                        + "Host: 127.0.0.1:7777\r\n"
+                        + "Authorization: Bearer \(testAPIToken)\r\n"
+                        + "Origin:\r\n\r\n").utf8)))
+        #expect(emptyOrigin.header("Origin") == "")
+        #expect(try await server.handleRequest(emptyOrigin).statusCode == .forbidden)
+
+        let valid = try #require(
+            HTTPRequest(
+                data: Data(
+                    ("GET /lume/config HTTP/1.1\r\n"
+                        + "Host: 127.0.0.1:7777\r\n"
+                        + "Authorization: Bearer \(testAPIToken)\r\n\r\n").utf8)))
+        #expect(try await server.handleRequest(valid).statusCode == .ok)
     }
 
     // MARK: - Logs
@@ -144,12 +209,24 @@ struct ServerAuthTests {
         #expect(
             Server.logMetadata(for: request)
                 == ["method": "POST", "path": "/lume/vms/x/run", "bodyBytes": "26"])
+        let stop = HTTPRequest(
+            method: "POST", path: "/lume/vms/x/stop?token=stop-secret",
+            headers: testAPIHeaders, body: Data(#"{"force":true}"#.utf8))
+        #expect(
+            Server.logMetadata(for: stop)
+                == ["method": "POST", "path": "/lume/vms/x/stop", "bodyBytes": "14"])
+        let stopEmbedded = HTTPRequest(
+            method: "POST", path: "/lume/vms/x?token=stop-secret/stop",
+            headers: testAPIHeaders, body: nil)
+        #expect(
+            Server.logMetadata(for: stopEmbedded)
+                == ["method": "POST", "path": "/lume/vms/x", "bodyBytes": "0"])
         let response = HTTPResponse(
             statusCode: .ok, body: #"{"vncUrl":"vnc://:vnc-secret@127.0.0.1:5901"}"#)
         #expect(Server.logMetadata(for: response) == ["statusCode": "200", "bodyBytes": "45"])
     }
 
-    @Test("The sources log no body, VNC URL or password")
+    @Test("The sources log no body, query string, VNC URL or password")
     func sourcesLogNoSecrets() throws {
         let sources = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("src")
@@ -157,6 +234,8 @@ struct ServerAuthTests {
             let text = try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
             // Each Logger call, up to the parenthesis that closes it.
             for call in text.components(separatedBy: "Logger.").dropFirst() {
+                guard ["debug(", "info(", "warning(", "error("].contains(where: call.hasPrefix)
+                else { continue }
                 var depth = 0
                 var statement = ""
                 for character in call {
@@ -167,7 +246,10 @@ struct ServerAuthTests {
                         if depth == 0 { break }
                     }
                 }
-                for secret in ["\"body\"", "bodyString", "vncInfo", ": url", "externalUrl", "\\(password", ": password", "vncPassword"] {
+                for secret in [
+                    "\"body\"", "bodyString", "vncInfo", ": url", "externalUrl",
+                    "\\(password", ": password", "vncPassword", "request.path", "request.headers",
+                ] {
                     #expect(!statement.contains(secret), "\(file): Logger.\(statement)")
                 }
             }

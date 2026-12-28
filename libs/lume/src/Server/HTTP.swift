@@ -41,13 +41,24 @@ struct HTTPRequest {
         self.method = requestLine[0]
         self.path = requestLine[1]
         
-        // Parse headers
+        // Parse headers, joining duplicates (case-insensitively) with ", " so a
+        // second header never overwrites the first.
         var headers: [String: String] = [:]
         for line in headerLines.dropFirst() {
-            let headerComponents = line.split(separator: ":", maxSplits: 1).map(String.init)
+            let headerComponents = line.split(
+                separator: ":", maxSplits: 1, omittingEmptySubsequences: false
+            ).map(String.init)
             if headerComponents.count == 2 {
-                headers[headerComponents[0].trimmingCharacters(in: .whitespaces)] = 
-                    headerComponents[1].trimmingCharacters(in: .whitespaces)
+                let name = headerComponents[0].trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty else { continue }
+                let value = headerComponents[1].trimmingCharacters(in: .whitespaces)
+                if let existing = headers.keys.first(where: {
+                    $0.caseInsensitiveCompare(name) == .orderedSame
+                }) {
+                    headers[existing] = "\(headers[existing]!), \(value)"
+                } else {
+                    headers[name] = value
+                }
             }
         }
         self.headers = headers

@@ -172,7 +172,8 @@ struct RequestGuard: Sendable {
     }
 
     private static func isJSON(_ contentType: String?) -> Bool {
-        let mediaType = contentType?.split(separator: ";", omittingEmptySubsequences: false).first
+        guard let contentType, !contentType.contains(",") else { return false }
+        let mediaType = contentType.split(separator: ";", omittingEmptySubsequences: false).first
         return mediaType?.trimmingCharacters(in: .whitespaces).lowercased() == "application/json"
     }
 

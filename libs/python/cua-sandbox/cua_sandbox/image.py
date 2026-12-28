@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
+from cua_sandbox._guest_commands import check_packages, export_lines
 from cua_sandbox._paths import cua_home, patched_or
 
 logger = logging.getLogger(__name__)
@@ -717,37 +718,37 @@ class Image:
     def to_cloud_init(self) -> str:
         """Generate a cloud-init user-data script from the image layers.
 
-        Raises ``ValueError`` for a ``pwa_install`` layer with an unsafe manifest
-        URL or with ``builder="bubblewrap"``.
+        Raises ``ValueError`` for an unsafe environment variable name or package
+        spec, and for a ``pwa_install`` layer with an unsafe manifest URL or with
+        ``builder="bubblewrap"``.
         """
         lines = ["#!/bin/bash", "set -e"]
-        for k, v in self._env:
-            lines.append(f"export {k}={v!r}")
+        lines.extend(export_lines(self._env))
         for layer in self._layers:
             lt = layer["type"]
             if lt == "apt_install":
-                pkgs = " ".join(layer["packages"])
+                pkgs = shlex.join(check_packages("apt", layer["packages"]))
                 lines.append(f"apt-get update && apt-get install -y {pkgs}")
             elif lt == "brew_install":
-                pkgs = " ".join(layer["packages"])
+                pkgs = shlex.join(check_packages("brew", layer["packages"]))
                 lines.append(f"brew install {pkgs}")
             elif lt == "winget_install":
-                for pkg in layer["packages"]:
+                for pkg in check_packages("winget", layer["packages"]):
                     lines.append(
-                        f"winget install --accept-source-agreements --accept-package-agreements -e --id {pkg}"
+                        f"winget install --accept-source-agreements --accept-package-agreements -e --id {shlex.quote(pkg)}"
                     )
             elif lt == "uv_install":
-                pkgs = " ".join(layer["packages"])
+                pkgs = shlex.join(check_packages("uv", layer["packages"]))
                 lines.append(f"uv add --directory ~/cua-server {pkgs}")
             elif lt == "choco_install":
-                pkgs = " ".join(layer["packages"])
+                pkgs = shlex.join(check_packages("choco", layer["packages"]))
                 lines.append(f"choco install -y {pkgs}")
             elif lt == "pip_install":
-                pkgs = " ".join(layer["packages"])
+                pkgs = shlex.join(check_packages("pip", layer["packages"]))
                 lines.append(f"pip install {pkgs}")
             elif lt == "apk_install":
-                for apk in layer["packages"]:
-                    lines.append(f"adb install {apk}")
+                for apk in check_packages("apk", layer["packages"]):
+                    lines.append(f"adb install {shlex.quote(apk)}")
             elif lt == "pwa_install":
                 from cua_sandbox.runtime._twa_manifest import validate_manifest_url
 

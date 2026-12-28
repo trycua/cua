@@ -9,14 +9,17 @@ delivery talk to ``lume serve`` directly. The guest daemon is cua-spacesd.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import math
 import os
+import plistlib
 import sys
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 import httpx
+from cua_sandbox._guest_commands import check_env, private_guest_path
 from cua_sandbox.image import Image
 
 if TYPE_CHECKING:
@@ -46,6 +49,34 @@ _SPACESD_AGENT_SH = (
     f'[ -f "$HOME/Library/LaunchAgents/$L.plist" ] || L={LEGACY_SPACESD_LAUNCH_AGENT}; '
     'P="$HOME/Library/LaunchAgents/$L.plist"; '
 )
+
+
+async def _set_agent_env(executor: Any, variables: Iterable[tuple[str, str]]) -> None:
+    """Set ``variables`` in the launch agent of cua-spacesd, for its next start.
+
+    They are merged from an uploaded plist: PlistBuddy would parse a value on its
+    command line, and every process in the guest could read it there.
+    """
+    from cua_sandbox.builder.build import _require_success
+
+    values = dict(check_env(variables))
+    path = private_guest_path(".plist")
+    content = base64.b64encode(plistlib.dumps(values, fmt=plistlib.FMT_BINARY)).decode()
+    what = "Setting the environment variables of cua-spacesd"
+    _require_success(await executor.write_file(path, content, permissions=0o600), what)
+    # Merge keeps existing keys, so the old ones are deleted first.
+    _require_success(
+        await executor.run_command(
+            _SPACESD_AGENT_SH + f"""T={path}; trap 'rm -f "$T"' EXIT; B=/usr/libexec/PlistBuddy
+[ -f "$P" ] || {{ echo "cua-spacesd has no launch agent" >&2; exit 1; }}
+"$B" -c "Add :EnvironmentVariables dict" "$P" >/dev/null 2>&1
+for K in {" ".join(values)}; do
+    "$B" -c "Delete :EnvironmentVariables:$K" "$P" >/dev/null 2>&1
+done
+"$B" -c "Merge $T :EnvironmentVariables" "$P" && chmod 600 "$P\""""
+        ),
+        what,
+    )
 
 
 def _lume_path() -> str | None:
@@ -614,27 +645,15 @@ class LumeRuntime(NativeRuntime):
         executor = await LayerExecutor.for_sandbox(
             info.native, os_type=image.os_type, ready_timeout=self.env_ready_timeout
         )
-        if env_items and image.os_type != "windows":
-            if image.os_type == "macos":
-                # macOS: the guest daemon (cua-spacesd) runs under launchd
-                # with an explicit EnvironmentVariables dict in its plist.
-                # launchctl setenv is ignored by such services, so we must add
-                # vars to the plist directly via PlistBuddy, then reload it.
-                import re as _re
+        if env_items:
+            from cua_sandbox.builder.build import _apply_env
 
-                for k, v in env_items:
-                    # Validate key: must be a safe identifier (alphanumeric + _)
-                    if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
-                        raise ValueError(f"Unsafe env var name: {k!r}")
-                    # Escape value for PlistBuddy: single-quote the shell arg,
-                    # and escape any single quotes within the value itself.
-                    safe_v = v.replace("'", "'\\''")
-                    # Use Set if key exists, Add otherwise
-                    await executor.run_command(
-                        _SPACESD_AGENT_SH
-                        + f"/usr/libexec/PlistBuddy -c 'Set :EnvironmentVariables:{k} {safe_v}' \"$P\" 2>/dev/null || "
-                        f"/usr/libexec/PlistBuddy -c 'Add :EnvironmentVariables:{k} string {safe_v}' \"$P\""
-                    )
+            await _apply_env(executor, image)
+            if image.os_type == "macos":
+                # The guest daemon (cua-spacesd) runs under launchd with an
+                # explicit EnvironmentVariables dict in its plist and ignores
+                # launchctl setenv, so the variables go into the plist too.
+                await _set_agent_env(executor, env_items)
                 # Reload via lume ssh from the host — bootout from inside the
                 # guest would kill the daemon that is executing this command.
                 lume_bin = _lume_path() or "lume"
@@ -656,24 +675,6 @@ class LumeRuntime(NativeRuntime):
                 executor = await LayerExecutor.for_sandbox(
                     info.native, os_type=image.os_type, ready_timeout=self.env_ready_timeout
                 )
-            else:
-                import re as _re
-                import shlex as _shlex
-
-                sudo = "sudo"
-                # Validate all keys up front
-                for k, _ in env_items:
-                    if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
-                        raise ValueError(f"Unsafe env var name: {k!r}")
-                await executor.run_command(
-                    f"printf '#!/bin/sh\\n' | {sudo} tee /etc/profile.d/cua-env.sh > /dev/null"
-                )
-                for k, v in env_items:
-                    quoted_v = _shlex.quote(v)
-                    await executor.run_command(
-                        f"printf 'export {k}=%s\\n' {quoted_v} "
-                        f"| {sudo} tee -a /etc/profile.d/cua-env.sh > /dev/null"
-                    )
         for src, dst in file_items:
             await executor.execute_layers([{"type": "copy", "src": src, "dst": dst}])
         if image._layers:

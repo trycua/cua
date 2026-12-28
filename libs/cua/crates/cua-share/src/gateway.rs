@@ -24,6 +24,8 @@ use http::{HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 
+#[cfg(unix)]
+use cua_sandbox_core::cua_spacesd_client::accept::accept;
 use cua_sandbox_core::proxy::{Forwarder, ProxyRoute};
 
 use crate::GwBody;
@@ -475,7 +477,8 @@ impl Gateway {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         let gw = self;
         let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
+            loop {
+                let stream = accept(&listener, "share gateway").await;
                 let gw = gw.clone();
                 tokio::spawn(async move {
                     let svc = hyper::service::service_fn(move |req: Request<Incoming>| {

@@ -411,13 +411,7 @@ async fn accept_loop(
             _ = stopped.changed() => break,
         };
         let inbound = tokio::select! {
-            r = listener.accept() => match r {
-                Ok((s, _)) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, "tunnel listener failed");
-                    break;
-                }
-            },
+            s = crate::accept::accept(&listener, "tunnel port forward") => s,
             _ = stopped.changed() => break,
         };
         // Reap finished connections so the set stays bounded.

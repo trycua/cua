@@ -61,6 +61,7 @@ sha2 = { workspace = true, features = ["asm"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 cua-spacesd-client = { path = ".", features = ["testing"] }
+tokio = { workspace = true, features = ["test-util"] }
 tempfile.workspace = true
 # tests/emudhra_distrust.rs: prove the verifier refuses the compromised eMudhra
 # intermediates (rustls-webpki >= 0.103.16) for both webpki-roots lines in use.

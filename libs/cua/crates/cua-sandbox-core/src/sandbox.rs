@@ -16,6 +16,7 @@ pub use cua_image::{
     sidecar::Sidecar,
     spec::ImageLayer,
 };
+use cua_spacesd_client::accept::{Listener, accept};
 use cua_spacesd_client::{ConnectOptions, SpacesdClient};
 
 use crate::placement::{self, Kind, On, Runtime};
@@ -4459,18 +4460,10 @@ impl Tunnel {
     }
 
     /// A loopback HTTP proxy to a provider's URL for a guest port, adding
-    /// its access headers to every request.
+    /// its access headers to every request it lets through
+    /// ([`crate::proxy::Callers::Local`]).
     async fn forward_proxy(&self, port: u16, ep: ServiceEndpoint) -> Result<Forward> {
-        let router = move |pq: &str| -> crate::proxy::RouteFuture {
-            let route = crate::proxy::ProxyRoute {
-                url: crate::proxy::join_url(&ep.url, pq),
-                headers: ep.headers.clone(),
-            };
-            Box::pin(async move { crate::proxy::RouteDecision::Forward(route) })
-        };
-        let proxy =
-            crate::proxy::HttpProxy::start(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::new(router))
-                .await?;
+        let proxy = crate::proxy::forward_to(ep.url, ep.headers).await?;
         let local = proxy.local_addr();
         Ok(Forward {
             guest_port: port,
@@ -4523,17 +4516,7 @@ impl Tunnel {
                 let listener = TcpListener::bind("127.0.0.1:0").await?;
                 let local = listener.local_addr()?;
                 let target = host_port(&host, target_port);
-                let task = tokio::spawn(async move {
-                    while let Ok((mut inbound, _)) = listener.accept().await {
-                        let target = target.clone();
-                        tokio::spawn(async move {
-                            if let Ok(mut outbound) = TcpStream::connect(&target).await {
-                                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound)
-                                    .await;
-                            }
-                        });
-                    }
-                });
+                let task = tokio::spawn(relay_tcp(listener, target));
                 Ok(Forward {
                     guest_port: port,
                     local_addr: Some(local),
@@ -4545,6 +4528,20 @@ impl Tunnel {
                 })
             }
         }
+    }
+}
+
+/// Splices each connection of `listener` to `target` until the task is
+/// aborted.
+async fn relay_tcp<L: Listener<Conn = TcpStream> + Sync>(listener: L, target: String) {
+    loop {
+        let mut inbound = accept(&listener, "local port forward").await;
+        let target = target.clone();
+        tokio::spawn(async move {
+            if let Ok(mut outbound) = TcpStream::connect(&target).await {
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            }
+        });
     }
 }
 
@@ -4692,6 +4689,40 @@ fn local_env_token(o: &CreateOptions) -> Option<String> {
         .filter(|t| !t.is_empty())
         .cloned();
     given.or_else(|| (!o.os.eq_ignore_ascii_case("windows")).then(mint_env_token))
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+    use cua_spacesd_client::accept::FailFirst;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn failed_accepts_do_not_stop_a_port_forward() {
+        let guest = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = guest.local_addr().unwrap().to_string();
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = local.local_addr().unwrap();
+        let errors = [
+            std::io::ErrorKind::ConnectionAborted.into(),
+            std::io::Error::other("too many open files"),
+        ];
+        let forward = tokio::spawn(relay_tcp(FailFirst::new(local, errors), target));
+        for _ in 0..2 {
+            let exchange = async {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                client.write_all(b"ping").await.unwrap();
+                let (mut served, _) = guest.accept().await.unwrap();
+                let mut got = [0u8; 4];
+                served.read_exact(&mut got).await.unwrap();
+                assert_eq!(&got, b"ping");
+            };
+            tokio::time::timeout(Duration::from_secs(5), exchange)
+                .await
+                .unwrap();
+        }
+        forward.abort();
+    }
 }
 
 #[cfg(test)]

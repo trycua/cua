@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.46.22](https://github.com/trycua/cua/compare/cua-spaces-v0.46.21...cua-spaces-v0.46.22) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-auth:** drop outdated staged keychain copies on every write ([#10934](https://github.com/trycua/cua/issues/10934)) ([c20ddc7](https://github.com/trycua/cua/commit/c20ddc7c08f8856a20e2654fa6921d01129999cd))
+* **cua-vmm:** keep container egress rules, files and secrets apart and safe ([#10927](https://github.com/trycua/cua/issues/10927)) ([9874a1e](https://github.com/trycua/cua/commit/9874a1ee78fb01db26fd6e3f29c28ba499493c8b))
+
 ## [0.46.21](https://github.com/trycua/cua/compare/cua-spaces-v0.46.20...cua-spaces-v0.46.21) (2026-12-28)
 
 

@@ -555,7 +555,7 @@ impl DesktopBackend for LinuxBackend {
                 Ok(pid)
             }
             AppSpecData::AppId(name) | AppSpecData::Name(name) => {
-                let registry = self.bundle.driver.registry().clone();
+                let registry = self.bundle.driver.clone();
                 let arguments = serde_json::json!({
                     "name": name,
                     "additional_arguments": request.args,
@@ -757,7 +757,7 @@ impl DesktopBackend for LinuxBackend {
         }
     }
 
-    fn driver(&self) -> Option<Arc<cua_driver_core::driver_surface::DriverSurface>> {
+    fn driver(&self) -> Option<Arc<cua_driver_core::wire::Wire>> {
         Some(self.bundle.driver.clone())
     }
 

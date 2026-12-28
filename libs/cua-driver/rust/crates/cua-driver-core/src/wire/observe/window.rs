@@ -262,3 +262,92 @@ impl SnapshotUpdate {
         }
     }
 }
+
+pub(crate) fn window_response<S: crate::observations::SnapshotPayload>(
+    data: crate::engine::observe::window::WindowObservation,
+    rows: &crate::observations::Observations<S>,
+) -> crate::protocol::ToolResult {
+    use crate::{
+        background_input::{background_input_capability_report, ExactWindowTarget},
+        engine::observe::window::WindowObservation,
+        window_state_view::ViewContext,
+        wire,
+    };
+    let WindowObservation {
+        platform,
+        window,
+        walked,
+        mut image,
+        facts,
+        background,
+        timings,
+        attempts,
+        encode,
+        view,
+        update,
+        failure,
+    } = data;
+    let (pid, window_id) = window.key();
+    let pictured = image.is_some();
+    let mut structured = json!({"window_id": window_id, "pid": pid});
+    let mut notes = Vec::new();
+    if let Some(facts) = &facts {
+        wire::window_facts(window.pid.0, facts, &mut structured, &mut notes);
+    }
+    let shown = match image.as_ref().map(|image| &image.extent) {
+        Some(Extent::At(frame)) => Some(frame),
+        _ => facts.as_ref().and_then(|facts| facts.frame.as_ref()),
+    };
+    if let Some(frame) = shown {
+        structured["window_bounds"] = wire::frame(frame);
+    }
+    let mut parts = wire::ResponseParts {
+        platform,
+        window,
+        content: Vec::new(),
+        structured: &mut structured,
+    };
+    let nodes = parts.tree(
+        walked,
+        update.id,
+        view.key.query.as_deref(),
+        image.as_mut(),
+        facts.as_ref(),
+    );
+    parts.frame(update, image, failure.as_ref(), &view);
+    parts.content.extend(notes.into_iter().map(Content::text));
+    let mut content = parts.content;
+    if let Some((facts, keyboard)) = background {
+        let target = ExactWindowTarget {
+            pid: pid as u32,
+            window_id,
+        };
+        structured["background_input"] =
+            background_input_capability_report(target, &facts, keyboard, Some(pictured));
+    }
+    let attempts = attempts.map(|attempts| (attempts, failure.as_ref()));
+    wire::closing(view.display_only, &mut structured, |structured| {
+        timings.publish(window, encode, attempts, structured)
+    });
+    if !view.observation_only {
+        let focused = || {
+            let nodes = nodes.as_ref()?;
+            let index = nodes.focused()?;
+            let row = nodes.rows().find(|row| row.index == Some(index))?;
+            Some(wire::focused_row(&row))
+        };
+        window_state_view::apply(
+            rows,
+            &view.options,
+            &ViewContext {
+                pid,
+                window_id,
+                key: view.key,
+                focus_probe: Some(&focused),
+            },
+            &mut content,
+            &mut structured,
+        );
+    }
+    crate::engine::observe::response(content, structured)
+}

@@ -14,27 +14,22 @@ pub async fn probe_sdk() -> (
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static CALLS: AtomicUsize = AtomicUsize::new(0);
-    struct Probe(cua_driver_core::tool::ToolDef);
-    #[async_trait::async_trait]
-    impl cua_driver_core::tool::Tool for Probe {
-        fn def(&self) -> &cua_driver_core::tool::ToolDef {
-            &self.0
-        }
-        async fn invoke(&self, _: serde_json::Value) -> cua_driver_core::protocol::ToolResult {
-            CALLS.fetch_add(1, Ordering::SeqCst);
-            cua_driver_core::protocol::ToolResult::text("probe ran")
-        }
-    }
-    fn register(registry: &mut cua_driver_core::tool::ToolRegistry) {
-        registry.register(Box::new(Probe(cua_driver_core::tool::ToolDef {
-            name: "list_windows".into(),
-            description: "test probe".into(),
-            input_schema: serde_json::json!({"type": "object"}),
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        })));
+    fn register(registry: &mut cua_driver_core::wire::Wire) {
+        registry.register_handler(
+            cua_driver_core::wire::ToolDef {
+                name: "list_windows".into(),
+                description: "test probe".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            |_| async {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+                cua_driver_core::protocol::ToolResult::text("probe ran")
+            },
+        );
     }
     CALLS.store(0, Ordering::SeqCst);
     let driver =

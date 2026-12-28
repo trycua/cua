@@ -30,6 +30,7 @@ use cua_driver_core::{
 use cursor_overlay::CursorRegistry;
 use std::sync::{Arc, RwLock};
 
+#[derive(Clone)]
 pub(crate) struct ToolState {
     pub(crate) snapshots: Arc<Snapshots>,
     pub(crate) cursor_registry: Arc<CursorRegistry>,
@@ -77,8 +78,8 @@ impl Native {
     pub(super) fn tool(
         &self,
         operation: Operation,
-    ) -> cua_driver_core::os_backend::DesktopTool<Self> {
-        cua_driver_core::os_backend::DesktopTool::new(self.clone(), operation)
+    ) -> cua_driver_core::os_backend::TestOperation<Self> {
+        cua_driver_core::os_backend::TestOperation::new(self.clone(), operation)
     }
 }
 
@@ -89,6 +90,22 @@ impl OsBackend for Native {
     const PLATFORM: Platform = Platform::Windows;
 
     type Snapshot = crate::uia::snapshot::UiaSnapshot;
+    fn scoped(&self, rows: Arc<Snapshots>, captures: Arc<CaptureService>) -> Self {
+        let mut state = (*self.state).clone();
+        rows.set_window_owner_resolver(Arc::new(crate::win32::window_owner));
+        state.snapshots = rows;
+        state.capture_bridge = Some(WindowsCaptureBridge::new(captures));
+        Self {
+            state: Arc::new(state),
+            host: self.host.clone(),
+        }
+    }
+    fn resolver(
+        &self,
+        op: cua_driver_core::os_backend::Operation,
+    ) -> Option<cua_driver_core::window_target::TargetResolver> {
+        crate::registry::native::resolver(op, self.state.snapshots.token_pid_resolver())
+    }
     fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
     }

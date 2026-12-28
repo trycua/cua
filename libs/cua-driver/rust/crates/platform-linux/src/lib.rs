@@ -17,7 +17,7 @@
 // host) but its native backends are cfg'd out, which strands the shared
 // helpers they call. They are live on Linux, where dead_code stays enforced.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
-use cua_driver_core::tool::ToolRegistry;
+use cua_driver_core::wire::Wire;
 
 pub mod health_report;
 pub mod overlay;
@@ -331,20 +331,20 @@ pub fn no_display_hint() -> String {
     }
 }
 
-pub fn register_tools() -> ToolRegistry {
+pub fn register_tools() -> Wire {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
     registry::build_registry()
 }
 
-pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
+pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> Wire {
     register_tools_with_cursor_and_provider(None, cfg)
 }
 
 pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
-) -> ToolRegistry {
+) -> Wire {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
     let cursor_overlay_enabled = cfg.enabled;

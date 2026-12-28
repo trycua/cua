@@ -20,8 +20,8 @@ use cua_driver_contract::{
     compatibility::schema_subset_violations, is_action_result_tool, manifest, ActionResult,
     Platform, SchemaMode, ToolOutput,
 };
-use cua_driver_core::tool::advertised_capabilities_for;
 use cua_driver_core::tool_schema::shared_schema_violations;
+use cua_driver_core::wire::advertised_capabilities_for;
 use cua_driver_testkit::RawDriver;
 use serde_json::{json, Value};
 

@@ -54,7 +54,7 @@ use async_trait::async_trait;
 use cua_driver_core::{
     action_record::{ActionTransport, EscalationKind, EvidenceKind},
     background_input::BackgroundAction,
-    delivery::DeliveryMode,
+    command::DeliveryMode,
     desktop_state::{desktop, spawn_blocking},
     os_backend::{
         notes, Aimed, Attempt, DeliveryOutcome, FocusClick, Input, Key, Keys, Perform, Refusal,

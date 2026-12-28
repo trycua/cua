@@ -20,9 +20,9 @@ use crate::input::{ForegroundOptions, Request};
 use crate::wayland::{compositor, gate, PointerButton};
 use cua_driver_core::desktop_state::foreground::{hold, CLEANUP_CAP, POLL};
 use cua_driver_core::desktop_state::{DesktopMode, Window, Worker};
+use cua_driver_core::lanes::DesktopLease;
 use cua_driver_core::os_backend::{AfterRelease, DeliveryOutcome, Foreground};
 use cua_driver_core::screen_lock::{admit, LockScope};
-use cua_driver_core::tool::DesktopLease;
 
 pub mod lock_probe;
 

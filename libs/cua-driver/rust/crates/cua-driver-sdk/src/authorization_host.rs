@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use cua_driver_core::consent::{
+use cua_driver_core::wire::{
     ConsentAction, ConsentRequest, ProtectedConsentProvider, ProviderDecision,
 };
 use thiserror::Error;
@@ -133,8 +133,10 @@ fn export_request(request: &ConsentRequest) -> Result<DriverAuthorizationRequest
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::authorization::{PermissionMode, RiskClass};
-    use cua_driver_core::consent::ApprovalBroker;
+    use cua_driver_core::{
+        restrictions::Restrictions,
+        wire::{ToolDef, Wire},
+    };
 
     struct FakeHost {
         action: DriverAuthorizationAction,
@@ -153,36 +155,29 @@ mod tests {
         }
     }
 
-    fn request(broker: &ApprovalBroker) -> ConsentRequest {
-        broker.request(
-            PermissionMode::Standard,
-            "existing_profile",
-            RiskClass::R2,
-            "public",
-            "transport",
-            serde_json::json!({"pid": 42, "window_id": 7}),
-            "Attach to Chromium window 7",
-        )
-    }
-
     #[tokio::test]
     async fn host_allow_and_deny_map_to_exact_core_decisions() {
-        let allowing = SdkDriverAuthorizationHost::new(Arc::new(FakeHost {
-            action: DriverAuthorizationAction::Allow,
-        }));
-        let broker = ApprovalBroker::new(Some(allowing));
-        let grant = broker.approve(&request(&broker)).await.unwrap();
-        assert!(grant.is_live());
-        broker.revoke(&grant).await;
-        assert!(!grant.is_live());
-
-        let denying = SdkDriverAuthorizationHost::new(Arc::new(FakeHost {
-            action: DriverAuthorizationAction::Deny,
-        }));
-        let broker = ApprovalBroker::new(Some(denying));
-        assert!(matches!(
-            broker.approve(&request(&broker)).await,
-            Err(cua_driver_core::consent::ConsentError::Declined)
-        ));
+        for (action, allowed) in [
+            (DriverAuthorizationAction::Allow, true),
+            (DriverAuthorizationAction::Deny, false),
+        ] {
+            let host = SdkDriverAuthorizationHost::new(Arc::new(FakeHost { action }));
+            let mut wire = Wire::new_with_protected_consent_provider(Some(host));
+            wire.narrow(&Restrictions::parse("default_decision: ask").unwrap());
+            wire.register_handler(
+                ToolDef {
+                    name: "probe".into(),
+                    description: String::new(),
+                    input_schema: serde_json::json!({"type":"object"}),
+                    read_only: true,
+                    destructive: false,
+                    idempotent: true,
+                    open_world: false,
+                },
+                |_| async { cua_driver_core::protocol::ToolResult::text("approved") },
+            );
+            let result = wire.invoke("probe", serde_json::json!({})).await;
+            assert_eq!(result.is_error != Some(true), allowed);
+        }
     }
 }

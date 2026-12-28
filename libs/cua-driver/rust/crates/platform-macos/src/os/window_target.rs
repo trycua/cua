@@ -5,10 +5,8 @@
 
 use cua_driver_core::{
     os_backend::{Refusal, RefusalCode},
-    tool::Tool,
-    window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
+    window_target::WindowTargetCandidate,
 };
-use std::sync::Arc;
 
 /// Whether the kernel has `pid`. `EPERM` still proves the process exists.
 pub(crate) fn process_exists(pid: i32) -> bool {
@@ -78,32 +76,11 @@ fn window_target_candidates_for_pid(
 }
 
 /// The app's key window, where AppKit sends its keys anyway.
-fn pid_focused_window(pid: i64) -> Option<u64> {
+pub(crate) fn pid_focused_window(pid: i64) -> Option<u64> {
     let pid = i32::try_from(pid).ok()?;
     crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| u64::from(window.root))
 }
 
-pub(crate) fn pid_window_guarded<T: Tool + 'static>(
-    tool: T,
-    candidates: &WindowTargetCandidates,
-) -> Box<dyn Tool> {
-    Box::new(PidOnlyWindowTargetGuard::new(
-        Box::new(tool),
-        candidates.clone(),
-    ))
-}
-
-/// [`pid_window_guarded`] for keyboard tools: several windows resolve to the app's key window.
-pub(crate) fn pid_keyboard_guarded<T: Tool + 'static>(
-    tool: T,
-    candidates: &WindowTargetCandidates,
-) -> Box<dyn Tool> {
-    Box::new(
-        PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
-            .with_fallback_resolver(Arc::new(pid_focused_window)),
-    )
-}
-/// The window a pid-only call means: the app's focused window, else its
 /// frontmost on-screen window.
 pub(crate) fn default_window_for_pid(pid: i32) -> Option<u32> {
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.root);

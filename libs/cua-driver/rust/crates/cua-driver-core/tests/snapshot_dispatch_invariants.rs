@@ -1,16 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::authorization::PermissionMode;
 use cua_driver_core::element_token::{token_for, ResolvedElement};
-use cua_driver_core::observations::{
-    register_runtime_store, retire_runtime_scope, Observations, SnapshotPayload,
-};
+use cua_driver_core::observations::{Observations, SnapshotPayload};
 use cua_driver_core::protocol::ToolResult;
-use cua_driver_core::session_authorization::{
-    EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
-};
-use cua_driver_core::tool::{with_runtime_scope, Tool, ToolDef, ToolRegistry};
+use cua_driver_core::restrictions::PermissionMode;
+
+use cua_driver_core::wire::{ToolDef, Wire};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -52,12 +48,7 @@ struct ProbeTool {
     state: Arc<ProbeState>,
 }
 
-#[async_trait::async_trait]
-impl Tool for ProbeTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
+impl ProbeTool {
     async fn invoke(&self, args: Value) -> ToolResult {
         if self.def.name == "get_window_state" {
             let revision = args["revision"].as_u64().unwrap();
@@ -94,42 +85,25 @@ impl Tool for ProbeTool {
     }
 }
 
-fn context() -> Arc<EffectiveAuthorizationContext> {
-    let ceiling = SessionModeCeiling::for_trusted_sessions(
-        [PermissionMode::Unrestricted],
-        true,
-        Duration::from_secs(60),
-        Duration::from_secs(30),
-    )
-    .unwrap();
-    SessionAuthorizationRegistry::with_ceiling(ceiling)
-        .compatibility_context(PermissionMode::Unrestricted, None)
-        .unwrap()
-}
-
 struct Fixture {
-    registry: Arc<ToolRegistry>,
-    context: Arc<EffectiveAuthorizationContext>,
+    registry: Arc<Wire>,
+
     state: Arc<ProbeState>,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let context = context();
-        let cache = with_runtime_scope(context.runtime_scope_key(), || {
-            let cache = Arc::new(Observations::new());
-            register_runtime_store(&cache);
-            cache
-        });
+        let cache = Arc::new(Observations::new());
         let state = Arc::new(ProbeState {
             cache,
             capture_started: Notify::new(),
             finish_capture: Notify::new(),
             observed: Mutex::new(Vec::new()),
         });
-        let mut registry = ToolRegistry::new();
+        let mut registry = Wire::new();
+        registry.mode = PermissionMode::Unrestricted;
         for (name, read_only) in [("get_window_state", true), ("click", false)] {
-            registry.register(Box::new(ProbeTool {
+            let p = Arc::new(ProbeTool {
                 state: state.clone(),
                 def: ToolDef {
                     name: name.into(),
@@ -140,11 +114,14 @@ impl Fixture {
                     idempotent: false,
                     open_world: false,
                 },
-            }));
+            });
+            registry.register_handler(p.def.clone(), move |args| {
+                let p = p.clone();
+                async move { p.invoke(args).await }
+            });
         }
         Self {
             registry: Arc::new(registry),
-            context,
             state,
         }
     }
@@ -152,10 +129,9 @@ impl Fixture {
     async fn read(&self, revision: u64) -> ToolResult {
         let result = self
             .registry
-            .invoke_with_context(
+            .invoke(
                 "get_window_state",
                 json!({"pid": PID, "window_id": WINDOW, "revision": revision}),
-                self.context.clone(),
             )
             .await;
         assert_ne!(
@@ -168,18 +144,11 @@ impl Fixture {
 
     async fn click(&self, token: &str) -> ToolResult {
         self.registry
-            .invoke_with_context(
+            .invoke(
                 "click",
                 json!({"pid": PID, "window_id": WINDOW, "element_token": token}),
-                self.context.clone(),
             )
             .await
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        retire_runtime_scope(&self.context.runtime_scope_key());
     }
 }
 
@@ -196,13 +165,11 @@ async fn dispatch_never_pairs_old_identity_with_pending_capture_payload() {
     let original = token(&fixture.read(1).await);
     let release = ReleaseCapture(fixture.state.clone());
     let registry = fixture.registry.clone();
-    let context = fixture.context.clone();
     let reader = tokio::spawn(async move {
         registry
-            .invoke_with_context(
+            .invoke(
                 "get_window_state",
                 json!({"pid": PID, "window_id": WINDOW, "revision": 2, "pause_capture": true}),
-                context,
             )
             .await
     });

@@ -9,7 +9,7 @@ pub mod foreground;
 mod loan;
 mod machine;
 mod undo;
-use crate::tool::DesktopLease;
+use crate::lanes::DesktopLease;
 pub(crate) use loan::acquired;
 use loan::Owner;
 pub use loan::{
@@ -101,17 +101,6 @@ impl Dispatch {
         self.call.clone().or_else(DesktopLease::try_claim)
     }
 
-    pub(crate) fn for_tool(mut self, name: &str, args: &serde_json::Value) -> Self {
-        if args["delivery_mode"] == "background" {
-            self.mode = DesktopMode::Background;
-        }
-        if self.mode == DesktopMode::Foreground {
-            self.cursor_requested = matches!(name, "set_agent_cursor" | "get_agent_cursor_state")
-                || crate::agent_cursor::explicit_cursor(args);
-        }
-        self
-    }
-
     pub fn draw_cursor() -> bool {
         CURRENT.try_with(Self::cursor_enabled).unwrap_or(true)
     }
@@ -136,6 +125,21 @@ impl Dispatch {
         }
     }
 
+    pub(crate) fn for_session_tool(
+        mut self,
+        name: &str,
+        delivery: Option<crate::action_record::RequestedDelivery>,
+        key: &str,
+    ) -> Self {
+        if delivery == Some(crate::action_record::RequestedDelivery::Background) {
+            self.mode = DesktopMode::Background;
+        }
+        if self.mode == DesktopMode::Foreground {
+            self.cursor_requested = matches!(name, "set_agent_cursor" | "get_agent_cursor_state")
+                || crate::agent_cursor::explicit_for(key);
+        }
+        self
+    }
     pub(crate) fn for_target(mut self, target: Window) -> Self {
         self.target = target;
         self

@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Every tool of a Windows runtime. On other platforms this is the
-//! contract-only registry from `cua_driver_core::unsupported_platform`, so the
-//! crate still compiles there.
+//! The Windows runtime registry. Other hosts expose the portable menu contract.
 
-use cua_driver_core::{consent::ProtectedConsentProvider, tool::ToolRegistry};
+use cua_driver_core::{wire::ProtectedConsentProvider, wire::Wire};
 use std::sync::Arc;
 
 pub(crate) fn build_registry(
@@ -13,7 +11,7 @@ pub(crate) fn build_registry(
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
     cursor_overlay_enabled: bool,
-) -> ToolRegistry {
+) -> Wire {
     #[cfg(target_os = "windows")]
     {
         let host = crate::os::permissions::Host {
@@ -25,34 +23,19 @@ pub(crate) fn build_registry(
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (
-            provider,
-            host_owns_permission_ux,
-            host_bundle_id,
-            cursor_overlay_enabled,
-        );
-        cua_driver_core::unsupported_platform::registry(
-            cua_driver_contract::Platform::Windows,
-            "Windows",
-        )
+        Wire::menu_stub(cua_driver_contract::Platform::Windows)
     }
 }
 
 #[cfg(target_os = "windows")]
-mod native {
+pub(crate) mod native {
     use super::*;
     use crate::os::{
         backend::{Native, ToolState},
         permissions::Host,
         target::cursor_key,
     };
-    use cua_driver_core::{
-        tool::Tool,
-        window_target::{
-            PidOnlyWindowTargetGuard, TokenPidResolver, WindowTargetCandidate,
-            WindowTargetCandidates,
-        },
-    };
+    use cua_driver_core::window_target::{TargetResolver, TokenPidResolver, WindowTargetCandidate};
 
     fn window_target_candidates_for_pid(
         windows: impl IntoIterator<Item = crate::win32::WindowInfo>,
@@ -78,32 +61,37 @@ mod native {
         window_target_candidates_for_pid(crate::win32::list_windows_via_win32(Some(pid)), pid)
     }
 
-    type PidWindowGuardParts = (WindowTargetCandidates, TokenPidResolver);
-
-    fn pid_window_guarded<T: Tool + 'static>(
-        tool: T,
-        (candidates, token_pid_resolver): &PidWindowGuardParts,
-    ) -> Box<dyn Tool> {
-        Box::new(
-            PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
-                .with_owner_check(Arc::new(crate::win32::window_owner_pid))
-                .with_token_pid_resolver(token_pid_resolver.clone()),
+    pub(crate) fn resolver(
+        op: cua_driver_core::os_backend::Operation,
+        token: TokenPidResolver,
+    ) -> Option<TargetResolver> {
+        use cua_driver_core::os_backend::Operation::*;
+        matches!(
+            op,
+            Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll
         )
+        .then(|| {
+            TargetResolver::new(Arc::new(pid_window_target_candidates))
+                .with_owner_check(Arc::new(crate::win32::window_owner_pid))
+                .with_token_pid_resolver(token)
+        })
     }
-
     pub(super) fn build(
         provider: Option<Arc<dyn ProtectedConsentProvider>>,
         host: Host,
         cursor_overlay_enabled: bool,
-    ) -> ToolRegistry {
+    ) -> Wire {
         cua_driver_core::desktop_state::desktop().install(crate::events::watch);
         crate::pin_mta_or_warn();
-        let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
-        let state = ToolState::new(Some(r.capture_service()), cursor_overlay_enabled);
-        r.set_observations(state.snapshots.clone());
-        r.set_window_identity_resolver(Arc::new(|pid, window_id| {
-            crate::win32::hosted_app_pid(u32::try_from(pid).ok()?, window_id).map(i64::from)
-        }));
+        let mut r = Wire::new_with_protected_consent_provider(provider);
+        let state = ToolState::new(None, cursor_overlay_enabled);
+        r.install_desktop(
+            Native {
+                state: state.clone(),
+                host,
+            },
+            Arc::new(crate::clipboard::WindowsClipboard::new()),
+        );
         // Snapshot running PIDs directly from ToolHelp so `launch_app` ownership
         // tracking does not trigger `list_apps`'s uncached Start Menu and WinRT
         // package catalog scan on every launch (#9740). Fail closed (`None`) if
@@ -113,7 +101,7 @@ mod native {
                 .into_iter()
                 .filter_map(|p| (p.pid != 0).then_some(i64::from(p.pid)))
                 .collect();
-            (!pids.is_empty()).then_some(pids)
+            (!pids.is_empty()).then(|| pids.into_iter().collect())
         }));
         cursor_overlay::tools::bind_sessions(&mut r, state.cursor_registry.clone());
         cua_driver_core::observations::register_runtime_store(&state.snapshots);
@@ -125,33 +113,7 @@ mod native {
             )
         });
 
-        let pid_window_candidates: PidWindowGuardParts = (
-            Arc::new(pid_window_target_candidates),
-            state.snapshots.token_pid_resolver(),
-        );
-        use cua_driver_core::os_backend::{self, Operation::*};
-        os_backend::register(
-            &mut r,
-            Native {
-                state: state.clone(),
-                host,
-            },
-            Arc::new(crate::clipboard::WindowsClipboard::new()),
-            |tool| match tool.operation {
-                Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll => {
-                    pid_window_guarded(tool, &pid_window_candidates)
-                }
-                _ => Box::new(tool),
-            },
-        );
-        // `health_report` — single-call cross-platform driver diagnostics.
-        // Stable schema_version="1" contract for downstream consumers. Windows skips
-        // tcc_* and bundle_identity with "not applicable on Windows".
-        r.register(Box::new(
-            cua_driver_core::health_report::HealthReportTool::new(Arc::new(
-                crate::health_report::WindowsHealthProvider,
-            )),
-        ));
+        r.register_health(Arc::new(crate::health_report::WindowsHealthProvider));
         cua_driver_core::config_tools::register(
             &mut r,
             state.config.clone(),
@@ -159,16 +121,11 @@ mod native {
             crate::os::observe::WALK_LIMITS,
             cursor_overlay::settings::SavedCursorDefaults,
             |args| {
-                let call = cua_driver_core::call::Call::parse(args);
+                let call = cua_driver_core::command::Call::parse(args);
                 cursor_overlay::OVERLAY.is_enabled(&cursor_key(&call))
             },
         );
-        let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
-            Arc::new(crate::browser_platform::WindowsBrowserPlatform),
-            r.approval_broker(),
-            r.protected_resource_ownership(),
-        );
-        cua_driver_core::browser::register_browser_tools(&browser_engine, &mut r);
+        r.register_browser(Arc::new(crate::browser_platform::WindowsBrowserPlatform));
         r.register_recording_tools();
         r.register_session_tools();
         r

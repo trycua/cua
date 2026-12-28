@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::Result;
 use cua_driver_core::{
-    call::Call,
+    command::Call,
     desktop_state::{spawn_blocking, Window},
     element_token::ResolvedElement,
     os_backend::{Refusal, RefusalCode},

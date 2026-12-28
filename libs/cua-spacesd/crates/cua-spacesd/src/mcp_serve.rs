@@ -25,13 +25,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::Router;
-use cua_driver_core::driver_surface::DriverSurface;
 use cua_driver_core::protocol::{Request, Response};
 use cua_driver_core::server::handle_request;
+use cua_driver_core::wire::Wire;
 
 #[derive(Clone)]
 struct McpState {
-    driver: Arc<DriverSurface>,
+    driver: Arc<Wire>,
     token: Option<String>,
 }
 
@@ -39,7 +39,7 @@ struct McpState {
 /// is bound; runs until the process exits.
 pub async fn serve_mcp(
     addr: SocketAddr,
-    driver: Arc<DriverSurface>,
+    driver: Arc<Wire>,
     token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -49,7 +49,7 @@ pub async fn serve_mcp(
 /// Serves an already bound listener (see [`serve_mcp`]).
 pub async fn serve_mcp_listener(
     listener: tokio::net::TcpListener,
-    driver: Arc<DriverSurface>,
+    driver: Arc<Wire>,
     token: Option<String>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let token = token.filter(|t| !t.is_empty());

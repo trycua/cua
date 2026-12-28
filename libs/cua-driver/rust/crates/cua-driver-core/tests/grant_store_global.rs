@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cua_driver_core::authorization::{
+use cua_driver_core::browser::BrowserProduct;
+use cua_driver_core::restrictions::{
     active_grants, active_grants_from_status, active_launch_grants, configure_launch_grants,
     grant_covers_product, grant_live_authorization, has_any_active_grant, launch_grant_enabled,
     register_scoped_grant_change_hook, revoke_all_grants, revoke_grant, status_json, GrantScope,
     GrantSource,
 };
-use cua_driver_core::browser::BrowserProduct;
 
 #[test]
 fn global_grant_store_lifecycle_and_status_snapshot() {

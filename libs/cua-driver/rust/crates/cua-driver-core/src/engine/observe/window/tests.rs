@@ -11,12 +11,11 @@ use crate::{
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
     image_utils::{CapturedImage, RgbaFrame},
-    observations::Observations,
+    observations::{Observations, ReadLog},
     os_backend::*,
     recording::{EvidenceSource, StateCaptureBudget},
     screen_lock::{admit, LockScope, LockState},
     snapshot_test_support::Payload,
-    tool::Tool,
     walk_budget::WalkOutcome,
 };
 use async_trait::async_trait;
@@ -38,8 +37,6 @@ const SESSION: &str = "reader";
 type Shot = Result<WindowShot, Refusal>;
 
 pub(crate) struct Desktop {
-    store: Observations<Payload>,
-    captures: CaptureService,
     locked: bool,
     verified: bool,
     /// What captures give in turn. The last one repeats.
@@ -59,8 +56,6 @@ pub(crate) struct Desktop {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
-            store: Observations::new(),
-            captures: CaptureService::default(),
             locked: false,
             verified: true,
             shots: vec![|| Ok(image())],
@@ -75,13 +70,12 @@ impl Default for Desktop {
     }
 }
 
-pub(crate) struct Fake<const OS: char>(pub Arc<Desktop>);
-
-impl<const OS: char> Clone for Fake<OS> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
+#[derive(Clone)]
+pub(crate) struct Fake<const OS: char>(
+    pub Arc<Desktop>,
+    Arc<Observations<Payload>>,
+    Arc<CaptureService>,
+);
 
 impl<const OS: char> Default for Fake<OS> {
     fn default() -> Self {
@@ -99,14 +93,40 @@ impl Verified for WindowTarget {
 }
 
 impl<const OS: char> EvidenceSource for Fake<OS> {
-    fn screenshot(&self, _: Option<u64>, _: Option<i64>) -> Result<CapturedImage, &'static str> {
-        unimplemented!()
+    fn screenshot(
+        &self,
+        window: Option<u64>,
+        pid: Option<i64>,
+    ) -> Result<CapturedImage, &'static str> {
+        if (window, pid) != (Some(9), Some(4)) || self.snapshots().revision((4, 9)).is_none() {
+            return Err(crate::recording::TARGET_UNAVAILABLE);
+        }
+        Ok(image().pixels.image)
     }
     fn app_state(&self, _: Option<u64>, _: Option<i64>, _: StateCaptureBudget) -> Option<Vec<u8>> {
-        unimplemented!()
+        self.snapshots().revision((4, 9))?;
+        Some(br#"{"element_count":1}"#.to_vec())
     }
-    fn element(&self, _: i64, _: &Value, _: bool) -> Option<(u64, Option<(f64, f64)>)> {
-        unimplemented!()
+    fn element(&self, pid: i64, args: &Value, click: bool) -> Option<(u64, Option<(f64, f64)>)> {
+        crate::recording::recorded_element(
+            self.snapshots(),
+            pid as i32,
+            args,
+            click && self.0.acts.semantic_click.is_none(),
+            |_, _, row| Some((row as f64, 3.0)),
+        )
+    }
+    fn pixel_point(
+        &self,
+        _: &Value,
+        _: Option<u64>,
+        _: Option<i64>,
+        x: f64,
+        y: f64,
+    ) -> Option<(f64, f64)> {
+        // The recorded image starts one pixel to the left of the window.
+        self.snapshots().revision((4, 9))?;
+        Some((x + 1.0, y))
     }
 }
 
@@ -126,8 +146,11 @@ impl<const OS: char> OsBackend for Fake<OS> {
         max_depth: None,
     };
     type Snapshot = Payload;
+    fn scoped(&self, store: Arc<Observations<Payload>>, captures: Arc<CaptureService>) -> Self {
+        Self(self.0.clone(), store, captures)
+    }
     fn snapshots(&self) -> &Observations<Payload> {
-        &self.0.store
+        &self.1
     }
     type VerifiedWindow = WindowTarget;
     fn verify_window(&self, target: WindowTarget) -> Result<WindowTarget, Refusal> {
@@ -198,7 +221,7 @@ impl<const OS: char> OsBackend for Fake<OS> {
         4
     }
     fn captures(&self) -> Option<&CaptureService> {
-        Some(&self.0.captures)
+        Some(&self.2)
     }
     fn admit_capture(&self) -> anyhow::Result<()> {
         let state = LockState::Locked("the screen is locked".into());
@@ -331,8 +354,8 @@ impl Desktop {
 }
 
 impl<const OS: char> Fake<OS> {
-    fn on(desktop: Desktop) -> Self {
-        Self(Arc::new(desktop))
+    pub(crate) fn on(desktop: Desktop) -> Self {
+        Self(Arc::new(desktop), Arc::default(), Arc::default())
     }
 
     fn tree_text(&self) -> TreeText {
@@ -355,10 +378,10 @@ impl<const OS: char> Fake<OS> {
     fn answer(&self, mut args: Value) -> Value {
         args["pid"] = json!(4);
         args["window_id"] = json!(9);
-        if args["_session_id"].is_null() {
-            args["_session_id"] = json!(SESSION);
+        if args["session"].is_null() {
+            args["session"] = json!(SESSION);
         }
-        let tool = DesktopTool::new(self.clone(), Operation::Window);
+        let tool = TestOperation::new(self.clone(), Operation::Window);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let answer = runtime.block_on(tool.invoke(args));
         // A native call that is still running keeps its thread.
@@ -369,15 +392,14 @@ impl<const OS: char> Fake<OS> {
     /// Keep rows, and an image at this scale, from an earlier read.
     fn seed(&self, scale: Option<f64>) -> u32 {
         let rows = Payload(vec![1]);
-        let store = &self.0.store;
+        let store = self.snapshots();
         let kept = store.publish_for_session(4, 9, rows, Some(SESSION), scale);
         kept.unwrap().0
     }
 
     /// What a pixel action is told about the window's image.
     fn frame(&self) -> Result<f64, Value> {
-        self.0
-            .store
+        self.snapshots()
             .screenshot_context(4, Some(9), Some(SESSION))
             .map(|context| context.scale)
             .map_err(|refusal| ToolResult::from(refusal).structured_content.unwrap())
@@ -544,13 +566,17 @@ fn an_image_is_registered_only_when_actions_may_name_it() {
     for (args, mime, registered) in [
         (json!({}), "image/png", true),
         (json!({"screenshot_format": "jpeg"}), "image/jpeg", false),
-        (json!({"_observation_only": true}), "image/png", false),
+        (
+            json!({"display_only": true,"include_accessibility_tree":false}),
+            "image/png",
+            false,
+        ),
         (
             json!({"display_only": true, "include_accessibility_tree": false}),
             "image/png",
             false,
         ),
-        (json!({"_session_id": ended}), "image/png", false),
+        (json!({"session": ended}), "image/png", false),
     ] {
         let response = Fake::<WINDOWS>::default().answer(args.clone());
         let image = parts(&response)
@@ -693,7 +719,7 @@ fn a_walk_that_never_returns_leaves_the_image() {
 fn an_unanswered_walk_ends_the_call_only_without_an_image() {
     let os = Fake::<MACOS>::default();
     let answer = |shot: Shot| {
-        let args = json!({"pid": 4, "window_id": 9, "_session_id": SESSION});
+        let args = json!({"pid": 4, "window_id": 9, "session": SESSION});
         let read =
             WindowRead::parse(&args, &OsCapabilities::MACOS, Fake::<MACOS>::WALK_LIMITS).unwrap();
         let waited = Duration::from_secs(11);
@@ -721,9 +747,9 @@ fn an_unanswered_walk_ends_the_call_only_without_an_image() {
         };
         finish(&os, read, observed)
     };
-    assert!(answer(Ok(image())).unwrap().is_error.is_none());
+    assert!(answer(Ok(image())).is_ok());
     assert_eq!(os.frame(), Ok(2.0));
-    let refused = answer(failed()).unwrap_err();
+    let refused = answer(failed()).err().expect("the read must be refused");
     assert_eq!(refused.code(), "app_unresponsive");
     assert_eq!(os.frame().unwrap_err()["reason"], "capture_failed");
 }
@@ -763,12 +789,12 @@ fn a_capture_is_retaken_once_when_it_does_not_match_the_window() {
 fn an_observation_only_read_leaves_the_window_s_state_alone() {
     let os = Fake::<LINUX>::default();
     let id = os.seed(Some(3.));
-    let response = os.answer(json!({"_observation_only": true}));
+    let response = os.answer(json!({"display_only": true}));
     assert!(response["structuredContent"].get("snapshot_id").is_none());
     assert_eq!(os.frame(), Ok(3.0));
     let token = crate::element_token::token_for(id, 0);
     let args = json!({"element_token": token});
-    assert!(os.0.store.resolve(4, &args).is_ok());
+    assert!(os.snapshots().resolve(4, &args).is_ok());
 }
 
 /// A screenshot-only read keeps the rows and says so.
@@ -914,12 +940,12 @@ fn a_click_after_a_tree_only_read_uses_the_earlier_screenshot() {
         max_elements: 20,
         max_depth: None,
     };
-    let click = Call::parse(&json!({"pid":1,"window_id":2,"x":40,"y":30,"_session_id":"a"}));
+    let click = Call::parse(&json!({"pid":1,"window_id":2,"x":40,"y":30,"session":"a"}));
     for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
         let store = Observations::new();
         let read = |screenshot: bool, (size, display_scale)| {
             let args = json!({
-                "pid": 1, "window_id": 2, "include_screenshot": screenshot, "_session_id": "a",
+                "pid": 1, "window_id": 2, "include_screenshot": screenshot, "session": "a",
             });
             let read = WindowRead::parse(&args, &OsCapabilities::of(platform), limits).unwrap();
             let image = read.should_capture.then_some((2., (800, 600)));

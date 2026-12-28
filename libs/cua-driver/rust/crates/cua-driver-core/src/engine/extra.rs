@@ -15,7 +15,7 @@ use crate::{
     action_record::ActionTransport,
     os_backend::{Operation, OsBackend},
     protocol::ToolResult,
-    tool::ToolDef,
+    wire::ToolDef,
 };
 use serde_json::Value;
 
@@ -43,26 +43,38 @@ pub(crate) fn definition(operation: Operation) -> Option<ToolDef> {
     })
 }
 
-pub(crate) async fn run<B: OsBackend>(
-    os: &B,
+pub(crate) fn parse(
     operation: Operation,
     args: &Value,
-) -> Result<ToolResult, ToolResult> {
-    let mut count = 0;
+    session: Option<&str>,
+) -> Result<Extra, ToolResult> {
     let command = match operation {
-        Operation::AgentDisplay => Extra::AgentDisplay(agent_display::parse(args)?),
+        Operation::AgentDisplay => Extra::AgentDisplay(agent_display::parse(args, session)?),
         Operation::ParallelDrag => {
             let drags = parallel_drag::parse(args)?;
-            count = drags.drags.len();
+
             Extra::ParallelDrag(drags)
         }
         _ => Extra::WindowReport {
             pid: window_report::parse(args)?,
         },
     };
-    Ok(match os.extra(command).await? {
+    Ok(command)
+}
+pub(crate) async fn run<B: OsBackend>(
+    os: &B,
+    command: Extra,
+) -> Result<(usize, ExtraAnswer), crate::os_backend::Refusal> {
+    let count = match &command {
+        Extra::ParallelDrag(d) => d.drags.len(),
+        _ => 0,
+    };
+    Ok((count, os.extra(command).await?))
+}
+pub(crate) fn answer(count: usize, answer: ExtraAnswer) -> ToolResult {
+    match answer {
         ExtraAnswer::AgentDisplay(answer) => agent_display::answered(answer),
         ExtraAnswer::ParallelDrag(route) => parallel_drag::answered(count, route),
         ExtraAnswer::WindowReport(report) => window_report::answered(*report),
-    })
+    }
 }

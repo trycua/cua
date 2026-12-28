@@ -4,12 +4,10 @@
 use crate::{
     os_backend::{OsBackend, Refusal},
     protocol::ToolResult,
-    tool::ProtectedResourceScopeError,
     tool_args::ArgsExt,
-    wire,
 };
 use cua_driver_contract::AppInfo;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::HashMap;
 
 pub struct WindowFilter {
@@ -32,61 +30,25 @@ impl WindowFilter {
     }
 }
 
-pub(crate) async fn process_scope(
-    os: &impl OsBackend,
-    args: &Value,
-) -> Result<Value, ProtectedResourceScopeError> {
-    let pid = args
-        .get("pid")
-        .and_then(Value::as_i64)
-        .filter(|pid| *pid > 0)
-        .ok_or_else(|| "kill_app requires a positive integer pid".to_owned())?;
-    let fingerprint = os
-        .processes()
-        .process_fingerprint(pid)
-        .await
-        .ok_or_else(|| format!("process {pid} is no longer available"))?;
-    Ok(json!({ "kind": "process_instance", "fingerprint": fingerprint }))
-}
-
-pub(crate) async fn kill<B: OsBackend>(os: &B, args: &Value) -> Result<ToolResult, ToolResult> {
-    let pid = kill_target(os, args).await?;
-    let os = os.clone();
-    let ended = crate::desktop_state::spawn_blocking(move || os.terminate(pid))
-        .await
-        .map_err(Refusal::task)?;
-    let ended = ended.map_err(|refusal| refusal.target(pid, None))?;
-    Ok(wire::terminated(pid, ended))
-}
-
-/// Re-check the approved process instance at the termination boundary, even
-/// when consent preflight and native dispatch are separated by a lane wait.
-async fn kill_target<B: OsBackend>(os: &B, args: &Value) -> Result<u32, ToolResult> {
-    if let Some(expected) = args.get("_protected_process_fingerprint") {
-        let current = process_scope(os, args)
-            .await
-            .map_err(|error| stale_process_refusal(error.message))?;
-        if current["fingerprint"] != *expected {
-            return Err(stale_process_refusal(
-                "the process identity changed at the termination boundary".to_owned(),
+pub(crate) async fn kill<B: OsBackend>(
+    os: &B,
+    pid: u32,
+    expected: Option<crate::browser::ProcessFingerprint>,
+) -> Result<crate::os_backend::Terminated, ToolResult> {
+    if let Some(expected) = expected {
+        let current = os.processes().process_fingerprint(pid.into()).await;
+        if expected.start_time.is_none() || !current.is_some_and(|p| expected.matches(&p)) {
+            return Err(crate::wire::protected_refusal(
+                "protected_resource_scope_stale",
+                "the process identity changed at the termination boundary",
             ));
         }
     }
-    let pid = args.get("pid").and_then(Value::as_i64).ok_or_else(|| {
-        ToolResult::error("kill_app: missing required integer field `pid`")
-            .with_structured(json!({ "code": "invalid_arguments" }))
-    })?;
-    u32::try_from(pid)
-        .ok()
-        .filter(|pid| *pid > 0 && os.capabilities().addresses(*pid, 0))
-        .ok_or_else(|| ToolResult::error("kill_app: `pid` must be a positive integer"))
-}
-
-fn stale_process_refusal(message: String) -> ToolResult {
-    ToolResult::error(message.clone()).with_structured(json!({
-        "status": "refused",
-        "refusal": { "code": "protected_resource_scope_stale", "message": message }
-    }))
+    let native = os.clone();
+    let ended = crate::desktop_state::spawn_blocking(move || native.terminate(pid))
+        .await
+        .map_err(Refusal::task)?;
+    Ok(ended.map_err(|r| r.target(pid, None))?)
 }
 
 /// Match process names to launchers once per inventory. A packaged
@@ -167,17 +129,19 @@ impl Applications {
     }
 }
 
-pub(crate) async fn list<B: OsBackend>(os: &B) -> Result<ToolResult, ToolResult> {
+pub(crate) async fn list<B: OsBackend>(os: &B) -> Result<crate::os_backend::AppList, ToolResult> {
     let os = os.clone();
     let apps = crate::desktop_state::spawn_blocking(move || os.applications())
         .await
         .map_err(Refusal::task)?;
-    Ok(wire::app_list(apps))
+    Ok(apps)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire;
+    use serde_json::json;
 
     fn app(bundle_id: Option<&str>, launch_path: Option<&str>) -> AppInfo {
         AppInfo {

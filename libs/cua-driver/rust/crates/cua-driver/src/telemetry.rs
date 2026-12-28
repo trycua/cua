@@ -360,7 +360,7 @@ fn record_tool(outcome: &ToolCompletionObservation, transport: Transport) {
     let known = !matches!(
         outcome.error_class,
         ToolErrorClass::UnknownTool | ToolErrorClass::InvalidParams
-    ) && !cua_driver_core::tool::default_capabilities_for(&outcome.tool_name)
+    ) && !cua_driver_core::wire::default_capabilities_for(&outcome.tool_name)
         .is_empty();
     let tool = if known { &outcome.tool_name } else { "other" };
     let tool = format!("tool_calls.{tool}");

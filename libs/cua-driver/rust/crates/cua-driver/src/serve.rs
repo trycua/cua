@@ -42,7 +42,38 @@ use std::time::Duration;
 pub use claim::INHERITED_SOCKET_LOCK_FD_ENV;
 pub use claim::{claim_socket_for_launch, PidFile};
 #[cfg(target_os = "macos")]
-pub use connection::{set_permission_gate_pending, settle_permission_gate};
+/// Mark whether the macOS first-launch gate is still waiting for TCC grants.
+/// The daemon socket and lifecycle diagnostics remain reachable, but the
+/// runtime refuses every tool call with `permissions_pending` until fresh
+/// child-process probes confirm grants.
+pub fn set_permission_gate_pending(driver: &cua_driver_sdk::CuaDriver, pending: bool) {
+    driver.set_awaiting_permissions(pending);
+}
+
+#[cfg(target_os = "macos")]
+/// Settle the gate after its interactive phase. A pass opens tool calls now.
+/// A timeout keeps them gated while `wait_after_timeout` keeps polling on its
+/// own thread, so a later grant opens them without a restart.
+pub fn settle_permission_gate(
+    driver: Arc<cua_driver_sdk::CuaDriver>,
+    gate_passed: bool,
+    wait_after_timeout: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
+) -> Option<std::thread::JoinHandle<()>> {
+    if gate_passed {
+        set_permission_gate_pending(&driver, false);
+        return None;
+    }
+    let poll = std::thread::Builder::new()
+        .name("cua-permissions-poll".into())
+        .spawn(move || {
+            if wait_after_timeout().is_ok() {
+                set_permission_gate_pending(&driver, false);
+            }
+        })
+        .expect("spawn permissions poll thread");
+    Some(poll)
+}
+
 pub(crate) use control::{ask_or_exit, wait_for_release};
 pub use control::{run_revoke_cmd, run_sessions_list_cmd, run_status_cmd, run_stop_cmd};
 pub use cua_driver_core::daemon::{
@@ -125,7 +156,7 @@ async fn serve_claimed_socket(
     socket_lock: Option<std::fs::File>,
     termination: impl Future<Output = ()>,
 ) -> anyhow::Result<()> {
-    cua_driver_core::authorization::validate_startup_authorization()?;
+    cua_driver_core::restrictions::validate_startup_authorization()?;
 
     #[cfg(target_os = "linux")]
     platform_linux::recover_orphaned_mpx_devices();

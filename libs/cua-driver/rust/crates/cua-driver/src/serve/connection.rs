@@ -180,7 +180,7 @@ impl Connection {
             }
             "grant_challenge" | "grant_authorization" => {
                 if let Err(refusal) = grants::check_grant_ipc_allowed(
-                    cua_driver_core::authorization::configured_permission_mode(),
+                    cua_driver_core::restrictions::configured_permission_mode(),
                     cua_driver_core::embedded_mode(),
                     self.is_embedded_host,
                     self.is_fresh(),
@@ -377,7 +377,7 @@ fn daemon_metadata_response(
 }
 
 fn service_authorization_status(trusted_host_connection: bool) -> Value {
-    let mut status = cua_driver_core::authorization::status_json_with_provider(None);
+    let mut status = cua_driver_core::restrictions::status_json_with_provider(None);
     let object = status
         .as_object_mut()
         .expect("authorization status is always an object");
@@ -404,39 +404,6 @@ fn service_authorization_status(trusted_host_connection: bool) -> Value {
         ]);
     }
     status
-}
-
-#[cfg(target_os = "macos")]
-/// Mark whether the macOS first-launch gate is still waiting for TCC grants.
-/// The daemon socket and lifecycle diagnostics remain reachable, but the
-/// runtime refuses every tool call with `permissions_pending` until fresh
-/// child-process probes confirm grants.
-pub fn set_permission_gate_pending(driver: &cua_driver_sdk::CuaDriver, pending: bool) {
-    driver.set_awaiting_permissions(pending);
-}
-
-#[cfg(target_os = "macos")]
-/// Settle the gate after its interactive phase. A pass opens tool calls now.
-/// A timeout keeps them gated while `wait_after_timeout` keeps polling on its
-/// own thread, so a later grant opens them without a restart.
-pub fn settle_permission_gate(
-    driver: Arc<cua_driver_sdk::CuaDriver>,
-    gate_passed: bool,
-    wait_after_timeout: impl FnOnce() -> anyhow::Result<()> + Send + 'static,
-) -> Option<std::thread::JoinHandle<()>> {
-    if gate_passed {
-        set_permission_gate_pending(&driver, false);
-        return None;
-    }
-    let poll = std::thread::Builder::new()
-        .name("cua-permissions-poll".into())
-        .spawn(move || {
-            if wait_after_timeout().is_ok() {
-                set_permission_gate_pending(&driver, false);
-            }
-        })
-        .expect("spawn permissions poll thread");
-    Some(poll)
 }
 
 #[derive(Clone, Debug)]
@@ -845,17 +812,21 @@ mod permission_gate_tests {
         };
 
         driver.set_awaiting_permissions(true);
-        assert!(super::settle_permission_gate(driver.clone(), true, || unreachable!()).is_none());
+        assert!(
+            crate::serve::settle_permission_gate(driver.clone(), true, || unreachable!()).is_none()
+        );
         assert!(!refused(call().await.unwrap()));
 
         driver.set_awaiting_permissions(true);
-        super::settle_permission_gate(driver.clone(), false, || anyhow::bail!("not granted"))
-            .expect("a timed-out gate keeps polling")
-            .join()
-            .unwrap();
+        crate::serve::settle_permission_gate(driver.clone(), false, || {
+            anyhow::bail!("not granted")
+        })
+        .expect("a timed-out gate keeps polling")
+        .join()
+        .unwrap();
         assert!(refused(call().await.unwrap()));
 
-        super::settle_permission_gate(driver.clone(), false, || Ok(()))
+        crate::serve::settle_permission_gate(driver.clone(), false, || Ok(()))
             .expect("a timed-out gate keeps polling")
             .join()
             .unwrap();

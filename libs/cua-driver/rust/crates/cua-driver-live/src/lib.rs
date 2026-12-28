@@ -113,8 +113,13 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
         Ok(match &driver.transport {
             Some(transport) => {
                 scope_label(&mut args, &driver.scope, transport);
-                cua_driver_core::tool_args::apply_session_identity(&mut args, Some(transport));
-                Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
+
+                Box::pin(
+                    driver
+                        .sdk
+                        .call_tool_on_transport(name, args, Some(transport)),
+                )
+                .await?
             }
             None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
         })
@@ -148,10 +153,14 @@ async fn call_browser_view(driver: &Driver, mut args: Value) -> Result<ToolResul
                 .as_deref()
                 .context("internal browser view requires a desktop transport session")?;
             scope_label(&mut args, &driver.scope, transport);
-            cua_driver_core::tool_args::apply_session_identity(&mut args, Some(transport));
-            Box::pin(driver.sdk.call_browser_view_from_trusted_adapter(args))
-                .await
-                .map_err(anyhow::Error::from)
+
+            Box::pin(
+                driver
+                    .sdk
+                    .call_browser_view_from_trusted_adapter(args, transport),
+            )
+            .await
+            .map_err(anyhow::Error::from)
         })
         .await;
     driver.target.verify()?;

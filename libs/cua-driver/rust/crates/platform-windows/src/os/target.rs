@@ -17,7 +17,7 @@ use crate::{
     uia::{snapshot::RetainedElement, windows_enum},
 };
 use cua_driver_core::{
-    call::Call,
+    command::Call,
     desktop_state::{desktop, spawn_blocking},
     element_token::ResolvedElement,
     os_backend::{Effect, Input, Refusal, RefusalCode},
@@ -582,7 +582,7 @@ impl Target {
 mod tests {
     use super::*;
     use cua_driver_core::{
-        observations::SnapshotPayload, os_backend::Operation, protocol::ToolResult, tool::Tool,
+        observations::SnapshotPayload, os_backend::Operation, protocol::ToolResult,
     };
     use serde_json::{json, Value};
     use std::cell::Cell;
@@ -736,13 +736,20 @@ mod tests {
         let (x, y) = bitmap_to_screen(hwnd, 12, 15);
         let native = Native::for_test();
         let args = json!({
-            "window_id": hwnd, "session": "hover-test",
-            "x": 12, "y": 15, "_native_window_pixels": true
+            "pid": std::process::id(), "window_id": hwnd, "session": "hover-test",
+            "x": 12, "y": 15
         });
-        let (result, _) = call(&native, Operation::Hover, args).await;
+        let result = native
+            .tool(Operation::Hover)
+            .invoke_typed(
+                args,
+                Default::default(),
+                cua_driver_core::command::Pixels::Native,
+            )
+            .await;
         unsafe { DestroyWindow(window).unwrap() };
         assert_ne!((x, y), (12, 15));
-        assert_ne!(result.is_error, Some(true));
+        assert_ne!(result.is_error, Some(true), "{result:?}");
         let cursor = native.state.cursor_registry.position("hover-test");
         assert_eq!(cursor, Some((x.into(), y.into())));
     }

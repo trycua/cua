@@ -870,7 +870,7 @@ fn arch_label() -> &'static str {
 mod tests {
     use super::*;
     use cua_driver_core::health_report::{CheckStatus, HealthReportTool};
-    use cua_driver_core::tool::Tool;
+
     use std::sync::Arc;
 
     fn kwin_message(entry: KwinEntry) -> String {

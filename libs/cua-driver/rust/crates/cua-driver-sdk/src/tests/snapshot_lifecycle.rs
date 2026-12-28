@@ -5,9 +5,7 @@ use super::{CuaDriver, DriverHostOptions};
 use cua_driver_core::element_token::{token_for, ResolvedElement};
 use cua_driver_core::observations::{register_runtime_store, Observations, SnapshotPayload};
 use cua_driver_core::protocol::ToolResult;
-use cua_driver_core::tool::{
-    current_dispatch_runtime_scope, with_runtime_scope, Tool, ToolDef, ToolRegistry,
-};
+use cua_driver_core::wire::{with_runtime_scope, ToolDef, Wire};
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::sync::{mpsc, Arc, Mutex};
@@ -82,17 +80,13 @@ thread_local! {
 }
 
 struct CaptureTool {
+    scope: String,
     def: ToolDef,
     probe: Arc<CaptureProbe>,
     cache: Arc<Observations<ProbePayload>>,
 }
 
-#[async_trait::async_trait]
-impl Tool for CaptureTool {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
+impl CaptureTool {
     async fn invoke(&self, _args: Value) -> ToolResult {
         let _lifetime = InvocationLifetime(self.probe.clone());
         let native = self.probe.clone();
@@ -105,7 +99,7 @@ impl Tool for CaptureTool {
         })
         .await
         .unwrap();
-        let scope = current_dispatch_runtime_scope().expect("SDK supplied runtime scope");
+        let scope = self.scope.clone();
         let snapshot = self.cache.publish(731_347, 17, ProbePayload);
         let token = token_for(snapshot, 0);
         *self.probe.published.lock().unwrap() = Some((scope, token.clone()));
@@ -113,12 +107,13 @@ impl Tool for CaptureTool {
     }
 }
 
-fn register_capture_probe(registry: &mut ToolRegistry) {
+fn register_capture_probe(registry: &mut Wire) {
     let probe = NEXT_PROBE.with(|probe| probe.borrow_mut().take().unwrap());
     let cache = Arc::new(Observations::new());
     register_runtime_store(&cache);
     *probe.cache.lock().unwrap() = Some(cache.clone());
-    registry.register(Box::new(CaptureTool {
+    let probe = Arc::new(CaptureTool {
+        scope: registry.runtime_scope_key().into(),
         def: ToolDef {
             name: "health_report".into(),
             description: "test-only capture completion and lifecycle probe".into(),
@@ -130,10 +125,14 @@ fn register_capture_probe(registry: &mut ToolRegistry) {
         },
         probe,
         cache,
-    }));
+    });
+    registry.register_handler(probe.def.clone(), move |args| {
+        let p = probe.clone();
+        async move { p.invoke(args).await }
+    });
 }
 
-fn driver_with_tools(register: fn(&mut ToolRegistry)) -> Arc<CuaDriver> {
+fn driver_with_tools(register: fn(&mut Wire)) -> Arc<CuaDriver> {
     CuaDriver::try_create_for_host(DriverHostOptions {
         cursor: cursor_overlay::CursorConfig {
             enabled: false,
@@ -289,12 +288,7 @@ mod native {
         token: String,
     }
 
-    #[async_trait::async_trait]
-    impl Tool for NativeStateTool {
-        fn def(&self) -> &ToolDef {
-            &self.def
-        }
-
+    impl NativeStateTool {
         async fn invoke(&self, _args: Value) -> ToolResult {
             ToolResult::text(
                 resolve(&self.cache, 731_348, &self.token)
@@ -304,7 +298,7 @@ mod native {
         }
     }
 
-    fn register_native_state(registry: &mut ToolRegistry) {
+    fn register_native_state(registry: &mut Wire) {
         let cache =
             current_runtime_store::<AxSnapshot>().expect("built-in native cache registered");
         let token = NEXT_STATE.with(|next| {
@@ -322,7 +316,7 @@ mod native {
             }
             oldest.clone().unwrap()
         });
-        registry.register(Box::new(NativeStateTool {
+        let probe = Arc::new(NativeStateTool {
             cache,
             token,
             def: ToolDef {
@@ -334,7 +328,11 @@ mod native {
                 idempotent: true,
                 open_world: false,
             },
-        }));
+        });
+        registry.register_handler(probe.def.clone(), move |args| {
+            let p = probe.clone();
+            async move { p.invoke(args).await }
+        });
     }
 
     fn native_driver(ptr: usize, windows: u32) -> (Arc<CuaDriver>, String, String) {

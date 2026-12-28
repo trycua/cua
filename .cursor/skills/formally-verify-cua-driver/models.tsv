@@ -2,9 +2,6 @@
 token.tla	token.cfg	pass
 token.tla	token_agedout.cfg	R4
 token.tla	token_rowrepoint.cfg	R3
-session.tla	session.cfg	SE5
-session.tla	session_fixed.cfg	pass
-session.tla	session_pre6773.cfg	SE2
 recording.tla	recording.cfg	pass
 recording.tla	recording_restart.cfg	RC3
 recording.tla	recording_dirfail.cfg	RC4
@@ -159,3 +156,12 @@ cua-driver-live/daemon_lanes.tla	daemon_lanes_wait_reader.cfg	WriterReady
 cua-driver-live/daemon_lanes.tla	daemon_lanes_wrong_slot.cfg	DropOldest
 cua-driver-live/daemon_lanes.tla	daemon_lanes_no_recheck.cfg	Coherent
 cua-driver-live/daemon_lanes.tla	daemon_lanes_stuck.cfg	Progress
+driver_session_policy.tla	driver_session_policy_none.cfg	pass
+driver_session_policy.tla	driver_session_policy_bypass_base.cfg	CeilingHolds
+driver_session_policy.tla	driver_session_policy_run_disabled.cfg	DisabledNeverRuns
+driver_session_policy.tla	driver_session_policy_skip_consent.cfg	ConsentRequired
+driver_session_policy.tla	driver_session_policy_pid_reuse.cfg	GrantMatchesProcess
+driver_session_policy.tla	driver_session_policy_early_cleanup.cfg	CleanupAfterDrain
+driver_session_policy.tla	driver_session_policy_cross_session_tok.cfg	SessionTokenIsolation
+driver_session_policy.tla	driver_session_policy_late_admit.cfg	NoLateAdmission
+driver_session_policy.tla	driver_session_policy_stale_sweep.cfg	IdleRechecked

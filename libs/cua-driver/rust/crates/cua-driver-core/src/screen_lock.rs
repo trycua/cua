@@ -8,10 +8,7 @@
 use crate::{
     background_input::refusal_codes,
     os_backend::{Refusal, RefusalCode},
-    protocol::ToolResult,
-    tool::{ProtectedResourceOwnership, ProtectedResourceScopeError, Tool, ToolDef},
 };
-use async_trait::async_trait;
 use serde_json::Value;
 
 pub(crate) const SCREEN_LOCKED_CODE: &str = refusal_codes::SCREEN_LOCKED;
@@ -43,12 +40,13 @@ pub enum LockState {
 }
 
 /// What an operation addresses when evaluated against [`LockState`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LockScope {
     WindowInput,
     /// Window input whose route addresses or activates the target itself,
     /// without the shared foreground transaction's focus read-back (including
     /// background AT-SPI, MPX, XSendEvent, and `LeaveFocused` foreground runs).
+    #[default]
     TargetBoundInput,
     DesktopInput,
     Capture,
@@ -167,93 +165,10 @@ pub fn refusal_from_message(text: &str) -> Option<Refusal> {
     let detail = text.split_once(": ").map_or(text, |(_, detail)| detail);
     Some(Refusal::new(code, detail.to_owned()))
 }
-
-/// Guard isolated input at tool entry, including nested script calls. `probe`
-/// reads the session's lock state on a blocking worker.
-pub struct ScreenLockGuardTool<T: Tool> {
-    inner: T,
-    probe: fn() -> LockState,
-}
-
-impl<T: Tool> ScreenLockGuardTool<T> {
-    pub fn new(inner: T, probe: fn() -> LockState) -> Self {
-        Self { inner, probe }
-    }
-}
-
-#[async_trait]
-impl<T: Tool> Tool for ScreenLockGuardTool<T> {
-    fn def(&self) -> &ToolDef {
-        self.inner.def()
-    }
-
-    fn has_independent_input_lane(&self, args: &Value) -> bool {
-        self.inner.has_independent_input_lane(args)
-    }
-
-    async fn protected_resource_ownership(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> ProtectedResourceOwnership {
-        self.inner
-            .protected_resource_ownership(adapter_id, args)
-            .await
-    }
-
-    async fn protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-    ) -> Result<Option<Value>, ProtectedResourceScopeError> {
-        self.inner.protected_resource_scope(adapter_id, args).await
-    }
-
-    async fn validate_protected_resource_scope(
-        &self,
-        adapter_id: &str,
-        args: &Value,
-        approved_scope: &Value,
-    ) -> Result<(), ProtectedResourceScopeError> {
-        self.inner
-            .validate_protected_resource_scope(adapter_id, args, approved_scope)
-            .await
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        self.invoke_recorded(args, None).await
-    }
-
-    async fn invoke_recorded(
-        &self,
-        args: Value,
-        click: Option<std::sync::Arc<crate::recording::DispatchClick>>,
-    ) -> ToolResult {
-        let scope = scope_for_args(&args);
-        if scope.needs_probe() {
-            let locked = crate::desktop_state::spawn_blocking(self.probe)
-                .await
-                .unwrap_or_else(|error| {
-                    LockState::Unknown(format!("lock check task failed: {error}"))
-                });
-            if let Err(error) = admit(scope, &locked, None) {
-                return Refusal::from(error).into();
-            }
-        }
-        self.inner.invoke_recorded(args, click).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::security_prompt::PromptInput;
     use serde_json::json;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, OnceLock,
-    };
-
     #[test]
     fn admit_enforces_locked_unknown_and_unavailable_rules() {
         let locked = LockState::Locked("screensaver active".into());
@@ -339,133 +254,6 @@ mod tests {
         assert!(refusal_from_message("screen_locked_other: nope").is_none());
         assert!(refusal_from_message("foreground_unavailable: window lost focus").is_none());
     }
-
-    struct CountingTool {
-        calls: Arc<AtomicUsize>,
-    }
-
-    #[async_trait]
-    impl Tool for CountingTool {
-        fn def(&self) -> &ToolDef {
-            static DEF: OnceLock<ToolDef> = OnceLock::new();
-            DEF.get_or_init(|| ToolDef {
-                name: "counting_input".into(),
-                description: "test".into(),
-                input_schema: json!({"type": "object"}),
-                read_only: false,
-                destructive: false,
-                idempotent: false,
-                open_world: false,
-            })
-        }
-
-        async fn invoke(&self, _args: Value) -> ToolResult {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            ToolResult::text("sent")
-        }
-    }
-
-    /// How often the wrapped tool ran, and the guard around it.
-    fn guarded(probe: fn() -> LockState) -> (Arc<AtomicUsize>, ScreenLockGuardTool<CountingTool>) {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let tool = CountingTool {
-            calls: calls.clone(),
-        };
-        (calls, ScreenLockGuardTool::new(tool, probe))
-    }
-
-    #[tokio::test]
-    async fn the_guard_keeps_the_recorded_click() {
-        struct SeesClick(CountingTool);
-
-        #[async_trait]
-        impl Tool for SeesClick {
-            fn def(&self) -> &ToolDef {
-                self.0.def()
-            }
-
-            async fn invoke(&self, _args: Value) -> ToolResult {
-                ToolResult::text("not recorded")
-            }
-
-            async fn invoke_recorded(
-                &self,
-                _args: Value,
-                click: Option<Arc<crate::recording::DispatchClick>>,
-            ) -> ToolResult {
-                ToolResult::text("recorded").with_structured(json!(click.is_some()))
-            }
-        }
-
-        let guard = ScreenLockGuardTool::new(
-            SeesClick(CountingTool {
-                calls: Arc::default(),
-            }),
-            || LockState::Unlocked,
-        );
-        let click = Arc::new(crate::recording::DispatchClick::new(2, 1));
-        for click in [None, Some(click)] {
-            let recorded = click.is_some();
-            let result = guard.invoke_recorded(json!({"pid": 1}), click).await;
-            assert_eq!(result.structured_content, Some(json!(recorded)));
-        }
-    }
-
-    #[tokio::test]
-    async fn only_direct_host_input_skips_the_lock_probe() {
-        use crate::desktop_state::DesktopMode;
-        let request = json!({"delivery_mode": "foreground", "window_id": 2});
-        let (calls, guard) = guarded(|| LockState::Locked("locked".into()));
-        let refused = guard.invoke(request.clone()).await;
-        assert_eq!(refused.structured_content.unwrap()["code"], "screen_locked");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-        // A probe that panicked would leave the lock unknown and refuse.
-        let (calls, guard) = guarded(|| panic!("direct input probed lock"));
-        DesktopMode::Foreground
-            .scope(async {
-                for args in [request.clone(), json!({"scope": "desktop"})] {
-                    guard.invoke(args).await;
-                }
-                assert!(!LockScope::WindowInput.needs_probe());
-                assert!(LockScope::Capture.needs_probe());
-            })
-            .await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert!(LockScope::WindowInput.needs_probe());
-        let refused = guard.invoke(request).await;
-        assert_eq!(
-            refused.structured_content.unwrap()["code"],
-            "foreground_unavailable"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn guard_blocks_locked_and_unknown_even_in_unrestricted_mode() {
-        let mut unrestricted = json!({"pid": 1, "window_id": 2, "text": "hi"});
-        PromptInput::Allow.stamp(&mut unrestricted);
-        let locked = || LockState::Locked("org.gnome.ScreenSaver active".into());
-        let unknown = || LockState::Unknown("probe timed out".into());
-        for (probe, code) in [
-            (locked as fn() -> LockState, "screen_locked"),
-            (unknown, "foreground_unavailable"),
-        ] {
-            let (calls, guard) = guarded(probe);
-            let refused = guard.invoke(unrestricted.clone()).await;
-            assert_eq!(refused.is_error, Some(true));
-            assert_eq!(refused.structured_content.unwrap()["code"], code);
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
-        }
-        for probe in [(|| LockState::Unlocked) as fn() -> LockState, || {
-            LockState::Unavailable("no bus".into())
-        }] {
-            let (calls, guard) = guarded(probe);
-            assert_ne!(guard.invoke(json!({"pid": 1})).await.is_error, Some(true));
-            assert_eq!(calls.load(Ordering::SeqCst), 1);
-        }
-    }
-
     #[test]
     fn capture_fallback_stops_on_screen_locked_and_retries_other_errors() {
         use std::cell::Cell;

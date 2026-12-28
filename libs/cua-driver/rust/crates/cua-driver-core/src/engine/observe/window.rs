@@ -7,12 +7,9 @@
 
 use super::{image_content, output_path, register, screenshot_encoding};
 use crate::{
-    background_input::{
-        background_input_capability_report, BackgroundAction, BackgroundTargetFacts,
-        ExactWindowTarget,
-    },
-    call::Call,
+    background_input::{BackgroundAction, BackgroundTargetFacts},
     capture_runtime::CaptureTarget,
+    command::Call,
     desktop_state::spawn_blocking,
     image_utils::{capped_dimensions, ScreenshotEncoding},
     observations::{FrameUpdate, Rows, SnapshotUpdate, WindowGeometry},
@@ -26,7 +23,7 @@ use crate::{
     tool_schema,
     walk_budget::cold_start,
     walk_defaults::{self, WalkDefaults, WalkLimits},
-    window_state_view::{self, ViewContext, ViewKey, ViewOptions},
+    window_state_view::{self, ViewKey, ViewOptions},
     window_target::{describe_candidates, resolve_pid_window_target, PidWindowTargetResolution},
     wire::{self, Shortfall, Timings},
 };
@@ -51,7 +48,7 @@ const SHOT_GRACE: Duration = Duration::from_millis(250);
 /// landed a uniform 0.94x short.
 const MODEL_PIXELS: u64 = 1_150_000;
 
-pub(super) struct WindowRead {
+pub struct WindowRead {
     pub call: Call,
     pub pid: u32,
     pub window_id: Option<u64>,
@@ -63,7 +60,7 @@ pub(super) struct WindowRead {
     pub max_image_dimension: Option<u32>,
     pub encoding: ScreenshotEncoding,
     pub defaults: WalkDefaults,
-    pub view: WindowView,
+    pub(crate) view: WindowView,
 }
 
 pub(crate) struct WindowView {
@@ -80,7 +77,7 @@ impl WindowRead {
         limits: WalkLimits,
     ) -> Result<Self, ToolResult> {
         let display_only = window_state_view::display_only(args)?;
-        let observation_only = display_only || args["_observation_only"] == true;
+        let observation_only = display_only;
         let pid = args.require_u32("pid")?;
         let window_id = match args.opt_u64("window_id") {
             None if !os.finds_window => Some(args.require_u64("window_id")?),
@@ -459,12 +456,14 @@ pub(super) struct Observed<S> {
     pub timings: Timings,
 }
 
-pub(crate) async fn window<B: OsBackend>(os: &B, args: &Value) -> Result<ToolResult, ToolResult> {
-    let read = WindowRead::parse(args, &os.capabilities(), B::WALK_LIMITS)?;
+pub(crate) async fn window<B: OsBackend>(
+    os: &B,
+    read: WindowRead,
+) -> Result<WindowObservation, Refusal> {
     let observed = observe(os, &read).await?;
     let os = os.clone();
     let done = spawn_blocking(move || finish(&os, read, observed)).await;
-    Ok(done.map_err(Refusal::task)??)
+    done.map_err(Refusal::task)?
 }
 
 async fn observe<B: OsBackend>(
@@ -687,11 +686,27 @@ fn geometry(
 }
 
 /// Record one read and write its response.
+/// Data needed to render a read. Native element handles already belong to
+/// the session ring and are never transferred to the transport.
+pub struct WindowObservation {
+    pub window: WindowTarget,
+    pub(crate) platform: cua_driver_contract::Platform,
+    pub(crate) walked: Option<Walked<()>>,
+    pub(crate) image: Option<WindowImage>,
+    pub(crate) facts: Option<WindowFacts>,
+    pub(crate) background: Option<(BackgroundTargetFacts, BackgroundAction)>,
+    pub(crate) timings: Timings,
+    pub(crate) attempts: Option<Vec<crate::os_backend::ShotAttempt>>,
+    pub(crate) encode: Duration,
+    pub(crate) view: WindowView,
+    pub(crate) update: SnapshotUpdate,
+    pub(crate) failure: Option<Refusal>,
+}
 fn finish<B: OsBackend>(
     os: &B,
     mut read: WindowRead,
     observed: Observed<B::Snapshot>,
-) -> Result<ToolResult, Refusal> {
+) -> Result<WindowObservation, Refusal> {
     let Observed {
         window,
         mut walked,
@@ -703,7 +718,7 @@ fn finish<B: OsBackend>(
     let (pid, window_id) = window.key();
     let started = Instant::now();
     let attempts = shot.as_ref().map(|shot| shot.attempts.clone());
-    let (mut image, failure) = match shot.map(|read| read.shot) {
+    let (image, failure) = match shot.map(|read| read.shot) {
         None => (None, None),
         Some(shot) => match shot.and_then(|shot| deliver(os, &mut read, window, shot)) {
             Ok(image) => (Some(image), None),
@@ -759,68 +774,45 @@ fn finish<B: OsBackend>(
         Some(refusal) if walked.is_none() => return Err(refusal),
         failure => failure,
     };
-    let pictured = image.is_some();
-    let mut structured = json!({"window_id": window_id, "pid": pid});
-    let mut notes = Vec::new();
-    if let Some(facts) = &facts {
-        wire::window_facts(window.pid.0, facts, &mut structured, &mut notes);
-    }
-    let shown = match image.as_ref().map(|image| &image.extent) {
-        Some(Extent::At(frame)) => Some(frame),
-        _ => facts.as_ref().and_then(|facts| facts.frame.as_ref()),
-    };
-    if let Some(frame) = shown {
-        structured["window_bounds"] = wire::frame(frame);
-    }
-    let mut parts = wire::ResponseParts {
+    let walked = walked.map(|w| {
+        let RawTree {
+            nodes,
+            text,
+            walk,
+            complete,
+            page_pending,
+            source,
+            ..
+        } = w.tree;
+        Walked {
+            tree: RawTree {
+                nodes,
+                text,
+                walk,
+                complete,
+                page_pending,
+                source,
+                snapshot: None,
+            },
+            bound: w.bound,
+            shortfall: w.shortfall,
+            unanswered: w.unanswered,
+        }
+    });
+    Ok(WindowObservation {
         platform: B::PLATFORM,
         window,
-        content: Vec::new(),
-        structured: &mut structured,
-    };
-    let nodes = parts.tree(
         walked,
-        update.id,
-        view.key.query.as_deref(),
-        image.as_mut(),
-        facts.as_ref(),
-    );
-    parts.frame(update, image, failure.as_ref(), &view);
-    parts.content.extend(notes.into_iter().map(Content::text));
-    let mut content = parts.content;
-    if let Some((facts, keyboard)) = background {
-        let target = ExactWindowTarget {
-            pid: pid as u32,
-            window_id,
-        };
-        structured["background_input"] =
-            background_input_capability_report(target, &facts, keyboard, Some(pictured));
-    }
-    let attempts = attempts.map(|attempts| (attempts, failure.as_ref()));
-    wire::closing(view.display_only, &mut structured, |structured| {
-        timings.publish(window, encode, attempts, structured)
-    });
-    if !view.observation_only {
-        let focused = || {
-            let nodes = nodes.as_ref()?;
-            let index = nodes.focused()?;
-            let row = nodes.rows().find(|row| row.index == Some(index))?;
-            Some(wire::focused_row(&row))
-        };
-        window_state_view::apply(
-            os.snapshots(),
-            &view.options,
-            &ViewContext {
-                pid,
-                window_id,
-                key: view.key,
-                focus_probe: Some(&focused),
-            },
-            &mut content,
-            &mut structured,
-        );
-    }
-    Ok(super::response(content, structured))
+        image,
+        facts,
+        background,
+        timings,
+        attempts,
+        encode,
+        view,
+        update,
+        failure,
+    })
 }
 
 #[cfg(test)]

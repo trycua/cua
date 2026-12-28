@@ -6,9 +6,8 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["yaml", "rego"]
-yaml = ["dep:regex"]
-rego = ["dep:regorus"]
+default = ["yaml"]
+yaml = []
 
 [dependencies]
 cua-driver-contract = { path = "../cua-driver-contract" }
@@ -21,8 +20,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 async-trait = "0.1"
 serde_yaml_ng = { workspace = true }
-regex = { version = "1", optional = true }
-regorus = { version = "0.10.1", optional = true }
+regex = "1"
 # Used by the shared `image_utils` module — pure PNG/JPEG/resize/crosshair
 # helpers extracted from `platform-{macos,windows,linux}/src/capture.rs` so
 # all three platforms call the same code path.

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
-use cua_driver_core::tool::ToolRegistry;
+use cua_driver_core::wire::Wire;
 use serde_json::{json, Value};
 
-pub async fn assert_recording_wired(registry: ToolRegistry) {
+pub async fn assert_recording_wired(registry: Wire) {
     let directory = tempfile::tempdir().unwrap();
     let video_error = match cua_driver_core::video::start_video(&directory.path().join("probe.mp4"))
     {

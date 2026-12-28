@@ -209,7 +209,7 @@ impl Elements {
 /// [`hit_test`] can find.
 #[cfg(test)]
 pub(crate) fn registered_store(runtime: &str) -> std::sync::Arc<Observations<AtspiSnapshot>> {
-    cua_driver_core::tool::with_runtime_scope(runtime.into(), || {
+    cua_driver_core::wire::with_runtime_scope(runtime.into(), || {
         let store = std::sync::Arc::new(Observations::new());
         cua_driver_core::observations::register_runtime_store(&store);
         store

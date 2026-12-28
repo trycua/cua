@@ -32,7 +32,7 @@ use crate::{
 use async_trait::async_trait;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
-    delivery::brief_foreground_allowed,
+    command::brief_foreground_allowed,
     desktop_state::{desktop, spawn_blocking, UndoWatch},
     drag_path::DragPath,
     interactive_input::PointerButton,

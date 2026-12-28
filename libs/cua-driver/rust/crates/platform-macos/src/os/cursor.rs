@@ -12,7 +12,7 @@ use cursor_overlay::{OverlayCommand, OVERLAY};
 
 /// Resolve the cursor identity from the current session. The removed
 /// `cursor_id` alias is intentionally not accepted by the new contract.
-pub(crate) fn resolve_cursor_key(call: &cua_driver_core::call::Call) -> String {
+pub(crate) fn resolve_cursor_key(call: &cua_driver_core::command::Call) -> String {
     call.cursor_key(cua_driver_contract::Platform::Macos)
 }
 
@@ -28,7 +28,7 @@ async fn element_rect(element: &RetainedElement) -> Option<[f64; 4]> {
 
 pub(super) async fn position_element_cursor(
     state: &State,
-    call: &cua_driver_core::call::Call,
+    call: &cua_driver_core::command::Call,
     window_id: u32,
     element: &RetainedElement,
 ) {
@@ -48,7 +48,7 @@ pub(super) async fn position_element_cursor(
 /// where it was, else at the window's centre. Never affects the input.
 pub(crate) async fn position_keyboard_cursor(
     state: &State,
-    call: &cua_driver_core::call::Call,
+    call: &cua_driver_core::command::Call,
     window_id: Option<u32>,
     element: Option<&RetainedElement>,
 ) {
@@ -58,7 +58,7 @@ pub(crate) async fn position_keyboard_cursor(
 /// Like [`position_keyboard_cursor`], with bounds that are already known.
 pub(crate) async fn position_keyboard_cursor_with_bounds(
     state: &State,
-    call: &cua_driver_core::call::Call,
+    call: &cua_driver_core::command::Call,
     window_id: Option<u32>,
     element: Option<&RetainedElement>,
     known_bounds: Option<crate::windows::WindowBounds>,
@@ -109,7 +109,7 @@ pub(crate) async fn position_keyboard_cursor_with_bounds(
 /// Place a named session's cursor before desktop-scope keys: at the frontmost app's focused window.
 pub(crate) async fn position_desktop_keyboard_cursor(
     state: &State,
-    call: &cua_driver_core::call::Call,
+    call: &cua_driver_core::command::Call,
 ) {
     if call.named_cursor().is_none() {
         return;
@@ -149,7 +149,7 @@ mod tests {
     async fn get_agent_cursor_state_refuses_human_origin_sessions() {
         use crate::os::native::State;
         use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
-        use cua_driver_core::{os_backend::Operation, tool::Tool};
+        use cua_driver_core::os_backend::Operation;
 
         let state = std::sync::Arc::new(State::new(true, true, None));
         let session = "macos-cursor-state-human-origin";

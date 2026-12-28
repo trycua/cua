@@ -7,8 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
-use cua_driver_core::authorization::PermissionMode;
-use cua_driver_core::session_manifest::load_manifest;
+use cua_driver_core::restrictions::load_manifest;
+use cua_driver_core::restrictions::PermissionMode;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

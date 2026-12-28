@@ -17,8 +17,8 @@ use cua_driver_core::{
     background_input::{BackgroundAction, BackgroundTargetFacts},
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
+    command::DeliveryMode,
     config_tools::{DriverConfig, SessionConfigRegistry},
-    delivery::DeliveryMode,
     element_token::ResolvedElement,
     os_backend::{
         ActivateWindow, Activation, AppList, AppNames, CursorAnswer, CursorCommand, Display, Extra,
@@ -34,6 +34,7 @@ use std::{sync::Arc, time::Instant};
 pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 1366;
 
 /// What every action shares.
+#[derive(Clone)]
 pub(crate) struct State {
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
@@ -143,7 +144,7 @@ impl Native {
     /// The factor from the caller's screenshot pixels to native ones.
     pub(crate) fn screenshot_scale(
         &self,
-        call: &cua_driver_core::call::Call,
+        call: &cua_driver_core::command::Call,
         pid: i32,
         window_id: Option<u32>,
     ) -> Result<f64, Refusal> {
@@ -160,9 +161,9 @@ impl State {
     pub(crate) fn tool(
         self: &Arc<Self>,
         operation: Operation,
-    ) -> cua_driver_core::os_backend::DesktopTool<Native> {
+    ) -> cua_driver_core::os_backend::TestOperation<Native> {
         let state = self.clone();
-        cua_driver_core::os_backend::DesktopTool::new(Native { state }, operation)
+        cua_driver_core::os_backend::TestOperation::new(Native { state }, operation)
     }
 }
 
@@ -173,6 +174,28 @@ impl OsBackend for Native {
     type Snapshot = crate::ax::snapshot::AxSnapshot;
     fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
+    }
+    fn scoped(&self, rows: Arc<Snapshots>, captures: Arc<CaptureService>) -> Self {
+        let mut state = (*self.state).clone();
+        state.snapshots = rows;
+        state.capture_bindings = Arc::new(MacCaptureBindings::new(captures));
+        Self {
+            state: Arc::new(state),
+        }
+    }
+    fn resolver(&self, op: Operation) -> Option<cua_driver_core::window_target::TargetResolver> {
+        use super::window_target::{pid_focused_window, pid_window_target_candidates};
+        use Operation::*;
+        let resolver = cua_driver_core::window_target::TargetResolver::new(Arc::new(
+            pid_window_target_candidates,
+        ));
+        match op {
+            TypeText | PressKey => {
+                Some(resolver.with_fallback_resolver(Arc::new(pid_focused_window)))
+            }
+            Activate | Click | Hover | Drag | SetValue | Scroll => Some(resolver),
+            _ => None,
+        }
     }
     fn admit_pid(
         &self,

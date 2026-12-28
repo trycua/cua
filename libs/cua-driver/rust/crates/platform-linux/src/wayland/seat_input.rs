@@ -15,7 +15,7 @@ use crate::{
 };
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery},
-    call::Call,
+    command::Call,
     desktop_state::spawn_blocking,
     os_backend::{DeliveryOutcome, Effect, Refusal, RefusalCode},
 };
@@ -208,19 +208,8 @@ pub(crate) fn spawn(
         .map(str::to_owned)
         .ok_or_else(|| refused("authenticated lifecycle required"))?;
     let transport_owner = call.transport().unwrap_or(&owner);
-    let snapshot = session::session_snapshot(&owner, transport_owner, std::time::Duration::ZERO)
+    let lifecycle = session::retain_worker(&owner, transport_owner)
         .ok_or_else(|| refused("admitted lifecycle required"))?;
-    // Retain admission before spawning: aborting the async caller must not
-    // complete session teardown while its native worker still owns input.
-    let lifecycle = session::begin_session_dispatch(
-        &owner,
-        snapshot.public_label.as_deref(),
-        transport_owner,
-        snapshot.implicit,
-        snapshot.transport,
-        snapshot.client_kind,
-    )
-    .map_err(|refusal| refused(refusal.message()))?;
     let (guard, cancellation) = ActionCancellation::invocation();
     let dispatch = spawn_blocking(move || {
         let _lifecycle = lifecycle;
@@ -280,22 +269,13 @@ mod tests {
 
     #[tokio::test]
     async fn isolated_worker_retains_lifecycle_until_native_work_exits() {
-        use cua_driver_core::session::{self, SessionClientKind, SessionTransport};
-        let sid = "isolated-worker-lifecycle-test";
-        let owner = "isolated-worker-transport-test";
-        let caller = session::begin_session_dispatch(
-            sid,
-            None,
-            owner,
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
+        use cua_driver_core::session;
+        let (_wire, id, caller) = crate::wayland::admitted_worker().await;
+        let sid = id.as_str();
         let (started, ready) = tokio::sync::oneshot::channel();
         let (release, released) = std::sync::mpsc::channel();
         let (cancellation, dispatch) = spawn(
-            &Call::parse(&json!({"_session_id":sid,"_transport_session_id":owner})),
+            &Call::parse(&json!({"session":sid})),
             DeliveryRoute::Background,
             move |_| {
                 started.send(()).unwrap();
@@ -307,7 +287,7 @@ mod tests {
         ready.await.unwrap();
         drop(cancellation);
         drop(caller);
-        assert!(session::end_session_for_owner(sid, owner));
+        assert!(session::end_session(sid));
         assert!(session::is_session_ending(sid));
         assert!(!session::is_session_ended(sid));
         release.send(()).unwrap();

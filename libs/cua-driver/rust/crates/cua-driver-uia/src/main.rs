@@ -404,10 +404,7 @@ async fn async_main(authorized_parent_pid: u32) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-async fn handle_request(
-    reg: &cua_driver_core::tool::ToolRegistry,
-    req: PipeRequest,
-) -> PipeResponse {
+async fn handle_request(reg: &cua_driver_core::wire::Wire, req: PipeRequest) -> PipeResponse {
     match req.method.as_str() {
         "list" => {
             let tools: Vec<serde_json::Value> = reg

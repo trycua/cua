@@ -6,8 +6,8 @@
 
 use super::{Clicks, OsBackend, OsCapabilities, Refusal};
 use crate::{
-    call::{Call, Pixels},
-    delivery::DeliveryMode,
+    command::DeliveryMode,
+    command::{Call, Pixels},
     element_token::ResolvedElement,
     observations::SnapshotPayload,
     protocol::ToolResult,
@@ -70,9 +70,9 @@ impl<B: OsBackend, T> Input<B, T> {
         os: &B,
         args: &Value,
         name: &str,
+        call: Call,
         parse: impl FnOnce(bool) -> Result<T, ToolResult>,
     ) -> Result<Self, ToolResult> {
-        let call = Call::parse(args);
         let windows_alone = os.capabilities().windows_without_pid;
         let desktop = args.get("pid").is_none()
             && if windows_alone {
@@ -137,8 +137,8 @@ impl<B: OsBackend, T> Input<B, T> {
 }
 
 impl<B: OsBackend> Input<B, Key> {
-    pub(super) fn key(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        Self::keyboard(os, args, "press_key", |desktop| {
+    pub(crate) fn key(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
+        Self::keyboard(os, args, "press_key", call, |desktop| {
             let (key, modifiers) = if desktop {
                 let input = parse_typed_projection::<PressKeyInput>("press_key", args)?;
                 (input.key, input.modifiers.unwrap_or_default())
@@ -155,8 +155,8 @@ impl<B: OsBackend> Input<B, Key> {
 }
 
 impl<B: OsBackend> Input<B, Text> {
-    pub(super) fn text(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        Self::keyboard(os, args, "type_text", |desktop| {
+    pub(crate) fn text(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
+        Self::keyboard(os, args, "type_text", call, |desktop| {
             let text = if desktop {
                 parse_typed_projection::<TypeTextInput>("type_text", args)?.text
             } else {
@@ -172,8 +172,7 @@ impl<B: OsBackend> Input<B, Text> {
 }
 
 impl<B: OsBackend> Input<B, String> {
-    pub(super) fn value(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        let call = Call::parse(args);
+    pub(crate) fn value(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let pid = target_pid(os, args, &call)?;
         let value = match &args["value"] {
             Value::String(text) => text.clone(),
@@ -344,8 +343,7 @@ impl<B: OsBackend> Input<B, Drag> {
             .collect()
     }
 
-    pub(super) fn drag(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        let call = Call::parse(args);
+    pub(crate) fn drag(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let desktop =
             call.desktop_scope && args.get("pid").is_none() && args.get("window_id").is_none();
         let window_id = args.opt_u64("window_id");
@@ -517,8 +515,7 @@ fn require_point(args: &Value, tool: &str, target: bool) -> Result<(), ToolResul
 }
 
 impl<B: OsBackend> Input<B, Scroll> {
-    pub(super) fn scroll(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        let call = Call::parse(args);
+    pub(crate) fn scroll(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let desktop =
             call.desktop_scope && args.get("pid").is_none() && args.get("window_id").is_none();
         if desktop {
@@ -645,9 +642,9 @@ pub struct Hover {
 }
 
 impl<B: OsBackend> Input<B, Hover> {
-    pub(super) fn hover(os: &B, args: &Value) -> Result<Self, ToolResult> {
+    pub(crate) fn hover(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let capabilities = os.capabilities();
-        let (call, point, window) = hover_target(args, &capabilities)?;
+        let (_, point, window) = hover_target(args, &capabilities)?;
         let (pid, window_id) = window.unzip();
         if let Some(pid) = pid {
             os.admit_pid(pid, call.prompt)?;
@@ -732,8 +729,39 @@ pub struct Click {
 }
 
 impl<B: OsBackend> Input<B, Click> {
-    pub(super) fn click(os: &B, args: &Value) -> Result<Self, ToolResult> {
-        let call = Call::parse(args);
+    /// Recording precedes admission. Use the named image's own transform even
+    /// if a newer screenshot has since replaced the window's default scale.
+    pub(super) fn recording_point(&self, os: &B) -> Option<(f64, f64)> {
+        use crate::capture_runtime::CaptureTarget;
+        let (x, y) = self.point?;
+        if let Some(id) = &self.call.capture_id {
+            let captures = os.captures()?;
+            let binding = captures.session_binding(self.call.session()).ok()?;
+            let capture = captures
+                .read_for_perception(id.parse().ok()?, &binding)
+                .ok()?;
+            let target = if self.desktop {
+                CaptureTarget::PrimaryDesktop
+            } else {
+                CaptureTarget::Window {
+                    pid: self.pid,
+                    window_id: self.window_id?,
+                }
+            };
+            return (capture.target() == &target)
+                .then(|| capture.screenshot_to_action().apply(x, y));
+        }
+        if self.desktop || self.call.desktop_frame {
+            return Some((x, y));
+        }
+        let scale = os
+            .snapshots()
+            .screenshot_scale(self.pid as i32, self.window_id, &self.call)
+            .ok()?;
+        Some((x * scale, y * scale))
+    }
+
+    pub(crate) fn click(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let invalid = |msg: &str| {
             ToolResult::error(msg.to_owned()).with_structured(json!({"code":"invalid_arguments"}))
         };

@@ -4,24 +4,25 @@
 //! The answer of `get_desktop_state`.
 
 use crate::{
-    engine::observe::{response, DesktopImage},
+    engine::observe::{response, DesktopObservation},
     os_backend::DesktopDetail,
     protocol::{Content, ToolResult},
     window_state_view::append_capture_id,
     wire,
 };
-use cua_driver_contract::Platform;
+
 use serde_json::json;
 
 /// The image as it was delivered, in `shown` or in `file`.
-pub(crate) fn desktop_image(
-    platform: Platform,
-    image: &DesktopImage,
-    shown: Option<Content>,
-    file: Option<String>,
-    capture_id: Option<String>,
-    observation_only: bool,
-) -> ToolResult {
+pub(crate) fn desktop_image(observation: DesktopObservation) -> ToolResult {
+    let DesktopObservation {
+        platform,
+        image,
+        shown,
+        file,
+        capture_id,
+        display_only: observation_only,
+    } = observation;
     let (w, h) = image.size;
     let (sw, sh) = image.screen;
     let frame_scale = f64::from(sw) / f64::from(w.max(1));
@@ -37,6 +38,10 @@ pub(crate) fn desktop_image(
         "screenshot_mime_type": image.encoding.mime_type(),
         "agent_overlay_capture": image.overlay,
     });
+    if observation_only {
+        data["display_only"] = json!(true);
+        data["frame_note"]=json!("Display-only preview; not registered for input actions. Obtain a normal get_desktop_state screenshot before acting.");
+    }
     if image.original != image.size {
         data["screenshot_original_width"] = json!(image.original.0);
         data["screenshot_original_height"] = json!(image.original.1);

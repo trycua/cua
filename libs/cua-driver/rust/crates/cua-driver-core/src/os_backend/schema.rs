@@ -5,7 +5,7 @@
 //! vary. Delivery, session state and operator grants never select a schema.
 
 use super::Operation::{self, *};
-use crate::{image_utils::MAX_JPEG_QUALITY, tool::ToolDef, tool_schema as schema};
+use crate::{image_utils::MAX_JPEG_QUALITY, tool_schema as schema, wire::ToolDef};
 use cua_driver_contract::Platform::{self, *};
 use serde_json::{json, Value};
 

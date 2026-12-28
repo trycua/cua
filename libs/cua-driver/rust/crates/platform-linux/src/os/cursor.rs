@@ -7,7 +7,7 @@ use super::element::{element_screen_center, window_center, window_local_to_scree
 use crate::{atspi::TokenElement, registry::ToolState};
 use cua_driver_contract::Platform;
 use cua_driver_core::{
-    call::Call,
+    command::Call,
     desktop_state::{spawn_blocking, Dispatch},
 };
 use cursor_overlay::{tools::SessionCursors, CursorRegistry, OverlayCommand, OVERLAY};

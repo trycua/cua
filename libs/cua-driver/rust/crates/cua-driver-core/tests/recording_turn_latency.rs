@@ -13,10 +13,9 @@ mod support;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use cua_driver_core::protocol::ToolResult;
 use cua_driver_core::recording::{RecordingSession, StateCaptureBudget, StopBy};
-use cua_driver_core::tool::{Tool, ToolDef, ToolRegistry};
+use cua_driver_core::wire::{ToolDef, Wire};
 use serde_json::{json, Value};
 
 /// Simulated provider latency when the hook ignores its budget.
@@ -56,31 +55,10 @@ fn observe_slow_provider(recording: &RecordingSession) {
 
 /// Refuses capture-bound calls the way every platform adapter does, and
 /// otherwise reports an immediate unverifiable pixel click.
-struct FakeClick {
-    def: ToolDef,
-}
-
-#[async_trait]
-impl Tool for FakeClick {
-    fn def(&self) -> &ToolDef {
-        &self.def
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        if args.get("capture_id").is_some() {
-            return ToolResult::error(
-                "capture binding failed: capture id is unknown. Not dispatching click.",
-            )
-            .with_structured(json!({"code": "capture_not_found", "effect": "refused"}));
-        }
-        ToolResult::text("✅ Posted click (background CGEvent; not driver-verified).")
-    }
-}
-
-fn registry(output_dir: &std::path::Path) -> ToolRegistry {
-    let mut registry = ToolRegistry::new();
-    registry.register(Box::new(FakeClick {
-        def: ToolDef {
+fn registry(output_dir: &std::path::Path) -> Wire {
+    let mut registry = Wire::new();
+    registry.register_handler(
+        ToolDef {
             name: "click".into(),
             description: "fake click".into(),
             input_schema: json!({"type": "object"}),
@@ -89,7 +67,16 @@ fn registry(output_dir: &std::path::Path) -> ToolRegistry {
             idempotent: false,
             open_world: false,
         },
-    }));
+        |args| async move {
+            if args.get("capture_id").is_some() {
+                return ToolResult::error(
+                    "capture binding failed: capture id is unknown. Not dispatching click.",
+                )
+                .with_structured(json!({"code": "capture_not_found", "effect": "refused"}));
+            }
+            ToolResult::text("✅ Posted click (background CGEvent; not driver-verified).")
+        },
+    );
     observe_slow_provider(&registry.recording);
     registry
         .recording

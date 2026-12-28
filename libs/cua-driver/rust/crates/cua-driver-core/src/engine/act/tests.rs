@@ -6,8 +6,8 @@
 use super::*;
 use crate::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
-    call::Call,
-    delivery::DeliveryMode,
+    command::Call,
+    command::DeliveryMode,
     element_token::ResolvedElement,
     engine::observe::window::tests::{Desktop as Screen, Fake},
     os_backend::*,
@@ -25,6 +25,8 @@ pub(crate) struct Acts {
     log: Log,
     /// Accessibility does it by itself.
     a11y: bool,
+    /// A control with no spatial bounds can still accept an AT-SPI action.
+    pub(crate) semantic_click: Option<ActualDelivery>,
     /// Even a foreground call reaches the target from behind.
     behind: bool,
     /// The input itself fails.
@@ -156,9 +158,18 @@ impl<const OS: char, T: Send + Sync + 'static> Perform<T> for Fake<OS> {
 #[async_trait]
 impl<const OS: char> Clicks for Fake<OS> {
     async fn control_press(&self, _: &mut Aimed<Self, Click>) -> Result<Attempt, Refusal> {
+        if let Some(mode) = self.0.acts.semantic_click {
+            return Ok(Attempt::Done(DeliveryOutcome::sent(
+                ActionTransport::LinuxAtSpiAction,
+                mode,
+            )));
+        }
         self.0.acts.attempt()
     }
     async fn bg_pointer(&self, act: Aimed<Self, Click>) -> Sent {
+        if act.input.action.recorded.is_some() {
+            self.0.acts.say("recorded click");
+        }
         let step = format!("{} behind", act.input.action.action);
         self.0.acts.send(step, Behind)
     }
@@ -348,7 +359,7 @@ impl<const OS: char> Values for Fake<OS> {
 fn os(acts: Acts) -> Os {
     let mut screen = Screen::default();
     screen.acts = acts;
-    Fake(Arc::new(screen))
+    Fake::on(screen)
 }
 
 fn input<T>(action: T, delivery: DeliveryMode) -> Input<Os, T> {
@@ -376,7 +387,7 @@ fn press() -> Click {
     }
 }
 
-fn steps(os: &Os) -> Vec<String> {
+pub(crate) fn steps(os: &Os) -> Vec<String> {
     std::mem::take(&mut *os.0.acts.log.lock().unwrap())
 }
 
@@ -427,6 +438,27 @@ async fn the_foreground_is_left_alone_when_the_target_is_reached_without_it() {
 }
 
 #[tokio::test]
+async fn native_delivery_keeps_the_request_even_when_the_actual_mode_differs() {
+    use crate::{
+        action_record::RequestedDelivery,
+        driver::{Backend, Outcome},
+    };
+    let desk = os(Acts {
+        behind: true,
+        ..Acts::default()
+    });
+    let command = NativeCommand::Click(input(press(), FRONT));
+    let Outcome::Delivered(_, _, sent, _) = desk.execute(command, None, None).await.unwrap() else {
+        panic!("expected a delivered click");
+    };
+    assert_eq!(
+        sent.record.requested_delivery,
+        RequestedDelivery::Foreground
+    );
+    assert_eq!(sent.record.actual_delivery, Some(Behind));
+}
+
+#[tokio::test]
 async fn both_kinds_of_drag_take_the_same_path() {
     for (delivery, step) in [(FRONT, "drag in front"), (BEHIND, "drag behind")] {
         let desk = os(Acts::default());
@@ -447,7 +479,8 @@ async fn both_kinds_of_drag_take_the_same_path() {
 
 #[tokio::test]
 async fn a_multipoint_drag_routes_all_waypoints_through_both_delivery_modes() {
-    use crate::tool::Tool;
+    use crate::wire::Bound;
+
     for (delivery, mode, step) in [
         ("foreground", FRONT, "drag in front"),
         ("background", BEHIND, "drag behind"),
@@ -466,17 +499,30 @@ async fn a_multipoint_drag_routes_all_waypoints_through_both_delivery_modes() {
         let sent = format!("{step} [(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (20.0, 20.0)]");
         assert!(steps(&desk).contains(&sent));
 
-        // Exercise JSON tool parsing + full dispatch with `path`.
-        let tool = DesktopTool::new(desk.clone(), Operation::Drag);
-        let result = tool
-            .invoke(json!({
-                "pid": 1,
-                "window_id": 2,
-                "path": [[0, 0], [10, 0], [10, 10]],
-                "steps": 4,
-                "duration_ms": 0,
-                "delivery_mode": delivery,
-            }))
+        // Exercise wire decoding, typed session admission and dispatch together.
+        let mut driver = crate::Driver::new(desk.clone(), Default::default());
+        driver
+            .services
+            .operations
+            .insert("drag".into(), Operation::Drag);
+        driver
+            .services
+            .describe(Operation::Drag.definition(Os::PLATFORM));
+        let session = Arc::new(driver).session(Default::default());
+        let result = session
+            .invoke(
+                "drag",
+                json!({
+                    "pid": 1,
+                    "window_id": 2,
+                    "path": [[0, 0], [10, 0], [10, 10]],
+                    "steps": 4,
+                    "duration_ms": 0,
+                    "delivery_mode": delivery,
+                }),
+                crate::command::Pixels::Screenshot,
+                false,
+            )
             .await;
         assert_ne!(result.is_error, Some(true), "{result:?}");
         assert!(steps(&desk).contains(&sent));
@@ -485,9 +531,8 @@ async fn a_multipoint_drag_routes_all_waypoints_through_both_delivery_modes() {
 
 #[tokio::test]
 async fn drag_rejects_malformed_or_ambiguous_paths_before_dispatch() {
-    use crate::tool::Tool;
     let desk = os(Acts::default());
-    let tool = DesktopTool::new(desk.clone(), Operation::Drag);
+    let tool = TestOperation::new(desk.clone(), Operation::Drag);
     let too_long: Vec<serde_json::Value> =
         (0..=MAX_DRAG_WAYPOINTS).map(|i| json!([i, i])).collect();
     for bad in [

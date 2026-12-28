@@ -25,7 +25,7 @@
 // a hot path.
 #![allow(clippy::result_large_err)]
 
-use cua_driver_core::tool::ToolRegistry;
+use cua_driver_core::wire::Wire;
 
 #[cfg(any(target_os = "windows", test))]
 mod cmdline_quote;
@@ -226,20 +226,20 @@ pub(crate) fn pin_mta_or_warn() {
     }
 }
 
-pub fn register_tools() -> ToolRegistry {
+pub fn register_tools() -> Wire {
     registry::build_registry(None, false, None, false)
 }
 
-pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
+pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> Wire {
     register_tools_with_cursor_and_provider(None, cfg, false, None)
 }
 
 pub fn register_tools_with_cursor_and_provider(
-    provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    provider: Option<std::sync::Arc<dyn cua_driver_core::wire::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
-) -> ToolRegistry {
+) -> Wire {
     let cursor_overlay_enabled = cfg.enabled;
     if cursor_overlay_enabled {
         overlay::init(cfg);

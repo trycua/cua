@@ -20,8 +20,8 @@
 
 use serde_json::{json, Value};
 
-use crate::observations::ReadLog;
 use crate::protocol::ToolResult;
+use crate::{command::Target, observations::ReadLog};
 
 /// The per-call action argument and the `get_window_state` output field.
 pub const UI_TREE_REVISION_ARG: &str = "ui_tree_revision";
@@ -74,19 +74,14 @@ pub(crate) fn check(
     reads: &dyn ReadLog,
     tool: &str,
     expected: u64,
-    args: &Value,
+    target: &Target,
 ) -> Result<(), ToolResult> {
-    let window = match (
-        args.get("pid").and_then(Value::as_i64),
-        args.get("window_id").and_then(Value::as_u64),
-    ) {
+    let window = match (target.pid, target.window_id) {
         // A pid no process can have names a window this driver never read.
         (Some(pid), Some(window_id)) => Some((i32::try_from(pid).unwrap_or(-1), window_id)),
-        _ => args
-            .get("element_token")
-            .and_then(Value::as_str)
-            .and_then(crate::element_token::parse_token)
-            .and_then(|(snapshot, _)| reads.window_of(snapshot)),
+        _ => target
+            .snapshot
+            .and_then(|snapshot| reads.window_of(snapshot)),
     };
     let now = window.and_then(|window| reads.revision(window));
     if now == Some(expected) {
@@ -194,14 +189,14 @@ mod tests {
             json!({"element_token": token}),
         ];
         for args in &targets {
-            assert!(check(&store, "click", planned, args).is_ok());
+            assert!(check(&store, "click", planned, &Target::from_args(args)).is_ok());
         }
 
         // The window is found from the token after its snapshot is replaced.
         store.publish(1, 7, ());
         let now = store.revise((1, 7), &view(250), DONE);
         for args in &targets {
-            let r = refusal(check(&store, "click", planned, args).unwrap_err());
+            let r = refusal(check(&store, "click", planned, &Target::from_args(args)).unwrap_err());
             assert_eq!(r["code"], "stale_revision");
             assert_eq!(r["reason"], "changed");
             assert_eq!(r["expected"], planned);
@@ -214,13 +209,13 @@ mod tests {
         let store = Observations::<()>::new();
         for pid in [1_i64, i64::MAX] {
             let args = json!({"pid": pid, "window_id": 1});
-            let r = refusal(check(&store, "click", 5, &args).unwrap_err());
+            let r = refusal(check(&store, "click", 5, &Target::from_args(&args)).unwrap_err());
             assert_eq!(r["code"], "stale_revision");
             assert_eq!(r["reason"], "no_revision");
             assert_eq!(r["current"], Value::Null);
         }
         let args = json!({"element_token": "s000910f:1"});
-        let r = refusal(check(&store, "press_key", 5, &args).unwrap_err());
+        let r = refusal(check(&store, "press_key", 5, &Target::from_args(&args)).unwrap_err());
         assert_eq!(r["code"], "stale_revision");
         assert_eq!(r["reason"], "unknown_window");
     }

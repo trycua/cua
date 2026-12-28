@@ -524,3 +524,27 @@ mod tests {
         );
     }
 }
+
+mod delegation;
+pub use delegation::*;
+mod reply;
+pub use reply::*;
+mod schema;
+pub use schema::*;
+mod runtime;
+pub use runtime::*;
+mod dispatch;
+pub(crate) use dispatch::*;
+mod consent;
+pub use consent::*;
+mod inventory;
+pub use inventory::*;
+mod sessions;
+pub use crate::lanes::{DesktopCall, DesktopLease};
+pub use sessions::*;
+
+pub(crate) fn health_result(report: &crate::health_report::Report) -> ToolResult {
+    let facts = serde_json::to_value(report)
+        .unwrap_or_else(|_| json!({"schema_version":"1","error":"serialize_failed"}));
+    ToolResult::text(crate::health_report::text_summary(report)).with_structured(facts)
+}

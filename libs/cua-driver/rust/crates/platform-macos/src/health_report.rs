@@ -583,7 +583,7 @@ mod tests {
         );
     }
     use cua_driver_core::health_report::{CheckStatus, HealthReportTool};
-    use cua_driver_core::tool::Tool;
+
     use std::sync::Arc;
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {

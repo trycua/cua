@@ -309,7 +309,7 @@ mod tests {
         assert!(!drawn(false, "session-a"));
         DesktopMode::Foreground
             .scope(async {
-                let key = resolve_cursor_key(&cua_driver_core::call::Call::default());
+                let key = resolve_cursor_key(&cua_driver_core::command::Call::default());
                 assert!(key.is_empty());
                 assert!(!drawn(true, &key));
             })

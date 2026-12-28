@@ -467,7 +467,9 @@ chat(id): GroupChat | undefined;
 collectReplies(chatID): Promise<GroupMessage[]>;
 ```
 
-Folds what members said since the last poll into the transcript, attributed.
+Folds what members said since the last poll into the transcript,
+attributed. A member that cannot be read does not hold back the others:
+their lines are added first, then this rejects with its error.
 
 ###### Parameters
 
@@ -1537,7 +1539,9 @@ get id(): string;
 close(): Promise<void>;
 ```
 
-Stops the run and deletes a dedicated Space created for it.
+Stops the run and deletes a dedicated Space created for it. When the Space
+stays, this rejects unless the run was seen to stop: the agent would
+otherwise keep working in it unnoticed.
 
 ###### Returns
 

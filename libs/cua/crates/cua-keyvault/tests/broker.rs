@@ -12,6 +12,7 @@ use cua_keyvault::broker::{
     AccessRequest, ApproveOptions, Backend, Broker, BrokerConfig, Captured, Decision,
     DeliveryOutcome, FakePresence, ImportSpec, InitRequest, Inventory, RuleSpec, Selector,
     SiteChoice, Target, TargetEnd, TeleportRequest, TeleportStage, UnlockRequest,
+    VerifyPassphraseRequest,
 };
 use cua_keyvault::model::{
     ItemKind, ItemMeta, ItemPolicy, LoginRecord, NO_EXPIRY, PayloadEntry, RuleCaller,
@@ -1794,6 +1795,103 @@ async fn a_wrong_passphrase_is_refused_and_audited() {
     assert!(!raw.contains("a long passphrase"), "never audit the secret");
 }
 
+/// Unlocking an unlocked vault is `Ok` whatever the credential, so checking
+/// who is at the keyboard needs an operation that always looks at it.
+#[tokio::test]
+async fn verify_passphrase_checks_it_locked_or_unlocked_and_changes_nothing() {
+    let cua = CallerIdentity::for_tests("com.trycua.cua", true);
+    let koala = CallerIdentity::for_tests("com.example.koalabot", false);
+    let right = "a long passphrase for tests";
+    let wrong = "not the passphrase at all";
+    let (dir, broker, _presence) = bare_broker(false);
+    let verify = |caller: &CallerIdentity, p: &str| {
+        let (caller, passphrase) = (caller.clone(), p.to_string());
+        let broker = &broker;
+        async move {
+            broker
+                .verify_passphrase(&caller, VerifyPassphraseRequest { passphrase })
+                .await
+        }
+    };
+    assert!(matches!(verify(&cua, right).await, Err(Error::NoVault(_))));
+    broker
+        .init(
+            &cua,
+            InitRequest {
+                os_protector: false,
+                passphrase: Some(right.into()),
+                recovery_key: false,
+            },
+        )
+        .await
+        .unwrap();
+
+    for unlocked in [true, false] {
+        if !unlocked {
+            broker.lock(&cua).await.unwrap();
+        }
+        verify(&cua, right).await.unwrap();
+        for bad in [wrong, ""] {
+            let r = verify(&cua, bad).await;
+            assert!(matches!(r, Err(Error::WrongCredential)), "{r:?}");
+        }
+        assert!(matches!(
+            verify(&koala, right).await,
+            Err(Error::Forbidden(_))
+        ));
+        assert_eq!(broker.status(&cua).await.unlocked, unlocked);
+        // The contents are still readable exactly when they were before.
+        assert_eq!(broker.list_items(&cua, 0, 10).await.is_ok(), unlocked);
+    }
+
+    broker
+        .unlock(
+            &cua,
+            UnlockRequest {
+                passphrase: Some(right.into()),
+                recovery_key: None,
+            },
+        )
+        .await
+        .unwrap();
+    let tail = broker.audit_tail(&cua, 50).await.unwrap();
+    let checks: Vec<&str> = tail
+        .iter()
+        .filter(|e| e.event.kind == "vault.verify_passphrase")
+        .map(|e| e.event.decision.as_str())
+        .collect();
+    assert_eq!(checks, ["ok", "deny", "deny", "ok", "deny", "deny"]);
+    let raw = std::fs::read_to_string(dir.path().join("keyvault/audit.log")).unwrap();
+    assert!(!raw.contains(right) && !raw.contains(wrong));
+}
+
+/// A vault without a passphrase says so instead of accepting one.
+#[tokio::test]
+async fn verify_passphrase_needs_a_passphrase_protector() {
+    let cua = CallerIdentity::for_tests("com.trycua.cua", true);
+    let (_dir, broker, _presence) = bare_broker(false);
+    broker
+        .init(
+            &cua,
+            InitRequest {
+                os_protector: false,
+                passphrase: None,
+                recovery_key: true,
+            },
+        )
+        .await
+        .unwrap();
+    let r = broker
+        .verify_passphrase(
+            &cua,
+            VerifyPassphraseRequest {
+                passphrase: "a long passphrase for tests".into(),
+            },
+        )
+        .await;
+    assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+}
+
 #[test]
 fn credential_requests_never_print_secrets() {
     let init = InitRequest {
@@ -1805,9 +1903,13 @@ fn credential_requests_never_print_secrets() {
         passphrase: Some("hunter2hunter2".into()),
         recovery_key: None,
     };
+    let verify = cua_keyvault::ipc::Request::VerifyPassphrase(VerifyPassphraseRequest {
+        passphrase: "hunter2hunter2".into(),
+    });
     let req = cua_keyvault::ipc::Request::Init(init.clone());
     for text in [
         format!("{init:?}"),
+        format!("{verify:?}"),
         format!("{unlock:?}"),
         format!("{req:?}"),
     ] {

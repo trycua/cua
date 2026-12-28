@@ -108,15 +108,20 @@ describe("applyCursorShape", () => {
 class RecordingSocket {
   static OPEN = 1;
   static urls: string[] = [];
-  readyState = 0;
+  static instances: RecordingSocket[] = [];
+  readyState = 1;
   binaryType = "";
-  onmessage: unknown = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
   onclose: unknown = null;
   onerror: unknown = null;
+  sent: string[] = [];
   constructor(url: string) {
     RecordingSocket.urls.push(url);
+    RecordingSocket.instances.push(this);
   }
-  send() {}
+  send(data: string) {
+    this.sent.push(data);
+  }
   close() {}
 }
 
@@ -128,6 +133,7 @@ describe("WindowStream", () => {
   let originalWebSocket: unknown;
   beforeEach(() => {
     RecordingSocket.urls = [];
+    RecordingSocket.instances = [];
     originalWebSocket = (globalThis as { WebSocket?: unknown }).WebSocket;
     (globalThis as { WebSocket: unknown }).WebSocket = RecordingSocket;
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null as unknown as CanvasRenderingContext2D);
@@ -236,5 +242,75 @@ describe("WindowStream", () => {
     });
     await vi.waitFor(() => expect(RecordingSocket.urls).toHaveLength(3));
     expect(RecordingSocket.urls).toContain("ws://h:1/media?ticket=c");
+  });
+
+  it("syncs clipboard before forwarding Ctrl+V in single mode when viewing, and skips reading when off", async () => {
+    let policy = "viewing";
+    const order: string[] = [];
+    const readText = vi.fn(async () => {
+      order.push("read");
+      return "from clipboard";
+    });
+    let resolveSet!: () => void;
+    const setClipboard = vi.fn(
+      (_spaceId: string, text: string) =>
+        new Promise<boolean>((resolve) => {
+          order.push(`set:${text}`);
+          resolveSet = () => resolve(true);
+        }),
+    );
+    const prevClip = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { readText } });
+    try {
+      const config: ViewerConfig = {
+        view: "windows",
+        space: { id: "direct:10.0.0.5:3211", name: "Box" },
+        targetWindow: {
+          id: "w-1",
+          appName: "Terminal",
+          title: "sh",
+          mediaUrl: "ws://h:1/media?ticket=paste",
+          mediaSessionId: "m-paste",
+        },
+      };
+      const view = render(
+        <WindowStream
+          bridge={fakeSpacesBridge({
+            viewerConfig: async () => config,
+            clipboardSetting: async () => policy,
+            setClipboard,
+          })}
+        />,
+      );
+      await vi.waitFor(() => expect(RecordingSocket.instances).toHaveLength(1));
+      const sock = RecordingSocket.instances[0]!;
+      const origSend = sock.send.bind(sock);
+      sock.send = (data: string) => {
+        order.push(`send:${data}`);
+        origSend(data);
+      };
+      act(() => {
+        sock.onmessage?.({ data: JSON.stringify({ type: "session_opened", payload: { session_id: "m-paste" } }) });
+      });
+      const canvas = view.container.querySelector("canvas")!;
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true, cancelable: true }));
+      await vi.waitFor(() => expect(setClipboard).toHaveBeenCalledWith("direct:10.0.0.5:3211", "from clipboard"));
+      expect(sock.sent).toEqual([]);
+
+      resolveSet();
+      await vi.waitFor(() => expect(sock.sent.length).toBe(1));
+      expect(order.indexOf("set:from clipboard")).toBeLessThan(order.findIndex((x) => x.startsWith("send:")));
+
+      policy = "off";
+      readText.mockClear();
+      setClipboard.mockClear();
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true, cancelable: true }));
+      await vi.waitFor(() => expect(sock.sent.length).toBe(2));
+      expect(readText).not.toHaveBeenCalled();
+      expect(setClipboard).not.toHaveBeenCalled();
+    } finally {
+      if (prevClip) Object.defineProperty(navigator, "clipboard", prevClip);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 });

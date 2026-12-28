@@ -167,7 +167,10 @@ fn main_queue_pumped_for(
     active_driver_loops > 0 || (!driver_owned_nsapp && ns_app_present)
 }
 
-fn main_queue_pumped() -> bool {
+/// Whether `_dispatch_main_q` is actively drained by a driver-owned run loop
+/// or an embedding host's `NSApp` (independent of whether an earlier queued
+/// request is transiently stalled behind thread 0).
+pub(crate) fn main_queue_pumped() -> bool {
     let active_loops = ACTIVE_DRIVER_LOOPS.load(Ordering::Acquire);
     if active_loops > 0 {
         return true;

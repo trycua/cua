@@ -1,10 +1,8 @@
 {
   "_doc": "Image refs in docs that have no passing image-doctor ledger entry yet. Shrink-only: fix or remove, never add.",
   "refs": {
-    "docker.io/trycua/cua-xfce:latest": "legacy Docker Hub image (TAG SAFETY: never re-published); replace or mark the example unverified",
     "docker.io/trycua/winarena-base:latest": "legacy Docker Hub image (TAG SAFETY: never re-published); replace or mark the example unverified",
     "docker.io/trycua/winarena:latest": "legacy Docker Hub image (TAG SAFETY: never re-published); replace or mark the example unverified",
-    "docker.io/trycua/xfce-cua:latest": "legacy Docker Hub image (TAG SAFETY: never re-published); replace or mark the example unverified",
     "ghcr.io/trycua/bench-osworld:verified": "adapter benchmark image: cd-bench-images publishes dated staging tags; the moving tag and its doctor run land with the promote step; remove when the ledger records a pass",
     "ghcr.io/trycua/bench-osworld:verified-disk": "adapter benchmark image: cd-bench-images publishes dated staging tags; the moving tag and its doctor run land with the promote step; remove when the ledger records a pass",
     "ghcr.io/trycua/cua-desktop-linux:latest": "legacy repo (TAG SAFETY: never re-tagged); guides should move to ghcr.io/trycua/linux",

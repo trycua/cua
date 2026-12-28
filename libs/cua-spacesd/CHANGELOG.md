@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.25.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.4...cua-spacesd-v0.25.5) (2026-12-28)
+
+
+### Bug Fixes
+
+* **ci:** verify static Linux cua-spacesd binaries against pinned Sigstore bundles ([#10817](https://github.com/trycua/cua/issues/10817)) ([34fcfb0](https://github.com/trycua/cua/commit/34fcfb03fa1e21244b0217b042aee2f6bdaef797))
+* **cua-volume:** authenticate local mounts and enforce atomic rename flags ([#10801](https://github.com/trycua/cua/issues/10801)) ([d67ef0c](https://github.com/trycua/cua/commit/d67ef0c1422c4cff7fb1daedf6f8f6430f95313a))
+* **sandbox:** preserve machine identity across Space restarts ([#10820](https://github.com/trycua/cua/issues/10820)) ([689fe07](https://github.com/trycua/cua/commit/689fe077a480c9a7d40cf1ec96670d0329a05015)), closes [#10781](https://github.com/trycua/cua/issues/10781)
+
 ## [0.25.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.3...cua-spacesd-v0.25.4) (2026-12-28)
 
 

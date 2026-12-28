@@ -1306,12 +1306,13 @@ async fn hyperv_status(
     let hv = hyperv::probe().await;
     let pick = match setting {
         Backend::Hyperv => true,
-        _ => {
-            hyperv::provisioned()
-                || (!wsl::provisioned()
-                    && matches!(hv, Probe::Available { .. })
-                    && matches!(wsl::probe(&wsl::WslExe).await, wsl::Probe::Unavailable(_)))
-        }
+        _ => match managed::windows_runtime() {
+            Some(there) => there == Backend::Hyperv,
+            None => {
+                matches!(hv, Probe::Available { .. })
+                    && matches!(wsl::probe(&wsl::WslExe).await, wsl::Probe::Unavailable(_))
+            }
+        },
     };
     let picked = pick
         && (source == managed::LinuxSource::Builtin

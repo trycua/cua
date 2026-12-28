@@ -21,6 +21,7 @@ use std::sync::Arc;
 pub use cua_keyvault::Zeroizing;
 use cua_keyvault::broker::{
     ApproveOptions, InitRequest, Inventory, ItemPage, LockOutcome, Status, UnlockRequest,
+    VerifyPassphraseRequest,
 };
 use cua_keyvault::ipc::{Request, VerificationView};
 use cua_keyvault::model::Grant;
@@ -466,6 +467,18 @@ impl KeyvaultCommands {
             .call(Request::Unlock(UnlockRequest {
                 passphrase: Some(passphrase.as_str().to_string()),
                 recovery_key: None,
+            }))
+            .await
+            .map(|_| ())
+    }
+
+    /// Checks the passphrase, locked or unlocked, changing nothing: what an
+    /// app asks for to know the owner is there. (Unlocking answers `Ok` for
+    /// any passphrase once the vault is unlocked.)
+    pub async fn verify_passphrase(&self, passphrase: Zeroizing<String>) -> Result<(), KvFailure> {
+        self.transport
+            .call(Request::VerifyPassphrase(VerifyPassphraseRequest {
+                passphrase: passphrase.as_str().to_string(),
             }))
             .await
             .map(|_| ())

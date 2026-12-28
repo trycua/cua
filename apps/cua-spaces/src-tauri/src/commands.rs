@@ -463,6 +463,20 @@ pub async fn close_space_stream(
     state.0.close_stream(&space_id, &media_session_id).await
 }
 
+#[tauri::command]
+pub fn space_clipboard_setting(state: State<'_, AppState>, space_id: String) -> String {
+    state.0.clipboard_setting(&space_id)
+}
+
+#[tauri::command]
+pub async fn set_space_clipboard(
+    state: State<'_, AppState>,
+    space_id: String,
+    text: String,
+) -> CmdResult<bool> {
+    state.0.set_clipboard(&space_id, &text).await
+}
+
 // ------------------------------------------------------------ teleport
 
 #[tauri::command]

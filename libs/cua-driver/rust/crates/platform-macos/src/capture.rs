@@ -19,6 +19,7 @@ mod sck;
 mod tool;
 
 pub use cua_driver_core::image_utils::CapturedImage;
+pub(crate) use displays::invalidate_active_display_cache;
 pub(crate) use frame_status::frame_status;
 
 use crate::{

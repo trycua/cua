@@ -1657,6 +1657,33 @@ impl AppCore {
             .map_err(msg)
     }
 
+    /// The Space's current clipboard policy (`viewing`, `ask`, or `off`), read
+    /// fresh from its record (`viewing` when unset).
+    pub fn clipboard_setting(&self, space: &str) -> String {
+        self.spaces().clipboard(space).as_str().to_string()
+    }
+
+    /// Sends `text` to the Space's clipboard (`ComputerService.SetClipboard`)
+    /// when its clipboard policy is `viewing`. Returns `false` when the policy
+    /// forbids it, the text is empty, or it exceeds 1 MiB.
+    pub async fn set_clipboard(&self, space: &str, text: &str) -> CmdResult<bool> {
+        const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
+        if self.spaces().clipboard(space) != cua_spaces::clipboard::ClipboardSetting::Viewing {
+            return Ok(false);
+        }
+        if text.is_empty() || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+            return Ok(false);
+        }
+        self.space(space)
+            .await?
+            .spacesd()
+            .map_err(msg)?
+            .set_clipboard(text)
+            .await
+            .map_err(msg)?;
+        Ok(true)
+    }
+
     // -------------------------------------------------------- teleport
 
     /// What `app` would send (read-only, host side).

@@ -22,8 +22,8 @@ Use this lane for the macOS app's first run and its Space pages (`apps/cua-space
 
 1. Delete the Spaces you made from the app (More actions, then Delete Space).
 2. Unregister the driver login item while the app is still installed: `CUA_CHANNEL=local ~/Applications/"Cua Spaces Local.app"/Contents/MacOS/CuaSpacesMac --driver-helper unregister`. `uninstall-local.sh` unregisters only the helper (`_local-common.sh`), and a driver item left loaded re-creates `~/.cua-local`.
-3. Run `apps/cua-spaces-macos/scripts/uninstall-local.sh --yes` from the same checkout. If `launchctl list` still shows `com.trycua.spaces.local.driver`, run `launchctl bootout gui/$(id -u)/com.trycua.spaces.local.driver` and remove `~/.cua-local`.
-4. Check with `launchctl list | grep -i spaces.local`, `ls -d ~/.cua-local ~/Applications/"Cua Spaces Local.app"`, the Stable pids against your baseline, and the agent-config sha256s.
+3. Run `apps/cua-spaces-macos/scripts/uninstall-local.sh --yes` from the same checkout. If `launchctl list` still shows `com.trycua.spaces.local.driver`, run `launchctl bootout gui/$(id -u)/com.trycua.spaces.local.driver` and rerun the uninstaller. It keeps the volume's files in `~/.cua-local/volume`; `--delete-volume-data` deletes them for good, so pass it only when that Local was yours to test with.
+4. Check with `launchctl list | grep -i spaces.local`, `ls -A ~/.cua-local` (only `volume`, or `envs`, may be left), `ls -d ~/Applications/"Cua Spaces Local.app"`, the Stable pids against your baseline, and the agent-config sha256s.
 
 Don't run `sfltool dumpbtm` to check login items. Three calls in one cleanup each blocked for hours. `launchctl list` answers the same question at once.
 

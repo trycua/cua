@@ -2,12 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLocalAdapter } from '../src/adapters/local';
 import type { ComputerInfo } from '../src/adapters/types';
 import { SANDBOX_PRESETS } from '../src/constants/sandboxPresets';
-import {
-  buildAgentUrl,
-  buildVncUrl,
-  parseHttpUrl,
-  requireSecureAgentUrl,
-} from '../src/utils/endpointUrl';
+import { buildAgentUrl, parseHttpUrl, requireSecureAgentUrl } from '../src/utils/endpointUrl';
 
 const SCRIPT_URLS = ['javascript:alert(1)', 'JaVaScRiPt:alert(1)', ' javascript:alert(1)'];
 const NON_HTTP_URLS = [
@@ -81,8 +76,16 @@ describe('preset URLs', () => {
     expect(requireSecureAgentUrl(url)).toBe(url);
   });
 
-  it('builds the screen URL', () => {
-    expect(buildVncUrl(preset, 'localhost')).toBe(`http://localhost:6901${preset.vncPath}`);
+  it.each(SANDBOX_PRESETS)('$id publishes ports on loopback only', ({ dockerCommand, image }) => {
+    const args = dockerCommand.split(' ');
+    const published = args.filter((_, i) => args[i - 1] === '-p');
+    expect(published.length).toBeGreaterThan(0);
+    for (const port of published) {
+      expect(port).toMatch(/^127\.0\.0\.1:/);
+    }
+    expect(args).not.toContain('-P');
+    expect(args.some((arg) => arg.startsWith('--publish') || arg.startsWith('--net'))).toBe(false);
+    expect(args.at(-1)).toBe(image);
   });
 });
 

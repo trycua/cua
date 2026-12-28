@@ -221,7 +221,7 @@ Full entries: [Your cloud](/spaces/reference/sharing-and-clouds#your-cloud).
 | <span id="cloud_hosts"></span>[`cloud_hosts`](/spaces/reference/sharing-and-clouds#cloud_hosts) | List the hosts the elastic pool added in your clouds. |
 | <span id="cloud_add_host"></span>[`cloud_add_host`](/spaces/reference/sharing-and-clouds#cloud_add_host) | Add hosts to your pool in a linked cloud. |
 | <span id="cloud_remove_host"></span>[`cloud_remove_host`](/spaces/reference/sharing-and-clouds#cloud_remove_host) | Remove hosts this home added to your pool. |
-| <span id="cloud_budget"></span>[`cloud_budget`](/spaces/reference/sharing-and-clouds#cloud_budget) | Read or set the elastic pool's budget and autoscale switch. |
+| <span id="cloud_budget"></span>[`cloud_budget`](/spaces/reference/sharing-and-clouds#cloud_budget) | Read the elastic pool's budget, its autoscale switch and what it spent. |
 | <span id="cloud_reconcile"></span>[`cloud_reconcile`](/spaces/reference/sharing-and-clouds#cloud_reconcile) | Run the elastic pool's scale-in pass now. |
 | <span id="prewarm"></span>[`prewarm`](/spaces/reference/sharing-and-clouds#prewarm) | Keep Spaces of one shape ready where the elastic pool puts them, so the next creates start in a fraction of a second. |
 | <span id="prewarm_list"></span>[`prewarm_list`](/spaces/reference/sharing-and-clouds#prewarm_list) | List the prewarms and how many Spaces each keeps ready. |
@@ -1221,5 +1221,5 @@ Tools are gated by `--permissions` (or `CUA_MCP_PERMISSIONS`), a comma-separated
 | `sandbox:all` | 11 permissions | `sandbox:list`, `sandbox:get` |
 | `share:all` | `share:create`, `share:read`, `share:stop` | `share:read` |
 | `skills:all` | `skills:list`, `skills:read`, `skills:record`, `skills:delete` | `skills:list`, `skills:read` |
-| `spaces:all` | 120 permissions | 37 permissions |
+| `spaces:all` | 120 permissions | 38 permissions |
 | `teleport:all` | `teleport:browser` | none |

@@ -761,7 +761,7 @@ cua cloud plan [OPTIONS]
 | <span id="cua-cloud-plan--region"></span>`--region` | string |  | Only this region. |
 | <span id="cua-cloud-plan--instance-type"></span>`--instance-type` | string |  | Only this machine type. |
 | <span id="cua-cloud-plan--hosts"></span>`--hosts` | integer |  | Exactly this many new machines. |
-| <span id="cua-cloud-plan--max-per-hour"></span>`--max-per-hour` | number |  | A $/hour cap for this plan. |
+| <span id="cua-cloud-plan--max-per-hour"></span>`--max-per-hour` | number |  | A $/hour cap for this plan, below the budget's. |
 | <span id="cua-cloud-plan--together"></span>`--together` | boolean | `false` | Keep them on one machine (forks of one checkpoint). |
 | <span id="cua-cloud-plan--no-scale"></span>`--no-scale` | boolean | `false` | Add no machines. |
 | <span id="cua-cloud-plan--devices-only"></span>`--devices-only` | boolean | `false` | Only your own devices. |
@@ -846,7 +846,7 @@ cua cloud hosts rm aws-1 aws-2
 
 ### `cua cloud budget`
 
-The elastic pool's budget: a $/hour cap, a monthly cap, the autoscale switch. Without flags, shows them and what the clouds cost now.
+The elastic pool's budget: a $/hour cap, a monthly cap, the autoscale switch. Without flags, shows them and what the clouds cost now. Only a person can change them: in an agent's shell it only shows them.
 
 ```text output
 cua cloud budget [OPTIONS]

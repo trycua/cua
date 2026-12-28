@@ -337,7 +337,8 @@ pub enum CloudCmd {
     Hosts(HostsCmd),
     /// The elastic pool's budget: a $/hour cap, a monthly cap, the
     /// autoscale switch. Without flags, shows them and what the clouds cost
-    /// now.
+    /// now. Only a person can change them: in an agent's shell it only shows
+    /// them.
     #[command(after_help = "Examples:
   cua cloud budget
   cua cloud budget --max-per-hour 2 --monthly 40
@@ -423,7 +424,7 @@ pub struct PlanArgs {
     /// Only your own devices.
     #[arg(long)]
     pub devices_only: bool,
-    /// A $/hour cap for this plan.
+    /// A $/hour cap for this plan, below the budget's.
     #[arg(long = "max-per-hour")]
     pub max_usd_per_hour: Option<f64>,
     /// Add the machines the plan needs.

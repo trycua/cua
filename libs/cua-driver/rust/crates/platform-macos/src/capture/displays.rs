@@ -6,7 +6,75 @@
 use super::pixels::MAX_DIM;
 use crate::windows::{WindowBounds, WindowDescription};
 use core_graphics::display::{CGDisplay, CGMainDisplayID};
-use std::cmp::Reverse;
+use std::{
+    cmp::Reverse,
+    sync::{Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+
+/// Safety TTL for cached active-display geometry when a process does not spin
+/// a `CFRunLoop` or cannot register `CGDisplayRegisterReconfigurationCallback`.
+const ACTIVE_DISPLAY_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Observer-backed TTL when `CGDisplayRegisterReconfigurationCallback` is
+/// registered and the main run loop is available.
+const ACTIVE_DISPLAY_CACHE_OBSERVER_TTL: Duration = Duration::from_secs(60);
+
+struct ActiveDisplaySnapshot {
+    fetched_at: Instant,
+    displays: Vec<Display>,
+}
+
+struct ActiveDisplayCache {
+    /// Incremented on every invalidation so a concurrent fetch that started
+    /// before a display reconfiguration cannot write a stale snapshot back.
+    generation: u64,
+    entry: Option<ActiveDisplaySnapshot>,
+}
+
+impl ActiveDisplayCache {
+    const fn new() -> Self {
+        Self {
+            generation: 0,
+            entry: None,
+        }
+    }
+
+    fn invalidate(&mut self) -> Option<ActiveDisplaySnapshot> {
+        self.generation = self.generation.wrapping_add(1);
+        self.entry.take()
+    }
+}
+
+fn active_display_cache() -> &'static Mutex<ActiveDisplayCache> {
+    static CACHE: Mutex<ActiveDisplayCache> = Mutex::new(ActiveDisplayCache::new());
+    &CACHE
+}
+
+fn lock_active_display_cache(
+    cache: &Mutex<ActiveDisplayCache>,
+) -> MutexGuard<'_, ActiveDisplayCache> {
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn active_display_cache_ttl(callback_registered: bool, main_queue_available: bool) -> Duration {
+    if callback_registered && main_queue_available {
+        ACTIVE_DISPLAY_CACHE_OBSERVER_TTL
+    } else {
+        ACTIVE_DISPLAY_CACHE_TTL
+    }
+}
+
+/// Drop the cached active-display snapshot and advance its generation.
+///
+/// Safe to invoke from CoreGraphics's display-reconfiguration callback:
+/// acquires only a leaf mutex, makes no CoreGraphics calls, and drops any
+/// evicted snapshot outside the lock.
+pub(crate) fn invalidate_active_display_cache() {
+    let evicted = lock_active_display_cache(active_display_cache()).invalidate();
+    drop(evicted);
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Display {
@@ -33,9 +101,42 @@ pub(super) fn bounds(id: u32) -> WindowBounds {
     }
 }
 
-pub(super) fn active() -> Vec<Display> {
+fn active_display_snapshot_with<N, F>(
+    cache: &Mutex<ActiveDisplayCache>,
+    ttl: Duration,
+    now: N,
+    fetch: F,
+) -> Option<Vec<Display>>
+where
+    N: Fn() -> Instant,
+    F: FnOnce() -> Option<Vec<Display>>,
+{
+    let (generation, started_at) = {
+        let guard = lock_active_display_cache(cache);
+        let current = now();
+        if let Some(entry) = guard.entry.as_ref() {
+            if let Some(age) = current.checked_duration_since(entry.fetched_at) {
+                if age < ttl {
+                    return Some(entry.displays.clone());
+                }
+            }
+        }
+        (guard.generation, current)
+    };
+    let displays = fetch()?;
+    let mut guard = lock_active_display_cache(cache);
+    if guard.generation == generation {
+        guard.entry = Some(ActiveDisplaySnapshot {
+            fetched_at: started_at,
+            displays: displays.clone(),
+        });
+    }
+    Some(displays)
+}
+
+fn fetch_active_displays() -> Option<Vec<Display>> {
+    let ids = CGDisplay::active_displays().ok()?;
     let main = main_id();
-    let ids = CGDisplay::active_displays().unwrap_or_default();
     let read = ids.into_iter().map(|id| {
         let display = CGDisplay::new(id);
         let mode = display.display_mode();
@@ -48,7 +149,22 @@ pub(super) fn active() -> Vec<Display> {
             mirrored: display.mirrors_display() != 0,
         }
     });
-    read.collect()
+    Some(read.collect())
+}
+
+pub(super) fn active() -> Vec<Display> {
+    let callback_registered = crate::os::screen::watch_displays();
+    let ttl = active_display_cache_ttl(
+        callback_registered,
+        crate::ax::main_thread::main_queue_available(),
+    );
+    active_display_snapshot_with(
+        active_display_cache(),
+        ttl,
+        Instant::now,
+        fetch_active_displays,
+    )
+    .unwrap_or_default()
 }
 
 /// Left, top, right and bottom of a rectangle that has a finite area.
@@ -275,5 +391,149 @@ mod tests {
         assert_eq!(scale(rect(-900., 10., 300., 200.)), Some(1.0));
         assert_eq!(scale(rect(9000., 10., 300., 200.)), Some(2.0));
         assert_eq!(scale_of(&window(rect(0., 0., 9., 9.)), &[]), None);
+    }
+
+    #[test]
+    fn active_display_cache_hits_expires_fences_and_handles_clock_and_errors() {
+        use std::cell::Cell;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Arc,
+        };
+
+        assert_eq!(
+            active_display_cache_ttl(false, false),
+            ACTIVE_DISPLAY_CACHE_TTL
+        );
+        assert_eq!(
+            active_display_cache_ttl(true, false),
+            ACTIVE_DISPLAY_CACHE_TTL
+        );
+        assert_eq!(
+            active_display_cache_ttl(false, true),
+            ACTIVE_DISPLAY_CACHE_TTL
+        );
+        assert_eq!(
+            active_display_cache_ttl(true, true),
+            ACTIVE_DISPLAY_CACHE_OBSERVER_TTL
+        );
+
+        let cache = Mutex::new(ActiveDisplayCache::new());
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let ttl = ACTIVE_DISPLAY_CACHE_OBSERVER_TTL;
+        let snapshot_a = two().to_vec();
+        let snapshot_b = vec![display(3, rect(0., 0., 1920., 1080.), 1.0)];
+
+        // Failed fetch is not cached.
+        assert_eq!(
+            active_display_snapshot_with(&cache, ttl, || clock.get(), || None),
+            None
+        );
+        assert!(lock_active_display_cache(&cache).entry.is_none());
+
+        // Slow fetch stamps `started_at` (before `fetch` ran) so it cannot extend TTL.
+        let got = active_display_snapshot_with(
+            &cache,
+            ttl,
+            || clock.get(),
+            || {
+                clock.set(t0 + Duration::from_secs(10));
+                Some(snapshot_a.clone())
+            },
+        );
+        assert_eq!(got, Some(snapshot_a.clone()));
+        assert_eq!(
+            lock_active_display_cache(&cache)
+                .entry
+                .as_ref()
+                .map(|e| e.fetched_at),
+            Some(t0)
+        );
+
+        // Warm hit before TTL returns cached snapshot with zero fetch calls.
+        clock.set(t0 + ttl - Duration::from_secs(1));
+        assert_eq!(
+            active_display_snapshot_with(
+                &cache,
+                ttl,
+                || clock.get(),
+                || { panic!("warm active-display cache must not re-fetch") }
+            ),
+            Some(snapshot_a.clone())
+        );
+
+        // Clock regression (`now < fetched_at`) fails closed and re-fetches.
+        clock.set(t0 - Duration::from_secs(1));
+        assert_eq!(
+            active_display_snapshot_with(&cache, ttl, || clock.get(), || Some(snapshot_b.clone())),
+            Some(snapshot_b.clone())
+        );
+
+        // At TTL expiry (measured from `t0 - 1s`), triggers a fresh fetch.
+        clock.set(t0 - Duration::from_secs(1) + ttl);
+        assert_eq!(
+            active_display_snapshot_with(&cache, ttl, || clock.get(), || Some(snapshot_a.clone())),
+            Some(snapshot_a.clone())
+        );
+
+        // Concurrent invalidation during an in-flight fetch blocks stale writeback.
+        let shared = Arc::new(Mutex::new(ActiveDisplayCache::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let shared_bg = Arc::clone(&shared);
+        let fetches_bg = Arc::clone(&fetches);
+        let stale = snapshot_a.clone();
+        let handle = std::thread::spawn(move || {
+            active_display_snapshot_with(
+                &shared_bg,
+                ttl,
+                move || t0,
+                move || {
+                    fetches_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ = entered_tx.send(());
+                    let _ = release_rx.recv();
+                    Some(stale)
+                },
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let _ = lock_active_display_cache(&shared).invalidate();
+        let _ = release_tx.send(());
+        assert_eq!(handle.join().unwrap(), Some(snapshot_a));
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        assert!(
+            lock_active_display_cache(&shared).entry.is_none(),
+            "stale fetch started before invalidation must not populate cache"
+        );
+    }
+
+    #[test]
+    fn displays_changed_callback_invalidates_global_active_display_cache() {
+        let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let seeded = vec![display(99, rect(0., 0., 1440., 900.), 2.0)];
+        {
+            let mut guard = lock_active_display_cache(active_display_cache());
+            guard.entry = Some(ActiveDisplaySnapshot {
+                fetched_at: Instant::now(),
+                displays: seeded.clone(),
+            });
+        }
+        let gen_before = lock_active_display_cache(active_display_cache()).generation;
+
+        crate::os::screen::report_display_change_for_test();
+
+        let guard = lock_active_display_cache(active_display_cache());
+        assert!(
+            guard.generation.wrapping_sub(gen_before) >= 1,
+            "displays_changed must advance active-display cache generation"
+        );
+        assert!(
+            guard.entry.is_none(),
+            "displays_changed must clear cached active-display snapshot"
+        );
     }
 }

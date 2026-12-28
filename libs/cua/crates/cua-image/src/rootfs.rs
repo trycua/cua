@@ -6,17 +6,16 @@ use std::ffi::OsStr;
 use std::io::{BufReader, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
-use crate::cache::{CacheLock, ImageCache};
+use crate::cache::{CacheLock, ImageCache, LOCK_STALE};
 use crate::digest::HashWriter;
 use crate::error::{ImageError, Result};
 use crate::layout::PackedImage;
-use crate::manifest::{Descriptor, image_config};
+use crate::manifest::{Descriptor, image_config, total_size};
 use crate::media_types::{OCI_LAYER_GZIP, is_container_layer};
 use crate::registry::RegistryClient;
 
@@ -24,8 +23,8 @@ use crate::registry::RegistryClient;
 const OPAQUE: &str = ".wh..wh..opq";
 /// In an unpacked rootfs: every layer was applied.
 const COMPLETE: &str = ".complete";
-/// How long an orphaned rootfs pull lock sits before another pull breaks it.
-const LOCK_STALE: Duration = Duration::from_secs(6 * 3600);
+/// How much an archive may write between two looks at the free space.
+const ROOM_STEP: u64 = 64 << 20;
 
 /// Container config applied to a packed rootfs.
 #[derive(Clone, Debug, Default)]
@@ -111,6 +110,32 @@ pub fn pack_dir(dir: &Path, arch: &str, cfg: &RootfsConfig, out_dir: &Path) -> R
     img
 }
 
+/// The free space an archive unpacked below `root` may still fill. A small
+/// archive may hold files of any size (zeros, a sparse file), so the space is
+/// looked at as they come, not once from the archive's own size.
+struct Room<'a> {
+    root: &'a Path,
+    left: u64,
+}
+
+impl<'a> Room<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self { root, left: 0 }
+    }
+
+    /// Room for `size` bytes more, or an error.
+    fn take(&mut self, size: u64) -> Result<()> {
+        if size > self.left {
+            let step = size.max(ROOM_STEP);
+            cua_vmm::disk::ensure_space(self.root, step, "unpack an image")
+                .map_err(cua_vmm::VmmError::from)?;
+            self.left = step;
+        }
+        self.left -= size;
+        Ok(())
+    }
+}
+
 fn refused(path: &Path, why: &str) -> ImageError {
     ImageError::Registry(format!(
         "refused archive entry \"{}\": {why}",
@@ -182,9 +207,11 @@ fn remove(path: &Path) -> Result<()> {
 ///
 /// A layer is untrusted, and `root` is a directory of this host. So no
 /// symlink in `root` is ever followed: an entry, whiteout or hard link that
-/// goes through one is an error, and one in an entry's place is replaced.
+/// goes through one is an error, and one in an entry's place is replaced. Nor
+/// may it fill the disk: a file there is no room for is an error.
 pub fn apply_layer(layer: impl Read, root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)?;
+    let mut room = Room::new(root);
     let mut archive = tar::Archive::new(layer);
     archive.set_preserve_permissions(true);
     archive.set_overwrite(true);
@@ -230,6 +257,7 @@ pub fn apply_layer(layer: impl Read, root: &Path) -> Result<()> {
             }
             continue;
         }
+        room.take(entry.size())?;
         place(&mut entry, root, &path, parents, leaf)?;
     }
     Ok(())
@@ -274,9 +302,10 @@ fn place(
 ///
 /// As in [`apply_layer`] no symlink is ever followed. A symlink that leads
 /// out of the tree (an absolute one, or too many `..`) is an error, and so is
-/// an entry that is no file, directory or link.
+/// an entry that is no file, directory or link, or a file there is no room for.
 pub fn unpack_tree(tree: impl Read, root: &Path) -> Result<()> {
     std::fs::create_dir_all(root)?;
+    let mut room = Room::new(root);
     let mut archive = tar::Archive::new(tree);
     archive.set_preserve_permissions(true);
     archive.set_overwrite(true);
@@ -311,6 +340,7 @@ pub fn unpack_tree(tree: impl Read, root: &Path) -> Result<()> {
         {
             return Err(refused(&path, "not a file, a directory or a link"));
         }
+        room.take(entry.size())?;
         place(&mut entry, root, &path, parents, leaf)?;
     }
     // Deepest first, so a mode never hides a directory still to be done.
@@ -400,12 +430,7 @@ pub async fn pull(
         return Ok(dest);
     }
     // Layers plus the unpacked tree (about twice the compressed size).
-    let expected = manifest
-        .layers
-        .iter()
-        .map(|l| l.size)
-        .sum::<u64>()
-        .saturating_mul(3);
+    let expected = total_size(&manifest.layers).saturating_mul(3);
     cua_vmm::disk::ensure_space(cache.root(), expected, &format!("pull {reference}"))
         .map_err(cua_vmm::VmmError::from)?;
     let mut files = Vec::new();
@@ -622,17 +647,13 @@ async fn fetch_layers(
     pinned: &str,
     manifest: &crate::manifest::ImageManifest,
 ) -> Result<Vec<PathBuf>> {
-    let missing: u64 = manifest
-        .layers
-        .iter()
-        .filter(|l| !cache.has_blob(&l.digest))
-        .map(|l| l.size)
-        .sum();
+    let layers = manifest.layers.iter();
+    let missing = total_size(layers.filter(|l| !cache.has_blob(&l.digest)));
     if missing > 0 {
         cua_vmm::disk::ensure_space(cache.root(), missing, &format!("pull {reference}"))
             .map_err(cua_vmm::VmmError::from)?;
     }
-    let total: u64 = manifest.layers.iter().map(|l| l.size).sum::<u64>().max(1);
+    let total = total_size(&manifest.layers).max(1);
     let mut done = 0u64;
     let mut files = Vec::new();
     for layer in &manifest.layers {
@@ -652,7 +673,7 @@ async fn fetch_layers(
             );
             client.blob_to_file(pinned, layer, &blob).await?;
         }
-        done += layer.size;
+        done = done.saturating_add(layer.size);
         files.push(blob);
     }
     Ok(files)
@@ -726,7 +747,7 @@ pub async fn pull_oci_archive(
             "annotations": annotations,
         }]
     });
-    let total: u64 = manifest.layers.iter().map(|l| l.size).sum();
+    let total = total_size(&manifest.layers);
     if let Some(dir) = out.parent() {
         std::fs::create_dir_all(dir)?;
         cua_vmm::disk::ensure_space(dir, total, &format!("pack {reference}"))
@@ -882,6 +903,51 @@ mod tests {
         assert!(root.join("etc/new").exists());
         assert!(!root.join("var/cache/a").exists());
         assert_eq!(std::fs::read(root.join("var/cache/b")).unwrap(), b"b");
+    }
+
+    /// A sparse file of a few hundred bytes may stand for any size, which the
+    /// unpacking would write out as zeros: refused before it fills the disk.
+    #[test]
+    fn a_file_there_is_no_room_for_is_refused() {
+        const HUGE: u64 = 1 << 60;
+        let entry = |sparse: bool| {
+            let mut h = tar::Header::new_gnu();
+            h.set_path("zeros").unwrap();
+            h.set_mode(0o644);
+            h.set_size(if sparse { 0 } else { HUGE });
+            if sparse {
+                h.set_entry_type(tar::EntryType::GNUSparse);
+                let g = h.as_gnu_mut().unwrap();
+                g.realsize[..].copy_from_slice(b"\x80\0\0\0\x10\0\0\0\0\0\0\0");
+                // One block of no bytes, at the end.
+                g.sparse[0]
+                    .offset
+                    .copy_from_slice(b"\x80\0\0\0\x10\0\0\0\0\0\0\0");
+                g.sparse[0].numbytes.copy_from_slice(b"00000000000\0");
+            }
+            h.set_cksum();
+            let mut tar = h.as_bytes().to_vec();
+            tar.extend([0u8; 1024]);
+            tar
+        };
+        for (name, sparse) in [("plain", false), ("sparse", true)] {
+            let tar = entry(sparse);
+            let d = tempfile::tempdir().unwrap();
+            for (i, r) in [
+                apply_layer(&tar[..], &d.path().join("0")),
+                unpack_tree(&tar[..], &d.path().join("1")),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let e = r.unwrap_err();
+                assert!(
+                    matches!(e, ImageError::Vmm(cua_vmm::VmmError::InsufficientDisk(_))),
+                    "{name}: {e:?}"
+                );
+                assert!(!d.path().join(i.to_string()).join("zeros").exists());
+            }
+        }
     }
 
     #[test]

@@ -56,6 +56,15 @@ fn two() -> u32 {
     2
 }
 
+/// The sizes of `layers`, added up. They are the registry's word: a sum that
+/// does not fit is as much as there can be, never a small number that would
+/// pass a check for free space.
+pub(crate) fn total_size<'a>(layers: impl IntoIterator<Item = &'a Descriptor>) -> u64 {
+    layers
+        .into_iter()
+        .fold(0, |n, l| u64::saturating_add(n, l.size))
+}
+
 /// A multi-platform image index / manifest list.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

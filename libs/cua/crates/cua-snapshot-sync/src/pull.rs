@@ -35,7 +35,8 @@ pub trait BlobSource: Send + Sync {
     /// For progress reports: a host's name, `s3` or `volume`.
     fn label(&self) -> String;
     /// Appends the bytes of blob `sha` (of `size` bytes) to `partial`
-    /// after the bytes already there, calling `on_bytes` as they arrive.
+    /// after the bytes already there, calling `on_bytes` as they arrive, and
+    /// never more than makes `size` in all.
     async fn fetch(
         &self,
         sha: &str,
@@ -368,6 +369,22 @@ pub async fn pull(
                 return Ok::<_, Error>((sha, String::new()));
             }
             let partial = store.partial_path(&sha)?;
+            // And one at a time over all processes: two that append to one
+            // partial file spoil it.
+            let alone = crate::store::lock_file(&partial.with_extension("lock"))?;
+            loop {
+                match alone.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+                }
+            }
+            if store.has_blob(&sha, size) {
+                shared.fetch_add(size, Ordering::Relaxed);
+                return Ok((sha, String::new()));
+            }
             let mut errors = Vec::new();
             let mut asks: std::collections::VecDeque<_> = sources.iter().enumerate().collect();
             while let Some((si, src)) = asks.pop_front() {
@@ -770,6 +787,141 @@ mod tests {
         assert!(e.contains("down: ") && e.contains("liar:"), "{e}");
         // Nothing was half-kept.
         assert!(m.files.iter().all(|f| !c.has_blob(&f.sha256, f.size)));
+    }
+
+    /// A host answering every request with `status` and `total` bytes.
+    async fn flood(status: u16, total: usize) -> String {
+        let app = axum::Router::new().fallback(move || async move {
+            let chunk = axum::body::Bytes::from(vec![b'x'; 64 << 10]);
+            let n = total / chunk.len();
+            let body = futures_util::stream::iter(
+                std::iter::repeat_n(chunk, n).map(Ok::<_, std::io::Error>),
+            );
+            (
+                axum::http::StatusCode::from_u16(status).unwrap(),
+                axum::body::Body::from_stream(body),
+            )
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// A host that sends more than the file has (or never stops) used to
+    /// fill the disk; its error messages, the memory.
+    #[tokio::test]
+    async fn a_host_that_sends_too_much_is_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        for status in [200, 206] {
+            let url = flood(status, 32 << 20).await;
+            let src = HttpSource::new(&url, "g", "peer").unwrap();
+            let partial = dir.path().join(format!("p{status}"));
+            std::fs::write(&partial, vec![1u8; 1 << 10]).unwrap();
+            let got = AtomicU64::new(0);
+            let on = |n: u64| {
+                got.fetch_add(n, Ordering::Relaxed);
+            };
+            let e = src
+                .fetch(&"a".repeat(64), 1 << 20, &partial, &on)
+                .await
+                .unwrap_err();
+            assert!(matches!(e, Error::Corrupt(_)), "{e}");
+            assert!(got.load(Ordering::Relaxed) <= 1 << 20);
+            assert!(!partial.exists());
+        }
+        for status in [403, 500] {
+            let url = flood(status, 8 << 20).await;
+            let src = HttpSource::new(&url, "g", "peer").unwrap();
+            let e = src
+                .fetch(&"a".repeat(64), 1 << 20, &dir.path().join("e"), &|_| ())
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("xxx") && e.len() < 8 << 10, "{}", e.len());
+        }
+    }
+
+    /// Bad bytes a crash or a lying host left in a partial file do not make
+    /// a good host look bad.
+    #[tokio::test]
+    async fn a_spoiled_partial_file_is_started_over_from_the_same_source() {
+        let (dir, _served, m, url, grant) = setup().await;
+        let b = Store::at(dir.path().join("b"));
+        let big = m.files.iter().find(|f| f.size == 3 << 20).unwrap();
+        for left in [1 << 20, 3 << 20] {
+            let _ = std::fs::remove_file(b.blob_path(&big.sha256));
+            std::fs::write(b.partial_path(&big.sha256).unwrap(), vec![9u8; left]).unwrap();
+            let src: Arc<dyn BlobSource> =
+                Arc::new(HttpSource::new(&url, &grant, "mac-a").unwrap());
+            let r = pull(&b, &m, vec![src], None).await.unwrap();
+            assert_eq!(r.bytes_done + r.bytes_reused, 4 << 20);
+            assert!(b.has_blob(&big.sha256, big.size));
+        }
+    }
+
+    /// Sends the file in two pieces, with a pause between.
+    struct Slow(Vec<u8>);
+    #[async_trait::async_trait]
+    impl BlobSource for Slow {
+        fn label(&self) -> String {
+            "slow".into()
+        }
+        async fn fetch(
+            &self,
+            _: &str,
+            size: u64,
+            partial: &Path,
+            on: &(dyn Fn(u64) + Send + Sync),
+        ) -> Result<()> {
+            let (mut f, have) = open_partial(partial, size).await?;
+            let rest = &self.0[have as usize..];
+            let (a, b) = rest.split_at(rest.len() / 2);
+            for piece in [a, b] {
+                f.write_all(piece).await?;
+                f.flush().await?;
+                on(piece.len() as u64);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(())
+        }
+    }
+
+    /// Two processes that pull one file at once do not both append to its
+    /// partial file. (Two spellings of one store stand in for them: the lock
+    /// of this process goes by path.)
+    #[tokio::test]
+    async fn two_processes_pull_one_file_in_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("disk");
+        let bytes: Vec<u8> = (0..1000u32).flat_map(|i| i.to_le_bytes()).collect();
+        std::fs::write(&file, &bytes).unwrap();
+        let (m, _) = Store::at(dir.path().join("a"))
+            .export(
+                "w0",
+                "qemu",
+                "abi",
+                serde_json::json!({}),
+                serde_json::json!({}),
+                vec![],
+                vec![FileSpec {
+                    id: "f0".into(),
+                    path: file,
+                    dir: None,
+                    qcow2_backing: None,
+                }],
+            )
+            .await
+            .unwrap();
+        let one = Store::at(dir.path().join("b"));
+        let two = Store::at(dir.path().join("a/../b"));
+        let src: Arc<dyn BlobSource> = Arc::new(Slow(bytes));
+        let (r1, r2) = tokio::join!(
+            pull(&one, &m, vec![src.clone()], None),
+            pull(&two, &m, vec![src.clone()], None)
+        );
+        assert_eq!(r1.unwrap().from.len() + r2.unwrap().from.len(), 1);
+        assert!(one.has_blob(&m.files[0].sha256, m.files[0].size));
     }
 
     /// A source that is down after a delay, counting the calls it gets.

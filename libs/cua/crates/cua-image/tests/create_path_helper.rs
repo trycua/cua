@@ -7,7 +7,8 @@
 //! ask "Cua Spaces would like to access data from other apps"); a private
 //! one (anonymous 401) reaches it exactly once. No network, no docker. Its
 //! own test binary: it sets process-wide env before the resolver's client
-//! exists.
+//! exists. Unix only: the helper is a shell script.
+#![cfg(unix)]
 
 use std::sync::{Arc, Mutex};
 
@@ -109,9 +110,6 @@ async fn registry() -> (String, tokio::task::JoinHandle<()>) {
 
 #[tokio::test]
 async fn a_public_create_never_runs_the_helper_a_private_one_runs_it_once() {
-    if cfg!(not(unix)) {
-        return;
-    }
     let (host, server) = registry().await;
     let dir = tempfile::tempdir().unwrap();
     let bin = dir.path().join("bin");

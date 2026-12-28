@@ -319,6 +319,125 @@ async fn an_unreadable_vm_keeps_every_layer_golden_and_cached_disk() {
     assert!(golden.exists() && used.exists() && !unused.exists() && cached.exists());
 }
 
+/// Neither may the disk itself, or one under it: a cached disk it sits on
+/// looked unused, and was deleted from under the VM.
+#[tokio::test]
+async fn a_vm_disk_that_cannot_be_followed_keeps_every_cached_disk() {
+    let d = tempfile::tempdir().unwrap();
+    let l = Layout::new(d.path());
+    let cached = cached_disk(&l, "aaa", 1, days_ago(30));
+    qemu_sandbox(&l, "dev", &cached.join("disk.qcow2"));
+    let disk = l.qemu().join("dev/disk.qcow2");
+    let s = Scanner::new(l.clone(), config(Budget::Off), None, None);
+    let whole = std::fs::read(&disk).unwrap();
+    for bad in [Some(&whole[..12]), Some(&whole[..120]), Some(&[]), None] {
+        match bad {
+            Some(b) => std::fs::write(&disk, b).unwrap(),
+            None => std::fs::remove_file(&disk).unwrap(),
+        }
+        let g = collect(&s, opts(Some(Budget::Bytes(0)), true, false)).await;
+        assert!(g.removed.is_empty(), "{:?}", g.removed);
+        assert!(g.notes.iter().any(|n| n.contains("the disk of dev")));
+        assert!(cached.join("disk.qcow2").exists());
+    }
+    // Snapshots taken 100 times over: as deep as a VM's chain may be.
+    let mut under = cached.join("disk.qcow2");
+    let layers = l.qemu().join("_layers");
+    std::fs::create_dir_all(&layers).unwrap();
+    for i in 0..100 {
+        let layer = layers.join(format!("dev-{i}.qcow2"));
+        cua_disk::qcow2::write_header(&layer, Some(&under)).unwrap();
+        under = layer;
+    }
+    cua_disk::qcow2::write_header(&disk, Some(&under)).unwrap();
+    let g = collect(&s, opts(Some(Budget::Bytes(0)), true, false)).await;
+    assert!(g.removed.is_empty(), "{:?}", g.removed);
+    assert_eq!(g.kept_referenced, 1);
+    assert!(cached.join("disk.qcow2").exists());
+}
+
+/// Two pulls of a blob take turns by its lock file: deleted from under them,
+/// a third would write the same partial file as one of them.
+#[tokio::test]
+async fn lock_files_are_not_cache() {
+    let d = tempfile::tempdir().unwrap();
+    let l = Layout::new(d.path());
+    let blob = l.images().join("blobs/sha256/aa.partial.lock");
+    let rootfs = l.images().join("rootfs/.bbb.lock");
+    for f in [&blob, &rootfs] {
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let file = std::fs::File::create(f).unwrap();
+        file.set_modified(days_ago(9)).unwrap();
+    }
+    let s = Scanner::new(l.clone(), config(Budget::Off), None, None);
+    let g = collect(&s, opts(Some(Budget::Bytes(0)), true, false)).await;
+    assert!(g.removed.is_empty(), "{:?}", g.removed);
+    assert!(blob.exists() && rootfs.exists());
+}
+
+/// What a killed pull left is reclaimed, its lock file notwithstanding, and a
+/// cleanup that was killed does not stop the next.
+#[tokio::test]
+async fn a_killed_pull_or_cleanup_blocks_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let l = Layout::new(d.path());
+    let killed = l.images().join("disks/ccc");
+    std::fs::create_dir_all(&killed).unwrap();
+    std::fs::write(killed.join("disk.partial"), [0; 4096]).unwrap();
+    // Finished, but killed before it removed its lock.
+    let done = cached_disk(&l, "ddd", 1, days_ago(30));
+    for dir in [&killed, &done] {
+        std::fs::write(dir.join(".lock"), "locked while open by pid 1").unwrap();
+        mark_used_at(dir, days_ago(9));
+    }
+    std::fs::create_dir_all(l.gc_lock().parent().unwrap()).unwrap();
+    std::fs::write(l.gc_lock(), "locked while open by pid 1").unwrap();
+    let s = Scanner::new(l.clone(), config(Budget::Off), None, None);
+    let g = collect(&s, opts(Some(Budget::Bytes(0)), true, false)).await;
+    assert_eq!(g.skipped, None);
+    assert!(!killed.exists() && !done.exists(), "{:?}", g.removed);
+    assert!(!l.gc_lock().exists());
+}
+
+/// A Windows install runs in a VM of its own under `build/`: over budget, its
+/// disk was deleted while it installed.
+#[tokio::test]
+async fn a_build_whose_vm_runs_stays() {
+    let d = tempfile::tempdir().unwrap();
+    let l = Layout::new(d.path());
+    let base = d.path().join("base.qcow2");
+    cua_disk::qcow2::write_header(&base, None).unwrap();
+    qemu_sandbox(&l, "install", &base);
+    let root = l.build().join("windows-qemu");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::rename(l.qemu().join("install"), root.join("install")).unwrap();
+    let state = root.join("install/state.json");
+    let mut st: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    st["disk"] = serde_json::json!(root.join("install/disk.qcow2"));
+    // A process that runs stands in for QEMU.
+    let me = cua_vmm::process::ProcId::of(std::process::id()).unwrap();
+    st["pid"] = me.pid.into();
+    st["process_id"] = serde_json::to_value(&me).unwrap();
+    std::fs::write(&state, st.to_string()).unwrap();
+    mark_used_at(&root, days_ago(1));
+    let s = Scanner::new(l.clone(), config(Budget::Off), None, None);
+    let g = collect(&s, opts(Some(Budget::Bytes(0)), true, false)).await;
+    assert!(g.removed.is_empty(), "{:?}", g.removed);
+    // Nor can its state be read: it may run.
+    std::fs::remove_file(&state).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    let g = collect(&s, opts(Some(Budget::Bytes(0)), true, false)).await;
+    assert!(g.removed.is_empty(), "{:?}", g.removed);
+    std::fs::remove_dir(&state).unwrap();
+    // Ended: it is a build output like any other.
+    st["pid"] = serde_json::Value::Null;
+    st["process_id"] = serde_json::Value::Null;
+    std::fs::write(&state, st.to_string()).unwrap();
+    collect(&s, opts(Some(Budget::Bytes(0)), true, false)).await;
+    assert!(!root.exists());
+}
+
 /// A checkpoint, freeze or fork (here: in another process) holds the lock
 /// from before its layer exists until a state names it.
 #[tokio::test]

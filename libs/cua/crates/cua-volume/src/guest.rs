@@ -4,32 +4,44 @@
 //! The host's end of a Space's guest mount.
 //!
 //! [`GuestServers`] serves one Space's view of the volume (a [`Vfs`] for the
-//! Space's principal, or for the agent running in it) on loopback, in both
-//! shapes a guest mounts: the NFSv3 server (macOS guests, feature `nfs`) and
-//! the file operations protocol ([`crate::remote`], Linux guests). cua-spacesd
+//! Space's principal, or for the agent running in it) in both shapes a guest
+//! mounts: the NFSv3 server (macOS and Windows guests, feature `nfs`) and the
+//! file operations protocol ([`crate::remote`], Linux guests). cua-spacesd
 //! relays the guest's connections as tunnel streams naming the target `nfs`
-//! or `fs`; [`GuestServers::dial`] answers them. Both listeners bind
-//! 127.0.0.1 only.
+//! or `fs`; [`GuestServers::dial`] answers them. Every stream is a
+//! connection of its own between two ends this process holds: there is no
+//! port another program on the host could reach the Space's view through.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+
+use crate::Result;
 use crate::vfs::{FsOps, Vfs};
-use crate::{Error, Result};
 
-/// Loopback servers of one Space's view.
+/// What a guest's stream can be connected to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestTarget {
+    /// The file operations protocol ([`crate::remote`]).
+    Fs,
+    /// The NFSv3 server.
+    #[cfg(feature = "nfs")]
+    Nfs,
+}
+
+/// The servers of one Space's view.
 pub struct GuestServers {
     vfs: Arc<Vfs>,
-    fs_addr: SocketAddr,
-    fs_task: tokio::task::JoinHandle<()>,
+    fs_streams: Mutex<JoinSet<()>>,
     #[cfg(feature = "nfs")]
-    nfs: Option<crate::nfs::NfsServer>,
+    nfs: crate::nfs::NfsServer,
 }
 
 impl std::fmt::Debug for GuestServers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GuestServers")
-            .field("fs", &self.fs_addr)
+            .field("vfs", &self.vfs)
             .finish()
     }
 }
@@ -37,25 +49,11 @@ impl std::fmt::Debug for GuestServers {
 impl GuestServers {
     /// Serves `vfs` for a guest.
     pub async fn start(vfs: Arc<Vfs>) -> Result<GuestServers> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| Error::Backend(format!("volume listener: {e}")))?;
-        let fs_addr = listener
-            .local_addr()
-            .map_err(|e| Error::Backend(e.to_string()))?;
-        let ops: Arc<dyn FsOps> = vfs.clone();
-        let fs_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let _ = stream.set_nodelay(true);
-                tokio::spawn(crate::remote::serve(stream, ops.clone()));
-            }
-        });
         Ok(GuestServers {
             #[cfg(feature = "nfs")]
-            nfs: Some(crate::nfs::NfsServer::start_for_guest(vfs.clone()).await?),
+            nfs: crate::nfs::NfsServer::start_for_guest(vfs.clone()).await?,
             vfs,
-            fs_addr,
-            fs_task,
+            fs_streams: Mutex::default(),
         })
     }
 
@@ -64,16 +62,35 @@ impl GuestServers {
         &self.vfs
     }
 
-    /// Where a stream to `target` (`nfs` or `fs`) connects.
-    pub fn target(&self, target: &str) -> Option<SocketAddr> {
+    /// What a stream to `target` (`nfs` or `fs`) reaches.
+    pub fn target(&self, target: &str) -> Option<GuestTarget> {
         match target {
-            "fs" => Some(self.fs_addr),
+            "fs" => Some(GuestTarget::Fs),
             #[cfg(feature = "nfs")]
-            "nfs" => self
-                .nfs
-                .as_ref()
-                .map(|n| SocketAddr::from(([127, 0, 0, 1], n.port()))),
+            "nfs" => Some(GuestTarget::Nfs),
             _ => None,
+        }
+    }
+
+    /// A new stream to `target`.
+    pub async fn dial(&self, target: &str) -> std::io::Result<TcpStream> {
+        match self.target(target) {
+            Some(GuestTarget::Fs) => {
+                let (guest, host) = crate::loopback::pair().await?;
+                let ops: Arc<dyn FsOps> = self.vfs.clone();
+                let mut streams = self.fs_streams.lock().unwrap();
+                while streams.try_join_next().is_some() {}
+                streams.spawn(async move {
+                    let _ = crate::remote::serve(host, ops).await;
+                });
+                Ok(guest)
+            }
+            #[cfg(feature = "nfs")]
+            Some(GuestTarget::Nfs) => self.nfs.connect().await,
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("no volume server {target:?}"),
+            )),
         }
     }
 
@@ -85,34 +102,22 @@ impl GuestServers {
         String,
         u16,
     ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = std::io::Result<tokio::net::TcpStream>> + Send>,
+        Box<dyn std::future::Future<Output = std::io::Result<TcpStream>> + Send>,
     > + Send
     + Sync
     + 'static {
         let me = self.clone();
         move |target: String, _port: u16| {
-            let addr = me.target(&target);
-            Box::pin(async move {
-                let addr = addr.ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("no volume server {target:?}"),
-                    )
-                })?;
-                let s = tokio::net::TcpStream::connect(addr).await?;
-                let _ = s.set_nodelay(true);
-                Ok(s)
-            })
+            let me = me.clone();
+            Box::pin(async move { me.dial(&target).await })
         }
     }
 
     /// Lands pending writes and stops serving.
     pub async fn stop(self) -> Result<()> {
-        self.fs_task.abort();
         #[cfg(feature = "nfs")]
-        if let Some(n) = self.nfs {
-            return n.stop().await;
-        }
+        return self.nfs.stop().await;
+        #[cfg(not(feature = "nfs"))]
         self.vfs.flush_all().await
     }
 }
@@ -152,6 +157,35 @@ mod tests {
             .collect();
         assert_eq!(names, ["public", "spaces"]);
         #[cfg(feature = "nfs")]
-        assert!(dial("nfs".into(), 0).await.is_ok());
+        {
+            use crate::nfs_gate::testing::{getattr, mount};
+            let mut s = dial("nfs".into(), 0).await.unwrap();
+            // As the guest's own user, which is nobody on this machine.
+            let guest = Some(4_000_000);
+            let root = mount(&mut s, guest, "/cua-volume-ab").await.unwrap();
+            assert_eq!(getattr(&mut s, guest, &root).await, Some(0));
+        }
+    }
+
+    /// A stream has no port to connect to a second time, and ends with the
+    /// servers.
+    #[tokio::test]
+    async fn nothing_listens_for_a_guests_streams() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive = Drive::open_local(dir.path());
+        let ctx = Context::space("local:lab");
+        let vfs = Vfs::new(&drive, ctx, None, None, &dir.path().join("m")).unwrap();
+        let g = GuestServers::start(vfs).await.unwrap();
+        let mut streams = vec![g.dial("fs").await.unwrap()];
+        #[cfg(feature = "nfs")]
+        streams.push(g.dial("nfs").await.unwrap());
+        for s in &streams {
+            assert!(TcpStream::connect(s.peer_addr().unwrap()).await.is_err());
+        }
+        g.stop().await.unwrap();
+        for s in &mut streams {
+            let got = tokio::io::AsyncReadExt::read(s, &mut [0u8; 1]).await;
+            assert!(matches!(got, Ok(0) | Err(_)), "{got:?}");
+        }
     }
 }

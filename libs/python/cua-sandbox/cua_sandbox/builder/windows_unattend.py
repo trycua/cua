@@ -12,6 +12,7 @@ import shutil
 from pathlib import Path
 from typing import Optional
 
+from cua_sandbox._atomic import atomic_file, sha256_file
 from cua_sandbox._paths import cua_home
 
 logger = logging.getLogger(__name__)
@@ -20,16 +21,38 @@ logger = logging.getLogger(__name__)
 # ── Download helpers ────────────────────────────────────────────────────────
 
 
-def download_file(url: str, dest: Path, description: str = "") -> Path:
-    """Download a file with progress, skipping if it already exists."""
+def download_file(
+    url: str, dest: Path, description: str = "", *, sha256: Optional[str] = None
+) -> Path:
+    """Download a file, skipping if it already exists.
+
+    ``dest`` only appears once the download is complete and, when ``sha256`` is
+    given, matches it.
+    """
     if dest.exists():
-        logger.info(f"Already downloaded: {dest}")
-        return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
+        if sha256 is None:
+            logger.info(f"Already downloaded: {dest}")
+            return dest
+        if not dest.is_file():
+            raise RuntimeError(f"Expected a file at {dest}")
+        if (got := sha256_file(dest)) == sha256:
+            logger.info(f"Already downloaded: {dest}")
+            return dest
+        logger.warning(
+            f"Cached {description or dest.name} at {dest} does not match sha256 "
+            f"(expected {sha256}, got {got}); re-downloading"
+        )
     logger.info(f"Downloading {description or url} → {dest}")
     import urllib.request
 
-    urllib.request.urlretrieve(url, str(dest))
+    with atomic_file(dest) as partial:
+        # Raises ContentTooShortError when the connection ends early.
+        urllib.request.urlretrieve(url, str(partial))
+        if sha256 is not None and (got := sha256_file(partial)) != sha256:
+            raise RuntimeError(
+                f"{description or url} does not match the pinned release "
+                f"(expected {sha256}, got {got})"
+            )
     logger.info(f"Downloaded {dest.stat().st_size / 1024 / 1024:.0f} MB")
     return dest
 
@@ -509,5 +532,6 @@ def _create_data_iso(src_dir: Path, dest_iso: Path, label: str = "OEMDRV") -> No
             joliet_path=f"/{f.name}",
         )
 
-    iso.write(str(dest_iso))
-    iso.close()
+    with atomic_file(dest_iso) as partial:
+        iso.write(str(partial))
+        iso.close()

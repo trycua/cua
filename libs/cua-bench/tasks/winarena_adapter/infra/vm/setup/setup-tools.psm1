@@ -140,8 +140,8 @@ function Register-LogonTask {
     )
     
     $scriptDirectory = Split-Path $ScriptPath
-    
-    $taskActionArgument = "-ExecutionPolicy Bypass -windowstyle hidden -Command `"try { . '$ScriptPath' $Arguments } catch { Write `$_.Exception.Message | Out-File $($TaskName)_Log.txt } finally { } `""    
+    # The setup share is mounted read-only, so failure logs stay inside the guest.
+    $taskActionArgument = "-ExecutionPolicy Bypass -windowstyle hidden -Command `"try { . '$ScriptPath' $Arguments } catch { Write `$_.Exception.Message | Out-File 'C:\Users\Public\$($TaskName)_Log.txt' } finally { } `""
     $taskAction = New-ScheduledTaskAction -Execute "$PSHome\powershell.exe" -Argument $taskActionArgument -WorkingDirectory $scriptDirectory
     
     $params = @{

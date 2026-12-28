@@ -4498,6 +4498,9 @@ impl Spaces {
                             region: text(&options.region),
                             tree: None,
                             relay: None,
+                            // Only a host create for another account sets these.
+                            create_new: false,
+                            public_image: false,
                         })
                         .await?;
                     if options.children == Some(true)

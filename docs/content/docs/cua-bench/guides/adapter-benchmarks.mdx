@@ -3,6 +3,8 @@ title: Adapter benchmarks
 description: 'Run established benchmarks through Cua Bench adapters: OSWorld-Verified, MiniWoB++, WebVoyager, Online-Mind2Web, WebGym and the grounding sets, on your machine.'
 ---
 
+import { Callout } from 'fumadocs-ui/components/callout';
+
 Cua Bench's own tasksets come from the [registry](/cua-bench/guides/benchmarks).
 This page covers established benchmarks from other suites, which run through
 adapters in `libs/cua-bench/tasks/` against converted benchmark images.
@@ -77,6 +79,16 @@ It edits an overlay with `virt-customize` (no guest network, `base.qcow2`
 untouched) and packages `disk.img` as a containerDisk. This disk has no
 cua-spacesd; the SDK's OSWorld adapter (`agent_type="osworld"`) talks to the
 control server on `5000` instead.
+
+Each request to the MCP service needs `Authorization: Bearer <token>`. The VM
+makes a random token at boot in `/run/cua-driver-mcp/token`;
+`3_osworld_local.py` reads it through the sandbox's shell. A disk built before
+the service had a token accepts anyone who can reach the port: rebuild it.
+
+<Callout type="warn">
+OSWorld's own control server on `5000` has no authentication and runs shell
+commands. Never expose it, or this disk, beyond `127.0.0.1`.
+</Callout>
 
 ```bash skip="placeholder"
 docker build -t osworld-guestfs:local osworld-image/guestfs

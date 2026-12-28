@@ -8,8 +8,9 @@
 //! - Safe edits: configs are parsed and edited structurally (JSONC through a
 //!   concrete syntax tree, TOML through toml_edit, YAML by a verified line
 //!   splice), so comments, formatting and every other server are kept. A malformed file is reported and left
-//!   untouched. The first write to a file takes a timestamped backup; writes
-//!   are atomic and keep permissions and symlinks.
+//!   untouched. The first write to a file takes a timestamped, owner-only
+//!   backup, and another if that one is gone before a later write; writes are
+//!   atomic and keep permissions and symlinks.
 //! - Reversible: `~/.cua/agent-setup.json` records exactly what cua wrote,
 //!   and [`AgentSetup::remove`] undoes only that.
 //! - Host-safe: everything resolves from a [`HostEnv`] (HOME, XDG and agent
@@ -1258,12 +1259,7 @@ impl AgentSetup {
             backup: None,
         };
         let result = (|| -> Result<()> {
-            if !state.backups.contains_key(file)
-                && let Some(b) = fsutil::backup(file)?
-            {
-                state.backups.insert(file.to_path_buf(), b.clone());
-                o.backup = Some(b);
-            }
+            o.backup = state.ensure_backup(file)?;
             let via_cli = m
                 .owner_cli
                 .filter(|_| self.env.run_agent_clis)
@@ -1352,12 +1348,7 @@ impl AgentSetup {
                 &fields,
             )?),
         };
-        if !state.backups.contains_key(file)
-            && let Some(b) = fsutil::backup(file)?
-        {
-            state.backups.insert(file.to_path_buf(), b.clone());
-            o.backup = Some(b);
-        }
+        o.backup = state.ensure_backup(file)?;
         if let Some((cli, bin)) = via_cli {
             if existing.is_some() {
                 run_cli(&bin, &cli.remove_args(&server.name))?;
@@ -1574,8 +1565,13 @@ impl AgentSetup {
             .owner_cli
             .filter(|_| self.env.run_agent_clis)
             .and_then(|c| self.env.which(c.bin()).map(|bin| (c, bin)));
+        // A file cua created has no recorded backup and needs none here.
+        let had_backup = state.backups.contains_key(file);
         if let (Some((cli, bin)), None) = (via_cli, &r.previous) {
             if !dry_run {
+                if had_backup {
+                    o.backup = state.ensure_backup(file)?;
+                }
                 run_cli(&bin, &cli.remove_args(&r.name))?;
             }
         } else {
@@ -1594,6 +1590,9 @@ impl AgentSetup {
                 None => edit::remove(m.format, file, &text, m.key_path, &r.name)?,
             };
             if let (Some(new), false) = (new, dry_run) {
+                if had_backup {
+                    o.backup = state.ensure_backup(file)?;
+                }
                 fsutil::atomic_write(file, new.as_bytes())?;
             }
         }

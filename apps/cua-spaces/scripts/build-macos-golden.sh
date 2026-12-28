@@ -64,7 +64,13 @@ REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 GOLDEN_SRC="$REPO_ROOT/apps/cua-spaces/scripts/golden"
 LUME_API="${LUME_API:-http://127.0.0.1:7777}"
 
-vmip() { curl -s "$LUME_API/lume/vms/$GOLDEN" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("ipAddress") or "")'; }
+# curl for the Lume API with its token, kept out of the process arguments.
+lume_curl() {
+  local token="${LUME_API_TOKEN:-}"
+  [ -n "$token" ] || token="$(cat "${LUME_HOME:-$HOME/.lume}/server.token" 2>/dev/null || cat "$HOME/.lume/server.token" 2>/dev/null || true)"
+  curl -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$@"
+}
+vmip() { lume_curl -s "$LUME_API/lume/vms/$GOLDEN" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("ipAddress") or "")'; }
 
 # --- fast gates, before anything expensive ----------------------------------
 # Milliseconds. The alternative is learning an hour in, or — worse — at publish.
@@ -109,7 +115,7 @@ lume delete "$GOLDEN" --force >/dev/null 2>&1 || true
 lume clone "$BASE_IMAGE" "$GOLDEN"
 # Never `lume run --no-display`; drive it through the API so no window opens on
 # the runner's desktop.
-curl -s -X POST "$LUME_API/lume/vms/$GOLDEN/run" -H 'content-type: application/json' \
+lume_curl -s -X POST "$LUME_API/lume/vms/$GOLDEN/run" -H 'content-type: application/json' \
   -d '{"noDisplay":true,"vnc":"enabled"}' --max-time 10 >/dev/null
 
 echo "==> Waiting for SSH"

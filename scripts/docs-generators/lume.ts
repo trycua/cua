@@ -147,6 +147,10 @@ export function mcpReference(mcp: NonNullable<LumeDumpDocs['mcp']>): McpReferenc
   };
 }
 
+// How the HTTP API examples send the token.
+const CURL_AUTH = '-H "Authorization: Bearer $LUME_API_TOKEN"';
+const TS_AUTH = 'Authorization: `Bearer ${process.env.LUME_API_TOKEN}`';
+
 // ---------------------------------------------------------------- main
 
 export function renderAll(docs: LumeDumpDocs): Map<string, string> {
@@ -305,6 +309,24 @@ export function generateHTTPAPIMDX(docs: HTTPAPIDocumentation, mcpTools?: string
     'Start the server with `lume serve` or specify a custom port with `lume serve --port <port>`.'
   );
   lines.push('');
+  lines.push('## Authentication');
+  lines.push('');
+  lines.push(
+    'Every request needs the API token in an `Authorization: Bearer <token>` header. `lume serve` creates the token in `~/.lume/server.token` (`$LUME_HOME/server.token` when `LUME_HOME` is set), which only your user can read. The examples below read it into `LUME_API_TOKEN`:'
+  );
+  lines.push('');
+  lines.push('```bash');
+  lines.push('export LUME_API_TOKEN="$(cat ~/.lume/server.token)"');
+  lines.push('```');
+  lines.push('');
+  lines.push('The server refuses a request before it reaches an endpoint with:');
+  lines.push('');
+  lines.push('- `401`: The token is missing or wrong.');
+  lines.push(
+    '- `403`: The `Host` header is not `localhost`, `127.0.0.1` or `[::1]`, or the request has an `Origin` header, as requests from web pages do.'
+  );
+  lines.push('- `415`: A `POST`, `PUT` or `PATCH` body is not sent as `application/json`.');
+  lines.push('');
 
   // Group endpoints by category
   const categories = [...new Set(docs.endpoints.map((e) => e.category))];
@@ -414,9 +436,9 @@ function generateCurlExample(endpoint: APIEndpointDoc): string {
 
   if (endpoint.method === 'GET' || endpoint.method === 'DELETE') {
     if (endpoint.method === 'DELETE') {
-      return `curl -X DELETE "${url}"`;
+      return `curl -X DELETE "${url}" \\\n  ${CURL_AUTH}`;
     }
-    return `curl "${url}"`;
+    return `curl "${url}" \\\n  ${CURL_AUTH}`;
   }
 
   // POST/PATCH with body
@@ -429,11 +451,12 @@ function generateCurlExample(endpoint: APIEndpointDoc): string {
     }
     const bodyJson = JSON.stringify(bodyObj, null, 2);
     return `curl -X ${endpoint.method} "http://localhost:7777${path}" \\
+  ${CURL_AUTH} \\
   -H "Content-Type: application/json" \\
   -d '${bodyJson}'`;
   }
 
-  return `curl -X ${endpoint.method} "${url}"`;
+  return `curl -X ${endpoint.method} "${url}" \\\n  ${CURL_AUTH}`;
 }
 
 function generatePythonExample(endpoint: APIEndpointDoc): string {
@@ -441,8 +464,10 @@ function generatePythonExample(endpoint: APIEndpointDoc): string {
   const method = endpoint.method.toLowerCase();
 
   const lines: string[] = [];
+  lines.push('import os');
   lines.push('import requests');
   lines.push('');
+  lines.push('headers = {"Authorization": f"Bearer {os.environ[\'LUME_API_TOKEN\']}"}');
 
   if (
     endpoint.request_body &&
@@ -458,9 +483,9 @@ function generatePythonExample(endpoint: APIEndpointDoc): string {
     }
     lines.push('}');
     lines.push('');
-    lines.push(`response = requests.${method}("http://localhost:7777${path}", json=data)`);
+    lines.push(`response = requests.${method}("http://localhost:7777${path}", headers=headers, json=data)`);
   } else {
-    lines.push(`response = requests.${method}("http://localhost:7777${path}")`);
+    lines.push(`response = requests.${method}("http://localhost:7777${path}", headers=headers)`);
   }
 
   lines.push('print(response.json())');
@@ -480,7 +505,7 @@ function generateTypeScriptExample(endpoint: APIEndpointDoc): string {
   ) {
     lines.push(`const response = await fetch(\`http://localhost:7777${path}\`, {`);
     lines.push(`  method: "${endpoint.method}",`);
-    lines.push('  headers: { "Content-Type": "application/json" },');
+    lines.push(`  headers: { ${TS_AUTH}, "Content-Type": "application/json" },`);
     lines.push('  body: JSON.stringify({');
     for (const field of endpoint.request_body.fields) {
       if (field.required) {
@@ -493,9 +518,13 @@ function generateTypeScriptExample(endpoint: APIEndpointDoc): string {
   } else if (endpoint.method === 'DELETE') {
     lines.push(`const response = await fetch(\`http://localhost:7777${path}\`, {`);
     lines.push(`  method: "DELETE",`);
+    lines.push(`  headers: { ${TS_AUTH} },`);
     lines.push('});');
   } else {
-    lines.push(`const response = await fetch(\`http://localhost:7777${path}\`);`);
+    lines.push(`const response = await fetch(\`http://localhost:7777${path}\`, {`);
+    if (endpoint.method !== 'GET') lines.push(`  method: "${endpoint.method}",`);
+    lines.push(`  headers: { ${TS_AUTH} },`);
+    lines.push('});');
   }
 
   lines.push('const data = await response.json();');

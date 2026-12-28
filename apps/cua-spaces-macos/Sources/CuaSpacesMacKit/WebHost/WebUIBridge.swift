@@ -357,7 +357,7 @@ final class WebUIBridge: NSObject, WKScriptMessageHandlerWithReply {
             let clipboard = args["clipboard"] as? String, volume = args["volume"] as? String
             // An agent home's grants (CUA-2630): the file this machine's daemon reads.
             let grants = HomeGrants.parse(args["home"])
-            if let grants { try HomeGrants.write(home: HomeGrants.cuaHome(), space: space, grants) }
+            if let grants { try await HomeGrants.save(home: HomeGrants.cuaHome(), space: space, grants) }
             if grants != nil && clipboard == nil && volume == nil { return [String: Any]() }
             try await model.backend.setAccess(id: space, clipboard: clipboard, volume: volume)
             return [String: Any]()

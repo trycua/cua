@@ -9,7 +9,7 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 
 try:
     import fcntl
@@ -90,6 +90,21 @@ def remove_session(session_id: str) -> None:
         if session_id in runs:
             del runs[session_id]
             _save_runs(runs)
+
+
+def prune_sessions(keep: Callable[[Dict[str, Any]], bool]) -> int:
+    """Remove every session ``keep`` returns False for; returns how many.
+
+    ``keep`` runs under the lock, so a run registered meanwhile is not lost.
+    """
+    with _locked():
+        runs = _load_runs()
+        kept = {sid: session for sid, session in runs.items() if keep(session)}
+        if kept:
+            _save_runs(kept)
+        else:
+            RUNS_FILE.unlink(missing_ok=True)
+        return len(runs) - len(kept)
 
 
 def update_session(session_id: str, updates: Dict[str, Any]) -> None:

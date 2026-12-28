@@ -3,6 +3,7 @@ explicit formats, escaped paths, no shell."""
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -239,26 +240,65 @@ def builder(host, monkeypatch, tmp_path):
     popens: list[tuple[list[str], dict]] = []
 
     class Popen:
-        pid, returncode, stderr = 4242, 0, None
+        """QEMU: it runs until it gets ``system_powerdown``."""
+
+        pid, returncode = 4242, None
+        exit_code = 0
 
         def __init__(self, cmd, **kwargs):
+            self.cmd = cmd
+            self.terminated = False
+            self.killed = False
+            self.waits: list[float | None] = []
             if "-qmp" in cmd:
                 host.sockets.append(check_qmp(cmd))
+                host.qemu = self
+            elif cmd and cmd[0] == "swtpm":
+                host.swtpm = self
             popens.append((cmd, kwargs))
 
-        def wait(self):
-            return 0
-
         def poll(self):
-            return 0
+            return self.returncode
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = 0  # as QEMU does on SIGTERM
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            self.waits.append(timeout)
+            return self.returncode
+
+        def communicate(self):
+            self.returncode = self.exit_code if self.returncode is None else self.returncode
+            return None, b"qemu says no"
+
+    host.qmp = []
+
+    def send(_send, command, arguments=None):
+        host.qmp.append(command)
+        if command == "system_powerdown" and host.obeys_acpi:
+            host.qemu.returncode = Popen.exit_code
+        return True
 
     class Thread:
-        def __init__(self, **_):
-            pass
+        """Runs the monitor to its end before QEMU is waited for."""
 
-        def start(self):
-            pass
+        def __init__(self, target, **_):
+            self.start = target
+            self.joined: list[float | None] = []
+            host.monitor = self
 
+        def join(self, timeout=None):
+            self.joined.append(timeout)
+
+    host.popen, host.obeys_acpi = Popen, True
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+    monkeypatch.setattr(qemu_builder, "_qmp_sent", send)
+    monkeypatch.setattr(qemu_builder, "_guest_daemon_answers", lambda _port: True)
     monkeypatch.setattr(qemu_builder.subprocess, "Popen", Popen)
     monkeypatch.setattr("threading.Thread", Thread)
     config = qemu_builder.QEMUImageConfig(qemu_bin=str(prefix / "qemu-system-x86_64"))
@@ -268,11 +308,17 @@ def builder(host, monkeypatch, tmp_path):
 def test_the_windows_builder_command(host, builder):
     config, work, _isos, popens = builder
     qemu_builder.build_image(config, work_dir=work)
-    [cmd] = [c for c in host.all if "windows-install" in c]
+    [(swtpm, kwargs), (cmd, _)] = popens
     check_argv(cmd)
-    assert f"socket,id=chrtpm,path={opt_value(work / 'tpm' / 'swtpm-sock')}" in cmd
-    [(swtpm, kwargs)] = popens
-    assert not any(NASTY in arg for arg in swtpm) and kwargs["cwd"] == work / "tpm"
+    tpm_dir = kwargs["cwd"]
+    assert tpm_dir.name == "tpm" and tpm_dir.parent.parent == work.absolute()
+    assert tpm_dir.parent.name.endswith(".partial")
+    assert "--terminate" in swtpm
+    assert f"socket,id=chrtpm,path={opt_value(tpm_dir / 'swtpm-sock')}" in cmd
+    assert not any(NASTY in arg for arg in swtpm)
+    assert not tpm_dir.exists() and not (work / "tpm").exists()
+    assert host.swtpm.terminated
+    assert host.monitor.joined == [15]
     [socket] = host.sockets
     assert not socket.parent.exists()
 
@@ -288,23 +334,27 @@ def test_the_windows_builder_command_on_windows(host, builder, monkeypatch):
     assert not socket.parent.exists()
 
 
-def test_the_socket_is_removed_when_the_install_fails(host, builder, monkeypatch):
+def test_the_socket_is_removed_when_the_install_fails(host, builder):
     config, work, _isos, _popens = builder
-
-    def run(cmd, **_):
-        host.sockets.append(check_qmp(cmd))
-        return subprocess.CompletedProcess(cmd, 1)
-
     config.tpm = False
-    monkeypatch.setattr(subprocess, "run", run)
-    with pytest.raises(RuntimeError, match="exit code 1"):
+    host.popen.exit_code = 1
+    with pytest.raises(RuntimeError, match="exit code 1: qemu says no"):
         qemu_builder.build_image(config, work_dir=work)
     [socket] = host.sockets
     assert not socket.parent.exists()
 
 
-def test_the_windows_builder_command_in_wsl2(host, builder):
+@pytest.mark.parametrize("isos_cached", [False, True])
+def test_the_windows_builder_command_in_wsl2(host, builder, monkeypatch, isos_cached):
     config, work, _isos, popens = builder
+    wsl = qemu_builder._wsl
+
+    def run(args):
+        if args[0] == "test" and not isos_cached:
+            raise subprocess.CalledProcessError(1, args)
+        return wsl(args)
+
+    monkeypatch.setattr(qemu_builder, "_wsl", run)
     qemu_builder.build_image(
         qemu_builder.QEMUImageConfig(qemu_bin=config.qemu_bin, tpm=False),
         work_dir=work,
@@ -316,9 +366,19 @@ def test_the_windows_builder_command_in_wsl2(host, builder):
     assert "-enable-kvm" in cmd and cmd[cmd.index("-cpu") + 1] == "host"
     [socket] = host.sockets
     assert not socket.parent.exists()
-    copies = [c for c in host.all if "cp" in c]
-    assert len(copies) == 7  # template, disk, efivars, 3 ISOs, and the disk back
-    assert copies[-1][-2:] == [copies[1][-1], str((work / "disk.qcow2").resolve())]
+    copies = [c[-2:] for c in host.all if "cp" in c]
+    # disk, efivars, unattend ISO, the two ISOs that are kept, and the disk back
+    assert len(copies) == (4 if isos_cached else 6)
+    assert copies[-1] == copies[0][::-1]
+    staged = Path(copies[0][0])
+    assert staged.name == "disk.qcow2" and staged.parent.parent == work.resolve()
+    # What later builds reuse gets its name when it is complete; the rest goes.
+    moved = {c[-2] for c in host.all if "mv" in c}
+    [removed] = [
+        c[c.index("--") + 1 :] for c in host.all if c[2:4] == ["rm", "-f"] and "sock" not in c[-1]
+    ]
+    assert len(moved) == (0 if isos_cached else 2)
+    assert set(removed) == {dst for _, dst in copies[:-1]}
     assert not {"bash", "sh", "-c"} & {arg for c in host.all for arg in c}
 
 
@@ -328,6 +388,168 @@ def test_the_windows_builder_refuses_a_disk_posing_as_an_iso(host, builder):
     with pytest.raises(ValueError, match="ISO"):
         qemu_builder.build_image(config, work_dir=work)
     assert popens == [] and host.all == []
+
+
+def _left(work: Path) -> set[str]:
+    return {p.name for p in work.iterdir()}
+
+
+@pytest.mark.parametrize("problem", ["daemon", "acpi", "exit", "damaged", "interrupt"])
+def test_a_failed_build_leaves_no_disk(host, builder, monkeypatch, problem):
+    config, work, _isos, _popens = builder
+    config.tpm = False
+    expected: tuple[type[BaseException], str] = (RuntimeError, "")
+    if problem == "daemon":
+        monkeypatch.setattr(qemu_builder, "_guest_daemon_answers", lambda _port: False)
+        expected = (RuntimeError, "did not answer")
+    elif problem == "acpi":
+        host.obeys_acpi = False
+        expected = (RuntimeError, "did not shut down")
+    elif problem == "exit":
+        monkeypatch.setattr(host.popen, "poll", lambda self: 0)
+        expected = (RuntimeError, "exited before")
+    elif problem == "damaged":
+
+        def qemu_img(*args):
+            raise subprocess.CalledProcessError(2, args, stderr=b"3 errors")
+
+        monkeypatch.setattr(qemu_builder, "_qemu_img", qemu_img)
+        expected = (RuntimeError, "damaged: 3 errors")
+    else:
+
+        def interrupted(self):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(host.popen, "communicate", interrupted)
+        monkeypatch.setattr(host.popen, "wait", lambda self, timeout=None: 0, raising=False)
+        expected = (KeyboardInterrupt, "")
+    # What an older version left when it was interrupted: no config, so not complete.
+    (work / "disk.qcow2").write_bytes(b"existing")
+    before = _left(work)
+
+    with pytest.raises(expected[0], match=expected[1]):
+        qemu_builder.build_image(config, work_dir=work)
+
+    assert _left(work) == before
+    assert (work / "disk.qcow2").read_bytes() == b"existing"
+
+
+def test_an_interrupted_install_stops_its_qemu(host, builder, monkeypatch):
+    config, work, _isos, _popens = builder
+    config.tpm = False
+    waits, killed = [], []
+
+    def interrupted(self):
+        raise KeyboardInterrupt
+
+    def wait(self, timeout=None):
+        waits.append(timeout)
+        if timeout is not None:
+            raise subprocess.TimeoutExpired("qemu", timeout)
+
+    monkeypatch.setattr(host.popen, "communicate", interrupted)
+    monkeypatch.setattr(host.popen, "wait", wait, raising=False)
+    monkeypatch.setattr(host.popen, "kill", lambda self: killed.append(self), raising=False)
+    with pytest.raises(KeyboardInterrupt):
+        qemu_builder.build_image(config, work_dir=work)
+    assert killed == [host.qemu] and waits == [10, None]
+    assert host.monitor.joined == [15]
+
+
+def test_acpi_timeout_sends_qmp_quit_and_escalates_to_kill(host, builder, monkeypatch):
+    config, work, _isos, _popens = builder
+    config.tpm = False
+    host.obeys_acpi = False
+
+    def ignore_sigterm(self):
+        self.terminated = True
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if timeout is not None:
+            raise subprocess.TimeoutExpired("qemu", timeout)
+        return self.returncode
+
+    monkeypatch.setattr(host.popen, "terminate", ignore_sigterm)
+    monkeypatch.setattr(host.popen, "wait", wait)
+    with pytest.raises(RuntimeError, match="exit code -9"):
+        qemu_builder.build_image(config, work_dir=work)
+    assert "quit" in host.qmp
+    assert host.qemu.terminated and host.qemu.killed
+    assert host.qemu.waits == [10, None]
+    assert host.monitor.joined == [15]
+    assert not (work / "disk.qcow2").exists()
+
+
+def test_phase3_skips_powerdown_if_qemu_already_exited(host, builder, monkeypatch):
+    config, work, _isos, _popens = builder
+    config.tpm = False
+
+    def exit_when_ready(_port):
+        host.qemu.returncode = 0
+        return True
+
+    monkeypatch.setattr(qemu_builder, "_guest_daemon_answers", exit_when_ready)
+    qemu_builder.build_image(config, work_dir=work)
+    assert "system_powerdown" not in host.qmp
+    assert host.monitor.joined == [15]
+
+
+@pytest.mark.parametrize("mode", ["ok", "error", "interrupt"])
+def test_swtpm_is_stopped_and_cleaned_on_exit(host, builder, monkeypatch, mode):
+    config, work, _isos, popens = builder
+    config.tpm = True
+    real_terminate = host.popen.terminate
+    real_wait = host.popen.wait
+
+    def terminate(self):
+        if self is host.swtpm and mode == "error":
+            self.terminated = True
+            return
+        real_terminate(self)
+
+    def wait(self, timeout=None):
+        if self is host.swtpm and mode == "error" and timeout is not None:
+            self.waits.append(timeout)
+            raise subprocess.TimeoutExpired("swtpm", timeout)
+        return real_wait(self, timeout)
+
+    monkeypatch.setattr(host.popen, "terminate", terminate)
+    monkeypatch.setattr(host.popen, "wait", wait)
+    if mode == "error":
+        host.popen.exit_code = 1
+        with pytest.raises(RuntimeError, match="exit code 1"):
+            qemu_builder.build_image(config, work_dir=work)
+        assert host.swtpm.killed and host.swtpm.waits == [10, None]
+    elif mode == "interrupt":
+
+        def interrupted(self):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(host.popen, "communicate", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            qemu_builder.build_image(config, work_dir=work)
+    else:
+        qemu_builder.build_image(config, work_dir=work)
+    [(_, kwargs), _] = popens
+    assert host.swtpm.terminated
+    assert not kwargs["cwd"].exists() and not (work / "tpm").exists()
+
+
+def test_a_finished_build_is_private_and_used_again(host, builder):
+    config, work, _isos, popens = builder
+    config.tpm = False
+    before = _left(work)
+    disk = qemu_builder.build_image(config, work_dir=work)
+    assert _left(work) == before | {"disk.qcow2", "config.json"}
+    assert disk.read_bytes() == qcow2()
+    if os.name == "posix":
+        assert stat.S_IMODE(disk.stat().st_mode) == 0o600
+    [(cmd, _)] = popens
+    [drive] = [arg for arg in cmd if "id=disk0" in arg]
+    assert ".partial/disk.qcow2" in drive
+    assert qemu_builder.build_image(config, work_dir=work) == disk
+    assert len(popens) == 1
 
 
 # -- pull_qemu_image ----------------------------------------------------------
@@ -346,7 +568,8 @@ def test_a_pulled_disk_is_checked_before_it_is_kept(monkeypatch, tmp_path, good)
     monkeypatch.setattr("cua_sandbox.registry.cache.CACHE_ROOT", tmp_path / "cache")
     data = qcow2() if good else overlay_of("/etc/passwd", "raw")
     manifests = ModuleType("cua_sandbox.registry.manifest")
-    manifests.get_manifest = lambda _ref: {"layers": [{"mediaType": QEMU_DISK, "digest": "d"}]}
+    digest = f"sha256:{hashlib.sha256(data).hexdigest()}"
+    manifests.get_manifest = lambda _ref: {"layers": [{"mediaType": QEMU_DISK, "digest": digest}]}
     monkeypatch.setitem(sys.modules, manifests.__name__, manifests)
     registry = SimpleNamespace(get_blob=lambda *_: SimpleNamespace(content=data))
     monkeypatch.setattr("oras.provider.Registry", lambda: registry)
@@ -358,6 +581,14 @@ def test_a_pulled_disk_is_checked_before_it_is_kept(monkeypatch, tmp_path, good)
         with pytest.raises(ValueError, match="backing file"):
             qemu_builder.pull_qemu_image("ghcr.io/example/n:t", dest)
         assert list(dest.iterdir()) == []
+
+
+def test_a_damaged_blob_is_refused():
+    from types import SimpleNamespace
+
+    registry = SimpleNamespace(get_blob=lambda *_: SimpleNamespace(content=b"short"))
+    with pytest.raises(RuntimeError, match="is damaged"):
+        qemu_builder._get_blob(registry, "ghcr.io/example/n", "sha256:" + "0" * 64)
 
 
 def test_the_package_never_kills_by_pattern():

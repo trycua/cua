@@ -86,10 +86,6 @@ impl Home {
         serde_json::from_slice(&std::fs::read(self.home.join("volume/nfs.json")).unwrap()).unwrap()
     }
 
-    fn port(&self) -> u16 {
-        self.nfs_state()["port"].as_u64().unwrap() as u16
-    }
-
     fn spawn(&self) -> Daemon {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -248,7 +244,7 @@ fn write_through_mount(mnt: &Path, name: &str, body: &[u8]) {
 }
 
 /// A daemon that crashed and was started again within the NFS client's
-/// timeout serves the same mount: the kernel reconnects to the same port,
+/// timeout serves the same mount: the kernel reconnects to the same socket,
 /// nothing is remounted, files read again, and a stop then unmounts.
 #[test]
 fn a_crash_then_respawn_keeps_the_mount() {
@@ -258,7 +254,6 @@ fn a_crash_then_respawn_keeps_the_mount() {
     let st = a.ready(Duration::from_secs(60));
     assert_eq!(st["state"], "mounted", "{st}");
     let before = mounted(&h.mnt).expect("mounted");
-    let port = h.port();
     write_through_mount(&h.mnt, "before.txt", b"from before the crash");
 
     a.crash();
@@ -274,7 +269,6 @@ fn a_crash_then_respawn_keeps_the_mount() {
     let b = h.spawn();
     let st = b.ready(Duration::from_secs(60));
     assert_eq!(st["state"], "mounted", "{st}");
-    assert_eq!(h.port(), port, "the same port");
     assert_eq!(
         mounted(&h.mnt),
         Some(before),
@@ -301,22 +295,19 @@ fn a_crash_then_respawn_keeps_the_mount() {
     assert!(h.nfs_state().get("mount").is_none());
 }
 
-/// A restart that does unmount (a stop, then a start) mounts again on the
-/// same port: the port is stable per cua home.
+/// A restart that does unmount (a stop, then a start) mounts again.
 #[test]
-fn a_restart_mounts_again_on_the_same_port() {
+fn a_restart_mounts_again() {
     let Some(base) = enabled() else { return };
     let h = Home::new(&base);
     let a = h.spawn();
     assert_eq!(a.ready(Duration::from_secs(60))["state"], "mounted");
-    let port = h.port();
     write_through_mount(&h.mnt, "kept.txt", b"kept");
     a.terminate();
     assert_eq!(mounted(&h.mnt), None);
 
     let b = h.spawn();
     assert_eq!(b.ready(Duration::from_secs(60))["state"], "mounted");
-    assert_eq!(h.port(), port);
     read_until(
         &h.mnt.join("public/kept.txt"),
         b"kept",
@@ -326,34 +317,72 @@ fn a_restart_mounts_again_on_the_same_port() {
     assert_eq!(mounted(&h.mnt), None);
 }
 
-/// The port is taken while the daemon is down: the next one listens on
-/// another, unmounts the mount it cannot serve and mounts again.
+/// A second daemon on the same home leaves the first one's mount alone.
 #[test]
-fn a_taken_port_falls_back_with_a_remount() {
+fn a_second_daemon_does_not_take_the_mount() {
     let Some(base) = enabled() else { return };
     let h = Home::new(&base);
     let a = h.spawn();
     assert_eq!(a.ready(Duration::from_secs(60))["state"], "mounted");
     let before = mounted(&h.mnt).unwrap();
-    let port = h.port();
     write_through_mount(&h.mnt, "x.txt", b"x");
-    a.crash();
-    let squatter = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
 
     let b = h.spawn();
     let st = b.ready(Duration::from_secs(60));
-    assert_eq!(st["state"], "mounted", "{st}");
-    assert_ne!(h.port(), port, "another port");
-    let after = mounted(&h.mnt).expect("mounted again");
-    assert_ne!(after, before, "a new mount");
-    read_until(&h.mnt.join("public/x.txt"), b"x", Duration::from_secs(10));
-    drop(squatter);
+    assert_ne!(st["state"], "mounted", "{st}");
     b.terminate();
+    assert_eq!(mounted(&h.mnt), Some(before));
+    read_until(&h.mnt.join("public/x.txt"), b"x", Duration::from_secs(10));
+    a.terminate();
     assert_eq!(mounted(&h.mnt), None);
 }
 
-/// A mount an older daemon left (no record of it; it reached a random
-/// port) is unmounted and mounted again, not served.
+/// A daemon of another cua home set to the same mount path leaves the mount
+/// it finds there alone.
+#[test]
+fn another_homes_mount_is_left_alone() {
+    let Some(base) = enabled() else { return };
+    let h = Home::new(&base);
+    let a = h.spawn();
+    assert_eq!(a.ready(Duration::from_secs(60))["state"], "mounted");
+    let before = mounted(&h.mnt).unwrap();
+    write_through_mount(&h.mnt, "z.txt", b"z");
+
+    let mut other = Home::new(&base);
+    other.mnt = h.mnt.clone();
+    let b = other.spawn();
+    let st = b.ready(Duration::from_secs(60));
+    assert_ne!(st["state"], "mounted", "{st}");
+    b.terminate();
+    assert_eq!(mounted(&h.mnt), Some(before));
+    read_until(&h.mnt.join("public/z.txt"), b"z", Duration::from_secs(10));
+    a.terminate();
+    assert_eq!(mounted(&h.mnt), None);
+}
+
+/// A large file goes through the kernel whole, and a rename over it replaces
+/// it.
+#[test]
+fn files_and_renames_go_through_the_kernel() {
+    let Some(base) = enabled() else { return };
+    let h = Home::new(&base);
+    let a = h.spawn();
+    assert_eq!(a.ready(Duration::from_secs(60))["state"], "mounted");
+    let public = h.mnt.join("public");
+    let big: Vec<u8> = (0..(24u32 << 20)).map(|i| (i % 251) as u8).collect();
+    std::fs::write(public.join("big"), &big).unwrap();
+    std::fs::write(public.join("small"), b"small").unwrap();
+    std::thread::sleep(cua_volume::vfs::UPLOAD_IDLE + Duration::from_secs(2));
+    assert!(std::fs::read(public.join("big")).unwrap() == big);
+    std::fs::rename(public.join("small"), public.join("big")).unwrap();
+    assert_eq!(std::fs::read(public.join("big")).unwrap(), b"small");
+    assert!(!public.join("small").exists());
+    a.terminate();
+    assert_eq!(mounted(&h.mnt), None);
+}
+
+/// A mount an older daemon left (no record of it, other file handles) is
+/// unmounted and mounted again, not served.
 #[test]
 fn an_older_daemons_mount_is_replaced() {
     let Some(base) = enabled() else { return };

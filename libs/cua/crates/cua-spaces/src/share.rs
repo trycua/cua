@@ -501,13 +501,11 @@ impl Spaces {
                 .get(&info.id)
                 .map(|a| a.machine.clone())
                 .or_else(|| {
-                    cua_host::provided::load_provided(
-                        &cua_host::Host::new(self.home_dir()).paths().dir,
-                    )
-                    .unwrap_or_default()
-                    .into_iter()
-                    .find(|p| p.local_space == info.id)
-                    .map(|p| p.relay_machine)
+                    self.provided_now()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|p| p.local_space == info.id)
+                        .map(|p| p.relay_machine)
                 }),
         };
         let Some(machine) = machine else {
@@ -865,8 +863,9 @@ impl Spaces {
             .unwrap_or_else(|| canonical.to_string())
     }
 
-    /// The consent prompt, run off the async runtime.
-    async fn confirm_share(&self, reason: String) -> Result<()> {
+    /// Asks the user to confirm `reason` ([`ShareConsent`]), off the async
+    /// runtime. Anything but a yes, nobody to ask included, is an error.
+    pub async fn confirm_share(&self, reason: String) -> Result<()> {
         let consent = self
             .inner
             .share_consent

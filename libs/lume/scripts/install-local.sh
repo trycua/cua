@@ -13,7 +13,7 @@ set -e
 #   port            7777                          7787
 #   home and VMs    ~/.lume                       ~/.lume-local
 #   release channel ~/.lume/release-channel       ~/.lume-local/release-channel
-#   daemon logs     /tmp/lume_daemon.log          /tmp/lume_daemon.local.log
+#   daemon logs     ~/Library/Logs/lume           ~/Library/Logs/lume-local
 #
 # This script never writes a path in the left column. The released Lume is
 # installed by install.sh, which this script does not call or change.
@@ -22,7 +22,8 @@ set -e
 #   LUME_LOCAL_HOME         home and VM directory (default: ~/.lume-local)
 #   LUME_LOCAL_INSTALL_DIR  where the `lume-local` command goes
 #                           (default: ~/.local/bin)
-#   LUME_LOCAL_LOG_DIR      where the daemon logs go (default: /tmp). The daemon
+#   LUME_LOCAL_LOG_DIR      where the daemon logs go
+#                           (default: ~/Library/Logs/lume-local). The daemon
 #                           and the `lume-local` command both get it, so
 #                           `lume-local logs` reads where the daemon writes.
 # LUME_HOME is deliberately ignored: it may point at the released Lume's home.
@@ -78,7 +79,7 @@ APP_INSTALL_DIR="$HOME/.local/share/lume-local"
 LUME_LOCAL_HOME="${LUME_LOCAL_HOME:-$HOME/.lume-local}"
 
 # Daemon log directory
-LOG_DIR="${LUME_LOCAL_LOG_DIR:-/tmp}"
+LOG_DIR="${LUME_LOCAL_LOG_DIR:-$HOME/Library/Logs/lume-local}"
 
 # Build configuration (debug or release)
 BUILD_CONFIG="debug"
@@ -181,6 +182,10 @@ case "$INSTALL_DIR" in
   /*) ;;
   *) echo "${RED}Error: --install-dir must be an absolute path, got '$INSTALL_DIR'.${NORMAL}" >&2; exit 2 ;;
 esac
+case "$LOG_DIR" in
+  /*) ;;
+  *) echo "${RED}Error: LUME_LOCAL_LOG_DIR must be an absolute path, got '$LOG_DIR'.${NORMAL}" >&2; exit 2 ;;
+esac
 LOCAL_BIN="$(lume_local_check "the lume-local command ($INSTALL_DIR/$LOCAL_BIN_NAME)" "$INSTALL_DIR/$LOCAL_BIN_NAME")" || exit 2
 # The command's own directory (an existing symlink named lume-local is replaced,
 # not followed).
@@ -188,10 +193,20 @@ INSTALL_DIR="$(lume_local_canon "$INSTALL_DIR")" || exit 2
 LOCAL_BIN="$INSTALL_DIR/$LOCAL_BIN_NAME"
 APP_INSTALL_DIR="$(lume_local_check "the lume-local files directory" "$APP_INSTALL_DIR")" || exit 2
 PLIST_PATH="$(lume_local_check "the lume-local LaunchAgent plist" "$HOME/Library/LaunchAgents/$SERVICE_NAME.plist")" || exit 2
-LOG_FILE="$(lume_local_check "the lume-local daemon log" "$LOG_DIR/lume_daemon.local.log")" || exit 2
-ERROR_LOG_FILE="$(lume_local_check "the lume-local daemon error log" "$LOG_DIR/lume_daemon.local.error.log")" || exit 2
+# Refuse symlinks before canonicalising so LaunchAgent log paths and file
+# creation never follow a planted symlink (even outside the released Lume).
+lume_local_reject_symlink "LUME_LOCAL_LOG_DIR" "$LOG_DIR" || exit 2
+lume_local_reject_symlink "the lume-local daemon log" "$LOG_DIR/lume_daemon.local.log" || exit 2
+lume_local_reject_symlink "the lume-local daemon error log" "$LOG_DIR/lume_daemon.local.error.log" || exit 2
+lume_local_check "the lume-local daemon log" "$LOG_DIR/lume_daemon.local.log" >/dev/null || exit 2
+lume_local_check "the lume-local daemon error log" "$LOG_DIR/lume_daemon.local.error.log" >/dev/null || exit 2
 # The directory the logs are read from; the daemon and the command both get it.
 LOG_DIR="$(lume_local_canon "$LOG_DIR")" || exit 2
+LOG_FILE="$LOG_DIR/lume_daemon.local.log"
+ERROR_LOG_FILE="$LOG_DIR/lume_daemon.local.error.log"
+lume_local_reject_symlink "LUME_LOCAL_LOG_DIR" "$LOG_DIR" || exit 2
+lume_local_reject_symlink "the lume-local daemon log" "$LOG_FILE" || exit 2
+lume_local_reject_symlink "the lume-local daemon error log" "$ERROR_LOG_FILE" || exit 2
 WRAPPER_MARKER="# lume-local wrapper, managed by libs/lume/scripts/install-local.sh"
 
 echo "${BOLD}${BLUE}"
@@ -377,6 +392,21 @@ setup_home() {
   fi
 }
 
+# Remove legacy daemon logs written to /tmp by earlier versions.
+cleanup_legacy_daemon_logs() {
+  rm -f /tmp/lume_daemon.local.log 2>/dev/null || true
+  rm -f /tmp/lume_daemon.local.error.log 2>/dev/null || true
+}
+
+# Create the daemon's logs readable by this user only, refusing symlinks.
+prepare_daemon_logs() {
+  lume_local_reject_symlink "LUME_LOCAL_LOG_DIR" "$LOG_DIR" || exit 2
+  lume_local_reject_symlink "the lume-local daemon log" "$LOG_FILE" || exit 2
+  lume_local_reject_symlink "the lume-local daemon error log" "$ERROR_LOG_FILE" || exit 2
+  (umask 077 && mkdir -p "$LOG_DIR" && chmod 700 "$LOG_DIR" && : >> "$LOG_FILE" && : >> "$ERROR_LOG_FILE" && chmod 600 "$LOG_FILE" "$ERROR_LOG_FILE")
+  cleanup_legacy_daemon_logs
+}
+
 # Setup background service (LaunchAgent)
 setup_background_service() {
   echo ""
@@ -391,7 +421,7 @@ setup_background_service() {
     launchctl unload "$PLIST_PATH" 2>/dev/null || true
   fi
 
-  mkdir -p "$(dirname "$LOG_FILE")" "$(dirname "$ERROR_LOG_FILE")"
+  prepare_daemon_logs
 
   # Create the plist file
   cat <<EOF > "$PLIST_PATH"
@@ -439,8 +469,6 @@ EOF
 
   # Set permissions
   chmod 644 "$PLIST_PATH"
-  touch "$LOG_FILE" "$ERROR_LOG_FILE"
-  chmod 644 "$LOG_FILE" "$ERROR_LOG_FILE"
 
   # Load the LaunchAgent
   echo "Loading LaunchAgent..."
@@ -479,6 +507,7 @@ main() {
     setup_background_service
   else
     remove_background_service
+    cleanup_legacy_daemon_logs
     echo "Skipping background service setup (use without --no-background-service to enable)."
   fi
 

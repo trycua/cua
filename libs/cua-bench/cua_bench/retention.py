@@ -13,7 +13,7 @@ the runs directory grows with every benchmark.
   ``CUA_BENCH_MAX_RESULTS_SIZE`` environment variables, or ``cb prune --runs
   --keep N`` / ``--older-than DAYS``. Retention removes whole runs, oldest
   first, and never the run that just finished or a run that is still going
-  (its ``run.pid`` names a live process).
+  (see :mod:`cua_bench.sessions.process`).
 """
 
 from __future__ import annotations
@@ -25,6 +25,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Optional
+
+from cua_bench.sessions import process
 
 #: Default size above which cua-bench warns about the results directory.
 DEFAULT_WARN_BYTES = 10 * 1024**3
@@ -141,24 +143,18 @@ class Retention:
         )
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
+def active_runs(sessions: Iterable[dict]) -> set[Path]:
+    """Directories of the runs in ``runs.json`` that are still going, wherever
+    ``--output-dir`` put them."""
+    dirs = {Path(s["output_dir"]).parent for s in sessions if s.get("output_dir")}
+    return {d.resolve() for d in dirs if process.active(d)}
 
 
-def _running(run_dir: Path) -> bool:
-    try:
-        pid = int((run_dir / "run.pid").read_text().strip())
-    except (OSError, ValueError):
-        return False
-    return _pid_alive(pid)
+def must_keep(run_dir: Path, protected: Iterable[Path] = ()) -> bool:
+    """Whether ``run_dir`` is, or contains, a ``protected`` (resolved) run, or
+    its own process is still going."""
+    resolved = run_dir.resolve()
+    return any(p.is_relative_to(resolved) for p in protected) or process.active(run_dir)
 
 
 def run_dirs(runs_dir: Path) -> list[Path]:
@@ -185,7 +181,7 @@ def plan(
     runs = run_dirs(runs_dir)
     doomed: list[Path] = []
     for index, run in enumerate(runs):
-        if run.resolve() in protected or _running(run):
+        if must_keep(run, protected):
             continue
         too_many = policy.keep_runs is not None and index >= policy.keep_runs
         too_old = (
@@ -200,7 +196,7 @@ def plan(
         for run in reversed(runs):  # oldest first
             if total <= policy.max_bytes:
                 break
-            if run in doomed or run.resolve() in protected or _running(run):
+            if run in doomed or must_keep(run, protected):
                 continue
             doomed.append(run)
             total -= sizes[run]

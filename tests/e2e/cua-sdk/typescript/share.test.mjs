@@ -35,13 +35,17 @@ e.e2eTest("share-a-link", "hermetic", "files and ports become links a daemon own
       assert.deepEqual(await c.stopShare("dash"), [p.id])
       assert.equal((await d.get(p.url, "owner"))[0], 404)
 
-      const pub = await c.share(dir, cua.ShareAccess.Public, 60)
-      assert.ok(pub.url.includes("/share/pub/") && pub.expiresAtUnix != null)
-      const [code, body] = await d.get(pub.url)
+      // Nobody can confirm a public share here: refused.
+      await assert.rejects(c.share(dir, cua.ShareAccess.Public, 60), (err) => e.isErr(err, "PermissionDenied"))
+      assert.equal((await c.shares()).length, 1)
+
+      const site = await c.share(dir, cua.ShareAccess.Private, 60)
+      assert.ok(site.expiresAtUnix != null)
+      const [code, body] = await d.get(site.url, "owner")
       assert.ok(code === 200 && body.includes("report.html"), body)
 
       assert.equal((await d.client().stopAllShares()).length, 2)
-      assert.equal((await d.get(pub.url))[0], 404)
+      assert.equal((await d.get(site.url, "owner"))[0], 404)
       assert.equal((await c.shares()).length, 0)
 
       await assert.rejects(c.share(join(dir, "missing")), (err) => e.isErr(err, "InvalidArgument"))

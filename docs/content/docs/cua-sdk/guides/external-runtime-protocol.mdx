@@ -96,12 +96,14 @@ The request is the start spec:
   "restrict_network": false,
   "probes": [],
   "ephemeral": false,
-  "registry_credentials": {"registry": "registry.example", "username": "...", "password": "..."}
+  "registry_credentials": {"registry": "registry.example", "username": "...", "password": "...", "anonymous": false}
 }
 ```
 
 `registry_credentials` is present only when the person gave credentials for a
-private image. cua never logs it; the provider must not either. `env` carries
+private image, or the image must be pulled without any. cua never logs it; the provider must not either. With
+`"anonymous": true` the username and password are empty and the provider must
+pull the image with no login at all, not even the host's own. `env` carries
 the token cua-spacesd checks (`CUA_ENV_TOKEN`); pass it to the guest. The
 spec also carries the built-in runtimes' fields (`ready_timeout` as an
 object, `firmware`, `sidecars`, `container_runtime`, `gpu`), which a provider

@@ -68,15 +68,6 @@ fn mirror_for(registry: &str, mirrors: &[(String, String, bool)]) -> Option<Stri
         .map(|(_, host, _)| host.clone())
 }
 
-/// [`parse_ref`] for a pull: routed to its mirror when one is configured.
-fn pull_ref(reference: &str) -> Result<Reference> {
-    let mut r = parse_ref(reference)?;
-    if let Some(host) = mirror_for(r.registry(), &mirrors()) {
-        r.set_mirror_registry(host);
-    }
-    Ok(r)
-}
-
 /// Where the resolver and [`crate::detect`] read registry documents from:
 /// the real registry ([`RegistryClient`]) or a fake one in tests.
 #[async_trait::async_trait]
@@ -165,10 +156,20 @@ impl RegistryClient {
 
     /// A client for `reference` that authenticates with `creds` before the
     /// usual chain, on the registry they name (`reference`'s when they name
-    /// none) and no other.
+    /// none) and no other. With [`cua_vmm::RegistryCredentials::anonymous`]
+    /// it is [`Self::anonymous`].
     pub fn with_credentials(creds: &cua_vmm::RegistryCredentials, reference: &str) -> Self {
         Self {
             creds: Some(creds.bound_to(reference)),
+            ..Self::default()
+        }
+    }
+
+    /// A client with nobody's login for any registry. There is no chain: a
+    /// registry that refuses anonymous access refuses the pull.
+    pub fn anonymous() -> Self {
+        Self {
+            creds: Some(cua_vmm::RegistryCredentials::anonymous()),
             ..Self::default()
         }
     }
@@ -177,8 +178,29 @@ impl RegistryClient {
         &self.client
     }
 
+    /// Whether this client goes out with nobody's login.
+    fn is_anonymous(&self) -> bool {
+        self.creds
+            .as_ref()
+            .is_some_and(cua_vmm::RegistryCredentials::is_anonymous)
+    }
+
+    /// [`parse_ref`] for a pull: routed to its mirror when one is
+    /// configured. Not for an anonymous client: a mirror is the host's own,
+    /// and may hold what the registry itself keeps private.
+    fn pull_ref(&self, reference: &str) -> Result<Reference> {
+        let mut r = parse_ref(reference)?;
+        if !self.is_anonymous()
+            && let Some(host) = mirror_for(r.registry(), &mirrors())
+        {
+            r.set_mirror_registry(host);
+        }
+        Ok(r)
+    }
+
     async fn resolve_push_auth(&self, registry: &str) -> (RegistryAuth, auth::AuthSource) {
         match &self.creds {
+            Some(c) if c.is_anonymous() => (RegistryAuth::Anonymous, auth::AuthSource::Explicit),
             Some(c) if c.applies_to(registry) => (
                 RegistryAuth::Basic(c.username.clone(), c.password.clone()),
                 auth::AuthSource::Explicit,
@@ -211,6 +233,13 @@ impl RegistryClient {
     async fn pull_route(&self, r: &Reference) -> (Client, RegistryAuth, auth::AuthSource) {
         let registry = r.resolve_registry();
         let (client, a, source) = match &self.creds {
+            // Asked for: a refusal is final, so not `AuthSource::Anonymous`,
+            // which has the credential helper asked next.
+            Some(c) if c.is_anonymous() => (
+                self.client.clone(),
+                RegistryAuth::Anonymous,
+                auth::AuthSource::Explicit,
+            ),
             Some(c) if c.applies_to(registry) => (
                 self.client.clone(),
                 RegistryAuth::Basic(c.username.clone(), c.password.clone()),
@@ -264,7 +293,7 @@ impl RegistryClient {
 
     /// Raw manifest (index or image) and its digest. Retries rate limits.
     pub async fn manifest(&self, reference: &str) -> Result<(Manifest, String)> {
-        let r = pull_ref(reference)?;
+        let r = self.pull_ref(reference)?;
         let r = &r;
         self.pull_with(r, |client, a| async move {
             let mut delay = Duration::from_secs(2);
@@ -293,7 +322,7 @@ impl RegistryClient {
     /// The manifest document exactly as the registry serves it, with its
     /// digest (what a descriptor pointing at it must carry).
     pub async fn manifest_bytes(&self, reference: &str) -> Result<(Vec<u8>, String)> {
-        let r = pull_ref(reference)?;
+        let r = self.pull_ref(reference)?;
         let r = &r;
         self.pull_with(r, |client, a| async move {
             let (raw, digest) = client.pull_manifest_raw(r, &a, ACCEPTED_MANIFESTS).await?;
@@ -361,7 +390,7 @@ impl RegistryClient {
         dest: &Path,
         mut on_bytes: impl FnMut(u64) + Send + Unpin,
     ) -> Result<()> {
-        let r = pull_ref(reference)?;
+        let r = self.pull_ref(reference)?;
         // The blob's manifest was read first, which found out whether this
         // repository wants credentials (`pull_with`).
         let (client, _, _) = self.pull_route(&r).await;
@@ -432,7 +461,7 @@ impl RegistryClient {
 
     /// Small blob into memory (configs).
     pub async fn blob_bytes(&self, reference: &str, desc: &Descriptor) -> Result<Vec<u8>> {
-        let r = pull_ref(reference)?;
+        let r = self.pull_ref(reference)?;
         let r = &r;
         self.pull_with(r, |client, _| async move {
             let layer = oci_client::manifest::OciDescriptor {
@@ -531,7 +560,7 @@ impl RegistryClient {
     }
 
     pub async fn list_tags(&self, reference: &str) -> Result<Vec<String>> {
-        let r = pull_ref(reference)?;
+        let r = self.pull_ref(reference)?;
         let r = &r;
         self.pull_with(r, |client, a| async move {
             Ok(client.list_tags(r, &a, None, None).await?.tags)

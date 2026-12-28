@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.36.7](https://github.com/trycua/cua/compare/cua-sdk-v0.36.6...cua-sdk-v0.36.7) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-cli:** keep read-only MCP grants from writing to the host or canceling runs ([#10788](https://github.com/trycua/cua/issues/10788)) ([04c72be](https://github.com/trycua/cua/commit/04c72be45359b78efc82f3c043df6cee9b35687c))
+* **cua-vmm,cua-image:** bind registry credentials strictly to matching registry hosts ([#10785](https://github.com/trycua/cua/issues/10785)) ([e587aaa](https://github.com/trycua/cua/commit/e587aaad1ae9bcdee3fd016d8483e82fc1a52418))
+
 ## [0.36.6](https://github.com/trycua/cua/compare/cua-sdk-v0.36.5...cua-sdk-v0.36.6) (2026-12-28)
 
 

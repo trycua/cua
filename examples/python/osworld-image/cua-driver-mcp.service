@@ -7,6 +7,10 @@ Wants=network-online.target
 Type=simple
 User=user
 Environment=HOME=/home/user
+# /run/cua-driver-mcp holds the bearer token; a service restart keeps it, a reboot does not.
+RuntimeDirectory=cua-driver-mcp
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 ExecStart=/opt/cua/start-cua-mcp.sh
 Restart=always
 RestartSec=3

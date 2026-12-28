@@ -2,10 +2,37 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
+
+_APP_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+
+
+def validate_app_id(app_id: Any) -> str:
+    """Return ``app_id`` if it is a slug; ``ValueError`` otherwise.
+
+    IDs can come from scraped web pages and become directory names.
+    """
+    if not isinstance(app_id, str) or not _APP_ID_RE.fullmatch(app_id):
+        raise ValueError(
+            f"invalid app id {app_id!r}: use 1 to 64 lowercase letters, digits and hyphens, "
+            "starting with a letter or digit"
+        )
+    return app_id
+
+
+def app_id_of(entry: dict) -> str:
+    """The validated ID of a catalog entry, made from its name when it has none."""
+    if "id" in entry:
+        return validate_app_id(entry["id"])
+    name = str(entry.get("name", "")).lower().replace("+", "-plus").replace("#", "-sharp")
+    return validate_app_id(re.sub(r"[^a-z0-9]+", "-", name).strip("-")[:64])
+
+
+AppId = Annotated[str, AfterValidator(validate_app_id)]
 
 
 class InstallMethod(BaseModel):
@@ -32,7 +59,7 @@ class AppEntry(BaseModel):
     """A single software application in the catalog."""
 
     # Identity
-    id: str  # slug: "blender"
+    id: AppId  # slug: "blender"
     name: str  # "Blender"
     description: str = ""
     website: str = ""

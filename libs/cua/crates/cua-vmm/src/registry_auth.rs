@@ -108,13 +108,17 @@ pub(crate) fn env_credentials_from(
 }
 
 /// Credentials for pulling `reference`: `explicit` when they are for its
-/// registry, else the environment's when those are.
+/// registry, else the environment's when those are. None at all for
+/// [`RegistryCredentials::anonymous`].
 #[cfg(feature = "container")]
 pub(crate) fn pull_credentials(
     reference: &str,
     explicit: Option<&RegistryCredentials>,
     var: impl Fn(&str) -> Option<String>,
 ) -> Option<RegistryCredentials> {
+    if explicit.is_some_and(RegistryCredentials::is_anonymous) {
+        return None;
+    }
     let registry = registry_of(reference);
     explicit
         .map(|c| c.bound_to(reference))
@@ -281,6 +285,29 @@ mod tests {
         // Explicit ones for another registry leave the environment's in place.
         let quay = RegistryCredentials::new("q", "p").for_registry("quay.io");
         assert_eq!(user(ours, Some(&quay), None).as_deref(), Some("bot"));
+        // An anonymous pull never gets the environment's.
+        let nobody = RegistryCredentials::anonymous();
+        assert_eq!(user(ours, Some(&nobody), None), None);
+        assert_eq!(user(ours, Some(&nobody.bound_to(ours)), None), None);
+    }
+
+    #[test]
+    fn anonymous_stays_anonymous_wherever_it_is_bound() {
+        use crate::types::{ImageSource, StartSpec};
+        let nobody = RegistryCredentials::anonymous();
+        for c in [
+            nobody.clone(),
+            nobody.bound_to("ghcr.io/org/app"),
+            nobody.clone().for_registry("ghcr.io"),
+        ] {
+            assert!(c.is_anonymous());
+            assert!(c.applies_to("ghcr.io") && c.applies_to("evil.example"));
+        }
+        // Kept for the sidecars too, whatever the main image is.
+        for image in [ImageSource::oci("ghcr.io/org/app"), ImageSource::Existing] {
+            let spec = StartSpec::new("s", image).registry_auth(nobody.clone());
+            assert!(spec.bound_registry_auth().unwrap().is_anonymous());
+        }
     }
 
     #[test]

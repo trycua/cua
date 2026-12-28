@@ -149,11 +149,13 @@ lume serve --port 7778
 ```
 
 ```bash skip="no-runner"
-curl http://localhost:7777/lume/vms
+curl -H "Authorization: Bearer $(cat ~/.lume/server.token)" \
+  http://localhost:7777/lume/vms
 ```
 
-The API listens on `localhost` only. Keep it there unless you have a network
-boundary and a plan for authentication. Every endpoint is in the
+The API listens on `localhost` only, and every request needs the token that
+`lume serve` creates in `~/.lume/server.token`. Only your user can read that
+file. Requests that web pages send are refused. Every endpoint is in the
 [HTTP API reference](/lume/reference/http-api).
 
 ### Connect an MCP client

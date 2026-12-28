@@ -63,7 +63,7 @@ fn screencapturekit_answers_first_and_what_is_after_it_only_on_an_error() {
         (Some(Screencapturekit), vec![(Screencapturekit, Done)])
     );
 
-    for miss in [Error, Empty, Busy] {
+    for miss in [Error, Empty] {
         let fallback = HERE.run(&[(Screencapturekit, 40, miss), (Screencapture, 300, Done)]);
         assert_eq!(fallback.0, Some(Screencapture));
         let last = HERE.run(&[
@@ -73,6 +73,19 @@ fn screencapturekit_answers_first_and_what_is_after_it_only_on_an_error() {
         ]);
         assert_eq!(last.0, Some(Skylight));
     }
+
+    let busy = HERE.run(&[(Screencapturekit, 4_000, Busy), (Skylight, 20, Done)]);
+    assert_eq!(
+        busy,
+        (
+            Some(Skylight),
+            vec![
+                (Screencapturekit, Busy),
+                (Screencapture, SkippedBudget),
+                (Skylight, Done),
+            ]
+        )
+    );
 }
 
 #[test]
@@ -204,4 +217,929 @@ fn the_last_screenshot_measures_a_window_that_hangs_over_its_display() {
     assert_eq!(hidden(|window| window.layer = 8), None);
     assert_eq!(hidden(|window| window.is_on_screen = false), None);
     assert_eq!(hidden(|window| window.alpha = 0.0), None);
+}
+
+fn open_gate() -> Arc<SingleFlight> {
+    Arc::new(SingleFlight::new(Duration::ZERO))
+}
+
+fn wait_until_gate_open(gate: &SingleFlight) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while gate.is_in_flight() && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    assert!(!gate.is_in_flight(), "gate stayed busy past deadline");
+}
+
+fn wait_until_coordinator_idle<T: Send + Sync + 'static>(
+    gate: &SingleFlight,
+    coordinator: &coalesce::WindowCaptureCoordinator<T>,
+) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while (gate.is_in_flight() || coordinator.in_flight_count() > 0) && Instant::now() < end {
+        std::thread::yield_now();
+    }
+    assert!(!gate.is_in_flight(), "gate stayed busy");
+    assert_eq!(coordinator.in_flight_count(), 0, "coordinator stayed busy");
+}
+
+fn test_window_description(window_id: u32) -> WindowDescription {
+    windows::fixture(window_id, 42, 0, [10.0, 20.0, 800.0, 600.0])
+}
+
+fn captured_png(window_id: u32, bytes: &[u8]) -> coalesce::CapturedWindow {
+    coalesce::CapturedWindow {
+        image: CapturedImage::Png(bytes.to_vec()),
+        native_size: (800, 600),
+        verified_window: test_window_description(window_id),
+    }
+}
+
+#[test]
+fn sck_busy_waits_and_skips_screencapture_while_stalled_and_timeout_skip_all() {
+    use coalesce::{run_with_busy_wait, SckWaiter};
+    use cua_driver_core::single_flight::BusyWait;
+
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(5_000);
+    let expected_wait_limit = deadline - SKYLIGHT_NEEDS;
+
+    // Healthy concurrent `Busy` contention waits boundedly up to
+    // `deadline - SKYLIGHT_NEEDS`; if still busy at the reserve, it skips
+    // `screencapture` and falls back directly to SkyLight.
+    let clock = Cell::new(t0);
+    let shell_calls = Cell::new(0u32);
+    let sky_calls = Cell::new(0u32);
+    let wait_calls = Cell::new(0u32);
+    let (image, attempts) = route(
+        false,
+        false,
+        deadline,
+        || clock.get(),
+        |backend, share_deadline| match backend {
+            Screencapturekit => run_with_busy_wait(
+                share_deadline,
+                SKYLIGHT_NEEDS,
+                || clock.get(),
+                |_, _| Err::<SckWaiter, _>((Miss::new(Busy, "capture already in flight"), Some(1))),
+                |_, _| panic!("must not wait on channel when start returns Busy"),
+                |ticket, limit| {
+                    assert_eq!(ticket, Some(1));
+                    assert_eq!(limit, expected_wait_limit);
+                    wait_calls.set(wait_calls.get() + 1);
+                    clock.set(limit);
+                    BusyWait::TimedOut
+                },
+            ),
+            Screencapture => {
+                shell_calls.set(shell_calls.get() + 1);
+                Err(Miss::error(
+                    "screencapture must not spawn while SCK is busy",
+                ))
+            }
+            Skylight => {
+                sky_calls.set(sky_calls.get() + 1);
+                clock.set(t0 + Duration::from_millis(4_100));
+                Ok(captured_png(54, b"sky-54"))
+            }
+        },
+    );
+    assert_eq!(
+        image.expect("skylight fallback succeeds").image,
+        CapturedImage::Png(b"sky-54".to_vec())
+    );
+    assert_eq!(wait_calls.get(), 1);
+    assert_eq!(shell_calls.get(), 0);
+    assert_eq!(sky_calls.get(), 1);
+    assert_eq!(attempts[0].outcome, Busy);
+    assert_eq!(attempts[1].outcome, SkippedBudget);
+    assert_eq!(attempts[2].backend, Skylight.name());
+    assert_eq!(attempts[2].outcome, Done);
+
+    // Disabled `screencapture` reports Disabled rather than SkippedBudget, and
+    // still falls back directly to SkyLight.
+    let disabled_busy = Route {
+        tool_off: true,
+        ..HERE
+    }
+    .run(&[(Screencapturekit, 4_000, Busy), (Skylight, 20, Done)]);
+    assert_eq!(
+        disabled_busy,
+        (
+            Some(Skylight),
+            vec![
+                (Screencapturekit, Busy),
+                (Screencapture, Disabled),
+                (Skylight, Done),
+            ]
+        )
+    );
+
+    // A `Stalled` or `Timeout` worker skips both `screencapture` and SkyLight.
+    for hang in [Stalled, Timeout] {
+        let (image, attempts) = HERE.run(&[(Screencapturekit, 100, hang)]);
+        assert_eq!(image, None);
+        assert_eq!(
+            attempts,
+            vec![
+                (Screencapturekit, hang),
+                (Screencapture, SkippedBudget),
+                (Skylight, SkippedBudget),
+            ]
+        );
+    }
+}
+
+#[test]
+fn window_capture_coordinator_isolates_different_keys_and_preflight_identities() {
+    use coalesce::{PreflightWindowIdentity, WindowCaptureCoordinator, WindowCaptureFlightKey};
+    use std::sync::mpsc;
+
+    let gate = open_gate();
+    let coordinator = WindowCaptureCoordinator::<u32>::new(Arc::clone(&gate));
+    let desc_10 = test_window_description(10);
+    let mut desc_10_resized = desc_10.clone();
+    desc_10_resized.bounds.width = 900.0;
+    let id_10 = PreflightWindowIdentity::from_description(10, Some(&desc_10));
+    let id_10_resized = PreflightWindowIdentity::from_description(10, Some(&desc_10_resized));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_secs(5);
+
+    let handle_a = coordinator
+        .start_or_join_with(
+            "test-wc-leader",
+            WindowCaptureFlightKey {
+                window_id: 10,
+                max_dim: 0,
+            },
+            id_10,
+            deadline,
+            t0,
+            |_| {},
+            move |_| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok(1)
+            },
+        )
+        .expect("leader starts");
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    // While healthy and active, mismatched window_id or preflight get Busy
+    // (smaller `max_dim` coalesces onto the active `max_dim = 0` flight).
+    for (window_id, max_dim, preflight) in [(11, 0, None), (10, 0, id_10_resized)] {
+        let err = coordinator
+            .start_or_join_with(
+                "test-wc-mismatch",
+                WindowCaptureFlightKey { window_id, max_dim },
+                preflight,
+                deadline,
+                t0,
+                |_| panic!("must not join"),
+                |_| panic!("must not spawn while busy"),
+            )
+            .err()
+            .expect("mismatch must be refused");
+        assert_eq!(err.outcome, Busy);
+    }
+
+    let err_none = coordinator
+        .start_or_join_with(
+            "test-wc-none-preflight",
+            WindowCaptureFlightKey {
+                window_id: 10,
+                max_dim: 0,
+            },
+            None,
+            deadline,
+            t0,
+            |_| panic!("must not join"),
+            |_| panic!("must not spawn while busy"),
+        )
+        .err()
+        .expect("absent preflight must be refused");
+    assert_eq!(err_none.outcome, Busy);
+
+    // Matching `window_id` and preflight joins when active `max_dim` satisfies it.
+    let handle_same = coordinator
+        .start_or_join_with(
+            "test-wc-same-preflight",
+            WindowCaptureFlightKey {
+                window_id: 10,
+                max_dim: 0,
+            },
+            id_10,
+            deadline,
+            t0,
+            |_| {},
+            |_| panic!("must join"),
+        )
+        .expect("matching preflight joins");
+    let handle_smaller = coordinator
+        .start_or_join_with(
+            "test-wc-smaller-max-dim",
+            WindowCaptureFlightKey {
+                window_id: 10,
+                max_dim: 1024,
+            },
+            id_10,
+            deadline,
+            t0,
+            |_| {},
+            |_| panic!("smaller max_dim must join native flight"),
+        )
+        .expect("smaller max_dim joins native flight");
+    assert_eq!(handle_smaller.downscale_target(), Some(1024));
+    assert_eq!(coordinator.total_waiter_count(), 3);
+
+    // Once all waiters expire (stalled), mismatched callers get Stalled immediately.
+    handle_a.expire();
+    handle_same.expire();
+    handle_smaller.expire();
+    assert_eq!(coordinator.total_waiter_count(), 0);
+
+    for (window_id, max_dim) in [(11, 0), (10, 512)] {
+        let err = coordinator
+            .start_or_join_with(
+                "test-wc-stalled-mismatch",
+                WindowCaptureFlightKey { window_id, max_dim },
+                if window_id == 10 { id_10_resized } else { None },
+                deadline,
+                t0,
+                |_| panic!("must not join"),
+                |_| panic!("must not spawn while stalled"),
+            )
+            .err()
+            .expect("mismatch must get Stalled");
+        assert_eq!(err.outcome, Stalled);
+    }
+
+    release_tx.send(()).unwrap();
+    wait_until_coordinator_idle(&gate, &coordinator);
+}
+
+#[test]
+fn sck_busy_waits_boundedly_and_retries_without_screencapture() {
+    use coalesce::{
+        remaining_budget_at, run_with_busy_wait, CapturedWindow, PreflightWindowIdentity,
+        SckWaiter, WindowCaptureCoordinator, WindowCaptureFlightKey,
+    };
+    use cua_driver_core::single_flight::BusyWait;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_millis(5_000);
+    let expected_wait_limit = deadline - SKYLIGHT_NEEDS;
+
+    // 1. Deterministic fake clock: first start returns Busy, healthy flight
+    //    finishes at t0 + 1,500 ms (before reserve), retry succeeds via SCK
+    //    with zero `screencapture` or SkyLight calls.
+    let clock = Cell::new(t0);
+    let start_calls = Cell::new(0u32);
+    let wait_calls = Cell::new(0u32);
+    let shell_calls = Cell::new(0u32);
+    let sky_calls = Cell::new(0u32);
+    let (image, attempts) = route(
+        false,
+        false,
+        deadline,
+        || clock.get(),
+        |backend, share_deadline| match backend {
+            Screencapturekit => run_with_busy_wait(
+                share_deadline,
+                SKYLIGHT_NEEDS,
+                || clock.get(),
+                |full_deadline, _| {
+                    assert_eq!(full_deadline, deadline);
+                    let call = start_calls.get();
+                    start_calls.set(call + 1);
+                    if call == 0 {
+                        Err((Miss::new(Busy, "capture already in flight"), Some(7)))
+                    } else {
+                        Ok(SckWaiter::Fake)
+                    }
+                },
+                |_, until| {
+                    assert_eq!(until, deadline);
+                    clock.set(t0 + Duration::from_millis(1_800));
+                    Some(Ok(Arc::new(captured_png(42, b"sck-retried"))))
+                },
+                |ticket, limit| {
+                    assert_eq!(ticket, Some(7));
+                    assert_eq!(limit, expected_wait_limit);
+                    wait_calls.set(wait_calls.get() + 1);
+                    clock.set(t0 + Duration::from_millis(1_500));
+                    BusyWait::Changed
+                },
+            ),
+            Screencapture => {
+                shell_calls.set(shell_calls.get() + 1);
+                Err(Miss::error("screencapture must not run"))
+            }
+            Skylight => {
+                sky_calls.set(sky_calls.get() + 1);
+                Err(Miss::error("skylight must not run"))
+            }
+        },
+    );
+    assert_eq!(attempts[0].backend, Screencapturekit.name());
+    assert_eq!(attempts[0].outcome, Done);
+    assert_eq!(
+        image.expect("retry succeeds").image,
+        CapturedImage::Png(b"sck-retried".to_vec())
+    );
+    assert_eq!(start_calls.get(), 2);
+    assert_eq!(wait_calls.get(), 1);
+    assert_eq!(shell_calls.get(), 0);
+    assert_eq!(sky_calls.get(), 0);
+
+    // 2. When remaining budget is already at or below SKYLIGHT_NEEDS,
+    //    skip waiting and `screencapture` and run SkyLight directly.
+    let short_clock = Cell::new(t0);
+    let short_deadline = t0 + Duration::from_millis(800);
+    let wait_calls = Cell::new(0u32);
+    let shell_calls = Cell::new(0u32);
+    let sky_calls = Cell::new(0u32);
+    let (short_image, short_attempts) = route(
+        false,
+        false,
+        short_deadline,
+        || short_clock.get(),
+        |backend, share_deadline| match backend {
+            Screencapturekit => run_with_busy_wait(
+                share_deadline,
+                SKYLIGHT_NEEDS,
+                || short_clock.get(),
+                |_, _| Err::<SckWaiter, _>((Miss::new(Busy, "capture already in flight"), Some(9))),
+                |_, _| panic!("must not wait on channel"),
+                |_, _| {
+                    wait_calls.set(wait_calls.get() + 1);
+                    BusyWait::TimedOut
+                },
+            ),
+            Screencapture => {
+                shell_calls.set(shell_calls.get() + 1);
+                Err(Miss::error("screencapture must not run"))
+            }
+            Skylight => {
+                sky_calls.set(sky_calls.get() + 1);
+                short_clock.set(t0 + Duration::from_millis(90));
+                Ok(captured_png(43, b"sky-short"))
+            }
+        },
+    );
+    assert_eq!(short_attempts[2].backend, Skylight.name());
+    assert_eq!(
+        short_image.expect("skylight succeeds").image,
+        CapturedImage::Png(b"sky-short".to_vec())
+    );
+    assert_eq!(wait_calls.get(), 0);
+    assert_eq!(shell_calls.get(), 0);
+    assert_eq!(sky_calls.get(), 1);
+
+    // 3. End-to-end reverse arrival order (1024 first, 1366 second) on a real
+    //    WindowCaptureCoordinator: 1366 cannot coalesce onto 1024, waits on
+    //    the gate condvar, retries SCK once 1024 completes, and spawns zero
+    //    `screencapture` or SkyLight fallbacks.
+    let gate = open_gate();
+    let coordinator = Arc::new(WindowCaptureCoordinator::<CapturedWindow>::new(Arc::clone(
+        &gate,
+    )));
+    let desc = test_window_description(77);
+    let identity = PreflightWindowIdentity::from_description(77, Some(&desc));
+    let spawns = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (first_tx, first_rx) = mpsc::channel();
+    let spawns_first = Arc::clone(&spawns);
+    let mut handle_first = coordinator
+        .start_or_join_with(
+            "test-wc-1024-first",
+            WindowCaptureFlightKey {
+                window_id: 77,
+                max_dim: 1024,
+            },
+            identity,
+            Instant::now() + Duration::from_secs(5),
+            Instant::now(),
+            move |res| {
+                let _ = first_tx.send(res);
+            },
+            move |_| {
+                spawns_first.fetch_add(1, Ordering::AcqRel);
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok(captured_png(77, b"cap-1024"))
+            },
+        )
+        .expect("1024 starts");
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let (waiting_tx, waiting_rx) = mpsc::channel();
+    let coord_second = Arc::clone(&coordinator);
+    let spawns_second = Arc::clone(&spawns);
+    let second_thread = std::thread::spawn(move || {
+        let mut waiting_tx = Some(waiting_tx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        route(
+            false,
+            false,
+            deadline,
+            Instant::now,
+            |backend, share_deadline| match backend {
+                Screencapturekit => run_with_busy_wait(
+                    share_deadline,
+                    SKYLIGHT_NEEDS,
+                    Instant::now,
+                    |full_deadline, tx| {
+                        let spawns = Arc::clone(&spawns_second);
+                        coord_second
+                            .start_or_join_with_ticket(
+                                "test-wc-1366-second",
+                                WindowCaptureFlightKey {
+                                    window_id: 77,
+                                    max_dim: 1366,
+                                },
+                                identity,
+                                full_deadline,
+                                Instant::now(),
+                                move |res| {
+                                    let _ = tx.send(res);
+                                },
+                                move |_| {
+                                    spawns.fetch_add(1, Ordering::AcqRel);
+                                    Ok(captured_png(77, b"cap-1366"))
+                                },
+                            )
+                            .map(SckWaiter::Coalesced)
+                    },
+                    |rx, until| match remaining_budget_at(until, Instant::now()) {
+                        Some(wait) => rx.recv_timeout(wait).ok(),
+                        None => rx.try_recv().ok(),
+                    },
+                    |ticket, until| {
+                        if let Some(sig) = waiting_tx.take() {
+                            let _ = sig.send(());
+                        }
+                        coord_second.wait_while_busy_until(ticket, until)
+                    },
+                ),
+                Screencapture => panic!("screencapture must not run when healthy flight finishes"),
+                Skylight => panic!("skylight must not run when SCK retry succeeds"),
+            },
+        )
+    });
+
+    waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    release_tx.send(()).unwrap();
+    assert!(first_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .is_ok());
+    handle_first.complete();
+
+    let (second_image, second_attempts) = second_thread.join().unwrap();
+    assert_eq!(second_attempts[0].backend, Screencapturekit.name());
+    assert_eq!(
+        second_image.expect("second succeeds").image,
+        CapturedImage::Png(b"cap-1366".to_vec())
+    );
+    assert_eq!(spawns.load(Ordering::Acquire), 2);
+    wait_until_gate_open(&gate);
+}
+
+#[test]
+fn sck_busy_wakes_immediately_when_active_flight_stalls() {
+    use coalesce::{
+        run_with_busy_wait, CapturedWindow, SckWaiter, WindowCaptureCoordinator,
+        WindowCaptureFlightKey,
+    };
+    use std::sync::mpsc;
+
+    let gate = open_gate();
+    let coordinator = Arc::new(WindowCaptureCoordinator::<CapturedWindow>::new(Arc::clone(
+        &gate,
+    )));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let handle_first = coordinator
+        .start_or_join_with(
+            "test-wc-stall-leader",
+            WindowCaptureFlightKey {
+                window_id: 88,
+                max_dim: 1024,
+            },
+            None,
+            Instant::now() + Duration::from_secs(5),
+            Instant::now(),
+            |_| {},
+            move |_| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok(captured_png(88, b"late"))
+            },
+        )
+        .expect("leader starts");
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let (waiting_tx, waiting_rx) = mpsc::channel();
+    let coord_second = Arc::clone(&coordinator);
+    let second_thread = std::thread::spawn(move || {
+        let mut waiting_tx = Some(waiting_tx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        route(
+            false,
+            false,
+            deadline,
+            Instant::now,
+            |backend, share_deadline| match backend {
+                Screencapturekit => run_with_busy_wait(
+                    share_deadline,
+                    SKYLIGHT_NEEDS,
+                    Instant::now,
+                    |full_deadline, _| {
+                        coord_second
+                            .start_or_join_with_ticket(
+                                "test-wc-stall-waiter",
+                                WindowCaptureFlightKey {
+                                    window_id: 89,
+                                    max_dim: 1366,
+                                },
+                                None,
+                                full_deadline,
+                                Instant::now(),
+                                |_| {},
+                                |_| panic!("must not spawn while stalled"),
+                            )
+                            .map(SckWaiter::Coalesced)
+                    },
+                    |_, _| panic!("must not wait on channel after Stall"),
+                    |ticket, until| {
+                        if let Some(sig) = waiting_tx.take() {
+                            let _ = sig.send(());
+                        }
+                        coord_second.wait_while_busy_until(ticket, until)
+                    },
+                ),
+                Screencapture => panic!("screencapture must not run when stalled"),
+                Skylight => panic!("skylight must not run when stalled"),
+            },
+        )
+    });
+
+    waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle_first.expire();
+
+    let (image, attempts) = second_thread.join().unwrap();
+    assert!(image.is_none());
+    assert_eq!(attempts.len(), 3);
+    assert_eq!(attempts[0].outcome, Stalled);
+    assert_eq!(attempts[1].outcome, SkippedBudget);
+    assert_eq!(attempts[2].outcome, SkippedBudget);
+
+    release_tx.send(()).unwrap();
+    wait_until_coordinator_idle(&gate, &coordinator);
+}
+
+#[test]
+fn sck_superset_max_dim_coalesces_and_downscales() {
+    use coalesce::{
+        normalize_max_dim, run_with_busy_wait, unpack_captured_window, CapturedWindow,
+        PreflightWindowIdentity, SckWaiter, WindowCaptureCoordinator, WindowCaptureFlightKey,
+    };
+    use cua_driver_core::image_utils::capped_dimensions;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    assert_eq!(normalize_max_dim(1024, Some(800)), 0);
+    assert_eq!(normalize_max_dim(1366, Some(1366)), 0);
+    assert_eq!(normalize_max_dim(1024, Some(1600)), 1024);
+    assert_eq!(normalize_max_dim(0, Some(800)), 0);
+    assert_eq!(normalize_max_dim(1024, None), 1024);
+    assert_eq!(normalize_max_dim(1024, Some(0)), 1024);
+
+    let desc = test_window_description(90);
+    let identity = PreflightWindowIdentity::from_description(90, Some(&desc));
+
+    // 1. Smaller active flight (1024) must NOT satisfy larger (1366) or native (0).
+    {
+        let gate = open_gate();
+        let coordinator = WindowCaptureCoordinator::<u32>::new(Arc::clone(&gate));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(5);
+        let mut leader = coordinator
+            .start_or_join_with(
+                "test-wc-small-leader",
+                WindowCaptureFlightKey {
+                    window_id: 90,
+                    max_dim: 1024,
+                },
+                identity,
+                deadline,
+                t0,
+                |_| {},
+                move |_| {
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                    Ok(1)
+                },
+            )
+            .expect("leader starts");
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        for larger in [1366, 0] {
+            let err = coordinator
+                .start_or_join_with(
+                    "test-wc-larger-refused",
+                    WindowCaptureFlightKey {
+                        window_id: 90,
+                        max_dim: larger,
+                    },
+                    identity,
+                    deadline,
+                    t0,
+                    |_| panic!("must not join smaller flight"),
+                    |_| panic!("must not spawn while busy"),
+                )
+                .err()
+                .expect("larger request must get Busy");
+            assert_eq!(err.outcome, Busy);
+        }
+        leader.complete();
+        release_tx.send(()).unwrap();
+        wait_until_coordinator_idle(&gate, &coordinator);
+    }
+
+    // 2. Both (1366 -> 1024) and (0 -> 1024) coalesce into a single SCK
+    //    flight, downscale the follower's frame to 1024, and preserve native_size.
+    for (leader_max_dim, src_w, src_h, src_native) in [
+        (1366, 1366, 1024, (2048, 1536)),
+        (0, 1600, 1200, (1600, 1200)),
+    ] {
+        let gate = open_gate();
+        let coordinator = Arc::new(WindowCaptureCoordinator::<CapturedWindow>::new(Arc::clone(
+            &gate,
+        )));
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (leader_tx, leader_rx) = mpsc::channel();
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(5);
+        let spawns_leader = Arc::clone(&spawns);
+        let desc_leader = desc.clone();
+        let mut leader_handle = coordinator
+            .start_or_join_with(
+                "test-wc-superset-leader",
+                WindowCaptureFlightKey {
+                    window_id: 90,
+                    max_dim: leader_max_dim,
+                },
+                identity,
+                deadline,
+                t0,
+                move |res| {
+                    let _ = leader_tx.send(res);
+                },
+                move |_| {
+                    spawns_leader.fetch_add(1, Ordering::AcqRel);
+                    entered_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                    Ok(CapturedWindow {
+                        image: CapturedImage::Rgba(RgbaFrame {
+                            width: src_w,
+                            height: src_h,
+                            rgba: vec![128; (src_w as usize) * (src_h as usize) * 4],
+                        }),
+                        native_size: src_native,
+                        verified_window: desc_leader,
+                    })
+                },
+            )
+            .expect("leader starts");
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let coord_follower = Arc::clone(&coordinator);
+        let release_slot = Cell::new(Some(release_tx));
+        let (follower_window, follower_attempts) = route(
+            false,
+            false,
+            deadline,
+            Instant::now,
+            |backend, share_deadline| match backend {
+                Screencapturekit => run_with_busy_wait(
+                    share_deadline,
+                    SKYLIGHT_NEEDS,
+                    Instant::now,
+                    |full_deadline, tx| {
+                        coord_follower
+                            .start_or_join_with_ticket(
+                                "test-wc-superset-follower",
+                                WindowCaptureFlightKey {
+                                    window_id: 90,
+                                    max_dim: 1024,
+                                },
+                                identity,
+                                full_deadline,
+                                t0,
+                                move |res| {
+                                    let _ = tx.send(res);
+                                },
+                                |_| panic!("follower must coalesce onto superset flight"),
+                            )
+                            .map(SckWaiter::Coalesced)
+                    },
+                    |rx, _| {
+                        if let Some(rel) = release_slot.take() {
+                            rel.send(()).unwrap();
+                        }
+                        rx.recv_timeout(Duration::from_secs(5)).ok()
+                    },
+                    |_, _| panic!("follower must coalesce without waiting on busy"),
+                ),
+                Screencapture => panic!("screencapture must not run on coalesced capture"),
+                Skylight => panic!("skylight must not run on coalesced capture"),
+            },
+        );
+
+        assert_eq!(spawns.load(Ordering::Acquire), 1);
+        assert_eq!(follower_attempts[0].backend, Screencapturekit.name());
+        let follower_window = follower_window.expect("follower succeeds");
+        assert_eq!(follower_window.native_size, src_native);
+        assert_eq!(
+            follower_window.image.dimensions().unwrap(),
+            capped_dimensions(src_w, src_h, 1024)
+        );
+
+        let leader_shared = leader_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .expect("leader succeeds");
+        let leader_downscale = leader_handle.downscale_target();
+        leader_handle.complete();
+        assert_eq!(leader_downscale, None);
+        let leader_window = unpack_captured_window(leader_shared, leader_downscale).unwrap();
+        assert_eq!(leader_window.image.dimensions().unwrap(), (src_w, src_h));
+        assert_eq!(leader_window.native_size, src_native);
+        wait_until_coordinator_idle(&gate, &coordinator);
+    }
+}
+
+#[test]
+fn native_size_cache_matches_identity_expires_and_evicts() {
+    use coalesce::{NativeSizeCache, PreflightWindowIdentity};
+
+    let mut cache = NativeSizeCache::new();
+    let t0 = Instant::now();
+    let desc = test_window_description(1);
+    let id = PreflightWindowIdentity::from_description(1, Some(&desc)).unwrap();
+    let mut moved = desc.clone();
+    moved.bounds.x = 99.0;
+    let id_moved = PreflightWindowIdentity::from_description(1, Some(&moved)).unwrap();
+
+    cache.insert(1, id, (0, 0), t0);
+    assert_eq!(cache.get(1, id, t0), None);
+
+    cache.insert(1, id, (800, 600), t0);
+    assert_eq!(cache.get(1, id, t0), Some(800));
+    assert_eq!(cache.get(1, id_moved, t0), None);
+    assert_eq!(cache.get(1, id, t0 + Duration::from_secs(60)), None);
+
+    for wid in 1..=40u32 {
+        let d = test_window_description(wid);
+        let ident = PreflightWindowIdentity::from_description(wid, Some(&d)).unwrap();
+        cache.insert(
+            wid,
+            ident,
+            (1000, 500),
+            t0 + Duration::from_millis(u64::from(wid)),
+        );
+    }
+    assert_eq!(cache.len(), 32);
+    assert_eq!(
+        cache.get(1, id, t0 + Duration::from_millis(40)),
+        None,
+        "oldest entry evicted"
+    );
+    let d40 = test_window_description(40);
+    let id40 = PreflightWindowIdentity::from_description(40, Some(&d40)).unwrap();
+    assert_eq!(
+        cache.get(40, id40, t0 + Duration::from_millis(40)),
+        Some(1000)
+    );
+}
+
+#[test]
+fn sck_cooling_refusal_without_ticket_does_not_wait() {
+    use coalesce::{run_with_busy_wait, SckWaiter};
+
+    let t0 = Instant::now();
+    let deadline = t0 + Duration::from_secs(5);
+    let err = run_with_busy_wait(
+        deadline,
+        SKYLIGHT_NEEDS,
+        || t0,
+        |_, _| Err::<SckWaiter, _>((Miss::new(Busy, "cooling"), None)),
+        |_, _| panic!("must not wait on channel"),
+        |_, _| panic!("must not wait when ticket is absent"),
+    )
+    .expect_err("cooling refusal returns Busy immediately");
+    assert_eq!(err.outcome, Busy);
+}
+
+#[test]
+fn sck_retries_once_after_synthetic_cancel_abort_for_joined_waiter() {
+    use coalesce::{
+        remaining_budget_at, run_with_busy_wait, CapturedWindow, SckWaiter,
+        WindowCaptureCoordinator, WindowCaptureFlightKey,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    };
+
+    let gate = open_gate();
+    let coordinator = Arc::new(WindowCaptureCoordinator::<CapturedWindow>::new(Arc::clone(
+        &gate,
+    )));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let first = coordinator
+        .start_or_join_with(
+            "test-wc-abort-leader",
+            WindowCaptureFlightKey {
+                window_id: 95,
+                max_dim: 0,
+            },
+            None,
+            Instant::now() + Duration::from_secs(5),
+            Instant::now(),
+            |_| {},
+            move |_| {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                anyhow::bail!("{}", sck::GIVEN_UP)
+            },
+        )
+        .expect("leader starts");
+    entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Leader expires before follower joins; the worker already observed cancel.
+    first.expire();
+
+    let starts = AtomicUsize::new(0);
+    let release_slot = Cell::new(Some(release_tx));
+    let coord = Arc::clone(&coordinator);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let captured = run_with_busy_wait(
+        deadline,
+        SKYLIGHT_NEEDS,
+        Instant::now,
+        |full_deadline, tx| {
+            let n = starts.fetch_add(1, Ordering::AcqRel);
+            coord
+                .start_or_join_with_ticket(
+                    "test-wc-abort-follower",
+                    WindowCaptureFlightKey {
+                        window_id: 95,
+                        max_dim: 0,
+                    },
+                    None,
+                    full_deadline,
+                    Instant::now(),
+                    move |res| {
+                        let _ = tx.send(res);
+                    },
+                    move |_| {
+                        assert_eq!(n, 1, "first attempt joins; second spawns fresh");
+                        Ok(captured_png(95, b"fresh-after-abort"))
+                    },
+                )
+                .map(SckWaiter::Coalesced)
+        },
+        |rx, until| {
+            if let Some(rel) = release_slot.take() {
+                rel.send(()).unwrap();
+            }
+            match remaining_budget_at(until, Instant::now()) {
+                Some(wait) => rx.recv_timeout(wait).ok(),
+                None => rx.try_recv().ok(),
+            }
+        },
+        |ticket, until| coordinator.wait_while_busy_until(ticket, until),
+    )
+    .expect("retried capture succeeds");
+    assert_eq!(
+        captured.image,
+        CapturedImage::Png(b"fresh-after-abort".to_vec())
+    );
+    assert_eq!(starts.load(Ordering::Acquire), 2);
+    wait_until_coordinator_idle(&gate, &coordinator);
 }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email
 import io
+import json
 import os
 import socket
 import subprocess
@@ -16,6 +17,7 @@ import grpc
 import pytest
 from cua_sandbox import _emulator_discovery as discovery
 from cua_sandbox import sandbox_state
+from cua_sandbox._paths import home_tag
 from cua_sandbox.image import Image
 from cua_sandbox.runtime import android_emulator as android
 from cua_sandbox.transport import grpc_emulator
@@ -254,10 +256,19 @@ class FakeProc:
         return self.returncode
 
 
+def create_avd(home: Path, name: str) -> Path:
+    """The files avdmanager makes, with some user data."""
+    directory = home / f"{name}.avd"
+    directory.mkdir(parents=True)
+    (directory / "userdata.img").write_text("precious")
+    (home / f"{name}.ini").write_text(f"avd.ini.encoding=UTF-8\npath={directory}\n")
+    return directory
+
+
 @pytest.fixture
 def host(tmp_path, monkeypatch, running_dir):
     """An Android SDK whose emulator advertises itself when launched."""
-    launched: dict = {"argv": None, "advert": {}, "proc": None}
+    launched: dict = {"argv": None, "advert": {}, "proc": None, "runs": []}
 
     def popen(argv, **kwargs):
         launched["argv"] = argv
@@ -275,9 +286,14 @@ def host(tmp_path, monkeypatch, running_dir):
     monkeypatch.setattr(android, "_java_env", dict)
     monkeypatch.setattr(android, "_find_bin", lambda sdk, name: name)
     monkeypatch.setattr(android, "_port_open", lambda host, port: False)
-    monkeypatch.setattr(
-        android.subprocess, "run", lambda a, **k: subprocess.CompletedProcess(a, 0, "", "")
-    )
+
+    def run(argv, **kwargs):
+        launched["runs"].append(argv)
+        if argv[:3] == ["avdmanager", "create", "avd"]:
+            create_avd(tmp_path / "avds", argv[argv.index("--name") + 1])
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(android.subprocess, "run", run)
     monkeypatch.setattr(android.subprocess, "Popen", popen)
     monkeypatch.setattr(android.AndroidEmulatorRuntime, "is_ready", ready)
     return launched
@@ -350,24 +366,148 @@ async def test_start_fails_without_a_token(host, running_dir):
         await runtime._wait_for_endpoint({}, 0, timeout=0)
 
 
-async def test_a_reused_avd_is_wiped(host, tmp_path):
-    (tmp_path / "avds" / "box.avd").mkdir(parents=True)
-    await android.AndroidEmulatorRuntime(adb_port=5555).start(Image.android(), "box")
+async def start_box(name="box"):
+    return await android.AndroidEmulatorRuntime(adb_port=5555).start(Image.android(), name)
+
+
+async def test_an_avd_of_an_earlier_sandbox_is_wiped(host):
+    await start_box()
+    assert "-wipe-data" not in host["argv"]
+    await start_box()
     assert "-wipe-data" in host["argv"]
+    assert len([a for a in host["runs"] if a[0] == "avdmanager"]) == 1
+
+
+def _no_record(home):
+    create_avd(home, "box")
+
+
+def _record_of_another_name(home):
+    record = {"name": "other", "home": home_tag()}
+    (create_avd(home, "box") / android.OWNER_FILE).write_text(json.dumps(record))
+
+
+def _record_of_another_home(home):
+    record = {"name": "box", "home": "0" * 12}
+    (create_avd(home, "box") / android.OWNER_FILE).write_text(json.dumps(record))
+
+
+def _ini_names_another_directory(home):
+    record = {"name": "box", "home": home_tag()}
+    (create_avd(home, "box") / android.OWNER_FILE).write_text(json.dumps(record))
+    (home / "box.ini").write_text(f"path={create_avd(home, 'users')}\n")
+
+
+def _directory_is_a_link(home):
+    record = {"name": "box", "home": home_tag()}
+    target = create_avd(home, "users")
+    (target / android.OWNER_FILE).write_text(json.dumps(record))
+    (home / "box.avd").symlink_to(target)
+    (home / "box.ini").write_text(f"path={target}\n")
+
+
+def _only_the_ini(home):
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "box.ini").write_text("path=/elsewhere/box.avd\n")
+
+
+@pytest.mark.parametrize(
+    "existing",
+    [
+        _no_record,
+        _record_of_another_name,
+        _record_of_another_home,
+        _ini_names_another_directory,
+        _directory_is_a_link,
+        _only_the_ini,
+    ],
+)
+async def test_an_avd_cua_does_not_own_is_never_touched(host, tmp_path, existing):
+    home = tmp_path / "avds"
+    existing(home)
+    before = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+    with pytest.raises(RuntimeError, match="already exists.*another name"):
+        await start_box()
+    assert host["argv"] is None and host["runs"] == []
+    assert {p: p.read_bytes() for p in home.rglob("*") if p.is_file()} == before
+
+
+async def test_a_saved_sandbox_keeps_its_avd(host):
+    await start_box()
+    sandbox_state.save(
+        "box", runtime_type="androidemulator", image={}, host="localhost", api_port=5555
+    )
+    host["argv"] = None
+    with pytest.raises(RuntimeError, match="delete it first with Sandbox.delete"):
+        await start_box()
+    # Even when its record cannot be read.
+    sandbox_state._state_path("box").write_text("{")
+    with pytest.raises(RuntimeError, match="delete it first with Sandbox.delete"):
+        await start_box()
+    assert host["argv"] is None
+    sandbox_state.delete("box")
+    await start_box()
+    assert "-wipe-data" in host["argv"]
+
+
+async def test_a_running_avd_is_not_wiped(host, tmp_path, running_dir, monkeypatch):
+    await start_box()
+    entry = running_dir / f"pid_{os.getpid()}.ini"
+    entry.write_text(f"port.serial=5554\navd.dir={tmp_path / 'avds' / 'box.avd'}\n")
+    host["argv"] = None
+    monkeypatch.setattr(android, "_port_open", lambda host, port: port == 5554)
+    with pytest.raises(RuntimeError, match="is running"):
+        await start_box()
+    assert host["argv"] is None
+
+
+async def test_creation_never_forces(host):
+    await start_box()
+    [create] = [a for a in host["runs"] if a[0] == "avdmanager"]
+    assert "--force" not in create
+
+
+@pytest.mark.parametrize("name", ["../box", "/tmp/box", "a/b", "..", "-wipe-data", "a\\b", ""])
+async def test_unsafe_avd_names_are_refused(host, tmp_path, name):
+    with pytest.raises(ValueError, match="Invalid sandbox name"):
+        await start_box(name)
+    with pytest.raises(ValueError, match="Invalid sandbox name"):
+        await android.AndroidEmulatorRuntime().stop(name)
+    assert host["runs"] == [] and not (tmp_path / "avds").exists()
 
 
 # -- runtime stop ------------------------------------------------------------
 
 
 @pytest.fixture
-def console(monkeypatch):
+def console(monkeypatch, tmp_path, running_dir):
     """One emulator console: which AVD it runs, and whether kill works."""
-    state = {"avd": "box", "open": True, "kill_works": True, "calls": []}
+    avd_home = tmp_path / "avds"
+    monkeypatch.setattr(android, "_AVD_HOME", avd_home)
+    create_avd(avd_home, "box")
+    android._claim_avd("box")
+    entry = running_dir / f"pid_{os.getpid()}.ini"
+    entry.write_text(f"port.serial=5560\navd.dir={avd_home / 'box.avd'}\n")
+    state = {
+        "avd": "box",
+        "avd_path": None,
+        "open": True,
+        "kill_works": True,
+        "calls": [],
+        "entry": entry,
+        "on_avd_path": None,
+    }
 
     def run(argv, **kwargs):
         state["calls"].append(argv)
         if argv[-2:] == ["avd", "name"]:
             return subprocess.CompletedProcess(argv, 0, f"{state['avd']}\nOK\n", "")
+        if argv[-2:] == ["avd", "path"]:
+            if state["on_avd_path"] is not None:
+                return state["on_avd_path"](argv)
+            if state["avd_path"] is None:
+                return subprocess.CompletedProcess(argv, 1, "KO: unknown command\n", "")
+            return subprocess.CompletedProcess(argv, 0, f"{state['avd_path']}\nOK\n", "")
         assert argv[-2:] == ["emu", "kill"]
         if state["kill_works"]:
             state["open"] = False
@@ -397,6 +537,59 @@ async def test_stop_leaves_another_emulator_alone(console):
     console["avd"] = "someone-else"
     await android.AndroidEmulatorRuntime().stop("box")
     assert console["open"] and len(console["calls"]) == 1
+
+
+async def test_stop_leaves_the_users_avd_of_the_same_name_alone(console, running_dir, tmp_path):
+    entry = running_dir / f"pid_{os.getpid()}.ini"
+    entry.write_text(f"port.serial=5560\navd.dir={tmp_path / 'users' / 'box.avd'}\n")
+    await android.AndroidEmulatorRuntime().stop("box")
+    assert console["open"] and len(console["calls"]) == 1
+
+    entry.write_text(f"port.serial=5560\navd.dir={android._AVD_HOME / 'box.avd'}\n")
+    await android.AndroidEmulatorRuntime().stop("box")
+    assert not console["open"]
+
+
+async def test_stop_refuses_when_avd_directory_is_unknown(console):
+    console["entry"].unlink()
+    with pytest.raises(RuntimeError, match="Refusing to stop.*AVD directory"):
+        await android.AndroidEmulatorRuntime().stop("box")
+    assert console["open"]
+    assert ["adb", "-s", "emulator-5560", "emu", "avd", "path"] in console["calls"]
+    assert not any(call[-2:] == ["emu", "kill"] for call in console["calls"])
+
+
+async def test_stop_refuses_unowned_avd(console):
+    (android._AVD_HOME / "box.avd" / android.OWNER_FILE).unlink()
+    with pytest.raises(RuntimeError, match="Refusing to stop.*no record"):
+        await android.AndroidEmulatorRuntime().stop("box")
+    assert console["open"]
+    assert not any(call[-2:] == ["emu", "kill"] for call in console["calls"])
+
+
+async def test_stop_verifies_avd_path_via_adb_when_discovery_missing(console, tmp_path):
+    console["entry"].unlink()
+    console["avd_path"] = str(tmp_path / "users" / "box.avd")
+    await android.AndroidEmulatorRuntime().stop("box")
+    assert console["open"]
+    assert not any(call[-2:] == ["emu", "kill"] for call in console["calls"])
+
+    console["avd_path"] = str(android._AVD_HOME / "box.avd")
+    await android.AndroidEmulatorRuntime().stop("box")
+    assert not console["open"]
+    assert console["calls"][-1] == ["adb", "-s", "emulator-5560", "emu", "kill"]
+
+
+async def test_stop_returns_if_emulator_exits_while_verifying_path(console):
+    console["entry"].unlink()
+
+    def vanish(argv):
+        console["open"] = False
+        return subprocess.CompletedProcess(argv, 1, "KO\n", "")
+
+    console["on_avd_path"] = vanish
+    await android.AndroidEmulatorRuntime().stop("box")
+    assert not any(call[-2:] == ["emu", "kill"] for call in console["calls"])
 
 
 async def test_stop_reports_failures(console):

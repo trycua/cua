@@ -49,7 +49,9 @@ export function parseBlocks(src: string): Block[] {
   return out;
 }
 
-const INLINE = /(\*\*[^*\n]+\*\*)|(`[^`\n]+`)|(\[[^\]\n]+\]\(https:\/\/[^)\s]+\))|(@[a-z0-9._-]+)/gi;
+// A label holds no "[": from each one the search would otherwise run on to the end of the message, and one long message
+// of them would freeze the thread for everyone in the Space.
+const INLINE = /(\*\*[^*\n]+\*\*)|(`[^`\n]+`)|(\[[^[\]\n]+\]\(https:\/\/[^)\s]+\))|(@[a-z0-9._-]+)/gi;
 
 export function parseInline(s: string): Inline[] {
   const out: Inline[] = [];

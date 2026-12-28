@@ -54,6 +54,11 @@ type Listener = (signedIn: boolean) => void;
 class SessionManager {
   private tokens: Tokens | null = null;
   private loaded = false;
+  private loading: Promise<boolean> | null = null;
+  /** Counts sign-ins and sign-outs: an answer that belongs to an earlier one is never taken. */
+  private turn = 0;
+  /** Keychain writes go one at a time, in the order they were asked for, so the last one asked for is what stays. */
+  private writing: Promise<void> = Promise.resolve();
   private listeners = new Set<Listener>();
   private refreshing: Promise<Tokens> | null = null;
 
@@ -65,11 +70,25 @@ class SessionManager {
     for (const l of this.listeners) l(this.tokens !== null);
   }
 
+  /**
+   * Whether this phone is signed in. Everyone who asks while the Keychain is being read waits for the same read. A
+   * Keychain that cannot be read yet (the phone was not unlocked since it started) rejects: that is not "signed out",
+   * and the next call reads again.
+   */
   async load(): Promise<boolean> {
+    if (this.loaded) return this.tokens !== null;
+    this.loading ??= this.read().finally(() => {
+      this.loading = null;
+    });
+    return this.loading;
+  }
+
+  private async read(): Promise<boolean> {
+    const raw = await SecureStore.getItemAsync(KEY);
+    // A sign-in that finished meanwhile is newer than what was read.
     if (!this.loaded) {
       this.loaded = true;
       try {
-        const raw = await SecureStore.getItemAsync(KEY);
         this.tokens = raw ? (JSON.parse(raw) as Tokens) : null;
       } catch {
         this.tokens = null;
@@ -80,13 +99,24 @@ class SessionManager {
 
   private async save(t: Tokens | null) {
     this.tokens = t;
-    try {
-      if (t) await SecureStore.setItemAsync(KEY, JSON.stringify(t), { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY });
-      else await SecureStore.deleteItemAsync(KEY);
-    } catch {
-      /* the session still works for this launch */
-    }
+    this.loaded = true;
+    this.writing = this.writing.then(async () => {
+      try {
+        if (t) await SecureStore.setItemAsync(KEY, JSON.stringify(t), { keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY });
+        else await SecureStore.deleteItemAsync(KEY);
+      } catch {
+        /* the session still works for this launch */
+      }
+    });
+    await this.writing;
     this.emit();
+  }
+
+  /** Another account (or none) from here on: what the earlier session still has in flight is not taken. */
+  private async change(t: Tokens | null) {
+    this.turn++;
+    this.refreshing = null;
+    await this.save(t);
   }
 
   /** Local harness only: a token from the harness's endpoint for the configured account. */
@@ -95,7 +125,7 @@ class SessionManager {
       const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ sub: config.devAccount }) });
       if (!r.ok) throw new Error(`the harness answered ${r.status}`);
       const t = (await r.json()) as { access_token: string; refresh_token?: string; expires_in?: number };
-      await this.save({ accessToken: t.access_token, refreshToken: t.refresh_token ?? null, expiresAt: now() + (t.expires_in ?? 3600) });
+      await this.change({ accessToken: t.access_token, refreshToken: t.refresh_token ?? null, expiresAt: now() + (t.expires_in ?? 3600) });
     } catch (e) {
       throw new SignInError(signInFailure(String(e instanceof Error ? e.message : e), "offline")?.message ?? "Could not reach the local harness.");
     }
@@ -131,7 +161,7 @@ class SessionManager {
         { clientId: config.clientId, code: result.params.code!, redirectUri, extraParams: { code_verifier: request.codeVerifier ?? "" } },
         discovery,
       );
-      await this.save({ accessToken: t.accessToken, refreshToken: t.refreshToken ?? null, expiresAt: t.expiresIn ? now() + t.expiresIn : now() + 300 });
+      await this.change({ accessToken: t.accessToken, refreshToken: t.refreshToken ?? null, expiresAt: t.expiresIn ? now() + t.expiresIn : now() + 300 });
     } catch (e) {
       throw new SignInError(signInFailure(String(e instanceof Error ? e.message : e))?.message ?? "Sign-in did not finish.");
     }
@@ -141,8 +171,12 @@ class SessionManager {
     // The sign-in provider is told the refresh token is dead, so a copy of it that outlives the phone's keychain is useless.
     // Best effort and short: signing out never waits on the network.
     const refresh = this.tokens?.refreshToken ?? null;
-    await this.save(null);
-    if (!refresh || config.devTokenUrl) return;
+    await this.change(null);
+    if (refresh) await this.revoke(refresh);
+  }
+
+  private async revoke(refresh: string): Promise<void> {
+    if (config.devTokenUrl) return;
     try {
       const discovery = await Promise.race([
         AuthSession.fetchDiscoveryAsync(config.issuer),
@@ -161,21 +195,46 @@ class SessionManager {
     if (!t) throw new SignInError("Not signed in.");
     if (t.expiresAt - SKEW_S > now()) return t.accessToken;
     if (!t.refreshToken) {
-      await this.save(null);
+      await this.change(null);
       throw new SignInError("Your session ended. Sign in again.");
     }
-    this.refreshing ??= (async () => {
-      try {
-        const discovery = await AuthSession.fetchDiscoveryAsync(config.issuer);
-        const r = await AuthSession.refreshAsync({ clientId: config.clientId, refreshToken: t.refreshToken! }, discovery);
-        const next = { accessToken: r.accessToken, refreshToken: r.refreshToken ?? t.refreshToken, expiresAt: r.expiresIn ? now() + r.expiresIn : now() + 300 };
-        await this.save(next);
-        return next;
-      } finally {
-        this.refreshing = null;
-      }
-    })();
+    if (!this.refreshing) {
+      const mine = this.refresh(t.refreshToken).finally(() => {
+        if (this.refreshing === mine) this.refreshing = null;
+      });
+      this.refreshing = mine;
+    }
     return (await this.refreshing).accessToken;
+  }
+
+  private async refresh(refreshToken: string): Promise<Tokens> {
+    const turn = this.turn;
+    let r: AuthSession.TokenResponse;
+    try {
+      const discovery = await AuthSession.fetchDiscoveryAsync(config.issuer);
+      r = await AuthSession.refreshAsync({ clientId: config.clientId, refreshToken }, discovery);
+    } catch (e) {
+      // The provider no longer takes the refresh token (expired, or revoked elsewhere): asking again cannot help.
+      if ((e as { code?: unknown } | null)?.code === "invalid_grant" && turn === this.turn) {
+        await this.change(null);
+        throw new SignInError("Your session ended. Sign in again.");
+      }
+      throw e;
+    }
+    if (turn !== this.turn) {
+      // Signed out (or in again) while the provider answered: these tokens are nobody's here, and must not live on.
+      if (r.refreshToken) void this.revoke(r.refreshToken);
+      throw new SignInError("Not signed in.");
+    }
+    const next = { accessToken: r.accessToken, refreshToken: r.refreshToken ?? refreshToken, expiresAt: r.expiresIn ? now() + r.expiresIn : now() + 300 };
+    await this.save(next);
+    return next;
+  }
+
+  /** The signed-in account's id (`sub`), known offline too: an expired access token still says whose it is. */
+  subject(): string | null {
+    const sub = this.tokens ? claimsOf(this.tokens.accessToken).sub : null;
+    return typeof sub === "string" && sub ? sub : null;
   }
 
   account(): { email: string | null; name: string | null } | null {

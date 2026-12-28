@@ -46,7 +46,7 @@ export async function setUpNotifications(): Promise<void> {
   const decline = buttons.find((b) => b.id === "decline")?.label ?? "Decline";
   const actions = [
     { identifier: ACTION_ALLOW, buttonTitle: allow, options: { opensAppToForeground: false, isAuthenticationRequired: true } },
-    { identifier: ACTION_DENY, buttonTitle: decline, options: { opensAppToForeground: false, isDestructive: true } },
+    { identifier: ACTION_DENY, buttonTitle: decline, options: { opensAppToForeground: false, isDestructive: true, isAuthenticationRequired: true } },
   ];
   await Notifications.setNotificationCategoryAsync(CATEGORY, actions).catch(() => {});
   await Notifications.setNotificationCategoryAsync(PUSH_CATEGORY, actions).catch(() => {});

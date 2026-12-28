@@ -16,6 +16,7 @@ import { Icon } from "../../ui/Icon";
 import { showMenu } from "../../ui/menu";
 import { now as clockNow } from "../../ui/clock";
 import { Text } from "../../ui/Text";
+import { PendingRow } from "../thread/bubbles";
 import { ComputersSection, MachineChips, StoriesBar } from "./parts";
 import { ConversationRow, SwipeRow } from "./rows";
 import { ShareSheet } from "./ShareSheet";
@@ -197,6 +198,12 @@ export function HomeScreen({ onOpen, onSettings, onNewTask }: HomeProps) {
           {waiting.banner}
         </Text>
       ) : null}
+      {/* A task has no thread to show in until it starts, so one that waits or failed is answered for here. */}
+      {waiting?.rows
+        .filter((r) => r.kind === "task")
+        .map((r) => (
+          <PendingRow key={r.id} row={r} onRetry={() => outbox?.retry(r.id)} onDiscard={() => outbox?.discard(r.id)} />
+        ))}
       {reachingLine && status !== "loading" ? (
         <Text variant="footnote" color="muted" style={{ paddingHorizontal: 16, paddingBottom: 6 }} accessibilityLiveRegion="polite">
           {reachingLine}

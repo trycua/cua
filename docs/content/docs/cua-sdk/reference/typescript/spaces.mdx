@@ -2460,7 +2460,7 @@ Where a thread's agent runs. There is no default; choosing is the point.
 
 | Name | Type | Description |
 | ------ | ------ | ------ |
-| `deleteOnClose?` | `boolean` | Delete the Space when the thread closes. Default true. |
+| `deleteOnClose?` | `boolean` | Delete the Space when the thread closes. Default true. A thread that fails to start always deletes the Space it created. |
 | `image?` | `string` | Image of the Space this thread creates (default: the canonical Linux image). |
 | `kind?` | `string` | `auto` (default), `container` or `vm`. |
 | `on?` | `string` | Where: `local` or `cloud` (default: the user's default location). |
@@ -3219,7 +3219,9 @@ The one-line description of a schedule: `Every day at 8:00 AM`.
 function startThread(spaces, options): Promise<Thread>;
 ```
 
-Starts an agent thread. `placement` is required and has no default.
+Starts an agent thread. `placement` is required and has no default. If the
+start fails, a Space created for the thread is deleted before this rejects;
+a shared Space is left alone.
 
 #### Parameters
 

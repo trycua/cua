@@ -13,7 +13,7 @@
 // Types only: this module loads without the native library (unit tests,
 // and it never needs more than the handles it is given).
 import type { SpaceCreateOptions, SpaceLike, SpacesLike } from "../native/index.js"
-import { SpacesError, wrapErrors } from "./errors.js"
+import { SpacesError, type SpacesErrorOptions, toSpacesError, wrapErrors } from "./errors.js"
 import { type AgentStatus, type StateEvent, type ThreadEvent, type ThreadStatus, TranscriptAdapter } from "./events.js"
 
 /** Agent CLIs the Spaces runtime can start (the contract's `AGENT_IDS`). */
@@ -63,7 +63,10 @@ export type ThreadPlacement =
       kind?: string
       /** `auto` (default) or an engine the location offers for the kind. */
       runtime?: string
-      /** Delete the Space when the thread closes. Default true. */
+      /**
+       * Delete the Space when the thread closes. Default true. A thread that
+       * fails to start always deletes the Space it created.
+       */
       deleteOnClose?: boolean
     }
   | {
@@ -183,7 +186,34 @@ export interface StartThreadOptions {
   show?: boolean
 }
 
-/** Starts an agent thread. `placement` is required and has no default. */
+/**
+ * Deletes the Space a failed start created and returns the error to throw:
+ * the start failure itself, or, when the delete fails too, one that names the
+ * leftover Space and carries both failures in its `cause` (an AggregateError).
+ */
+async function discardSpace(spaces: SpacesLike, spaceId: string, startError: unknown): Promise<SpacesError> {
+  const failure = toSpacesError(startError)
+  try {
+    await spaces.delete_(spaceId)
+    return failure
+  } catch (error) {
+    const cleanup = toSpacesError(error)
+    const message =
+      `${failure.message}; the Space created for this thread (${spaceId}) could not be deleted ` +
+      `and may still be running: ${cleanup.message}`
+    const options: SpacesErrorOptions = { cause: new AggregateError([failure, cleanup], message) }
+    if (failure.status !== undefined) options.status = failure.status
+    if (failure.target !== undefined) options.target = failure.target
+    if (failure.detail !== undefined) options.detail = failure.detail
+    return new SpacesError(failure.code, message, options)
+  }
+}
+
+/**
+ * Starts an agent thread. `placement` is required and has no default. If the
+ * start fails, a Space created for the thread is deleted before this rejects;
+ * a shared Space is left alone.
+ */
 export async function startThread(spaces: SpacesLike, options: StartThreadOptions): Promise<Thread> {
   const placement = validatePlacement(options.placement)
   if (!options.prompt) throw SpacesError.usage("startThread requires a prompt")
@@ -191,36 +221,40 @@ export async function startThread(spaces: SpacesLike, options: StartThreadOption
     throw SpacesError.usage(`unknown agent ${JSON.stringify(options.agent)}; known: ${AGENT_IDS.join(", ")}`)
   }
   return wrapErrors(async () => {
-    let space: SpaceLike
-    let deleteOnClose = false
-    if (placement.type === "dedicated") {
-      const options = {
-        image: placement.image,
-        on: placement.on,
-        kind: placement.kind,
-        runtime: placement.runtime,
-        name: undefined,
-        wait: true,
-        reuse: false,
-      } as unknown as SpaceCreateOptions
-      const created = await spaces.create(options)
-      if (!created.space) throw SpacesError.protocol("the Space did not become ready")
-      space = await spaces.space(created.space.id)
-      deleteOnClose = placement.deleteOnClose !== false
-    } else {
-      space = typeof placement.space === "string" ? await spaces.space(placement.space) : placement.space
+    const start = async (space: SpaceLike): Promise<Thread> => {
+      const started = await space.agentStart(options.agent, options.prompt, options.show ?? false, undefined)
+      return new Thread({
+        runId: started.runId,
+        agent: options.agent,
+        space,
+        spaces,
+        isolation: placement.type === "dedicated" ? "space" : "none",
+        deleteOnClose: placement.type === "dedicated" && placement.deleteOnClose !== false,
+        label: options.label,
+        notes: started.notes,
+      })
     }
-    const started = await space.agentStart(options.agent, options.prompt, options.show ?? false, undefined)
-    return new Thread({
-      runId: started.runId,
-      agent: options.agent,
-      space,
-      spaces,
-      isolation: placement.type === "dedicated" ? "space" : "none",
-      deleteOnClose,
-      label: options.label,
-      notes: started.notes,
-    })
+    if (placement.type === "shared") {
+      return start(typeof placement.space === "string" ? await spaces.space(placement.space) : placement.space)
+    }
+    const created = await spaces.create({
+      image: placement.image,
+      on: placement.on,
+      kind: placement.kind,
+      runtime: placement.runtime,
+      name: undefined,
+      wait: true,
+      reuse: false,
+    } as unknown as SpaceCreateOptions)
+    const spaceId = created.space?.id ?? created.pendingId
+    if (!spaceId) throw SpacesError.protocol("the Space did not become ready")
+    // Until the Thread is returned, nobody else can delete this Space.
+    try {
+      if (!created.space) throw SpacesError.protocol("the Space did not become ready")
+      return await start(await spaces.space(spaceId))
+    } catch (error) {
+      throw await discardSpace(spaces, spaceId, error)
+    }
   })
 }
 

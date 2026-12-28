@@ -40,8 +40,10 @@ fn fake(app: &str, site: Option<&str>, name: &str) -> (ItemMeta, ItemPayload) {
         Some(s) => record::cookie_record(&CookieRecord {
             creation_utc: None,
             expires_utc: 0,
+            has_cross_site_ancestor: None,
             host_key: format!(".{s}"),
             http_only: true,
+            last_access_utc: None,
             last_update_utc: None,
             name: name.into(),
             partition_key: None,
@@ -51,6 +53,7 @@ fn fake(app: &str, site: Option<&str>, name: &str) -> (ItemMeta, ItemPayload) {
             secure: true,
             source_port: None,
             source_scheme: None,
+            source_type: None,
             // "FIXTURE-NOT-A-SECRET"
             value: b"FIXTURE-NOT-A-SECRET".to_vec(),
         })
@@ -193,6 +196,7 @@ async fn main() -> Result<(), String> {
                             token: Some(token),
                             items,
                             target: arg(4).unwrap_or_else(|_| "another-space".into()),
+                            ..Default::default()
                         })
                         .await;
                     println!("{out:?}");

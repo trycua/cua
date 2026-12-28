@@ -83,10 +83,18 @@ describe('createAgentResponse', () => {
 
   it('gives up after three retries', async () => {
     fetchMock.mockImplementation(async () => status(503));
-    const result = expect(run()).rejects.toBeInstanceOf(AgentRequestRejectedError);
+    const onRetry = vi.fn();
+    const result = expect(run(URL_OK, undefined, onRetry)).rejects.toBeInstanceOf(
+      AgentRequestRejectedError
+    );
     await vi.advanceTimersByTimeAsync(7000);
     await result;
     expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(onRetry.mock.calls).toEqual([
+      [1, 3],
+      [2, 3],
+      [3, 3],
+    ]);
   });
 
   it('stops waiting to retry when aborted', async () => {

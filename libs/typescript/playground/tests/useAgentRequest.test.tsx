@@ -6,7 +6,7 @@ import { ChatProvider } from '../src/context/ChatProvider';
 import { PlaygroundProvider } from '../src/context/PlaygroundProvider';
 import { useAgentRequest } from '../src/hooks/useAgentRequest';
 import { useChat, useChatDispatch, usePlayground } from '../src/hooks/usePlayground';
-import type { AgentMessage, Chat } from '../src/types';
+import type { AgentMessage, Chat, Computer } from '../src/types';
 
 const computer = (id: string, agentUrl = `https://${id}.example.com`): ComputerInfo => ({
   id,
@@ -66,11 +66,14 @@ const getConfig = vi.fn(async (c: ComputerInfo) => ({
 }));
 let root: Root;
 
-async function mount(computers: ComputerInfo[], { activate = true } = {}) {
-  const chats = [chat('A', 'one'), chat('B', 'two')];
+async function mount(
+  computers: ComputerInfo[],
+  { activate = true, chats }: { activate?: boolean; chats?: Chat[] } = {}
+) {
+  const initialChats = chats ?? [chat('A', 'one'), chat('B', 'two')];
   const adapters = {
     persistence: {
-      loadChats: async () => chats,
+      loadChats: async () => initialChats,
       saveChat: async (c: Chat) => c,
       saveMessages: async () => {},
     },
@@ -167,6 +170,72 @@ describe('destination and credentials', () => {
     expect(probe.chat.chatError?.message).toMatch(/must use https/);
     expect(probe.chat.chatError?.message).not.toMatch(/may already/);
   });
+
+  it('resolves cloud VMs keyed by vmId instead of falling back to an empty agentUrl', async () => {
+    const vm: Computer = {
+      id: 'db-row-1',
+      vmId: 'vm-42',
+      name: 'Cloud VM',
+      status: 'running',
+      vncUrl: 'https://vnc.example.com',
+    };
+    const vmChat: Chat = { ...chat('A', 'db-row-1'), computer: vm };
+    await mount([computer('vm-42', 'https://vm-42.example.com')], { chats: [vmChat] });
+    fetchMock.mockResolvedValueOnce(ok(reply('done')));
+
+    await send('go');
+    expect(sent()[0]).toMatchObject({
+      url: 'https://vm-42.example.com/responses',
+      apiKey: 'key-for-vm-42',
+    });
+  });
+
+  it('matches cloud VMs carrying vmId on ComputerInfo and avoids colliding with custom computers', async () => {
+    const vm: Computer = {
+      id: 'db-row-1',
+      vmId: 'vm-42',
+      name: 'Cloud VM',
+      status: 'running',
+      vncUrl: 'https://vnc.example.com',
+    };
+    const vmChat: Chat = { ...chat('A', 'db-row-1'), computer: vm };
+    const cloudInfo = {
+      ...computer('db-row-99', 'https://vm-42.example.com'),
+      vmId: 'vm-42',
+    } as ComputerInfo;
+    const collidingCustom: ComputerInfo = {
+      ...computer('db-row-1', 'https://wrong.example.com'),
+      isCustom: true,
+    };
+    await mount([collidingCustom, cloudInfo], { chats: [vmChat] });
+    fetchMock.mockResolvedValueOnce(ok(reply('done')));
+
+    await send('go');
+    expect(sent()[0]).toMatchObject({
+      url: 'https://vm-42.example.com/responses',
+      apiKey: 'key-for-db-row-99',
+    });
+  });
+
+  it('does not match a custom computer when a cloud VM lookup misses by vmId', async () => {
+    const vm: Computer = {
+      id: 'db-row-1',
+      vmId: 'vm-42',
+      name: 'Cloud VM',
+      status: 'running',
+      vncUrl: 'https://vnc.example.com',
+    };
+    const vmChat: Chat = { ...chat('A', 'db-row-1'), computer: vm };
+    const collidingCustom: ComputerInfo = {
+      ...computer('db-row-1', 'https://wrong.example.com'),
+      isCustom: true,
+    };
+    await mount([collidingCustom], { chats: [vmChat] });
+
+    await send('go');
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(probe.chat.chatError?.message).toMatch(/no agent endpoint/);
+  });
 });
 
 describe('repeating a step', () => {
@@ -219,5 +288,75 @@ describe('repeating a step', () => {
     await send('again');
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(probe.chat.currentInput).toBe('again');
+  });
+
+  it('clears the unresolved step on manual stop and preserves a newer run when the stopped fetch settles late', async () => {
+    await mount([computer('one')]);
+    let rejectFirst!: (err: unknown) => void;
+    let rejectSecond!: (err: unknown) => void;
+    fetchMock
+      .mockReturnValueOnce(new Promise((_resolve, reject) => (rejectFirst = reject)))
+      .mockReturnValueOnce(new Promise((_resolve, reject) => (rejectSecond = reject)))
+      .mockResolvedValueOnce(ok(reply('done')));
+
+    await send('first');
+    await act(async () => probe.agent.handleStopResponse());
+
+    // Start a second run before the stopped fetch settles.
+    await send('second');
+    const [firstSent, secondSent] = sent();
+    expect(secondSent.idempotencyKey).not.toBe(firstSent.idempotencyKey);
+
+    // Late rejection from the first (manually stopped) run must not wipe the second run's step.
+    await act(async () => rejectFirst(new DOMException('aborted', 'AbortError')));
+    expect(probe.chat.chatError).toBeNull();
+
+    // When the second run fails with an unknown outcome, its step stays unresolved and keeps its key.
+    await act(async () => rejectSecond(new TypeError('Failed to fetch')));
+    expect(probe.chat.chatError?.message).toMatch(/may already have carried out this step/);
+
+    await act(async () => probe.agent.handleRetry());
+    expect(sent()[2].idempotencyKey).toBe(secondSent.idempotencyKey);
+  });
+
+  it('assigns a fresh idempotency key when retrying immediately after a manual stop', async () => {
+    await mount([computer('one')]);
+    let rejectFirst!: (err: unknown) => void;
+    fetchMock
+      .mockReturnValueOnce(new Promise((_resolve, reject) => (rejectFirst = reject)))
+      .mockResolvedValueOnce(ok(reply('done')));
+
+    await send('first');
+    await act(async () => probe.agent.handleStopResponse());
+    await act(async () => probe.agent.handleRetry());
+    await act(async () => rejectFirst(new DOMException('aborted', 'AbortError')));
+
+    const keys = sent().map((s) => s.idempotencyKey);
+    expect(keys).toHaveLength(2);
+    expect(keys[1]).not.toBe(keys[0]);
+    expect(probe.chat.chatError).toBeNull();
+  });
+
+  it('skips showing a stale timeout error once a newer run is active', async () => {
+    await mount([computer('one')]);
+    let rejectFirst!: (err: unknown) => void;
+    let resolveSecond!: (res: Response) => void;
+    fetchMock
+      .mockReturnValueOnce(new Promise((_resolve, reject) => (rejectFirst = reject)))
+      .mockReturnValueOnce(new Promise((resolve) => (resolveSecond = resolve)));
+
+    await send('first');
+    await act(async () => probe.agent.handleTimeout());
+
+    // Start a newer run before the timed-out fetch settles.
+    await act(async () => {
+      void probe.agent.handleRetry();
+    });
+
+    await act(async () => rejectFirst(new DOMException('aborted', 'AbortError')));
+    expect(probe.chat.chatError).toBeNull();
+
+    await act(async () => resolveSecond(ok(reply('done'))));
+    expect(probe.chat.chatError).toBeNull();
   });
 });

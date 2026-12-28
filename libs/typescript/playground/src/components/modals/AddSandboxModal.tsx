@@ -130,6 +130,7 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
     try {
       const response = await fetch(`${baseUrl}/health`, {
         signal: AbortSignal.timeout(5000),
+        redirect: 'error',
       });
       if (response.ok) {
         setTestStatus('success');

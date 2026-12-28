@@ -157,6 +157,7 @@ class LocalComputerAdapter implements ComputerAdapter {
       const response = await fetch(`${requireSecureAgentUrl(computer.agentUrl)}/health`, {
         method: 'GET',
         signal: AbortSignal.timeout(5000),
+        redirect: 'error',
       });
       return response.ok;
     } catch {

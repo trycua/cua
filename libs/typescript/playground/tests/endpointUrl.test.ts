@@ -45,6 +45,27 @@ describe('requireSecureAgentUrl', () => {
     expect(() => requireSecureAgentUrl(url)).toThrow(/Invalid agent URL/);
     expect(parseHttpUrl(url)).toBeNull();
   });
+
+  it.each([
+    'https://user@agent.example.com',
+    'https://:pass@agent.example.com',
+    'https://user:pass@agent.example.com',
+    'http://user:pass@localhost:8080',
+  ])('rejects embedded credentials in %s', (url) => {
+    expect(() => requireSecureAgentUrl(url)).toThrow(/username and password/i);
+  });
+
+  it.each([
+    'https://agent.example.com?token=1',
+    'https://agent.example.com/v1?a=b',
+    'https://agent.example.com?',
+    'http://localhost:8080?foo=bar',
+    'https://agent.example.com#frag',
+    'https://agent.example.com#',
+    'http://localhost:8080#section',
+  ])('rejects query strings or fragments in %s', (url) => {
+    expect(() => requireSecureAgentUrl(url)).toThrow(/query string and fragment/i);
+  });
 });
 
 describe('preset URLs', () => {
@@ -108,5 +129,19 @@ describe('local adapter', () => {
     );
     await expect(adapters.computer.checkHealth!('c')).resolves.toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('disallows redirects during health checks', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(new Response(null, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    localStorage.setItem(
+      'playground-custom-computers',
+      JSON.stringify([computer('https://remote.example.com')])
+    );
+    await expect(adapters.computer.checkHealth!('c')).resolves.toBe(true);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://remote.example.com/health',
+      expect.objectContaining({ method: 'GET', redirect: 'error' })
+    );
   });
 });

@@ -6,7 +6,7 @@ import { usePlayground, useChat, useChatDispatch } from './usePlayground';
 import { classifyTrajectoryError, usePlaygroundTelemetry } from '../telemetry';
 import type { ComputerInfo } from '../adapters/types';
 import type { AgentMessage, ChatAction, Computer, Model, UserMessage } from '../types';
-import { isVM, isCustomComputer } from '../types';
+import { getComputerId, isVM, isCustomComputer } from '../types';
 import {
   AgentRequestRejectedError,
   createAgentResponse,
@@ -21,6 +21,7 @@ type Messages = (UserMessage | AgentMessage)[];
  * chats or computers while it runs cannot redirect it or change which credentials it uses.
  */
 interface AgentRun {
+  id: number;
   chatId: string;
   model: Model;
   computer: ComputerInfo;
@@ -41,15 +42,27 @@ interface UnresolvedStep {
 const OUTCOME_UNKNOWN_NOTE =
   'The agent may already have carried out this step. Check the screen before you try again.';
 
+function matchesComputerId(info: ComputerInfo, id: string): boolean {
+  if (info.id === id) return true;
+  const vmId = 'vmId' in info ? (info as { vmId?: string | number }).vmId : undefined;
+  return vmId !== undefined && vmId !== null && vmId.toString() === id;
+}
+
 /**
  * The record a chat's requests use for both their destination and their credentials.
+ * Matches via getComputerId (vmId for cloud VMs, matching useSelectedComputer) first, falling back
+ * to computer.id for non-custom records keyed by database id.
  * There is no port-guessing fallback: sandboxes no longer run an in-guest agent server.
  * TODO(cua-sdk): drive the sandbox through @trycua/cua.
  */
 function resolveChatComputer(computer: Computer, computers: ComputerInfo[]): ComputerInfo {
+  const computerId = getComputerId(computer);
   return (
-    computers.find((c) => c.id === computer.id) ?? {
-      id: computer.id,
+    (computerId ? computers.find((c) => matchesComputerId(c, computerId)) : undefined) ??
+    (computerId !== computer.id && computer.id
+      ? computers.find((c) => !c.isCustom && c.id === computer.id)
+      : undefined) ?? {
+      id: computerId || computer.id,
       name: computer.name,
       vncUrl: isVM(computer) ? (computer.vncUrl ?? '') : '',
       agentUrl: isCustomComputer(computer) ? computer.url : '',
@@ -78,6 +91,8 @@ export function useAgentRequest() {
   // Active runs and unresolved steps by chat id: a ChatProvider can be reused for another chat
   // while an earlier chat's run is still going.
   const runsRef = useRef(new Map<string, AgentRun>());
+  const latestRunIdRef = useRef(new Map<string, number>());
+  const nextRunIdRef = useRef(0);
   const unresolvedStepsRef = useRef(new Map<string, UnresolvedStep>());
 
   // Keep a ref to the latest chat state to avoid stale closure issues
@@ -223,6 +238,7 @@ export function useAgentRequest() {
             apiKey: inferenceConfig.apiKey,
             signal,
             onRetry: (attempt, maxRetries) => {
+              if (runsRef.current.get(chatId) !== run) return;
               dispatchToChat(chatId, {
                 type: 'SET_RETRY_STATE',
                 payload: { attempt, maxRetries },
@@ -231,10 +247,19 @@ export function useAgentRequest() {
           }
         );
         signal.throwIfAborted();
-        unresolvedStepsRef.current.delete(chatId);
+        if (
+          runsRef.current.get(chatId) === run &&
+          unresolvedStepsRef.current.get(chatId) === step
+        ) {
+          unresolvedStepsRef.current.delete(chatId);
+        }
         return response;
       } catch (error) {
-        if (error instanceof AgentRequestRejectedError) {
+        if (
+          error instanceof AgentRequestRejectedError &&
+          runsRef.current.get(chatId) === run &&
+          unresolvedStepsRef.current.get(chatId) === step
+        ) {
           unresolvedStepsRef.current.delete(chatId);
         }
         throw error;
@@ -261,7 +286,9 @@ export function useAgentRequest() {
           if (res?.status === 'failed' && res.error) {
             trackTrajectoryFailed({ model, errorType: 'agent_error' });
             endRun(run);
-            showError(chatId, res.error);
+            if (!runsRef.current.has(chatId) && latestRunIdRef.current.get(chatId) === run.id) {
+              showError(chatId, res.error);
+            }
             return;
           }
 
@@ -286,9 +313,13 @@ export function useAgentRequest() {
         }
       } catch (error) {
         endRun(run);
+        const isSuperseded =
+          runsRef.current.has(chatId) || latestRunIdRef.current.get(chatId) !== run.id;
 
         if (run.stopReason === 'manual') {
-          unresolvedStepsRef.current.delete(chatId);
+          if (!isSuperseded && unresolvedStepsRef.current.get(chatId)?.messages === messages) {
+            unresolvedStepsRef.current.delete(chatId);
+          }
           trackTrajectoryStopped({ model });
           return;
         }
@@ -305,7 +336,9 @@ export function useAgentRequest() {
 
         // Telemetry gets a fixed classification only, never the message.
         trackTrajectoryFailed({ model, errorType: classifyTrajectoryError(error, timedOut) });
-        showError(chatId, message);
+        if (!isSuperseded) {
+          showError(chatId, message);
+        }
       }
     },
     [
@@ -338,6 +371,7 @@ export function useAgentRequest() {
     }
 
     const run: AgentRun = {
+      id: ++nextRunIdRef.current,
       chatId,
       model,
       computer: resolveChatComputer(computer, state.computers),
@@ -347,6 +381,7 @@ export function useAgentRequest() {
       stopReason: null,
     };
     runsRef.current.set(chatId, run);
+    latestRunIdRef.current.set(chatId, run.id);
     dispatchToChat(chatId, { type: 'SET_ERROR', payload: null });
     setGlobalGenerating(chatId, true);
     dispatchToChat(chatId, { type: 'SET_WAITING', payload: true });
@@ -408,6 +443,9 @@ export function useAgentRequest() {
       const run = runsRef.current.get(chatStateRef.current.id);
       if (!run) return;
       run.stopReason = reason;
+      if (reason === 'manual') {
+        unresolvedStepsRef.current.delete(run.chatId);
+      }
       run.abortController.abort();
       endRun(run);
     },

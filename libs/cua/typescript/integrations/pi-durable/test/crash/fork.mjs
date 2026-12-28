@@ -18,7 +18,7 @@ import { createRegistry, Harness, ToolResultEntry } from "@earendil-works/pi-dur
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node"
 import { CodingTools } from "@earendil-works/pi-durable/tools"
 import { durableSpaces, SpaceDoc, WorkspaceSnapshots } from "../../dist/index.js"
-import { sh } from "../../dist/spacesd.js"
+import { probe } from "../../dist/spacesd.js"
 import { DockerSpaces } from "./docker-spaces.mjs"
 
 const WORK = "/work"
@@ -68,7 +68,7 @@ const harness = await Harness.open(
 harness.resume()
 
 async function listing(name) {
-  const result = await sh(await spaces.spacesd(name), `cd ${WORK} && for f in $(ls | LC_ALL=C sort); do echo "$f=$(cat $f | tr '\\n' ' ')"; done`)
+  const result = await probe(await spaces.spacesd(name), `cd ${WORK} && for f in $(ls | LC_ALL=C sort); do echo "$f=$(cat $f | tr '\\n' ' ')"; done`)
   return result.stdout.trim()
 }
 

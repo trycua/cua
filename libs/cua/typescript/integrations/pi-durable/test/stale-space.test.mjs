@@ -11,8 +11,8 @@ import { randomUUID } from "node:crypto"
 import { after, before, test } from "node:test"
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context"
 import { SpacesExecutionEnv, StaleEpochError, advanceEpoch, getExecRecord } from "../dist/index.js"
-import { sh } from "../dist/spacesd.js"
-import { applyDiff, capture, DEFAULT_TRANSACTIONAL_LIMITS as limits, diff, reconcile, scan } from "../dist/transactional.js"
+import { probe, sh } from "../dist/spacesd.js"
+import { applyDiff, capture, DEFAULT_TRANSACTIONAL_LIMITS as limits, diff, filesOf, reconcile, scan } from "../dist/transactional.js"
 import { connectSpace, SPACE_URL } from "./space.mjs"
 
 const skip = SPACE_URL ? false : "set CUA_PI_SPACESD_URL"
@@ -24,13 +24,13 @@ before(async () => {
   if (skip) return
   spacesd = await connectSpace()
   cwd = `/tmp/pi-stale-${randomUUID()}`
-  assert.equal((await sh(spacesd, `mkdir -p ${cwd}`)).code, 0)
   epoch = (await getExecRecord(spacesd, "probe")).epoch + 1
   await advanceEpoch(spacesd, epoch)
+  assert.equal((await sh(spacesd, `mkdir -p ${cwd}`, { epoch })).code, 0)
 })
 
 after(async () => {
-  if (spacesd) await sh(spacesd, `rm -rf ${cwd}`)
+  if (spacesd) await sh(spacesd, `rm -rf ${cwd}`, { epoch })
 })
 
 const env = () => new SpacesExecutionEnv({ spacesd, id: `cua-space:stale:${cwd}`, cwd, epoch: () => epoch })
@@ -44,7 +44,7 @@ test("a spawn with a stale epoch is refused by the Space and surfaces as StaleEp
   const old = new SpacesExecutionEnv({ spacesd, id: "cua-space:stale", cwd, epoch: () => epoch - 1, onStale: (e) => seen.push(e) })
   await assert.rejects(old.exec("echo late > late.txt", {}, context), (error) => error instanceof StaleEpochError && error.epoch === epoch - 1 && error.floor === epoch)
   assert.equal(seen.length, 1)
-  assert.equal((await sh(spacesd, `test -e ${cwd}/late.txt`)).code, 1, "the stale command never ran")
+  assert.equal((await probe(spacesd, `test -e ${cwd}/late.txt`)).code, 1, "the stale command never ran")
 })
 
 test("advancing the epoch kills a running older command, whose ledger record is then not adoptable", { skip }, async () => {
@@ -69,16 +69,16 @@ test("the workspace image of a real Space: scan, diff, and reconcile after damag
     `printf '#!/bin/sh\\n' > ${root}/run.sh && chmod 755 ${root}/run.sh`,
     `ln -s a.txt ${root}/ln`,
   ].join(" && ")
-  assert.equal((await sh(spacesd, setup)).code, 0)
+  assert.equal((await sh(spacesd, setup, { epoch })).code, 0)
   const manifest = await scan(spacesd, root, limits)
-  assert.deepEqual(Object.keys(manifest).sort(), ["a.txt", "ln", "run.sh", "sub/it's b.txt"])
+  assert.deepEqual([...manifest.keys()].sort(), ["a.txt", "ln", "run.sh", "sub/it's b.txt"])
   const image = {}
-  applyDiff(image, manifest, diff(undefined, manifest), await capture(spacesd, root, manifest, Object.keys(manifest), new Set()))
+  applyDiff(image, manifest, diff(new Map(), manifest), await capture(spacesd, root, manifest, [...manifest.keys()], new Set()))
   assert.equal(
-    (await sh(spacesd, `rm ${root}/a.txt; printf junk > ${root}/extra; printf x > '${root}/sub/it'"'"'s b.txt'; chmod 644 ${root}/run.sh`)).code,
+    (await sh(spacesd, `rm ${root}/a.txt; printf junk > ${root}/extra; printf x > '${root}/sub/it'"'"'s b.txt'; chmod 644 ${root}/run.sh`, { epoch })).code,
     0,
   )
-  const done = await reconcile(spacesd, root, image, limits)
+  const done = await reconcile(spacesd, root, image, limits, { epoch })
   assert.ok(done.written >= 3 && done.deleted === 1, JSON.stringify(done))
-  assert.deepEqual(diff(image.files, await scan(spacesd, root, limits)), { upsert: [], remove: [] })
+  assert.deepEqual(diff(filesOf(image), await scan(spacesd, root, limits)), { upsert: [], remove: [] })
 })

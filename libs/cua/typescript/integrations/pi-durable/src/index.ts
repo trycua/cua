@@ -30,6 +30,7 @@ export {
   type DurableSpaces,
   type DurableSpacesOptions,
   durableSpaces,
+  IdentityDoc,
   ImageDoc,
   type RecoveryEvent,
   SpaceDoc,
@@ -58,6 +59,8 @@ export {
 export type { CheckpointRecord, SpaceState } from "./durable.js"
 export { SpacesExecutionEnv, type SpacesExecutionEnvOptions } from "./env.js"
 export {
+  CheckpointConflictError,
+  CheckpointNotFoundError,
   type CheckpointStore,
   checkpointLabel,
   type CuaSandboxesLike,
@@ -68,6 +71,7 @@ export {
   SandboxSnapshots,
   type SnapshotProvider,
   type SpaceProvider,
+  type SpaceWriter,
   WorkspaceSnapshots,
   type WorkspaceSnapshotsOptions,
 } from "./providers.js"

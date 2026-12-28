@@ -28,6 +28,7 @@ import {
   SqliteStorage,
 } from "@earendil-works/pi-durable/storage/sqlite"
 import { type NodeSqliteStorageOptions, openNodeSqliteDatabase } from "@earendil-works/pi-durable/storage/sqlite/node"
+import { privateFile, privateFileIfPresent } from "./private-files.js"
 
 /** A write carried an epoch below the resource's floor: a newer driver owns the session. */
 export class StaleEpochError extends Error {
@@ -262,12 +263,23 @@ export interface FencedSqlite {
   fence: Fence
 }
 
-/** Opens (or creates) the SQLite log at `path` for the writer of `epoch`, raising the floor and refusing when it is higher. */
+/** SQLite's side files next to a database; it creates them with the database's own mode. */
+const SIDE_FILES = ["-wal", "-shm", "-journal"]
+
+/**
+ * Opens (or creates) the SQLite log at `path` for the writer of
+ * `epoch`, raising the floor and refusing when it is higher. The log holds the
+ * whole conversation, so its files are readable by this user only.
+ */
 export async function openFencedSqlite(
   path: string,
   epoch: number,
   options: NodeSqliteStorageOptions = {},
 ): Promise<FencedSqlite> {
+  if (path !== "" && path !== ":memory:") {
+    privateFile(path)
+    for (const suffix of SIDE_FILES) privateFileIfPresent(`${path}${suffix}`)
+  }
   // The previous driver may still be writing: SQLite's lock can outlast the busy timeout once.
   let inner: SqliteDatabase | undefined
   let database: FencedSqliteDatabase | undefined

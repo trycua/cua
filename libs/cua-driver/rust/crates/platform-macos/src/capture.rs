@@ -51,7 +51,10 @@ use cursor_overlay::capture_exclusion::{
 };
 use objc2::rc::autoreleasepool;
 use std::{
-    sync::{atomic::AtomicBool, Arc, LazyLock},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -67,9 +70,12 @@ const fn gate() -> Gate {
 /// Neither framework can cancel a call, and one that hangs holds its thread.
 /// So each has one thread at a time; same-window ScreenCaptureKit captures
 /// coalesce onto compatible in-flight work via [`coalesce`], and other callers
-/// wait boundedly before falling back.
+/// wait boundedly before falling back. `WINDOW_DESCRIBE` bounds post-capture
+/// `describe_window` lookups the same way so a stalled WindowServer IPC cannot
+/// block past the capture deadline.
 static SCREENCAPTUREKIT: Gate = gate();
 static SKYLIGHT: Gate = gate();
+static WINDOW_DESCRIBE: Gate = gate();
 
 /// Why a backend gave no image.
 #[derive(Debug)]
@@ -373,31 +379,107 @@ fn capture_window(
     if let Some(skip) = shared_display_skip {
         attempts.insert(0, skip);
     }
-    let confirmed = |now: Option<WindowDescription>| now.or_else(|| windows::describe_window(id));
+    let (read, verified) = finalize_capture(
+        id,
+        off_space,
+        taken,
+        attempts,
+        || started.elapsed(),
+        || {
+            describe_window_within(&WINDOW_DESCRIBE, id, deadline, |id, deadline| {
+                windows::describe_window_coalesced_within(id, Some(deadline))
+            })
+        },
+    );
+    if warm_parent {
+        if let (Ok(shot), Some(now)) = (&read.shot, &verified) {
+            parent::prewarm_if_eligible(
+                now,
+                seen.layer,
+                has_verified_pixels(&shot.pixels.image),
+                cua_driver_core::desktop_state::DesktopMode::foreground(),
+                deadline,
+            );
+        }
+    }
+    (read, verified)
+}
+
+/// Look up `id` without blocking past `deadline`, returning [`Bounded::TimedOut`]
+/// immediately once the deadline has elapsed or a prior timed-out lookup is still
+/// holding `gate`.
+///
+/// Running the coalesced lookup behind a [`SingleFlight`] gate ensures even a
+/// fresh single-flight leader cannot block the caller past `deadline` while
+/// WindowServer is stalled, and caps stranded workers to one at a time.
+fn describe_window_within(
+    gate: &Arc<SingleFlight>,
+    id: u32,
+    deadline: Instant,
+    describe: impl FnOnce(u32, Instant) -> Bounded<Option<WindowDescription>> + Send + 'static,
+) -> Bounded<Option<WindowDescription>> {
+    if id == 0 {
+        return Bounded::Ready(None);
+    }
+    if Instant::now() >= deadline {
+        return Bounded::TimedOut;
+    }
+    match gate.run_next("cua-window-describe", deadline, move |gave_up| {
+        if gave_up.load(Ordering::Acquire) {
+            return Bounded::TimedOut;
+        }
+        autoreleasepool(|_| describe(id, deadline))
+    }) {
+        Ok(bounded) => bounded,
+        Err(_) => Bounded::TimedOut,
+    }
+}
+
+/// Resolve the routed capture outcome using a bounded post-capture window lookup.
+///
+/// A timed-out lookup never returns unconfirmed pixels and never misreports a
+/// window as gone (`WindowNotFound`): an unplaced shot fails closed with
+/// `timed_out`, while a failed capture preserves its backend `attempts` and
+/// diagnostic refusal.
+fn finalize_capture(
+    id: u32,
+    off_space: bool,
+    taken: Option<(RawCapture, Option<WindowDescription>)>,
+    attempts: Vec<ShotAttempt>,
+    took: impl FnOnce() -> Duration,
+    describe: impl FnOnce() -> Bounded<Option<WindowDescription>>,
+) -> (ShotRead, Option<WindowDescription>) {
+    let confirmed = |now: Option<WindowDescription>| match now {
+        Some(now) => Bounded::Ready(Some(now)),
+        None => describe(),
+    };
     let gone = || Err(windows::gone(id));
     let mut verified = None;
     let shot = match taken {
-        Some((pixels, now)) => confirmed(now).map_or_else(gone, |now| {
-            if warm_parent {
-                parent::prewarm_if_eligible(
-                    &now,
-                    seen.layer,
-                    has_verified_pixels(&pixels.image),
-                    cua_driver_core::desktop_state::DesktopMode::foreground(),
-                    deadline,
-                );
+        Some((pixels, now)) => match confirmed(now) {
+            Bounded::Ready(Some(now)) => {
+                let b = now.bounds.clone();
+                verified = Some(now);
+                Ok(WindowShot {
+                    pixels,
+                    extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
+                    composited: false,
+                    overlay: None,
+                })
             }
-            let b = now.bounds.clone();
-            verified = Some(now);
-            Ok(WindowShot {
-                pixels,
-                extent: Extent::At(Frame::Points([b.x, b.y, b.width, b.height])),
-                composited: false,
-                overlay: None,
-            })
-        }),
-        None if confirmed(None).is_none() => gone(),
-        None => Err(failure(id, off_space, &attempts, started.elapsed())),
+            Bounded::Ready(None) => gone(),
+            Bounded::TimedOut => Err(no_image(format!(
+                "the capture took over {} ms: window {id} could not be confirmed before the deadline",
+                took().as_millis()
+            ))
+            .reason("timed_out")),
+        },
+        None => match confirmed(None) {
+            Bounded::Ready(None) => gone(),
+            Bounded::Ready(Some(_)) | Bounded::TimedOut => {
+                Err(failure(id, off_space, &attempts, took()))
+            }
+        },
     };
     (ShotRead { shot, attempts }, verified)
 }

@@ -2222,6 +2222,11 @@ impl LumeRuntime {
                 )));
             }
             if vm.status != "pulling" {
+                // Also for a base from before: one that failed this check
+                // and could not be removed must not pass on the next try.
+                if let Some((_, want)) = lume_tag_and_digest(pinned) {
+                    self.check_pulled_digest(reference, want, base_name).await?;
+                }
                 OwnedVms::default().touch(base_name);
                 return Ok(CheckpointInfo::now(
                     base_name,
@@ -2420,19 +2425,12 @@ impl LumeRuntime {
     /// Lume pulled `tag` into `base_name`, which is named for digest `want`.
     /// When the tag has moved since (or the reference pinned an older
     /// digest), the pull fetched another image: the base is removed rather
-    /// than kept under `want`'s name for every later clone to inherit. A
-    /// Lume that recorded no digest cannot be checked.
+    /// than kept under `want`'s name for every later clone to inherit. So is
+    /// a base Lume recorded no digest for: nothing shows it is `want`.
     async fn check_pulled_digest(&self, tag: &str, want: &str, base_name: &str) -> Result<()> {
-        let Some(got) = lease::pulled_digest(&host::home_dir(), base_name) else {
-            tracing::warn!(
-                base_name,
-                want,
-                "Lume recorded no manifest digest for the pulled base; it is not checked"
-            );
-            return Ok(());
-        };
+        let got = lease::pulled_digest(&host::home_dir(), base_name);
         // Registries may spell a digest's hex in upper case.
-        if got.eq_ignore_ascii_case(want) {
+        if got.as_ref().is_some_and(|g| g.eq_ignore_ascii_case(want)) {
             return Ok(());
         }
         let note = match self.client.delete(base_name).await {
@@ -2444,11 +2442,17 @@ impl LumeRuntime {
                 " (the pulled base {base_name} could not be removed: {e}; `lume delete {base_name}`)"
             ),
         };
-        Err(VmmError::DigestMoved {
-            tag: tag.into(),
-            want: want.into(),
-            got,
-            note,
+        Err(match got {
+            Some(got) => VmmError::DigestMoved {
+                tag: tag.into(),
+                want: want.into(),
+                got,
+                note,
+            },
+            None => VmmError::Other(format!(
+                "Lume recorded no manifest digest for {tag}, so the image cannot be verified as \
+                 {want}; update Lume and try again{note}"
+            )),
         })
     }
 
@@ -5224,6 +5228,48 @@ mod tests {
             posts(&seen),
             ["POST /lume/vms/m/suspend {}", "POST /lume/vms/m/stop {}"]
         );
+    }
+
+    /// A base pinned to a digest that Lume recorded no digest for is removed
+    /// and refused, both right after its pull and when it is there already.
+    #[tokio::test]
+    async fn a_pinned_base_without_a_recorded_digest_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let tag = "registry.example/test/macos:unrecorded";
+        let want = format!("sha256:{}", "c".repeat(64));
+        let pinned = format!("{tag}@{want}");
+        let base = base_vm_name(&pinned);
+        let (url, seen) = fake_lume_vms(
+            vec![mac_vm(&base, "stopped", false, "aa:00:00:00:00:01")],
+            &[],
+        )
+        .await;
+        let rt = rt_at(url, dir.path());
+        let deleted = [format!("DELETE /lume/vms/{base}")];
+
+        OwnedVms::default().mark(&base, OwnedKind::Base, Some(&pinned));
+        let err = rt.check_pulled_digest(tag, &want, &base).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, VmmError::Other(_)), "{err:?}");
+        assert!(
+            msg.contains("no manifest digest") && msg.contains(&want),
+            "{msg}"
+        );
+        assert_eq!(posts(&seen), deleted);
+        assert!(!OwnedVms::default().list().iter().any(|r| r.name == base));
+
+        seen.lock().unwrap().clear();
+        let err = rt
+            .pull_base(&ImageSource::oci(&pinned), &base, None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VmmError::Other(_)), "{err:?}");
+        assert_eq!(posts(&seen), deleted, "removed, and not pulled or used");
+
+        // A reference that pins no digest has nothing to check.
+        rt.pull_base(&ImageSource::oci(tag), &base, None, None)
+            .await
+            .unwrap();
     }
 
     /// A checkpoint of a running macOS VM keeps its memory: save, clone

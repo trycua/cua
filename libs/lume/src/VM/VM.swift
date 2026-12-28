@@ -1604,6 +1604,9 @@ class VM {
 
         // Use provided networkMode, falling back to config value
         let effectiveNetworkMode = networkMode ?? vmDirContext.config.networkMode
+        // A stored gateway came from an image or an edited config, not from
+        // the user's choice for this run.
+        if networkMode == nil { try effectiveNetworkMode.checkStorable() }
 
         return VMVirtualizationServiceContext(
             cpuCount: cpuCount,

@@ -120,11 +120,11 @@ async function tryLock(file: string): Promise<FileHandle | null> {
 
 /** Waits for the lock. Closing the handle releases it. */
 async function lock(file: string): Promise<FileHandle> {
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const deadline = performance.now() + LOCK_WAIT_MS;
   for (;;) {
     const h = await tryLock(file);
     if (h) return h;
-    if (Date.now() >= deadline) throw new Error(`${file} is locked by another app`);
+    if (performance.now() >= deadline) throw new Error(`${file} is locked by another app`);
     await sleep(LOCK_POLL_MS);
   }
 }
@@ -144,7 +144,7 @@ async function openPrivateDir(dir: string): Promise<FileHandle | null> {
   }
 }
 
-/** What the file holds: nothing when it is absent or not a JSON object. A file that cannot be read throws, so it is not overwritten. */
+/** What the file holds: nothing when it is absent. A file that cannot be read or is not a JSON object throws, so it is not overwritten. */
 async function readAll(file: string): Promise<GrantsFile> {
   let text: string;
   try {
@@ -158,12 +158,9 @@ async function readAll(file: string): Promise<GrantsFile> {
     if (codeOf(e) === "ENOENT") return {};
     throw e;
   }
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as GrantsFile) : {};
-  } catch {
-    return {};
-  }
+  const parsed = JSON.parse(text) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${file} is not a JSON object`);
+  return parsed as GrantsFile;
 }
 
 /** Replaces `file` in one step. Only the lock's holder calls it, so the one temporary name is free: what is there is from a crash. */
@@ -180,7 +177,7 @@ async function replace(file: string, text: string, dir: FileHandle | null): Prom
     }
     await rename(tmp, file);
   } catch (e) {
-    await rm(tmp, { force: true });
+    await rm(tmp, { force: true }).catch(() => {});
     throw e;
   }
   // The new file is already in place; some filesystems cannot sync a directory.

@@ -150,4 +150,34 @@ describe("writers that share a cua home", () => {
     expect(readFileSync(target, "utf8")).toBe("untouched");
     expect(JSON.parse(readFileSync(file, "utf8"))["local:a"].list_all).toBe(true);
   });
+
+  it("refuses to overwrite a corrupt or non-object grants file", async () => {
+    for (const [raw, pattern] of [
+      ["{bad", SyntaxError],
+      ["[]", /not a JSON object/],
+    ] as const) {
+      const { home, agentHome, file } = fresh();
+      mkdirSync(agentHome);
+      writeFileSync(file, raw);
+      await expect(writeHomeGrants(home, "local:a", { listAll: true })).rejects.toThrow(pattern);
+      expect(readFileSync(file, "utf8")).toBe(raw);
+      expect(readdirSync(agentHome).sort()).toEqual(["grants.json", "grants.json.lock"]);
+    }
+  });
+
+  it.skipIf(process.platform === "win32" || process.geteuid?.() === 0)("refuses to overwrite an unreadable grants file", async () => {
+    const { home, agentHome, file } = fresh();
+    mkdirSync(agentHome);
+    const raw = '{"local:keep":{"list_all":true,"machines":[]}}';
+    writeFileSync(file, raw);
+    chmodSync(file, 0o000);
+    try {
+      await expect(writeHomeGrants(home, "local:a", { listAll: true })).rejects.toMatchObject({ code: "EACCES" });
+      expect(statSync(file).mode & 0o777).toBe(0o000);
+      expect(readdirSync(agentHome).sort()).toEqual(["grants.json", "grants.json.lock"]);
+    } finally {
+      chmodSync(file, 0o600);
+    }
+    expect(readFileSync(file, "utf8")).toBe(raw);
+  });
 });

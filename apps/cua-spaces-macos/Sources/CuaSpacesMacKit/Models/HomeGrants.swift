@@ -40,7 +40,7 @@ struct HomeGrants: Equatable, Sendable {
         return URL(fileURLWithPath: env["HOME"] ?? NSHomeDirectory(), isDirectory: true).appendingPathComponent(".cua", isDirectory: true)
     }
 
-    private static let lockWait: TimeInterval = 5
+    private static let lockWait: Duration = .seconds(5)
     private static let lockPoll: TimeInterval = 0.02
     private static let queue = DispatchQueue(label: "ai.cua.spaces.home-grants", qos: .userInitiated)
 
@@ -101,19 +101,19 @@ struct HomeGrants: Equatable, Sendable {
 
     /// Waits for the exclusive `flock`, taken by `open` as the Electron app does. Closing the handle releases it.
     private static func lock(_ path: String) throws -> FileHandle {
-        let deadline = Date(timeIntervalSinceNow: lockWait)
+        let deadline = ContinuousClock.now + lockWait
         while true {
             do {
                 let h = try openRegular(path, O_RDWR | O_CREAT | O_EXLOCK)
                 guard fchmod(h.fileDescriptor, 0o600) == 0 else { throw failure(path) }
                 return h
-            } catch let e as NSError where e.domain == NSPOSIXErrorDomain && e.code == Int(EAGAIN) && Date() < deadline {
+            } catch let e as NSError where e.domain == NSPOSIXErrorDomain && e.code == Int(EAGAIN) && ContinuousClock.now < deadline {
                 Thread.sleep(forTimeInterval: lockPoll)
             }
         }
     }
 
-    /// What the file holds: nothing when it is absent or not a JSON object. A file that cannot be read throws, so it is not overwritten.
+    /// What the file holds: nothing when it is absent. A file that cannot be read or is not a JSON object throws, so it is not overwritten.
     private static func readAll(_ file: String) throws -> [String: Any] {
         let data: Data
         do {
@@ -123,7 +123,9 @@ struct HomeGrants: Equatable, Sendable {
         } catch let e as NSError where e.domain == NSPOSIXErrorDomain && e.code == Int(ENOENT) {
             return [:]
         }
-        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let parsed = try JSONSerialization.jsonObject(with: data)
+        guard let obj = parsed as? [String: Any] else { throw failure(file, EFTYPE) }
+        return obj
     }
 
     /// Replaces `file` in one step. Only the lock's holder calls it, so the one temporary name is free: what is there is from a crash.

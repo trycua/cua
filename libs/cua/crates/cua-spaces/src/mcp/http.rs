@@ -1,10 +1,10 @@
 //! MCP streamable HTTP: `POST /mcp` with a JSON-RPC body, answered with
 //! `application/json` (no server-initiated stream, so `GET /mcp` is 405).
 //!
-//! `initialize` mints an `Mcp-Session-Id`; later requests must carry it
-//! (404 for an unknown one, which tells the client to re-initialize), and
-//! `DELETE /mcp` ends it. An optional bearer protects the endpoint; the
-//! daemon binds it to loopback with its own token.
+//! `initialize` mints an `Mcp-Session-Id`; every other message must carry it
+//! (400 without one; 404 for an unknown one, which tells the client to
+//! re-initialize), and `DELETE /mcp` ends it. An optional bearer protects
+//! the endpoint; the daemon binds it to loopback with its own token.
 
 use super::McpServer;
 use axum::body::Bytes;
@@ -116,23 +116,31 @@ async fn handle_post(State(state): State<AppState>, headers: HeaderMap, body: By
         }
     };
     let is_initialize = message.get("method").and_then(Value::as_str) == Some("initialize");
-    let session = headers
-        .get(SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let session = headers.get(SESSION_HEADER).and_then(|v| v.to_str().ok());
     let mut new_session = None;
     if is_initialize {
         let id = format!("{:032x}", rand::random::<u128>());
         state.sessions.lock().expect("sessions").insert(id.clone());
         new_session = Some(id);
-    } else if let Some(id) = &session
-        && !state.sessions.lock().expect("sessions").contains(id)
-    {
-        return (
-            StatusCode::NOT_FOUND,
-            "unknown Mcp-Session-Id; initialize again",
-        )
-            .into_response();
+    } else {
+        let Some(id) = session else {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(super::error(
+                    message.get("id").cloned().unwrap_or(Value::Null),
+                    super::codes::INVALID_REQUEST,
+                    "missing Mcp-Session-Id; initialize first",
+                )),
+            )
+                .into_response();
+        };
+        if !state.sessions.lock().expect("sessions").contains(id) {
+            return (
+                StatusCode::NOT_FOUND,
+                "unknown Mcp-Session-Id; initialize again",
+            )
+                .into_response();
+        }
     }
     match state.server.handle(message).await {
         None => StatusCode::ACCEPTED.into_response(),

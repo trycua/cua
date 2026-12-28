@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.5...cua-spacesd-v0.25.6) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua:** enforce sealed delivery for request_site_login and harden TOFU pin validation ([#10819](https://github.com/trycua/cua/issues/10819)) ([4730a08](https://github.com/trycua/cua/commit/4730a08ecfe8fdae618d2f5be54a40e96930942c))
+
 ## [0.25.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.4...cua-spacesd-v0.25.5) (2026-12-28)
 
 

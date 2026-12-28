@@ -17,6 +17,7 @@ use crate::context::ServerContext;
 use crate::error::status;
 use crate::provider::ServiceProvider;
 use crate::services::diagnose::DiagnoseState;
+use crate::services::driver::DriverServiceImpl;
 use crate::util::{proto_duration, system_time, timestamp};
 
 /// Everything `GetCapabilities` and `Health` report.
@@ -24,6 +25,7 @@ pub struct SystemServiceImpl {
     ctx: ServerContext,
     providers: Arc<Vec<Arc<dyn ServiceProvider>>>,
     core_features: Vec<Feature>,
+    driver: DriverServiceImpl,
     diagnose: DiagnoseState,
 }
 
@@ -54,10 +56,17 @@ impl SystemServiceImpl {
         }
         Self {
             diagnose: DiagnoseState::new(ctx.clone(), None),
+            driver: DriverServiceImpl::new(None, ctx.clone()),
             ctx,
             providers,
             core_features,
         }
+    }
+
+    /// Reports the sealed calls `driver` can open.
+    pub fn with_driver(mut self, driver: DriverServiceImpl) -> Self {
+        self.driver = driver;
+        self
     }
 
     /// Serves `Diagnose` / `DiagnoseOnce` from `state`.
@@ -77,6 +86,8 @@ impl SystemServiceImpl {
         for feature in &self.core_features {
             merged.insert(feature.name.clone(), feature.clone());
         }
+        let sealed_call = self.driver.sealed_call_feature();
+        merged.insert(sealed_call.name.clone(), sealed_call);
         for name in crate::provider::DESKTOP_FEATURES {
             merged.entry((*name).to_owned()).or_insert_with(|| {
                 crate::provider::feature(name, false, crate::provider::NO_DESKTOP_PROVIDER)
@@ -702,6 +713,7 @@ impl SystemService for SystemServiceImpl {
                 default_scrollback_bytes: config.default_scrollback_bytes,
             }),
             machine_seal_public_key: self.ctx.machine_seal_public_key(),
+            machine_seal_guest_id: self.ctx.machine_seal_guest_id().unwrap_or_default(),
             bulk,
         }))
     }

@@ -45,6 +45,10 @@ cua-push = { path = "../cua-push" }
 # The owner's teams (team admins count as admins for agent rights).
 cua-host.workspace = true
 cua-teleport.workspace = true
+# Seals a site login to the Space it was approved for (`daemon::site_login`).
+cua-machine-seal = { path = "../cua-machine-seal" }
+zeroize = "1"
+pbjson-types.workspace = true
 cua-chromium-storage.workspace = true
 # The reserved `cookies.json` bundle entry format (`daemon::keyvault`'s
 # per-site cookie capture): shared, effect-free wire format, not re-exported

@@ -31,6 +31,7 @@
 //! terminal result of its current attempt); a submit is idempotent per key.
 
 pub mod batch;
+mod beneath;
 pub mod elastic;
 pub mod gang_mesh;
 pub mod jobdir;
@@ -47,7 +48,10 @@ pub mod reliability;
 pub mod sysinfo;
 
 pub use model::{HostJobState, JobSpec};
-pub use node::{ExecEnd, ExecOutcome, External, JobExecutor, NodeConfig, NodeJobs, Offers};
+pub use node::{
+    ExecEnd, ExecOutcome, External, JobExecutor, NodeConfig, NodeJobs, Offers, SharedRoom,
+    SharedUse,
+};
 pub use placement::Policy;
 /// How a job's run is canceled ([`JobExecutor::run`]).
 pub use tokio_util::sync::CancellationToken;

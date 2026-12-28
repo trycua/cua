@@ -205,7 +205,8 @@ fn meta_path(dir: &Path) -> PathBuf {
 /// Reads (and compacts) the ledger in `dir`, creating it when missing, and
 /// counts this open in its epoch.
 pub fn load(dir: &Path, retention: Duration) -> std::io::Result<Loaded> {
-    std::fs::create_dir_all(dir)?;
+    // Every account's jobs and what they printed: for the host's own user.
+    crate::jobdir::create_with(dir, 0o700)?;
     let path = ledger_path(dir);
     let mut meta: Meta = std::fs::read(meta_path(dir))
         .ok()
@@ -223,6 +224,12 @@ pub fn load(dir: &Path, retention: Duration) -> std::io::Result<Loaded> {
     let mut lines = 0usize;
     if regular {
         let f = std::fs::File::open(&path)?;
+        #[cfg(unix)]
+        {
+            // An older version made it readable to others.
+            use std::os::unix::fs::PermissionsExt as _;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
         for line in std::io::BufReader::new(f).lines() {
             let Ok(line) = line else { break };
             lines += 1;
@@ -267,7 +274,11 @@ pub fn load(dir: &Path, retention: Duration) -> std::io::Result<Loaded> {
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     {
-        let mut f = std::fs::File::create(&tmp)?;
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = crate::jobdir::private_file()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
     }
@@ -298,7 +309,7 @@ impl Writer {
     /// Starts the writer for `dir`'s ledger, numbering from `last_seq + 1`.
     pub fn start(dir: &Path, last_seq: u64, publish: Publish) -> std::io::Result<Self> {
         let path = ledger_path(dir);
-        let mut file = std::fs::OpenOptions::new()
+        let mut file = crate::jobdir::private_file()
             .create(true)
             .append(true)
             .open(&path)?;
@@ -334,10 +345,10 @@ impl Writer {
                     let written = append(&mut file, &buf);
                     let failure = written
                         .err()
-                        .map(|e| format!("job ledger {}: {e}", path.display()));
+                        .map(|e| format!("this host's job ledger: {e}"));
                     *errors.lock().expect("ledger error") = failure.clone();
                     if let Some(f) = &failure {
-                        tracing::warn!("{f}");
+                        tracing::warn!(path = %path.display(), "{f}");
                     }
                     for (b, mine) in group.into_iter().zip(seqs) {
                         let ok = failure.is_none();
@@ -469,6 +480,33 @@ mod tests {
         std::fs::write(ledger_path(dir.path()), b"").unwrap();
         let l = load(dir.path(), Duration::from_secs(3600)).unwrap();
         assert_eq!(l.last_seq, 4, "even with the file emptied");
+    }
+
+    /// Every account's jobs are in it: only the host's user reads it, one an
+    /// older version left included.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_ledger_is_its_users_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let set = |p: &Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("jobs");
+        for _ in 0..2 {
+            load(&dir, Duration::from_secs(60)).unwrap();
+            let w = Writer::start(&dir, 0, Arc::new(|_, _| ())).unwrap();
+            w.append(vec![rec("a", HostJobState::Running, 0)], true)
+                .await
+                .unwrap();
+            drop(w);
+            assert_eq!(mode(&dir), 0o700);
+            assert_eq!(mode(&ledger_path(&dir)), 0o600);
+            assert_eq!(mode(&meta_path(&dir)), 0o600);
+            set(&dir, 0o755);
+            set(&ledger_path(&dir), 0o644);
+        }
     }
 
     /// A full disk: the write fails, an acceptance is not published, a

@@ -894,7 +894,7 @@ async fn dispatch(
         }
         // --- keyvault ---------------------------------------------------------
         "request_site_login" => {
-            let a: i::RequestSiteLogin = args(tool, a)?;
+            let a = crate::site_login::parse_args(a)?;
             space_for(spaces, tool, &a.space).await?;
             Ok(ToolOutcome::json(
                 &crate::site_login::request_site_login(spaces, a, None).await?,

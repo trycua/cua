@@ -531,6 +531,7 @@ impl SpacesBuilder {
                 default_cache: std::sync::Mutex::new(None),
                 team_facts: std::sync::Mutex::new(Default::default()),
                 relay_reported: std::sync::Mutex::new(relay_reported),
+                run_ends: Default::default(),
                 reported_saves: Default::default(),
                 relay_read: tokio::sync::Mutex::new(None),
                 relay_confirmed: std::sync::atomic::AtomicBool::new(false),
@@ -815,6 +816,8 @@ pub(crate) struct Inner {
     pub(crate) default_cache: std::sync::Mutex<Option<(std::time::Instant, Option<String>)>>,
     /// Team names and roles from the Spaces API ([`crate::sharing`]).
     pub(crate) team_facts: std::sync::Mutex<crate::sharing::TeamFacts>,
+    /// How often this runtime ended each Space's run ([`Spaces::run_ends`]).
+    run_ends: std::sync::Mutex<HashMap<String, u64>>,
     /// What each relay machine's cua-spacesd said about itself when this
     /// process last connected to it (by `relay:<id>`): the directory
     /// listing carries no OS, so without it a Mac lists as Linux.
@@ -1745,11 +1748,13 @@ impl Spaces {
         }
         #[cfg(feature = "spaces-stream")]
         self.drop_stream_entries(&canonical);
+        self.end_run(&id);
         let info = self.info(&id).ok();
         // A local sandbox stays, as the Space it is; any other Space is out
         // of reach once its record is gone.
         if !matches!(id, SpaceId::Local { .. }) {
             self.end_instance(&id).await?;
+            self.forget_trust(&id, None);
         }
         let _ = crate::lifetimes::forget(self.home_dir(), &canonical);
         self.drop_connection(&id).await;
@@ -1836,6 +1841,18 @@ impl Spaces {
             volume_setting: Default::default(),
             sharing: None,
         }))
+    }
+
+    /// How often this runtime stopped, suspended, deleted or forgot the Space
+    /// `id`: what was handed out for one run of it ends when this changes.
+    pub fn run_ends(&self, id: &str) -> u64 {
+        let ends = self.inner.run_ends.lock().expect("run ends");
+        ends.get(id).copied().unwrap_or(0)
+    }
+
+    fn end_run(&self, id: &SpaceId) {
+        let mut ends = self.inner.run_ends.lock().expect("run ends");
+        *ends.entry(id.to_string()).or_default() += 1;
     }
 
     pub(crate) async fn drop_connection(&self, id: &SpaceId) {
@@ -4387,6 +4404,7 @@ impl Spaces {
         }
         let instance = self.recorded_instance_id(&id);
         let (message, end) = self.delete_space(&id).await?;
+        self.forget_trust(&id, instance.as_deref());
         // Its Keyvault logins, grants and rules end with it. (One that was
         // only forgotten ended while it still answered.)
         if end == SpaceEnd::Deleted
@@ -4415,6 +4433,7 @@ impl Spaces {
     /// is dropped. Says which.
     async fn delete_space(&self, id: &SpaceId) -> Result<(String, SpaceEnd)> {
         let id = id.clone();
+        self.end_run(&id);
         self.inner.thumbnails.remove(&id.to_string());
         // A Space in your cloud: its sandbox goes, with everything the
         // sandbox layer made for it (instance, relay machine).
@@ -4801,6 +4820,7 @@ impl Spaces {
         if sandboxes.power_control(name).is_none() {
             return Err(Error::invalid(format!("{space} cannot be suspended")));
         }
+        self.end_run(&id);
         self.drop_connection(&id).await;
         let state = sandboxes
             .power_off_as(name, cua_sandbox_core::PowerControl::Suspend)
@@ -4873,6 +4893,9 @@ impl Spaces {
 
     pub(crate) async fn set_power(&self, space: &str, on: bool) -> Result<SpacePower> {
         let id = self.resolve(space)?;
+        if !on {
+            self.end_run(&id);
+        }
         let cloud = self.cloud_sandbox_of(&id.to_string())?;
         let refuse = |provider: &str| Error::WrongProvider {
             op: if on { "Turning on" } else { "Turning off" }.into(),

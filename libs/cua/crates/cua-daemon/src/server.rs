@@ -6,6 +6,7 @@ use crate::{
     Discovery, Error, Result, Runtime, VERSION,
     convert::{self, from_dur, info_to_pb, probe_from_pb, provider_from_pb},
     passthrough,
+    service_grants::constant_time_eq,
 };
 use axum::body::Body as AxumBody;
 use cua_proto::daemon::v1::{
@@ -1435,11 +1436,12 @@ fn app(shared: Arc<Shared>, require_token: bool) -> BoxedApp {
         let mut web = web.clone();
         let mut router = router.clone();
         let token = token.clone();
+        let runtime = shared.runtime.clone();
         let busy = Busy::new(shared.clone());
         async move {
             let _busy = busy;
             let mut req = req.map(AxumBody::new);
-            if require_token && !authorized(&req, &token) {
+            if require_token && !authorized(&req, &token, &runtime) {
                 return Ok::<_, std::convert::Infallible>(unauthorized(&req));
             }
             if require_token {
@@ -1487,22 +1489,26 @@ fn app(shared: Arc<Shared>, require_token: bool) -> BoxedApp {
     tower::util::BoxCloneSyncService::new(svc)
 }
 
-fn authorized(req: &Request<AxumBody>, token: &str) -> bool {
+/// Whether a loopback request carries a credential for its route: the
+/// daemon's bearer (any route), or the token of the one service route it
+/// asks for ([`crate::service_grants`]).
+fn authorized(req: &Request<AxumBody>, token: &str, runtime: &Runtime) -> bool {
     let path = req.uri().path();
     // Ticket-authenticated route (browsers cannot set headers).
     if path == "/v1/bridge/media" {
         return true;
     }
-    let expected = format!("Bearer {token}");
-    let presented = req
+    let Some(presented) = req
         .headers()
         .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    presented.is_some_and(|p| constant_time_eq(p.as_bytes(), expected.as_bytes()))
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    constant_time_eq(presented.as_bytes(), token.as_bytes())
+        || passthrough::service_mount(path)
+            .is_some_and(|mount| runtime.service_granted(mount, presented))
 }
 
 fn unauthorized(req: &Request<AxumBody>) -> Response<AxumBody> {
@@ -2069,28 +2075,27 @@ impl SandboxService for Svc {
     ) -> R<pb::GetServiceEndpointResponse> {
         let r = req.into_inner();
         // Fails with NotFound for an unknown sandbox or service.
+        let key = self.rt().route_key(&r.name).await.map_err(st)?;
         self.rt()
-            .service_endpoint(&r.name, &r.service)
+            .service_endpoint(&key, &r.service)
             .await
             .map_err(st)?;
-        let (base, token) = {
-            let info = self.0.info.lock().unwrap();
-            (info.loopback_url.clone(), info.loopback_token.clone())
-        };
+        let base = self.0.info.lock().unwrap().loopback_url.clone();
         if base.is_empty() {
             return Err(st(Error::Unsupported(
                 "the service passthrough needs the daemon's loopback listener".into(),
             )));
         }
+        let mount = format!(
+            "/v1/sandboxes/{}/svc/{}",
+            passthrough::encode_segment(&key),
+            passthrough::encode_segment(&r.service)
+        );
         ok(pb::GetServiceEndpointResponse {
-            url: format!(
-                "{base}/v1/sandboxes/{}/svc/{}",
-                passthrough::encode_segment(&r.name),
-                passthrough::encode_segment(&r.service)
-            ),
+            url: format!("{base}{mount}"),
             headers: vec![pb::HttpHeader {
                 name: "authorization".into(),
-                value: format!("Bearer {token}"),
+                value: format!("Bearer {}", self.rt().grant_service(&mount, &key)),
             }],
         })
     }

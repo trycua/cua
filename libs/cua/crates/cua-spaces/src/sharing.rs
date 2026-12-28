@@ -430,6 +430,7 @@ impl Spaces {
             Err(e) => return Err(leave_error(&name, &e.to_string())),
         }
         // Gone from this device too: its row, connection and thumbnail.
+        self.forget_trust(&id, None);
         self.drop_connection(&id).await;
         self.relay_forget(machine_id);
         let _ = self.inner.registry.remove(&id.to_string());

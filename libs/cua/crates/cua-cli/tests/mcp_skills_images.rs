@@ -597,15 +597,8 @@ async fn trajectory_view_serves_the_zip_to_the_hosted_viewer_then_stops() {
     assert!(url.starts_with(&format!("{bare}?token=")), "{url}");
     let http = reqwest::Client::new();
     let get = |url: &str, origin: &str| http.get(url).header("Origin", origin).send();
-    let mut resp = None;
-    for _ in 0..50 {
-        if let Ok(r) = get(&url, "https://cua.ai").await {
-            resp = Some(r);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let r = resp.expect("file server up");
+    // `view` returns once the server listens.
+    let r = get(&url, "https://cua.ai").await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["access-control-allow-origin"], "https://cua.ai");
     assert!(r.bytes().await.unwrap().starts_with(b"PK\x03\x04"));
@@ -620,18 +613,44 @@ async fn trajectory_view_serves_the_zip_to_the_hosted_viewer_then_stops() {
         &format!("{ts}/turn_001/turn_001_agent_response.json"),
     );
     assert_eq!(get(&other, "https://cua.ai").await.unwrap().status(), 404);
+    let state = h.cua_home().join("trajectory_server.pid");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&state).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "it holds the token");
+    }
+    // A second `view` replaces the first server, on a free port here.
+    let o = h.run(&["traj", "view", "box", "--port", "0"]).await;
+    o.ok();
+    assert!(reqwest::get(&*url).await.is_err(), "first server stopped");
+    let recorded: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    let port = recorded["port"].as_u64().unwrap();
+    assert_ne!(port, 0);
+    // Without the token nobody stops it.
+    let r = http
+        .post(format!("http://127.0.0.1:{port}/api/shutdown"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
     let o = h.run(&["trajectory", "stop"]).await;
     o.ok();
     assert!(o.stderr.contains("Stopped file server"), "{o:?}");
-    let mut down = false;
-    for _ in 0..50 {
-        if reqwest::get(&*url).await.is_err() {
-            down = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(down, "server stopped");
+    assert!(!state.exists());
+    let gone = reqwest::get(format!("http://127.0.0.1:{port}/")).await;
+    assert!(gone.is_err(), "server stopped");
+    let o = h.run(&["trajectory", "stop"]).await;
+    o.ok();
+    assert!(o.stderr.contains("No file server is running."), "{o:?}");
+    // A port in use is reported, and nothing is recorded.
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let o = h.run(&["traj", "view", "box", "--port", &port]).await;
+    assert_ne!(o.code, 0, "{o:?}");
+    assert!(o.stderr.contains("could not listen"), "{o:?}");
+    assert!(!state.exists());
 
     let o = h
         .run(&["trajectory", "clean", "--older-than", "30", "-y"])

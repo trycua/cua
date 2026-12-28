@@ -1,11 +1,25 @@
 {
   "$schema": "https://schema.tauri.app/config/2/capability",
   "identifier": "teleport-picker",
-  "description": "Centered hand-off window picker: core IPC so the picker can read its target, list open windows, capture per-window preview thumbnails, read the teleport manifest and run the consented push, and receive re-target events.",
-  "windows": [
-    "teleport-picker"
-  ],
+  "description": "Centered hand-off window picker: read its target, list open windows and their previews, plan and run the consented teleport, and stream a Space's window to this computer.",
+  "windows": ["teleport-picker"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "allow-capture-window-thumbnail",
+    "allow-close-teleport-picker",
+    "allow-list-open-windows",
+    "allow-list-remote-windows",
+    "allow-remote-window-thumbnail",
+    "allow-sf-symbol",
+    "allow-space-app-icons",
+    "allow-stream-remote-windows",
+    "allow-telemetry-set-ui-locale",
+    "allow-teleport-app-icon",
+    "allow-teleport-catalog",
+    "allow-teleport-choose-files",
+    "allow-teleport-entry-for-path",
+    "allow-teleport-picker-config",
+    "allow-teleport-plan",
+    "allow-teleport-run"
   ]
 }

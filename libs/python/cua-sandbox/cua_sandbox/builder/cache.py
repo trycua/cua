@@ -20,6 +20,7 @@ from typing import Any
 
 from cua_sandbox._atomic import atomic_file, sha256_file
 from cua_sandbox._paths import cua_home, guard_write
+from cua_sandbox.builder._downloads import INSTALL_UV_SH
 from cua_sandbox.image import Image, registry_image
 
 logger = logging.getLogger(__name__)
@@ -80,13 +81,16 @@ def content_digest(path: str | Path) -> str:
 
 
 def _step_inputs(step: dict, os_type: str) -> dict:
-    """A build step, with the content of what it takes from this computer."""
+    """A build step, with the content of what it takes from this computer and
+    the pins of what it downloads."""
     from cua_sandbox.builder.executor import _find_app_install_script
 
     content: dict[str, Any] = {}
     if step["type"] == "app_install":
         script = _find_app_install_script(step["app_id"], os_type)
         content["script"] = script and hashlib.sha256(script.encode()).hexdigest()
+    elif step["type"] == "uv_install" and os_type != "windows":
+        content["script"] = hashlib.sha256(INSTALL_UV_SH.encode()).hexdigest()
     elif step["type"] == "apk_install":
         content["apks"] = [content_digest(p) for p in step["packages"] if os.path.exists(p)]
     elif step["type"] == "pwa_install" and step.get("keystore"):

@@ -71,10 +71,17 @@ pub fn unreported_feature_limitation(version: &str, feature: &str) -> String {
 pub enum ServiceSource {
     /// A sandbox service (local loopback or any other sandbox route).
     Sandbox(Box<cua_sandbox_core::Service>),
-    /// A fixed URL and headers (a Space added by its MCP URL, or a `cua
-    /// daemon` passthrough).
+    /// A fixed URL and headers (a Space added by its MCP URL).
     Url(ServiceEndpoint),
+    /// Asked for each time a connection opens: a `cua daemon` passthrough,
+    /// whose credential ends when the Space stops.
+    Issued(IssueEndpoint),
 }
+
+/// Says where a service is now ([`ServiceSource::Issued`]).
+pub type IssueEndpoint = Arc<
+    dyn Fn() -> futures_util::future::BoxFuture<'static, Result<ServiceEndpoint>> + Send + Sync,
+>;
 
 /// A service a Space declares (an MCP server, a web app, ...), reachable
 /// through a protocol-transparent pipe: loopback locally, or a URL.
@@ -100,6 +107,7 @@ impl SpaceService {
         match &self.source {
             ServiceSource::Sandbox(s) => Ok(s.endpoint().await?),
             ServiceSource::Url(e) => Ok(e.clone()),
+            ServiceSource::Issued(ask) => ask().await,
         }
     }
 

@@ -93,13 +93,25 @@ impl SandboxState {
     }
 
     /// Sets `status`. A recorded [`STOP_REASON`] belonged to the stop
-    /// before: any lifecycle change clears it.
+    /// before: any lifecycle change clears it. Leaving `running` counts as a
+    /// stop ([`STOPS_KEY`]).
     fn set_status(&mut self, status: &str) {
+        let stops = self.stops();
         match self {
             SandboxState::Local(l) => {
                 l.status = status.into();
+                if status != "running" {
+                    l.extra.insert(STOPS_KEY.into(), (stops + 1).into());
+                }
                 l.extra.remove(STOP_REASON);
             }
+        }
+    }
+
+    /// How often it was stopped or suspended ([`STOPS_KEY`]).
+    pub fn stops(&self) -> u64 {
+        match self {
+            SandboxState::Local(l) => l.extra.get(STOPS_KEY).and_then(Value::as_u64).unwrap_or(0),
         }
     }
 
@@ -150,6 +162,11 @@ impl SandboxState {
 /// State-file key: why a local sandbox stopped without being asked to
 /// ([`crate::StopReason`]), until it is started again.
 pub const STOP_REASON: &str = "stop_reason";
+
+/// State-file key: how often the sandbox was stopped or suspended. What was
+/// handed out for one run of it (a service credential) ends when this
+/// changes, whichever process stopped it.
+pub const STOPS_KEY: &str = "stops";
 
 /// State-file key: the create attempt id ([`cua_vmm::LABEL_CREATE`]) that
 /// wrote this record, so a failed or cancelled concurrent create cannot delete

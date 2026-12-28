@@ -1665,11 +1665,10 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
         Command::Trajectory(t) => {
             return match t {
                 TrajCmd::Ls { machine } => trajectory::cmd_ls(machine.clone(), json, out),
-                TrajCmd::View { target, port } => trajectory::cmd_view(target.clone(), *port, out),
-                TrajCmd::Stop => {
-                    trajectory::stop_server(false);
-                    Ok(0)
+                TrajCmd::View { target, port } => {
+                    trajectory::cmd_view(target.clone(), *port, out).await
                 }
+                TrajCmd::Stop => trajectory::cmd_stop().await,
                 TrajCmd::Clean {
                     older_than,
                     machine,

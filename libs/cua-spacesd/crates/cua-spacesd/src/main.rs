@@ -646,6 +646,7 @@ fn build_config(
         cursor_probe: args.cursor_probe,
         access_log: !args.no_access_log,
         machine_id_files: machine_id_files(),
+        platform_uuid: cua_spacesd_server::identity::platform_uuid(),
         ..ServerConfig::default()
     };
     config::check_bind_policy(config.listen, has_token, config.insecure_bootstrap)?;
@@ -707,6 +708,7 @@ fn build_await_config(
         cursor_probe: args.cursor_probe,
         access_log: !args.no_access_log,
         machine_id_files: machine_id_files(),
+        platform_uuid: cua_spacesd_server::identity::platform_uuid(),
         ..ServerConfig::default()
     };
     config::check_bind_policy(config.listen, false, true)?;

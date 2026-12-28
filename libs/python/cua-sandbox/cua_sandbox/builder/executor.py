@@ -14,6 +14,8 @@ import os
 import time
 from typing import Any, Optional
 
+from cua_sandbox.builder._downloads import INSTALL_UV_SH
+
 logger = logging.getLogger(__name__)
 
 _OS_EXT = {"linux": "sh", "macos": "sh", "android": "sh", "windows": "ps1"}
@@ -206,13 +208,7 @@ class LayerExecutor:
                 timeout=600,
             )
         # Linux/macOS: install uv if missing, then install packages system-wide
-        return await self.run_command(
-            f"command -v uv >/dev/null 2>&1 || "
-            f"(curl -LsSf https://astral.sh/uv/install.sh | sh && "
-            f'export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH") && '
-            f"uv pip install --system {pkgs}",
-            timeout=600,
-        )
+        return await self.run_command(f"{INSTALL_UV_SH}uv pip install --system {pkgs}", timeout=600)
 
     async def _exec_pip_install(self, layer: dict) -> dict:
         pkgs = " ".join(layer["packages"])

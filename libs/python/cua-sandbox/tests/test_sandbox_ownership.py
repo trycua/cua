@@ -16,6 +16,7 @@ import pytest
 from cua_sandbox import Image, Sandbox, sandbox_state
 from cua_sandbox._names import validate_image_version, validate_sandbox_name
 from cua_sandbox._paths import home_tag
+from cua_sandbox.builder.overlay import BASE_REVISION
 from cua_sandbox.runtime import hyperv, tart
 from cua_sandbox.runtime.hyperv import HyperVRuntime
 from cua_sandbox.runtime.tart import TartRuntime
@@ -442,7 +443,7 @@ def hyperv_host(monkeypatch, tmp_path):
     monkeypatch.setattr(hyperv.asyncio, "sleep", no_sleep)
     fake.cache = tmp_path / "hyperv"
     (fake.cache / "sessions").mkdir(parents=True)
-    (fake.cache / "base-windows-11-v2.vhdx").write_text("base")
+    (fake.cache / f"base-windows-11-{BASE_REVISION}.vhdx").write_text("base")
     return fake
 
 
@@ -526,7 +527,7 @@ async def test_hyperv_without_a_recorded_id_deletes_no_vm(hyperv_host):
 
 
 async def test_hyperv_image_builds_use_their_own_vm_and_disk(hyperv_host, monkeypatch, tmp_path):
-    (hyperv_host.cache / "base-windows-11-v2.vhdx").unlink()
+    (hyperv_host.cache / f"base-windows-11-{BASE_REVISION}.vhdx").unlink()
     build = hyperv_host.cache / "build"
     build.mkdir()
     old = build / "build-disk.vhdx"
@@ -567,7 +568,7 @@ async def test_hyperv_cache_dir_tracks_cua_home_and_patch(hyperv_host, monkeypat
     monkeypatch.setenv("CUA_HOME", str(home2))
     assert runtime.cache_dir == home2 / "cua-sandbox" / "hyperv"
     (home2 / "cua-sandbox" / "hyperv").mkdir(parents=True)
-    (home2 / "cua-sandbox" / "hyperv" / "base-windows-11-v2.vhdx").write_text("base")
+    (home2 / "cua-sandbox" / "hyperv" / f"base-windows-11-{BASE_REVISION}.vhdx").write_text("base")
     await runtime.start(WINDOWS, "dev")
     record = hyperv.owner_record("dev")
     assert record is not None

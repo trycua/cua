@@ -90,6 +90,18 @@ fn live_at(dir: &Path) -> Live {
     }
 }
 
+#[tokio::test]
+async fn shutdown_finalizes_a_recording_no_session_owns() {
+    let wire = crate::wire::Wire::new();
+    let dir = tempfile::tempdir().unwrap();
+    wire.recording.inner.lock().unwrap().recorder = Recorder::Live(live_at(dir.path()));
+    wire.recording.armed.store(true, Ordering::Release);
+    wire.drain().await;
+    assert!(!wire.recording.is_armed());
+    assert!(!wire.recording.current_state().enabled);
+    assert!(dir.path().join("session.json").is_file());
+}
+
 #[test]
 fn pixel_mappers_follow_registry_lifetimes_and_concurrent_runtime_state() {
     use std::sync::atomic::AtomicU32;

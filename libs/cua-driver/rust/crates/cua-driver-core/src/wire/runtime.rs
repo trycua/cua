@@ -16,7 +16,7 @@ use crate::{
     perception_client::PerceptionClientHandle,
     perception_tools::Perception,
     protocol::ToolResult,
-    recording::{DispatchClick, RecordingSession},
+    recording::{DispatchClick, RecordingSession, StopBy},
     restrictions::{self, PermissionMode, Restrictions},
     session,
 };
@@ -38,6 +38,15 @@ type HostHandler = Box<
 >;
 type Release = Box<dyn Fn(&str) + Send + Sync>;
 type Probe<T> = Arc<dyn Fn(&T) -> Result<(), crate::os_backend::Refusal> + Send + Sync>;
+
+struct RuntimeCleanup(Box<dyn Fn() + Send + Sync>);
+
+impl Drop for RuntimeCleanup {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 #[derive(Default)]
 pub struct Services {
     pub(crate) instance: String,
@@ -52,6 +61,7 @@ pub struct Services {
     pub(crate) perception: Option<Perception>,
     pub(crate) running_pids: Option<Arc<dyn Fn() -> Option<Vec<i64>> + Send + Sync>>,
     pub(crate) owned_resources: Vec<Release>,
+    runtime_cleanups: Vec<RuntimeCleanup>,
     hooks: Vec<session::HookRegistration>,
     pub(crate) action_cursor: crate::window_observation::ActionCursor,
     pub(crate) host: HashMap<String, HostHandler>,
@@ -90,6 +100,17 @@ impl Services {
     }
     pub fn on_session_end(&mut self, f: impl Fn(&str) + Send + Sync + 'static) {
         self.owned_resources.push(Box::new(f))
+    }
+    /// A cancelled call can leave native work running past shutdown. Release
+    /// resources now and repeat the cleanup when the last driver owner drops.
+    pub fn retain_runtime_cleanup(&mut self, cleanup: impl Fn() + Send + Sync + 'static) {
+        self.runtime_cleanups
+            .push(RuntimeCleanup(Box::new(cleanup)));
+    }
+    fn run_runtime_cleanups(&self) {
+        for cleanup in &self.runtime_cleanups {
+            (cleanup.0)();
+        }
     }
     pub fn set_running_pids_resolver(
         &mut self,
@@ -427,6 +448,11 @@ impl Wire {
                 wire.describe(item.definition(B::PLATFORM));
             }
         }
+        wire.retain_runtime_cleanup(move || {
+            if let Some(captures) = os.captures() {
+                captures.retire_runtime();
+            }
+        });
         *self = wire;
     }
     pub fn is_running(&self) -> bool {
@@ -449,12 +475,27 @@ impl Wire {
         }
         self.sessions.lock().unwrap().clear();
         crate::observations::retire_runtime_scope(&self.instance);
+        if self.recording.is_armed() {
+            let recording = self.recording.clone();
+            let _ = tokio::task::spawn_blocking(move || recording.stop(StopBy::Anyone)).await;
+        }
+        self.run_runtime_cleanups();
     }
     pub fn shutdown(&self) {
+        self.end_sessions();
+        self.run_runtime_cleanups();
+    }
+    fn end_sessions(&self) {
         self.stop_admission();
         let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
         for s in sessions.into_values() {
             s.end(session::SessionEndReason::ProcessExit)
+        }
+        // A session with calls still in flight stops its own recording on drain.
+        if self.recording.is_armed() && self.recording.current_state().owner.is_none() {
+            crate::blocking::run_blocking_section(|| {
+                let _ = self.recording.stop(StopBy::Anyone);
+            });
         }
     }
     pub fn narrow(&mut self, extra: &Restrictions) {
@@ -496,7 +537,36 @@ impl Wire {
 }
 impl Drop for Wire {
     fn drop(&mut self) {
-        self.shutdown()
+        self.end_sessions()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn runtime_cleanups_run_at_shutdown_and_again_at_the_last_drop() {
+        for drain in [true, false] {
+            let mut wire = Wire::new();
+            let held = Arc::new(AtomicBool::new(true));
+            let resource = held.clone();
+            wire.retain_runtime_cleanup(move || resource.store(false, Ordering::Relaxed));
+            let retained = wire.driver.clone();
+            assert!(held.load(Ordering::Relaxed));
+            if drain {
+                wire.drain().await;
+            } else {
+                wire.shutdown();
+            }
+            assert!(!held.load(Ordering::Relaxed));
+            // A worker retained the driver and reacquired the resource.
+            held.store(true, Ordering::Relaxed);
+            drop(wire);
+            assert!(held.load(Ordering::Relaxed));
+            drop(retained);
+            assert!(!held.load(Ordering::Relaxed));
+        }
     }
 }
 

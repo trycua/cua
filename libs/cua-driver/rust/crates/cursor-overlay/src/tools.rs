@@ -30,9 +30,21 @@ pub fn bind_sessions(tools: &mut Wire, registry: Arc<CursorRegistry>) {
     tools.retain_hook(session::register_scoped_cursor_visibility(Arc::new(
         move |id| records.get(id).is_some_and(|record| record.enabled) && OVERLAY.is_visible(id),
     )));
+    let records = registry.clone();
     tools.on_session_end(move |id| {
-        registry.remove(id);
+        records.remove(id);
         OVERLAY.remove(id);
+    });
+    let prefix = tools.runtime_session_key("");
+    tools.retain_runtime_cleanup(move || {
+        for id in registry
+            .sessions()
+            .into_iter()
+            .filter(|id| id.starts_with(&prefix))
+        {
+            registry.remove(&id);
+            OVERLAY.remove(&id);
+        }
     });
 }
 
@@ -95,6 +107,33 @@ impl SessionCursors {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn runtime_cleanup_only_removes_its_own_cursors() {
+        let registry = Arc::new(CursorRegistry::new());
+        let mut wire = Wire::new();
+        bind_sessions(&mut wire, registry.clone());
+        let own = wire.runtime_session_key("test");
+        let other = Wire::new().runtime_session_key("test");
+        // Simulate stale entries with no live session to drive per-session cleanup.
+        let insert = |id: &str| {
+            registry.records.lock().unwrap().insert(
+                id.to_owned(),
+                crate::CursorRecord {
+                    enabled: true,
+                    position: None,
+                },
+            );
+        };
+        insert(&own);
+        insert(&other);
+        wire.drain().await;
+        assert!(registry.get(&own).is_none());
+        insert(&own);
+        drop(wire);
+        assert!(registry.get(&own).is_none());
+        assert!(registry.get(&other).is_some());
+    }
 
     #[tokio::test]
     async fn a_refused_control_reports_why_and_changes_nothing() {

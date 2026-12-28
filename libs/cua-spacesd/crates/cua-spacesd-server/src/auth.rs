@@ -1776,6 +1776,7 @@ mod tests {
             "ComputerService/SetClipboard",
             "ComputerService/GetClipboard",
             "DriverService/CallTool",
+            "DriverService/CallSealedTool",
             "HostSpacesService/CreateHostSpace",
             "HostJobsService/RunHostJobs",
             "SystemService/AttachRelay",

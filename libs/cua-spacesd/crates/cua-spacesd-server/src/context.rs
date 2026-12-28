@@ -192,8 +192,23 @@ impl ServerContext {
     /// unavailable).
     pub fn machine_seal_public_key(&self) -> Vec<u8> {
         self.machine_seal()
-            .map(|k| k.public().0.to_vec())
+            .map(|k| k.public().to_bytes().to_vec())
             .unwrap_or_default()
+    }
+
+    /// Who this guest is for what is sealed to it
+    /// (`GetCapabilitiesResponse::machine_seal_guest_id`), from its own key
+    /// and OS identity. `None` without a key or when the OS identity cannot
+    /// be read.
+    pub fn machine_seal_guest_id(&self) -> Option<String> {
+        let key = self.machine_seal()?.public();
+        match crate::identity::os_identity(&self.inner.config) {
+            Ok(os) => Some(cua_machine_seal::guest_id(key, &os)),
+            Err(e) => {
+                tracing::warn!(error = %e, "sealed calls unavailable: could not read this guest's machine id");
+                None
+            }
+        }
     }
 
     /// The replay guard for unsealing a delivery (S1).

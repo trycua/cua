@@ -1182,6 +1182,7 @@ fn driver_job(
     let spec = JobSpec {
         job_id: String::new(),
         attempt: 0,
+        shared_with: String::new(),
         image: s.image.clone(),
         kind: cua_cluster::model::normalize_auto(&s.kind),
         runtime: s.runtime.clone(),

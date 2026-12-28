@@ -757,8 +757,7 @@ pub fn cleanup_session(owner: &str) {
 
 /// Runtime teardown must also reclaim leases that never acquired an overlay.
 /// The prefix comes from the trusted registry, never a public session label.
-#[cfg(test)]
-fn cleanup_runtime(prefix: &str) {
+pub fn cleanup_runtime(prefix: &str) {
     let owners: Vec<_> = clients()
         .lock()
         .unwrap()

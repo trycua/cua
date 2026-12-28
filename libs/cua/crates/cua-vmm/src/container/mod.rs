@@ -1671,10 +1671,70 @@ pub async fn console_log(endpoint: &str, id: &str, tail: u32) -> Result<Option<S
 fn connect_uri_once(uri: &str) -> std::result::Result<Docker, bollard::errors::Error> {
     let v = bollard::API_DEFAULT_VERSION;
     if uri.starts_with("unix://") || uri.starts_with("npipe://") || uri.starts_with('/') {
-        Docker::connect_with_socket(uri, 120, v)
+        Docker::connect_with_socket(uri, ENGINE_TIMEOUT.as_secs(), v)
     } else {
-        Docker::connect_with_http(uri, 120, v)
+        Docker::connect_with_http(uri, ENGINE_TIMEOUT.as_secs(), v)
     }
+}
+
+/// How long a request to an engine may take ([`bulk_timeout`] for a rootfs).
+const ENGINE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// An engine client that gets a connection of its own from `open` for every
+/// request. `open` decides whether its server may be spoken to: when it fails,
+/// nothing was sent. (bollard's own pipe client asks nobody who serves the pipe.)
+#[cfg(any(windows, test))]
+fn connect_each<F, Fut, S>(open: F) -> std::result::Result<Docker, bollard::errors::Error>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = std::io::Result<S>> + Send + 'static,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let transport = move |mut req: bollard::BollardRequest| {
+        let stream = open();
+        async move {
+            let stream = hyper_util::rt::TokioIo::new(stream.await?);
+            let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
+                .title_case_headers(true)
+                .handshake(stream)
+                .await?;
+            // Carries the bodies, and an exec's stream once it is upgraded.
+            tokio::spawn(conn.with_upgrades());
+            let path = req.uri().path_and_query().cloned();
+            *req.uri_mut() = path.map(Into::into).unwrap_or_default();
+            req.headers_mut().insert(
+                hyper::header::HOST,
+                hyper::header::HeaderValue::from_static("localhost"),
+            );
+            Ok(sender.send_request(req).await?)
+        }
+    };
+    Docker::connect_with_custom_transport(
+        transport,
+        Some("http://localhost"),
+        ENGINE_TIMEOUT.as_secs(),
+        bollard::API_DEFAULT_VERSION,
+    )
+}
+
+/// The engine at `pipe`, one of Cua's own: every connection is checked to be
+/// served by this account before anything is sent on it.
+#[cfg(windows)]
+async fn connect_engine_pipe(pipe: String) -> Result<Docker> {
+    use crate::winpipe::open_verified;
+    // Say what is wrong now rather than on the first request.
+    open_verified(&pipe, Duration::from_secs(2))
+        .await
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => VmmError::PermissionDenied(e.to_string()),
+            std::io::ErrorKind::NotFound => VmmError::Engine(format!("Socket not found: {pipe}")),
+            _ => VmmError::Engine(format!("{pipe}: {e}")),
+        })?;
+    connect_each(move || {
+        let pipe = pipe.clone();
+        async move { open_verified(&pipe, ENGINE_TIMEOUT).await }
+    })
+    .map_err(engine_err)
 }
 
 async fn connect_uri(uri: &str) -> Result<Docker> {
@@ -1687,6 +1747,10 @@ async fn connect_uri(uri: &str) -> Result<Docker> {
         return Err(VmmError::invalid(format!(
             "unsupported engine endpoint '{uri}'"
         )));
+    }
+    #[cfg(windows)]
+    if let Some(pipe) = crate::winpipe::engine_pipe(uri) {
+        return connect_engine_pipe(pipe).await;
     }
     // Docker Desktop's pipe has one listening instance at a time: a client
     // that opens it in the same instant as another gets ERROR_PIPE_BUSY, which
@@ -3953,6 +4017,99 @@ fn pull_fraction(download: Option<f64>, extract: Option<f64>) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    /// An engine on one end of an in-memory stream: answers one request with
+    /// `reply` and returns what it was sent.
+    async fn one_request(mut io: tokio::io::DuplexStream, reply: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let mut got = Vec::new();
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            assert_ne!(io.read_buf(&mut got).await.unwrap(), 0, "closed early");
+        }
+        io.write_all(reply).await.unwrap();
+        String::from_utf8(got).unwrap()
+    }
+
+    #[tokio::test]
+    async fn every_request_opens_a_connection_that_is_checked_first() {
+        let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let docker = connect_each(move || {
+            let seen = seen.clone();
+            async move {
+                let (ours, theirs) = tokio::io::duplex(1024);
+                tokio::spawn(async move {
+                    let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+                    let _ = seen.send(one_request(theirs, reply).await);
+                });
+                Ok(ours)
+            }
+        })
+        .unwrap();
+        for _ in 0..2 {
+            assert_eq!(docker.ping().await.unwrap(), "OK");
+            let sent = requests.recv().await.unwrap();
+            assert!(sent.starts_with("GET /_ping HTTP/1.1\r\n"), "{sent}");
+            assert!(sent.contains("Host: localhost\r\n"), "{sent}");
+        }
+    }
+
+    /// The engine changed hands after the client was made: the next request is
+    /// refused, and the reason reaches the user.
+    #[tokio::test]
+    async fn a_server_that_fails_the_check_gets_no_request() {
+        let docker = connect_each(|| async {
+            Err::<tokio::io::DuplexStream, _>(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "security: belongs to another account",
+            ))
+        })
+        .unwrap();
+        let e = engine_err(docker.ping().await.unwrap_err()).to_string();
+        assert!(e.contains("security: belongs to another account"), "{e}");
+    }
+
+    /// An exec's stream: the connection is upgraded and carries raw bytes.
+    #[tokio::test]
+    async fn an_exec_stream_works_over_a_checked_connection() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let docker = connect_each(|| async {
+            let (ours, mut theirs) = tokio::io::duplex(1024);
+            tokio::spawn(async move {
+                let mut got = Vec::new();
+                // The head and its small JSON body.
+                while !got.ends_with(b"}") {
+                    assert_ne!(theirs.read_buf(&mut got).await.unwrap(), 0);
+                }
+                theirs
+                    .write_all(
+                        b"HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+                let mut input = [0; 4];
+                theirs.read_exact(&mut input).await.unwrap();
+                // One stdout frame that echoes it.
+                theirs.write_all(&[1, 0, 0, 0, 0, 0, 0, 4]).await.unwrap();
+                theirs.write_all(&input).await.unwrap();
+            });
+            Ok(ours)
+        })
+        .unwrap();
+        let StartExecResults::Attached {
+            mut output,
+            mut input,
+        } = docker
+            .start_exec("abc", None::<StartExecOptions>)
+            .await
+            .unwrap()
+        else {
+            panic!("not attached");
+        };
+        input.write_all(b"ping").await.unwrap();
+        input.flush().await.unwrap();
+        let chunk = output.next().await.unwrap().unwrap();
+        assert_eq!(&chunk.into_bytes()[..], b"ping");
+    }
+
     /// A Space that keeps its files starts on plain runsc; restoring a memory
     /// checkpoint, or discarding files, runs under the cua-runsc wrapper.
     #[test]

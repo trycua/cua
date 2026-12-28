@@ -28,9 +28,11 @@
 //! * **A pipe, not a TCP port.** Windows reaches the engine at the named pipe
 //!   `\\.\pipe\cua-engine-<tag>` ([`pipe_name`]), served by the cua daemon:
 //!   each connection runs `socat` in the distribution against Docker's
-//!   socket. Only this user (the pipe's default security) and no remote
-//!   client can connect; Docker is never published on a TCP port.
-//!   [`crate::container::ContainerRuntime`] connects to it unchanged.
+//!   socket. Only this user can connect (the pipe's access list) and no remote
+//!   client; Docker is never published on a TCP port. The name proves nothing:
+//!   [`crate::container::ContainerRuntime`] checks that this user serves the
+//!   pipe before it sends anything, and a pipe somebody else holds is an error
+//!   (`crate::winpipe`).
 //! * **When it cannot.** WSL2 missing, off or without virtualization is
 //!   reported with what to turn on ([`classify_failure`]), never "install
 //!   Docker".
@@ -633,8 +635,44 @@ pub fn install_script() -> String {
 /// setup fails with a clear message instead of every later create doing so.
 pub const HELPER_CHECK: &str = "command -v sh >/dev/null && command -v sleep >/dev/null && command -v chroot >/dev/null && command -v nft >/dev/null && command -v nsenter >/dev/null && command -v ip >/dev/null || { echo 'the runtime image lacks sh, sleep, chroot, nft, nsenter or ip' >&2; exit 1; }";
 
+/// Docker's own log in the distribution. It is on the runtime's disk, which
+/// grows on the user's drive, so it is kept to [`LOG_CAP`].
+const DOCKERD_LOG: &str = "/var/log/dockerd.log";
+/// Past this size the log's end is kept as `dockerd.log.1` (at most this much)
+/// and the log starts over. Between two looks it can pass the cap by what Docker
+/// prints in [`LOG_CHECK_SECS`].
+const LOG_CAP: u64 = 10 << 20;
+/// How often the running engine's log is looked at.
+const LOG_CHECK_SECS: u32 = 30;
+
 /// The program that is the engine: Docker's daemon on [`GUEST_SOCKET`].
-pub const DOCKERD_SCRIPT: &str = "mkdir -p /run/cua && exec dockerd --host=unix:///run/cua/docker.sock --pidfile=/run/cua/dockerd.pid >>/var/log/dockerd.log 2>&1";
+fn dockerd_script() -> String {
+    format!(
+        "mkdir -p /run/cua\n{}",
+        logged_script(
+            "dockerd --host=unix:///run/cua/docker.sock --pidfile=/run/cua/dockerd.pid",
+            DOCKERD_LOG,
+            LOG_CAP,
+            LOG_CHECK_SECS,
+        )
+    )
+}
+
+/// Becomes `program`, appending what it prints to `log`, which is rotated past
+/// `cap` bytes: before `program` starts (an earlier version left it to grow) and
+/// every `secs` while it runs. The log is copied and truncated, as `logrotate`'s
+/// `copytruncate` does: `program` keeps its open file, and appending (`>>`)
+/// makes it go on at the start. The watcher ends with `program`, which has this
+/// shell's process id (`$$`).
+fn logged_script(program: &str, log: &str, cap: u64, secs: u32) -> String {
+    format!(
+        "rotate() {{ [ -f {log} ] && [ $(wc -c < {log}) -gt {cap} ] || return 0; \
+         tail -c {cap} {log} > {log}.1; : > {log}; }}\n\
+         rotate\n\
+         while sleep {secs} && kill -0 $$; do rotate; done </dev/null >/dev/null 2>&1 &\n\
+         exec {program} >>{log} 2>&1"
+    )
+}
 
 /// Docker answers in the distribution.
 pub async fn engine_answers(wsl: &dyn Wsl, distro: &str) -> bool {
@@ -858,10 +896,7 @@ pub async fn start_engine(wsl: &dyn Wsl, name: &str) -> Result<()> {
         }
         if tokio::time::Instant::now() > deadline {
             let log = wsl
-                .run(
-                    &exec_args(name, &["tail", "-n", "5", "/var/log/dockerd.log"]),
-                    20,
-                )
+                .run(&exec_args(name, &["tail", "-n", "5", DOCKERD_LOG]), 20)
                 .await
                 .map(|o| last_lines(&o.text(), 5))
                 .unwrap_or_default();
@@ -876,7 +911,7 @@ pub async fn start_engine(wsl: &dyn Wsl, name: &str) -> Result<()> {
 /// A hidden `wsl.exe` that is Docker. It outlives this process.
 fn spawn_engine(name: &str) -> Result<()> {
     let mut c = std::process::Command::new("wsl.exe");
-    c.args(exec_args(name, &["sh", "-c", DOCKERD_SCRIPT]))
+    c.args(exec_args(name, &["sh", "-c", &dockerd_script()]))
         .env("WSL_UTF8", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -903,15 +938,12 @@ fn spawn_engine(name: &str) -> Result<()> {
 // The pipe
 // ---------------------------------------------------------------------------
 
-/// Whether the engine's pipe is there (served by this or another process).
+/// Whether the engine's pipe is there, served by this process, another one or,
+/// on a shared PC, another user's: connecting and serving tell those apart.
 pub fn pipe_exists() -> bool {
     #[cfg(windows)]
     {
-        match std::fs::metadata(pipe_name()) {
-            Ok(_) => true,
-            // Busy: its one listening instance is taken this instant.
-            Err(e) => e.raw_os_error() == Some(231),
-        }
+        crate::winpipe::exists(&pipe_name())
     }
     #[cfg(not(windows))]
     {
@@ -963,8 +995,9 @@ pub fn reattach() {
                 tokio::time::timeout(std::time::Duration::from_secs(10), list(&WslExe, true)).await;
             if let Ok(Ok(names)) = look
                 && names.iter().any(|n| *n == distro())
+                && let Err(e) = serve_pipe()
             {
-                let _ = serve_pipe();
+                tracing::warn!("{e}");
             }
             BUSY.store(false, SeqCst);
         });
@@ -998,25 +1031,21 @@ pub fn wsl_dial(distro: String) -> Dial {
 
 /// Serves the engine's pipe from this process until it ends: every
 /// connection runs `dial`'s command against Docker's socket. Another process
-/// already serving it is fine.
+/// of this user already serving it is fine; anyone else holding it is an error.
 #[cfg_attr(not(windows), allow(unused_variables))]
 pub fn serve_pipe_with(dial: Dial) -> Result<()> {
     #[cfg(windows)]
     {
-        use tokio::net::windows::named_pipe::ServerOptions;
+        use crate::winpipe::{claim_server, create_server};
         let mut slot = SERVING.lock().unwrap_or_else(|e| e.into_inner());
         if slot.as_ref().is_some_and(|h| !h.is_finished()) {
             return Ok(());
         }
         let name = pipe_name();
-        let first = match ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(&name)
-        {
-            Ok(s) => s,
-            // Access denied or busy: another process serves it.
-            Err(e) if matches!(e.raw_os_error(), Some(5) | Some(231)) => return Ok(()),
+        let first = match claim_server(&name) {
+            Ok(Some(s)) => s,
+            // Another process of this user serves it.
+            Ok(None) => return Ok(()),
             Err(e) => {
                 return Err(VmmError::other(format!(
                     "the built-in Linux runtime cannot open its pipe {name}: {e}"
@@ -1030,10 +1059,7 @@ pub fn serve_pipe_with(dial: Dial) -> Result<()> {
                     break;
                 }
                 let client = server;
-                server = match ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&name)
-                {
+                server = match create_server(&name, false) {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::warn!("the built-in Linux runtime's pipe stopped: {e}");
@@ -1668,6 +1694,78 @@ mod tests {
         assert!(s.contains("appendWindowsPath=false"));
         let j: serde_json::Value = serde_json::from_str(&daemon_json()).unwrap();
         assert_eq!(j["bip"], BRIDGE_CIDR);
-        assert!(!DOCKERD_SCRIPT.contains("tcp://"), "no TCP listener");
+        assert!(!dockerd_script().contains("tcp://"), "no TCP listener");
+    }
+
+    #[test]
+    fn docker_s_log_is_capped() {
+        let s = dockerd_script();
+        assert!(s.contains("[ $(wc -c < /var/log/dockerd.log) -gt 10485760 ]"));
+        assert!(s.contains("\nexec dockerd --host=unix:///run/cua/docker.sock "));
+        assert!(s.ends_with(" >>/var/log/dockerd.log 2>&1"), "{s}");
+        // wsl.exe gets it as one argument: nothing in it needs escaping there.
+        assert!(!s.contains(['"', '\\']), "{s}");
+    }
+
+    #[cfg(unix)]
+    fn sh(script: &str) -> std::process::Child {
+        std::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap()
+    }
+
+    /// An earlier version's log: only its end is kept, and the engine's first
+    /// lines go to a new one.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_outgrew_its_cap_is_cut_before_the_engine_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("dockerd.log");
+        let old = dir.path().join("dockerd.log.1");
+        std::fs::write(&log, format!("{}the end", "x".repeat(5000))).unwrap();
+        let script = logged_script("echo started", log.to_str().unwrap(), 100, 1);
+        assert!(sh(&script).wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "started\n");
+        let kept = std::fs::read_to_string(&old).unwrap();
+        assert!(kept.len() == 100 && kept.ends_with("the end"), "{kept}");
+
+        // Below the cap it is appended to.
+        assert!(sh(&script).wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "started\nstarted\n");
+    }
+
+    /// An engine that prints for weeks: its log is rotated under it, and it
+    /// goes on at the start of the emptied file.
+    #[cfg(unix)]
+    #[test]
+    fn a_running_engine_s_log_is_rotated() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("dockerd.log");
+        let old = dir.path().join("dockerd.log.1");
+        let go = dir.path().join("go");
+        // Prints 400 bytes, waits for the rotation, prints one line and ends.
+        let engine = dir.path().join("engine");
+        std::fs::write(
+            &engine,
+            format!(
+                "printf '%0400d' 0; while [ ! -e {} ]; do sleep 0.1; done; echo after\n",
+                go.display()
+            ),
+        )
+        .unwrap();
+        let program = format!("sh {}", engine.display());
+        let mut child = sh(&logged_script(&program, log.to_str().unwrap(), 100, 1));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let len = |p: &std::path::Path| std::fs::metadata(p).map_or(0, |m| m.len());
+        while !(len(&old) == 100 && len(&log) == 0) {
+            assert!(std::time::Instant::now() < end, "the log was not rotated");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        std::fs::write(&go, "").unwrap();
+        assert!(child.wait().unwrap().success());
+        // At the start of the file, not after a hole where the old text was.
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "after\n");
     }
 }

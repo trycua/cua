@@ -77,6 +77,8 @@ pub mod tree;
 pub mod types;
 #[cfg(feature = "vnc")]
 pub mod vnc;
+#[cfg(any(windows, test))]
+mod winpipe;
 
 pub use error::{Result, VmmError};
 pub use exec::{ExecChunk, ExecOutput, ExecRequest, GuestExec, PrefixExec, SshExec};

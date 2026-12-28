@@ -51,8 +51,6 @@ use spawn::{PtyMaster, SpawnSpec, Spawned};
 
 /// Capability feature for the exec ledger and fencing epoch.
 pub const EXEC_LEDGER_FEATURE: &str = "process.exec_ledger";
-/// Default keepalive interval on process streams.
-pub const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Metadata fallback for the keepalive interval, in milliseconds.
 pub const KEEPALIVE_METADATA: &str = "x-cua-keepalive-interval-ms";
 /// Exited processes are kept at least this long...
@@ -78,6 +76,25 @@ const COALESCE_BELOW: usize = 16 * 1024;
 struct InputState {
     writer: Option<Box<dyn AsyncWrite + Send + Unpin>>,
     sequences: HashMap<String, u64>,
+    partial: Option<PartialInput>,
+}
+
+impl InputState {
+    fn new(writer: Option<Box<dyn AsyncWrite + Send + Unpin>>) -> Self {
+        Self {
+            writer,
+            sequences: HashMap::new(),
+            partial: None,
+        }
+    }
+}
+
+/// Sequenced input whose request went away while the process was not reading:
+/// `written` bytes of it are in the pipe, so its retry goes on from there.
+struct PartialInput {
+    writer_id: String,
+    sequence: u64,
+    written: usize,
 }
 
 /// One managed process.
@@ -741,10 +758,7 @@ impl ProcessManager {
             } else {
                 Output::with_digest(scrollback)
             }),
-            input: tokio::sync::Mutex::new(InputState {
-                writer,
-                sequences: HashMap::new(),
-            }),
+            input: tokio::sync::Mutex::new(InputState::new(writer)),
             end: Mutex::new(None),
             attached: AtomicU32::new(0),
             timed_out: AtomicBool::new(false),
@@ -842,7 +856,6 @@ impl ProcessManager {
                 Err(error) => end.error = format!("wait failed: {error}"),
             }
             *waited.end.lock().expect("end lock") = Some((end.clone(), Instant::now()));
-            waited.input.lock().await.writer = None;
             if !waited.request_id.is_empty() {
                 // Recorded before the output closes, so a client that saw
                 // `ProcessEnd` finds the outcome in the ledger.
@@ -860,6 +873,9 @@ impl ProcessManager {
             waited.output.close();
             manager.refresh_count();
             manager.sweep();
+            // Last: a write that waits for something the process left behind
+            // to read holds this lock until it sees the end reported above.
+            waited.input.lock().await.writer = None;
         });
         self.refresh_count();
         Ok(Started::New(entry))
@@ -947,10 +963,7 @@ impl ProcessManager {
             pty: None,
             started_at: SystemTime::now(),
             output: Arc::new(Output::new(1024)),
-            input: tokio::sync::Mutex::new(InputState {
-                writer: None,
-                sequences: HashMap::new(),
-            }),
+            input: tokio::sync::Mutex::new(InputState::new(None)),
             end: Mutex::new(exited_ago.map(|ago| {
                 (
                     ProcessEnd {
@@ -1164,19 +1177,42 @@ fn keepalive_interval<T>(
     field: Option<&cua_proto::wkt::Duration>,
     request: &Request<T>,
 ) -> Duration {
-    duration(field)
-        .filter(|d| !d.is_zero())
-        .or_else(|| {
-            request
-                .metadata()
-                .get(KEEPALIVE_METADATA)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|ms| *ms > 0)
-                .map(Duration::from_millis)
-        })
-        .unwrap_or(DEFAULT_KEEPALIVE)
-        .max(Duration::from_millis(100))
+    let asked = duration(field).filter(|d| !d.is_zero()).or_else(|| {
+        request
+            .metadata()
+            .get(KEEPALIVE_METADATA)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(Duration::from_millis)
+    });
+    crate::util::keepalive(asked)
+}
+
+fn process_exited() -> Status {
+    status(
+        Code::FailedPrecondition,
+        ErrorReason::Unspecified,
+        "process has exited",
+    )
+}
+
+/// Runs a write to the input of `entry`, but not past the end of the process:
+/// something it started can hold the pipe open without ever reading it.
+async fn until_exit(
+    entry: &ProcessEntry,
+    write: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Result<(), Status> {
+    tokio::select! {
+        biased;
+        written = write => written.map_err(|e| {
+            status(
+                Code::FailedPrecondition,
+                ErrorReason::DeliveryFailed,
+                format!("write: {e}"),
+            )
+        }),
+        _ = entry.ended() => Err(process_exited()),
+    }
 }
 
 /// Writes one input chunk, enforcing sequence rules.
@@ -1231,30 +1267,45 @@ async fn apply_input(
             _ => {}
         }
     }
-    let Some(writer) = state.writer.as_mut() else {
+    if !entry.running() {
+        return Err(process_exited());
+    }
+    let InputState {
+        writer,
+        sequences,
+        partial,
+    } = &mut *state;
+    let Some(writer) = writer.as_mut() else {
         return Err(status(
             Code::FailedPrecondition,
             ErrorReason::Unspecified,
-            if entry.running() {
-                "stdin is closed or was not requested (set StartProcessRequest.stdin)"
-            } else {
-                "process has exited"
-            },
+            "stdin is closed or was not requested (set StartProcessRequest.stdin)",
         ));
     };
-    writer
-        .write_all(bytes)
-        .await
-        .and(writer.flush().await)
-        .map_err(|e| {
-            status(
-                Code::FailedPrecondition,
-                ErrorReason::DeliveryFailed,
-                format!("write: {e}"),
-            )
-        })?;
+    let written = partial
+        .take()
+        .filter(|p| sequence != 0 && p.sequence == sequence && p.writer_id == writer_id)
+        .map_or(0, |p| p.written.min(bytes.len()));
+    // Kept up to date as the bytes go out: this request can be cancelled at
+    // any wait.
+    let progress = partial.insert(PartialInput {
+        writer_id: writer_id.to_owned(),
+        sequence,
+        written,
+    });
+    until_exit(entry, async {
+        while progress.written < bytes.len() {
+            match writer.write(&bytes[progress.written..]).await? {
+                0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                n => progress.written += n,
+            }
+        }
+        writer.flush().await
+    })
+    .await?;
+    *partial = None;
     if sequence != 0 {
-        state.sequences.insert(writer_id.to_owned(), sequence);
+        sequences.insert(writer_id.to_owned(), sequence);
     }
     Ok(SendInputResponse {
         applied_sequence: sequence,
@@ -1458,10 +1509,7 @@ impl ProcessService for ProcessServiceImpl {
                 // VEOF (Ctrl-D) at the start of a line ends input in canonical
                 // mode; Windows consoles take Ctrl-Z then Enter.
                 let eof: &[u8] = if cfg!(windows) { b"\x1a\r" } else { b"\x04" };
-                writer
-                    .write_all(eof)
-                    .await
-                    .map_err(|e| crate::error::internal(format!("write EOF: {e}")))?;
+                until_exit(&entry, writer.write_all(eof)).await?;
             }
         } else if let Some(mut writer) = state.writer.take() {
             let _ = writer.shutdown().await;
@@ -1877,5 +1925,88 @@ mod tests {
         assert_eq!(manager_in(dir.path()).epoch().unwrap(), 5);
         unfenced.send_signal(Signal::Kill, true).unwrap();
         exited(&unfenced).await;
+    }
+
+    fn shell(script: &str) -> StartProcessRequest {
+        StartProcessRequest {
+            config: Some(ProcessConfig {
+                command: "sh".into(),
+                args: vec!["-c".into(), script.into()],
+                ..Default::default()
+            }),
+            stdin: true,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(unix)]
+    fn started(manager: &Arc<ProcessManager>, script: &str) -> Arc<ProcessEntry> {
+        match manager.start(&shell(script)).unwrap() {
+            Started::New(entry) => entry,
+            _ => panic!("not started"),
+        }
+    }
+
+    #[cfg(unix)]
+    fn stdin(bytes: Vec<u8>) -> cua_proto::env::v1::ProcessInput {
+        cua_proto::env::v1::ProcessInput {
+            input: Some(Input::Stdin(bytes)),
+        }
+    }
+
+    /// What a process started may hold its input open and never read it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stuck_write_does_not_hide_the_end() {
+        let manager = manager();
+        let entry = started(
+            &manager,
+            "exec 3<&0; sleep 15 <&3 >/dev/null 2>&1 & sleep 1; exit 7",
+        );
+        let input = stdin(vec![b'x'; 1024 * 1024]);
+        let ended = async { tokio::join!(apply_input(&entry, Some(&input), 0, ""), entry.ended()) };
+        let (written, end) = tokio::time::timeout(Duration::from_secs(10), ended)
+            .await
+            .expect("the end was never reported");
+        assert_eq!(written.unwrap_err().code(), Code::FailedPrecondition);
+        assert_eq!(end.exit_code, Some(7));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sequenced_input_cut_off_halfway_is_not_repeated() {
+        let manager = manager();
+        let entry = started(&manager, "sleep 1; cksum");
+        let bytes: Vec<u8> = (0..400_000u32).flat_map(u32::to_le_bytes).collect();
+        let input = stdin(bytes[..1_000_000].to_vec());
+        // The pipe is full long before the end: the request is cancelled.
+        let first = apply_input(&entry, Some(&input), 1, "w");
+        let first = tokio::time::timeout(Duration::from_millis(300), first).await;
+        assert!(first.is_err());
+        let retried = apply_input(&entry, Some(&input), 1, "w").await.unwrap();
+        assert!(!retried.duplicate);
+        drop(entry.input.lock().await.writer.take());
+        entry.ended().await;
+        let output = entry.output.read_from(0, 1024);
+        let output = String::from_utf8_lossy(&output.chunks[0].data).into_owned();
+        assert_eq!(output.split_whitespace().nth(1), Some("1000000"));
+    }
+
+    #[tokio::test]
+    async fn an_endless_keepalive_does_not_end_the_stream() {
+        use futures_util::StreamExt as _;
+        let service = ProcessServiceImpl::new(manager());
+        let mut request = shell("sleep 1; exit 3");
+        request.keepalive_interval = Some(cua_proto::wkt::Duration {
+            seconds: i64::MAX,
+            nanos: 0,
+        });
+        let events = service.start_process(Request::new(request)).await.unwrap();
+        let events: Vec<_> = events.into_inner().collect().await;
+        let last = events.into_iter().last().unwrap().unwrap();
+        let Some(Event::End(end)) = last.event.unwrap().event else {
+            panic!("no end");
+        };
+        assert_eq!(end.exit_code, Some(3));
     }
 }

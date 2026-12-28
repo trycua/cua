@@ -103,6 +103,42 @@ struct Transfer {
     honor_gitignore: bool,
     ttl: Duration,
     expires: Instant,
+    /// Set once the transfer left `transfers`: a request that was waiting for
+    /// it must not touch its staging directory any more.
+    closed: bool,
+}
+
+impl Transfer {
+    /// Stores one chunk at the end of what entry `index` has. Blocking.
+    ///
+    /// The staged file is cut back to the received length first: a write that
+    /// failed halfway leaves part of its chunk, and appending the retried
+    /// chunk after it would publish a corrupt file under the right digest.
+    fn append(&mut self, index: usize, data: &[u8]) -> Result<(), Status> {
+        use std::io::{Seek as _, Write as _};
+        let path = self.staging.join(&self.accepted[index].relative_path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io_status(&e, parent))?;
+        }
+        let received = self.received[index];
+        let written = (|| {
+            let mut out = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)?;
+            if out.metadata()?.len() < received {
+                return Err(std::io::Error::other("the staged file lost data"));
+            }
+            out.set_len(received)?;
+            out.seek(SeekFrom::Start(received))?;
+            out.write_all(data)
+        })();
+        written.map_err(|e| io_status(&e, &path))?;
+        self.hashers[index].update(data);
+        self.received[index] = received + data.len() as u64;
+        Ok(())
+    }
 }
 
 /// The gRPC service.
@@ -233,8 +269,9 @@ impl TeleportServiceImpl {
         for id in ids {
             let entry = self.transfers.lock().expect("transfers").get(&id).cloned();
             if let Some(entry) = entry {
-                let transfer = entry.lock().await;
-                if transfer.expires <= now {
+                let mut transfer = entry.lock().await;
+                if !transfer.closed && transfer.expires <= now {
+                    transfer.closed = true;
                     let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
                     self.transfers.lock().expect("transfers").remove(&id);
                 }
@@ -716,7 +753,13 @@ impl TeleportService for TeleportServiceImpl {
         // Staging inside the destination keeps the final renames on one
         // filesystem.
         let staging = root.join(format!(".cua-transfer-{}", crate::util::random_id(9)));
-        tokio::fs::create_dir_all(&staging)
+        // Private: a file gets its own mode only when it is published.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = tokio::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        builder
+            .create(&staging)
             .await
             .map_err(|e| io_status(&e, &staging))?;
         let ttl = duration(body.ttl.as_ref())
@@ -726,7 +769,7 @@ impl TeleportService for TeleportServiceImpl {
         let count = accepted.len();
         let transfer = Transfer {
             root,
-            staging,
+            staging: staging.clone(),
             accepted,
             ignored,
             received: vec![0; count],
@@ -736,12 +779,26 @@ impl TeleportService for TeleportServiceImpl {
             honor_gitignore: body.honor_gitignore,
             ttl,
             expires: Instant::now() + ttl,
+            closed: false,
         };
         let response = progress(&body.transfer_id, &transfer);
-        self.transfers.lock().expect("transfers").insert(
-            body.transfer_id,
-            Arc::new(tokio::sync::Mutex::new(transfer)),
-        );
+        let existing = {
+            use std::collections::hash_map::Entry;
+            let mut transfers = self.transfers.lock().expect("transfers");
+            match transfers.entry(body.transfer_id.clone()) {
+                Entry::Occupied(entry) => Some(entry.get().clone()),
+                Entry::Vacant(entry) => {
+                    entry.insert(Arc::new(tokio::sync::Mutex::new(transfer)));
+                    None
+                }
+            }
+        };
+        // The same transfer was begun by another request meanwhile.
+        if let Some(existing) = existing {
+            let _ = tokio::fs::remove_dir(&staging).await;
+            let transfer = existing.lock().await;
+            return Ok(Response::new(progress(&body.transfer_id, &transfer)));
+        }
         Ok(Response::new(response))
     }
 
@@ -758,7 +815,10 @@ impl TeleportService for TeleportServiceImpl {
             .get(&body.transfer_id)
             .cloned()
             .ok_or_else(|| session_not_found("transfer", &body.transfer_id))?;
-        let mut transfer = entry.lock().await;
+        let mut transfer = entry.lock_owned().await;
+        if transfer.closed {
+            return Err(session_not_found("transfer", &body.transfer_id));
+        }
         let index = body.index as usize;
         let file = transfer
             .accepted
@@ -769,37 +829,33 @@ impl TeleportService for TeleportServiceImpl {
             return Err(crate::error::invalid("directories carry no content"));
         }
         let received = transfer.received[index];
-        let end = body.offset + body.data.len() as u64;
-        if end > file.size {
+        let end = body
+            .offset
+            .checked_add(body.data.len() as u64)
+            .filter(|end| *end <= file.size);
+        let Some(end) = end else {
             return Err(StatusBuilder::new(
                 Code::InvalidArgument,
                 ErrorReason::LimitExceeded,
                 format!(
-                    "{}: chunk ends at {end}, past the declared size {}",
-                    file.relative_path, file.size
+                    "{}: chunk of {} bytes at {} ends past the declared size {}",
+                    file.relative_path,
+                    body.data.len(),
+                    body.offset,
+                    file.size
                 ),
             )
             .build());
-        }
+        };
         let duplicate = if body.offset == received {
-            let path = transfer.staging.join(&file.relative_path);
-            if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| io_status(&e, parent))?;
-            }
-            let mut out = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .await
-                .map_err(|e| io_status(&e, &path))?;
-            out.write_all(&body.data)
-                .await
-                .map_err(|e| io_status(&e, &path))?;
-            out.flush().await.map_err(|e| io_status(&e, &path))?;
-            transfer.hashers[index].update(&body.data);
-            transfer.received[index] = end;
+            // On a blocking thread that holds the transfer: a cancelled
+            // request ends with the chunk stored and counted, or neither.
+            transfer = tokio::task::spawn_blocking(move || {
+                transfer.append(index, &body.data)?;
+                Ok::<_, Status>(transfer)
+            })
+            .await
+            .map_err(|e| crate::error::internal(e.to_string()))??;
             false
         } else if end <= received {
             true
@@ -825,7 +881,10 @@ impl TeleportService for TeleportServiceImpl {
             .get(&body.transfer_id)
             .cloned()
             .ok_or_else(|| session_not_found("transfer", &body.transfer_id))?;
-        let transfer = entry.lock().await;
+        let mut transfer = entry.lock().await;
+        if transfer.closed {
+            return Err(session_not_found("transfer", &body.transfer_id));
+        }
         // Verify every file first; nothing is published on a mismatch.
         for (index, file) in transfer.accepted.iter().enumerate() {
             if file.directory {
@@ -897,9 +956,6 @@ impl TeleportService for TeleportServiceImpl {
             } else {
                 target.clone()
             };
-            tokio::fs::rename(&staged, &final_path)
-                .await
-                .map_err(|e| io_status(&e, &final_path))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -908,9 +964,12 @@ impl TeleportService for TeleportServiceImpl {
                 } else {
                     crate::filesystem::remote_mode(file.mode)
                 };
-                let _ =
-                    std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(mode));
+                // Before the rename: it may be a private file.
+                let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(mode));
             }
+            tokio::fs::rename(&staged, &final_path)
+                .await
+                .map_err(|e| io_status(&e, &final_path))?;
             if let Some(mtime) = &file.modified_at {
                 if let Ok(handle) = std::fs::File::options().write(true).open(&final_path) {
                     let _ = handle.set_modified(system_time(mtime));
@@ -924,6 +983,7 @@ impl TeleportService for TeleportServiceImpl {
         }
         let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
         let destination = transfer.root.display().to_string();
+        transfer.closed = true;
         drop(transfer);
         self.transfers
             .lock()
@@ -954,7 +1014,8 @@ impl TeleportService for TeleportServiceImpl {
             .expect("transfers")
             .remove(&body.transfer_id)
             .ok_or_else(|| session_not_found("transfer", &body.transfer_id))?;
-        let transfer = entry.lock().await;
+        let mut transfer = entry.lock().await;
+        transfer.closed = true;
         let _ = tokio::fs::remove_dir_all(&transfer.staging).await;
         Ok(Response::new(AbortReceiveFilesResponse {}))
     }
@@ -1571,5 +1632,148 @@ mod tests {
         #[cfg(unix)]
         assert!(h.data.join("outside").exists());
         assert!(h.service.ledger_store().read("kept").unwrap().is_some());
+    }
+
+    fn transfer_of(name: &str, content: &[u8]) -> BeginReceiveFilesRequest {
+        BeginReceiveFilesRequest {
+            transfer_id: "t".into(),
+            entries: vec![TransferEntry {
+                relative_path: name.into(),
+                size: content.len() as u64,
+                sha256: hex_digest(Sha256::digest(content)),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn part(offset: u64, data: &[u8]) -> Request<ReceiveFilesChunkRequest> {
+        Request::new(ReceiveFilesChunkRequest {
+            transfer_id: "t".into(),
+            offset,
+            data: data.to_vec(),
+            ..Default::default()
+        })
+    }
+
+    fn commit() -> Request<CommitReceiveFilesRequest> {
+        Request::new(CommitReceiveFilesRequest {
+            transfer_id: "t".into(),
+        })
+    }
+
+    /// The staging directories in the folder that transfers land in.
+    fn staging_dirs(h: &Harness) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(h.service.downloads()).unwrap().flatten();
+        entries
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".cua-transfer-")
+            })
+            .map(|e| e.path())
+            .collect()
+    }
+
+    fn receiving() -> Harness {
+        let mut h = harness();
+        let downloads = tempfile::tempdir().unwrap();
+        let config = ServerConfig {
+            downloads_dir: Some(downloads.path().to_path_buf()),
+            ..h.ctx.config().clone()
+        };
+        h._dirs.push(downloads);
+        let ctx = ServerContext::new(config, None);
+        h.service = TeleportServiceImpl::new(ctx.clone(), h.service.receiver.clone());
+        h.ctx = ctx;
+        h
+    }
+
+    #[tokio::test]
+    async fn what_a_failed_chunk_left_behind_is_not_published() {
+        let h = receiving();
+        let begin = transfer_of("notes.txt", b"hello world");
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        h.service
+            .receive_files_chunk(part(0, b"hello"))
+            .await
+            .unwrap();
+        // The next chunk got half way when the disk filled up.
+        let mut file = std::fs::File::options()
+            .append(true)
+            .open(staging_dirs(&h)[0].join("notes.txt"))
+            .unwrap();
+        std::io::Write::write_all(&mut file, b" wo").unwrap();
+        h.service
+            .receive_files_chunk(part(5, b" world"))
+            .await
+            .unwrap();
+        let done = h.service.commit_receive_files(commit()).await.unwrap();
+        let path = &done.get_ref().files[0].path;
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "hello world");
+    }
+
+    #[tokio::test]
+    async fn a_chunk_past_every_offset_is_refused() {
+        let h = receiving();
+        let begin = transfer_of("f", b"content");
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        let refused = h.service.receive_files_chunk(part(u64::MAX, b"lost")).await;
+        assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn a_modification_time_that_does_not_exist_is_no_reason_to_stop() {
+        let h = receiving();
+        let mut begin = transfer_of("f", b"content");
+        begin.entries[0].modified_at = Some(cua_proto::wkt::Timestamp {
+            seconds: i64::MAX,
+            nanos: i32::MAX,
+        });
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        h.service
+            .receive_files_chunk(part(0, b"content"))
+            .await
+            .unwrap();
+        let done = h.service.commit_receive_files(commit()).await.unwrap();
+        assert_eq!(done.get_ref().files.len(), 1);
+        assert!(staging_dirs(&h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_transfer_begun_twice_at_once_stages_once() {
+        let h = receiving();
+        let begin = || {
+            let request = Request::new(transfer_of("f", b"content"));
+            h.service.begin_receive_files(request)
+        };
+        let (one, two) = tokio::join!(begin(), begin());
+        assert_eq!(one.unwrap().into_inner(), two.unwrap().into_inner());
+        assert_eq!(staging_dirs(&h).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn files_on_their_way_are_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let h = receiving();
+        let begin = transfer_of("f", b"content");
+        h.service
+            .begin_receive_files(Request::new(begin))
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&staging_dirs(&h)[0])
+            .unwrap()
+            .permissions();
+        assert_eq!(mode.mode() & 0o777, 0o700);
     }
 }

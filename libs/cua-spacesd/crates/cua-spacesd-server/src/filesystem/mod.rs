@@ -6,6 +6,7 @@
 
 pub mod offworker;
 pub mod paths;
+pub mod relay_write;
 mod relocate;
 pub mod runas;
 pub mod watch;
@@ -44,6 +45,7 @@ use crate::error::{io_status, session_not_found, status, StatusBuilder};
 use crate::util::{duration, hex_digest, random_id, timestamp};
 
 use paths::entry_info_with_metadata;
+use relay_write::RelayedWrite;
 use runas::{Acting, RunAs};
 use write::{AtomicWriter, WriteTarget};
 use xattr::Attributes;
@@ -254,7 +256,7 @@ impl FilesystemServiceImpl {
         let (offset, length) = (body.offset, body.length);
         let open_path = path.to_path_buf();
         let (staged, sha) = tokio::task::spawn_blocking(move || {
-            let file = std::fs::File::open(&open_path).map_err(|e| io_status(&e, &open_path))?;
+            let file = paths::open_for_read(&open_path)?;
             disk.stage(&file, offset, length, slot - 1)
                 .map_err(|e| crate::error::internal(format!("bulk lane: {e}")))
         })
@@ -368,6 +370,12 @@ pub fn confine(grant: &crate::auth::ViewerGrant, path: PathBuf) -> Result<PathBu
                     )));
                 }
                 break;
+            }
+            // Something is there that does not resolve, such as a symlink to
+            // a file that does not exist yet: opening it for writing would
+            // create that file, wherever it is.
+            Err(_) if std::fs::symlink_metadata(probe).is_ok() => {
+                return Err(denied(&format!("{} does not resolve", probe.display())));
             }
             Err(_) => match probe.parent() {
                 Some(parent) => probe = parent,
@@ -737,10 +745,7 @@ impl FilesystemService for FilesystemServiceImpl {
                 format!("{}: not a directory", path.display()),
             ));
         }
-        let keepalive = duration(body.keepalive_interval.as_ref())
-            .filter(|d| !d.is_zero())
-            .unwrap_or(Duration::from_secs(30))
-            .max(Duration::from_millis(100));
+        let keepalive = crate::util::keepalive(duration(body.keepalive_interval.as_ref()));
         // Watch events flow through a bounded queue; a full queue becomes an
         // overflow notice instead of blocking the notifier thread.
         let (events_tx, mut events_rx) = mpsc::channel::<watch::WatchMessage>(4096);
@@ -929,11 +934,7 @@ impl FilesystemService for FilesystemServiceImpl {
         if body.bulk_slot != 0 {
             return self.read_file_bulk(&path, &meta, &body).await;
         }
-        let mut file = offworker::OffWorker::new(
-            tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| io_status(&e, &path))?,
-        );
+        let mut file = offworker::OffWorker::new(paths::open_for_read_async(&path).await?);
         if body.offset > 0 {
             file.seek(std::io::SeekFrom::Start(body.offset))
                 .await
@@ -1031,47 +1032,21 @@ impl FilesystemService for FilesystemServiceImpl {
         let (acting, path) = self
             .acting_path(viewer.as_deref(), &header.run_as, &header.path)
             .await?;
-        if let Acting::Other(_, mut client) = acting {
+        if let Acting::Other(_, client) = acting {
             let mut header = header;
             header.path = path.display().to_string();
             header.run_as.clear();
-            let (tx, rx) = mpsc::channel::<WriteFileRequest>(8);
-            let (failed_tx, mut failed_rx) = tokio::sync::oneshot::channel::<Status>();
-            tx.send(WriteFileRequest {
-                message: Some(WriteMessage::Header(header)),
-            })
-            .await
-            .map_err(|_| crate::error::internal("file helper is gone"))?;
-            // Relay the client's stream. If it breaks, the call to the
-            // helper is dropped (cancelled) rather than ended, so the helper
-            // discards the partial file instead of publishing it.
-            let pump = tokio::spawn(async move {
-                loop {
-                    match stream.message().await {
-                        Ok(Some(message)) => {
-                            if tx.send(message).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(None) => return,
-                        Err(status) => {
-                            let _ = failed_tx.send(status);
-                            return;
-                        }
-                    }
+            let mut write = RelayedWrite::start(client, header).await?;
+            loop {
+                let message = tokio::select! {
+                    message = stream.message() => message?,
+                    status = write.ended() => return Err(status),
+                };
+                match message {
+                    Some(message) => write.send(message).await?,
+                    None => return write.finish().await,
                 }
-            });
-            let call = client.write_file(ReceiverStream::new(rx));
-            tokio::pin!(call);
-            let result = tokio::select! {
-                result = &mut call => result,
-                Ok(status) = &mut failed_rx => {
-                    pump.abort();
-                    return Err(status);
-                }
-            };
-            pump.abort();
-            return result;
+            }
         }
         let mut writer = AtomicWriter::create(target_for(path, &header)?).await?;
         loop {
@@ -1221,14 +1196,15 @@ impl FilesystemService for FilesystemServiceImpl {
             .as_mut()
             .ok_or_else(|| session_not_found("upload", &body.upload_id))?;
         let received = writer.written();
-        let end = body.offset + len as u64;
+        // None: past any offset, so neither the next chunk nor a repeated one.
+        let end = body.offset.checked_add(len as u64);
         let duplicate = if body.offset == received {
             match &slot {
                 Some((n, buf)) => writer.write(&buf.as_slice()[..*n as usize]).await?,
                 None => writer.write(&std::mem::take(&mut body.data)).await?,
             }
             false
-        } else if end <= received {
+        } else if end.is_some_and(|end| end <= received) {
             true
         } else {
             return Err(StatusBuilder::new(
@@ -1363,6 +1339,9 @@ impl FilesystemService for FilesystemServiceImpl {
         }))
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod remote_mode_tests {

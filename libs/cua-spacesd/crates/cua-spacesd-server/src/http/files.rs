@@ -39,7 +39,7 @@ use cua_proto::env::v1::read_file_response::Message as ReadMessage;
 use cua_proto::env::v1::write_file_request::Message as WriteMessage;
 use cua_proto::env::v1::{
     ErrorReason, FileType, ReadFileRequest, ReadFileResponse, StatRequest, WriteFileHeader,
-    WriteFileRequest, WriteFileResponse, WriteMode,
+    WriteFileRequest, WriteMode,
 };
 use cua_relay::grants::{LINK_DEVICE, LINK_ISSUED, LINK_USER};
 use futures_util::StreamExt;
@@ -50,6 +50,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::auth::{RelayCaller, LINK_KEY_PERIOD};
 use crate::context::ServerContext;
+use crate::filesystem::paths::open_for_read_async;
+use crate::filesystem::relay_write::RelayedWrite;
 use crate::filesystem::runas::Acting;
 use crate::filesystem::write::{AtomicWriter, WriteTarget};
 use crate::filesystem::FsState;
@@ -479,13 +481,11 @@ async fn serve(
 }
 
 /// Where an upload's bytes go: an atomic writer in this process, or a
-/// `WriteFile` call to the helper of the user the URL acts as.
+/// `WriteFile` call to the helper of the user the URL acts as. Dropping
+/// either unfinished discards the partial file.
 enum Sink {
     Local(Box<AtomicWriter>),
-    Remote {
-        tx: tokio::sync::mpsc::Sender<WriteFileRequest>,
-        call: tokio::task::JoinHandle<Result<WriteFileResponse, tonic::Status>>,
-    },
+    Remote(RelayedWrite),
 }
 
 /// A refusal ready to send (boxed: a response is large).
@@ -508,57 +508,31 @@ impl Sink {
                 AtomicWriter::create(target)
                     .await
                     .map(|w| Sink::Local(Box::new(w)))
-                    .map_err(|e| failure(&e))
             }
-            Acting::Other(_, mut client) => {
-                let (tx, rx) = tokio::sync::mpsc::channel::<WriteFileRequest>(8);
-                tx.send(WriteFileRequest {
-                    message: Some(WriteMessage::Header(WriteFileHeader {
-                        path: path.display().to_string(),
-                        mode: WriteMode::Overwrite as i32,
-                        create_parents: verified.create_parents,
-                        ..Default::default()
-                    })),
-                })
-                .await
-                .map_err(|_| {
-                    Box::new(text(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "file helper is gone",
-                    ))
-                })?;
-                let call = tokio::spawn(async move {
-                    client
-                        .write_file(tokio_stream::wrappers::ReceiverStream::new(rx))
-                        .await
-                        .map(tonic::Response::into_inner)
-                });
-                Ok(Sink::Remote { tx, call })
+            Acting::Other(_, client) => {
+                let header = WriteFileHeader {
+                    path: path.display().to_string(),
+                    mode: WriteMode::Overwrite as i32,
+                    create_parents: verified.create_parents,
+                    ..Default::default()
+                };
+                RelayedWrite::start(client, header).await.map(Sink::Remote)
             }
         }
+        .map_err(|e| failure(&e))
     }
 
     async fn write(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         match self {
             Sink::Local(writer) => writer.write(bytes).await.map_err(|e| failure(&e)),
-            Sink::Remote { tx, call } => {
+            Sink::Remote(write) => {
                 for piece in bytes.chunks(crate::config::MAX_CHUNK_BYTES as usize) {
-                    let sent = tx
+                    write
                         .send(WriteFileRequest {
                             message: Some(WriteMessage::Data(piece.to_vec())),
                         })
-                        .await;
-                    if sent.is_err() {
-                        // The helper ended the call early: its status is
-                        // the real reason.
-                        return Err(match call.await {
-                            Ok(Err(status)) => failure(&status),
-                            _ => Box::new(text(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "file helper is gone",
-                            )),
-                        });
-                    }
+                        .await
+                        .map_err(|e| failure(&e))?;
                 }
                 Ok(())
             }
@@ -568,38 +542,21 @@ impl Sink {
     /// Publishes the file: its entry and digest.
     async fn finish(self) -> Result<(String, u64, String), Failure> {
         match self {
-            Sink::Local(writer) => writer
-                .finish(0, "")
-                .await
-                .map(|(entry, sha256)| (entry.path, entry.size, sha256))
-                .map_err(|e| failure(&e)),
-            Sink::Remote { tx, call } => {
-                drop(tx);
-                match call.await {
-                    Ok(Ok(response)) => {
-                        let entry = response.entry.unwrap_or_default();
-                        Ok((entry.path, entry.size, response.sha256))
-                    }
-                    Ok(Err(status)) => Err(failure(&status)),
-                    Err(_) => Err(Box::new(text(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "file helper is gone",
-                    ))),
-                }
-            }
+            Sink::Local(writer) => writer.finish(0, "").await,
+            Sink::Remote(write) => write.finish().await.map(|response| {
+                let response = response.into_inner();
+                (response.entry.unwrap_or_default(), response.sha256)
+            }),
         }
+        .map(|(entry, sha256)| (entry.path, entry.size, sha256))
+        .map_err(|e| failure(&e))
     }
 
     /// Discards the partial file.
     async fn abort(self) {
         match self {
             Sink::Local(writer) => writer.abort().await,
-            // Cancelling the call (not ending it) makes the helper drop the
-            // partial file.
-            Sink::Remote { tx, call } => {
-                call.abort();
-                drop(tx);
-            }
+            Sink::Remote(write) => drop(write),
         }
     }
 }
@@ -871,9 +828,9 @@ async fn get(
         });
         return builder.body(Body::from_stream(bytes)).expect("response");
     }
-    let mut file = match tokio::fs::File::open(&path).await {
+    let mut file = match open_for_read_async(&path).await {
         Ok(f) => f,
-        Err(e) => return *failure(&crate::error::io_status(&e, &path)),
+        Err(e) => return *failure(&e),
     };
     if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return text(StatusCode::INTERNAL_SERVER_ERROR, "seek failed");
@@ -1391,5 +1348,61 @@ mod tests {
         assert_eq!(parse_range("bytes=50-500", 100), Some((50, 99)));
         assert_eq!(parse_range("bytes=100-", 100), None);
         assert_eq!(parse_range("bytes=0-1,5-6", 100), None);
+    }
+
+    #[tokio::test]
+    async fn an_upload_through_a_helper_that_is_cut_off_changes_nothing() {
+        use crate::filesystem::tests::{partial_files, served};
+        let client = served(ServerConfig::default()).await;
+        let user = crate::process::spawn::UserInfo {
+            name: "other".into(),
+            ..crate::process::spawn::lookup_user(&crate::process::spawn::current_user_name())
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f");
+        std::fs::write(&dest, "old").unwrap();
+        let verified = Verified {
+            path: dest.display().to_string(),
+            content_type: String::new(),
+            download_name: String::new(),
+            run_as: "other".into(),
+            create_parents: false,
+        };
+        let upload = |body: Body| {
+            let acting = Acting::Other(user.clone(), client.clone());
+            let (dest, verified) = (dest.clone(), &verified);
+            async move { put(acting, dest, verified, &mut body.into_data_stream()).await }
+        };
+        type Chunk = Result<&'static str, std::io::Error>;
+
+        // The uploader disconnects: the request is dropped where it is.
+        let half =
+            futures_util::stream::iter([Chunk::Ok("half")]).chain(futures_util::stream::pending());
+        {
+            let upload = upload(Body::from_stream(half));
+            tokio::pin!(upload);
+            tokio::select! {
+                _ = &mut upload => panic!("the body never ends"),
+                () = partial_files(dir.path(), 1) => {}
+            }
+        }
+        partial_files(dir.path(), 0).await;
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+
+        // Or its connection breaks.
+        let broken = futures_util::stream::iter([
+            Chunk::Ok("half"),
+            Chunk::Err(std::io::ErrorKind::ConnectionReset.into()),
+        ]);
+        let refused = upload(Body::from_stream(broken)).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        partial_files(dir.path(), 0).await;
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+
+        let whole = futures_util::stream::iter([Chunk::Ok("new "), Chunk::Ok("content")]);
+        let created = upload(Body::from_stream(whole)).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new content");
     }
 }

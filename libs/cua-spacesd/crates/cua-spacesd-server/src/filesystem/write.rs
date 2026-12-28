@@ -16,7 +16,7 @@ use crate::error::{io_status, status, StatusBuilder};
 use crate::util::{hex_digest, random_id};
 
 use super::offworker::OffWorker;
-use super::paths::entry_info;
+use super::paths::{entry_info, open_no_pipe};
 use super::xattr::{self, Attributes};
 
 /// Parameters of one write.
@@ -136,7 +136,7 @@ fn open_output(target: &WriteTarget) -> Result<Opened, Status> {
         });
     }
     let path = part.as_deref().unwrap_or(&target.dest);
-    let file = options.open(path).map_err(|e| io_status(&e, path))?;
+    let file = open_no_pipe(&mut options, path)?;
     let part = part.map(|path| OffWorker::new(PartFile(Some(path))));
     if !target.attributes.values.is_empty() {
         #[cfg(unix)]

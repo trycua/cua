@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -31,11 +31,12 @@ use cua_proto::env::v1::{
     ServiceState, ServiceStatus, Signal, StartProcessRequest,
 };
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt as _;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
-use super::{ProcessManager, Started};
+use super::{spawn, ProcessManager, Started};
 use crate::util::{duration, timestamp};
 
 /// Tag prefix of a service's processes.
@@ -45,6 +46,8 @@ pub const FEATURE: &str = "process.services";
 
 const DEFAULT_BACKOFF_MIN: Duration = Duration::from_secs(1);
 const DEFAULT_BACKOFF_MAX: Duration = Duration::from_secs(60);
+/// Longest wait between runs. Also keeps the next start a time that exists.
+const LONGEST_BACKOFF: Duration = Duration::from_secs(24 * 60 * 60);
 /// A run this long resets the backoff.
 const STABLE_AFTER: Duration = Duration::from_secs(60);
 const DEFAULT_PROBE_INTERVAL: Duration = Duration::from_secs(10);
@@ -283,6 +286,17 @@ fn read_private(path: &Path) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     open_private(OpenOptions::new().read(true), path)?.read_to_end(&mut data)?;
     Ok(data)
+}
+
+/// The last `max` bytes of a file, and whether it holds more. Reads no more
+/// than that: a log may be as large as its owner allowed.
+fn read_private_tail(path: &Path, max: u64) -> io::Result<(Vec<u8>, bool)> {
+    let mut file = open_private(OpenOptions::new().read(true), path)?;
+    let skipped = file.metadata()?.len().saturating_sub(max);
+    file.seek(io::SeekFrom::Start(skipped))?;
+    let mut data = Vec::new();
+    file.take(max).read_to_end(&mut data)?;
+    Ok((data, skipped > 0))
 }
 
 /// Replaces `path` with a `0600` file holding `bytes`, durably: a crash
@@ -611,19 +625,15 @@ impl ServiceManager {
             0 => DEFAULT_TAIL,
             n => n.min(MAX_TAIL),
         };
-        let current = read_private(&self.log_path(name)).unwrap_or_default();
+        let (current, truncated) =
+            read_private_tail(&self.log_path(name), tail).unwrap_or_default();
+        let need = tail - current.len() as u64;
         let mut data = Vec::new();
-        if (current.len() as u64) < tail {
-            let older = read_private(&self.dir.join(format!("{name}.log.1"))).unwrap_or_default();
-            let need = (tail - current.len() as u64) as usize;
-            let from = older.len().saturating_sub(need);
-            data.extend_from_slice(&older[from..]);
+        if need > 0 {
+            let older = self.dir.join(format!("{name}.log.1"));
+            data = read_private_tail(&older, need).unwrap_or_default().0;
         }
         data.extend_from_slice(&current);
-        let truncated = data.len() as u64 > tail;
-        if truncated {
-            data.drain(..data.len() - tail as usize);
-        }
         Ok((data, truncated))
     }
 
@@ -670,11 +680,12 @@ impl ServiceManager {
         let policy = RestartPolicy::try_from(spec.restart).unwrap_or(RestartPolicy::Always);
         let min = duration(spec.backoff_min.as_ref())
             .filter(|d| !d.is_zero())
-            .unwrap_or(DEFAULT_BACKOFF_MIN);
+            .unwrap_or(DEFAULT_BACKOFF_MIN)
+            .min(LONGEST_BACKOFF);
         let max = duration(spec.backoff_max.as_ref())
             .filter(|d| !d.is_zero())
             .unwrap_or(DEFAULT_BACKOFF_MAX)
-            .max(min);
+            .clamp(min, LONGEST_BACKOFF);
         let mut backoff = min;
         let mut first = true;
         loop {
@@ -741,8 +752,8 @@ impl ServiceManager {
                 tokio::spawn(async move { manager.pump_logs(&spec, &entry).await })
             };
             let probe = spec.probe.clone().map(|p| {
-                let (unit, entry) = (unit.clone(), entry.clone());
-                tokio::spawn(async move { probe_loop(&unit, &entry, p).await })
+                let (manager, unit, entry) = (self.clone(), unit.clone(), entry.clone());
+                tokio::spawn(async move { probe_loop(&manager.processes, &unit, &entry, p).await })
             });
             let end = tokio::select! {
                 end = entry.ended() => Some(end),
@@ -877,7 +888,12 @@ fn describe_end(end: &ProcessEnd) -> String {
 
 /// Checks a run's health until it ends; `threshold` failures in a row end
 /// the run (the policy then restarts it).
-async fn probe_loop(unit: &Unit, entry: &super::ProcessEntry, probe: HealthProbe) {
+async fn probe_loop(
+    processes: &ProcessManager,
+    unit: &Unit,
+    entry: &super::ProcessEntry,
+    probe: HealthProbe,
+) {
     let interval = duration(probe.interval.as_ref())
         .filter(|d| !d.is_zero())
         .unwrap_or(DEFAULT_PROBE_INTERVAL);
@@ -899,7 +915,7 @@ async fn probe_loop(unit: &Unit, entry: &super::ProcessEntry, probe: HealthProbe
         if client.is_none() && !probe.http.is_empty() {
             client = probe_client(&probe.http).await;
         }
-        let result = tokio::time::timeout(timeout, check(&probe, client.as_ref()))
+        let result = tokio::time::timeout(timeout, check(processes, &probe, client.as_ref()))
             .await
             .unwrap_or_else(|_| Err(format!("no answer within {}s", timeout.as_secs_f32())));
         if result.is_err() {
@@ -937,9 +953,13 @@ async fn probe_loop(unit: &Unit, entry: &super::ProcessEntry, probe: HealthProbe
 }
 
 /// One health check.
-async fn check(probe: &HealthProbe, client: Option<&reqwest::Client>) -> Result<(), String> {
+async fn check(
+    processes: &ProcessManager,
+    probe: &HealthProbe,
+    client: Option<&reqwest::Client>,
+) -> Result<(), String> {
     if let Some(cmd) = &probe.exec {
-        return exec_probe(cmd).await;
+        return exec_probe(processes, cmd).await;
     }
     if !probe.tcp.is_empty() {
         return tokio::net::TcpStream::connect(probe.tcp.as_str())
@@ -951,28 +971,82 @@ async fn check(probe: &HealthProbe, client: Option<&reqwest::Client>) -> Result<
     http_probe(client, &probe.http).await
 }
 
-async fn exec_probe(cmd: &ProcessConfig) -> Result<(), String> {
-    let mut c = tokio::process::Command::new(&cmd.command);
-    c.args(&cmd.args).envs(&cmd.env).kill_on_drop(true);
-    if !cmd.cwd.is_empty() {
-        c.current_dir(&cmd.cwd);
+/// Bytes of a check's stderr looked at for its last line.
+const PROBE_STDERR_TAIL: usize = 4 * 1024;
+
+/// A running check. Dropped before it ended (it took too long, or the run it
+/// checks is over), it is killed with everything it started.
+struct ProbeChild(spawn::ChildProc);
+
+impl Drop for ProbeChild {
+    fn drop(&mut self) {
+        // The id is there only until the child is reaped, so it cannot be
+        // another process's by now. The check leads its own group.
+        #[cfg(unix)]
+        if let Some(pid) = self.0.id().and_then(|id| i32::try_from(id).ok()) {
+            if pid > 1 {
+                // SAFETY: kill(2) takes no pointers.
+                unsafe { libc::kill(-pid, libc::SIGKILL) };
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = self.0.start_kill();
     }
-    let out = c
-        .output()
-        .await
-        .map_err(|e| format!("{}: {e}", cmd.command))?;
-    if out.status.success() {
-        Ok(())
-    } else {
-        let tail = String::from_utf8_lossy(&out.stderr);
-        Err(format!(
-            "exited with {}{}",
-            out.status,
-            tail.lines()
-                .last()
-                .map(|l| format!(": {l}"))
-                .unwrap_or_default()
-        ))
+}
+
+/// Runs a check like the service itself: the same user, environment (never
+/// this process's own secrets) and default directory.
+async fn exec_probe(processes: &ProcessManager, cmd: &ProcessConfig) -> Result<(), String> {
+    let request = StartProcessRequest {
+        config: Some(cmd.clone()),
+        ..Default::default()
+    };
+    let spec = processes
+        .resolve_spec(&request)
+        .map_err(|e| e.message().to_owned())?;
+    let failed = |e: io::Error| format!("{}: {e}", cmd.command);
+    let spawned = spawn::spawn_pipes(&spec).map_err(failed)?;
+    let mut child = ProbeChild(spawned.child);
+    // Read while it runs, or a full pipe would stop it.
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let status = {
+        let output = async {
+            tokio::join!(
+                read_last(spawned.stdout, 0, &mut stdout),
+                read_last(spawned.stderr, PROBE_STDERR_TAIL, &mut stderr),
+            )
+        };
+        tokio::pin!(output);
+        tokio::select! {
+            status = child.0.wait() => {
+                // What is left in the pipe, which something it started may
+                // hold open.
+                let _ = tokio::time::timeout(Duration::from_millis(200), &mut output).await;
+                status
+            }
+            _ = &mut output => child.0.wait().await,
+        }
+    }
+    .map_err(failed)?;
+    if status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&stderr);
+    let last = stderr.lines().last().map(|l| format!(": {l}"));
+    Err(format!("exited with {status}{}", last.unwrap_or_default()))
+}
+
+/// Reads to the end, keeping the last `keep` bytes in `tail`.
+async fn read_last(
+    reader: Option<Box<dyn tokio::io::AsyncRead + Send + Unpin>>,
+    keep: usize,
+    tail: &mut Vec<u8>,
+) {
+    let Some(mut reader) = reader else { return };
+    let mut buf = vec![0u8; 16 * 1024];
+    while let Ok(n @ 1..) = reader.read(&mut buf).await {
+        tail.extend_from_slice(&buf[..n]);
+        tail.drain(..tail.len().saturating_sub(keep));
     }
 }
 
@@ -1302,6 +1376,119 @@ mod tests {
             drop(other);
             assert!(m.locks.lock().unwrap().is_empty());
         }
+
+        fn probed(script: &str, timeout: Duration) -> ServiceSpec {
+            let mut spec = sleeper("web");
+            spec.probe = Some(HealthProbe {
+                exec: shell("probe", script).config,
+                interval: Some(crate::util::proto_duration(Duration::from_millis(50))),
+                timeout: Some(crate::util::proto_duration(timeout)),
+                start_period: Some(crate::util::proto_duration(Duration::from_secs(600))),
+                ..Default::default()
+            });
+            spec
+        }
+
+        fn live(m: &ServiceManager) -> Live {
+            m.unit("web").unwrap().state.lock().unwrap().clone()
+        }
+
+        /// Runs itself again: the token is in the daemon's own environment.
+        #[test]
+        fn a_check_does_not_get_the_access_token() {
+            const NAME: &str =
+                "process::services::tests::running::a_check_does_not_get_the_access_token";
+            if std::env::var_os("CUA_ENV_TOKEN").is_none() {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", NAME])
+                    .env("CUA_ENV_TOKEN", "secret")
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                return;
+            }
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let data = tempfile::tempdir().unwrap();
+                let m = start(data.path());
+                let script = r#"echo "token=$CUA_ENV_TOKEN" >&2; exit 1"#;
+                m.put(probed(script, Duration::from_secs(10)))
+                    .await
+                    .unwrap();
+                eventually("a check", || !live(&m).probe_error.is_empty()).await;
+                let error = live(&m).probe_error;
+                assert!(error.ends_with(": token="), "{error}");
+                m.delete("web").await.unwrap();
+            });
+        }
+
+        #[tokio::test]
+        async fn a_check_that_takes_too_long_leaves_nothing_running() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            let pid_file = data.path().join("pid");
+            let script = format!(
+                "test -e {0} && exit 0; sleep 20 & echo $! > {0}; wait",
+                pid_file.display()
+            );
+            m.put(probed(&script, Duration::from_millis(500)))
+                .await
+                .unwrap();
+            // Checked again, so the first check timed out.
+            eventually("a healthy check", || {
+                live(&m).state == ServiceState::Running && pid_file.exists()
+            })
+            .await;
+            let pid = std::fs::read_to_string(&pid_file).unwrap();
+            let pid: libc::pid_t = pid.trim().parse().unwrap();
+            assert!(pid > 1);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            // SAFETY: signal 0 only asks whether the process exists.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(Instant::now() < deadline, "the check's child still runs");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            m.delete("web").await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn an_endless_backoff_is_only_a_long_one() {
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            let mut spec = shell("web", "exit 1");
+            spec.backoff_min = Some(crate::util::proto_duration(Duration::from_secs(
+                i64::MAX as u64,
+            )));
+            m.put(spec).await.unwrap();
+            let unit = m.unit("web").unwrap();
+            eventually("a backoff", || {
+                let status = m.status_of(&unit);
+                status.state == ServiceState::Backoff as i32 && status.next_start_at.is_some()
+            })
+            .await;
+            m.delete("web").await.unwrap();
+        }
+
+        #[test]
+        fn the_end_of_a_huge_log_is_read_alone() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let _guard = runtime.enter();
+            let data = tempfile::tempdir().unwrap();
+            let m = start(data.path());
+            m.insert(sleeper("web"));
+            private_dir(&m.dir).unwrap();
+            let mut log = File::create(m.log_path("web")).unwrap();
+            // Sparse, and more than any machine could load; the smaller size
+            // is for file systems that refuse the larger.
+            let size = [1u64 << 54, 1 << 43]
+                .into_iter()
+                .find(|size| log.set_len(*size).is_ok())
+                .unwrap();
+            log.seek(io::SeekFrom::Start(size)).unwrap();
+            log.write_all(b"the end").unwrap();
+            let (tail, truncated) = m.logs("web", 7).unwrap();
+            assert_eq!(tail, b"the end");
+            assert!(truncated);
+        }
     }
 
     /// Answers each HTTPS request with `status`.
@@ -1358,9 +1545,10 @@ mod tests {
                 http: url.into(),
                 ..Default::default()
             };
-            let result = tokio::runtime::Runtime::new()
-                .unwrap()
-                .block_on(check(&probe, Some(&client)));
+            let result = tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let ctx = crate::context::ServerContext::new(Default::default(), None);
+                check(&ProcessManager::new(ctx), &probe, Some(&client)).await
+            });
             println!("probe result: {result:?}");
             return;
         }

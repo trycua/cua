@@ -44,3 +44,45 @@ export function pairingLinkRelay(input: string): string | null {
     return null;
   }
 }
+
+/** The relay a code joins through when nothing names another (`cua_host::DEFAULT_RELAY_URL`). */
+export const DEFAULT_RELAY_URL = "https://relay.cua.ai";
+
+/**
+ * A relay address in the one form that is both shown and used, or null when
+ * it can't be a relay: http(s) only, and no user name or password, which
+ * could make another host look like Cua's.
+ */
+export function relayAddress(relay: string): string | null {
+  try {
+    const url = new URL(relay.trim());
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return null;
+    return url.href.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
+}
+
+/** Where a code would take this computer. */
+export interface JoinTarget {
+  /** The canonical code, or null while the text isn't one. */
+  code: string | null;
+  /** The relay named with the code, as given; null for the default one. */
+  relay: string | null;
+  /** The relay's address to show, or null when the named one can't be used. */
+  address: string | null;
+  /** The code is still the one a link filled in. */
+  fromLink: boolean;
+}
+
+/**
+ * Reads what is in the code field, opened with `link` (its code and relay).
+ * A link typed or pasted there names its own relay. The opening link's relay
+ * goes only with the opening link's code, never with another code.
+ */
+export function joinTarget(input: string, link: { code: string; relay: string | null }): JoinTarget {
+  const code = normalizePairingCode(input);
+  const fromLink = code !== null && code === normalizePairingCode(link.code);
+  const relay = pairingLinkRelay(input) ?? (fromLink && !input.includes("/add/") ? (link.relay ?? pairingLinkRelay(link.code)) : null);
+  return { code, relay, address: relayAddress(relay ?? DEFAULT_RELAY_URL), fromLink };
+}

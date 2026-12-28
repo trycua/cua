@@ -15,9 +15,11 @@
 //! - `presence_publish` hands the local pointer to the SDK's `CursorSender`
 //!   (at most every 33 ms, newest wins, show/hide and target changes at
 //!   once);
-//! - `presence_leave`, or the window closing, leaves.
+//! - `presence_leave`, or the window closing, leaves. A join is registered
+//!   before it starts, so a window that closes meanwhile cancels it.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,7 +28,7 @@ use cua_spaces::presence::{
     now_ms, Cursor, CursorSender, Identity, Participant, PresenceEvent, PresenceSession,
 };
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tokio::sync::oneshot;
 
 use crate::commands::AppState;
@@ -39,17 +41,66 @@ const EVENT_WAIT: Duration = Duration::from_secs(1);
 /// Event name emitted to the joining webview.
 pub const PRESENCE_EVENT: &str = "presence-event";
 
-struct Joined {
+/// What a join ends with when its window closed first.
+const WINDOW_CLOSED: &str = "the window closed before presence was joined";
+
+struct Entry {
     window: String,
-    sender: CursorSender,
-    leave: Option<oneshot::Sender<()>>,
+    /// `None` while the join is in flight.
+    sender: Option<CursorSender>,
+    leave: oneshot::Sender<()>,
 }
 
-/// Live presence sessions by handle.
+/// Presence sessions by handle, joining and joined.
 #[derive(Default)]
 pub struct PresenceSessions {
     next: AtomicU64,
-    live: Mutex<HashMap<String, Joined>>,
+    live: Mutex<HashMap<String, Entry>>,
+}
+
+/// A join in flight, registered for its window. Dropping it (the join
+/// failed) removes the registration.
+struct Joining {
+    sessions: Arc<PresenceSessions>,
+    handle: String,
+    left: oneshot::Receiver<()>,
+}
+
+impl Drop for Joining {
+    fn drop(&mut self) {
+        let mut live = self.sessions.live.lock().unwrap();
+        if live.get(&self.handle).is_some_and(|e| e.sender.is_none()) {
+            live.remove(&self.handle);
+        }
+    }
+}
+
+/// Runs `join` for the window `label`, registered from the start. When the
+/// window closes first, `join` is dropped, which ends its stream and with it
+/// the presence on the Space; a session that was just joined leaves.
+/// `window_open` says whether the window still exists: one that closed
+/// before the registration signals nothing.
+async fn join_for_window(
+    sessions: &Arc<PresenceSessions>,
+    label: &str,
+    window_open: impl Fn() -> bool,
+    join: impl Future<Output = CmdResult<PresenceSession>>,
+) -> CmdResult<(String, PresenceSession, oneshot::Receiver<()>)> {
+    let mut joining = sessions.begin(label);
+    if !window_open() {
+        return Err(WINDOW_CLOSED.into());
+    }
+    let session = tokio::select! {
+        biased;
+        _ = &mut joining.left => return Err(WINDOW_CLOSED.into()),
+        joined = join => joined?,
+    };
+    if !window_open() || !sessions.joined(&joining.handle, session.sender()) {
+        let _ = session.leave().await;
+        return Err(WINDOW_CLOSED.into());
+    }
+    let left = std::mem::replace(&mut joining.left, oneshot::channel().1);
+    Ok((joining.handle.clone(), session, left))
 }
 
 /// A participant, as the TS SDK's `PresenceParticipant`.
@@ -245,21 +296,26 @@ pub async fn presence_join(
     sessions: State<'_, Arc<PresenceSessions>>,
     space_id: String,
 ) -> CmdResult<JoinInfo> {
-    // The account's claims only while a user is signed in.
-    let signed_in = state.0.account_status().await.identity.is_some();
-    let account = signed_in.then(|| state.0.session().profile()).flatten();
-    let os_user = std::env::var("USER").ok();
-    let space = state
-        .0
-        .spaces()
-        .space(&space_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    let session = space
-        .join_presence(identity(account.as_ref(), os_user.as_deref()), JOIN_TIMEOUT)
-        .await
-        .map_err(|e| e.to_string())?;
-    let handle = format!("p{}", sessions.next.fetch_add(1, Ordering::Relaxed) + 1);
+    let label = window.label().to_string();
+    let registry = sessions.inner().clone();
+    let join = async {
+        // The account's claims only while a user is signed in.
+        let signed_in = state.0.account_status().await.identity.is_some();
+        let account = signed_in.then(|| state.0.session().profile()).flatten();
+        let os_user = std::env::var("USER").ok();
+        let space = state
+            .0
+            .spaces()
+            .space(&space_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        space
+            .join_presence(identity(account.as_ref(), os_user.as_deref()), JOIN_TIMEOUT)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let window_open = || app.get_webview_window(&label).is_some();
+    let (handle, session, left) = join_for_window(&registry, &label, window_open, join).await?;
     let info = JoinInfo {
         handle: handle.clone(),
         me: session.me().into(),
@@ -278,18 +334,7 @@ pub async fn presence_join(
         },
         datagrams: session.uses_datagrams(),
     };
-    let (leave_tx, leave_rx) = oneshot::channel();
-    sessions.live.lock().unwrap().insert(
-        handle.clone(),
-        Joined {
-            window: window.label().to_string(),
-            sender: session.sender(),
-            leave: Some(leave_tx),
-        },
-    );
-    let label = window.label().to_string();
-    let registry = sessions.inner().clone();
-    tauri::async_runtime::spawn(pump(app, label, handle, session, leave_rx, registry));
+    tauri::async_runtime::spawn(pump(app, label, handle, session, left, registry));
     Ok(info)
 }
 
@@ -343,7 +388,7 @@ pub async fn presence_publish(
         .lock()
         .unwrap()
         .get(&handle)
-        .map(|j| j.sender.clone());
+        .and_then(|e| e.sender.clone());
     let Some(sender) = sender else {
         return Err(format!("unknown presence session {handle}"));
     };
@@ -362,23 +407,51 @@ pub fn presence_leave(sessions: State<'_, Arc<PresenceSessions>>, handle: String
 }
 
 impl PresenceSessions {
-    /// Signals the session's pump to leave.
-    pub fn leave(&self, handle: &str) {
-        if let Some(mut j) = self.live.lock().unwrap().remove(handle) {
-            if let Some(tx) = j.leave.take() {
-                let _ = tx.send(());
-            }
+    /// Registers a join for `window` before it starts.
+    fn begin(self: &Arc<Self>, window: &str) -> Joining {
+        let handle = format!("p{}", self.next.fetch_add(1, Ordering::Relaxed) + 1);
+        let (leave, left) = oneshot::channel();
+        self.live.lock().unwrap().insert(
+            handle.clone(),
+            Entry {
+                window: window.to_string(),
+                sender: None,
+                leave,
+            },
+        );
+        Joining {
+            sessions: self.clone(),
+            handle,
+            left,
         }
     }
 
-    /// Leaves every session a closed window joined.
+    /// The join of `handle` succeeded. False when it was left meanwhile.
+    fn joined(&self, handle: &str, sender: CursorSender) -> bool {
+        match self.live.lock().unwrap().get_mut(handle) {
+            Some(entry) => {
+                entry.sender = Some(sender);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Cancels the join in flight, or signals the session's pump to leave.
+    pub fn leave(&self, handle: &str) {
+        if let Some(entry) = self.live.lock().unwrap().remove(handle) {
+            let _ = entry.leave.send(());
+        }
+    }
+
+    /// Leaves every session a closed window joined or is joining.
     pub fn window_closed(&self, label: &str) {
         let handles: Vec<String> = self
             .live
             .lock()
             .unwrap()
             .iter()
-            .filter(|(_, j)| j.window == label)
+            .filter(|(_, e)| e.window == label)
             .map(|(h, _)| h.clone())
             .collect();
         for h in handles {
@@ -453,6 +526,105 @@ mod tests {
             serde_json::to_value(&beat).unwrap(),
             json!({"kind": "heartbeat", "participantIds": ["p1"]})
         );
+    }
+
+    #[tokio::test]
+    async fn closing_the_window_cancels_a_join_in_flight() {
+        let sessions = Arc::new(PresenceSessions::default());
+        // Dropped with the join: what ends the stream to the Space.
+        let (held, mut dropped) = oneshot::channel::<()>();
+        let (started, running) = oneshot::channel();
+        let task = tokio::spawn({
+            let sessions = sessions.clone();
+            async move {
+                let join = async move {
+                    let _held = held;
+                    let _ = started.send(());
+                    std::future::pending().await
+                };
+                join_for_window(&sessions, "viewer-a", || true, join)
+                    .await
+                    .map(|_| ())
+            }
+        });
+        running.await.unwrap();
+        // Another window closing changes nothing.
+        sessions.window_closed("viewer-b");
+        tokio::task::yield_now().await;
+        assert!(dropped.try_recv() == Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(sessions.live.lock().unwrap().len(), 1);
+
+        sessions.window_closed("viewer-a");
+        assert_eq!(task.await.unwrap(), Err(WINDOW_CLOSED.to_string()));
+        assert!(dropped.try_recv() == Err(oneshot::error::TryRecvError::Closed));
+        assert!(sessions.live.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_join_or_a_window_already_gone_leaves_no_registration() {
+        let sessions = Arc::new(PresenceSessions::default());
+        let failed = join_for_window(&sessions, "v", || true, async { Err("no".into()) }).await;
+        assert_eq!(failed.map(|_| ()), Err("no".to_string()));
+        assert!(sessions.live.lock().unwrap().is_empty());
+        let gone = join_for_window(&sessions, "v", || false, async {
+            panic!("a closed window joins nothing")
+        });
+        assert_eq!(gone.await.map(|_| ()), Err(WINDOW_CLOSED.to_string()));
+        assert!(sessions.live.lock().unwrap().is_empty());
+    }
+
+    /// Against the in-process spacesd mock: the window closes just as the
+    /// Space answers the join, and the others on it see the viewer leave.
+    #[tokio::test]
+    async fn a_join_that_finishes_as_its_window_closes_leaves_the_space() {
+        use cua_spacesd_client::testing::{MockAuth, MockServer};
+        const TOKEN: &str = "presence-join-token-0123456789abcdef";
+        let srv = MockServer::start(MockAuth {
+            token: Some(TOKEN.into()),
+            ..Default::default()
+        })
+        .await;
+        srv.state.advertise(&["presence"]);
+        let home = tempfile::tempdir().unwrap();
+        let spaces = cua_spaces::Spaces::builder().home(home.path()).build();
+        let url = format!("http://{}", srv.addr);
+        let info = spaces
+            .add(&url, Some(TOKEN.into()), Some("presence-join".into()))
+            .await
+            .unwrap();
+        let space = spaces.space(&info.id).await.unwrap();
+        let who = || identity(None, Some("sam"));
+        let mut other = space.join_presence(who(), JOIN_TIMEOUT).await.unwrap();
+
+        let sessions = Arc::new(PresenceSessions::default());
+        let join = async {
+            let session = space.join_presence(who(), JOIN_TIMEOUT).await;
+            sessions.window_closed("viewer-a");
+            session.map_err(|e| e.to_string())
+        };
+        let closed = join_for_window(&sessions, "viewer-a", || true, join).await;
+        assert_eq!(closed.map(|_| ()), Err(WINDOW_CLOSED.to_string()));
+        assert!(sessions.live.lock().unwrap().is_empty());
+        other
+            .wait_for(JOIN_TIMEOUT, 20, |e| {
+                matches!(e, PresenceEvent::Left { .. })
+            })
+            .await
+            .expect("the viewer left");
+
+        // A window that stays open keeps its session until it closes.
+        let join = async {
+            let session = space.join_presence(who(), JOIN_TIMEOUT).await;
+            session.map_err(|e| e.to_string())
+        };
+        let (handle, session, mut left) = join_for_window(&sessions, "viewer-a", || true, join)
+            .await
+            .unwrap();
+        assert!(sessions.live.lock().unwrap()[&handle].sender.is_some());
+        assert!(left.try_recv().is_err());
+        sessions.window_closed("viewer-a");
+        assert!(left.try_recv().is_ok());
+        session.leave().await.unwrap();
     }
 
     #[test]

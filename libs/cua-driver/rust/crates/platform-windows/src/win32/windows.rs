@@ -400,6 +400,19 @@ pub(crate) fn visible_windows(pid: u32) -> Vec<u64> {
     search.found
 }
 
+/// Whether `class` is the Win32 popup menu window class (`#32768`).
+fn is_win32_menu_class(class: &str) -> bool {
+    class == "#32768"
+}
+
+/// Whether `hwnd` is an open Win32 popup menu (`#32768`) belonging to `pid`.
+/// Win32 menus are top-level windows with no `GW_OWNER`.
+pub(crate) fn is_menu_of(pid: u32, hwnd: u64) -> bool {
+    hwnd != 0
+        && window_owner_pid(hwnd) == Some(pid)
+        && is_win32_menu_class(&window_class_name(HWND(hwnd as *mut _)))
+}
+
 /// Whether the thread of `hwnd` is showing a menu.
 fn shows_menu(hwnd: HWND) -> bool {
     let mut info = GUITHREADINFO {
@@ -1245,6 +1258,15 @@ mod exact_window_tests {
         assert!(!window_is_on_screen(false, Some(false), 396, 0));
         assert!(!window_is_on_screen(false, Some(false), 0, 100));
         assert!(!window_is_on_screen(false, Some(false), -1, 100));
+    }
+
+    #[test]
+    fn win32_menu_class_matches_only_exact_menu_class() {
+        assert!(is_win32_menu_class("#32768"));
+        assert!(!is_win32_menu_class("#327681"));
+        assert!(!is_win32_menu_class("Button"));
+        assert!(!is_win32_menu_class(""));
+        assert!(!is_menu_of(1, 0));
     }
 }
 

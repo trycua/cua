@@ -23,6 +23,11 @@
 //!   spacesd), until the account has been authorized again at its old role
 //!   or the mark outlives every ticket that could predate it.
 //!
+//! An agent's ticket is minted for `<account>/<agent>`. It is its account's:
+//! [`parse_ticket`] takes the two apart, so what is revoked, erased or cut for
+//! the account covers its agents. A mark on `<account>/<agent>` itself refuses
+//! that agent's tickets only ([`Marks`]).
+//!
 //! A signed file link (`/files?...&sig=`) names the account it was signed
 //! for the same way ([`parse_link`]) and is held to the same marks, and to
 //! one more rule: an account the relay has not seen on the machine is
@@ -149,11 +154,34 @@ pub struct Revoked {
     pub role: u8,
 }
 
+/// The marks a ticket is held to on one machine ([`Grants::lookup`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Marks {
+    /// The account's own: it holds for all its agents too.
+    pub account: Option<Revoked>,
+    /// Those of single agents of the account, by agent id.
+    pub agents: BTreeMap<String, Revoked>,
+}
+
+/// Splits the principal `<account>/<agent>` a machine gives an account's
+/// agent. The machine strips `/` from the agent's id, so the last one
+/// separates them. A name without an account part is left whole: an empty
+/// account would match no mark.
+fn split_agent(principal: &str) -> (&str, Option<&str>) {
+    match principal.rsplit_once('/') {
+        Some((account, agent)) if !account.is_empty() => (account, Some(agent)),
+        _ => (principal, None),
+    }
+}
+
 /// A ticket's claims, read without verifying it (the machine does that).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TicketInfo {
-    /// The account it was minted for (`p`, without a `viewer:` prefix).
+    /// The account it was minted for (`p`, without a `viewer:` prefix and
+    /// the agent).
     pub user: String,
+    /// The account's agent it was minted for, if it was one.
+    pub agent: Option<String>,
     /// The minting call's relay assertion `iat` (seconds), when the
     /// machine records it.
     pub issued: Option<u64>,
@@ -220,13 +248,10 @@ pub fn parse_ticket(ticket: &str) -> Option<TicketInfo> {
         .decode(body)
         .ok()?;
     let payload: TicketPayload = serde_json::from_slice(&raw).ok()?;
-    let user = payload
-        .p
-        .strip_prefix("viewer:")
-        .unwrap_or(&payload.p)
-        .to_owned();
+    let (user, agent) = split_agent(payload.p.strip_prefix("viewer:").unwrap_or(&payload.p));
     Some(TicketInfo {
-        user,
+        user: user.to_owned(),
+        agent: agent.map(str::to_owned),
         issued: payload.a,
         device: payload.d.filter(|d| !d.is_empty() && d.len() <= 64),
     })
@@ -260,7 +285,9 @@ pub fn link_params(query: &str) -> Result<BTreeMap<String, String>, &'static str
 /// Whom a signed file link was signed for, read without verifying it (the
 /// machine checks the signature, which covers these). `forwarded` is the path
 /// and query the machine gets. `Ok(None)` when it is not a link to files, or
-/// one of the machine's own token, which names no account.
+/// one of the machine's own token, which names no account. A link names the
+/// user id alone even when an agent asked for it, so it is not split: a name
+/// that is no user id is one the relay never saw, and refused.
 pub fn parse_link(forwarded: &str) -> Result<Option<TicketInfo>, &'static str> {
     let (path, query) = forwarded.split_once('?').unwrap_or((forwarded, ""));
     if percent_decode(path).trim_end_matches('/') != FILES_PATH {
@@ -276,6 +303,7 @@ pub fn parse_link(forwarded: &str) -> Result<Option<TicketInfo>, &'static str> {
     Ok(
         (!user.is_empty() || device.is_some()).then_some(TicketInfo {
             user,
+            agent: None,
             issued,
             device,
         }),
@@ -650,17 +678,23 @@ impl Grants {
             .collect()
     }
 
-    /// `user` on `machine`: as last seen and its revoke mark.
-    pub fn lookup(&self, machine: &str, user: &str) -> (Option<Seen>, Option<Revoked>) {
+    /// `user` on `machine`: as last seen, and the revoke marks of it and of
+    /// its agents.
+    pub fn lookup(&self, machine: &str, user: &str) -> (Option<Seen>, Marks) {
         let state = self.state.lock().expect("grants");
-        (
-            state.seen.get(machine).and_then(|u| u.get(user)).cloned(),
-            state
-                .revoked
-                .get(machine)
-                .and_then(|u| u.get(user))
-                .copied(),
-        )
+        let seen = state.seen.get(machine).and_then(|u| u.get(user)).cloned();
+        let Some(revoked) = state.revoked.get(machine) else {
+            return (seen, Marks::default());
+        };
+        let prefix = format!("{user}/");
+        let agents = revoked
+            .range(prefix.clone()..)
+            .map_while(|(name, mark)| Some((name.strip_prefix(&prefix)?, mark)))
+            .filter(|(agent, _)| !agent.contains('/'))
+            .map(|(agent, mark)| (agent.to_owned(), *mark))
+            .collect();
+        let account = revoked.get(user).copied();
+        (seen, Marks { account, agents })
     }
 
     /// Updates `user`'s role rank on `machine` (it was raised).
@@ -727,15 +761,26 @@ pub const TICKET_REVOKED: &str =
 pub const LINK_REVOKED: &str =
     "the access this link was signed with has changed; ask for a new link";
 
-/// Whether a ticket for an account with mark `revoked` may be used, given
-/// how it was last seen and its role now (`None`: no access).
+/// Whether a ticket for an account with the marks `revoked` may be used,
+/// given how it was last seen and its role now (`None`: no access). An
+/// agent's ticket must pass both its account's mark and its own.
 pub fn ticket_allowed(
     ticket: &TicketInfo,
     seen: Option<&Seen>,
-    revoked: Option<Revoked>,
+    revoked: Marks,
     role_now: Option<u8>,
 ) -> bool {
-    let Some(mark) = revoked else {
+    let own = ticket.agent.as_ref().and_then(|a| revoked.agents.get(a));
+    // The account coming back says nothing about the agent, so without a mint
+    // time its ticket stays refused as long as the mark is kept.
+    if own.is_some_and(|mark| {
+        ticket
+            .issued
+            .is_none_or(|iat| iat.saturating_mul(1000) <= mark.at)
+    }) {
+        return false;
+    }
+    let Some(mark) = revoked.account else {
         return true;
     };
     match ticket.issued {
@@ -785,6 +830,7 @@ mod tests {
     fn bobs(issued: Option<u64>) -> TicketInfo {
         TicketInfo {
             user: "bob".into(),
+            agent: None,
             issued,
             device: None,
         }
@@ -803,18 +849,143 @@ mod tests {
     }
 
     #[test]
+    fn an_agents_ticket_names_its_account_and_the_agent() {
+        for (p, user, agent) in [
+            ("bob/agent:x", "bob", Some("agent:x")),
+            ("viewer:bob/agent:x", "bob", Some("agent:x")),
+            // The agent's id never holds a slash; the account's might.
+            ("org/bob/agent:x", "org/bob", Some("agent:x")),
+            ("bob/", "bob", Some("")),
+            ("bob", "bob", None),
+            // Never an empty account, which no mark would match.
+            ("/agent:x", "/agent:x", None),
+            ("", "", None),
+        ] {
+            let t = parse_ticket(&ticket(p, None)).unwrap();
+            assert_eq!((t.user.as_str(), t.agent.as_deref()), (user, agent), "{p}");
+        }
+    }
+
+    /// Whether a ticket for principal `p` works on `m`, the way the relay
+    /// asks; the account's role is `role`.
+    fn passes(g: &Grants, p: &str, issued: Option<u64>, role: Option<u8>) -> bool {
+        let t = parse_ticket(&ticket(p, issued)).unwrap();
+        let (seen, marks) = g.lookup("m", &t.user);
+        ticket_allowed(&t, seen.as_ref(), marks, role)
+    }
+
+    #[test]
+    fn revoking_an_account_refuses_its_agents_tickets() {
+        let t = now_ms();
+        let (before, after) = (Some(t / 1000), Some(t / 1000 + 3));
+        let g = Grants::in_memory();
+        for user in ["bob", "bobby"] {
+            g.record("m", &who(user), Role::Shared, stamp(t, 1));
+        }
+        for p in ["bob/a1", "viewer:bob/a1"] {
+            assert!(passes(&g, p, None, Some(2)), "{p}");
+            assert!(passes(&g, p, before, Some(2)), "{p}");
+        }
+        g.revoke("m", "bob", 2, None, stamp(t + 2_000, 1));
+        for p in ["bob", "bob/a1", "viewer:bob/a1", "bob/a2", "bob/"] {
+            assert!(!passes(&g, p, None, None), "{p}");
+            assert!(!passes(&g, p, before, None), "{p}");
+            assert!(passes(&g, p, after, Some(2)), "minted since: {p}");
+        }
+        for p in ["bobby", "bobby/a1"] {
+            assert!(passes(&g, p, before, Some(2)), "another account: {p}");
+        }
+        // Back at a lower role: an agent's ticket from before needs the old one.
+        g.record("m", &who("bob"), Role::Viewer, stamp(t + 3_000, 2));
+        assert!(!passes(&g, "bob/a1", None, Some(1)));
+        g.record("m", &who("bob"), Role::Shared, stamp(t + 4_000, 2));
+        assert!(passes(&g, "bob/a1", None, Some(2)));
+    }
+
+    #[test]
+    fn revoking_one_agent_refuses_that_agents_tickets_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("grants.json");
+        let t = now_ms();
+        let (before, after) = (Some(t / 1000), Some(t / 1000 + 3));
+        let g = Grants::open(path.clone()).unwrap();
+        g.record("m", &who("bob"), Role::Shared, stamp(t, 1));
+        g.revoke("m", "bob/a1", 2, None, stamp(t + 2_000, 1));
+        assert!(g.lookup("m", "bob").0.is_some(), "the account stays");
+        // The account being authorized again does not bring the agent back.
+        g.record("m", &who("bob"), Role::Shared, stamp(t + 3_000, 2));
+        g.flush();
+        for g in [g, Grants::open(path).unwrap()] {
+            for p in ["bob/a1", "viewer:bob/a1"] {
+                assert!(!passes(&g, p, None, Some(2)), "{p}");
+                assert!(!passes(&g, p, before, Some(2)), "{p}");
+                assert!(passes(&g, p, after, Some(2)), "minted since: {p}");
+            }
+            for p in ["bob", "bob/a2", "bob/a11", "bobby/a1"] {
+                assert!(passes(&g, p, None, Some(2)), "{p}");
+                assert!(passes(&g, p, before, Some(2)), "{p}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_agents_ticket_must_pass_both_marks() {
+        let t = now_ms();
+        let between = Some(t / 1000 + 10);
+        for (account_at, agent_at) in [(t, t + 20_000), (t + 20_000, t)] {
+            let g = Grants::in_memory();
+            g.revoke("m", "bob", 2, None, stamp(account_at, 1));
+            g.revoke("m", "bob/a1", 2, None, stamp(agent_at, 1));
+            assert!(!passes(&g, "bob/a1", between, Some(2)));
+            assert!(passes(&g, "bob/a1", Some(t / 1000 + 21), Some(2)));
+        }
+    }
+
+    #[test]
+    fn an_account_id_with_a_slash_is_still_held_to_its_mark() {
+        let t = now_ms();
+        let g = Grants::in_memory();
+        g.record("m", &who("org/bob"), Role::Shared, stamp(t, 1));
+        g.revoke("m", "org/bob", 2, None, stamp(t + 2_000, 1));
+        for p in ["org/bob", "org/bob/a1"] {
+            assert!(!passes(&g, p, None, None), "{p}");
+            assert!(!passes(&g, p, Some(t / 1000), None), "{p}");
+        }
+        assert!(passes(&g, "org", Some(t / 1000), Some(2)));
+    }
+
+    #[tokio::test]
+    async fn erasing_an_account_refuses_its_agents_tickets() {
+        let g = Grants::in_memory();
+        g.erase_account("bob", &[]).await.unwrap();
+        let old = Some(now_ms() / 1000 - 1);
+        for p in ["bob", "bob/a1", "viewer:bob/a1"] {
+            for issued in [None, old] {
+                let t = parse_ticket(&ticket(p, issued)).unwrap();
+                assert!(g.erased_since(&t.user, t.issued), "{p}");
+            }
+        }
+        let t = parse_ticket(&ticket("bobby/a1", old)).unwrap();
+        assert!(!g.erased_since(&t.user, t.issued));
+    }
+
+    #[test]
     fn a_signed_link_names_its_account_and_is_read_one_way_only() {
         let link = parse_link;
         assert_eq!(
             link("/files?path=%2Fa&method=GET&exp=1&by=bob&iat=42&dev=d1&sig=x"),
             Ok(Some(TicketInfo {
                 user: "bob".into(),
+                agent: None,
                 issued: Some(42),
                 device: Some("d1".into()),
             }))
         );
         // A link of the machine's own token names no account.
         assert_eq!(link("/files?path=%2Fa&method=GET&exp=1&sig=x"), Ok(None));
+        // The whole name counts: links are never signed for an agent.
+        let named = link("/files?by=bob%2Fa1&sig=x").unwrap().unwrap();
+        assert_eq!((named.user.as_str(), named.agent), ("bob/a1", None));
         // Other routes keep their own parameters.
         assert_eq!(link("/app?by=x&by=y&sig=x"), Ok(None));
         // The path is recognized however it is written.
@@ -937,7 +1108,7 @@ mod tests {
         }
         let now = now_ms();
         let (_, mark) = g.lookup("m", "bob");
-        assert!(mark.unwrap().at <= now);
+        assert!(mark.account.unwrap().at <= now);
         // `iat` is in whole seconds: the first one after the revoke passes.
         assert!(ticket_allowed(
             &bobs(Some(now / 1000 + 1)),
@@ -959,7 +1130,7 @@ mod tests {
         g.flush();
 
         let g = Grants::open(path).unwrap();
-        let mark = g.lookup("m", "bob").1.unwrap();
+        let mark = g.lookup("m", "bob").1.account.unwrap();
         assert_eq!((mark.at, mark.seq), (ahead, 7_000));
         let request = g.authorize_stamp();
         assert!(request.at < mark.at);
@@ -1026,6 +1197,7 @@ mod tests {
         let (seen, mark) = g.lookup("m", "bob");
         let legacy = TicketInfo {
             user: "bob".into(),
+            agent: None,
             issued: None,
             device: None,
         };
@@ -1033,19 +1205,21 @@ mod tests {
         g.revoke("m", "bob", 2, None, stamp(t + 2_000, 1));
         let (seen, mark) = g.lookup("m", "bob");
         assert!(seen.is_none(), "forgotten as a user of the machine");
-        assert!(!ticket_allowed(&legacy, seen.as_ref(), mark, None));
+        assert!(!ticket_allowed(&legacy, seen.as_ref(), mark.clone(), None));
         // With the mint time: before the revoke refused, after allowed.
         let old = TicketInfo {
             user: "bob".into(),
+            agent: None,
             issued: Some(t / 1000),
             device: None,
         };
         let new = TicketInfo {
             user: "bob".into(),
+            agent: None,
             issued: Some(t / 1000 + 3),
             device: None,
         };
-        assert!(!ticket_allowed(&old, None, mark, Some(2)));
+        assert!(!ticket_allowed(&old, None, mark.clone(), Some(2)));
         assert!(ticket_allowed(&new, None, mark, Some(2)));
     }
 
@@ -1058,6 +1232,7 @@ mod tests {
         g.revoke("m", "bob", 2, Some(1), stamp(t + 2_000, 1));
         let legacy = TicketInfo {
             user: "bob".into(),
+            agent: None,
             issued: None,
             device: None,
         };
@@ -1090,7 +1265,7 @@ mod tests {
         g.flush();
         let g = Grants::open(path).unwrap();
         assert!(
-            g.lookup("m", "bob").1.is_some(),
+            g.lookup("m", "bob").1.account.is_some(),
             "revoke survives a restart"
         );
         assert!(g.lookup("m", "old").0.is_none(), "stale entry pruned");
@@ -1128,6 +1303,7 @@ mod tests {
                     .unwrap()
                     .lookup("m", "bob")
                     .1
+                    .account
                     .is_none(),
                 "not on disk yet"
             );
@@ -1139,7 +1315,12 @@ mod tests {
         g.flush();
         assert!(g.writes_ok());
         assert!(
-            Grants::open(path).unwrap().lookup("m", "bob").1.is_some(),
+            Grants::open(path)
+                .unwrap()
+                .lookup("m", "bob")
+                .1
+                .account
+                .is_some(),
             "the revoke reached the disk"
         );
     }

@@ -52,21 +52,19 @@ pub(crate) use reading::FocusProbe;
 pub use reading::{
     backing_scale, AttemptOutcome, Extent, IntegrityBar, NativeFacts, OpenKind, OpenWindow,
     PidWindow, ProcessTree, RawTree, Renderer, ShotAttempt, ShotRead, ShotRequest, TreeCount,
-    TreeRows, TreeScope, TreeSource, TreeWalk, WindowFacts, WindowShot, FRAME_MISMATCH,
+    TreeRows, TreeScope, TreeSource, TreeWalk, WindowFacts, WindowProbes, WindowShot,
+    FRAME_MISMATCH,
 };
 pub use refusal::{Effect, Fault, PixelPoint, Refusal, RefusalCode};
 pub use types::{Pid, WindowId, WindowTarget};
 
 use crate::{
-    action_record::ActionTransport,
-    background_input::{BackgroundAction, BackgroundTargetFacts},
-    capture_runtime::CaptureService,
-    recording::EvidenceSource,
+    action_record::ActionTransport, capture_runtime::CaptureService, recording::EvidenceSource,
     security_prompt::PromptInput,
 };
 use async_trait::async_trait;
 use cua_driver_contract::Platform;
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 /// A clone shares the native session, snapshot store and capture service.
 /// No native handles cross the platform boundary. As an [`EvidenceSource`] it
@@ -96,9 +94,6 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     }
 
     async fn processes(&self, _pid: i64) -> Option<crate::browser::ProcessFingerprint> {
-        None
-    }
-    fn process_instance(&self, _window: &Self::Window) -> Option<u64> {
         None
     }
     fn applications(&self) -> AppList;
@@ -165,6 +160,7 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn pointer(&self) -> Result<Option<Pointer>, Refusal>;
 
     type Window: Send + Sync + 'static;
+    const PROBES: WindowProbes<Self::Window> = WindowProbes::NONE;
     /// Prove that the window exists and belongs to the process.
     fn verify_window(&self, target: WindowTarget) -> Result<Self::Window, Refusal>;
     /// Walk the window's accessibility tree within the budget. Runs beside
@@ -179,26 +175,9 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// Write the window's rectangle, and read it back until it is the one
     /// asked for or the app has had its time.
     fn set_frame(&self, window: &Self::Window, frame: Rect) -> Result<FrameReadback, Refusal>;
-    /// Whether a web engine draws the window: its first tree takes longer.
-    fn has_web_renderer(&self, _window: &Self::Window) -> bool {
-        false
-    }
-    /// The window whose tree holds this one, when the app gives it none of
-    /// its own.
-    fn host_window(&self, _window: &Self::Window) -> Option<WindowId> {
-        None
-    }
     /// Whether apps publish no windows because the screen is locked.
     fn screen_locked(&self) -> bool {
         false
-    }
-    /// What background input to the window would find, read by `deadline`.
-    fn background_facts(
-        &self,
-        _window: &Self::Window,
-        _deadline: Instant,
-    ) -> Option<(BackgroundTargetFacts, BackgroundAction)> {
-        None
     }
     /// Where images that actions may name are kept, if this session has it.
     fn captures(&self) -> Option<&CaptureService>;

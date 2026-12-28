@@ -216,13 +216,13 @@ struct Budget {
 
 async fn budget<B: Os>(seen: &Seen<B>, read: &WindowRead) -> Budget {
     let WindowTarget { pid, window } = seen.target;
-    let instance = seen.os.process_instance(&seen.window);
+    let instance = (B::PROBES.process_instance)(&seen.window);
     let cold = instance.filter(|_| {
         let mut warm = seen.os.snapshots().first_reads();
         read.view.options.tree_read && !warm.is_warm(pid.0, window.0, instance)
     });
     let chromium = match cold {
-        Some(_) => seen.ask(VERIFY_LIMIT, |os, window| os.has_web_renderer(window)),
+        Some(_) => seen.ask(VERIFY_LIMIT, |_, window| (B::PROBES.web_renderer)(window)),
         None => {
             let timeout_ms = read.defaults.resolve_timeout(read.timeout_ms, None);
             return Budget {
@@ -416,7 +416,6 @@ async fn observe<B: Os>(os: &B, read: &WindowRead) -> Result<Observed<B::Snapsho
     let facts = facts.map_err(|refusal| refusal.target(window.pid.0, window.window.0))?;
     let revalidation = AFTER_LIMIT.saturating_sub(left());
 
-    let mut background = None;
     let walked = match tree {
         None => None,
         Some((mut tree, unanswered)) => {
@@ -433,8 +432,11 @@ async fn observe<B: Os>(os: &B, read: &WindowRead) -> Result<Observed<B::Snapsho
                     shortfall = Some(Shortfall::screen_locked());
                 }
             }
-            if let Some(shortfall) = shortfall.as_mut().filter(|s| s.is_unresolved()) {
-                let host = seen.ask(left(), |os, window| os.host_window(window));
+            if let (Some(probe), Some(shortfall)) = (
+                B::PROBES.host,
+                shortfall.as_mut().filter(|s| s.is_unresolved()),
+            ) {
+                let host = seen.ask(left(), move |_, window| probe(window));
                 if let Some(host) = host.await?.flatten() {
                     shortfall.held_by(host);
                 }
@@ -450,17 +452,15 @@ async fn observe<B: Os>(os: &B, read: &WindowRead) -> Result<Observed<B::Snapsho
     // A preview grounds no input, and polls several times a second.
     let view = &read.view;
     let degraded = walked.as_ref().is_some_and(|w| w.shortfall.is_some());
-    if !view.display_only
-        && (view.observation_only || view.options.retains_background_input(degraded))
-    {
-        let deadline = after;
-        background = seen
-            .ask(left(), move |os, window| {
-                os.background_facts(window, deadline)
-            })
+    let inspect = !view.display_only
+        && (view.observation_only || view.options.retains_background_input(degraded));
+    let background = match B::PROBES.background.filter(|_| inspect) {
+        Some(probe) => seen
+            .ask(left(), move |_, window| probe(window, after))
             .await?
-            .flatten();
-    }
+            .flatten(),
+        None => None,
+    };
     let launch_wait = walked.as_ref().map_or(Duration::ZERO, |w| w.launch_wait());
     Ok(Observed {
         window,

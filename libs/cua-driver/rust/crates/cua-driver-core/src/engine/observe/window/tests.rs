@@ -144,9 +144,10 @@ impl<const OS: char> Os for Fake<OS> {
         &self.1
     }
     type Window = WindowTarget;
-    fn process_instance(&self, _: &Self::Window) -> Option<u64> {
-        Some(1)
-    }
+    const PROBES: WindowProbes<Self::Window> = WindowProbes {
+        process_instance: |_| Some(1),
+        ..WindowProbes::NONE
+    };
     fn verify_window(&self, target: WindowTarget) -> Result<WindowTarget, Refusal> {
         let missing = || Refusal::new(RefusalCode::WindowNotFound, "no such window");
         self.0.verified.then_some(target).ok_or_else(missing)

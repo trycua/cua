@@ -45,7 +45,6 @@ use cua_driver_contract::Platform;
 use cua_driver_core::{
     action_record::ActionTransport,
     agent_cursor::OverlayUnavailableReason,
-    background_input::{BackgroundAction, BackgroundTargetFacts},
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
     command::DeliveryMode,
@@ -56,12 +55,12 @@ use cua_driver_core::{
         Display, Drag, Extra, ExtraAnswer, FrameReadback, Hover, ImageLimits, Input, Key, Launch,
         Launched, Menu, Os, OsCapabilities, PermissionReport, PermissionRequest, Pointer,
         RawDesktop, RawTree, Rect, Refusal, Scroll, Sent, ShotRead, ShotRequest, Terminated, Text,
-        TreeWalk, WindowFacts, WindowId, WindowInventory, WindowScope, WindowTarget,
+        TreeWalk, WindowFacts, WindowInventory, WindowProbes, WindowScope, WindowTarget,
     },
     walk_defaults::WalkLimits,
     window_target::TargetResolver,
 };
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 1366;
 
@@ -284,21 +283,13 @@ impl Os for Native {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         frame::set(window, to)
     }
-    fn has_web_renderer(&self, window: &observe::Window) -> bool {
-        observe::window_is_chromium(window)
-    }
-    fn host_window(&self, window: &observe::Window) -> Option<WindowId> {
-        observe::host(window)
-    }
+    const PROBES: WindowProbes<Self::Window> = WindowProbes {
+        host: Some(observe::host),
+        background: Some(observe::background),
+        ..WindowProbes::NONE
+    };
     fn screen_locked(&self) -> bool {
         crate::session::screen_locked_fresh()
-    }
-    fn background_facts(
-        &self,
-        window: &observe::Window,
-        deadline: Instant,
-    ) -> Option<(BackgroundTargetFacts, BackgroundAction)> {
-        observe::background(window, deadline)
     }
     fn captures(&self) -> Option<&CaptureService> {
         Some(&self.state.captures)

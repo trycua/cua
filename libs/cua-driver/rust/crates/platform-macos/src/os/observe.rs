@@ -289,10 +289,6 @@ fn renderer(pid: i32) -> Renderer {
     }
 }
 
-pub(crate) fn window_is_chromium(window: &Window) -> bool {
-    is_chromium(window.pid())
-}
-
 fn is_chromium(pid: i32) -> bool {
     let identity = format!(
         "{} {}",

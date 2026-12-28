@@ -9,12 +9,37 @@
 use super::{RawCapture, Refusal, RefusalCode, WindowId};
 use crate::{
     accessibility::{Frame, Node, Projection, TreeText},
+    background_input::{BackgroundAction, BackgroundTargetFacts},
     walk_budget::{WalkBudget, WalkOutcome},
     window_target::WindowTargetCandidate,
 };
 use cua_driver_contract::{AgentOverlayCapture, WindowObservation};
 use serde::Serialize;
 use std::time::{Duration, Instant};
+
+type BackgroundProbe<W> = fn(&W, Instant) -> Option<(BackgroundTargetFacts, BackgroundAction)>;
+
+/// Optional, independent questions about a verified window. Missing probes
+/// never schedule work on the blocking pool.
+pub struct WindowProbes<W> {
+    /// A process instance whose first tree may have to be built on demand.
+    pub process_instance: fn(&W) -> Option<u64>,
+    /// Checked only before the first walk of such a process.
+    pub web_renderer: fn(&W) -> bool,
+    /// Another window whose tree contains this one's elements.
+    pub host: Option<fn(&W) -> Option<WindowId>>,
+    /// What background input would find before the deadline.
+    pub background: Option<BackgroundProbe<W>>,
+}
+
+impl<W> WindowProbes<W> {
+    pub const NONE: Self = Self {
+        process_instance: |_| None,
+        web_renderer: |_| false,
+        host: None,
+        background: None,
+    };
+}
 
 /// The window a call means when it names only a process.
 #[derive(Debug, PartialEq)]

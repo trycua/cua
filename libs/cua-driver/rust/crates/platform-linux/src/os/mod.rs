@@ -53,7 +53,8 @@ use cua_driver_core::{
         Drag, Extra, ExtraAnswer, FrameReadback, Hover, ImageLimits, Input, Key, Launch, Launched,
         Menu, Os, OsCapabilities, PermissionReport, PermissionRequest, Pointer, RawDesktop,
         RawTree, Rect, Refusal, RefusalCode, Scroll, Sent, ShotRead, ShotRequest, Terminated, Text,
-        TreeWalk, WindowFacts, WindowInventory, WindowScope, WindowTarget, FOCUS_CLICK_SETTLE,
+        TreeWalk, WindowFacts, WindowInventory, WindowProbes, WindowScope, WindowTarget,
+        FOCUS_CLICK_SETTLE,
     },
     screen_lock::LockScope,
     window_target::TargetResolver,
@@ -118,9 +119,11 @@ impl Os for Native {
     }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits = observe::WALK_LIMITS;
     type Window = observe::Window;
-    fn process_instance(&self, window: &Self::Window) -> Option<u64> {
-        window.instance
-    }
+    const PROBES: WindowProbes<Self::Window> = WindowProbes {
+        process_instance: |window| window.instance,
+        web_renderer: observe::is_chromium,
+        ..WindowProbes::NONE
+    };
     fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, Refusal> {
         observe::verify(target)
     }
@@ -136,9 +139,6 @@ impl Os for Native {
     const FRAME_ROUTE: ActionTransport = ActionTransport::LinuxX11ConfigureWindow;
     fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, Refusal> {
         frame::set(window, to)
-    }
-    fn has_web_renderer(&self, window: &observe::Window) -> bool {
-        observe::is_chromium(window)
     }
     fn image_limits(&self, _session: Option<&str>) -> ImageLimits {
         ImageLimits {

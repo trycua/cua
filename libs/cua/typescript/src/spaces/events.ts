@@ -182,17 +182,15 @@ export class TranscriptAdapter {
   }
 
   private diff(tail: string, events: ThreadEvent[], now: () => Date): string {
-    if (this.consumed === '') return tail;
+    // An empty tail (a poll the Space could not answer) carries no output, so
+    // it says nothing about what was lost either.
+    if (tail === '' || this.consumed === '') return tail;
     if (tail === this.consumed) return '';
     if (tail.startsWith(this.consumed)) return tail.slice(this.consumed.length);
     // The window scrolled. Find the longest suffix of `consumed` that prefixes
     // `tail`; everything after it is new.
-    const max = Math.min(this.consumed.length, tail.length);
-    for (let overlap = max; overlap > 0; overlap--) {
-      if (tail.startsWith(this.consumed.slice(this.consumed.length - overlap))) {
-        return tail.slice(overlap);
-      }
-    }
+    const overlap = overlapLength(this.consumed, tail);
+    if (overlap > 0) return tail.slice(overlap);
     events.push(
       this.make<ErrorEvent>(
         {
@@ -210,10 +208,10 @@ export class TranscriptAdapter {
     const text = fresh.trim();
     if (text !== '') yield this.make<TextEvent>({ kind: 'text', text }, now);
 
-    for (const url of matchAll(fresh, URL_PATTERN)) {
+    for (const url of unique(fresh.match(URL_PATTERN) ?? [])) {
       yield this.make<LinkEvent>({ kind: 'link', url: trimTrailingPunctuation(url) }, now);
     }
-    for (const path of matchAll(fresh, PATH_PATTERN)) {
+    for (const path of unique(findPaths(fresh))) {
       const clean = trimTrailingPunctuation(path);
       if (IMAGE_SUFFIX.test(clean)) {
         yield this.make<ImageEvent>(
@@ -247,11 +245,35 @@ export class TranscriptAdapter {
 }
 
 // -- derivation heuristics, deliberately conservative -----------------------
+//
+// The transcript is whatever an agent printed, so every step here is linear in
+// its length: a backtracking pattern would let one long line block the caller's
+// event loop for minutes.
+
+/**
+ * The length of the longest suffix of `before` that is a prefix of `after`
+ * (Knuth-Morris-Pratt).
+ */
+function overlapLength(before: string, after: string): number {
+  const border = new Int32Array(after.length);
+  const extend = (matched: number, char: number): number => {
+    let k = matched;
+    while (k > 0 && (k === after.length || after.charCodeAt(k) !== char)) k = border[k - 1] ?? 0;
+    return after.charCodeAt(k) === char ? k + 1 : k;
+  };
+  for (let i = 1; i < after.length; i++) border[i] = extend(border[i - 1] ?? 0, after.charCodeAt(i));
+  let matched = 0;
+  for (let i = Math.max(0, before.length - after.length); i < before.length; i++) {
+    matched = extend(matched, before.charCodeAt(i));
+  }
+  return matched;
+}
 
 const URL_PATTERN = /\bhttps?:\/\/[^\s<>"')\]]+/g;
-/** Absolute POSIX paths only, with a file extension. A bare `/root` is a
- *  directory mention, not a produced artefact, and is not reported. */
-const PATH_PATTERN = /(?<![\w:/])\/(?:[\w.@+-]+\/)+[\w.@+-]+\.[A-Za-z0-9]{1,8}\b/g;
+/** Characters a reported path is made of, slashes between non-empty names. */
+const PATH_RUN = /\/?[\w.@+-]+(?:\/[\w.@+-]+)*/g;
+const PATH_START = /(?<![\w:/])\//;
+const FILE_SUFFIX = /(?<=[\w.@+-])\.[A-Za-z0-9]{1,8}\b/g;
 const IMAGE_SUFFIX = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
 
 function mimeForPath(path: string): string {
@@ -264,21 +286,34 @@ function mimeForPath(path: string): string {
   return 'image/png';
 }
 
-function matchAll(text: string, pattern: RegExp): string[] {
+/**
+ * Absolute POSIX paths only, with a directory and a file extension. A bare
+ * `/root` is a directory mention, not a produced artefact, and is not reported.
+ */
+function findPaths(text: string): string[] {
   const out: string[] = [];
-  const seen = new Set<string>();
-  for (const match of text.matchAll(pattern)) {
-    const value = match[0];
-    if (!seen.has(value)) {
-      seen.add(value);
-      out.push(value);
-    }
+  for (const run of text.matchAll(PATH_RUN)) {
+    // Judged with the character before it: the slash of `https://host/a.png`
+    // or `src/a.png` does not start a path.
+    const before = /[\w:/]/.test(text.charAt(run.index - 1)) ? 'x' : ' ';
+    const start = (before + run[0]).search(PATH_START) - 1;
+    if (start < 0) continue;
+    let end = start;
+    for (const suffix of run[0].matchAll(FILE_SUFFIX)) end = suffix.index + suffix[0].length;
+    const path = run[0].slice(start, end);
+    if (path.lastIndexOf('/') > 0) out.push(path);
   }
   return out;
 }
 
+function unique(values: string[]): string[] {
+  return [...new Set(values)];
+}
+
 function trimTrailingPunctuation(value: string): string {
-  return value.replace(/[).,;:'"\]]+$/, '');
+  let end = value.length;
+  while (end > 0 && `).,;:'"]`.includes(value.charAt(end - 1))) end--;
+  return value.slice(0, end);
 }
 
 /**
@@ -298,27 +333,28 @@ export function detectApproval(
   if (lastIndex < 0) return null;
   const tail = (lines[lastIndex] ?? '').trim();
 
-  const yesNo = tail.match(/(.*?)\s*[[(]\s*(y(?:es)?)\s*\/\s*(n(?:o)?)\s*[\])]\s*[?:]?\s*$/i);
+  const question = /[?:]$/.test(tail) ? tail.slice(0, -1).trimEnd() : tail;
+  const yesNo = question.match(/[[(]\s*(y(?:es)?)\s*\/\s*(n(?:o)?)\s*[\])]$/i);
   if (yesNo) {
     return {
-      prompt: (yesNo[1] ?? '').trim() || tail,
-      options: [yesNo[2] ?? 'y', yesNo[3] ?? 'n'],
+      prompt: question.slice(0, yesNo.index).trim() || tail,
+      options: [yesNo[1] ?? 'y', yesNo[2] ?? 'n'],
     };
   }
 
   // A numbered menu: collect contiguous "1) …" / "2. …" lines above the prompt.
   const options: string[] = [];
   let cursor = lastIndex;
-  const promptLooksLikeQuestion = /[?:]\s*$/.test(tail) || /^[>❯]/.test(tail);
+  const promptLooksLikeQuestion = /[?:]$/.test(tail) || /^[>❯]/.test(tail);
   if (!promptLooksLikeQuestion) return null;
   cursor--;
   while (cursor >= 0) {
     const candidate = (lines[cursor] ?? '').trim();
-    const numbered = candidate.match(/^(\d+)\s*[).]\s+(.*)$/);
+    const numbered = candidate.match(/^\d+\s*[).](?=\s)/);
     if (!numbered) break;
-    options.unshift(numbered[2] ?? '');
+    options.push(candidate.slice(numbered[0].length).trim());
     cursor--;
   }
   if (options.length < 2) return null;
-  return { prompt: tail, options };
+  return { prompt: tail, options: options.reverse() };
 }

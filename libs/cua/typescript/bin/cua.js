@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The `cua` command: runs the Rust CLI shipped in the matching
 // @trycua/cua-<platform> package.
-import { spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { createRequire } from "node:module"
 import { dirname, join } from "node:path"
@@ -29,9 +29,24 @@ if (!binary || !existsSync(binary)) {
   )
   process.exit(127)
 }
-const r = spawnSync(binary, process.argv.slice(2), { stdio: "inherit" })
-if (r.error) {
-  console.error(`cua: ${r.error.message}`)
+const child = spawn(binary, process.argv.slice(2), { stdio: "inherit" })
+child.on("error", (error) => {
+  console.error(`cua: ${error.message}`)
   process.exit(127)
+})
+// This process stands in for the CLI: a signal sent to it goes on to the CLI
+// instead of leaving it behind. The terminal already sends Ctrl-C and Ctrl-\
+// to both, so those are passed on only without one.
+const terminal = [process.stdin, process.stdout, process.stderr].some((s) => s.isTTY)
+for (const signal of ["SIGTERM", "SIGHUP", "SIGINT", "SIGQUIT"]) {
+  const fromTerminal = terminal && (signal === "SIGINT" || signal === "SIGQUIT")
+  process.on(signal, () => {
+    if (!fromTerminal) child.kill(signal)
+  })
 }
-process.exit(r.status ?? 1)
+child.on("exit", (code, signal) => {
+  if (signal === null) process.exit(code ?? 1)
+  // End the way the CLI did, so the caller sees the same signal.
+  process.removeAllListeners(signal)
+  process.kill(process.pid, signal)
+})

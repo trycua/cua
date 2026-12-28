@@ -261,6 +261,46 @@ test("the controller drives a host end to end", async () => {
   assert.equal(bad.state.error, "no apps")
 })
 
+test("a catalog that fails late does not hide a running teleport", async () => {
+  let failCatalog
+  let finish
+  const host = {
+    catalog: () => new Promise((_, reject) => (failCatalog = reject)),
+    plan: async () => planFromCore(corePlan),
+    run: () => new Promise((resolve) => (finish = resolve)),
+  }
+  const c = new TeleportPickerController(host, { spaceName: "Dev", preselect: { entry: vscode, files: ["/tmp/a"] } })
+  const loading = c.load()
+  await c.plan()
+  c.dispatch({ type: "acknowledge", value: true })
+  c.dispatch({ type: "acknowledge-relay-plaintext", value: true })
+  const running = c.confirm()
+  assert.equal(c.state.step, "running")
+  failCatalog(new Error("catalog down"))
+  await loading
+  assert.equal(c.state.step, "running")
+  finish(runReportFromCore({ app_id: "vscode" }))
+  await running
+  assert.equal(c.state.step, "done")
+})
+
+test("back from a failed catalog loads it again", async () => {
+  let tries = 0
+  const host = {
+    catalog: async () => {
+      if (++tries === 1) throw new Error("no apps")
+      return [vscode]
+    },
+  }
+  const c = new TeleportPickerController(host, { spaceName: "Dev" })
+  await c.load()
+  assert.equal(c.state.step, "error")
+  c.dispatch({ type: "back" })
+  await new Promise((r) => setImmediate(r))
+  assert.equal(tries, 2)
+  assert.equal(c.state.step, "pick")
+})
+
 test("a Keyvault requires_cua_app refusal becomes the Install Cua prompt", async () => {
   // Every shape the refusal reaches a client in: the SDK error text, the
   // teleport_app tool result, and the Keyvault's own RequiresCuaApp record.

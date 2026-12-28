@@ -226,7 +226,14 @@ export class PictureInPicture {
       throw e
     }
     previous?.close()
-    const stream = canvas.captureStream(this.#fps)
+    let stream: MediaStream
+    try {
+      stream = canvas.captureStream(this.#fps)
+    } catch (e) {
+      pipWindow?.close()
+      if (previous) this.#emit(null)
+      throw e
+    }
     const doc = pipWindow?.document ?? win.document
     const video = doc.createElement("video")
     video.muted = true
@@ -279,6 +286,11 @@ export class PictureInPicture {
         if (previous) this.#emit(null)
         throw e
       }
+    }
+    // The user can close the PiP before its video starts.
+    if (done) {
+      if (previous) this.#emit(null)
+      return handle
     }
     this.#current = handle
     this.#emit(source)

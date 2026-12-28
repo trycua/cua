@@ -34,6 +34,8 @@ import {
 } from "./spacesd.js"
 
 const MAX_TIMEOUT_MS = 2_147_483_647
+/** Output held here while the guest writes it to the spill file; more waits in the guest. */
+const MAX_SPILL_BACKLOG_BYTES = 8 * 1024 * 1024
 
 export interface ExecRequest {
   command: string | readonly string[]
@@ -120,6 +122,8 @@ export async function execOnSpacesd(
     void killGroup(spacesd, tag)
   }
   signal?.addEventListener("abort", onAbort, { once: true })
+  // Aborted while the spawn was in flight: the event has already fired.
+  if (signal?.aborted) onAbort()
 
   const decoders = { stdout: new StreamDecoder(), stderr: new StreamDecoder() }
   let callbackError: ExecutionError | undefined
@@ -129,6 +133,7 @@ export async function execOnSpacesd(
   let spilling = false
   let spillPath: string | undefined
   let spillQueue: Promise<void> = Promise.resolve()
+  let spillBacklog = 0
   const held: Uint8Array[] = []
   const deliver = (stream: "stdout" | "stderr", text: string) => {
     if (text === "" || options?.onOutput === undefined || callbackError !== undefined) return
@@ -158,7 +163,8 @@ export async function execOnSpacesd(
   const record = (chunk: Uint8Array) => {
     if (spill === undefined || request.spillTo === undefined || spillFailure !== undefined) return
     if (spilling) {
-      save(() => request.append(spillPath!, chunk))
+      spillBacklog += chunk.length
+      save(() => request.append(spillPath!, chunk).finally(() => (spillBacklog -= chunk.length)))
       return
     }
     bytes += chunk.length
@@ -218,6 +224,7 @@ export async function execOnSpacesd(
       }
       const data = new Uint8Array(event.data)
       record(data)
+      if (spillBacklog > MAX_SPILL_BACKLOG_BYTES) await spillQueue
       if (event.kind === EVENT_STDERR) deliver("stderr", decoders.stderr.decode(data))
       else if (event.kind === EVENT_STDOUT || event.kind === EVENT_PTY) deliver("stdout", decoders.stdout.decode(data))
     }

@@ -481,8 +481,8 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 | <span id="get_window_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Override the screenshot long-edge limit in pixels. 0 gives native resolution. Minimum: 0. |
 | <span id="get_window_state--query"></span>`query` | `string` |  | Case-insensitive substring (a\|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count. |
 | <span id="get_window_state--region"></span>`region` | `object` |  | Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space. |
-| <span id="get_window_state--region-height"></span>`region.height` | `number` |  |  |
-| <span id="get_window_state--region-width"></span>`region.width` | `number` |  |  |
+| <span id="get_window_state--region-height"></span>`region.height` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_window_state--region-width"></span>`region.width` | `number` |  | Must be greater than zero. Minimum: 0. |
 | <span id="get_window_state--region-x"></span>`region.x` | `number` |  | Minimum: 0. |
 | <span id="get_window_state--region-y"></span>`region.y` | `number` |  | Minimum: 0. |
 | <span id="get_window_state--screenshot_format"></span>`screenshot_format` | `"png" \| "jpeg"` |  | Encoding of the returned screenshot. Default "png". "jpeg" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged. |
@@ -564,8 +564,8 @@ For only the screen size or the pointer position, with no screenshot, pass metad
 | <span id="get_desktop_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Optional long-edge cap for the returned image, in pixels (aspect ratio preserved). Pass 0 for full-size native capture. When omitted, macOS uses the configured default (1366 unless changed via config), while Linux and Windows return the full-size capture. When the cap downsizes the image, the response reports `screenshot_original_width/height`, and x/y read off it for this session's later scope:"desktop" actions (or passed with its `capture_id`) are mapped back to the full-size frame automatically. Minimum: 0. |
 | <span id="get_desktop_state--metadata_only"></span>`metadata_only` | `"display" \| "pointer"` |  | Read only display dimensions and scale, or OS pointer position. No screenshot is taken. Omit screenshot options. |
 | <span id="get_desktop_state--region"></span>`region` | `object` |  | Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space. |
-| <span id="get_desktop_state--region-height"></span>`region.height` | `number` |  |  |
-| <span id="get_desktop_state--region-width"></span>`region.width` | `number` |  |  |
+| <span id="get_desktop_state--region-height"></span>`region.height` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_desktop_state--region-width"></span>`region.width` | `number` |  | Must be greater than zero. Minimum: 0. |
 | <span id="get_desktop_state--region-x"></span>`region.x` | `number` |  | Minimum: 0. |
 | <span id="get_desktop_state--region-y"></span>`region.y` | `number` |  | Minimum: 0. |
 | <span id="get_desktop_state--screenshot_format"></span>`screenshot_format` | `"png" \| "jpeg"` |  | Encoding of the returned screenshot. Default "png". "jpeg" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged. |

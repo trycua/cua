@@ -79,7 +79,9 @@ impl ToolDef {
 
 pub(crate) fn region_schema(description: &str) -> Value {
     let start = json!({"type":"number","minimum":0});
-    let side = json!({"type":"number","exclusiveMinimum":0});
+    // Vertex accepts only inclusive bounds. Region::check rejects zero
+    // while allowing fractional pixels and CSS coordinates.
+    let side = json!({"type":"number","minimum":0,"description":"Must be greater than zero."});
     json!({"type":"object","description":description,"additionalProperties":false,
         "required":["x","y","width","height"],"properties":{"x":start,"y":start,"width":side,"height":side}})
 }

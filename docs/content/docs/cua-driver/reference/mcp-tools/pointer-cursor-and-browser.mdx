@@ -375,8 +375,8 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 | <span id="get_browser_state--query"></span>`query` | `string` |  | Filter accessible roles and names by case-insensitive text. Separate alternatives with \|. Implies include_snapshot. |
 | <span id="get_browser_state--refresh_target_id"></span>`refresh_target_id` | `string` |  | Refresh this exact binding and retain ids for tabs still in the same window. |
 | <span id="get_browser_state--region"></span>`region` | `object` |  | Clip the screenshot to a rectangle in viewport CSS pixels. Requires include_screenshot. |
-| <span id="get_browser_state--region-height"></span>`region.height` | `number` |  |  |
-| <span id="get_browser_state--region-width"></span>`region.width` | `number` |  |  |
+| <span id="get_browser_state--region-height"></span>`region.height` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_browser_state--region-width"></span>`region.width` | `number` |  | Must be greater than zero. Minimum: 0. |
 | <span id="get_browser_state--region-x"></span>`region.x` | `number` |  | Minimum: 0. |
 | <span id="get_browser_state--region-y"></span>`region.y` | `number` |  | Minimum: 0. |
 | <span id="get_browser_state--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets and tabs belong to the resolved lifecycle session. |

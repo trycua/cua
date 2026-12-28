@@ -130,11 +130,13 @@
       "description": "Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space.",
       "properties": {
        "height": {
-        "exclusiveMinimum": 0,
+        "description": "Must be greater than zero.",
+        "minimum": 0,
         "type": "number"
        },
        "width": {
-        "exclusiveMinimum": 0,
+        "description": "Must be greater than zero.",
+        "minimum": 0,
         "type": "number"
        },
        "x": {
@@ -1485,11 +1487,13 @@
       "description": "Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space.",
       "properties": {
        "height": {
-        "exclusiveMinimum": 0,
+        "description": "Must be greater than zero.",
+        "minimum": 0,
         "type": "number"
        },
        "width": {
-        "exclusiveMinimum": 0,
+        "description": "Must be greater than zero.",
+        "minimum": 0,
         "type": "number"
        },
        "x": {
@@ -1768,11 +1772,13 @@
       "description": "Clip the screenshot to a rectangle in viewport CSS pixels. Requires include_screenshot.",
       "properties": {
        "height": {
-        "exclusiveMinimum": 0,
+        "description": "Must be greater than zero.",
+        "minimum": 0,
         "type": "number"
        },
        "width": {
-        "exclusiveMinimum": 0,
+        "description": "Must be greater than zero.",
+        "minimum": 0,
         "type": "number"
        },
        "x": {

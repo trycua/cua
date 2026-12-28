@@ -3,7 +3,9 @@ explicit formats, escaped paths, no shell."""
 
 from __future__ import annotations
 
+import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 
@@ -38,13 +40,27 @@ def check_argv(cmd: list[str]) -> None:
     for arg in cmd:
         for forward in re.findall(r"hostfwd=[^,]*", arg):
             assert forward.startswith("hostfwd=tcp:127.0.0.1:"), forward
+    # Slirp maps 10.0.2.2 in the guest to this host's loopback: only the display
+    # and the port forwards may listen there, never QMP or another control socket.
+    assert not any(re.search(r"tcp:|telnet:|host=", arg.replace("hostfwd=tcp:", "")) for arg in cmd)
     for i, arg in enumerate(cmd):
-        if arg == "-qmp":
-            assert cmd[i + 1].startswith("tcp:127.0.0.1:")
         if arg == "-drive":
             options = re.split(r"(?<!,),(?!,)", cmd[i + 1])
             assert [o for o in options if o in ("format=raw", "format=qcow2")], cmd[i + 1]
             assert len([o for o in options if o.startswith("file=")]) == 1, cmd[i + 1]
+
+
+def check_qmp(cmd: list[str]) -> Path:
+    """QMP listens on a UNIX socket in a private directory; call it at launch."""
+    [value] = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-qmp"]
+    match = re.fullmatch(r"unix:(/.*),server=on,wait=off", value)
+    assert match and not re.search(r"(?<!,),(?!,)", match[1].replace(",,", "")), value
+    path = Path(match[1].replace(",,", ","))
+    assert len(os.fsencode(path)) < 104, path
+    info = path.parent.lstat()
+    assert stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+    assert info.st_uid == os.getuid() and list(path.parent.iterdir()) == []
+    return path
 
 
 @pytest.fixture
@@ -52,6 +68,7 @@ def host(monkeypatch, tmp_path):
     """Fake launches on this host and in WSL; ``host.launched`` are the argvs."""
     procs = FakeProcesses(tmp_path / "wsl-home")
     procs.launched = []
+    procs.sockets = []
     procs.all = []
     states: dict[str, dict] = {}
 
@@ -61,6 +78,8 @@ def host(monkeypatch, tmp_path):
         in_wsl = cmd[:2] == ["wsl", "--exec"]
         inner = cmd[2:] if in_wsl else cmd
         out, err = "", ""
+        if "-qmp" in inner:
+            procs.sockets.append(check_qmp(inner))
         if "-daemonize" in inner:
             procs.launched.append(inner)
             procs.launch(inner)
@@ -111,11 +130,13 @@ async def test_baremetal_start_and_resume(host, monkeypatch, tmp_path, os_type, 
     runtime = QEMUBaremetalRuntime()
     await runtime.start(image, "vm", ephemeral=False)
     await runtime.resume(image, "vm")
-    assert len(host.launched) == 2
+    assert len(host.launched) == len(set(host.sockets)) == 2
     for cmd in host.launched:
         check_argv(cmd)
         assert "-qmp" in cmd and "-pidfile" in cmd
     assert any(f"file={opt_value(disk)}," in arg for arg in host.launched[0])
+    await runtime.stop("vm")
+    assert not any(socket.parent.exists() for socket in host.sockets)
 
 
 async def test_aarch64_paths_are_escaped(host, monkeypatch, tmp_path):
@@ -131,6 +152,7 @@ async def test_aarch64_paths_are_escaped(host, monkeypatch, tmp_path):
     )
     [cmd] = host.launched
     check_argv(cmd)
+    assert len(host.sockets) == 1
 
 
 @pytest.mark.parametrize("os_type", ["linux", "windows"])
@@ -220,6 +242,8 @@ def builder(host, monkeypatch, tmp_path):
         pid, returncode, stderr = 4242, 0, None
 
         def __init__(self, cmd, **kwargs):
+            if "-qmp" in cmd:
+                host.sockets.append(check_qmp(cmd))
             popens.append((cmd, kwargs))
 
         def wait(self):
@@ -249,6 +273,34 @@ def test_the_windows_builder_command(host, builder):
     assert f"socket,id=chrtpm,path={opt_value(work / 'tpm' / 'swtpm-sock')}" in cmd
     [(swtpm, kwargs)] = popens
     assert not any(NASTY in arg for arg in swtpm) and kwargs["cwd"] == work / "tpm"
+    [socket] = host.sockets
+    assert not socket.parent.exists()
+
+
+def test_the_windows_builder_command_on_windows(host, builder, monkeypatch):
+    config, work, _isos, popens = builder
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    monkeypatch.setenv("CUA_QEMU_ACCEL", "tcg")
+    qemu_builder.build_image(config, work_dir=work)
+    [(cmd, _)] = popens
+    check_argv(cmd)
+    [socket] = host.sockets
+    assert not socket.parent.exists()
+
+
+def test_the_socket_is_removed_when_the_install_fails(host, builder, monkeypatch):
+    config, work, _isos, _popens = builder
+
+    def run(cmd, **_):
+        host.sockets.append(check_qmp(cmd))
+        return subprocess.CompletedProcess(cmd, 1)
+
+    config.tpm = False
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="exit code 1"):
+        qemu_builder.build_image(config, work_dir=work)
+    [socket] = host.sockets
+    assert not socket.parent.exists()
 
 
 def test_the_windows_builder_command_in_wsl2(host, builder):
@@ -262,6 +314,8 @@ def test_the_windows_builder_command_in_wsl2(host, builder):
     assert cmd[:3] == ["wsl", "--exec", "qemu-system-x86_64"]
     check_argv(cmd)
     assert "-enable-kvm" in cmd and cmd[cmd.index("-cpu") + 1] == "host"
+    [socket] = host.sockets
+    assert not socket.parent.exists()
     copies = [c for c in host.all if "cp" in c]
     assert len(copies) == 7  # template, disk, efivars, 3 ISOs, and the disk back
     assert copies[-1][-2:] == [copies[1][-1], str((work / "disk.qcow2").resolve())]

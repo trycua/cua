@@ -32,7 +32,9 @@ class RuntimeInfo:
     api_key: Optional[str] = None
     container_id: Optional[str] = None
     name: Optional[str] = None
-    qmp_port: Optional[int] = None  # Set when QMP transport should be used
+    # Set when QMP transport should be used. It names a private UNIX socket
+    # (cua_sandbox._qmp); QEMU does not listen on this port.
+    qmp_port: Optional[int] = None
     environment: Optional[str] = None  # OS type hint for QMP transport
     agent_type: Optional[str] = None  # e.g. "osworld" for OSWorld Flask server
     guest_server_port: int = 3211  # Port the guest agent (cua-spacesd) listens on

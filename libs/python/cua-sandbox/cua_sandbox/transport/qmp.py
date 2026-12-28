@@ -26,6 +26,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from cua_sandbox import _qmp
 from cua_sandbox.transport.base import Transport
 
 logger = logging.getLogger(__name__)
@@ -100,6 +101,12 @@ class QMPTransport(Transport):
 
     Provides screenshot, mouse, and keyboard control without any guest agent.
     Shell commands require QEMU Guest Agent (virtio-serial) in the guest.
+
+    ``qmp_socket`` is the path of the UNIX socket QMP listens on. Without it,
+    ``qmp_port`` is the number the runtime gave the VM (its socket is looked
+    up), or a real TCP port. Do not open QMP on TCP for a guest you do not
+    trust: with user-mode networking the guest reaches the host's loopback,
+    and QMP can run commands on the host.
     """
 
     def __init__(
@@ -107,6 +114,7 @@ class QMPTransport(Transport):
         qmp_host: str = "127.0.0.1",
         qmp_port: int = 4444,
         *,
+        qmp_socket: Optional[str | Path] = None,
         guest_agent_port: Optional[int] = None,
         screen_width: int = 1280,
         screen_height: int = 720,
@@ -114,6 +122,8 @@ class QMPTransport(Transport):
     ):
         self._host = qmp_host
         self._port = qmp_port
+        # A sandbox's number is looked up once: after the VM stops, it is just a free TCP port.
+        self._socket = qmp_socket or _qmp.local_socket(qmp_host, qmp_port)
         self._ga_port = guest_agent_port
         self._screen_w = screen_width
         self._screen_h = screen_height
@@ -125,12 +135,15 @@ class QMPTransport(Transport):
     # ── Connection lifecycle ──────────────────────────────────────────────
 
     async def connect(self) -> None:
-        self._reader, self._writer = await asyncio.open_connection(self._host, self._port)
-        # QMP greeting — read and discard
-        await self._read_response()
+        if self._socket is not None:
+            reader, writer = await _qmp.open_connection(self._socket)
+        else:
+            reader, writer = await _qmp.open_port(self._host, self._port, remote=True)
+        await _qmp.read_greeting(reader, writer, timeout=10)
+        self._reader, self._writer = reader, writer
         # Negotiate capabilities
         await self._execute("qmp_capabilities")
-        logger.info(f"QMP connected to {self._host}:{self._port}")
+        logger.info(f"QMP connected to {self._socket or f'{self._host}:{self._port}'}")
 
     async def disconnect(self) -> None:
         if self._writer:

@@ -27,9 +27,20 @@ struct VsockSession: Codable, Equatable {
 /// Cua's microVM init), and carries bytes both ways. A guest without the
 /// agent answers nothing, so the connection closes at once and the client
 /// keeps using the VM's address.
+///
+/// The guest is not trusted to answer or to keep reading: it has
+/// `handshakeTimeout` to answer a request, a connection ends after
+/// `idleTimeout` without a byte moving either way, and at most
+/// `maxConnections` are open at a time (one thread each); more are closed
+/// as they arrive.
 final class VsockForwarder: @unchecked Sendable {
     /// The vsock port the guest agent listens on.
     static let agentPort: UInt32 = 1024
+
+    static let defaultMaxConnections = 128
+    static let defaultHandshakeTimeout: TimeInterval = 10
+    /// Long enough for an idle shell or event stream.
+    static let defaultIdleTimeout: TimeInterval = 60 * 60
 
     /// One vsock stream to the guest: its descriptor, and how to close it.
     struct Stream {
@@ -45,12 +56,27 @@ final class VsockForwarder: @unchecked Sendable {
     /// Each listener and the guest port it carries.
     private let listeners: [(fd: Int32, guest: UInt16)]
     private let connect: Connect
+    private let maxConnections: Int
+    private let handshakeTimeout: TimeInterval
+    private let idleTimeout: TimeInterval
     private let lock = NSLock()
+    private var active = 0
     private var stopped = false
+    /// Becomes readable on `stop`, which wakes every connection's poll.
+    private let stopPipe: (read: Int32, write: Int32)
     private var started = false
 
     /// Binds a loopback port for each of `guestPorts` (none is served yet).
-    init(guestPorts: [UInt16], connect: @escaping Connect) throws {
+    init(
+        guestPorts: [UInt16],
+        maxConnections: Int = defaultMaxConnections,
+        handshakeTimeout: TimeInterval = defaultHandshakeTimeout,
+        idleTimeout: TimeInterval = defaultIdleTimeout,
+        connect: @escaping Connect
+    ) throws {
+        var pipeFDs: [Int32] = [-1, -1]
+        guard pipe(&pipeFDs) == 0 else { throw VsockForwarderError.socket(errno) }
+        for fd in pipeFDs { _ = fcntl(fd, F_SETFD, FD_CLOEXEC) }
         var forwards: [UInt16: UInt16] = [:]
         var listeners: [(fd: Int32, guest: UInt16)] = []
         do {
@@ -61,8 +87,13 @@ final class VsockForwarder: @unchecked Sendable {
             }
         } catch {
             for l in listeners { Darwin.close(l.fd) }
+            for fd in pipeFDs { Darwin.close(fd) }
             throw error
         }
+        self.stopPipe = (pipeFDs[0], pipeFDs[1])
+        self.maxConnections = max(1, maxConnections)
+        self.handshakeTimeout = handshakeTimeout
+        self.idleTimeout = idleTimeout
         self.forwards = forwards
         self.listeners = listeners
         self.connect = connect
@@ -73,6 +104,9 @@ final class VsockForwarder: @unchecked Sendable {
         if !started {
             for l in listeners { Darwin.close(l.fd) }
         }
+        // Every connection holds the forwarder, so none is still polling.
+        Darwin.close(stopPipe.read)
+        Darwin.close(stopPipe.write)
     }
 
     /// The session record for `agent`.
@@ -94,7 +128,11 @@ final class VsockForwarder: @unchecked Sendable {
             Self.serve(fd, name: "vsock forward \(guest)", stopped: { [weak self] in
                 self?.isStopped ?? true
             }) { [weak self] c in
-                self?.serveForward(c, guest: guest)
+                guard let self else {
+                    Darwin.close(c)
+                    return
+                }
+                self.accept(c, guest: guest)
             }
         }
         let t = Thread { [weak self] in
@@ -112,11 +150,23 @@ final class VsockForwarder: @unchecked Sendable {
 
     /// Stops serving: each listener closes within half a second (its own
     /// thread closes it, so no descriptor is closed under a blocked
-    /// `accept`); open connections end with the VM.
+    /// `accept`), and open connections end at once.
     func stop() {
         lock.lock()
+        let first = !stopped
         stopped = true
         lock.unlock()
+        if first {
+            var b: UInt8 = 1
+            _ = write(stopPipe.write, &b, 1)
+        }
+    }
+
+    /// Connections open now.
+    var activeConnections: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return active
     }
 
     private var isStopped: Bool {
@@ -129,32 +179,58 @@ final class VsockForwarder: @unchecked Sendable {
     func ping() -> Bool {
         guard let s = connect(Self.agentPort) else { return false }
         defer { s.close() }
-        guard Self.writeAll(s.fd, Data("{\"op\":\"ping\"}\n".utf8)),
-            let reply = Self.readLine(s.fd, limit: 4096)
+        return request(s.fd, Data("{\"op\":\"ping\"}\n".utf8))
+    }
+
+    /// Whether the agent on `fd` answers `line` with ok within
+    /// `handshakeTimeout`.
+    private func request(_ fd: Int32, _ line: Data) -> Bool {
+        var one: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, 4)
+        let deadline = ProcessInfo.processInfo.systemUptime + handshakeTimeout
+        // A request is far smaller than the room a writable socket has.
+        guard Self.wait(fd, for: POLLOUT, deadline: deadline, stopFD: stopPipe.read),
+            Self.writeAll(fd, line),
+            let reply = Self.readLine(fd, limit: 4096, deadline: deadline, stopFD: stopPipe.read)
         else { return false }
         return Self.isOK(reply)
     }
 
+    /// Serves the accepted connection `c` on a thread of its own, or closes
+    /// it when `maxConnections` are open.
+    private func accept(_ c: Int32, guest: UInt16) {
+        lock.lock()
+        let admitted = !stopped && active < maxConnections
+        if admitted { active += 1 }
+        lock.unlock()
+        guard admitted else {
+            Darwin.close(c)
+            Logger.info(
+                "Refusing a vsock forward connection: too many open connections",
+                metadata: ["port": "\(guest)", "limit": "\(maxConnections)"])
+            return
+        }
+        let worker = Thread { [self] in
+            serveForward(c, guest: guest)
+            lock.lock()
+            active -= 1
+            lock.unlock()
+        }
+        worker.name = "vsock forward \(guest) connection"
+        worker.start()
+    }
+
     /// One connection to a forwarded port: the agent connects to the
-    /// guest's own port, then bytes flow both ways.
+    /// guest's own port, then bytes flow both ways until both ends are done,
+    /// the connection idles out or `stop`. Closes `c`.
     func serveForward(_ c: Int32, guest: UInt16) {
         var one: Int32 = 1
         setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &one, 4)
-        guard let s = connect(Self.agentPort) else {
-            Darwin.close(c)
-            return
-        }
-        guard Self.writeAll(s.fd, Self.forwardRequest(guest)),
-            let reply = Self.readLine(s.fd, limit: 4096), Self.isOK(reply)
-        else {
-            s.close()
-            Darwin.close(c)
-            return
-        }
-        Self.splice(c, s.fd) {
-            s.close()
-            Darwin.close(c)
-        }
+        defer { Darwin.close(c) }
+        guard let s = connect(Self.agentPort) else { return }
+        defer { s.close() }
+        guard request(s.fd, Self.forwardRequest(guest)) else { return }
+        VsockUnixForwarder.pump(c, s.fd, stopFD: stopPipe.read, idleTimeout: idleTimeout)
     }
 
     // MARK: - Protocol
@@ -170,7 +246,7 @@ final class VsockForwarder: @unchecked Sendable {
         return object["ok"] as? Bool == true
     }
 
-    // MARK: - Sockets (blocking; a thread per connection, as in cua-vz)
+    // MARK: - Sockets
 
     /// A listening TCP socket on `127.0.0.1:0` and the port it got.
     static func listenLoopback() throws -> (Int32, UInt16) {
@@ -206,8 +282,8 @@ final class VsockForwarder: @unchecked Sendable {
         return (fd, UInt16(bigEndian: got.sin_port))
     }
 
-    /// Accepts connections on `fd` until `stopped`, each on a thread of its
-    /// own, then closes `fd`.
+    /// Accepts connections on `fd` until `stopped`, handing each to `handle`
+    /// (which must not block), then closes `fd`.
     static func serve(
         _ fd: Int32, name: String, stopped: @escaping @Sendable () -> Bool,
         _ handle: @escaping @Sendable (Int32) -> Void
@@ -219,28 +295,59 @@ final class VsockForwarder: @unchecked Sendable {
                 let ready = poll(&p, 1, 500)
                 if ready < 0 && errno != EINTR { return }
                 if ready <= 0 || stopped() { continue }
-                let c = accept(fd, nil, nil)
+                let c = Darwin.accept(fd, nil, nil)
                 if c < 0 {
                     if errno == EINTR || errno == ECONNABORTED || errno == EAGAIN { continue }
+                    if [EMFILE, ENFILE, ENOBUFS, ENOMEM].contains(errno) {
+                        // Out of descriptors for now, not for good.
+                        Thread.sleep(forTimeInterval: 0.1)
+                        continue
+                    }
                     return
                 }
                 var one: Int32 = 1
                 setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, 4)
-                let worker = Thread { handle(c) }
-                worker.name = "\(name) connection"
-                worker.start()
+                handle(c)
             }
         }
         t.name = name
         t.start()
     }
 
+    /// Whether `fd` becomes ready for `events` before `deadline` (system
+    /// uptime; `nil` waits on) and before `stopFD` becomes readable.
+    private static func wait(
+        _ fd: Int32, for events: Int32, deadline: TimeInterval?, stopFD: Int32?
+    ) -> Bool {
+        while true {
+            var timeout: Int32 = -1
+            if let deadline {
+                let left = deadline - ProcessInfo.processInfo.systemUptime
+                if left <= 0 { return false }
+                timeout = Int32(min(left * 1000, Double(Int32.max)).rounded(.up))
+            }
+            var fds = [
+                pollfd(fd: fd, events: Int16(events), revents: 0),
+                pollfd(fd: stopFD ?? -1, events: Int16(POLLIN), revents: 0),
+            ]
+            let ready = poll(&fds, 2, timeout)
+            if ready < 0 && errno != EINTR { return false }
+            if ready <= 0 { continue }
+            if fds[1].revents != 0 { return false }
+            return fds[0].revents & Int16(POLLNVAL) == 0
+        }
+    }
+
     /// One `\n`-terminated line (without it), byte by byte so nothing past
-    /// it is consumed; `nil` on EOF, error or past `limit`.
-    static func readLine(_ fd: Int32, limit: Int) -> String? {
+    /// it is consumed; `nil` on EOF, error, past `limit` or `deadline`, or
+    /// once `stopFD` is readable.
+    static func readLine(
+        _ fd: Int32, limit: Int, deadline: TimeInterval? = nil, stopFD: Int32? = nil
+    ) -> String? {
         var bytes: [UInt8] = []
         var b: UInt8 = 0
         while bytes.count < limit {
+            guard wait(fd, for: POLLIN, deadline: deadline, stopFD: stopFD) else { return nil }
             let n = read(fd, &b, 1)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { return nil }
@@ -264,33 +371,6 @@ final class VsockForwarder: @unchecked Sendable {
             }
             return true
         }
-    }
-
-    /// Copies `a` to `b` and `b` to `a` until both directions end, passing
-    /// each end-of-stream on as a half-close; then `done`.
-    static func splice(_ a: Int32, _ b: Int32, done: @escaping @Sendable () -> Void) {
-        let group = DispatchGroup()
-        for (from, to) in [(a, b), (b, a)] {
-            group.enter()
-            let t = Thread {
-                var buf = [UInt8](repeating: 0, count: 64 * 1024)
-                while true {
-                    let n = read(from, &buf, buf.count)
-                    if n < 0 && errno == EINTR { continue }
-                    if n <= 0 { break }
-                    let ok = buf.withUnsafeBytes {
-                        writeAll(to, Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: $0.baseAddress!), count: n, deallocator: .none))
-                    }
-                    if !ok { break }
-                }
-                shutdown(to, SHUT_WR)
-                shutdown(from, SHUT_RD)
-                group.leave()
-            }
-            t.name = "vsock splice"
-            t.start()
-        }
-        group.notify(queue: .global()) { done() }
     }
 }
 

@@ -81,7 +81,10 @@ impl HostJobState {
 }
 
 /// What a job runs, as the runner keeps it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Its `Debug` names the environment's variables without their values (they
+/// carry credentials) and says the bundle's size only.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobSpec {
     /// Unique id (the idempotency key on the host).
     pub job_id: String,
@@ -157,6 +160,67 @@ pub struct JobSpec {
     pub shared_with: String,
 }
 
+impl std::fmt::Debug for JobSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field by name: a new one is decided on here.
+        let Self {
+            job_id,
+            attempt,
+            image,
+            kind,
+            runtime,
+            millicpus,
+            memory_mb,
+            argv,
+            env,
+            timeout_secs,
+            result_path,
+            max_output_bytes,
+            os,
+            arch,
+            on,
+            bundle,
+            run_id,
+            accelerator,
+            retries,
+            services,
+            shared_with,
+        } = self;
+        f.debug_struct("JobSpec")
+            .field("job_id", job_id)
+            .field("attempt", attempt)
+            .field("image", image)
+            .field("kind", kind)
+            .field("runtime", runtime)
+            .field("millicpus", millicpus)
+            .field("memory_mb", memory_mb)
+            .field("argv", argv)
+            .field("env", &EnvNames(env))
+            .field("timeout_secs", timeout_secs)
+            .field("result_path", result_path)
+            .field("max_output_bytes", max_output_bytes)
+            .field("os", os)
+            .field("arch", arch)
+            .field("on", on)
+            .field("bundle", &format_args!("{} bytes", bundle.len()))
+            .field("run_id", run_id)
+            .field("accelerator", accelerator)
+            .field("retries", retries)
+            .field("services", services)
+            .field("shared_with", shared_with)
+            .finish()
+    }
+}
+
+/// An environment in a `Debug`: its variables' names, never their values.
+pub struct EnvNames<'a>(pub &'a std::collections::BTreeMap<String, String>);
+
+impl std::fmt::Debug for EnvNames<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
 /// Longest job id, run id and scheduler name.
 pub const MAX_ID: usize = 200;
 
@@ -195,8 +259,13 @@ fn vendor_word(v: &str) -> Result<&'static str, String> {
     }
 }
 
-/// `24GB`, `24 GB`, `0.5TB` as MiB.
+/// `24GB`, `24 GB`, `0.5TB` as MiB; no size at all when it is zero.
 fn parse_size_mb(s: &str) -> Option<u64> {
+    parse_amount_mb(s).filter(|mb| *mb > 0)
+}
+
+/// [`parse_size_mb`], where zero is an amount too (what is free of a full GPU).
+fn parse_amount_mb(s: &str) -> Option<u64> {
     let s = s.trim().to_ascii_lowercase();
     let (num, mult) = if let Some(n) = s.strip_suffix("tb") {
         (n, 1024.0 * 1024.0)
@@ -206,7 +275,7 @@ fn parse_size_mb(s: &str) -> Option<u64> {
         (s.strip_suffix("mb")?, 1.0)
     };
     let v: f64 = num.trim().parse().ok()?;
-    (v.is_finite() && v > 0.0).then(|| (v * mult).ceil() as u64)
+    (v.is_finite() && v >= 0.0).then(|| (v * mult).ceil() as u64)
 }
 
 /// Reads an accelerator request ([`AccelReq`]); empty or `none` is no request.
@@ -277,7 +346,7 @@ pub fn parse_gpu_word(w: &str) -> GpuWord {
         if i == 0 {
             out.vendor = p.to_ascii_lowercase();
         } else if let Some(f) = p.strip_suffix(" free").or_else(|| p.strip_suffix("free")) {
-            out.free_mb = parse_size_mb(f);
+            out.free_mb = parse_amount_mb(f);
         } else if let Some(mb) = parse_size_mb(p) {
             out.total_mb = mb;
         } else {
@@ -298,8 +367,9 @@ fn gpu_word_fits(req: &AccelReq, w: &GpuWord) -> bool {
         return false;
     }
     // A host that does not say how much memory it has is taken at its word.
-    let have = w.free_mb.unwrap_or(w.total_mb);
-    req.vram_mb == 0 || have == 0 || have >= req.vram_mb
+    // One that says nothing is free is full.
+    let have = w.free_mb.or((w.total_mb > 0).then_some(w.total_mb));
+    req.vram_mb == 0 || have.is_none_or(|mb| mb >= req.vram_mb)
 }
 
 /// Whether a host that reports `accelerators` satisfies `want` (a
@@ -750,6 +820,39 @@ mod tests {
             ("apple", 96 * 1024, None)
         );
         assert_eq!(w.name, "M2 Max 38-core GPU");
+    }
+
+    /// A GPU with nothing free is full, not one that says nothing.
+    #[test]
+    fn a_full_gpu_takes_no_job_that_needs_memory() {
+        let full = vec!["nvidia:L4:24 GB:0 GB free".to_string()];
+        assert_eq!(parse_gpu_word(&full[0]).free_mb, Some(0));
+        assert!(!accelerator_fits("nvidia:16GB", &full));
+        assert!(accelerator_fits("nvidia", &full), "no memory asked for");
+        let l4 = vec!["nvidia:L4:24 GB".to_string()];
+        let reserved = reserve_vram(&l4, 24 * 1024);
+        assert!(!accelerator_fits("nvidia:16GB", &reserved), "{reserved:?}");
+        // What is taken stays taken when more is reserved.
+        let again = reserve_vram(&reserved, 1024);
+        assert!(!accelerator_fits("nvidia:16GB", &again), "{again:?}");
+        // One that does not say its memory is still taken at its word.
+        assert!(accelerator_fits("nvidia:16GB", &["nvidia:L4".to_string()]));
+        assert!(!accelerator_fits("nvidia:0GB:0GB", &[]));
+    }
+
+    /// A job's environment carries credentials: its `Debug` has the names.
+    #[test]
+    fn a_jobs_debug_has_no_environment_values() {
+        let mut job = JobSpec {
+            job_id: "j-1".into(),
+            bundle: vec![7; 4096],
+            ..Default::default()
+        };
+        job.env.insert("API_TOKEN".into(), "s3cret-value".into());
+        let said = format!("{job:?}");
+        assert!(!said.contains("s3cret-value"), "{said}");
+        assert!(said.contains("API_TOKEN") && said.contains("j-1"), "{said}");
+        assert!(said.contains("4096 bytes") && said.len() < 1000, "{said}");
     }
 
     #[test]

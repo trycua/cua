@@ -107,9 +107,11 @@ impl<'de> Deserialize<'de> for Nodes {
         use serde::de::Error as _;
         let v = Value::deserialize(d)?;
         let num = |v: &Value| {
-            v.as_u64().map(|n| n as u32).ok_or_else(|| {
-                D::Error::custom("nodes: a count, \"min:max\", [min, max] or {min, max}")
-            })
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    D::Error::custom("nodes: a count, \"min:max\", [min, max] or {min, max}")
+                })
         };
         let (min, max) = match &v {
             Value::Number(_) => {
@@ -376,13 +378,15 @@ fn jobs_of(s: &mut Submit, run: &str, max_attempts: u32) -> Result<Vec<NewJob>, 
             .into_iter()
             .enumerate()
             .map(|(i, j)| {
+                let spec = place(j.spec)?;
                 Ok(NewJob {
                     key: j
                         .key
                         .filter(|k| !k.is_empty())
                         .unwrap_or_else(|| format!("{run}/{i}")),
-                    max_attempts: max_attempts.max(j.spec.retries.max(retries) + 1),
-                    spec: place(j.spec)?,
+                    // `place` bounded its retries.
+                    max_attempts: max_attempts.max(spec.retries.max(retries) + 1),
+                    spec,
                 })
             })
             .collect::<Result<_, CoordError>>();
@@ -1181,5 +1185,44 @@ fn jobs_state(sum: &store::RunSummary) -> &'static str {
         "canceled"
     } else {
         "failed"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A count past what it is kept in is refused, not wrapped around
+    /// (4294967297 nodes would be 1).
+    #[test]
+    fn counts_out_of_range_are_refused() {
+        for v in [
+            json!(4_294_967_297_u64),
+            json!([1, 4_294_967_298_u64]),
+            json!({"min": 4_294_967_297_u64}),
+            json!("4294967297"),
+        ] {
+            assert!(serde_json::from_value::<Nodes>(v.clone()).is_err(), "{v}");
+        }
+        assert_eq!(
+            serde_json::from_value::<Nodes>(json!([1, 2])).unwrap(),
+            Nodes { min: 1, max: 2 }
+        );
+    }
+
+    /// The most retries a job may name do not overflow its attempts.
+    #[test]
+    fn the_most_retries_do_not_overflow() {
+        let mut s: Submit = serde_json::from_value(json!({
+            "run": "r",
+            "jobs": [{"spec": {
+                "job_id": "", "attempt": 0, "millicpus": 100, "memory_mb": 64,
+                "argv": ["true"], "timeout_secs": 1, "max_output_bytes": 1,
+                "retries": u32::MAX,
+            }}],
+        }))
+        .unwrap();
+        let jobs = jobs_of(&mut s, "r", 5).unwrap();
+        assert_eq!((jobs[0].spec.retries, jobs[0].max_attempts), (100, 101));
     }
 }

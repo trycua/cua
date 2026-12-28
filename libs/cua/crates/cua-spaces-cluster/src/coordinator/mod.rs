@@ -489,6 +489,12 @@ struct WriteReq {
     done: tokio::sync::oneshot::Sender<Result<Vec<OpOut>, String>>,
 }
 
+impl WriteReq {
+    fn payload_bytes(&self) -> usize {
+        self.ops.iter().map(Op::payload_bytes).sum()
+    }
+}
+
 /// One host as `cua cluster status` shows it.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct NodeView {
@@ -677,6 +683,9 @@ fn ended_there(j: &pb::HostJob, attempt: u32) -> bool {
 
 /// Why a job its owner canceled is stopped.
 const BY_OWNER: &str = "canceled by its owner";
+/// Bytes of outputs (and bundles) one write to the pool log holds: base64
+/// twice (in its op, and sealed) keeps it under the 64 MiB the relay takes.
+const MAX_RECORD: usize = 32 << 20;
 
 fn host_job_id(cluster: &str, id: i64) -> String {
     format!("{cluster}-{id}")
@@ -1007,15 +1016,28 @@ impl Coordinator {
         if changes.is_empty() {
             return vec![];
         }
-        let n = changes.len();
-        let ops = changes
-            .into_iter()
-            .map(|change| Op::Change { change })
-            .collect();
-        match self.persist_ops(ops).await {
-            Ok(outs) => outs.iter().map(OpOut::applied).collect(),
-            Err(_) => vec![false; n],
+        let mut applied = Vec::with_capacity(changes.len());
+        let mut changes = changes.into_iter().peekable();
+        while changes.peek().is_some() {
+            // As much output as the pool log takes at once, in order.
+            let mut ops = Vec::new();
+            let mut bytes = 0;
+            while let Some(change) =
+                changes.next_if(|c| ops.is_empty() || bytes + c.output_bytes() <= MAX_RECORD)
+            {
+                bytes += change.output_bytes();
+                ops.push(Op::Change { change });
+            }
+            let n = ops.len();
+            match self.persist_ops(ops).await {
+                Ok(outs) => applied.extend(outs.iter().map(OpOut::applied)),
+                Err(e) => {
+                    tracing::warn!("{n} changes were not recorded: {e}");
+                    applied.extend(vec![false; n]);
+                }
+            }
         }
+        applied
     }
 
     /// Records `ops` (see [`Coordinator::persist`]).
@@ -1052,21 +1074,41 @@ impl Coordinator {
     }
 
     async fn writer(self: Arc<Self>, mut rx: tokio::sync::mpsc::UnboundedReceiver<WriteReq>) {
-        loop {
+        // Taken from the queue, not recorded yet.
+        let mut pending: VecDeque<WriteReq> = VecDeque::new();
+        // How many of them go one by one (together they were too large).
+        let mut alone = 0usize;
+        'groups: loop {
             // A stopped coordinator records nothing more (as if its process
             // ended): a new one owns the database.
-            let first = tokio::select! {
-                _ = self.stop.cancelled() => return,
-                r = rx.recv() => match r {
-                    Some(r) => r,
-                    None => return,
+            if self.stop.is_cancelled() {
+                return;
+            }
+            let first = match pending.pop_front() {
+                Some(r) => r,
+                None => tokio::select! {
+                    _ = self.stop.cancelled() => return,
+                    r = rx.recv() => match r {
+                        Some(r) => r,
+                        None => return,
+                    },
                 },
             };
+            let mut bytes = first.payload_bytes();
             let mut group = vec![first];
-            while group.len() < 64 {
-                match rx.try_recv() {
-                    Ok(r) => group.push(r),
-                    Err(_) => break,
+            if alone > 0 {
+                alone -= 1;
+            } else {
+                while group.len() < 64 {
+                    let Some(r) = pending.pop_front().or_else(|| rx.try_recv().ok()) else {
+                        break;
+                    };
+                    bytes += r.payload_bytes();
+                    if bytes > MAX_RECORD {
+                        pending.push_front(r);
+                        break;
+                    }
+                    group.push(r);
                 }
             }
             let all: Arc<Vec<Op>> =
@@ -1115,6 +1157,23 @@ impl Coordinator {
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_secs(5));
                         }
+                    }
+                    Ok(Err(JournalError::TooLarge(e))) => {
+                        // Nothing was appended, and the same append never
+                        // is: find the write that is too large and answer it,
+                        // the others go on.
+                        if group.len() > 1 {
+                            alone = group.len();
+                            for r in group.into_iter().rev() {
+                                pending.push_front(r);
+                            }
+                        } else {
+                            tracing::warn!("a write too large for the pool log: {e}");
+                            for r in group {
+                                let _ = r.done.send(Err(format!("too large to record: {e}")));
+                            }
+                        }
+                        continue 'groups;
                     }
                     Ok(Err(JournalError::Unavailable(e) | JournalError::Rekey(e))) => {
                         tracing::warn!("the pool log is out of reach (retrying): {e}");
@@ -1524,19 +1583,36 @@ impl Coordinator {
                     k += 1;
                 }
             }
-            if !skipped.is_empty() {
+            // Neither is one canceled since it was placed in memory: its
+            // cancel found nothing on a host yet, so it ends here.
+            let mut canceled = Vec::new();
+            {
                 let mut g = self.sched.lock().expect("sched");
-                for id in &skipped {
-                    if let Some(f) = g.inflight.remove(id) {
+                for (id, _) in plan.iter().flat_map(|(_, _, jobs)| jobs) {
+                    let refused = skipped.contains(id);
+                    if !refused && !g.inflight.get(id).is_some_and(|f| f.user_cancel) {
+                        continue;
+                    }
+                    let Some(f) = g.inflight.remove(id) else {
+                        continue;
+                    };
+                    if let Some(nrt) = g.nodes.get_mut(&f.node) {
+                        nrt.pending_cpu =
+                            nrt.pending_cpu.saturating_sub(u64::from(f.spec.millicpus));
+                        nrt.pending_mem = nrt.pending_mem.saturating_sub(f.spec.memory_mb);
+                        nrt.pending_jobs = nrt.pending_jobs.saturating_sub(1);
+                    }
+                    if refused {
                         g.land(&f);
-                        if let Some(nrt) = g.nodes.get_mut(&f.node) {
-                            nrt.pending_cpu =
-                                nrt.pending_cpu.saturating_sub(u64::from(f.spec.millicpus));
-                            nrt.pending_mem = nrt.pending_mem.saturating_sub(f.spec.memory_mb);
-                            nrt.pending_jobs = nrt.pending_jobs.saturating_sub(1);
-                        }
+                    } else {
+                        skipped.insert(*id);
+                        let why = BY_OWNER.into();
+                        self.give_up(&mut g, *id, f, why, false, false, &mut canceled);
                     }
                 }
+            }
+            if !canceled.is_empty() {
+                self.finish(canceled, vec![]).await;
             }
             self.metrics.dispatched.fetch_add(
                 (n - skipped.len()) as u64,
@@ -1944,7 +2020,7 @@ impl Coordinator {
                     changes,
                 );
             }
-            _ if g.is_member(id) => {
+            _ if f.user_cancel || g.is_member(id) => {
                 let f = g.inflight.remove(&id).expect("flight");
                 self.give_up(
                     g,
@@ -3267,6 +3343,15 @@ impl Coordinator {
 }
 
 fn complete(id: i64, h: &pb::HostJob, state: &str) -> Change {
+    // The result is what the job is for: what it printed gives way when all of
+    // it is more than one record holds.
+    let room = MAX_RECORD.saturating_sub(h.result.len()) / 2;
+    let printed = |b: &[u8]| {
+        if h.stdout.len() + h.stderr.len() + h.result.len() <= MAX_RECORD {
+            return b.to_vec();
+        }
+        b[b.len().saturating_sub(room)..].to_vec()
+    };
     Change::Complete {
         id,
         attempt: h.attempt,
@@ -3274,8 +3359,8 @@ fn complete(id: i64, h: &pb::HostJob, state: &str) -> Change {
         exit_code: h.exit_code,
         timed_out: h.timed_out,
         error: h.error.clone(),
-        stdout: h.stdout.clone(),
-        stderr: h.stderr.clone(),
+        stdout: printed(&h.stdout),
+        stderr: printed(&h.stderr),
         result: h.result.clone(),
         space: h.space.clone(),
         create_ms: h.create_ms,
@@ -3492,6 +3577,33 @@ mod words_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Outputs of any size a host sends fit one write to the pool log, the
+    /// result whole.
+    #[test]
+    fn a_record_with_large_outputs_fits_the_pool_log() {
+        let big = |b: u8| vec![b; 16 << 20];
+        let h = pb::HostJob {
+            stdout: big(b'o'),
+            stderr: big(b'e'),
+            result: big(b'r'),
+            ..Default::default()
+        };
+        let Change::Complete {
+            stdout,
+            stderr,
+            result,
+            ..
+        } = complete(1, &h, state::SUCCEEDED)
+        else {
+            unreachable!()
+        };
+        assert_eq!(result.len(), 16 << 20);
+        assert!(!stdout.is_empty() && !stderr.is_empty());
+        // Base64 in its op, and again once sealed.
+        let wire = (stdout.len() + stderr.len() + result.len()) * 16 / 9;
+        assert!(wire < 64 << 20, "{wire}");
+    }
 
     #[test]
     fn names_are_tidy() {

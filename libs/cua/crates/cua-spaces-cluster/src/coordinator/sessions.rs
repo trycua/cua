@@ -150,8 +150,8 @@ const HISTORY_MAX: usize = 50;
 /// The lease on the attached Space.
 const LEASE_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
-/// What a session runs.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// What a session runs. Its `Debug` has no environment value and no bundle.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionSpec {
     /// The driver command.
@@ -191,6 +191,50 @@ pub struct SessionSpec {
     /// driver is told to print a heartbeat line every quarter of it
     /// (`CUA_SESSION_HEARTBEAT_SECS`).
     pub stall_secs: Option<u32>,
+}
+
+impl std::fmt::Debug for SessionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Every field by name: a new one is decided on here.
+        let Self {
+            argv,
+            env,
+            image,
+            kind,
+            runtime,
+            cpus,
+            memory_mb,
+            timeout_secs,
+            on,
+            os,
+            arch,
+            accelerator,
+            bundle,
+            space,
+            state_dir,
+            label,
+            stall_secs,
+        } = self;
+        f.debug_struct("SessionSpec")
+            .field("argv", argv)
+            .field("env", &cua_cluster::model::EnvNames(env))
+            .field("image", image)
+            .field("kind", kind)
+            .field("runtime", runtime)
+            .field("cpus", cpus)
+            .field("memory_mb", memory_mb)
+            .field("timeout_secs", timeout_secs)
+            .field("on", on)
+            .field("os", os)
+            .field("arch", arch)
+            .field("accelerator", accelerator)
+            .field("bundle", &format_args!("{} bytes (base64)", bundle.len()))
+            .field("space", space)
+            .field("state_dir", state_dir)
+            .field("label", label)
+            .field("stall_secs", stall_secs)
+            .finish()
+    }
 }
 
 /// Seconds without output after which a driver is wedged, by default.
@@ -1231,6 +1275,27 @@ fn driver_job(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Neither a session nor what records it shows its environment.
+    #[test]
+    fn a_sessions_debug_has_no_environment_values() {
+        let mut row = Row {
+            name: "s-1".into(),
+            ..Default::default()
+        };
+        row.spec
+            .env
+            .insert("API_TOKEN".into(), "s3cret-value".into());
+        let op = super::super::store::Op::SessionSave {
+            row: serde_json::to_value(&row).unwrap(),
+            expect_rev: None,
+        };
+        let entry = super::super::journal::LogEntry::of(&op, "p");
+        for said in [format!("{row:?}"), format!("{op:?}"), format!("{entry:?}")] {
+            assert!(!said.contains("s3cret-value"), "{said}");
+        }
+        assert!(format!("{row:?}").contains("API_TOKEN"));
+    }
 
     fn row(rev: u64, epoch: u64) -> serde_json::Value {
         serde_json::to_value(Row {

@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::future::Future as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -900,4 +901,70 @@ async fn a_long_cancel_reason_is_cut() {
     let why = "x".repeat(1 << 20);
     let job = jobs.cancel_shared("bob", "p-1", 1, &why).await.unwrap();
     assert_eq!(job.error.len(), 1000);
+}
+
+/// A caller that hangs up while its batch is being recorded (an RPC whose
+/// client went away) does not leave the job recorded as running, its
+/// capacity taken, and never started.
+#[tokio::test]
+async fn a_batch_whose_caller_hangs_up_still_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let jobs = NodeJobs::open(config(dir.path(), 1), Arc::new(exec.clone())).unwrap();
+    {
+        let mut call = Box::pin(jobs.run_batch(vec![spec("j1", 1, &["echo", "hi"])], "s"));
+        // Polled once: the batch is on its way to the ledger.
+        std::future::poll_fn(|cx| {
+            assert!(call.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    wait_state(&jobs, "j1", "succeeded").await;
+    assert_eq!(exec.starts("j1"), 1);
+    // Its capacity is free again (the host has one CPU).
+    let next = jobs
+        .run_batch(vec![spec("j2", 1, &["echo", "hi"])], "s")
+        .await;
+    assert_eq!(next[0].outcome, "accepted", "{next:?}");
+}
+
+/// Large outputs come over several answers, each one a client can receive: an
+/// answer over the message limit would fail at the same cursor forever.
+#[tokio::test]
+async fn the_feed_never_answers_more_than_a_client_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let jobs = NodeJobs::open(config(dir.path(), 16), Arc::new(FakeExec::new())).unwrap();
+    let text = "x".repeat(10 << 20);
+    for i in 0..8 {
+        let mut s = spec(&format!("j{i}"), 1, &["echo", &text]);
+        s.max_output_bytes = 16 << 20;
+        let a = jobs.run_batch(vec![s], "s").await;
+        assert_eq!(a[0].outcome, "accepted", "{}", a[0].reason);
+    }
+    for i in 0..8 {
+        wait_state(&jobs, &format!("j{i}"), "succeeded").await;
+    }
+    let mut got = std::collections::BTreeSet::new();
+    let mut at = 0;
+    for _ in 0..100 {
+        let r = jobs.list(at, 1000, Duration::from_millis(500), true).await;
+        let bytes: usize = r.jobs.iter().map(|j| j.stdout.len()).sum();
+        assert!(
+            bytes < cua_spacesd_client::MAX_MESSAGE_BYTES,
+            "{bytes} bytes in one answer"
+        );
+        assert!(!r.more || r.next_seq > at, "no progress");
+        at = r.next_seq;
+        got.extend(
+            r.jobs
+                .iter()
+                .filter(|j| j.state == "succeeded" && j.stdout.len() == text.len() + 1)
+                .map(|j| j.job_id.clone()),
+        );
+        if got.len() == 8 {
+            return;
+        }
+    }
+    panic!("only {got:?}");
 }

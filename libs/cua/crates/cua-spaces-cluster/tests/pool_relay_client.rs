@@ -140,3 +140,125 @@ async fn a_relay_without_the_pool_api_is_unsupported() {
         "{e:?}"
     );
 }
+
+fn relay_pool(base: &str) -> RelayPool {
+    RelayPool::new(
+        base,
+        "ada",
+        Arc::new(Auth {
+            session: AtomicU32::new(1),
+            resets: AtomicU32::new(0),
+        }),
+    )
+}
+
+/// Serves `app` on loopback: its base URL.
+async fn serve(app: Router) -> String {
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await });
+    base
+}
+
+/// The credentials of a call go to the relay only: an answer that points
+/// elsewhere is not followed.
+#[tokio::test]
+async fn credentials_do_not_follow_a_redirect() {
+    let leaked = Arc::new(AtomicU32::new(0));
+    let l = leaked.clone();
+    let elsewhere = serve(Router::new().fallback(move |h: HeaderMap| async move {
+        if h.contains_key("x-cua-device-session") {
+            l.fetch_add(1, Ordering::SeqCst);
+        }
+        Json(json!({"epoch": 1}))
+    }))
+    .await;
+    let relay = serve(Router::new().route(
+        "/v1/pool",
+        get(move || async move { axum::response::Redirect::temporary(&format!("{elsewhere}/x")) }),
+    ))
+    .await;
+    let r = relay_pool(&relay).status().await;
+    assert_eq!(leaked.load(Ordering::SeqCst), 0, "the session leaked");
+    assert!(r.is_err(), "{r:?}");
+}
+
+/// A server that answers every connection with `answer` and hangs up.
+async fn raw_server(answer: &'static str) -> String {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let mut buf = [0u8; 8192];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(answer.as_bytes()).await;
+            let _ = s.shutdown().await;
+        }
+    });
+    base
+}
+
+/// An answer that broke off is a failed call, not an empty answer: an empty
+/// one means "no snapshot", "no requests".
+#[tokio::test]
+async fn an_answer_that_broke_off_is_an_error() {
+    use cua_spaces_cluster::coordinator::journal::LogReader;
+    let cut = raw_server(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 900\r\n\r\n{\"seq\": 4, \"da",
+    )
+    .await;
+    let r = LogReader::snapshot(&relay_pool(&cut).log(1)).await;
+    assert!(r.is_err(), "{r:?}");
+    // A success without a body stays one.
+    let empty = raw_server("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+    relay_pool(&empty).reply(1, vec![]).await.unwrap();
+}
+
+/// A write larger than the pool log takes is refused; it does not hold up
+/// every write after it for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_too_large_for_the_log_does_not_stop_the_pool() {
+    use cua_cluster::JobSpec;
+    use cua_spaces_cluster::coordinator::{Config, Coordinator, store::NewJob};
+    let app = Router::new()
+        .route(
+            "/v1/pool/log",
+            post(|Json(b): Json<serde_json::Value>| async move {
+                let n = b["entries"].as_array().map_or(0, Vec::len) as u64;
+                Json(json!({"head": b["from"].as_u64().unwrap() + n}))
+            }),
+        )
+        // The relay's own limit.
+        .layer(axum::extract::DefaultBodyLimit::max(64 << 20));
+    let relay = relay_pool(&serve(app).await);
+    let dir = tempfile::tempdir().unwrap();
+    let coord = Coordinator::start_with(Config::new(dir.path()), None, Arc::new(relay.log(1)))
+        .await
+        .unwrap();
+    let job = |key: &str, size: usize| {
+        let mut spec = JobSpec {
+            argv: vec!["true".into()],
+            ..Default::default()
+        };
+        spec.env.insert("BIG".into(), "x".repeat(size));
+        vec![NewJob {
+            key: key.into(),
+            spec,
+            max_attempts: 1,
+        }]
+    };
+    let within = std::time::Duration::from_secs(30);
+    let both = async {
+        tokio::join!(
+            coord.submit("large", 0, job("large", 65 << 20)),
+            coord.submit("small", 0, job("small", 10)),
+        )
+    };
+    let (large, small) = tokio::time::timeout(within, both)
+        .await
+        .expect("the pool records nothing any more");
+    assert!(large.is_err(), "{large:?}");
+    assert_eq!(small.unwrap().len(), 1);
+    coord.stop();
+}

@@ -186,14 +186,6 @@ impl MachineExecutor {
         let isolate = self.per_run_users;
         let j = job.clone();
         let space_owned = space.to_string();
-        if isolate {
-            *self
-                .users
-                .lock()
-                .expect("users")
-                .entry(run_user::name(jobdir::run_of(job)))
-                .or_default() += 1;
-        }
         let user = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
             dirs.prepare(&j, isolate)?;
             let work = dirs.work_dir(&j.job_id, j.attempt);
@@ -320,6 +312,16 @@ impl MachineExecutor {
     ) -> ExecOutcome {
         let mut out = ExecOutcome::ended(ExecEnd::Exited(0));
         let t0 = Instant::now();
+        // Counted before anything can refuse the member: `end_attempt` takes
+        // exactly this one off again, never another member's.
+        if self.per_run_users {
+            *self
+                .users
+                .lock()
+                .expect("users")
+                .entry(run_user::name(jobdir::run_of(job)))
+                .or_default() += 1;
+        }
         out.end = match self.run_inner(job, space, &cancel, &mut out, extras).await {
             Ok(end) => end,
             Err(e) => {
@@ -538,5 +540,37 @@ pub mod run_user {
                 assert!(!super::is_one(other), "{other:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A member refused before it started takes no other member of its run
+    /// off the count: the run's user (and everything it runs) goes with the
+    /// last one.
+    #[tokio::test]
+    async fn a_refused_member_leaves_the_runs_other_members_their_user() {
+        let home = tempfile::tempdir().unwrap();
+        let mut exec = MachineExecutor::new(home.path(), || Err("no spacesd".into()));
+        exec.dirs = JobDirs::new(home.path());
+        exec.per_run_users = true;
+        let job = JobSpec {
+            job_id: "j-2".into(),
+            attempt: 1,
+            run_id: "run-1".into(),
+            argv: vec!["true".into()],
+            services: vec!["compat:e2b".into()],
+            ..Default::default()
+        };
+        let user = run_user::name(jobdir::run_of(&job));
+        // Another member of the run is running.
+        exec.users.lock().unwrap().insert(user.clone(), 1);
+        let out = exec
+            .run_with(&job, "space-2", CancellationToken::new(), None)
+            .await;
+        assert!(matches!(out.end, ExecEnd::Error(_)), "{:?}", out.end);
+        assert_eq!(exec.users.lock().unwrap().get(&user), Some(&1));
     }
 }

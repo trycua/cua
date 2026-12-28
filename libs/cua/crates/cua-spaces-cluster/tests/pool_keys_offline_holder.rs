@@ -13,6 +13,7 @@
 //! ([`MemPool`]), so the agent's real client code runs.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,6 +76,8 @@ struct Fake {
     devices: Arc<Mutex<HashMap<String, (String, String)>>>,
     /// Sealed requests that reached the mailbox.
     rpcs: Arc<Mutex<Vec<Value>>>,
+    /// The mailbox answers this many requests with "the keys changed" first.
+    rekeys: Arc<AtomicU32>,
 }
 
 fn caller(h: &HeaderMap) -> String {
@@ -165,6 +168,10 @@ async fn serve(f: Fake) -> String {
             "/v1/pool/rpc",
             post(|State(f): State<Fake>, Json(b): Json<Value>| async move {
                 f.rpcs.lock().unwrap().push(b);
+                let left = |n: u32| n.checked_sub(1);
+                if f.rekeys.fetch_update(SeqCst, SeqCst, left).is_ok() {
+                    return refuse(StatusCode::CONFLICT, "rekey", "the keys changed");
+                }
                 refuse(StatusCode::FORBIDDEN, "test_reached", "reached the coordinator")
             }),
         )
@@ -239,6 +246,7 @@ async fn a_new_device_fails_fast_naming_offline_holders_then_gets_the_keys() {
         keys: pool.keys(ACCOUNT),
         devices: Arc::default(),
         rpcs: Arc::default(),
+        rekeys: Arc::default(),
     };
     let base = serve(fake.clone()).await;
     let enroll = |s: &Signer, name: &str| {
@@ -325,6 +333,7 @@ async fn once_the_offline_holders_are_revoked_the_new_device_makes_new_keys() {
         keys: pool.keys(ACCOUNT),
         devices: Arc::default(),
         rpcs: Arc::default(),
+        rekeys: Arc::default(),
     };
     let base = serve(fake.clone()).await;
     let old = Signer::new();
@@ -366,4 +375,46 @@ async fn once_the_offline_holders_are_revoked_the_new_device_makes_new_keys() {
     let ring = pool.keyring().unwrap();
     assert!(ring.wraps.iter().all(|w| w.device == new.device()));
     assert_eq!(keys.view().holders[0].name, "new-box");
+}
+
+/// A relay that keeps answering that the keys changed is asked again at a
+/// pace, not as fast as it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_relay_that_keeps_saying_rekey_is_not_flooded() {
+    let pool = MemPool::new();
+    let fake = Fake {
+        keys: pool.keys(ACCOUNT),
+        devices: Arc::default(),
+        rpcs: Arc::default(),
+        rekeys: Arc::new(AtomicU32::new(u32::MAX)),
+    };
+    let base = serve(fake.clone()).await;
+    let me = Signer::new();
+    fake.devices
+        .lock()
+        .unwrap()
+        .insert(me.device(), (me.public_key(), "box".into()));
+    let host = Arc::new(NewDevice {
+        relay: RelayPool::new(&base, ACCOUNT, Arc::new(Auth(me.device()))),
+        signer: me,
+        secret: PoolSecret::generate(),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let agent = PoolAgent::start(dir.path().join("pool"), host, AgentConfig::default())
+        .await
+        .unwrap();
+    let submit = json!({"run": "p-1", "command": ["echo", "hi"], "on": "cloud:hetzner"});
+    let asked = tokio::time::timeout(
+        Duration::from_secs(4),
+        agent.request("pool", "submit", submit.clone()),
+    )
+    .await;
+    assert!(asked.is_err(), "answered {asked:?}");
+    let n = fake.rpcs.lock().unwrap().len();
+    assert!((1..=12).contains(&n), "asked {n} times in 4 s");
+    // Once the relay takes it, the request goes through.
+    fake.rekeys.store(1, SeqCst);
+    // (The stand-in's mailbox answers unsealed, which the agent refuses.)
+    let (status, body) = agent.request("pool", "submit", submit).await;
+    assert_eq!(status, 502, "{body}");
 }

@@ -476,6 +476,12 @@ pub const SELF_FENCE_TICK: Duration = Duration::from_secs(1);
 /// its Space has started and shows up in what the machine reports.
 const WARMUP: Duration = Duration::from_secs(90);
 
+/// Bytes of output one answer of the change feed holds (one record always
+/// goes, whatever its size). Far enough under the links'
+/// [`cua_spacesd_client::MAX_MESSAGE_BYTES`] that the rest of the answer fits
+/// too: an answer over it would fail at the same cursor forever.
+const MAX_FEED_BYTES: usize = 32 * 1024 * 1024;
+
 /// What one delivered job came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Ack {
@@ -487,6 +493,18 @@ pub enum Ack {
     Rejected(String),
     /// Older than an attempt seen, or fenced.
     Stale(String),
+}
+
+/// The answer to a batch: one acknowledgement per spec, in order.
+fn answer(specs: &[JobSpec], acks: Vec<Option<Ack>>) -> Vec<pb::HostJobAck> {
+    specs
+        .iter()
+        .zip(acks)
+        .map(|(s, a)| {
+            a.unwrap_or_else(|| Ack::Rejected("not decided".into()))
+                .to_pb(&s.job_id, s.attempt)
+        })
+        .collect()
 }
 
 impl Ack {
@@ -1292,7 +1310,9 @@ impl NodeJobs {
                 let (cpu, mem) = reservation(spec);
                 g.used_millicpus += cpu;
                 g.used_memory_mb += mem;
-                g.used_vram_mb += crate::model::vram_request_mb(&spec.accelerator);
+                g.used_vram_mb = g
+                    .used_vram_mb
+                    .saturating_add(crate::model::vram_request_mb(&spec.accelerator));
                 if spec.kind == "vm"
                     && let Some(v) = crate::sysinfo::vm_capacity()
                 {
@@ -1344,61 +1364,77 @@ impl NodeJobs {
                 accepted.push((i, prev, token));
             }
         }
-        if !to_write.is_empty() {
-            match self.writer.append(to_write, true).await {
-                Ok(seqs) => {
-                    for ((i, _, token), seq) in accepted.into_iter().zip(seqs) {
-                        let mut spec = specs[i].clone();
-                        // The executor sees the kind it runs as here.
-                        spec.kind = kinds[i].clone();
-                        if let Some(Ack::Accepted(rec)) = &mut acks[i] {
-                            rec.seq = seq;
-                        }
-                        let me = self.clone();
-                        tokio::spawn(async move { me.execute(spec, token).await });
+        if to_write.is_empty() {
+            return answer(&specs, acks);
+        }
+        // From here the jobs are on record as running and hold their
+        // capacity, so this part must reach its end even when the caller
+        // stops waiting (an RPC whose client hung up drops its handler).
+        let commit = self.clone().commit(specs, kinds, accepted, acks, to_write);
+        match tokio::spawn(commit).await {
+            Ok(acks) => acks,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // Only a runtime that is shutting down cancels it: the next open
+            // of the ledger settles what was written.
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Makes the acceptances durable, then starts them (or takes them back).
+    async fn commit(
+        self: Arc<Self>,
+        specs: Vec<JobSpec>,
+        kinds: Vec<String>,
+        accepted: Vec<(usize, Option<JobRecord>, CancellationToken)>,
+        mut acks: Vec<Option<Ack>>,
+        to_write: Vec<JobRecord>,
+    ) -> Vec<pb::HostJobAck> {
+        match self.writer.append(to_write, true).await {
+            Ok(seqs) => {
+                for ((i, _, token), seq) in accepted.into_iter().zip(seqs) {
+                    let mut spec = specs[i].clone();
+                    // The executor sees the kind it runs as here.
+                    spec.kind = kinds[i].clone();
+                    if let Some(Ack::Accepted(rec)) = &mut acks[i] {
+                        rec.seq = seq;
                     }
+                    let me = self.clone();
+                    tokio::spawn(async move { me.execute(spec, token).await });
                 }
-                Err(e) => {
-                    let mut g = self.inner.lock().expect("jobs");
-                    for (i, prev, _) in accepted.into_iter().rev() {
-                        let spec = &specs[i];
-                        release(&mut g, spec, &kinds[i]);
-                        acks[i] = Some(Ack::Rejected(format!(
-                            "this host could not record the job: {e}"
-                        )));
-                        if g.runs
-                            .get(&spec.job_id)
-                            .is_some_and(|r| r.attempt == spec.attempt)
-                        {
-                            g.runs.remove(&spec.job_id);
+            }
+            Err(e) => {
+                let mut g = self.inner.lock().expect("jobs");
+                for (i, prev, _) in accepted.into_iter().rev() {
+                    let spec = &specs[i];
+                    release(&mut g, spec, &kinds[i]);
+                    acks[i] = Some(Ack::Rejected(format!(
+                        "this host could not record the job: {e}"
+                    )));
+                    if g.runs
+                        .get(&spec.job_id)
+                        .is_some_and(|r| r.attempt == spec.attempt)
+                    {
+                        g.runs.remove(&spec.job_id);
+                    }
+                    // Do not roll back a newer delivery or fence.
+                    if g.jobs
+                        .get(&spec.job_id)
+                        .is_some_and(|r| r.attempt != spec.attempt)
+                    {
+                        continue;
+                    }
+                    match prev {
+                        Some(p) => {
+                            g.jobs.insert(spec.job_id.clone(), p);
                         }
-                        // Do not roll back a newer delivery or fence.
-                        if g.jobs
-                            .get(&spec.job_id)
-                            .is_some_and(|r| r.attempt != spec.attempt)
-                        {
-                            continue;
-                        }
-                        match prev {
-                            Some(p) => {
-                                g.jobs.insert(spec.job_id.clone(), p);
-                            }
-                            None => {
-                                g.jobs.remove(&spec.job_id);
-                            }
+                        None => {
+                            g.jobs.remove(&spec.job_id);
                         }
                     }
                 }
             }
         }
-        specs
-            .iter()
-            .zip(acks)
-            .map(|(s, a)| {
-                a.unwrap_or_else(|| Ack::Rejected("not decided".into()))
-                    .to_pb(&s.job_id, s.attempt)
-            })
-            .collect()
+        answer(&specs, acks)
     }
 
     async fn execute(self: Arc<Self>, spec: JobSpec, token: CancellationToken) {
@@ -1620,22 +1656,29 @@ impl NodeJobs {
                 };
                 let mut next = after_seq;
                 let mut more = false;
+                let mut bytes = 0usize;
                 for (seq, id) in g.feed.range(after_seq.saturating_add(1)..) {
                     if jobs.len() >= limit {
                         more = true;
                         break;
                     }
-                    if let Some(r) = g.published.get(id) {
-                        match prefix {
-                            None => jobs.push(r.to_pb(with_output)),
-                            Some(p) => {
-                                if let Some(rest) = r.job_id.strip_prefix(p) {
-                                    let mut j = r.to_pb(with_output);
-                                    j.job_id = rest.to_string();
-                                    jobs.push(j);
-                                }
-                            }
+                    let mine = g.published.get(id).and_then(|r| {
+                        let name = match prefix {
+                            None => r.job_id.as_str(),
+                            Some(p) => r.job_id.strip_prefix(p)?,
+                        };
+                        Some((r, name))
+                    });
+                    if let Some((r, name)) = mine {
+                        let size = r.error.len() + if with_output { r.output_bytes() } else { 0 };
+                        if !jobs.is_empty() && bytes.saturating_add(size) > MAX_FEED_BYTES {
+                            more = true;
+                            break;
                         }
+                        bytes = bytes.saturating_add(size);
+                        let mut j = r.to_pb(with_output);
+                        j.job_id = name.to_string();
+                        jobs.push(j);
                     }
                     next = *seq;
                 }

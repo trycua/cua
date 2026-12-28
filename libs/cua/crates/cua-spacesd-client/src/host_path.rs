@@ -5,7 +5,7 @@
 //! components. Every name is therefore judged by the rules of all hosts at
 //! once, whatever this host or the guest runs.
 
-use crate::error::Result;
+use crate::{error::Result, fs::create_private};
 use std::path::{Path, PathBuf};
 
 /// Checks one guest file name as a single path component on any host.
@@ -137,12 +137,7 @@ pub(crate) async fn publish_new(tmp: &Path, local: &Path) -> Result<()> {
 
 async fn copy_new(tmp: &Path, local: &Path) -> Result<()> {
     let mut from = tokio::fs::File::open(tmp).await?;
-    let mut to = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(local)
-        .await
-    {
+    let mut to = match create_private(local).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(taken(local)),
         Err(e) => return Err(e.into()),

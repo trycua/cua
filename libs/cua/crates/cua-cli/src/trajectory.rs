@@ -23,7 +23,8 @@ pub fn root() -> PathBuf {
     util::cua_home().join("trajectories")
 }
 
-fn pid_file() -> PathBuf {
+/// The private record of the running file server ([`ServerState`]).
+fn state_file() -> PathBuf {
     util::cua_home().join("trajectory_server.pid")
 }
 
@@ -398,7 +399,11 @@ fn resolve(target: Option<&str>) -> Option<PathBuf> {
 /// `cua trajectory view`: zips the session, serves that one archive on
 /// loopback (a detached `cua trajectory serve` process) and opens the
 /// hosted viewer, which fetches it with the token in the URL.
-pub fn cmd_view(target: Option<String>, port: u16, out: &mut dyn Write) -> Result<i32, CuaError> {
+pub async fn cmd_view(
+    target: Option<String>,
+    port: u16,
+    out: &mut dyn Write,
+) -> Result<i32, CuaError> {
     let Some(session) = resolve(target.as_deref()) else {
         let label = target.map(|t| format!(" for '{t}'")).unwrap_or_default();
         return Err(CuaError::NotFound(format!(
@@ -406,27 +411,10 @@ pub fn cmd_view(target: Option<String>, port: u16, out: &mut dyn Write) -> Resul
         )));
     };
     let zip = zip_session(&session)?;
-    stop_server(true);
-    let token = random_token();
-    let exe = std::env::current_exe().map_err(internal)?;
-    let mut child = std::process::Command::new(exe)
-        .args(["trajectory", "serve", "--port", &port.to_string()])
-        .arg(&zip)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(internal)?;
-    util::write_private(
-        &pid_file(),
-        serde_json::json!({"pid": child.id(), "port": port})
-            .to_string()
-            .as_bytes(),
-    )?;
-    // Over stdin: arguments are visible to every user of this computer.
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(token.as_bytes()).map_err(internal)?;
-    }
+    stop_server().await?;
+    let ServerState {
+        port, ref token, ..
+    } = start_server(&zip, port)?;
     // Not `localhost`: that can resolve to ::1, where another process may listen.
     let zip_url = format!(
         "http://127.0.0.1:{port}{}?token={token}",
@@ -452,59 +440,199 @@ pub fn cmd_view(target: Option<String>, port: u16, out: &mut dyn Write) -> Resul
     Ok(0)
 }
 
-/// Stops the file server started by `view`. Returns whether one ran.
-pub fn stop_server(quiet: bool) -> bool {
-    let p = pid_file();
-    let Ok(raw) = std::fs::read_to_string(&p) else {
-        if !quiet {
-            eprintln!("No file server is running.");
-        }
-        return false;
-    };
-    let _ = std::fs::remove_file(&p);
-    let Some(pid) = serde_json::from_str::<serde_json::Value>(&raw)
-        .ok()
-        .and_then(|v| v["pid"].as_u64())
-    else {
-        return false;
-    };
-    let stopped = kill_own_server(pid as u32);
-    if !quiet {
-        if stopped {
-            eprintln!("Stopped file server (pid {pid}).");
-        } else {
-            eprintln!("Server was not running (stale PID file removed).");
-        }
-    }
-    stopped
+/// What `view` keeps (owner-only) about its file server, so that `stop` can
+/// reach that exact server later.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ServerState {
+    /// Only shown to the user. Never signalled: the system may have given the
+    /// number to another process since.
+    pid: u32,
+    port: u16,
+    /// Authorizes reading the archive and shutting the server down. Empty in
+    /// a file an older `cua` wrote.
+    #[serde(default)]
+    token: String,
+    /// What the server answers a shutdown with, so that another service on
+    /// the same port is never taken for it. Unlike the token it is in no URL.
+    #[serde(default)]
+    instance: String,
 }
 
-/// Terminates `pid` only if it is our own `cua trajectory serve` process.
-fn kill_own_server(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(o) = std::process::Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "args="])
-            .output()
-        else {
-            return false;
-        };
-        let args = String::from_utf8_lossy(&o.stdout);
-        if !(args.contains("trajectory") && args.contains("serve")) {
-            return false;
-        }
-        // SAFETY: plain kill(2) on a pid we verified is our server.
-        unsafe { libc::kill(pid as i32, libc::SIGTERM) == 0 }
+/// Starts a detached `cua trajectory serve` for `zip`, records it in
+/// [`state_file`] and returns once it listens.
+fn start_server(zip: &Path, port: u16) -> Result<ServerState, CuaError> {
+    let exe = std::env::current_exe().map_err(internal)?;
+    let mut child = std::process::Command::new(exe)
+        .args(["trajectory", "serve", "--port", &port.to_string()])
+        .arg(zip)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(internal)?;
+    let started = hand_over(&mut child, port);
+    if started.is_err() {
+        // Our own child, not reaped yet: this cannot reach another process.
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    #[cfg(not(unix))]
-    {
-        cua_vmm::host::no_window(&mut std::process::Command::new("taskkill"))
-            .args(["/PID", &pid.to_string(), "/F"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+    started
+}
+
+/// Gives the new server its secrets, waits for the port it listens on and
+/// records it.
+fn hand_over(child: &mut std::process::Child, port: u16) -> Result<ServerState, CuaError> {
+    use std::io::BufRead as _;
+    let (token, instance) = (random_token(), random_token());
+    // Over stdin: arguments are visible to every user of this computer.
+    if let Some(mut stdin) = child.stdin.take() {
+        // A server that already failed is reported below.
+        let _ = write!(stdin, "{token}\n{instance}\n");
+    }
+    let mut ready = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        std::io::BufReader::new(stdout)
+            .read_line(&mut ready)
+            .map_err(internal)?;
+    }
+    let port = ready.trim().parse().map_err(|_| {
+        CuaError::Runtime(format!(
+            "the file server could not listen on 127.0.0.1:{port}; \
+             if another program uses that port, pass another one with --port"
+        ))
+    })?;
+    let state = ServerState {
+        pid: child.id(),
+        port,
+        token,
+        instance,
+    };
+    util::write_private(&state_file(), &serde_json::to_vec(&state)?)?;
+    Ok(state)
+}
+
+/// What [`stop_server`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Stop {
+    /// No server is recorded.
+    NoServer,
+    /// The recorded server was already gone; its record is removed.
+    Stale,
+    /// The recorded server (this pid) shut down.
+    Stopped(u32),
+}
+
+/// `cua trajectory stop`.
+pub async fn cmd_stop() -> Result<i32, CuaError> {
+    match stop_server().await? {
+        Stop::NoServer => eprintln!("No file server is running."),
+        Stop::Stale => eprintln!("Server was not running (stale state file removed)."),
+        Stop::Stopped(pid) => eprintln!("Stopped file server (pid {pid})."),
+    }
+    Ok(0)
+}
+
+/// Asks the recorded file server to shut down. No process is ever signalled:
+/// when it is unclear whether the server still runs, its record stays and
+/// this fails.
+async fn stop_server() -> Result<Stop, CuaError> {
+    let path = state_file();
+    let raw = match std::fs::read(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Stop::NoServer),
+        Err(e) => return Err(internal(e)),
+    };
+    let stop = match serde_json::from_slice::<ServerState>(&raw) {
+        Ok(state) if shut_down(&state).await? => Stop::Stopped(state.pid),
+        // Gone, or a damaged file that names no server.
+        _ => Stop::Stale,
+    };
+    // Unless a concurrent `view` has recorded a new server meanwhile.
+    if std::fs::read(&path).is_ok_and(|now| now == raw) {
+        std::fs::remove_file(&path).map_err(internal)?;
+    }
+    Ok(stop)
+}
+
+/// Shuts the server of `state` down and waits until it stopped listening.
+/// `false` when it was already gone, an error when that cannot be told.
+async fn shut_down(state: &ServerState) -> Result<bool, CuaError> {
+    let unclear = |why: &str| {
+        CuaError::Runtime(format!(
+            "could not stop the file server on 127.0.0.1:{} (pid {}): {why}. \
+             No process was killed. If that pid is `cua trajectory serve`, end it yourself; \
+             otherwise delete {}",
+            state.port,
+            state.pid,
+            state_file().display()
+        ))
+    };
+    if !is_listening(state.port).await.map_err(|e| unclear(&e))? {
+        return Ok(false);
+    }
+    if state.token.is_empty() || state.instance.is_empty() {
+        return Err(unclear("an older cua started it"));
+    }
+    let reply = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(STOP_TIMEOUT)
+        .build()
+        .map_err(internal)?
+        .post(format!("http://127.0.0.1:{}{SHUTDOWN_PATH}", state.port))
+        .bearer_auth(&state.token)
+        .send()
+        .await;
+    let reply = match reply {
+        Ok(reply) => reply,
+        // It may have exited since the check above.
+        Err(e) => match is_listening(state.port).await {
+            Ok(false) => return Ok(false),
+            _ => return Err(unclear(&format!("no answer ({})", e.without_url()))),
+        },
+    };
+    let same = reply
+        .headers()
+        .get(INSTANCE_HEADER)
+        .is_some_and(|v| v.as_bytes() == state.instance.as_bytes());
+    if !same {
+        // Another service has the port, so our server no longer listens.
+        return Ok(false);
+    }
+    let deadline = tokio::time::Instant::now() + STOP_TIMEOUT;
+    while is_listening(state.port).await.map_err(|e| unclear(&e))? {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(unclear("it is still listening"));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    Ok(true)
+}
+
+/// Whether anything accepts connections on loopback `port`; the reason when
+/// that cannot be told.
+async fn is_listening(port: u16) -> Result<bool, String> {
+    let connect = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port));
+    match tokio::time::timeout(STOP_TIMEOUT, connect).await {
+        Ok(Ok(_)) => Ok(true),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(false),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("no answer".into()),
     }
 }
+
+/// Where the file server takes an authenticated `POST` to shut down. The
+/// archive's own path has one segment, so the two never meet.
+const SHUTDOWN_PATH: &str = "/api/shutdown";
+
+/// Response header naming the server instance that is shutting down.
+const INSTANCE_HEADER: &str = "x-cua-trajectory-instance";
+
+/// Longest `stop` waits for each answer of the server.
+const STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Longest a server that is shutting down waits for running downloads.
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The only web origin that may read the archive: the hosted viewer.
 const VIEWER_ORIGIN: &str = "https://cua.ai";
@@ -534,23 +662,32 @@ struct ArchiveServer {
     archive: PathBuf,
     url_path: String,
     token: String,
+    instance: HeaderValue,
     port: u16,
+    /// Turns `true` when the server must shut down.
+    stop: tokio::sync::watch::Sender<bool>,
 }
 
 /// `cua trajectory serve ARCHIVE`: serves that one file on 127.0.0.1 to the
-/// hosted viewer. The token arrives on stdin.
+/// hosted viewer. The token and the instance id arrive on stdin, a line
+/// each; the port goes to stdout once the server listens.
 pub async fn serve(archive: PathBuf, port: u16) -> Result<i32, CuaError> {
     use tokio::io::AsyncReadExt as _;
-    let mut token = String::new();
+    let mut secrets = String::new();
     tokio::io::stdin()
         .take(1024)
-        .read_to_string(&mut token)
+        .read_to_string(&mut secrets)
         .await
         .map_err(internal)?;
+    let mut secrets = secrets.lines().map(|l| l.trim().to_string());
+    let token = secrets.next().unwrap_or_default();
+    let instance = secrets.next().unwrap_or_default();
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(internal)?;
-    serve_on(listener, archive, token.trim().to_string()).await?;
+    let port = listener.local_addr().map_err(internal)?.port();
+    writeln!(std::io::stdout(), "{port}").map_err(internal)?;
+    serve_on(listener, archive, token, instance).await?;
     Ok(0)
 }
 
@@ -558,8 +695,9 @@ async fn serve_on(
     listener: tokio::net::TcpListener,
     archive: PathBuf,
     token: String,
+    instance: String,
 ) -> Result<(), CuaError> {
-    if token.len() < MIN_TOKEN_LEN {
+    if token.len() < MIN_TOKEN_LEN || instance.len() < MIN_TOKEN_LEN {
         return Err(CuaError::InvalidArgument(
             "`trajectory serve` is started by `trajectory view`, which passes it a token".into(),
         ));
@@ -568,21 +706,74 @@ async fn serve_on(
         url_path: archive_url_path(&archive)?,
         archive,
         token,
+        instance: HeaderValue::from_str(&instance).map_err(internal)?,
         port: listener.local_addr().map_err(internal)?.port(),
+        stop: tokio::sync::watch::Sender::new(false),
     });
     let app = axum::Router::new()
+        .route(SHUTDOWN_PATH, axum::routing::post(shutdown))
         .fallback(send_archive)
         .layer(axum::middleware::from_fn_with_state(server.clone(), guard))
-        .with_state(server);
-    axum::serve(listener, app).await.map_err(internal)
+        .with_state(server.clone());
+    let serving = axum::serve(listener, app).with_graceful_shutdown(stopping(server.clone()));
+    tokio::select! {
+        served = serving.into_future() => served.map_err(internal),
+        // A stalled client must not keep the process alive.
+        () = async {
+            stopping(server).await;
+            tokio::time::sleep(DRAIN_TIMEOUT).await;
+        } => Ok(()),
+    }
 }
 
-/// Why a request may not read the archive.
+/// Resolves once `server` was asked to shut down.
+async fn stopping(server: Arc<ArchiveServer>) {
+    // `server` holds the sender, so the channel cannot close here.
+    let _ = server.stop.subscribe().wait_for(|stop| *stop).await;
+}
+
+/// `POST` [`SHUTDOWN_PATH`]: only for `cua trajectory stop`. [`guard`] has
+/// checked the credentials given; this also refuses every web page, the
+/// hosted viewer included, and a token that is only in the URL.
+async fn shutdown(State(server): State<Arc<ArchiveServer>>, headers: HeaderMap) -> Response {
+    if headers.contains_key(header::ORIGIN) {
+        return Denied::Origin.into_response();
+    }
+    if !headers.contains_key(header::AUTHORIZATION) {
+        return Denied::Token.into_response();
+    }
+    server.stop.send_replace(true);
+    (
+        StatusCode::NO_CONTENT,
+        [(
+            HeaderName::from_static(INSTANCE_HEADER),
+            server.instance.clone(),
+        )],
+    )
+        .into_response()
+}
+
+/// Why a request is refused.
 #[derive(Debug, PartialEq, Eq)]
 enum Denied {
     Host,
     Origin,
     Token,
+}
+
+impl IntoResponse for Denied {
+    fn into_response(self) -> Response {
+        match self {
+            Denied::Host => (StatusCode::FORBIDDEN, "unexpected Host header").into_response(),
+            Denied::Origin => (StatusCode::FORBIDDEN, "origin not allowed").into_response(),
+            Denied::Token => (
+                StatusCode::UNAUTHORIZED,
+                [(header::WWW_AUTHENTICATE, "Bearer")],
+                "missing or wrong token: open the URL `cua trajectory view` printed",
+            )
+                .into_response(),
+        }
+    }
 }
 
 /// The value of a header that must not repeat: `Err` when it does.
@@ -651,7 +842,7 @@ impl ArchiveServer {
     }
 }
 
-/// Checks every request before [`send_archive`] and sets the headers every
+/// Checks every request before [`send_archive`] or [`shutdown`] and sets the headers every
 /// response carries, refusals included.
 async fn guard(State(server): State<Arc<ArchiveServer>>, request: Request, next: Next) -> Response {
     let headers = request.headers();
@@ -683,14 +874,7 @@ async fn guard(State(server): State<Arc<ArchiveServer>>, request: Request, next:
         )
             .into_response(),
         Ok(()) => next.run(request).await,
-        Err(Denied::Host) => (StatusCode::FORBIDDEN, "unexpected Host header").into_response(),
-        Err(Denied::Origin) => (StatusCode::FORBIDDEN, "origin not allowed").into_response(),
-        Err(Denied::Token) => (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-            "missing or wrong token: open the URL `cua trajectory view` printed",
-        )
-            .into_response(),
+        Err(denied) => denied.into_response(),
     };
     let h = response.headers_mut();
     for (name, value) in [
@@ -968,6 +1152,7 @@ mod tests {
     }
 
     const TOKEN: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+    const INSTANCE: &str = "GFEDCBAzyxwvutsrqponmlkjihgfedcba9876543210";
     const ZIP: &str = "/20260101-000000.zip";
 
     /// A server over one archive, with files beside it that must stay private.
@@ -1000,7 +1185,7 @@ mod tests {
             std::fs::write(dir.path().join("other.zip"), "PK-other").unwrap();
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = l.local_addr().unwrap().port();
-            let task = tokio::spawn(serve_on(l, archive, TOKEN.into()));
+            let task = tokio::spawn(serve_on(l, archive, TOKEN.into(), INSTANCE.into()));
             Self { dir, port, task }
         }
 
@@ -1264,14 +1449,183 @@ mod tests {
 
     #[tokio::test]
     async fn serving_needs_a_real_token() {
-        for token in ["", "short"] {
+        for (token, instance) in [("", INSTANCE), ("short", INSTANCE), (TOKEN, "")] {
             let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let r = serve_on(l, "a.zip".into(), token.into()).await;
+            let r = serve_on(l, "a.zip".into(), token.into(), instance.into()).await;
             assert!(matches!(r, Err(CuaError::InvalidArgument(_))), "{r:?}");
         }
         let token = random_token();
         assert!(token.len() >= MIN_TOKEN_LEN);
         assert_ne!(token, random_token());
+    }
+
+    /// Records a server at `port` as `view` does, with this test's own pid:
+    /// a `stop` that signalled the recorded pid would end the test run.
+    fn record(port: u16, token: &str, instance: &str) {
+        let state = ServerState {
+            pid: std::process::id(),
+            port,
+            token: token.into(),
+            instance: instance.into(),
+        };
+        util::write_private(&state_file(), &serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+
+    /// A reserved port that nothing listens on and the system never hands
+    /// out, so no test running beside this one can take it.
+    const CLOSED_PORT: u16 = 1;
+
+    /// Another program on a loopback port: answers every connection with
+    /// `reply` and closes it, or never answers.
+    async fn other_service(reply: Option<&'static str>) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut open = vec![];
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                match reply {
+                    Some(reply) => {
+                        let _ = s.read(&mut [0u8; 4096]).await;
+                        let _ = s.write_all(reply.as_bytes()).await;
+                    }
+                    None => open.push(s),
+                }
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn shutdown_needs_the_bearer_token_and_no_origin() {
+        let s = Served::new().await;
+        let good = format!("Authorization: Bearer {TOKEN}");
+        let wrong = format!("Authorization: Bearer {}", TOKEN.replace('G', "H"));
+        let post = format!("POST {SHUTDOWN_PATH}");
+        let in_url = format!("{post}?token={TOKEN}");
+        for (line, headers, status) in [
+            (&post, &[HOST][..], 401),
+            (&post, &[HOST, &wrong], 401),
+            (&post, &[HOST, &good, &good], 401),
+            // The token of the viewer's URL alone is not enough.
+            (&in_url, &[HOST], 401),
+            // Not even the hosted viewer may stop the server.
+            (&post, &[HOST, VIEWER, &good], 403),
+            (&in_url, &[HOST, VIEWER], 403),
+            (&post, &[HOST, "Origin: https://evil.example", &good], 403),
+            (&post, &[HOST, "Origin: http://127.0.0.1:PORT", &good], 403),
+            (&post, &[HOST, "Origin: null", &good], 403),
+            (&post, &["Host: evil.example:PORT", &good], 403),
+        ] {
+            let r = s.raw(line, headers).await;
+            assert_eq!(r.status, status, "{line} {headers:?}: {}", r.head);
+            assert!(!r.head.contains(INSTANCE_HEADER), "{}", r.head);
+            assert_private(&r);
+        }
+        let r = s.raw(&format!("GET {SHUTDOWN_PATH}"), &[HOST, &good]).await;
+        assert_eq!(r.status, 405);
+        // Still serving after all of that.
+        assert_eq!(s.get(&[HOST]).await.status, 200);
+        assert!(!s.task.is_finished());
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_shutdown_ends_the_server() {
+        let mut s = Served::new().await;
+        // A client that never finishes its request does not hold it up.
+        let mut stalled = tokio::net::TcpStream::connect(("127.0.0.1", s.port))
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stalled, b"GET / HTTP/1.1\r\nHost:")
+            .await
+            .unwrap();
+        let good = format!("Authorization: Bearer {TOKEN}");
+        let r = s
+            .raw(&format!("POST {SHUTDOWN_PATH}"), &[HOST, &good])
+            .await;
+        assert_eq!(r.status, 204);
+        let named = format!("{INSTANCE_HEADER}: {}", INSTANCE.to_ascii_lowercase());
+        assert!(r.head.contains(&named), "{}", r.head);
+        assert_private(&r);
+        tokio::time::timeout(DRAIN_TIMEOUT * 5, &mut s.task)
+            .await
+            .expect("the server ends")
+            .unwrap()
+            .unwrap();
+        assert_eq!(is_listening(s.port).await, Ok(false));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // The guard isolates this test's CUA_HOME.
+    async fn stop_ends_the_recorded_server_only() {
+        let _env = util::test_env::isolated();
+        assert_eq!(stop_server().await.unwrap(), Stop::NoServer);
+
+        let s = Served::new().await;
+        // Another server has the port of a dead one: it is left alone.
+        for (token, instance) in [(random_token(), INSTANCE), (random_token(), TOKEN)] {
+            record(s.port, &token, instance);
+            assert_eq!(stop_server().await.unwrap(), Stop::Stale);
+            assert!(!state_file().exists());
+            assert_eq!(s.get(&[HOST]).await.status, 200);
+        }
+
+        record(s.port, TOKEN, INSTANCE);
+        let pid = std::process::id();
+        assert_eq!(stop_server().await.unwrap(), Stop::Stopped(pid));
+        assert!(!state_file().exists());
+        assert_eq!(is_listening(s.port).await, Ok(false));
+        assert_eq!(stop_server().await.unwrap(), Stop::NoServer);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // The guard isolates this test's CUA_HOME.
+    async fn stop_cleans_up_after_a_dead_server_and_kills_nothing() {
+        let _env = util::test_env::isolated();
+        // The recorded pid is alive (this test), as if it had been reused.
+        record(CLOSED_PORT, TOKEN, INSTANCE);
+        assert_eq!(stop_server().await.unwrap(), Stop::Stale);
+        assert!(!state_file().exists());
+
+        // A file from an older version, and a damaged one.
+        let old = serde_json::json!({"pid": std::process::id(), "port": CLOSED_PORT});
+        for raw in [old.to_string(), "{".into(), String::new()] {
+            util::write_private(&state_file(), raw.as_bytes()).unwrap();
+            assert_eq!(stop_server().await.unwrap(), Stop::Stale, "{raw}");
+            assert!(!state_file().exists());
+        }
+
+        // Another program that speaks HTTP took the port.
+        let (port, other) =
+            other_service(Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")).await;
+        record(port, TOKEN, INSTANCE);
+        assert_eq!(stop_server().await.unwrap(), Stop::Stale);
+        assert!(!state_file().exists());
+        assert!(!other.is_finished());
+        other.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // The guard isolates this test's CUA_HOME.
+    async fn stop_fails_closed_when_the_listener_is_unknown() {
+        let _env = util::test_env::isolated();
+        for (reply, token, why) in [
+            (None, TOKEN, "no answer"),
+            (Some("not http\r\n"), TOKEN, "no answer"),
+            // An older version's file has no token.
+            (None, "", "an older cua started it"),
+        ] {
+            let (port, other) = other_service(reply).await;
+            record(port, token, INSTANCE);
+            let e = stop_server().await.unwrap_err().to_string();
+            assert!(e.contains(why), "{e}");
+            assert!(e.contains("No process was killed"), "{e}");
+            assert!(!e.contains(INSTANCE), "{e}");
+            assert!(state_file().exists());
+            assert!(!other.is_finished());
+            other.abort();
+        }
     }
 
     #[test]

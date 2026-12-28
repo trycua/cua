@@ -64,10 +64,6 @@ fn region_kinds_schema(_: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VisualCaptureSource {
-    BrowserTab {
-        target_id: String,
-        tab_id: String,
-    },
     Window {
         pid: u32,
         window_id: u64,
@@ -75,6 +71,10 @@ pub enum VisualCaptureSource {
     PrimaryDesktop {
         #[schemars(schema_with = "primary_display_schema")]
         display_id: String,
+    },
+    BrowserTab {
+        target_id: String,
+        tab_id: String,
     },
 }
 

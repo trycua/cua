@@ -2907,6 +2907,26 @@
                       "display_id"
                     ],
                     "type": "object"
+                  },
+                  {
+                    "properties": {
+                      "kind": {
+                        "const": "browser_tab",
+                        "type": "string"
+                      },
+                      "tab_id": {
+                        "type": "string"
+                      },
+                      "target_id": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "target_id",
+                      "tab_id"
+                    ],
+                    "type": "object"
                   }
                 ]
               }

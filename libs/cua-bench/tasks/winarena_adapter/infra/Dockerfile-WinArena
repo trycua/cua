@@ -15,13 +15,19 @@ COPY src/win-arena-container/entry.sh /entry.sh
 
 RUN find / -maxdepth 3 -type f -name "*.sh" -exec dos2unix {} \; && chmod +x /*.sh
 
-# Install fuse and azcopy (for downloading storage files from Azure Blob)
-RUN apt-get update && apt-get install -y fuse curl && \
-    curl -L https://aka.ms/downloadazcopy-v10-linux -o /tmp/azcopy.tar.gz && \
-    tar -xzf /tmp/azcopy.tar.gz -C /tmp && \
-    mv /tmp/azcopy_linux_*/azcopy /usr/local/bin/ && \
-    chmod +x /usr/local/bin/azcopy && \
-    rm -rf /tmp/azcopy*
+# Install fuse and azcopy (for downloading storage files from Azure Blob).
+# To upgrade azcopy, set the version and the SHA-256 of its linux_amd64 archive
+# from https://github.com/Azure/azure-storage-azcopy/releases
+ARG AZCOPY_VERSION=10.34.4
+ARG AZCOPY_SHA256=7116b1faf2c2174ff1d4fb663b15f43212828d931b92c5c3e35aa12c047d7a01
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y ca-certificates curl fuse; \
+    curl -fsSL -o /tmp/azcopy.tar.gz "https://github.com/Azure/azure-storage-azcopy/releases/download/v${AZCOPY_VERSION}/azcopy_linux_amd64_${AZCOPY_VERSION}.tar.gz"; \
+    echo "${AZCOPY_SHA256}  /tmp/azcopy.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/azcopy.tar.gz -C /usr/local/bin --strip-components=1 --no-same-owner "azcopy_linux_amd64_${AZCOPY_VERSION}/azcopy"; \
+    chmod 0755 /usr/local/bin/azcopy; \
+    rm /tmp/azcopy.tar.gz
 
 ENV YRES="900"
 ENV XRES="1440"

@@ -282,7 +282,7 @@ def check_json(
         return 0.0
     with open(result) as f:
         if is_yaml:
-            result: Dict[str, Any] = yaml.load(f, Loader=yaml.Loader)
+            result: Dict[str, Any] = yaml.safe_load(f)
         else:
             result: Dict[str, Any] = json.load(f)
 

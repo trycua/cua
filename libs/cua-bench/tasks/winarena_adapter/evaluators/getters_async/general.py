@@ -1,9 +1,8 @@
 """Async general getters - command execution, terminal output."""
 
-import logging
 from typing import Any, Dict, Optional
 
-logger = logging.getLogger("winarena.getters_async.general")
+from .base import require
 
 
 async def get_vm_command_line(session, config: Dict[str, Any]) -> Optional[str]:
@@ -16,9 +15,7 @@ async def get_vm_command_line(session, config: Dict[str, Any]) -> Optional[str]:
     Returns:
         Command output as string
     """
-    command = config.get("command")
-    if not command:
-        return None
+    command = require(config, "command")
 
     result = await session.run_command(command)
 
@@ -36,9 +33,7 @@ async def get_vm_command_error(session, config: Dict[str, Any]) -> Optional[str]
     Returns:
         Command stderr as string
     """
-    command = config.get("command")
-    if not command:
-        return None
+    command = require(config, "command")
 
     result = await session.run_command(command)
 
@@ -56,6 +51,4 @@ async def get_vm_terminal_output(session, config: Dict[str, Any]) -> Optional[st
     Returns:
         Last terminal output or None
     """
-    # For now, just return empty - would need terminal state tracking
-    logger.warning("get_vm_terminal_output not fully implemented for async")
-    return ""
+    raise NotImplementedError("vm_terminal_output needs a persistent terminal session")

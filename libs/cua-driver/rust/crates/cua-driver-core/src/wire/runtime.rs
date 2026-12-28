@@ -227,18 +227,27 @@ impl<B: Backend> Factory for Driver<B> {
         self.open(life, r, mode)
     }
 }
-#[derive(Clone)]
-struct Headless(#[cfg(test)] bool);
+#[derive(Clone, Default)]
+struct Headless {
+    #[cfg(test)]
+    batch_probe: bool,
+}
 #[async_trait]
 impl Backend for Headless {
     type Rows = ();
     type Action = std::convert::Infallible;
     fn bind(&self, _rows: Arc<Observations<()>>, _: Arc<CaptureService>) -> Self {
         #[cfg(test)]
-        if self.0 {
+        if self.batch_probe {
             _rows.publish_as(1, 42, 9, ());
         }
         self.clone()
+    }
+    #[cfg(test)]
+    fn has_independent_input_lane(&self, _: &str) -> bool {
+        // Batch probes only record arguments. Waiting on native input from
+        // another test would make a paused-clock step depend on wall time.
+        self.batch_probe
     }
     fn decode(&self, _: Operation, _: Value, _: Call) -> Result<Self::Action, ToolResult> {
         Err(ToolResult::error("no desktop backend"))
@@ -281,10 +290,8 @@ impl Default for Wire {
 }
 impl Wire {
     #[cfg(test)]
-    pub(crate) fn seed_snapshot(&mut self) {
-        let mut seeded = Self::build(Headless(true));
-        std::mem::swap(&mut *seeded, &mut **self);
-        self.driver = seeded.driver.clone();
+    pub(crate) fn for_batch_probes() -> Self {
+        Self::build(Headless { batch_probe: true })
     }
     #[cfg(test)]
     pub(crate) fn for_browser(
@@ -349,10 +356,7 @@ impl Wire {
     pub fn new_with_protected_consent_provider(
         provider: Option<Arc<dyn ProtectedConsentProvider>>,
     ) -> Self {
-        let mut wire = Self::build(Headless(
-            #[cfg(test)]
-            false,
-        ));
+        let mut wire = Self::build(Headless::default());
         wire.provider = provider;
         wire
     }

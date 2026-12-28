@@ -245,14 +245,21 @@ pub fn recording_active(id: &str) -> bool {
 pub fn has_session_activity(id: &str) -> bool {
     find(id).is_some_and(|s| !s.life().finished())
 }
-pub fn is_session_ending(id: &str) -> bool {
-    find(id).is_some_and(|s| s.life().closed() && !s.life().finished())
-}
-pub fn is_session_ended(id: &str) -> bool {
-    if id.starts_with("__cua_runtime_") {
-        return find(id).is_none_or(|s| s.life().finished());
+fn termination_status(id: &str, live: impl FnOnce(&crate::driver::Life) -> bool) -> bool {
+    if let Some(session) = find(id) {
+        return live(session.life());
     }
-    detached().lock().unwrap().contains(id)
+    // Cleanup removes runtime IDs from the live index. Detached adapters
+    // instead keep their own end marker until explicit revival.
+    id.starts_with("__cua_runtime_") || detached().lock().unwrap().contains(id)
+}
+/// Cancellation stays visible from the moment admission closes through teardown.
+pub fn is_session_ending(id: &str) -> bool {
+    termination_status(id, crate::driver::Life::closed)
+}
+/// Cleanup is complete, including the release of all admitted worker leases.
+pub fn is_session_ended(id: &str) -> bool {
+    termination_status(id, crate::driver::Life::finished)
 }
 fn detached() -> &'static Mutex<std::collections::HashSet<String>> {
     static CLOSED: LazyLock<Mutex<std::collections::HashSet<String>>> =
@@ -349,6 +356,17 @@ mod tests {
     use super::*;
     use crate::wire::Wire;
     use serde_json::json;
+
+    #[test]
+    fn detached_input_stays_cancelled_until_revived() {
+        let id = "detached-input-cancellation";
+        assert!(!is_session_ending(id));
+        assert!(end_session(id));
+        assert!(is_session_ending(id));
+        assert!(is_session_ended(id));
+        assert!(revive_session(id));
+        assert!(!is_session_ending(id));
+    }
 
     #[tokio::test]
     async fn only_administrative_revocation_crosses_transport_ownership() {

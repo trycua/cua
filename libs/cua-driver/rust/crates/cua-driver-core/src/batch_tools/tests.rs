@@ -61,7 +61,7 @@ struct Harness {
 
 impl Harness {
     fn new() -> Self {
-        let mut registry = Wire::new();
+        let mut registry = Wire::for_batch_probes();
         let mut calls = std::collections::HashMap::new();
         let pacings: Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>> = Arc::default();
         for name in super::BATCHABLE_TOOLS
@@ -122,7 +122,6 @@ impl Harness {
             });
         }
         registry.mode = PermissionMode::Unrestricted;
-        registry.seed_snapshot();
         registry.register_session_tools();
         let registry = Arc::new(registry);
         Self {
@@ -465,6 +464,9 @@ async fn observation_inherits_the_window_and_stays_bounded() {
 #[tokio::test(start_paused = true)]
 async fn pauses_between_steps_but_not_after_the_last() {
     let harness = Harness::new();
+    // Make contention deterministic. These exact-window probes must keep
+    // their schedule even while another call owns the physical desktop.
+    let _other_input = crate::lanes::DesktopCall::acquire().await.unwrap();
     let batch = harness.run(json!({"delay_ms": 120, "steps": [
         {"tool": "click", "args": {"pid": 42, "window_id": 7}},
         {"tool": "click", "args": {"pid": 42, "window_id": 7}},

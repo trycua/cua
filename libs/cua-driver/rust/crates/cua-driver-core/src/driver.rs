@@ -38,6 +38,10 @@ pub trait Backend: Clone + Send + Sync + 'static {
     fn independent_drag(&self) -> bool {
         false
     }
+    /// Only exact-window background calls can use an independent input lane.
+    fn has_independent_input_lane(&self, tool: &str) -> bool {
+        tool == "drag" && self.independent_drag()
+    }
     fn prompts(&self) -> bool {
         false
     }
@@ -632,7 +636,7 @@ impl<Os: Backend> Session<Os> {
                 && requires_desktop_coordination(
                     name,
                     args,
-                    name == "drag" && self.os.independent_drag(),
+                    self.os.has_independent_input_lane(name),
                 )
             {
                 lanes.admit(Lane::Desktop).await?
@@ -939,6 +943,22 @@ mod tests {
             .is_err());
         driver.os.0.fetch_add(1, Ordering::Release);
         assert!(session.authorize(&mut kill()).await.is_err());
+    }
+    #[test]
+    fn input_stays_cancelled_after_the_last_worker_drains() {
+        let driver = Arc::new(Driver::new(Fake::default(), Default::default()));
+        let session = driver.session(Default::default());
+        let id = session.id();
+        let call = session.admit().unwrap();
+        let worker = session::retain_worker(id, id).unwrap();
+        drop(call);
+        assert!(!session::is_session_ending(id));
+        session.end();
+        assert!(session::is_session_ending(id));
+        assert!(!session::is_session_ended(id));
+        drop(worker);
+        assert!(session::is_session_ending(id));
+        assert!(session::is_session_ended(id));
     }
     #[tokio::test]
     async fn end_waits_for_last_call_then_retires_only_its_snapshots() {

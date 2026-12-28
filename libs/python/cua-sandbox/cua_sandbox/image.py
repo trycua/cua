@@ -169,11 +169,20 @@ def _download_image(url: str, sha256: Optional[str] = None) -> str:
         cached = entry / name
         if cached.exists():
             admit(cached)
-            if sha256 is not None and verified.read_text().strip() != sha256_file(cached):
-                raise ValueError(
-                    f"The cached disk image {cached} changed after its sha256 was verified; "
-                    f"move it away if you need it, or delete it, to download {url} again"
-                )
+            if sha256 is not None:
+                try:
+                    recorded = verified.read_text().strip()
+                except OSError as exc:
+                    raise ValueError(
+                        f"The cached disk image {cached} cannot have its sha256 verified "
+                        f"because {verified} could not be read; move it away if you need it, "
+                        f"or delete it, to download {url} again"
+                    ) from exc
+                if recorded != sha256_file(cached):
+                    raise ValueError(
+                        f"The cached disk image {cached} changed after its sha256 was verified; "
+                        f"move it away if you need it, or delete it, to download {url} again"
+                    )
             logger.info(f"Using cached image: {cached}")
             return str(cached)
 

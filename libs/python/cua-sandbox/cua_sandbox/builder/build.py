@@ -90,9 +90,12 @@ $StartScript = Join-Path $InstallDir 'start-spacesd.ps1'
 @"
 function Get-SpacesdToken {
     foreach (`$drive in [System.IO.DriveInfo]::GetDrives()) {
-        if (`$drive.DriveType -eq 'CDRom' -and `$drive.IsReady) {
+        if (`$drive.DriveType -eq 'CDRom' -and `$drive.IsReady -and `$drive.VolumeLabel -eq 'CUABUILD') {
             `$file = Join-Path `$drive.Name '__BUILD_TOKEN_FILE__'
-            if (Test-Path -LiteralPath `$file) { return (Get-Content -Raw -LiteralPath `$file).Trim() }
+            if (Test-Path -LiteralPath `$file) {
+                `$token = "`$(Get-Content -Raw -LiteralPath `$file)".Trim()
+                if (`$token) { return `$token }
+            }
         }
     }
     return (Get-Content -Raw '$TokenFile').Trim()
@@ -466,19 +469,18 @@ async def _apply_user_layers(image: Image, base_path: Path, disk: Path, vm_name:
             executor = LayerExecutor(client, os_type=image.os_type)
             await apply_build_steps(executor, image)
 
+            _require_success(
+                await executor.run_command(build_guest.removal_command(access)),
+                "Removing the build token",
+            )
+
             # Shut down cleanly and confirm the VM exited before publishing the overlay.
             logger.info("Layers applied, shutting down build VM...")
             shutdown = "shutdown /s /t 5" if image.os_type == "windows" else "sudo shutdown -h now"
             try:
-                result = await executor.run_command(
-                    f"{build_guest.removal_command(access)} && {shutdown}"
-                )
+                await executor.run_command(shutdown)
             except Exception as exc:
-                # A guest that still has the token is not shut down, so the wait fails.
                 logger.debug(f"Shutdown command ended with error (guest may be halting): {exc}")
-            else:
-                if result.get("return_code") == build_guest.REMOVAL_FAILED:
-                    _require_success(result, "Removing the build token")
             await _wait_for_shutdown(runtime, vm_name, timeout=_BUILD_SHUTDOWN_TIMEOUT)
         finally:
             await runtime.stop(vm_name)

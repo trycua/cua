@@ -172,6 +172,7 @@ def test_each_build_has_its_own_token_on_a_disc_that_is_deleted(tmp_path, os_typ
             files = _disc_files(access.disc)
             assert access.token not in repr(access) + build_guest.removal_command(access)
             if os_type == "windows":
+                assert files["label"] == "CUABUILD"
                 assert files[build_guest.BUILD_TOKEN_FILE] == access.token
             else:
                 assert files["label"] == "CIDATA"
@@ -191,11 +192,15 @@ def test_each_build_has_its_own_token_on_a_disc_that_is_deleted(tmp_path, os_typ
 
 def test_the_windows_base_reads_the_token_of_a_build_from_the_disc():
     start = build.SETUP_SPACESD_PS1.split("$StartScript = ")[1].split('"@ | Set-Content')[0]
-    assert f"'{build_guest.BUILD_TOKEN_FILE}'" in start and "-eq 'CDRom'" in start
+    assert f"'{build_guest.BUILD_TOKEN_FILE}'" in start
+    assert "-eq 'CDRom' -and `$drive.IsReady -and `$drive.VolumeLabel -eq 'CUABUILD'" in start
+    assert '`$token = "`$(Get-Content -Raw -LiteralPath `$file)".Trim()' in start
+    assert "if (`$token) { return `$token }" in start
     assert "'$TokenFile'" in start
     # Escaped, or PowerShell would expand it while it writes the script.
-    assert "$drive" not in start.replace("`$drive", "")
-    assert "$file" not in start.replace("`$file", "")
+    for var in ("drive", "file", "token"):
+        assert f"${var}" not in start.replace(f"`${var}", "")
+    assert "$(" not in start.replace("`$(", "")
 
 
 @pytest.mark.skipif(not shutil.which("bash"), reason="needs bash")
@@ -442,11 +447,9 @@ async def test_a_qemu_build_has_a_token_only_while_it_runs(qemu_host, base, os_t
     assert qemu_host.disc_seen and not access.disc.exists()
     assert f"file={opt_value(access.disc)}," in qemu_host.extra_args[1]
     assert "readonly=on" in qemu_host.extra_args[1]
-    # Removed in the last command, and only then is the guest shut down.
-    removal, shutdown = qemu_host.commands[-1].split(
-        " && shutdown" if os_type == "windows" else " && sudo shutdown"
-    )
-    assert removal == build_guest.removal_command(access) and shutdown
+    # Removed first, and only then is the guest shut down.
+    shutdown = "shutdown /s /t 5" if os_type == "windows" else "sudo shutdown -h now"
+    assert qemu_host.commands[-2:] == [build_guest.removal_command(access), shutdown]
     assert not any(access.token in command for command in qemu_host.commands)
     for path in _cached_in(overlay.images_dir()):
         assert access.token.encode() not in path.read_bytes()
@@ -469,6 +472,20 @@ async def test_a_failed_step_is_not_cached_by_qemu(qemu_host, base, step):
     assert _cached_in(overlay.images_dir()) == []
     qemu_host.fail = None
     assert (await build.build_user_image(image, base)).exists()
+
+
+@pytest.mark.parametrize("code", [1, build_guest.REMOVAL_FAILED])
+async def test_a_failed_token_removal_fails_without_shutdown(qemu_host, base, monkeypatch, code):
+    async def must_not_wait(*args, **kwargs):
+        raise AssertionError("must not wait for shutdown when token removal fails")
+
+    monkeypatch.setattr(build, "_wait_for_shutdown", must_not_wait)
+    qemu_host.fail = "-EncodedCommand"
+    qemu_host.code = code
+    with pytest.raises(RuntimeError, match=f"Removing the build token.*exit code {code}"):
+        await build.build_user_image(Image.windows("11").run("setup.exe"), base)
+    assert not any("shutdown" in cmd for cmd in qemu_host.commands)
+    assert _cached_in(overlay.images_dir()) == []
 
 
 @pytest.mark.parametrize("fail", ["#!/bin/sh", "export A="])

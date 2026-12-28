@@ -203,6 +203,19 @@ def test_a_download_has_to_match_its_sha256(serve, monkeypatch, zipped):
         Image.from_file(url, sha256=served[0])
 
 
+def test_a_cached_image_without_its_verified_digest_is_refused(serve):
+    raw = qcow2()
+    digest = hashlib.sha256(raw).hexdigest()
+    fetched = serve(raw)
+    path = Path(Image.from_file(URL, sha256=digest)._disk_path)
+    verified = path.parent / "verified.sha256"
+    assert verified.exists()
+    verified.unlink()
+    with pytest.raises(ValueError, match="could not be read"):
+        Image.from_file(URL, sha256=digest)
+    assert fetched == [URL]
+
+
 def test_a_disk_an_older_version_downloaded_is_not_used(serve):
     old = image_mod._image_cache() / hashlib.sha256(URL.encode()).hexdigest() / "disk.qcow2"
     old.parent.mkdir(parents=True)

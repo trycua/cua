@@ -217,7 +217,11 @@ pub fn point_ownership(
         return PointOwnership::Unknown;
     }
     // Read on this blocking thread. The async hit-test below only consumes it.
-    let Some((x11_window, gtk_extents)) = x11_window_geometry_and_gtk_extents(xid) else {
+    let Some(X11WindowGeometry {
+        geometry: x11_window,
+        extents: gtk_extents,
+    }) = x11_window_geometry_and_gtk_extents(xid)
+    else {
         return PointOwnership::Unknown;
     };
     let client_origin = (x11_window.0, x11_window.1);

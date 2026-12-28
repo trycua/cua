@@ -12218,17 +12218,21 @@ fn x11_window_with_gtk_extents(xid: u64) -> Option<X11GtkWindow> {
     Some(X11GtkWindow { geometry, extents })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct X11WindowGeometry {
+    pub(super) geometry: (i32, i32, i32, i32),
+    pub(super) extents: Option<GtkFrameExtents>,
+}
+
 /// Read the outer X11 window geometry together with optional `_GTK_FRAME_EXTENTS`
 /// over a single X11 connection (for callers that still need the client origin
 /// when the property is absent).
-fn x11_window_geometry_and_gtk_extents(
-    xid: u64,
-) -> Option<((i32, i32, i32, i32), Option<GtkFrameExtents>)> {
+fn x11_window_geometry_and_gtk_extents(xid: u64) -> Option<X11WindowGeometry> {
     let window = u32::try_from(xid).ok()?;
     let (conn, _) = x11rb::rust_connection::RustConnection::connect(None).ok()?;
     let geometry = query_x11_window_geometry(&conn, window)?;
     let extents = read_gtk_frame_extents(&conn, window);
-    Some((geometry, extents))
+    Some(X11WindowGeometry { geometry, extents })
 }
 
 #[cfg(test)]

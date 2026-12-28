@@ -368,6 +368,10 @@ impl Sandboxes {
         image_info: Option<&ImageInfo>,
     ) -> Result<()> {
         let mut extra = Map::new();
+        extra.insert(
+            crate::state::INSTANCE_ID_KEY.into(),
+            Value::String(crate::state::new_instance_id()),
+        );
         extra.insert(CONTRIB_PROVIDER_KEY.into(), Value::String(word.into()));
         extra.insert(CONTRIB_ID_KEY.into(), Value::String(instance.id.clone()));
         extra.insert("services".into(), serde_json::to_value(services)?);

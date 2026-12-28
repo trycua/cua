@@ -337,7 +337,7 @@ struct Handle {
 
 /// What the persisted state says about the sandbox behind a handle key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Incarnation {
+pub(crate) enum Incarnation {
     /// The state file of this very ref: its creation time and ports, which
     /// are written once, when the sandbox is created.
     Is(String),
@@ -373,6 +373,8 @@ struct Inner {
     /// Local public URLs this runtime hosts (the daemon's; an embedded
     /// runtime's only when no daemon can be reached).
     shares: crate::shares::Shares,
+    /// Service credentials the daemon's passthrough accepts.
+    service_grants: crate::service_grants::ServiceGrants,
     /// This runtime is the daemon's: it hosts local public URLs itself.
     share_host: std::sync::atomic::AtomicBool,
     /// `cua share` records and gateway, once the daemon serves.
@@ -490,6 +492,7 @@ impl Runtime {
                 envs: tokio::sync::Mutex::new(HashMap::new()),
                 forwards: Mutex::new(HashMap::new()),
                 shares: Default::default(),
+                service_grants: Default::default(),
                 share_host: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "spaces")]
                 share_hub: std::sync::OnceLock::new(),
@@ -799,6 +802,45 @@ impl Runtime {
             }
             _ => state.name().to_string(),
         })
+    }
+
+    /// Which run of `key` this is ([`crate::service_grants::RunMark`]).
+    fn run_mark(&self, key: &str) -> crate::service_grants::RunMark {
+        crate::service_grants::RunMark {
+            incarnation: self.incarnation(key),
+            stops: self
+                .inner
+                .sandboxes
+                .state()
+                .load(&Self::state_name(key))
+                .map_or(0, |s| s.stops()),
+            #[cfg(feature = "spaces")]
+            ends: self.inner.spaces.run_ends(key),
+            #[cfg(not(feature = "spaces"))]
+            ends: 0,
+        }
+    }
+
+    /// The qualified ref a service route names a sandbox by: a bare name
+    /// could mean another sandbox later.
+    pub async fn route_key(&self, name: &str) -> Result<String> {
+        self.key(name).await
+    }
+
+    /// The credential of the passthrough route `prefix` (one service of the
+    /// Space `key`), good for that route only and until the Space stops, is
+    /// suspended or is deleted.
+    pub fn grant_service(&self, prefix: &str, key: &str) -> String {
+        self.inner
+            .service_grants
+            .issue(prefix, key, self.run_mark(key))
+    }
+
+    /// Whether `token` is the live credential of the route `prefix`.
+    pub fn service_granted(&self, prefix: &str, token: &str) -> bool {
+        self.inner
+            .service_grants
+            .admits(prefix, token, |key| self.run_mark(key))
     }
 
     /// Drops what is cached for `key` (the handle, its env connection and its
@@ -1561,6 +1603,7 @@ impl Runtime {
     /// Suspends.
     pub async fn suspend(&self, name: &str) -> Result<()> {
         let key = self.key(name).await?;
+        self.inner.service_grants.revoke(&key);
         let sandbox = match self.handle(&key).await {
             Ok(s) => s,
             // Already suspended (nothing to attach to): nothing to do but go
@@ -1738,6 +1781,7 @@ impl Runtime {
     }
 
     async fn forget(&self, name: &str) {
+        self.inner.service_grants.revoke(name);
         self.inner.envs.lock().await.remove(name);
         self.inner.handles.lock().unwrap().remove(name);
     }

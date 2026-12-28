@@ -42,6 +42,7 @@ pub mod maintenance;
 pub mod pool;
 #[doc(hidden)]
 pub mod runtime;
+pub mod service_grants;
 pub mod share_types;
 pub mod shares;
 /// Routes of public TCP shares and the share settings (from `cua-share`).

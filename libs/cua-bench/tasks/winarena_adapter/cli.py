@@ -14,6 +14,7 @@ Usage:
 """
 
 import argparse
+import ipaddress
 import os
 import platform
 import subprocess
@@ -32,12 +33,65 @@ WINDOWS_ISO_URL = "https://go.microsoft.com/fwlink/?linkid=2334167&clcid=0x409"
 # Default container name
 DEFAULT_CONTAINER_NAME = "winarena"
 
+# The noVNC desktop and RDP have no password, so they are published on loopback
+# unless --bind-address asks for another interface.
+DEFAULT_BIND_ADDRESS = "127.0.0.1"
+
 
 def get_docker_image_name(mode: str = "azure") -> str:
     """Get the Docker image name based on mode."""
     if mode == "dev":
         return "trycua/winarena-dev:latest"
     return "trycua/winarena:latest"
+
+
+def bind_address(value: str) -> str:
+    """Parse ``--bind-address``: an IP address of the host."""
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an IP address") from error
+
+
+def publish_args(args) -> list[str]:
+    """``docker run`` flags that publish the VM's browser desktop and RDP."""
+    address = ipaddress.ip_address(args.bind_address)
+    if not address.is_loopback:
+        print(
+            f"Warning: publishing the VM desktop and RDP on {address}. They have no password; "
+            "anyone who can reach this address controls the VM."
+        )
+    host = f"[{address}]" if address.version == 6 else str(address)
+    return [
+        "-p",
+        f"{host}:{args.browser_port}:8006",
+        "-p",
+        f"{host}:{args.rdp_port}:3389",
+    ]
+
+
+def mount_args(image_path: Path) -> list[str]:
+    """``docker run`` flags for the VM disk and the setup scripts.
+
+    The VM writes its disk to ``/storage``. ``/shared`` holds setup scripts the
+    guest only reads, so it is read-only: otherwise a guest could edit files in
+    this checkout. The host writes ``install_config.json`` before the start.
+    """
+    setup_path = INFRA_DIR / "vm" / "setup"
+    return ["-v", f"{image_path}:/storage", "-v", f"{setup_path}:/shared:ro"]
+
+
+def api_key_args() -> list[str]:
+    """``docker run`` flags that pass the API keys on by name.
+
+    Docker reads the values from its own environment, so they never show up in
+    the process list or in printed commands.
+    """
+    if os.environ.get("OPENAI_API_KEY"):
+        return ["-e", "OPENAI_API_KEY"]
+    if os.environ.get("AZURE_API_KEY") and os.environ.get("AZURE_ENDPOINT"):
+        return ["-e", "AZURE_API_KEY", "-e", "AZURE_ENDPOINT"]
+    return []
 
 
 def check_docker():
@@ -259,20 +313,14 @@ def cmd_vm_setup(args):
         "run",
         "-t",  # Always allocate pseudo-TTY for QEMU
         "--rm",
-        "-p",
-        f"{args.browser_port}:8006",
-        "-p",
-        f"{args.rdp_port}:3389",
+        *publish_args(args),
         "--name",
         "winarena-setup",
         "--platform",
         "linux/amd64",
-        "-v",
-        f"{image_path}:/storage",
+        *mount_args(image_path),
         "-v",
         f"{iso_path}:/custom.iso:ro",  # Mount the Windows ISO
-        "-v",
-        f"{setup_path}:/shared",  # Mount setup folder for live updates
         "--cap-add",
         "NET_ADMIN",
         "--stop-timeout",
@@ -379,7 +427,6 @@ def cmd_vm_start(args):
 
     image_name = get_docker_image_name()
     image_path = get_image_path()
-    setup_path = INFRA_DIR / "vm" / "setup"
 
     # Check if base image exists
     windows_boot = image_path / "windows.boot"
@@ -418,18 +465,12 @@ def cmd_vm_start(args):
         "-d",  # Always detached for start command
         "-t",  # Pseudo-TTY for QEMU
         "--rm",
-        "-p",
-        f"{args.browser_port}:8006",
-        "-p",
-        f"{args.rdp_port}:3389",
+        *publish_args(args),
         "--name",
         container_name,
         "--platform",
         "linux/amd64",
-        "-v",
-        f"{image_path}:/storage",
-        "-v",
-        f"{setup_path}:/shared",  # Mount setup folder for live updates
+        *mount_args(image_path),
         "--cap-add",
         "NET_ADMIN",
         "--stop-timeout",
@@ -632,9 +673,6 @@ def cmd_task_run(args):
     print(f"  Browser: http://localhost:{args.browser_port}")
     print(f"  RDP: localhost:{args.rdp_port}")
 
-    # Get the setup folder path (contains setup.ps1, tools_config.json, etc.)
-    setup_path = INFRA_DIR / "vm" / "setup"
-
     container_name = args.container_name or DEFAULT_CONTAINER_NAME
 
     # Build docker command
@@ -643,18 +681,12 @@ def cmd_task_run(args):
         "run",
         "-it" if sys.stdout.isatty() else "-i",
         "--rm",
-        "-p",
-        f"{args.browser_port}:8006",
-        "-p",
-        f"{args.rdp_port}:3389",
+        *publish_args(args),
         "--name",
         container_name,
         "--platform",
         "linux/amd64",
-        "-v",
-        f"{image_path}:/storage",
-        "-v",
-        f"{setup_path}:/shared",  # Mount setup folder for live updates
+        *mount_args(image_path),
         "--cap-add",
         "NET_ADMIN",
         "--stop-timeout",
@@ -672,11 +704,7 @@ def cmd_task_run(args):
     docker_cmd.extend(["-e", f"CPU_CORES={args.cpus}"])
 
     # Add API keys from environment
-    if os.environ.get("OPENAI_API_KEY"):
-        docker_cmd.extend(["-e", f"OPENAI_API_KEY={os.environ['OPENAI_API_KEY']}"])
-    elif os.environ.get("AZURE_API_KEY") and os.environ.get("AZURE_ENDPOINT"):
-        docker_cmd.extend(["-e", f"AZURE_API_KEY={os.environ['AZURE_API_KEY']}"])
-        docker_cmd.extend(["-e", f"AZURE_ENDPOINT={os.environ['AZURE_ENDPOINT']}"])
+    docker_cmd.extend(api_key_args())
 
     docker_cmd.append(image_name)
 
@@ -762,6 +790,13 @@ Examples:
         "--browser-port", default="8006", help="noVNC port (default: 8006)"
     )
     vm_setup_parser.add_argument("--rdp-port", default="3390", help="RDP port (default: 3390)")
+    vm_setup_parser.add_argument(
+        "--bind-address",
+        type=bind_address,
+        default=DEFAULT_BIND_ADDRESS,
+        help="Host address to publish the noVNC and RDP ports on; "
+        "they have no password (default: %(default)s)",
+    )
     vm_setup_parser.set_defaults(func=cmd_vm_setup)
 
     # vm start
@@ -778,6 +813,13 @@ Examples:
         "--browser-port", default="8006", help="noVNC port (default: 8006)"
     )
     vm_start_parser.add_argument("--rdp-port", default="3390", help="RDP port (default: 3390)")
+    vm_start_parser.add_argument(
+        "--bind-address",
+        type=bind_address,
+        default=DEFAULT_BIND_ADDRESS,
+        help="Host address to publish the noVNC and RDP ports on; "
+        "they have no password (default: %(default)s)",
+    )
     vm_start_parser.add_argument(
         "--container-name", help=f"Container name (default: {DEFAULT_CONTAINER_NAME})"
     )
@@ -825,6 +867,13 @@ Examples:
         "--browser-port", default="8006", help="noVNC port (default: 8006)"
     )
     task_run_parser.add_argument("--rdp-port", default="3390", help="RDP port (default: 3390)")
+    task_run_parser.add_argument(
+        "--bind-address",
+        type=bind_address,
+        default=DEFAULT_BIND_ADDRESS,
+        help="Host address to publish the noVNC and RDP ports on; "
+        "they have no password (default: %(default)s)",
+    )
     task_run_parser.add_argument(
         "--container-name", help=f"Container name (default: {DEFAULT_CONTAINER_NAME})"
     )

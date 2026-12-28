@@ -585,9 +585,30 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Unix seconds as RFC 3339 (UTC, seconds).
+/// The last second RFC 3339 can write (`9999-12-31T23:59:59Z`).
+const RFC3339_MAX: u64 = 253_402_300_799;
+
+/// Unix seconds as RFC 3339 (UTC, seconds). A later time (a tag read back
+/// from a cloud can say anything) is shown as the last one it can write.
 pub fn rfc3339(secs: u64) -> String {
-    humantime::format_rfc3339_seconds(UNIX_EPOCH + Duration::from_secs(secs)).to_string()
+    let at = UNIX_EPOCH + Duration::from_secs(secs.min(RFC3339_MAX));
+    humantime::format_rfc3339_seconds(at).to_string()
+}
+
+/// Unix seconds of the RFC 3339 time a cloud answered, to the second (its
+/// fraction and offset are ignored); `None` when it is not one.
+#[cfg(any(
+    feature = "azure",
+    feature = "federation",
+    feature = "gcp",
+    feature = "hetzner"
+))]
+pub(crate) fn parse_time(t: &str) -> Option<u64> {
+    humantime::parse_rfc3339_weak(t.get(..19).unwrap_or(t))
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
 }
 
 /// A tag value every provider accepts: lowercase ASCII letters, digits and
@@ -646,6 +667,33 @@ pub fn tag_expires(tags: &BTreeMap<String, String>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clouds_time_is_read_or_refused_never_a_panic() {
+        assert_eq!(parse_time("1970-01-01T00:01:00.123+00:00"), Some(60));
+        // Byte 19 falls inside a character in the last two.
+        for bad in [
+            "",
+            "soon",
+            "2026-01-01T00:00:0\u{e9}Z",
+            "2026-01-01T00:00:\u{1f600}",
+        ] {
+            assert_eq!(parse_time(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_expiry_no_calendar_holds_is_shown_not_a_panic() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        for secs in [RFC3339_MAX, RFC3339_MAX + 1, u64::MAX] {
+            assert_eq!(rfc3339(secs), "9999-12-31T23:59:59Z");
+        }
+        let r = Resource {
+            expires: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(r.wire(1).expires, "9999-12-31T23:59:59Z");
+    }
 
     #[test]
     fn a_connection_asks_where_a_record_is_and_never_with_a_foreign_zone() {

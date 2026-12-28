@@ -85,6 +85,27 @@ pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// `s` as one word of a shell command: as it is when nothing in it means
+/// anything to a shell, else single-quoted. A `<placeholder>` for a person to
+/// fill in stays readable.
+pub fn sh_word(s: &str) -> String {
+    let inner = s.strip_prefix('<').and_then(|r| r.strip_suffix('>'));
+    let hole = inner.is_some_and(|w| {
+        !w.is_empty()
+            && w.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b' ' || b == b'-')
+    });
+    let plain = !s.is_empty()
+        && !s.starts_with('~')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@%+,~".contains(&b));
+    if hole || plain {
+        s.to_owned()
+    } else {
+        sh_quote(s)
+    }
+}
+
 /// The script the VM runs once (as root) from cloud-init.
 pub fn first_boot_script(boot: &VmBoot<'_>) -> String {
     let mut s = String::from(

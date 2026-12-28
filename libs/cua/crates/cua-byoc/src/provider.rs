@@ -462,7 +462,12 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             Some(t) => t.as_secs(),
             None => u64::from(conn.ttl_hours) * 3600,
         };
-        let expires = if ttl_secs == 0 { 0 } else { created + ttl_secs };
+        let expires = if ttl_secs == 0 {
+            0
+        } else {
+            created.saturating_add(ttl_secs)
+        };
+        let runtime = runtime_word(self.api.as_ref(), &spec.runtime)?;
         let suffix = format!("{:016x}", rand::random::<u64>());
         let machine = format!("cloud-{suffix}");
         let resource_name = format!("cua-{}-{}", self.api.name(), &suffix[..12]);
@@ -528,7 +533,10 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             format!("{:.4}", offer.usd_per_hour),
         );
         // 2. Recorded before the cloud call.
-        self.store.record(rec.clone()).map_err(Self::io)?;
+        if let Err(e) = self.store.record(rec.clone()) {
+            self.forget_machine(&machine).await;
+            return Err(Self::io(e));
+        }
         self.store.audit(audit::of_resource(
             "resource_recorded",
             &rec,
@@ -548,7 +556,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             tags: rec.tags.clone(),
             ttl_secs,
             arch: spec.image.arch.clone(),
-            runtime: runtime_word(self.api.as_ref(), &spec.runtime)?,
+            runtime,
             network,
             ..Default::default()
         };

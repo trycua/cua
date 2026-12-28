@@ -262,10 +262,7 @@ pub(crate) fn retry_backoff(n: u32) -> Option<std::time::Duration> {
 /// Whether an HTTP answer is worth a retry: 429 and 503 always (the cloud
 /// did not act on the call), 500, 502 and 504 only for reads and deletes
 /// (a create that may have happened is never repeated).
-#[cfg_attr(
-    not(any(feature = "gcp", feature = "azure", feature = "modal")),
-    allow(dead_code)
-)]
+#[cfg_attr(not(any(feature = "gcp", feature = "azure")), allow(dead_code))]
 pub(crate) fn retryable_status(status: u16, idempotent: bool) -> bool {
     matches!(status, 429 | 503) || (idempotent && matches!(status, 500 | 502 | 504))
 }

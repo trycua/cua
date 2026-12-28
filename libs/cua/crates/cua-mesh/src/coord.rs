@@ -90,12 +90,14 @@ pub(crate) struct ControlConfig {
     pub name: String,
     pub auth: AuthProvider,
     pub pair_verifier: Option<PairVerifier>,
-    /// Static mode, machines: peers this machine approved (filters netmaps).
+    /// Machines: peers this machine approved (filters netmaps).
     pub approved: Option<Arc<crate::node::Approved>>,
     /// Forgotten by the coordinator on disconnect.
     pub ephemeral: bool,
     /// Divides the reconnect wait (tests).
     pub reconnect_speedup: u32,
+    /// How long one write to the coordinator may take ([`WRITE_TIMEOUT`]).
+    pub write_timeout: Duration,
     /// The node identity file, when the identity is persistent: replaced by
     /// a new identity when other connections keep taking this one over (see
     /// [`MAX_TAKEOVERS`]).
@@ -183,12 +185,15 @@ impl Control {
         timeout: Duration,
     ) -> Result<()> {
         let (tx, rx) = oneshot::channel();
-        self.pair_waiters
-            .lock()
-            .expect("pair")
-            .entry(machine_id.to_owned())
-            .or_default()
-            .push(tx);
+        {
+            let mut waiters = self.pair_waiters.lock().expect("pair");
+            // Callers that gave up (no answer, not connected) are gone.
+            waiters.retain(|_, w| {
+                w.retain(|w| !w.is_closed());
+                !w.is_empty()
+            });
+            waiters.entry(machine_id.to_owned()).or_default().push(tx);
+        }
         if !self.send(ClientMsg::Pair {
             machine_id: machine_id.to_owned(),
             ts,
@@ -282,8 +287,48 @@ struct Ended {
     http_retry_after: Option<Duration>,
 }
 
-/// The seconds of a `Retry-After` header (the delay form; a date is ignored),
-/// capped so a bad header cannot park a node for long.
+/// The longest a coordinator can make a node wait before it connects again,
+/// so a bad answer cannot park it for good.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(3600);
+
+/// How long the credential provider may take before a connect fails.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long one write to the coordinator may take. One that stopped reading
+/// is as gone as one that stopped answering.
+pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Relayed packets written before the session looks at its other work.
+const RELAY_BATCH: usize = 128;
+
+/// The result of `fut`, unless the node stops or `limit` passes first
+/// (`late` says what did not happen).
+async fn within<T>(
+    shutdown: &tokio_util_cancel::Token,
+    limit: Duration,
+    late: &str,
+    fut: impl Future<Output = T>,
+) -> Result<T> {
+    tokio::select! {
+        _ = shutdown.cancelled() => Err(Error::Unreachable("the node stopped".into())),
+        r = tokio::time::timeout(limit, fut) => {
+            r.map_err(|_| Error::Unreachable(late.to_owned()))
+        }
+    }
+}
+
+/// One bounded write to the coordinator.
+async fn write(
+    shutdown: &tokio_util_cancel::Token,
+    limit: Duration,
+    fut: impl Future<Output = std::result::Result<(), tokio_tungstenite::tungstenite::Error>>,
+) -> Result<()> {
+    within(shutdown, limit, "the coordinator stopped reading", fut)
+        .await?
+        .map_err(|e| Error::Unreachable(e.to_string()))
+}
+
+/// The seconds of a `Retry-After` header (the delay form; a date is ignored).
 fn retry_after_header(headers: &http::HeaderMap) -> Option<Duration> {
     let secs: u64 = headers
         .get(http::header::RETRY_AFTER)?
@@ -292,7 +337,7 @@ fn retry_after_header(headers: &http::HeaderMap) -> Option<Duration> {
         .trim()
         .parse()
         .ok()?;
-    Some(Duration::from_secs(secs.min(3600)))
+    Some(Duration::from_secs(secs))
 }
 
 impl Ended {
@@ -316,14 +361,14 @@ impl Ended {
     }
 
     fn retry_after(&self) -> Option<Duration> {
-        if let Some(wait) = self.http_retry_after {
-            return Some(wait);
-        }
-        let (code, reason) = self.close.as_ref()?;
-        (*code == proto::CLOSE_RATE_LIMITED)
-            .then(|| proto::parse_retry_after(reason))
-            .flatten()
-            .map(Duration::from_secs)
+        let asked = self.http_retry_after.or_else(|| {
+            let (code, reason) = self.close.as_ref()?;
+            (*code == proto::CLOSE_RATE_LIMITED)
+                .then(|| proto::parse_retry_after(reason))
+                .flatten()
+                .map(Duration::from_secs)
+        });
+        asked.map(|wait| wait.min(MAX_RETRY_AFTER))
     }
 }
 
@@ -443,7 +488,14 @@ async fn session(
         .as_str()
         .into_client_request()
         .map_err(|e| Error::Protocol(e.to_string()))?;
-    let headers = (cfg.auth)().await.map_err(Error::Refused)?;
+    let headers = within(
+        shutdown,
+        AUTH_TIMEOUT,
+        "no credentials for the coordinator in time",
+        (cfg.auth)(),
+    )
+    .await?
+    .map_err(Error::Refused)?;
     for (k, v) in headers {
         let name = http::HeaderName::from_bytes(k.as_bytes())
             .map_err(|e| Error::Protocol(e.to_string()))?;
@@ -469,9 +521,15 @@ async fn session(
         true,
         Some(tls_connector()),
     );
-    let (ws, _) = match tokio::time::timeout(Duration::from_secs(15), connect).await {
-        Ok(Ok(v)) => v,
-        Ok(Err(tokio_tungstenite::tungstenite::Error::Http(resp))) => {
+    let connected = within(
+        shutdown,
+        Duration::from_secs(15),
+        "connect timed out",
+        connect,
+    );
+    let (ws, _) = match connected.await? {
+        Ok(v) => v,
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
             let status = resp.status();
             if status.as_u16() == 429 {
                 // Too many connections: wait what the relay says, at least.
@@ -493,15 +551,13 @@ async fn session(
                 Error::Refused(format!("HTTP {status}: {body}"))
             });
         }
-        Ok(Err(e)) => return Err(Error::Unreachable(e.to_string())),
-        Err(_) => return Err(Error::Unreachable("connect timed out".into())),
+        Err(e) => return Err(Error::Unreachable(e.to_string())),
     };
     let (mut sink, mut stream) = ws.split();
 
     // Challenge, hello, welcome.
-    let first = tokio::time::timeout(Duration::from_secs(10), stream.next())
-        .await
-        .map_err(|_| Error::Unreachable("no challenge".into()))?;
+    let answer = Duration::from_secs(10);
+    let first = within(shutdown, answer, "no challenge", stream.next()).await?;
     let (server_key, nonce, server_version) = match first {
         Some(Ok(WsMessage::Text(t))) => match serde_json::from_str::<ServerMsg>(&t) {
             Ok(ServerMsg::Challenge {
@@ -536,14 +592,10 @@ async fn session(
         proof: proto::hello_proof(&identity.node, &server_key, &nonce),
         ephemeral: cfg.ephemeral,
     };
-    sink.send(WsMessage::Text(
-        serde_json::to_string(&hello).expect("json").into(),
-    ))
-    .await
-    .map_err(|e| Error::Unreachable(e.to_string()))?;
-    let welcome = tokio::time::timeout(Duration::from_secs(10), stream.next())
-        .await
-        .map_err(|_| Error::Unreachable("no welcome".into()))?;
+    let hello = serde_json::to_string(&hello).expect("json");
+    let limit = cfg.write_timeout;
+    write(shutdown, limit, sink.send(WsMessage::Text(hello.into()))).await?;
+    let welcome = within(shutdown, answer, "no welcome", stream.next()).await?;
     let (mode, stun, version, usage) = match welcome {
         Some(Ok(WsMessage::Text(t))) => match serde_json::from_str::<ServerMsg>(&t) {
             Ok(ServerMsg::Welcome {
@@ -595,7 +647,7 @@ async fn session(
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => {
-                let _ = sink.close().await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), sink.close()).await;
                 return Ok(());
             }
             msg = stream.next() => {
@@ -611,7 +663,7 @@ async fn session(
                         handle(cfg, control, engine, mode, msg, &out_tx, ended);
                     }
                     Some(Ok(WsMessage::Ping(p))) => {
-                        let _ = sink.send(WsMessage::Pong(p)).await;
+                        write(shutdown, limit, sink.send(WsMessage::Pong(p))).await?;
                     }
                     Some(Ok(WsMessage::Close(frame))) => return Err(ended.closed(frame)),
                     None => return Err(ended.closed(None)),
@@ -621,24 +673,33 @@ async fn session(
             }
             Some(msg) = out_rx.recv() => {
                 let text = serde_json::to_string(&msg).expect("json");
-                sink.send(WsMessage::Text(text.into())).await.map_err(|e| Error::Unreachable(e.to_string()))?;
+                write(shutdown, limit, sink.send(WsMessage::Text(text.into()))).await?;
             }
-            Some((dst, packet)) = relay_rx.recv() => {
-                let f = proto::frame(proto::FRAME_SEND, &dst, &packet);
-                sink.feed(WsMessage::Binary(f.into())).await.map_err(|e| Error::Unreachable(e.to_string()))?;
-                // Batch whatever else is queued, then flush once.
-                while let Ok((dst, packet)) = relay_rx.try_recv() {
-                    let f = proto::frame(proto::FRAME_SEND, &dst, &packet);
-                    sink.feed(WsMessage::Binary(f.into())).await.map_err(|e| Error::Unreachable(e.to_string()))?;
-                }
-                sink.flush().await.map_err(|e| Error::Unreachable(e.to_string()))?;
+            Some(first) = relay_rx.recv() => {
+                // Batch what is queued, then flush once. Bounded, so steady
+                // traffic never keeps the session from reading.
+                write(shutdown, limit, async {
+                    let mut next = Some(first);
+                    for _ in 0..RELAY_BATCH {
+                        let Some((dst, packet)) = next.take() else { break };
+                        let f = proto::frame(proto::FRAME_SEND, &dst, &packet);
+                        sink.feed(WsMessage::Binary(f.into())).await?;
+                        next = relay_rx.try_recv().ok();
+                    }
+                    if let Some((dst, packet)) = next {
+                        let f = proto::frame(proto::FRAME_SEND, &dst, &packet);
+                        sink.feed(WsMessage::Binary(f.into())).await?;
+                    }
+                    sink.flush().await
+                })
+                .await?;
             }
             _ = ping.tick() => {
                 if last_heard.elapsed() > Duration::from_secs(40) {
                     return Err(Error::Unreachable("coordinator stopped answering".into()));
                 }
                 let text = serde_json::to_string(&ClientMsg::Ping).expect("json");
-                sink.send(WsMessage::Text(text.into())).await.map_err(|e| Error::Unreachable(e.to_string()))?;
+                write(shutdown, limit, sink.send(WsMessage::Text(text.into()))).await?;
             }
         }
     }
@@ -655,16 +716,13 @@ fn handle(
 ) {
     match msg {
         ServerMsg::Netmap { peers } => {
-            let peers = match (&cfg.approved, mode, cfg.kind) {
-                // A static-mode machine only ever talks to clients it
-                // approved itself: the coordinator alone cannot add one.
-                (Some(approved), Mode::Static, NodeKind::Machine) => peers
+            engine.set_peers(match &cfg.approved {
+                Some(approved) => peers
                     .into_iter()
-                    .filter(|p| approved.contains(&p.node_key))
+                    .filter(|p| machine_admits(approved, mode, p))
                     .collect(),
-                _ => peers,
-            };
-            engine.set_peers(peers);
+                None => peers,
+            });
             control.state.send_modify(|s| s.has_netmap = true);
         }
         ServerMsg::PairRequest {
@@ -678,8 +736,11 @@ fn handle(
                 .pair_verifier
                 .as_ref()
                 .is_some_and(|v| v(&client_key, ts, &proof));
-            if accept && let Some(approved) = &cfg.approved {
-                approved.add(client_key);
+            if accept
+                && let Some(approved) = &cfg.approved
+                && let Err(e) = approved.add(client_key)
+            {
+                tracing::warn!(error = %e, "cannot save approved mesh peers");
             }
             tracing::info!(client = %client_key.short(), %name, accept, "mesh pairing request");
             let _ = out.try_send(ClientMsg::PairReply {
@@ -703,6 +764,14 @@ fn handle(
             ended.server_error = Some(message);
         }
     }
+}
+
+/// Whether a machine talks to a peer the coordinator listed: a client it
+/// approved itself, or one an account coordinator vouches for with a grant.
+/// Without either, the coordinator alone cannot add a peer, whatever mode it
+/// says it runs.
+fn machine_admits(approved: &crate::node::Approved, mode: Mode, peer: &proto::PeerInfo) -> bool {
+    approved.contains(&peer.node_key) || (mode == Mode::Account && peer.grant.is_some())
 }
 
 /// A minimal cancellation token (no extra dependency).
@@ -762,7 +831,11 @@ mod tests {
         h.insert(http::header::RETRY_AFTER, "42".parse().unwrap());
         assert_eq!(retry_after_header(&h), Some(Duration::from_secs(42)));
         h.insert(http::header::RETRY_AFTER, "999999".parse().unwrap());
-        assert_eq!(retry_after_header(&h), Some(Duration::from_secs(3600)));
+        let capped = Ended {
+            http_retry_after: retry_after_header(&h),
+            ..Ended::default()
+        };
+        assert_eq!(capped.retry_after(), Some(MAX_RETRY_AFTER));
         h.insert(
             http::header::RETRY_AFTER,
             "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
@@ -801,11 +874,189 @@ mod tests {
             &proto::retry_after_reason(37),
         ));
         assert_eq!(ended.retry_after(), Some(Duration::from_secs(37)));
+        // A bad reason cannot park the node for good either.
+        let mut forever = Ended::default();
+        forever.closed(frame(
+            proto::CLOSE_RATE_LIMITED,
+            &proto::retry_after_reason(u64::MAX),
+        ));
+        assert_eq!(forever.retry_after(), Some(Duration::from_secs(3600)));
         // Another code never carries a wait.
         let mut other = Ended::default();
         other.closed(frame(proto::CLOSE_DEVICE, "retry after 5 s"));
         assert_eq!(other.retry_after(), None);
         assert_eq!(proto::parse_retry_after("nothing here"), None);
+    }
+
+    /// A coordinator that challenges, welcomes as `mode`, sends `then` and
+    /// goes on reading only when `reads`.
+    async fn coordinator(mode: Mode, then: Vec<ServerMsg>, reads: bool) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let text = |m: &ServerMsg| WsMessage::Text(serde_json::to_string(m).unwrap().into());
+            ws.send(text(&ServerMsg::Challenge {
+                version: proto::VERSION,
+                server_key: crate::key::SecretKey::generate().public(),
+                nonce: "n".into(),
+            }))
+            .await
+            .unwrap();
+            let Some(Ok(WsMessage::Text(hello))) = ws.next().await else {
+                panic!("no hello");
+            };
+            let ClientMsg::Hello { node_key, .. } = serde_json::from_str(&hello).unwrap() else {
+                panic!("no hello");
+            };
+            ws.send(text(&ServerMsg::Welcome {
+                version: proto::VERSION,
+                addr: node_key.mesh_addr(),
+                mode,
+                stun: Vec::new(),
+                usage: 0,
+            }))
+            .await
+            .unwrap();
+            for m in &then {
+                ws.send(text(m)).await.unwrap();
+            }
+            while reads && ws.next().await.is_some() {}
+            std::future::pending::<()>().await;
+        });
+        url
+    }
+
+    fn config(url: String, auth: AuthProvider) -> ControlConfig {
+        ControlConfig {
+            url,
+            kind: NodeKind::Machine,
+            name: "m".into(),
+            auth,
+            pair_verifier: None,
+            approved: Some(Arc::new(crate::node::Approved::load(None).unwrap())),
+            ephemeral: true,
+            reconnect_speedup: 1,
+            write_timeout: Duration::from_millis(500),
+            identity_path: None,
+        }
+    }
+
+    struct Node {
+        control: Arc<Control>,
+        engine: Arc<Engine>,
+        shutdown: tokio_util_cancel::Token,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn start(cfg: ControlConfig) -> Node {
+        let identity = NodeIdentity::generate().unwrap();
+        let engine = Engine::new(identity.clone(), 0, true).await.unwrap();
+        let (control, shutdown) = (Control::new(), tokio_util_cancel::Token::new());
+        let task = tokio::spawn(run(
+            cfg,
+            control.clone(),
+            engine.clone(),
+            identity,
+            shutdown.clone(),
+        ));
+        Node {
+            control,
+            engine,
+            shutdown,
+            task,
+        }
+    }
+
+    impl Node {
+        async fn until(&self, what: &str, f: impl FnMut(&ControlState) -> bool) {
+            let mut rx = self.control.state.subscribe();
+            tokio::time::timeout(Duration::from_secs(10), rx.wait_for(f))
+                .await
+                .unwrap_or_else(|_| panic!("{what}"))
+                .unwrap();
+        }
+    }
+
+    fn listed(grant: Option<proto::Grant>) -> proto::PeerInfo {
+        let id = NodeIdentity::generate().unwrap();
+        proto::PeerInfo {
+            node_key: id.public(),
+            disco_key: id.disco.public(),
+            quic_pin: id.cert_pin(),
+            kind: NodeKind::Client,
+            machine_id: None,
+            name: "c".into(),
+            endpoints: Vec::new(),
+            online: true,
+            version: proto::VERSION,
+            grant,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_coordinator_cannot_add_an_unapproved_peer_by_claiming_account_mode() {
+        let grant = proto::Grant {
+            user: "ada".into(),
+            account: "acct".into(),
+            email: None,
+            name: None,
+            role: "owner".into(),
+            device: None,
+        };
+        let (vouched, bare) = (listed(Some(grant)), listed(None));
+        let map = ServerMsg::Netmap {
+            peers: vec![vouched.clone(), bare.clone()],
+        };
+        let url = coordinator(Mode::Account, vec![map], true).await;
+        let n = start(config(url, crate::static_auth(Vec::new()))).await;
+        n.until("a map", |s| s.has_netmap).await;
+        assert!(n.engine.peer(&vouched.node_key).is_some());
+        assert!(n.engine.peer(&bare.node_key).is_none());
+        n.shutdown.cancel();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_coordinator_that_stops_reading_is_left() {
+        let url = coordinator(Mode::Static, Vec::new(), false).await;
+        let n = start(config(url, crate::static_auth(Vec::new()))).await;
+        n.until("a welcome", |s| s.connected).await;
+        let tx = n.engine.relay_sender().unwrap();
+        let feed = tokio::spawn(async move {
+            let dst = crate::key::SecretKey::generate().public();
+            while tx.send((dst, vec![0; 60_000])).await.is_ok() {}
+        });
+        n.until("the session never ended", |s| {
+            !s.connected && s.last_error.is_some()
+        })
+        .await;
+        feed.await.unwrap();
+        n.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_node_stops_while_its_credentials_are_being_fetched() {
+        let auth: AuthProvider = Arc::new(|| Box::pin(std::future::pending()));
+        let n = start(config("http://127.0.0.1:9".into(), auth)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        n.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), n.task)
+            .await
+            .expect("the control loop stops")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pairings_nobody_waits_for_are_forgotten() {
+        let control = Control::new();
+        for i in 0..50 {
+            let r = control
+                .pair(&format!("m{i}"), 1, "p".into(), Duration::from_millis(1))
+                .await;
+            assert!(r.is_err());
+        }
+        assert!(control.pair_waiters.lock().unwrap().len() <= 1);
     }
 
     fn usage(peer: PublicKey, open: u32) -> Vec<PeerUsage> {

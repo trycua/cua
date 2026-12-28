@@ -10761,6 +10761,17 @@
         "expiresAt"
       ]
     },
+    "spaces.pasteClipboard": {
+      "type": "object",
+      "properties": {
+        "sent": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "sent"
+      ]
+    },
     "spaces.reach": {
       "type": "object",
       "properties": {

@@ -3,7 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { commandAsControl, MediaSession, type FrameTiming, type MediaSessionOptions, type MediaStatus } from "./mediaSession";
+import { commandAsControl, DEFAULT_PASTE_WAIT_MS, isPasteShortcut, MediaSession, type FrameTiming, type MediaSessionOptions, type MediaStatus } from "./mediaSession";
 import { encodeAudioPacket, encodeVideoPacket, type VideoDescriptor } from "./mediaWire";
 
 /**
@@ -577,5 +577,238 @@ describe("MediaSession in the Electron shell (hardware decode, keys, scrolls, ti
     handshake(socket);
     socket.server("interactive_input_acknowledgement", { through_sequence: 4, delivered: false, error: { code: "would_require_activation" } });
     expect(acks).toEqual([{ through_sequence: 4, delivered: false, error: { code: "would_require_activation" } }]);
+  });
+
+  describe("clipboard sync before paste shortcuts", () => {
+    const inputEvents = (socket: MockSocket) =>
+      socket.of("interactive_input").flatMap((m) => m.payload!.events as Array<Record<string, unknown>>);
+
+    it("waits for onBeforePaste on Ctrl+V, holding subsequent keys in FIFO order", async () => {
+      let resolvePaste!: () => void;
+      const calls: string[] = [];
+      const { socket, canvas } = start({
+        onBeforePaste: () => {
+          calls.push("sync");
+          return new Promise<void>((r) => {
+            resolvePaste = r;
+          });
+        },
+      });
+      handshake(socket);
+
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Control", code: "ControlLeft", ctrlKey: true, cancelable: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true, cancelable: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keyup", { key: "v", code: "KeyV", ctrlKey: true, cancelable: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keyup", { key: "Control", code: "ControlLeft", cancelable: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", cancelable: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "b", code: "KeyB", cancelable: true }));
+      await Promise.resolve();
+
+      // Modifier down arrived before paste; paste and all following keys wait.
+      expect(calls).toEqual(["sync"]);
+      expect(inputEvents(socket)).toEqual([{ kind: "key", key: "control", state: "down", modifiers: ["control"], repeat: false }]);
+
+      resolvePaste();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(inputEvents(socket)).toEqual([
+        { kind: "key", key: "control", state: "down", modifiers: ["control"], repeat: false },
+        { kind: "key", key: "v", state: "down", modifiers: ["control"], repeat: false },
+        { kind: "key", key: "v", state: "up", modifiers: ["control"], repeat: false },
+        { kind: "key", key: "control", state: "up", modifiers: [], repeat: false },
+        { kind: "text_commit", text: "ab" },
+      ]);
+    });
+
+    it("waits for onBeforePaste on Cmd+V (macOS) before forwarding both press and release", async () => {
+      let resolvePaste!: () => void;
+      const onBeforePaste = vi.fn(() => new Promise<void>((r) => { resolvePaste = r; }));
+      const { socket, canvas } = start({ metaAsControl: true, wholeCommandChords: true, onBeforePaste });
+      handshake(socket);
+
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", code: "MetaLeft", metaKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", metaKey: true }));
+      await Promise.resolve();
+
+      expect(onBeforePaste).toHaveBeenCalledTimes(1);
+      expect(inputEvents(socket)).toEqual([{ kind: "key", key: "control", state: "down", modifiers: ["control"], repeat: false }]);
+
+      resolvePaste();
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(inputEvents(socket)).toEqual([
+        { kind: "key", key: "control", state: "down", modifiers: ["control"], repeat: false },
+        { kind: "key", key: "v", state: "down", modifiers: ["control"], repeat: false },
+        { kind: "key", key: "v", state: "up", modifiers: ["control"], repeat: false },
+      ]);
+    });
+
+    it("supports Ctrl+Shift+V, Cmd+Shift+V, and Shift+Insert, and skips right Cmd+V when mapped as Super", async () => {
+      const onBeforePaste = vi.fn();
+      const { socket, canvas } = start({ metaAsControl: true, onBeforePaste });
+      handshake(socket);
+
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "V", code: "KeyV", ctrlKey: true, shiftKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Insert", code: "Insert", shiftKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", code: "MetaLeft", metaKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "V", code: "KeyV", metaKey: true, shiftKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keyup", { key: "Meta", code: "MetaLeft" }));
+      // Right Cmd alone is forwarded as Super+V, not paste.
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Meta", code: "MetaRight", metaKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", metaKey: true }));
+      await Promise.resolve();
+
+      expect(onBeforePaste).toHaveBeenCalledTimes(3);
+      expect(inputEvents(socket).at(-1)).toEqual({ kind: "key", key: "v", state: "down", modifiers: ["command"], repeat: false });
+      expect(isPasteShortcut({ key: "v", ctrlKey: false, metaKey: true, shiftKey: false, altKey: false, repeat: false }, true)).toBe(false);
+      expect(isPasteShortcut({ key: "v", ctrlKey: false, metaKey: true, shiftKey: false, altKey: false, repeat: false }, false)).toBe(true);
+    });
+
+    it("does not invoke onBeforePaste for non-paste keys or repeated Ctrl+V", async () => {
+      const onBeforePaste = vi.fn();
+      const { socket, canvas } = start({ onBeforePaste });
+      handshake(socket);
+
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v" }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "c", ctrlKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", altKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, altKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, metaKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true, repeat: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Insert", ctrlKey: true }));
+      await Promise.resolve();
+
+      expect(onBeforePaste).not.toHaveBeenCalled();
+      expect(inputEvents(socket)).toHaveLength(7);
+    });
+
+    it("still delivers the paste shortcut when onBeforePaste rejects or throws", async () => {
+      const { socket: s1, canvas: c1 } = start({ onBeforePaste: () => Promise.reject(new Error("denied")) });
+      handshake(s1);
+      c1.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(inputEvents(s1)).toEqual([{ kind: "key", key: "v", state: "down", modifiers: ["control"], repeat: false }]);
+
+      const { socket: s2, canvas: c2 } = start({
+        onBeforePaste: () => {
+          throw new Error("boom");
+        },
+      });
+      handshake(s2);
+      c2.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }));
+      await Promise.resolve();
+      expect(inputEvents(s2)).toEqual([{ kind: "key", key: "v", state: "down", modifiers: ["control"], repeat: false }]);
+    });
+
+    it("releases held input after pasteWaitMs if onBeforePaste hangs", async () => {
+      let resolveLate!: () => void;
+      const { socket, canvas } = start({
+        onBeforePaste: () => new Promise<void>((r) => { resolveLate = r; }),
+      });
+      handshake(socket);
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "x" }));
+      vi.advanceTimersByTime(DEFAULT_PASTE_WAIT_MS - 1);
+      expect(inputEvents(socket)).toEqual([]);
+
+      vi.advanceTimersByTime(1);
+      expect(inputEvents(socket)).toEqual([
+        { kind: "key", key: "v", state: "down", modifiers: ["control"], repeat: false },
+        { kind: "text_commit", text: "x" },
+      ]);
+      // Late resolution does not re-send.
+      resolveLate();
+      await Promise.resolve();
+      expect(inputEvents(socket)).toHaveLength(2);
+    });
+
+    it("queues a second paste behind the first so their clipboard syncs stay ordered", async () => {
+      const resolvers: Array<() => void> = [];
+      const order: string[] = [];
+      const { socket, canvas } = start({
+        onBeforePaste: () => {
+          const idx = resolvers.length + 1;
+          order.push(`sync-${idx}`);
+          return new Promise<void>((r) => resolvers.push(r));
+        },
+      });
+      handshake(socket);
+
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "b" }));
+
+      expect(order).toEqual(["sync-1"]);
+      expect(inputEvents(socket)).toEqual([]);
+
+      resolvers[0]!();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(order).toEqual(["sync-1", "sync-2"]);
+      expect(inputEvents(socket)).toEqual([
+        { kind: "key", key: "v", state: "down", modifiers: ["control"], repeat: false },
+        { kind: "text_commit", text: "a" },
+      ]);
+
+      resolvers[1]!();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(inputEvents(socket)).toEqual([
+        { kind: "key", key: "v", state: "down", modifiers: ["control"], repeat: false },
+        { kind: "text_commit", text: "a" },
+        { kind: "key", key: "v", state: "down", modifiers: ["control"], repeat: false },
+        { kind: "text_commit", text: "b" },
+      ]);
+    });
+
+    it("drops held paste input on blur and stop without releasing unsent keys", async () => {
+      let resolvePaste!: () => void;
+      const { socket, canvas, session } = start({
+        onBeforePaste: () => new Promise<void>((r) => { resolvePaste = r; }),
+      });
+      handshake(socket);
+
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "Control", code: "ControlLeft", ctrlKey: true }));
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true }));
+      canvas.dispatchEvent(new FocusEvent("blur"));
+      resolvePaste();
+      await Promise.resolve();
+      // Only Control down/up went out; v was never sent and gets no spurious key-up.
+      expect(inputEvents(socket)).toEqual([
+        { kind: "key", key: "control", state: "down", modifiers: ["control"], repeat: false },
+        { kind: "key", key: "control", state: "up", modifiers: [], repeat: false },
+      ]);
+
+      let resolveStopPaste!: () => void;
+      const { socket: s2, canvas: c2, session: sess2 } = start({
+        onBeforePaste: () => new Promise<void>((r) => { resolveStopPaste = r; }),
+      });
+      handshake(s2);
+      c2.dispatchEvent(new KeyboardEvent("keydown", { key: "Control", code: "ControlLeft", ctrlKey: true }));
+      c2.dispatchEvent(new KeyboardEvent("keydown", { key: "v", code: "KeyV", ctrlKey: true }));
+      sess2.stop();
+      resolveStopPaste();
+      await Promise.resolve();
+      expect(inputEvents(s2)).toEqual([
+        { kind: "key", key: "control", state: "down", modifiers: ["control"], repeat: false },
+        { kind: "key", key: "control", state: "up", modifiers: [], repeat: false },
+      ]);
+      session.stop();
+    });
+
+    it("skips onBeforePaste for view-only or unopened sessions", async () => {
+      const onBeforePaste = vi.fn();
+      const { socket, canvas } = start({ onBeforePaste });
+      // Before handshake (no sessionId yet).
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }));
+      socket.server("session_opened", { session_id: "s-vo", policy: "view_only" });
+      canvas.dispatchEvent(new KeyboardEvent("keydown", { key: "v", ctrlKey: true }));
+      await Promise.resolve();
+      expect(onBeforePaste).not.toHaveBeenCalled();
+    });
   });
 });

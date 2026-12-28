@@ -42,4 +42,6 @@ export interface SystemServices {
   globalShortcut?: () => { label: string; registered: boolean } | null;
   /** Settings, General, Change: the keys to use instead (an Electron accelerator); throws when another app holds them. Absent where there is no shortcut. */
   setGlobalShortcut?: (accelerator: string) => { label: string; registered: boolean };
+  /** Plain text currently on this computer's clipboard, or null when unavailable. */
+  readClipboard?: () => Promise<string | null> | string | null;
 }

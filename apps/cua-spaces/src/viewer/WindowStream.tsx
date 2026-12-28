@@ -24,6 +24,7 @@ import type { RemoteWindow } from "../model/teleport";
 import type { SpacesBridge, StreamOpts, StreamTarget, StreamTicketInfo, ViewerConfig } from "../native/spacesBridge";
 import { createTeleportBridge } from "../native/teleport";
 import { telemetryBridge, type TelemetryBridge } from "../native/telemetry";
+import { syncClipboardOnPaste } from "./clipboard";
 import { PresenceOverlay } from "./presence/PresenceOverlay";
 import {
   MediaSession,
@@ -85,6 +86,8 @@ export interface MediaCanvasProps {
   onOpened?: (opened: SessionOpenedPayload) => void;
   onTitle?: (title: string) => void;
   onGone?: (reason: string) => void;
+  /** Syncs the local clipboard before an interactive paste shortcut is sent. */
+  onBeforePaste?: () => Promise<unknown> | void;
   /** Receives the live session (for geometry sync), or null on teardown. */
   sessionRef?: (session: MediaSession | null) => void;
   /** Bump to force a fresh attach (user "Retry"). */
@@ -126,6 +129,7 @@ export function MediaCanvas(props: MediaCanvasProps) {
         onOpened: (o) => cb().onOpened?.(o),
         onTitle: (t) => cb().onTitle?.(t),
         onGone: (r) => cb().onGone?.(r),
+        onBeforePaste: cb().interactive && cb().onBeforePaste ? () => cb().onBeforePaste?.() : undefined,
       });
       cb().sessionRef?.(session);
       session.start();
@@ -298,6 +302,7 @@ function SingleWindowStream({ bridge, config }: { bridge: SpacesBridge; config: 
             interactive={!replica}
             audio={!replica}
             generation={generation}
+            onBeforePaste={!replica ? () => syncClipboardOnPaste(bridge, space.id) : undefined}
             sessionRef={(s) => {
               sessionRef.current = s;
             }}
@@ -497,6 +502,7 @@ function WindowPanel({
         open={open}
         interactive
         audio={false}
+        onBeforePaste={() => syncClipboardOnPaste(bridge, spaceId)}
         sessionRef={(s) => {
           sessionRef.current = s;
         }}

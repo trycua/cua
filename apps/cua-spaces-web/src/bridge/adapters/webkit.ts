@@ -75,7 +75,7 @@ import { webkitKeyvaultSetupOps } from "../ops/keyvault-setup";
 import { webkitSettingsOps } from "../ops/settings";
 import { startupFromHost, webkitStartupOps } from "../ops/startup";
 import { webkitTelemetryNoticeOps } from "../ops/telemetry";
-import { unsupportedStreamOps, type StreamTicket } from "../ops/stream";
+import { unsupportedStreamOps, type PasteClipboardResult, type StreamTicket } from "../ops/stream";
 import type { RelayUsage } from "../ops/relay-usage";
 import type { DefaultSpace, SpacesSettings } from "../ops/spaces-settings";
 import type { RiskyRequest } from "../ops/nudges";
@@ -892,7 +892,10 @@ export function createWebkitAdapter(win: HostWindow = globalThis.window as HostW
     // Electron draws a Space's video in the page, on a ticket from the
     // host; the Mac app draws it natively.
     ...(electron
-      ? { "spaces.openStream": (target: OpArgs<"spaces.openStream">) => request<StreamTicket>("spaces.openStream", { ...target }) }
+      ? {
+          "spaces.openStream": (target: OpArgs<"spaces.openStream">) => request<StreamTicket>("spaces.openStream", { ...target }),
+          "spaces.pasteClipboard": (args: OpArgs<"spaces.pasteClipboard">) => request<PasteClipboardResult>("spaces.pasteClipboard", { ...args }),
+        }
       : unsupportedStreamOps("webkit")),
     "relay.usage": () => request<RelayUsage | null>("relay.usage"),
     "nudges.pending": () => request<RiskyRequest[]>("nudges.pending"),

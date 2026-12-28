@@ -259,6 +259,10 @@ export interface SpacesBridge {
   screenshot(spaceId: string, maxDimension?: number): Promise<string>;
   openStream(spaceId: string, target: StreamTarget, options?: StreamOpts): Promise<StreamTicketInfo>;
   closeStream(spaceId: string, mediaSessionId: string): Promise<void>;
+  /** The Space's current clipboard policy (`viewing`, `ask`, or `off`). */
+  clipboardSetting?(spaceId: string): Promise<string>;
+  /** Sends text to the Space's clipboard (`ComputerService.SetClipboard`). */
+  setClipboard?(spaceId: string, text: string): Promise<boolean>;
   /**
    * Start sharing THIS Mac's network with `spaceId` (the Mac becomes the
    * egress "hotspot"). Replaces any previous hotspot.
@@ -389,6 +393,8 @@ export function createTauriSpacesBridge(): SpacesBridge {
     openStream: (spaceId, target, options) =>
       invoke<StreamTicketInfo>("open_space_stream", { spaceId, target, options: options ?? null }),
     closeStream: (spaceId, mediaSessionId) => invoke<void>("close_space_stream", { spaceId, mediaSessionId }),
+    clipboardSetting: (spaceId) => invoke<string>("space_clipboard_setting", { spaceId }),
+    setClipboard: (spaceId, text) => invoke<boolean>("set_space_clipboard", { spaceId, text }),
     startHotspot: (spaceId) => invoke<HotspotStatus>("start_hotspot", { spaceId }),
     stopHotspot: () => invoke<HotspotStatus>("stop_hotspot"),
     hotspotStatus: () => invoke<HotspotStatus>("hotspot_status"),

@@ -393,7 +393,7 @@ def hyperv_host(monkeypatch, tmp_path, guest):
     monkeypatch.setattr(HyperVRuntime, "is_ready", ready)
     monkeypatch.setattr(hyperv.asyncio, "sleep", no_sleep)
     guest.cache = tmp_path / "hyperv"
-    guest.base = _file(guest.cache / "base-windows-11-v2.vhdx", "base")
+    guest.base = _file(guest.cache / f"base-windows-11-{overlay.BASE_REVISION}.vhdx", "base")
     guest.runtime = HyperVRuntime(cache_dir=guest.cache)
     return guest
 

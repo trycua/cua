@@ -54,10 +54,9 @@ pub const CAPTURE_FAILED: &str = "capture_failed";
 /// Classification for a turn whose pid has no window to photograph or walk.
 pub const TARGET_UNAVAILABLE: &str = "target_unavailable";
 
-/// What a platform shows the recorder about a turn's target. Every
-/// [`OsBackend`](crate::os_backend::OsBackend) is one, and registering it
-/// gives it to the registry's recorder. The recorder calls it only while a
-/// recording is live, and always from a blocking context.
+/// What a platform shows the recorder about a turn's target. Each session's
+/// [`OsBackend`](crate::os_backend::OsBackend) resolves its own tokens and
+/// captures. The recorder calls it only from a blocking context.
 pub trait EvidenceSource: Send + Sync {
     /// Photograph the window, the pid's main window, or the whole display when
     /// neither is named. `Err` is a stable classification for the manifest.
@@ -87,7 +86,7 @@ pub trait EvidenceSource: Send + Sync {
         capture_point: bool,
     ) -> Option<(u64, Option<(f64, f64)>)>;
 
-    /// A call's `x,y` in the pixels of [`Self::screenshot`].
+    /// Translate native action pixels into the pixels of [`Self::screenshot`].
     fn pixel_point(
         &self,
         _args: &Value,
@@ -161,6 +160,14 @@ impl RecordingCaller<'_> {
     fn within(self, owner: &str) -> bool {
         self.session == Some(owner) || self.transport == Some(owner)
     }
+}
+
+#[derive(Default)]
+struct TurnOptions {
+    source: Option<Arc<dyn EvidenceSource>>,
+    native_point: Option<(f64, f64)>,
+    predicted_refusal: Option<&'static str>,
+    private: bool,
 }
 
 /// Which recording a stop applies to.
@@ -393,8 +400,7 @@ impl RecordingSession {
         }
     }
 
-    /// Give this recorder the platform it photographs. The first one stays; a
-    /// recorder without one still records each action's metadata.
+    /// Fallback for standalone recordings and hosts without a native backend.
     pub fn observe_with(&self, source: Arc<dyn EvidenceSource>) {
         let _ = self.source.set(source);
     }
@@ -536,7 +542,7 @@ impl RecordingSession {
         start_ms: u64,
         caller: RecordingCaller<'_>,
     ) -> Option<PendingTurn> {
-        self.begin_turn_with_capture(tool_name, args, start_ms, caller, true, None)
+        self.begin_turn_with_refusal_hint(tool_name, args, start_ms, caller, None)
     }
 
     /// [`Self::begin_turn`] for a call the dispatcher already knows the tool
@@ -553,7 +559,11 @@ impl RecordingSession {
         caller: RecordingCaller<'_>,
         predicted_refusal: Option<&'static str>,
     ) -> Option<PendingTurn> {
-        self.begin_turn_with_capture(tool_name, args, start_ms, caller, true, predicted_refusal)
+        let options = TurnOptions {
+            predicted_refusal,
+            ..Default::default()
+        };
+        self.begin_turn_with_capture(tool_name, args, start_ms, caller, options)
     }
 
     /// Reserve a turn while deliberately suppressing visual and accessibility
@@ -567,7 +577,11 @@ impl RecordingSession {
         start_ms: u64,
         caller: RecordingCaller<'_>,
     ) -> Option<PendingTurn> {
-        self.begin_turn_with_capture(tool_name, args, start_ms, caller, false, None)
+        let options = TurnOptions {
+            private: true,
+            ..Default::default()
+        };
+        self.begin_turn_with_capture(tool_name, args, start_ms, caller, options)
     }
 
     /// Scope-check and reserve under one lock; ownerless recordings accept all callers.
@@ -577,8 +591,7 @@ impl RecordingSession {
         args: &Value,
         start_ms: u64,
         caller: RecordingCaller<'_>,
-        capture_visual_state: bool,
-        predicted_refusal: Option<&'static str>,
+        options: TurnOptions,
     ) -> Option<PendingTurn> {
         let (turn_dir, session_start_ms, generation, state_budget, redactions) = {
             let mut inner = self.inner.lock().unwrap();
@@ -611,20 +624,29 @@ impl RecordingSession {
         use crate::tool_args::ArgsExt;
         let pid = args.opt_i64("pid");
         let click = tool_name == "click";
-        let source = self.source.get();
-        let element = pid.and_then(|pid| source?.element(pid, &args, click));
+        let capture_visual_state = !options.private;
+        let predicted_refusal = options.predicted_refusal;
+        let source = options.source.or_else(|| self.source.get().cloned());
+        let element = pid.and_then(|pid| source.as_ref()?.element(pid, &args, click));
         let window_id = element
             .map(|(window, _)| window)
             .or_else(|| args.opt_u64("window_id"));
         let click_point = click
             .then(|| {
                 let point = element.and_then(|(_, point)| point);
-                resolve_click_point(source, &args, point, window_id, pid)
+                resolve_click_point(
+                    source.as_deref(),
+                    &args,
+                    options.native_point,
+                    point,
+                    window_id,
+                    pid,
+                )
             })
             .flatten();
         let mut before = if capture_visual_state {
             capture_turn(
-                source,
+                source.as_ref(),
                 window_id,
                 pid,
                 match (state_budget, predicted_refusal) {
@@ -651,6 +673,7 @@ impl RecordingSession {
         drop(inner);
 
         Some(PendingTurn {
+            source,
             generation,
             turn_dir,
             tool_name: tool_name.to_owned(),
@@ -705,7 +728,7 @@ impl RecordingSession {
         }
         // Capture outside the session lock: the after phase is bounded, but
         // recording-state queries and unrelated turns must not wait on it.
-        let after = capture_after(self.source.get(), &pending, action_record, result_is_error);
+        let after = capture_after(&pending, action_record, result_is_error);
         let mut inner = self.inner.lock().unwrap();
         if !is_live(&inner) {
             return;
@@ -881,10 +904,8 @@ impl RecordingSession {
 
     pub(crate) fn begin_turn_if_armed<B: crate::driver::Backend>(
         &self,
-        id: &str,
-        owner: &str,
+        session: &crate::driver::Session<B>,
         cmd: &crate::driver::Command<B>,
-        captures: &crate::capture_runtime::CaptureService,
     ) -> Option<PendingTurn> {
         if !self.is_armed()
             || cmd.read_only
@@ -898,18 +919,25 @@ impl RecordingSession {
         let name = &cmd.name;
         let args = crate::wire::recording_args_for(name, &cmd.arguments().json());
         let caller = RecordingCaller {
-            session: Some(id),
-            transport: Some(owner),
+            session: Some(session.id()),
+            transport: Some(&session.life.owner),
         };
         crate::blocking::run_blocking_section(|| {
-            if name == "browser_cdp" || cmd.existing_profile() {
-                self.begin_private_turn(name, &args, now_ms(), caller)
-            } else {
-                let hint = (name == "click")
-                    .then(|| captures.predict_for_session(&args, Some(id)))
-                    .flatten();
-                self.begin_turn_with_refusal_hint(name, &args, now_ms(), caller, hint)
+            let mut options = TurnOptions {
+                source: session.os.evidence_source(),
+                private: name == "browser_cdp" || cmd.existing_profile(),
+                ..Default::default()
+            };
+            if name == "click" {
+                options.predicted_refusal = session
+                    .snapshots
+                    .captures
+                    .predict_for_session(&args, caller.session);
+                if let crate::driver::Body::Native(action) = &cmd.body {
+                    options.native_point = session.os.recording_point(action);
+                }
             }
+            self.begin_turn_with_capture(name, &args, now_ms(), caller, options)
         })
     }
 }

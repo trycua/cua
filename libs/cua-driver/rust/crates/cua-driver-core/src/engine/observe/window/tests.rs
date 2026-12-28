@@ -11,7 +11,7 @@ use crate::{
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
     image_utils::{CapturedImage, RgbaFrame},
-    observations::Observations,
+    observations::{Observations, ReadLog},
     os_backend::*,
     recording::{EvidenceSource, StateCaptureBudget},
     screen_lock::{admit, LockScope, LockState},
@@ -37,8 +37,6 @@ const SESSION: &str = "reader";
 type Shot = Result<WindowShot, Refusal>;
 
 pub(crate) struct Desktop {
-    store: Observations<Payload>,
-    captures: CaptureService,
     locked: bool,
     verified: bool,
     /// What captures give in turn. The last one repeats.
@@ -58,8 +56,6 @@ pub(crate) struct Desktop {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
-            store: Observations::new(),
-            captures: CaptureService::default(),
             locked: false,
             verified: true,
             shots: vec![|| Ok(image())],
@@ -74,13 +70,12 @@ impl Default for Desktop {
     }
 }
 
-pub(crate) struct Fake<const OS: char>(pub Arc<Desktop>);
-
-impl<const OS: char> Clone for Fake<OS> {
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
+#[derive(Clone)]
+pub(crate) struct Fake<const OS: char>(
+    pub Arc<Desktop>,
+    Arc<Observations<Payload>>,
+    Arc<CaptureService>,
+);
 
 impl<const OS: char> Default for Fake<OS> {
     fn default() -> Self {
@@ -98,14 +93,40 @@ impl Verified for WindowTarget {
 }
 
 impl<const OS: char> EvidenceSource for Fake<OS> {
-    fn screenshot(&self, _: Option<u64>, _: Option<i64>) -> Result<CapturedImage, &'static str> {
-        unimplemented!()
+    fn screenshot(
+        &self,
+        window: Option<u64>,
+        pid: Option<i64>,
+    ) -> Result<CapturedImage, &'static str> {
+        if (window, pid) != (Some(9), Some(4)) || self.snapshots().revision((4, 9)).is_none() {
+            return Err(crate::recording::TARGET_UNAVAILABLE);
+        }
+        Ok(image().pixels.image)
     }
     fn app_state(&self, _: Option<u64>, _: Option<i64>, _: StateCaptureBudget) -> Option<Vec<u8>> {
-        unimplemented!()
+        self.snapshots().revision((4, 9))?;
+        Some(br#"{"element_count":1}"#.to_vec())
     }
-    fn element(&self, _: i64, _: &Value, _: bool) -> Option<(u64, Option<(f64, f64)>)> {
-        unimplemented!()
+    fn element(&self, pid: i64, args: &Value, click: bool) -> Option<(u64, Option<(f64, f64)>)> {
+        crate::recording::recorded_element(
+            self.snapshots(),
+            pid as i32,
+            args,
+            click,
+            |_, _, row| Some((row as f64, 3.0)),
+        )
+    }
+    fn pixel_point(
+        &self,
+        _: &Value,
+        _: Option<u64>,
+        _: Option<i64>,
+        x: f64,
+        y: f64,
+    ) -> Option<(f64, f64)> {
+        // The recorded image starts one pixel to the left of the window.
+        self.snapshots().revision((4, 9))?;
+        Some((x + 1.0, y))
     }
 }
 
@@ -125,8 +146,11 @@ impl<const OS: char> OsBackend for Fake<OS> {
         max_depth: None,
     };
     type Snapshot = Payload;
+    fn scoped(&self, store: Arc<Observations<Payload>>, captures: Arc<CaptureService>) -> Self {
+        Self(self.0.clone(), store, captures)
+    }
     fn snapshots(&self) -> &Observations<Payload> {
-        &self.0.store
+        &self.1
     }
     type VerifiedWindow = WindowTarget;
     fn verify_window(&self, target: WindowTarget) -> Result<WindowTarget, Refusal> {
@@ -197,7 +221,7 @@ impl<const OS: char> OsBackend for Fake<OS> {
         4
     }
     fn captures(&self) -> Option<&CaptureService> {
-        Some(&self.0.captures)
+        Some(&self.2)
     }
     fn admit_capture(&self) -> anyhow::Result<()> {
         let state = LockState::Locked("the screen is locked".into());
@@ -330,8 +354,8 @@ impl Desktop {
 }
 
 impl<const OS: char> Fake<OS> {
-    fn on(desktop: Desktop) -> Self {
-        Self(Arc::new(desktop))
+    pub(crate) fn on(desktop: Desktop) -> Self {
+        Self(Arc::new(desktop), Arc::default(), Arc::default())
     }
 
     fn tree_text(&self) -> TreeText {
@@ -368,15 +392,14 @@ impl<const OS: char> Fake<OS> {
     /// Keep rows, and an image at this scale, from an earlier read.
     fn seed(&self, scale: Option<f64>) -> u32 {
         let rows = Payload(vec![1]);
-        let store = &self.0.store;
+        let store = self.snapshots();
         let kept = store.publish_for_session(4, 9, rows, Some(SESSION), scale);
         kept.unwrap().0
     }
 
     /// What a pixel action is told about the window's image.
     fn frame(&self) -> Result<f64, Value> {
-        self.0
-            .store
+        self.snapshots()
             .screenshot_context(4, Some(9), Some(SESSION))
             .map(|context| context.scale)
             .map_err(|refusal| ToolResult::from(refusal).structured_content.unwrap())
@@ -771,7 +794,7 @@ fn an_observation_only_read_leaves_the_window_s_state_alone() {
     assert_eq!(os.frame(), Ok(3.0));
     let token = crate::element_token::token_for(id, 0);
     let args = json!({"element_token": token});
-    assert!(os.0.store.resolve(4, &args).is_ok());
+    assert!(os.snapshots().resolve(4, &args).is_ok());
 }
 
 /// A screenshot-only read keeps the rows and says so.

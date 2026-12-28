@@ -32,6 +32,14 @@ pub trait Backend: Clone + Send + Sync + 'static {
     type Rows: SnapshotPayload;
     type Action: Send + Sync;
     fn bind(&self, rows: Arc<Observations<Self::Rows>>, captures: Arc<CaptureService>) -> Self;
+    /// Share this session's backend with the recorder's bounded state worker.
+    fn evidence_source(&self) -> Option<Arc<dyn crate::recording::EvidenceSource>> {
+        None
+    }
+    /// Map a recorded pixel click to native pixels without spending its capture.
+    fn recording_point(&self, _action: &Self::Action) -> Option<(f64, f64)> {
+        None
+    }
     fn resolver_for(&self, _op: Operation) -> Option<TargetResolver> {
         None
     }
@@ -602,12 +610,8 @@ impl<Os: Backend> Session<Os> {
         if name != "end_session" && (name != "check_permissions" || command.prompts_os_permission) {
             crate::tool_activity::note_tool_activity()
         }
-        let turn = self.driver.services.recording.begin_turn_if_armed(
-            self.id(),
-            &self.life.owner,
-            &command,
-            &self.snapshots.captures,
-        );
+        let recording = &self.driver.services.recording;
+        let turn = recording.begin_turn_if_armed(self, &command);
         let click = turn
             .as_ref()
             .and_then(crate::recording::PendingTurn::dispatch_click);
@@ -622,7 +626,7 @@ impl<Os: Backend> Session<Os> {
         crate::cursor_events::end_tool(event);
         drop(lanes);
         if let Some(turn) = turn {
-            self.driver.services.recording.finish_call(turn, &result)
+            crate::blocking::run_blocking_section(|| recording.finish_call(turn, &result))
         }
         R::output(result?, self)
     }

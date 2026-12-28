@@ -170,6 +170,7 @@ fn semantic_click_fixture() -> Value {
 
 fn dispatch_pending(root: &Path) -> PendingTurn {
     PendingTurn {
+        source: None,
         generation: 0,
         turn_dir: root.to_path_buf(),
         tool_name: "click".into(),
@@ -590,6 +591,7 @@ fn semantic_turn_records_truth_without_inventing_a_marker() {
         .build()
         .unwrap();
         let pending = PendingTurn {
+            source: None,
             generation: 0,
             turn_dir: root.path().to_path_buf(),
             tool_name: "click".into(),
@@ -606,7 +608,7 @@ fn semantic_turn_records_truth_without_inventing_a_marker() {
             dispatch_click: None,
             redactions: Redactions::default(),
         };
-        let after = capture_after(None, &pending, Some(&record), is_error);
+        let after = capture_after(&pending, Some(&record), is_error);
         write_turn(pending, after, "AT-SPI outcome", Some(&record), is_error).unwrap();
         let action: Value =
             serde_json::from_slice(&std::fs::read(root.path().join("action.json")).unwrap())
@@ -659,6 +661,7 @@ fn offscreen_semantic_points_are_absent_but_pixel_clicks_still_need_markers() {
             };
             write_turn(
                 PendingTurn {
+                    source: None,
                     generation: 0,
                     turn_dir: root.path().to_path_buf(),
                     tool_name: "click".into(),
@@ -1344,6 +1347,7 @@ fn predicted_refusal_skips_state_and_records_a_missed_prediction() {
     .build()
     .unwrap();
     let pending = |root: &Path| PendingTurn {
+        source: None,
         generation: 0,
         turn_dir: root.to_path_buf(),
         tool_name: "click".into(),
@@ -1369,7 +1373,7 @@ fn predicted_refusal_skips_state_and_records_a_missed_prediction() {
 
     let refused = tempfile::tempdir().unwrap();
     let turn = pending(refused.path());
-    let after = capture_after(None, &turn, Some(&refusal), true);
+    let after = capture_after(&turn, Some(&refusal), true);
     assert_eq!(after.state.classification, Some(STATE_SKIPPED_REFUSED));
     write_turn(turn, after, "refused", Some(&refusal), true).unwrap();
     let evidence = manifest(refused.path());
@@ -1485,6 +1489,7 @@ fn redact_values_never_reach_turn_files() {
     .unwrap();
     let turn_dir = root.path().join("state");
     let pending = PendingTurn {
+        source: None,
         generation: 0,
         turn_dir: turn_dir.clone(),
         tool_name: "set_value".into(),
@@ -1864,6 +1869,107 @@ fn recorder_is_armed_from_start_until_it_is_idle_again() {
 
 fn moved_window() -> Vec<u8> {
     crate::image_utils::encode_rgba_to_png(&[9; 16], 2, 2).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_clicks_use_the_calling_sessions_snapshots_and_captures() {
+    use crate::{
+        command::Pixels,
+        driver::Driver,
+        engine::{act::tests::steps, observe::window::tests::Fake},
+        observations::{FrameUpdate, Rows},
+        os_backend::{Operation, OsBackend},
+        wire::Bound,
+    };
+    use serde_json::json;
+    type Os = Fake<'l'>;
+    let mut driver = Driver::new(Os::default(), Default::default());
+    for op in [Operation::Window, Operation::Click] {
+        driver.services.describe(op.definition(Os::PLATFORM));
+        driver.services.operations.insert(op.name().into(), op);
+    }
+    let recorder = driver.services.recording.clone();
+    recorder.observe_with(Arc::new(driver.os.clone()));
+    let session = Arc::new(driver).session(Default::default());
+    let read = session
+        .invoke(
+            "get_window_state",
+            json!({"pid":4,"window_id":9,"full_output":true}),
+            Pixels::Screenshot,
+            false,
+        )
+        .await;
+    let state = read.structured_content.unwrap();
+    let token = state["elements"][0]["element_token"].as_str().unwrap();
+    let capture = state["capture_id"].as_str().unwrap();
+    // The latest window image now has a different scale from the named capture.
+    session.snapshots.rows.record_read(
+        4,
+        9,
+        Some(session.id()),
+        Rows::Keep,
+        FrameUpdate::of_read(Some((1.5, (8, 4))), None, None),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    // Arm the real dispatch path without starting video or the OS cursor sampler.
+    recorder.inner.lock().unwrap().recorder = Recorder::Live(Live {
+        owner: Some(session.id().into()),
+        ..live_at(dir.path())
+    });
+    recorder.armed.store(true, Ordering::Release);
+    for (index, (args, pixels, expected)) in [
+        (
+            json!({"pid":4,"element_token":token}),
+            Pixels::Screenshot,
+            (1., 3.),
+        ),
+        (
+            json!({"pid":4,"window_id":9,"x":2,"y":1}),
+            Pixels::Screenshot,
+            (4., 1.5),
+        ),
+        (
+            json!({"pid":4,"window_id":9,"x":2,"y":1,"capture_id":capture}),
+            Pixels::Screenshot,
+            (5., 2.),
+        ),
+        (
+            json!({"pid":4,"window_id":9,"x":2,"y":1}),
+            Pixels::Native,
+            (3., 1.),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = session.invoke("click", args, pixels, false).await;
+        assert_ne!(result.is_error, Some(true), "{result:?}");
+        assert!(steps(&session.os).iter().any(|s| s == "recorded click"));
+        let turn = dir.path().join(format!("turn-{:05}", index + 1));
+        let read = |name: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(turn.join(name)).unwrap()).unwrap()
+        };
+        assert_eq!(read("evidence.json")["click"]["status"], "captured");
+        let action = read("action.json");
+        assert_eq!(
+            action["click_point"],
+            json!({"x":expected.0,"y":expected.1})
+        );
+        for phase in ["before_state.json", "after_state.json"] {
+            assert!(turn.join(phase).is_file());
+        }
+        for file in ["before.png", "click.png", "after.png"] {
+            let png = std::fs::read(turn.join(file)).unwrap();
+            assert_eq!(crate::image_utils::png_dimensions(&png).unwrap(), (8, 4));
+        }
+    }
+    // The fake input never spends a capture, and neither may recording.
+    let captures = &session.snapshots.captures;
+    let binding = captures.current_binding(session.id()).unwrap();
+    captures
+        .read_for_perception(capture.parse().unwrap(), &binding)
+        .unwrap();
+    recorder.stop(StopBy::Anyone).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

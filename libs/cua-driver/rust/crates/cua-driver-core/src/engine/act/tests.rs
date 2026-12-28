@@ -159,6 +159,9 @@ impl<const OS: char> Clicks for Fake<OS> {
         self.0.acts.attempt()
     }
     async fn bg_pointer(&self, act: Aimed<Self, Click>) -> Sent {
+        if act.input.action.recorded.is_some() {
+            self.0.acts.say("recorded click");
+        }
         let step = format!("{} behind", act.input.action.action);
         self.0.acts.send(step, Behind)
     }
@@ -348,7 +351,7 @@ impl<const OS: char> Values for Fake<OS> {
 fn os(acts: Acts) -> Os {
     let mut screen = Screen::default();
     screen.acts = acts;
-    Fake(Arc::new(screen))
+    Fake::on(screen)
 }
 
 fn input<T>(action: T, delivery: DeliveryMode) -> Input<Os, T> {
@@ -376,7 +379,7 @@ fn press() -> Click {
     }
 }
 
-fn steps(os: &Os) -> Vec<String> {
+pub(crate) fn steps(os: &Os) -> Vec<String> {
     std::mem::take(&mut *os.0.acts.log.lock().unwrap())
 }
 

@@ -303,6 +303,15 @@ impl<B: Desktop> Backend for B {
     ) -> Self {
         self.scoped(rows, captures)
     }
+    fn evidence_source(&self) -> Option<Arc<dyn EvidenceSource>> {
+        Some(Arc::new(self.clone()))
+    }
+    fn recording_point(&self, action: &Self::Action) -> Option<(f64, f64)> {
+        let NativeCommand::Click(input) = action else {
+            return None;
+        };
+        input.recording_point(self)
+    }
     fn resolver_for(&self, operation: Operation) -> Option<crate::window_target::TargetResolver> {
         self.resolver(operation)
     }

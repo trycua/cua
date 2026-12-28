@@ -729,6 +729,38 @@ pub struct Click {
 }
 
 impl<B: OsBackend> Input<B, Click> {
+    /// Recording precedes admission. Use the named image's own transform even
+    /// if a newer screenshot has since replaced the window's default scale.
+    pub(super) fn recording_point(&self, os: &B) -> Option<(f64, f64)> {
+        use crate::capture_runtime::CaptureTarget;
+        let (x, y) = self.point?;
+        if let Some(id) = &self.call.capture_id {
+            let captures = os.captures()?;
+            let binding = captures.session_binding(self.call.session()).ok()?;
+            let capture = captures
+                .read_for_perception(id.parse().ok()?, &binding)
+                .ok()?;
+            let target = if self.desktop {
+                CaptureTarget::PrimaryDesktop
+            } else {
+                CaptureTarget::Window {
+                    pid: self.pid,
+                    window_id: self.window_id?,
+                }
+            };
+            return (capture.target() == &target)
+                .then(|| capture.screenshot_to_action().apply(x, y));
+        }
+        if self.desktop || self.call.desktop_frame {
+            return Some((x, y));
+        }
+        let scale = os
+            .snapshots()
+            .screenshot_scale(self.pid as i32, self.window_id, &self.call)
+            .ok()?;
+        Some((x * scale, y * scale))
+    }
+
     pub(crate) fn click(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let invalid = |msg: &str| {
             ToolResult::error(msg.to_owned()).with_structured(json!({"code":"invalid_arguments"}))

@@ -128,26 +128,16 @@ impl EvidenceSource for Native {
 
     fn pixel_point(
         &self,
-        args: &Value,
+        _args: &Value,
         window_id: Option<u64>,
         pid: Option<i64>,
-        mut x: f64,
-        mut y: f64,
+        x: f64,
+        y: f64,
     ) -> Option<(f64, f64)> {
         if !crate::wayland::compositor::records_desktop() {
             return Some((x, y));
         }
-        if let Some(pid) = pid {
-            // Match the action's screenshot scale before mapping into the recording.
-            if let Ok(ratio) = self.state.snapshots.screenshot_scale(
-                u32::try_from(pid).ok()? as i32,
-                args["window_id"].as_u64(),
-                &cua_driver_core::command::Call::parse(args),
-            ) {
-                x *= ratio;
-                y *= ratio;
-            }
-        }
+        // Core already applied the session's screenshot or capture transform.
         desktop_pixel_recording_point(window_id, pid, x, y)
     }
 }

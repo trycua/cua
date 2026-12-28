@@ -96,6 +96,7 @@ fn look_up(target: WindowTarget) -> Result<WindowDescription, Refusal> {
 }
 
 pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
+    crate::session::refresh_screen_lock_cache_if_expired();
     if let (Ok(pid), Ok(wid)) = (i32::try_from(target.pid.0), u32::try_from(target.window.0)) {
         if let Some((WindowOwner::SamePid, on_current_space, Some(seen))) =
             try_cached_preflight_window_owner(pid, wid)

@@ -55,7 +55,7 @@ const WEB_AREA_MAX_DEPTH: u32 = 10;
 const WEB_AREA_PROBE_NODES: u32 = 400;
 const WEB_AREA_SETTLE_SAMPLE_CAP: u32 = 128;
 
-type ProcessStartStamp = (u64, u64);
+pub(crate) type ProcessStartStamp = (u64, u64);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WebContent {
@@ -115,9 +115,10 @@ fn is_chromium_family(pid: i32) -> bool {
     ) || crate::apps::bundles_chromium_runtime(pid)
 }
 
-/// Kernel start time of a process: `(pbi_start_tvsec, pbi_start_tvusec)`.
-/// `None` when the process is gone or proc info is unreadable.
-pub fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
+fn read_process_bsdinfo(pid: i32) -> Option<libc::proc_bsdinfo> {
+    if pid <= 0 {
+        return None;
+    }
     // SAFETY: proc_pidinfo writes at most `size` bytes into `info` and returns
     // the number of bytes filled (<= size) or <= 0 on failure.
     unsafe {
@@ -133,8 +134,31 @@ pub fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
         if filled != size {
             return None;
         }
-        Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+        Some(info)
     }
+}
+
+fn live_start_stamp_from_bsdinfo(info: &libc::proc_bsdinfo) -> Option<ProcessStartStamp> {
+    if info.pbi_status == libc::SZOMB {
+        return None;
+    }
+    Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+/// Kernel start time of a process: `(pbi_start_tvsec, pbi_start_tvusec)`.
+/// `None` when the process is gone or proc info is unreadable.
+pub fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
+    let info = read_process_bsdinfo(pid)?;
+    Some((info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+/// Kernel start time of a live, non-zombie process accessible to this caller
+/// via `PROC_PIDTBSDINFO`. Returns `None` for invalid PIDs, exited processes
+/// (`ESRCH`), zombies (`SZOMB`), and cross-user processes whose BSD info
+/// cannot be inspected (`EPERM`).
+pub(crate) fn live_process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
+    let info = read_process_bsdinfo(pid)?;
+    live_start_stamp_from_bsdinfo(&info)
 }
 
 static ENABLEMENT_STATE: LazyLock<Mutex<HashMap<i32, ProcessEnablement>>> =
@@ -940,9 +964,20 @@ mod tests {
     fn start_stamp_reads_the_current_process_and_rejects_dead_pids() {
         let own = process_start_stamp(std::process::id() as i32);
         assert!(own.is_some(), "own process start time must be readable");
+        assert_eq!(live_process_start_stamp(std::process::id() as i32), own);
         // Pid 0 is the kernel idle task; proc info for it is not readable from
         // user space, so lifetime keying must fail closed (None).
         assert_eq!(process_start_stamp(0), None);
+        assert_eq!(live_process_start_stamp(0), None);
+        assert_eq!(live_process_start_stamp(-1), None);
+
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        info.pbi_start_tvsec = 123;
+        info.pbi_start_tvusec = 456;
+        info.pbi_status = libc::SZOMB;
+        assert_eq!(live_start_stamp_from_bsdinfo(&info), None);
+        info.pbi_status = libc::SRUN;
+        assert_eq!(live_start_stamp_from_bsdinfo(&info), Some((123, 456)));
     }
 
     #[test]

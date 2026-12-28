@@ -956,8 +956,11 @@ impl Sandboxes {
             report(Progress::phase(Phase::WaitingForServices).detail("cua-spacesd"));
             let budget = spacesd_budget(&options, remaining);
             // A microVM may have been restored from a snapshot other Spaces
-            // share: its cua-spacesd regenerates what it holds in memory.
-            ready = if sandbox.restores_shared_memory() {
+            // share: its cua-spacesd regenerates what it holds in memory. An
+            // already-initialized pre-existing sandbox keeps its identity.
+            ready = if sandbox.restores_shared_memory()
+                && (!preexisting || sandbox.needs_new_machine())
+            {
                 sandbox.wait_new_machine(budget).await
             } else {
                 sandbox.wait_spacesd(budget).await
@@ -1482,6 +1485,7 @@ impl Sandboxes {
         {
             services.remove("env");
         }
+        let mut instance_id = (!ephemeral).then(crate::state::new_instance_id);
         if !ephemeral {
             let saved = self.save_local_state(
                 &name,
@@ -1491,14 +1495,14 @@ impl Sandboxes {
                 &services,
                 env_token.as_deref(),
                 image_info.as_ref(),
+                instance_id.as_deref().expect("named sandbox instance id"),
                 !preexisting,
                 keeps_network,
             )?;
             if !saved {
-                let owned = self
-                    .inner
-                    .state
-                    .load(&name)
+                let existing = self.inner.state.load(&name);
+                let owned = existing
+                    .as_ref()
                     .is_some_and(|s| s.create_id() == Some(owner) && !owner.is_empty());
                 if !owned {
                     let _ = self
@@ -1506,12 +1510,16 @@ impl Sandboxes {
                         .await;
                     return Err(Error::Runtime(crate::RuntimeError::AlreadyExists(name)));
                 }
+                instance_id = existing.and_then(|s| s.instance_id().map(str::to_string));
             }
         }
         Ok(Sandbox {
             mgr: self.clone(),
             name,
             ephemeral,
+            instance_id,
+            ephemeral_needs_new_machine: Arc::new(AtomicBool::new(ephemeral)),
+            ephemeral_init_lock: Default::default(),
             env_token,
             bootstrap_token: Default::default(),
             services,
@@ -1533,6 +1541,7 @@ impl Sandboxes {
         services: &BTreeMap<String, u16>,
         env_token: Option<&str>,
         image_info: Option<&ImageInfo>,
+        instance_id: &str,
         only_if_absent: bool,
         keeps_network: bool,
     ) -> Result<bool> {
@@ -1546,8 +1555,22 @@ impl Sandboxes {
         let mut extra = Map::new();
         extra.insert(
             crate::state::INSTANCE_ID_KEY.into(),
-            Value::String(crate::state::new_instance_id()),
+            Value::String(instance_id.to_string()),
         );
+        // A brand-new instance gets `Init { new_machine: true }` on its first
+        // connection; re-creating over an existing instance preserves whether
+        // it was already initialized.
+        let needs_new_machine = if keeps_network {
+            self.inner.state.needs_new_machine(name)
+        } else {
+            true
+        };
+        if needs_new_machine {
+            extra.insert(
+                crate::state::NEEDS_NEW_MACHINE_KEY.into(),
+                Value::Bool(true),
+            );
+        }
         extra.insert("services".into(), serde_json::to_value(services)?);
         // As recorded, even when it cannot be read: a fork must refuse that,
         // not start with what a retry asked for. Without a record the engine
@@ -1649,6 +1672,9 @@ impl Sandboxes {
                 .map(str::to_string)
                 .unwrap_or_else(|| endpoint.host().to_string()),
             ephemeral: true,
+            instance_id: None,
+            ephemeral_needs_new_machine: Arc::new(AtomicBool::new(false)),
+            ephemeral_init_lock: Default::default(),
             env_token: token,
             bootstrap_token: Default::default(),
             services: [("env".to_string(), endpoint.port())].into(),
@@ -1884,6 +1910,14 @@ impl Sandboxes {
                     mgr: self.clone(),
                     name: l.name,
                     ephemeral: false,
+                    instance_id: l
+                        .extra
+                        .get(crate::state::INSTANCE_ID_KEY)
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_string),
+                    ephemeral_needs_new_machine: Arc::new(AtomicBool::new(false)),
+                    ephemeral_init_lock: Default::default(),
                     env_token: l
                         .extra
                         .get("env_token")
@@ -3066,6 +3100,14 @@ pub struct Sandbox {
     mgr: Sandboxes,
     name: String,
     ephemeral: bool,
+    /// Instance id from the state file when this handle was created or
+    /// connected (`None` for ephemeral handles and records without one).
+    instance_id: Option<String>,
+    /// For ephemeral sandboxes (no state file): whether this handle still needs
+    /// its first `Init` with `new_machine: true`, shared across clones.
+    ephemeral_needs_new_machine: Arc<AtomicBool>,
+    /// Serializes first-time `Init` across clones of an ephemeral handle.
+    ephemeral_init_lock: Arc<tokio::sync::Mutex<()>>,
     env_token: Option<String>,
     /// Token this process installed on a bootstrap-mode spacesd.
     bootstrap_token: Arc<std::sync::Mutex<Option<String>>>,
@@ -3358,39 +3400,151 @@ impl Sandbox {
         if held.is_some() && !delivered {
             return Ok(client);
         }
-        // A driver in bootstrap mode (no token yet, or an image that ignores
-        // the token the SDK delivered)
-        // accepts the first authenticated Init: install the held token (or
-        // a fresh one) so the sandbox is never left open, remember it, and
-        // reconnect with it. The capabilities are cached by the client.
+        // A driver that has not run `Init` since starting (bootstrap mode, an
+        // image that ignored the token the SDK delivered, or a restarted
+        // container/VM whose `InitState` is in-memory only) accepts `Init`:
+        // install the held token (or a fresh one) so the sandbox is never left
+        // open, remember it, and reconnect with it.
+        //
+        // Only send `new_machine: true` while the host record says this Space
+        // still needs its first identity (fresh create, warm-state resume or
+        // fork, or a record with no token yet). Reconnecting after a restart
+        // of an already-initialized Space sends `new_machine: false` so its
+        // `/etc/machine-id` and `machine-seal.key` are preserved.
         match client.capabilities().await {
             Ok(caps) if !caps.initialized => {}
-            _ => return Ok(client),
+            Ok(_) => {
+                // Already initialized (for example by a warm-pool claim, a
+                // runtime-side memory restore, or await-token-file mode): clear
+                // any pending flag so a later restart keeps this identity.
+                self.mark_machine_initialized()?;
+                return Ok(client);
+            }
+            Err(_) => return Ok(client),
         }
-        let token = held.unwrap_or_else(mint_env_token);
-        // A driver's first token makes it this Space's machine: it renews
-        // its per-machine secrets with fresh entropy. That matters when the
-        // guest was resumed from a memory snapshot other Spaces share (a
-        // macOS Space from its image's warm state is one: its driver waited
-        // for a token in that snapshot); on a cold boot nothing was sealed
-        // with the keys it replaces.
+        let initial_held = held.clone();
+        let may_need_new = self.needs_new_machine() || held.is_none();
+        let ephemeral_guard = if self.ephemeral && may_need_new {
+            Some(self.ephemeral_init_lock.lock().await)
+        } else {
+            None
+        };
+        let file_guard = if !self.ephemeral
+            && may_need_new
+            && self
+                .mgr
+                .state()
+                .load(&self.name)
+                .is_some_and(|s| self.state_matches_instance(&s))
+        {
+            Some(self.mgr.state().lock_init(&self.name).await?)
+        } else {
+            None
+        };
+        // Re-read under the lock in case another caller (e.g. a concurrent
+        // daemon or `--embedded` connection) finished first-time `Init` while
+        // we waited.
+        let held = if self.ephemeral {
+            self.token()
+        } else {
+            self.token().or_else(|| {
+                let s = self.mgr.state().load(&self.name)?;
+                if !self.state_matches_instance(&s) {
+                    return None;
+                }
+                let SandboxState::Local(l) = s;
+                l.extra
+                    .get("env_token")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+        };
+        let new_machine = self.needs_new_machine() || held.is_none();
+        let token = held.clone().unwrap_or_else(mint_env_token);
+        let client = if initial_held != held {
+            *self.bootstrap_token.lock().unwrap() = Some(token.clone());
+            self.env_connect(&o, Some(token.clone())).await?
+        } else {
+            client
+        };
+        if held.is_some() && !delivered {
+            return Ok(client);
+        }
+        if may_need_new && !new_machine {
+            // Another caller finished first-time initialization while we waited.
+            if let Ok(caps) = client.refresh_capabilities().await
+                && caps.initialized
+            {
+                return Ok(client);
+            }
+            client
+                .init(cua_spacesd_client::pb::InitRequest {
+                    token: token.clone(),
+                    new_machine: false,
+                    ..Default::default()
+                })
+                .await?;
+            drop(file_guard);
+            drop(ephemeral_guard);
+            return self.env_connect(&o, Some(token)).await;
+        }
         client
             .init(cua_spacesd_client::pb::InitRequest {
                 token: token.clone(),
-                new_machine: true,
-                entropy: (0..64).map(|_| rand::random::<u8>()).collect(),
+                new_machine,
+                entropy: if new_machine {
+                    (0..64).map(|_| rand::random::<u8>()).collect()
+                } else {
+                    Vec::new()
+                },
                 ..Default::default()
             })
             .await?;
         *self.bootstrap_token.lock().unwrap() = Some(token.clone());
-        if !self.ephemeral {
-            let mut m = Map::new();
-            m.insert("env_token".into(), Value::String(token.clone()));
+        if self.ephemeral {
+            self.ephemeral_needs_new_machine
+                .store(false, Ordering::Release);
+        } else {
             let state = self.mgr.state();
-            state.update(&self.name, m)?;
+            state.record_initialized(&self.name, Some(&token), self.instance_id.as_deref())?;
             state.restrict(&self.name)?;
         }
+        drop(file_guard);
+        drop(ephemeral_guard);
         self.env_connect(&o, Some(token)).await
+    }
+
+    fn state_matches_instance(&self, state: &SandboxState) -> bool {
+        match (
+            self.instance_id.as_deref().filter(|id| !id.is_empty()),
+            state.instance_id(),
+        ) {
+            (Some(want), Some(got)) => want == got,
+            _ => true,
+        }
+    }
+
+    pub(super) fn needs_new_machine(&self) -> bool {
+        if self.ephemeral {
+            self.ephemeral_needs_new_machine.load(Ordering::Acquire)
+        } else {
+            self.mgr
+                .state()
+                .load(&self.name)
+                .is_some_and(|s| self.state_matches_instance(&s) && s.needs_new_machine())
+        }
+    }
+
+    pub(super) fn mark_machine_initialized(&self) -> Result<()> {
+        if self.ephemeral {
+            self.ephemeral_needs_new_machine
+                .store(false, Ordering::Release);
+            Ok(())
+        } else {
+            self.mgr
+                .state()
+                .clear_needs_new_machine(&self.name, self.instance_id.as_deref())
+        }
     }
 
     /// Whether this sandbox has no cua-spacesd to reach: it declares no

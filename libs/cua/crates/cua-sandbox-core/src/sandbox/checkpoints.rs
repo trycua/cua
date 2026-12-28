@@ -695,6 +695,13 @@ impl Sandboxes {
             extra.insert(crate::state::NETWORK_KEY.into(), serde_json::to_value(n)?);
         }
         extra.insert("forked_from".into(), Value::String(source.to_string()));
+        // A fork is a new machine: give it its own identity on first connect
+        // (unless the runtime already initialized it, in which case `spacesd`
+        // sees `caps.initialized == true` and clears the flag).
+        extra.insert(
+            crate::state::NEEDS_NEW_MACHINE_KEY.into(),
+            Value::Bool(true),
+        );
         for (key, own) in [
             ("container_id", &ep.container_id),
             ("serial_log", &ep.serial_log),
@@ -807,7 +814,10 @@ impl Sandbox {
                         })
                         .await;
                     match init {
-                        Ok(_) => return Ok(()),
+                        Ok(_) => {
+                            self.mark_machine_initialized()?;
+                            return Ok(());
+                        }
                         // The driver has not applied the delivered token
                         // yet; a wrong one never heals, past the grace.
                         Err(

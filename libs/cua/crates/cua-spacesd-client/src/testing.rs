@@ -129,6 +129,8 @@ pub struct Observed {
     /// `(call, path, run_as)` of every `Stat`, `ListDir`, `MakeDir`, `Move`
     /// (the source), `Remove` and `ReadFile`, in order.
     pub fs_run_as: Mutex<Vec<(String, String, String)>>,
+    /// `SystemService.Init` requests received, in order.
+    pub inits: Mutex<Vec<pb::InitRequest>>,
 }
 
 impl Observed {
@@ -324,6 +326,15 @@ pub struct MockState {
     auth: MockAuth,
     /// Answer `GetCapabilities` with UNIMPLEMENTED (not a spacesd).
     pub refuse_capabilities: AtomicBool,
+    /// Value reported for `GetCapabilitiesResponse::initialized` (default
+    /// `false`).
+    pub initialized: AtomicBool,
+    /// When true, `SystemService.Init` sets [`Self::initialized`] to `true`.
+    pub track_initialized: AtomicBool,
+    /// Optional one-shot gate for the next `SystemService.Init`: signals the
+    /// sender on entry and waits on the receiver before replying (for
+    /// deterministic concurrency tests).
+    pub init_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// Leave `fs.run_as` and `fs.xattr` out of `GetCapabilities`, like a
     /// spacesd that predates acting as another user and file metadata. The
     /// mock still honours the fields, as such a server would not.
@@ -1208,6 +1219,7 @@ impl SystemService for Svc {
             )
             .collect(),
             hostname: "mock".into(),
+            initialized: self.0.initialized.load(Ordering::Acquire),
             limits: Some(pb::Limits {
                 max_chunk_bytes: 4 << 20,
                 max_message_bytes: 8 << 20,
@@ -1227,9 +1239,22 @@ impl SystemService for Svc {
 
     async fn init(
         &self,
-        _: tonic::Request<pb::InitRequest>,
+        req: tonic::Request<pb::InitRequest>,
     ) -> Result<tonic::Response<pb::InitResponse>, Status> {
-        Ok(tonic::Response::new(pb::InitResponse::default()))
+        let body = req.into_inner();
+        self.0.observed.inits.lock().unwrap().push(body.clone());
+        let gate = self.0.init_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+        if self.0.track_initialized.load(Ordering::Acquire) {
+            self.0.initialized.store(true, Ordering::Release);
+        }
+        Ok(tonic::Response::new(pb::InitResponse {
+            new_machine: body.new_machine,
+            ..Default::default()
+        }))
     }
 
     async fn health(

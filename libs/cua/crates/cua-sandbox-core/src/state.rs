@@ -6,10 +6,10 @@ use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
-    time::SystemTime,
+    sync::{Arc, LazyLock, Mutex, MutexGuard, Weak},
+    time::{Duration, SystemTime},
 };
 
 /// Fields of a local sandbox state file (`sandbox_state.save`), in the same
@@ -133,6 +133,18 @@ impl SandboxState {
                 .filter(|id| !id.is_empty()),
         }
     }
+
+    /// Whether this sandbox still needs its first `SystemService.Init` with
+    /// `new_machine: true` ([`NEEDS_NEW_MACHINE_KEY`]).
+    pub fn needs_new_machine(&self) -> bool {
+        match self {
+            SandboxState::Local(l) => l
+                .extra
+                .get(NEEDS_NEW_MACHINE_KEY)
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        }
+    }
 }
 
 /// State-file key: why a local sandbox stopped without being asked to
@@ -230,6 +242,14 @@ impl LocalState {
 /// same name, or forked from this one, has another.
 pub const INSTANCE_ID_KEY: &str = "instance_id";
 
+/// State-file key: set to `true` when a brand-new or forked sandbox is
+/// recorded, and removed once its first `SystemService.Init` succeeds or its
+/// driver already reports `initialized` (for example after a warm-pool claim or
+/// runtime-side memory restore). Absent on already-initialized sandboxes —
+/// including records written before this key existed — so restarting them keeps
+/// their machine id and machine-seal key.
+pub const NEEDS_NEW_MACHINE_KEY: &str = "needs_new_machine";
+
 /// A fresh instance id: 128 bits from a cryptographic generator, as 32
 /// lowercase hex digits.
 pub fn new_instance_id() -> String {
@@ -301,11 +321,25 @@ pub(crate) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
 /// Writers in this process, before the lock file that keeps out the others.
 static WRITERS: Mutex<()> = Mutex::new(());
 
+/// Per-sandbox first-`Init` locks in this process, keyed by lock-file path.
+/// Entries are weak so idle sandboxes are reclaimed automatically.
+type InitLockMap = HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>;
+static INIT_LOCKS: LazyLock<Mutex<InitLockMap>> = LazyLock::new(Default::default);
+
 /// Held across a read and the write that depends on it (see
 /// [`StateStore::exclusive`]). The file is closed, and so unlocked, first.
 struct Exclusive {
     _file: std::fs::File,
     _writers: MutexGuard<'static, ()>,
+}
+
+/// Held across a sandbox's first-time `SystemService.Init` so concurrent
+/// callers (in this process or another, such as the daemon and `--embedded`)
+/// cannot race two `new_machine: true` calls or slip a `new_machine: false`
+/// call ahead of the first rotation. The file is closed, and so unlocked, first.
+pub(crate) struct InitLock {
+    _file: std::fs::File,
+    _local: tokio::sync::OwnedMutexGuard<()>,
 }
 
 /// The state directory (`~/.cua/sandboxes` by default).
@@ -332,6 +366,10 @@ const LOCK_FILE: &str = ".lock";
 /// Directory of the ephemeral-sandbox leases, inside the state directory
 /// (`.ephemeral/`, invisible to state listings, which read `*.json`).
 pub const LEASE_DIR: &str = ".ephemeral";
+
+/// Directory of per-sandbox first-`Init` lock files, inside the state directory
+/// (`.init/`, invisible to state listings, which read `*.json`).
+const INIT_LOCK_DIR: &str = ".init";
 
 /// The lease of an ephemeral local sandbox: which process owns it. Written
 /// before the instance is created and removed when it is deleted, so an
@@ -453,6 +491,134 @@ impl StateStore {
         serde_json::from_str(&text).ok()
     }
 
+    /// Whether sandbox `name` still needs a first `Init` with
+    /// `new_machine: true` ([`NEEDS_NEW_MACHINE_KEY`]).
+    pub fn needs_new_machine(&self, name: &str) -> bool {
+        self.load(name).is_some_and(|s| s.needs_new_machine())
+    }
+
+    /// Records that sandbox `name` has its machine identity: removes
+    /// [`NEEDS_NEW_MACHINE_KEY`] and optionally persists `env_token` under the
+    /// store lock. Skips the write when nothing changed, or when `instance_id`
+    /// is `Some` and the record now belongs to a different instance (a deleted
+    /// sandbox recreated under the same name).
+    pub(crate) fn record_initialized(
+        &self,
+        name: &str,
+        env_token: Option<&str>,
+        instance_id: Option<&str>,
+    ) -> Result<()> {
+        if !self.path(name)?.exists() {
+            return Ok(());
+        }
+        let _lock = self.exclusive()?;
+        let Some(mut raw) = self.load_raw(name) else {
+            return Ok(());
+        };
+        if let Some(want) = instance_id.filter(|id| !id.is_empty())
+            && let Some(got) = raw
+                .get(INSTANCE_ID_KEY)
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            && got != want
+        {
+            return Ok(());
+        }
+        let mut changed = raw.remove(NEEDS_NEW_MACHINE_KEY).is_some();
+        if let Some(token) = env_token
+            && raw.get("env_token").and_then(Value::as_str) != Some(token)
+        {
+            raw.insert("env_token".into(), Value::String(token.to_string()));
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        write_private(
+            &self.path(name)?,
+            serde_json::to_string_pretty(&raw)?.as_bytes(),
+        )
+    }
+
+    /// Clears [`NEEDS_NEW_MACHINE_KEY`] on sandbox `name` if it is currently
+    /// set (lock-free no-op when already cleared).
+    pub(crate) fn clear_needs_new_machine(
+        &self,
+        name: &str,
+        instance_id: Option<&str>,
+    ) -> Result<()> {
+        if !self.needs_new_machine(name) {
+            return Ok(());
+        }
+        self.record_initialized(name, None, instance_id)
+    }
+
+    fn init_lock_path(&self, name: &str) -> Result<PathBuf> {
+        let _ = self.path(name)?;
+        Ok(self.dir.join(INIT_LOCK_DIR).join(format!("{name}.lock")))
+    }
+
+    /// Acquires the per-sandbox first-`Init` lock without blocking a runtime
+    /// worker thread across contention. Cancel-safe: dropping the future
+    /// releases any acquired handle.
+    pub(crate) async fn lock_init(&self, name: &str) -> Result<InitLock> {
+        cua_home::guard_write(&self.dir)?;
+        let lock_path = self.init_lock_path(name)?;
+        let lock_dir = lock_path.parent().expect("in the init lock dir");
+        std::fs::create_dir_all(lock_dir)?;
+        let canonical_key = std::fs::canonicalize(lock_dir)
+            .unwrap_or_else(|_| lock_dir.to_path_buf())
+            .join(lock_path.file_name().expect("named lock"));
+        let mutex = {
+            let mut map = INIT_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&canonical_key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                map.retain(|_, v| v.strong_count() > 0);
+                let created = Arc::new(tokio::sync::Mutex::new(()));
+                map.insert(canonical_key, Arc::downgrade(&created));
+                created
+            }
+        };
+        let local = mutex.lock_owned().await;
+        loop {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).truncate(false).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            let file = opts.open(&lock_path)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt as _;
+                        let fd_meta = file.metadata()?;
+                        match std::fs::metadata(&lock_path) {
+                            Ok(path_meta)
+                                if fd_meta.dev() == path_meta.dev()
+                                    && fd_meta.ino() == path_meta.ino() => {}
+                            Ok(_) => continue,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    return Ok(InitLock {
+                        _file: file,
+                        _local: local,
+                    });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    drop(file);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+
     /// Merges `fields` into an existing file (`sandbox_state.update`).
     pub fn update(&self, name: &str, fields: Map<String, Value>) -> Result<()> {
         if !self.path(name)?.exists() {
@@ -550,7 +716,12 @@ impl StateStore {
         }
         let _lock = self.exclusive()?;
         match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if let Ok(lock) = self.init_lock_path(name) {
+                    let _ = std::fs::remove_file(lock);
+                }
+                Ok(())
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -580,7 +751,12 @@ impl StateStore {
             return Ok(false);
         }
         match std::fs::remove_file(&path) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                if let Ok(lock) = self.init_lock_path(name) {
+                    let _ = std::fs::remove_file(lock);
+                }
+                Ok(true)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }

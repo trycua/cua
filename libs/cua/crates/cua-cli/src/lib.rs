@@ -639,7 +639,9 @@ enum SkillsCmd {
     /// Record a demonstration in the HTML5 viewer (it records the screen and your input).
     #[command(after_help = "Examples:
   # Record on the sandbox dev and caption with Anthropic
-  cua skills record --sandbox dev --name export-invoice")]
+  cua skills record --sandbox dev --name export-invoice
+  # Read the captioning key from a file only you can read
+  cua skills record --sandbox dev --api-key-file ~/.config/anthropic-key")]
     Record {
         /// Sandbox whose display service to record.
         #[arg(short, long)]
@@ -653,9 +655,8 @@ enum SkillsCmd {
         /// Captioning model.
         #[arg(short, long)]
         model: Option<String>,
-        /// API key for the captioning provider.
-        #[arg(short = 'k', long, hide_env_values = true)]
-        api_key: Option<String>,
+        #[command(flatten)]
+        key: skills::KeyArgs,
         /// Skill name.
         #[arg(short, long)]
         name: Option<String>,
@@ -1398,6 +1399,10 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
     {
         return Err(CuaError::InvalidArgument(g.off_message()));
     }
+    // So is a captioning key on the command line.
+    if let Command::Skills(SkillsCmd::Record { provider, key, .. }) = &cli.command {
+        key.refuse_argv(provider)?;
+    }
     // Commands that need no SDK handle.
     match &cli.command {
         Command::Experiments(cmd) => return experiments_cmd::run(cmd, json, out),
@@ -1696,7 +1701,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     viewer_url,
                     provider,
                     model,
-                    api_key,
+                    key,
                     name,
                     description,
                     ..
@@ -1708,9 +1713,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     };
                     skills::cmd_record(
                         u,
-                        provider.clone(),
-                        model.clone(),
-                        api_key.clone(),
+                        skills::Captioner::resolve(provider, model.clone(), key)?,
                         name.clone(),
                         description.clone(),
                         out,
@@ -2172,15 +2175,16 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             sandbox: Some(sb),
             provider,
             model,
-            api_key,
+            key,
             name,
             description,
             ..
         }) => {
+            let cap = skills::Captioner::resolve(&provider, model, &key)?;
             let url = sandbox::viewer_link(&cua, &sb, None, false, None)
                 .await?
                 .url;
-            return skills::cmd_record(url, provider, model, api_key, name, description, out).await;
+            return skills::cmd_record(url, cap, name, description, out).await;
         }
         Command::Spacesd(cmd) => match cmd {
             SpacesdCmd::Caps { url, token } => {

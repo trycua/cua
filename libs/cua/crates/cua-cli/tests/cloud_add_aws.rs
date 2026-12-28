@@ -93,6 +93,70 @@ async fn cloud_add_aws_reaches_handler_when_aws_feature_enabled() {
     assert!(!trust.stdout.trim().is_empty(), "{trust:?}");
 }
 
+/// The hosts of `h`, with `names` recorded as made on AWS.
+#[cfg(feature = "aws")]
+fn record_hosts(h: &Home, names: &[&str]) -> cua_byoc::state::Store {
+    let store = cua_byoc::state::Store::new(&h.cua_home());
+    for n in names {
+        store
+            .record(cua_byoc::Resource {
+                provider: "aws".into(),
+                id: format!("i-{n}"),
+                resource_type: "instance".into(),
+                name: format!("cua-host-{n}"),
+                region: "us-west-2".into(),
+                state: "running".into(),
+                extra: [
+                    ("role".to_string(), "host".to_string()),
+                    ("host".to_string(), n.to_string()),
+                ]
+                .into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+    store
+}
+
+#[cfg(feature = "aws")]
+#[tokio::test]
+async fn cloud_add_aws_down_never_terminates_unasked() {
+    let h = isolated_aws_home();
+    let store = record_hosts(&h, &["aws-1", "aws-2"]);
+
+    let o = h.run(&["cloud", "add", "aws", "--down", "--yes"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(o.stderr.contains("--all"), "{o:?}");
+
+    // The harness's stdin is not a terminal.
+    let o = h.run(&["cloud", "add", "aws", "--down", "--all"]).await;
+    assert_eq!(o.code, 2, "{o:?}");
+    assert!(
+        o.stderr.contains("i-aws-1") && o.stderr.contains("i-aws-2"),
+        "{o:?}"
+    );
+    assert!(o.stderr.contains("--yes"), "{o:?}");
+
+    // With --yes it goes ahead: here as far as the cloud, which this home
+    // is not connected to.
+    for (flags, tried) in [
+        (&["--name", "aws-2", "--yes"][..], &["aws-2"][..]),
+        (&["--all", "--yes"], &["aws-1", "aws-2"]),
+    ] {
+        let args = [&["cloud", "add", "aws", "--down"], flags].concat();
+        let o = h.run(&args).await;
+        assert_eq!(o.code, 1, "{o:?}");
+        for n in ["aws-1", "aws-2"] {
+            assert_eq!(
+                o.stderr.contains(&format!("{n}: i-{n} not terminated")),
+                tried.contains(&n),
+                "{o:?}"
+            );
+        }
+    }
+    assert_eq!(store.resources().unwrap().len(), 2);
+}
+
 #[cfg(not(feature = "aws"))]
 #[tokio::test]
 async fn cloud_add_aws_reports_unsupported_without_aws_feature() {

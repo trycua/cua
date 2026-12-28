@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.25.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.3...cua-spacesd-v0.25.4) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-daemon,cua-share:** require OS user presence for team/public shares and harden file serving against symlink swaps ([#10786](https://github.com/trycua/cua/issues/10786)) ([0932a43](https://github.com/trycua/cua/commit/0932a43ea1166b5c3ef337bdcf6f050bfc0e2c39))
+* **cua-spacesd-teleport:** back up and restore pre-existing files on wipe, expiry, or failed import ([#10766](https://github.com/trycua/cua/issues/10766)) ([41032eb](https://github.com/trycua/cua/commit/41032eb9e18c1db43624743d656f4048f2f5f0b0))
+* **cua-spacesd:** length-prefix signed file links and harden volume mountpoint resolution ([#10768](https://github.com/trycua/cua/issues/10768)) ([974f309](https://github.com/trycua/cua/commit/974f3093ee459fcf6bba8e5da343809e1d3c1f04))
+
 ## [0.25.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.2...cua-spacesd-v0.25.3) (2026-12-27)
 
 

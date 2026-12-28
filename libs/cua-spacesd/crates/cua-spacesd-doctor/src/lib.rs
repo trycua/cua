@@ -124,6 +124,21 @@ impl Options {
     }
 }
 
+/// Heap-allocated, type-erased `Send` future used at coarse doctor boundaries
+/// so nested async state machines do not blow a 1-2 MiB thread stack in debug
+/// builds (or on Tokio worker threads).
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Constructs and boxes a future in its own stack frame so the caller's frame
+/// does not hold a stack slot for the unboxed future.
+#[inline(never)]
+pub(crate) fn box_make<'a, T, F>(make: impl FnOnce() -> F) -> BoxFuture<'a, T>
+where
+    F: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
+}
+
 /// Where check events go (the RPC stream, or the CLI's live output).
 pub type Events = mpsc::Sender<pb::DiagnoseResponse>;
 
@@ -217,13 +232,15 @@ impl Ctx {
     /// Awaits `call` for at most `limit` (scaled) and not past the run's
     /// deadline; `None` when it did not finish. For calls made outside a
     /// check: the client itself waits as long as the service takes.
-    pub async fn within<T>(
-        &self,
+    #[inline(never)]
+    pub fn within<'b, T: 'b>(
+        &'b self,
         limit: Duration,
-        call: impl std::future::Future<Output = T>,
-    ) -> Option<T> {
+        call: impl std::future::Future<Output = T> + 'b,
+    ) -> impl std::future::Future<Output = Option<T>> + 'b {
         let limit = scaled(limit).min(self.remaining());
-        tokio::time::timeout(limit, call).await.ok()
+        let call = Box::pin(call);
+        async move { tokio::time::timeout(limit, call).await.ok() }
     }
 
     /// Guest OS family ("linux", "macos", "windows").
@@ -297,21 +314,32 @@ impl<'a> Recorder<'a> {
 
     /// Runs one check with `timeout` (capped by the run's deadline). `claims`
     /// set the severity (see [`Loaded::severity`]).
-    pub async fn run<F>(&mut self, id: &str, claims: &[&str], timeout: Duration, check: F)
+    #[inline(never)]
+    pub fn run<'b, F>(
+        &'b mut self,
+        id: &'b str,
+        claims: &'b [&'b str],
+        timeout: Duration,
+        check: F,
+    ) -> BoxFuture<'b, ()>
     where
-        F: std::future::Future<Output = Check>,
-    {
-        let budget = scaled(timeout).min(self.ctx.remaining());
-        self.run_for(id, claims, budget, check).await;
-    }
-
-    async fn run_for<F>(&mut self, id: &str, claims: &[&str], budget: Duration, check: F)
-    where
-        F: std::future::Future<Output = Check>,
+        F: std::future::Future<Output = Check> + Send + 'b,
     {
         if !self.wants(id) {
-            return;
+            return Box::pin(std::future::ready(()));
         }
+        let budget = scaled(timeout).min(self.ctx.remaining());
+        let check: BoxFuture<'b, Check> = Box::pin(check);
+        Box::pin(self.run_boxed(id, claims, budget, check))
+    }
+
+    async fn run_boxed(
+        &mut self,
+        id: &str,
+        claims: &[&str],
+        budget: Duration,
+        check: BoxFuture<'_, Check>,
+    ) {
         self.send(pb::diagnose_response::Event::Started(
             pb::DiagnoseCheckStarted {
                 id: id.to_owned(),
@@ -320,7 +348,7 @@ impl<'a> Recorder<'a> {
         ))
         .await;
         let started = Instant::now();
-        let mut result = match tokio::time::timeout(budget, Box::pin(check)).await {
+        let mut result = match tokio::time::timeout(budget, check).await {
             Ok(check) => check,
             Err(_) => Check::new(
                 id,
@@ -353,36 +381,56 @@ impl<'a> Recorder<'a> {
     }
 
     /// Runs `check` unless effects are refused here (then records a skip).
-    pub async fn run_effectful<F>(&mut self, id: &str, claims: &[&str], timeout: Duration, check: F)
+    #[inline(never)]
+    pub fn run_effectful<'b, F>(
+        &'b mut self,
+        id: &'b str,
+        claims: &'b [&'b str],
+        timeout: Duration,
+        check: F,
+    ) -> BoxFuture<'b, ()>
     where
-        F: std::future::Future<Output = Check>,
+        F: std::future::Future<Output = Check> + Send + 'b,
     {
-        match self.ctx.effects_refusal() {
-            Some((reason, message)) => self.skip(id, claims, reason, message).await,
-            None => self.run(id, claims, timeout, check).await,
+        if !self.wants(id) {
+            return Box::pin(std::future::ready(()));
         }
+        if let Some((reason, message)) = self.ctx.effects_refusal() {
+            drop(check);
+            return Box::pin(self.skip_boxed(id, claims, reason, message));
+        }
+        self.run(id, claims, timeout, check)
+    }
+
+    async fn skip_boxed(&mut self, id: &str, claims: &[&str], reason: &str, message: String) {
+        self.skip(id, claims, reason, message).await;
     }
 
     /// Runs an effectful check that starts something it must undo (a mount,
     /// a proxy, files in Downloads). `check` is told how long it may work and
     /// undoes its effects itself after that; dropping it at the deadline, as
     /// [`Self::run`] does, would leave them in the guest.
-    pub async fn run_undoing<F, Fut>(
-        &mut self,
-        id: &str,
-        claims: &[&str],
+    #[inline(never)]
+    pub fn run_undoing<'b, F, Fut>(
+        &'b mut self,
+        id: &'b str,
+        claims: &'b [&'b str],
         timeout: Duration,
         check: F,
-    ) where
+    ) -> BoxFuture<'b, ()>
+    where
         F: FnOnce(Duration) -> Fut,
-        Fut: std::future::Future<Output = Check>,
+        Fut: std::future::Future<Output = Check> + Send + 'b,
     {
+        if !self.wants(id) {
+            return Box::pin(std::future::ready(()));
+        }
         if let Some((reason, message)) = self.ctx.effects_refusal() {
-            return self.skip(id, claims, reason, message).await;
+            return Box::pin(self.skip_boxed(id, claims, reason, message));
         }
         let work = scaled(timeout).min(self.ctx.remaining());
-        self.run_for(id, claims, work + UNDO_GRACE, check(work))
-            .await;
+        let fut: BoxFuture<'b, Check> = Box::pin(check(work));
+        Box::pin(self.run_boxed(id, claims, work + UNDO_GRACE, fut))
     }
 
     async fn finish(&mut self, mut check: Check, claims: &[&str]) {
@@ -409,7 +457,17 @@ impl<'a> Recorder<'a> {
 }
 
 /// Connects to a running spacesd and runs the doctor against it.
-pub async fn diagnose(
+#[inline(never)]
+pub fn diagnose<'a>(
+    url: &'a str,
+    token: Option<String>,
+    options: Options,
+    events: Option<Events>,
+) -> BoxFuture<'a, Report> {
+    Box::pin(diagnose_inner(url, token, options, events))
+}
+
+async fn diagnose_inner(
     url: &str,
     token: Option<String>,
     options: Options,
@@ -475,14 +533,18 @@ fn budget(options: &Options) -> Duration {
 }
 
 /// The result of a first call to the service, which may never answer.
-async fn answered<T>(
+#[inline(never)]
+fn answered<T>(
     options: &Options,
     call: impl std::future::Future<Output = cua_spacesd_client::Result<T>>,
-) -> Result<T, String> {
+) -> impl std::future::Future<Output = Result<T, String>> {
     let limit = scaled(Duration::from_secs(30)).min(budget(options));
-    match tokio::time::timeout(limit, call).await {
-        Ok(result) => result.map_err(|error| error.to_string()),
-        Err(_) => Err(format!("no answer in {} ms", limit.as_millis())),
+    let call = Box::pin(call);
+    async move {
+        match tokio::time::timeout(limit, call).await {
+            Ok(result) => result.map_err(|error| error.to_string()),
+            Err(_) => Err(format!("no answer in {} ms", limit.as_millis())),
+        }
     }
 }
 
@@ -518,7 +580,17 @@ fn connect_failure(
 }
 
 /// Runs every selected check with `client` and returns the finished report.
-pub async fn run(
+#[inline(never)]
+pub fn run<'a>(
+    client: SpacesdClient,
+    token: Option<String>,
+    options: Options,
+    events: Option<&'a Events>,
+) -> BoxFuture<'a, Report> {
+    Box::pin(run_inner(client, token, options, events))
+}
+
+async fn run_inner(
     client: SpacesdClient,
     token: Option<String>,
     options: Options,
@@ -577,7 +649,7 @@ pub async fn run(
         started_wall,
     });
     let mut recorder = Recorder::new(&ctx, events);
-    Box::pin(checks::run_all(&ctx, &mut recorder)).await;
+    checks::run_all(&ctx, &mut recorder).await;
     // Always tear down what this run started, even after a timeout.
     checks::desktop::teardown(&ctx).await;
     let checks = recorder.checks;

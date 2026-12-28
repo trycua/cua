@@ -428,7 +428,9 @@ async fn drain(
     kept: &mut Vec<u8>,
 ) -> std::io::Result<()> {
     use tokio::io::AsyncReadExt as _;
-    let mut chunk = [0u8; 8192];
+    // Heap buffer: an inline array lives across `.await` in every caller's
+    // future state machine (twice inside `tokio::join!` below).
+    let mut chunk = vec![0u8; 8192];
     loop {
         let n = pipe.read(&mut chunk).await?;
         if n == 0 {

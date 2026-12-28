@@ -87,8 +87,14 @@ async fn run_text(ctx: &Ctx, program: &str, args: &[&str]) -> Option<String> {
 
 /// Awaits one call to the service, `None` when it takes too long. Not bounded
 /// by the run's deadline: the block is filled in after it, too.
-async fn answer<T>(limit: Duration, call: impl std::future::Future<Output = T>) -> Option<T> {
-    tokio::time::timeout(crate::scaled(limit), call).await.ok()
+#[inline(never)]
+fn answer<T>(
+    limit: Duration,
+    call: impl std::future::Future<Output = T>,
+) -> impl std::future::Future<Output = Option<T>> {
+    let limit = crate::scaled(limit);
+    let call = Box::pin(call);
+    async move { tokio::time::timeout(limit, call).await.ok() }
 }
 
 fn gpu() -> String {
@@ -124,10 +130,15 @@ fn gpu() -> String {
 }
 
 /// Finishes the fidelity block, with what could be learned in time.
-pub async fn collect(ctx: &Ctx) -> Fidelity {
+#[inline(never)]
+pub fn collect(ctx: &Ctx) -> crate::BoxFuture<'_, Fidelity> {
+    Box::pin(collect_inner(ctx))
+}
+
+async fn collect_inner(ctx: &Ctx) -> Fidelity {
     let mut f = ctx.fidelity.lock().await.clone();
     let limit = ctx.remaining().max(crate::scaled(crate::FIDELITY_TIME));
-    let _ = tokio::time::timeout(limit, fill(ctx, &mut f)).await;
+    let _ = tokio::time::timeout(limit, crate::box_make(|| fill(ctx, &mut f))).await;
     f
 }
 

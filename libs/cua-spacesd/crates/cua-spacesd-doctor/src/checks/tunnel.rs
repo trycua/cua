@@ -112,7 +112,7 @@ async fn echo_listener(connections: usize) -> std::io::Result<(u16, tokio::task:
                 return;
             };
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
+                let mut buf = vec![0u8; 4096];
                 if let Ok(Ok(n)) =
                     tokio::time::timeout(Duration::from_secs(10), socket.read(&mut buf)).await
                 {

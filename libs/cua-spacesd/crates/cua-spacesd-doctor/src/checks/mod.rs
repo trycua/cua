@@ -57,48 +57,63 @@ pub mod tunnel;
 pub mod viewer;
 pub mod volume;
 
-use crate::{Ctx, Recorder};
+use crate::{BoxFuture, Ctx, Recorder};
+
+type GroupFn = for<'a, 'r> fn(&'a Ctx, &'a mut Recorder<'r>) -> BoxFuture<'a, ()>;
 
 /// Runs every group in dependency order. A group that does not come back is
 /// abandoned a while after the run's deadline and reported.
-pub async fn run_all(ctx: &Ctx, rec: &mut Recorder<'_>) {
-    macro_rules! groups {
-        ($($group:ident),* $(,)?) => {$(
-            let limit = ctx.remaining() + crate::GROUP_GRACE;
-            // On the heap: the groups' futures are large, and a poll goes
-            // through all that hold them on one worker's stack.
-            let group = Box::pin($group::run(ctx, rec));
-            if tokio::time::timeout(limit, group).await.is_err() {
-                group_hung(rec, stringify!($group)).await;
+#[inline(never)]
+pub fn run_all<'a>(ctx: &'a Ctx, rec: &'a mut Recorder<'_>) -> BoxFuture<'a, ()> {
+    Box::pin(run_all_inner(ctx, rec))
+}
+
+async fn run_all_inner(ctx: &Ctx, rec: &mut Recorder<'_>) {
+    // Each group is constructed and boxed inside its own `#[inline(never)]`
+    // function and dispatched through a single loop so debug builds do not
+    // reserve stack slots for all 24 unboxed group futures at once in one
+    // `run_all` frame.
+    macro_rules! entry {
+        ($group:ident) => {{
+            #[inline(never)]
+            fn start<'a>(ctx: &'a Ctx, rec: &'a mut Recorder<'_>) -> BoxFuture<'a, ()> {
+                Box::pin($group::run(ctx, rec))
             }
-        )*};
+            (stringify!($group), start as GroupFn)
+        }};
     }
-    groups!(
-        meta,
-        capabilities,
-        driver,
-        mcp,
-        build,
-        process,
-        files,
-        teleport,
-        network,
-        tunnel,
-        volume,
-        auth,
-        time,
-        resources,
-        init,
-        services,
-        software,
-        viewer,
-        compat,
-        annotations,
-        stream,
-        desktop,
-        audio,
-        presence,
-    );
+    const GROUPS: &[(&str, GroupFn)] = &[
+        entry!(meta),
+        entry!(capabilities),
+        entry!(driver),
+        entry!(mcp),
+        entry!(build),
+        entry!(process),
+        entry!(files),
+        entry!(teleport),
+        entry!(network),
+        entry!(tunnel),
+        entry!(volume),
+        entry!(auth),
+        entry!(time),
+        entry!(resources),
+        entry!(init),
+        entry!(services),
+        entry!(software),
+        entry!(viewer),
+        entry!(compat),
+        entry!(annotations),
+        entry!(stream),
+        entry!(desktop),
+        entry!(audio),
+        entry!(presence),
+    ];
+    for &(name, start) in GROUPS {
+        let limit = ctx.remaining() + crate::GROUP_GRACE;
+        if tokio::time::timeout(limit, start(ctx, rec)).await.is_err() {
+            group_hung(rec, name).await;
+        }
+    }
 }
 
 async fn group_hung(rec: &mut Recorder<'_>, group: &str) {

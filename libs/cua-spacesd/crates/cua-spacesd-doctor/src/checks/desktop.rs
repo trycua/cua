@@ -213,7 +213,12 @@ async fn wait_event(
 }
 
 /// Kills every fixture this run started and removes their logs.
-pub async fn teardown(ctx: &Ctx) {
+#[inline(never)]
+pub fn teardown(ctx: &Ctx) -> crate::BoxFuture<'_, ()> {
+    Box::pin(teardown_inner(ctx))
+}
+
+async fn teardown_inner(ctx: &Ctx) {
     let set = std::mem::take(&mut *ctx.fixtures.lock().await);
     for tag in set.tags {
         let mut process = ctx.client.process();

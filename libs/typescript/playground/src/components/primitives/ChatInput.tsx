@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import type { Computer, Model, ModelProvider, VM } from '../../types';
 import { isVM } from '../../types';
+import { parseHttpUrl } from '../../utils/endpointUrl';
 import { ComputerSelector } from './ComputerSelector';
 import { ModelSelector } from './ModelSelector';
 import { MobileInputBar } from './MobileInputBar';
@@ -160,8 +161,8 @@ export function ChatInput({
     if (selectedComputer && isVM(selectedComputer)) {
       const vm = selectedComputer as VM;
       const vncUrl = customVncUrl || vm.vncUrl;
-      if (vncUrl) {
-        window.open(vncUrl, '_blank');
+      if (vncUrl && parseHttpUrl(vncUrl)) {
+        window.open(vncUrl, '_blank', 'noopener,noreferrer');
       }
     }
   };

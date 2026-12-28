@@ -12,6 +12,12 @@ import { ArrowLeft } from 'lucide-react';
 import { usePlayground } from '../../hooks/usePlayground';
 import type { ComputerInfo } from '../../adapters/types';
 import { cn } from '../../utils/cn';
+import {
+  buildAgentUrl,
+  buildVncUrl,
+  parseHttpUrl,
+  requireSecureAgentUrl,
+} from '../../utils/endpointUrl';
 import { Modal } from '../ui/Modal';
 import type { SandboxPreset } from '../../constants/sandboxPresets';
 
@@ -109,20 +115,20 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
     });
   }, []);
 
-  const buildAgentUrl = useCallback((preset: SandboxPreset, host: string) => {
-    return `http://${host}:${preset.apiPort}`;
-  }, []);
-
-  const buildVncUrl = useCallback((preset: SandboxPreset, host: string) => {
-    const base = `http://${host}:${preset.vncPort}`;
-    return preset.vncPath ? `${base}${preset.vncPath}` : base;
-  }, []);
-
   const handleTestConnection = useCallback(async (agentUrl: string) => {
-    setTestStatus('testing');
     setError(null);
+    let baseUrl: string;
     try {
-      const response = await fetch(`${agentUrl}/health`, {
+      baseUrl = requireSecureAgentUrl(agentUrl);
+    } catch (err) {
+      setTestStatus('error');
+      setError(err instanceof Error ? err.message : 'Invalid agent URL');
+      return;
+    }
+
+    setTestStatus('testing');
+    try {
+      const response = await fetch(`${baseUrl}/health`, {
         signal: AbortSignal.timeout(5000),
       });
       if (response.ok) {
@@ -147,9 +153,13 @@ export function AddSandboxModal({ isOpen, onClose, onAdd, className }: AddSandbo
       }
 
       try {
-        new URL(agentUrl);
-      } catch {
-        setError('Invalid agent URL');
+        requireSecureAgentUrl(agentUrl);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Invalid agent URL');
+        return;
+      }
+      if (vncUrl && !parseHttpUrl(vncUrl)) {
+        setError('Invalid VNC URL. Use an http:// or https:// URL.');
         return;
       }
 

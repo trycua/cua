@@ -1,0 +1,112 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createLocalAdapter } from '../src/adapters/local';
+import type { ComputerInfo } from '../src/adapters/types';
+import { SANDBOX_PRESETS } from '../src/constants/sandboxPresets';
+import {
+  buildAgentUrl,
+  buildVncUrl,
+  parseHttpUrl,
+  requireSecureAgentUrl,
+} from '../src/utils/endpointUrl';
+
+const SCRIPT_URLS = ['javascript:alert(1)', 'JaVaScRiPt:alert(1)', ' javascript:alert(1)'];
+const NON_HTTP_URLS = [
+  ...SCRIPT_URLS,
+  'data:text/html,<script>alert(1)</script>',
+  'blob:https://example.com/id',
+  'file:///etc/passwd',
+  'ftp://example.com',
+  '/relative',
+  '',
+];
+
+describe('requireSecureAgentUrl', () => {
+  it.each([
+    ['http://localhost:8080', 'http://localhost:8080'],
+    ['http://127.0.0.1:8080/', 'http://127.0.0.1:8080'],
+    ['http://[::1]:8080', 'http://[::1]:8080'],
+    ['https://agent.example.com/v1/', 'https://agent.example.com/v1'],
+  ])('accepts %s', (input, expected) => {
+    expect(requireSecureAgentUrl(input)).toBe(expected);
+  });
+
+  it.each([
+    'http://agent.example.com',
+    'http://192.168.1.20:3211',
+    'http://0.0.0.0:8080',
+    'http://localhost.example.com',
+    'http://localhost@agent.example.com',
+    'http://127.0.0.1.example.com',
+  ])('rejects plain HTTP to %s', (url) => {
+    expect(() => requireSecureAgentUrl(url)).toThrow(/must use https/);
+  });
+
+  it.each(NON_HTTP_URLS)('rejects %j', (url) => {
+    expect(() => requireSecureAgentUrl(url)).toThrow(/Invalid agent URL/);
+    expect(parseHttpUrl(url)).toBeNull();
+  });
+});
+
+describe('preset URLs', () => {
+  const preset = SANDBOX_PRESETS[0];
+
+  it.each(['localhost', 'LOCALHOST', '127.0.0.1', '[::1]'])('uses HTTP for %s', (host) => {
+    expect(buildAgentUrl(preset, host)).toBe(`http://${host}:3211`);
+  });
+
+  it.each(['192.168.1.20', 'docker.example.com'])('uses HTTPS for %s', (host) => {
+    const url = buildAgentUrl(preset, host);
+    expect(url).toBe(`https://${host}:3211`);
+    expect(requireSecureAgentUrl(url)).toBe(url);
+  });
+
+  it('builds the screen URL', () => {
+    expect(buildVncUrl(preset, 'localhost')).toBe(`http://localhost:6901${preset.vncPath}`);
+  });
+});
+
+describe('local adapter', () => {
+  const adapters = createLocalAdapter({ providerApiKeys: { anthropic: 'secret' } });
+  const computer = (agentUrl: string, vncUrl = ''): ComputerInfo => ({
+    id: 'c',
+    name: 'C',
+    agentUrl,
+    vncUrl,
+    status: 'running',
+  });
+
+  beforeEach(() => localStorage.clear());
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('hands out keys only for a secure destination', async () => {
+    await expect(
+      adapters.inference.getConfig(computer('http://remote.example.com'))
+    ).rejects.toThrow(/must use https/);
+    await expect(adapters.inference.getConfig(computer('http://localhost:8080'))).resolves.toEqual({
+      baseUrl: 'http://localhost:8080',
+      env: { ANTHROPIC_API_KEY: 'secret' },
+    });
+  });
+
+  it('does not save a computer with an unsafe URL', async () => {
+    const add = adapters.computer.addCustomComputer!;
+    await expect(
+      add.call(adapters.computer, computer('http://remote.example.com'))
+    ).rejects.toThrow(/must use https/);
+    await expect(
+      add.call(adapters.computer, computer('https://remote.example.com', 'javascript:alert(1)'))
+    ).rejects.toThrow(/Invalid VNC URL/);
+    expect(await adapters.computer.listComputers()).toEqual([]);
+  });
+
+  it('does not contact an insecure computer for a health check', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    localStorage.setItem(
+      'playground-custom-computers',
+      JSON.stringify([computer('http://remote.example.com')])
+    );
+    await expect(adapters.computer.checkHealth!('c')).resolves.toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});

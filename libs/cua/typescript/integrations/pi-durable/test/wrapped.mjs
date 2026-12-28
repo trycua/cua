@@ -10,7 +10,8 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context"
 
 export function fakeApi({ conversationId = 7, taskId = 100, callId = "call-1" } = {}) {
   const docs = new Map()
-  const key = (token, id) => `${token.definition.kind}:${id}`
+  // Session documents have no id: `snapshot(token, context)`, `tx.doc(token)`.
+  const key = (token, id) => (token.definition.scope === "session" ? token.definition.kind : `${token.definition.kind}:${id}`)
   const outputs = []
   const commits = []
   const api = {
@@ -40,6 +41,9 @@ export function fakeApi({ conversationId = 7, taskId = 100, callId = "call-1" } 
           const k = key(token, id)
           if (!staged.has(k)) staged.set(k, token.definition.initial())
           return staged.get(k)
+        },
+        async scanConversations() {
+          return { items: [{ id: conversationId }] }
         },
       }
       await change(tx)

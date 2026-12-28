@@ -105,7 +105,7 @@ export async function backend() {
           // Already gone.
         }
         for (const c of await sandboxes.checkpoints()) {
-          if (c.name.startsWith(`${name}-`)) await sandboxes.deleteCheckpoint(c.name).catch(() => {})
+          if (c.source === name) await sandboxes.deleteCheckpoint(c.name).catch(() => {})
         }
       },
     }
@@ -139,6 +139,7 @@ function makeSnapshots(spaces, sandboxes) {
   return new WorkspaceSnapshots({
     spaces,
     root: process.env.CRASH_WORK,
+    ...(BACKEND === "local" ? { guestDir: join(process.env.CRASH_LOCAL_DIR, "checkpoints") } : {}),
     ...(process.env.CRASH_STORE ? { store: new DirectoryCheckpointStore(process.env.CRASH_STORE) } : {}),
   })
 }

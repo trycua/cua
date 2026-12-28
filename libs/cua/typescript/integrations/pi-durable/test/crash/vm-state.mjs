@@ -19,8 +19,10 @@ const sandboxes = await daemonSandboxes()
 const snapshots = new SandboxSnapshots({ sandboxes })
 const name = `vmstate-${Date.now()}`
 
+const writer = { epoch: 1 }
+
 async function run(script) {
-  const result = await sh(await chosen.spaces.spacesd(name), script)
+  const result = await sh(await chosen.spaces.spacesd(name), script, writer)
   assert.equal(result.code, 0, result.stderr)
   return result.stdout.trim()
 }
@@ -33,14 +35,14 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 500))
   const pid = await run("cat /tmp/counter.pid")
   let t = performance.now()
-  const id = await snapshots.checkpoint(name, `${name}-c1`)
+  const id = await snapshots.checkpoint(name, `${name}-c1`, writer)
   const checkpointMs = performance.now() - t
   const atCheckpoint = Number(await run("cat /tmp/counter"))
   await run(`kill ${pid}; sleep 0.3; echo dead > /tmp/marker`)
   assert.equal(await run(`kill -0 ${pid} 2>/dev/null && echo alive || echo gone`), "gone")
 
   t = performance.now()
-  await snapshots.restore(name, id)
+  await snapshots.restore(name, id, writer)
   chosen.spaces.invalidate(name)
   const restoreMs = performance.now() - t
   const alive = await run(`kill -0 ${pid} 2>/dev/null && echo alive || echo gone`)

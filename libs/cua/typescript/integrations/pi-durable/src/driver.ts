@@ -29,10 +29,10 @@
  * Everything else lives in the library.
  */
 
-import { mkdirSync } from "node:fs"
 import { join } from "node:path"
 import type { DurableSpaces } from "./durable.js"
 import { type Fence, haltOf, type HaltError, isStaleEpochError, openFencedSqlite, type FencedSqlite, staleEpochOf, type StaleEpochError } from "./fence.js"
+import { privateDir } from "./private-files.js"
 
 export const EXIT_DONE = 0
 export const EXIT_PERMANENT = 78
@@ -154,7 +154,7 @@ export async function runDurableSession(options: DurableSessionOptions): Promise
   try {
     const session = readSessionEnv(options.env)
     stopBeat = startHeartbeat(session.epoch, session.heartbeatSecs, options.heartbeat)
-    mkdirSync(session.stateDir, { recursive: true })
+    privateDir(session.stateDir)
     // Opening raises the log's floor to this epoch: an older driver's next commit is refused.
     log_ = await openFencedSqlite(join(session.stateDir, "log.db"), session.epoch)
     log(`session ${session.name} attempt ${session.attempt} epoch ${session.epoch}${session.resume ? " (resume)" : ""}`)

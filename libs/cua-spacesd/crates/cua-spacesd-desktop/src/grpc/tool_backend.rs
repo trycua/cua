@@ -1220,7 +1220,7 @@ mod registry_tools_tests {
                 serde_json::json!({ "pid": 7, "window_id": 11, "x": 20.0, "y": 30.0 }),
             )
             .unwrap();
-        let received = received.lock().unwrap().clone().expect("click ran");
+        let received = (*received.lock().unwrap()).expect("click ran");
         assert_eq!(received, cua_driver_core::command::Pixels::Native);
     }
 }

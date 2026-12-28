@@ -41,6 +41,9 @@ use cua_driver_testkit::observer::{NativeObserver, ObserverBackend, TargetWindow
 use cua_driver_testkit::sentinel::{run_with_background_oracles, ForegroundSentinel};
 use cua_driver_testkit::{Driver, McpDriver, ToolResponse};
 
+#[path = "support/pixels.rs"]
+mod pixels;
+use pointer::snapshot as snapshot_elements;
 #[path = "support/pointer.rs"]
 mod pointer;
 
@@ -224,17 +227,6 @@ impl Drop for Harness {
 
 // ── window / element helpers ─────────────────────────────────────────────────
 
-fn snapshot_elements(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
-    driver.call(
-        "get_window_state",
-        serde_json::json!({
-            "pid": pid as i64,
-            "window_id": window_id,
-
-        }),
-    )
-}
-
 struct FrontWindow {
     window_id: u64,
     z_index: i64,
@@ -290,22 +282,13 @@ fn await_front_layer_zero_window(driver: &mut McpDriver, window_id: u64) -> Opti
 fn element_by_id(snapshot: &ToolResponse, identifier: &str) -> serde_json::Value {
     let index = element_index_by_id(snapshot.tree_text(), identifier)
         .unwrap_or_else(|| panic!("{identifier} element_index not found"));
-    snapshot.structured()["elements"]
-        .as_array()
-        .and_then(|elements| {
-            elements
-                .iter()
-                .find(|element| element["element_index"].as_u64() == Some(index))
-        })
-        .cloned()
-        .unwrap_or_else(|| panic!("{identifier} missing from structured elements"))
+    snapshot.element(index).clone()
 }
 
 fn element_token_by_id(snapshot: &ToolResponse, identifier: &str) -> String {
-    element_by_id(snapshot, identifier)["element_token"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{identifier} element_token not found"))
-        .to_owned()
+    let index = element_index_by_id(snapshot.tree_text(), identifier)
+        .unwrap_or_else(|| panic!("{identifier} element_index not found"));
+    snapshot.element_token(index).to_owned()
 }
 
 /// The AppKit harness's `activations=` count (`disabled_control` scenario).
@@ -319,34 +302,10 @@ fn activations(snapshot: &ToolResponse) -> u64 {
         .unwrap_or_else(|| panic!("no activations= label:\n{}", snapshot.tree_text()))
 }
 
-fn element_pixel_frame(snapshot: &ToolResponse, identifier: &str) -> (f64, f64, f64, f64) {
+fn element_pixel_frame(snapshot: &ToolResponse, identifier: &str) -> pixels::Rect {
     let index = element_index_by_id(snapshot.tree_text(), identifier)
         .unwrap_or_else(|| panic!("{identifier} element_index not found"));
-    let elements = snapshot.structured()["elements"]
-        .as_array()
-        .expect("AppKit structured elements");
-    let element = elements
-        .iter()
-        .find(|element| element["element_index"].as_u64() == Some(index))
-        .unwrap_or_else(|| panic!("{identifier} element frame not found"));
-    let window = elements
-        .iter()
-        .find(|element| element["role"].as_str() == Some("AXWindow"))
-        .expect("AppKit window frame");
-    let scale = snapshot.structured()["screenshot_width"]
-        .as_f64()
-        .unwrap_or(1.0)
-        / window["frame"]["w"].as_f64().unwrap_or(1.0).max(1.0);
-    (
-        (element["frame"]["x"].as_f64().unwrap_or(0.0)
-            - window["frame"]["x"].as_f64().unwrap_or(0.0))
-            * scale,
-        (element["frame"]["y"].as_f64().unwrap_or(0.0)
-            - window["frame"]["y"].as_f64().unwrap_or(0.0))
-            * scale,
-        element["frame"]["w"].as_f64().unwrap_or(0.0) * scale,
-        element["frame"]["h"].as_f64().unwrap_or(0.0) * scale,
-    )
+    pixels::project(snapshot, index, pixels::window_bounds(snapshot))
 }
 
 fn run_case(
@@ -3134,77 +3093,9 @@ fn harness_appkit_counter_px_background() {
         Targeting::Px,
         DriverRoute::MacosAxAction,
         |pid, wid, driver| {
-            let config = driver.call(
-                "set_config",
-                serde_json::json!({"max_image_dimension": 200}),
-            );
-            assert!(
-                !config.is_error(),
-                "small capture config: {}",
-                config.text()
-            );
-            let pre = snapshot_elements(driver, pid, wid);
-            let (x, y, width, height) = element_pixel_frame(&pre, "btn-increment");
-            let small_width = pre.structured()["screenshot_width"]
-                .as_u64()
-                .expect("small screenshot width");
-            let mut observer = driver
-                .spawn_peer_unrecorded()
-                .expect("start independent capture client on the same daemon");
-            let config = observer.call("set_config", serde_json::json!({"max_image_dimension": 0}));
-            assert!(
-                !config.is_error(),
-                "native capture config: {}",
-                config.text()
-            );
-            let other = snapshot_elements(&mut observer, pid, wid);
-            assert!(
-                other.structured()["screenshot_width"]
-                    .as_u64()
-                    .expect("native screenshot width")
-                    > small_width
-            );
-            // Snapshots belong to the session that read them, so the driver's own
-            // frame stays valid after another client reads the window. A
-            // third client that never read it holds no frame and must be refused.
-            let mut stranger = driver
-                .spawn_peer_unrecorded()
-                .expect("start a client that has not read the window");
-            for (tool, args) in [
-                (
-                    "click",
-                    serde_json::json!({"count":2, "pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "click",
-                    serde_json::json!({"button":"right", "pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "scroll",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"x":x,"y":y,"direction":"down","amount":1,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "drag",
-                    serde_json::json!({"pid":pid as i64,"window_id":wid,"from_x":x,"from_y":y,"to_x":x+1.0,"to_y":y+1.0,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
-                ),
-            ] {
-                let stale = stranger.call(tool, args);
-                assert_eq!(
-                    stale.structured()["code"],
-                    "screenshot_context_missing",
-                    "{tool} must refuse another client's screenshot transform"
-                );
-            }
-            let stale = stranger.call(
-                "click",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": wid,
-                    "x": x + width / 2.0, "y": y + height / 2.0,
-                    "delivery_mode": "background"
-                }),
-            );
-            assert_eq!(stale.structured()["code"], "screenshot_context_missing");
-
+            let _observer = pointer::check_peers(driver, pid, wid, "background", |_, s| {
+                element_pixel_frame(s, "btn-increment")
+            });
             let refreshed = snapshot_elements(driver, pid, wid);
             let (x, y, width, height) = element_pixel_frame(&refreshed, "btn-increment");
             let response = driver.call(

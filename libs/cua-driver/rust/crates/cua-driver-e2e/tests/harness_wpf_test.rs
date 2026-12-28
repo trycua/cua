@@ -58,6 +58,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST,
 };
 
+#[path = "support/pixels.rs"]
+mod pixels;
+use pixels::{pixel_frame, window_bounds};
+use pointer::snapshot;
 #[path = "support/pointer.rs"]
 mod pointer;
 
@@ -120,30 +124,11 @@ fn launch_harness_with_state_file(
 // Get a UIA snapshot's flat element list — used to assert AutomationIds
 // exist in the tree without depending on tree-walk order, and to read the
 // harness's marker/status text.
-fn snapshot(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
-    driver.call(
-        "get_window_state",
-        serde_json::json!({
-            "pid": pid as i64,
-            "window_id": window_id,
-
-        }),
-    )
-}
 
 fn element_token_by_id(snapshot: &ToolResponse, identifier: &str) -> String {
     let index = ax::element_index_by_id(snapshot.tree_text(), identifier)
         .unwrap_or_else(|| panic!("{identifier} element_index not found"));
-    snapshot.structured()["elements"]
-        .as_array()
-        .and_then(|elements| {
-            elements
-                .iter()
-                .find(|element| element["element_index"].as_u64() == Some(index))
-        })
-        .and_then(|element| element["element_token"].as_str())
-        .unwrap_or_else(|| panic!("{identifier} element_token not found"))
-        .to_owned()
+    snapshot.element_token(index).to_owned()
 }
 
 fn snapshot_lines_containing(text: &str, needles: &[&str]) -> String {
@@ -170,80 +155,9 @@ fn fixture_state_line<'a>(text: &'a str, marker: &str) -> &'a str {
         .unwrap_or_else(|| panic!("fixture state marker {marker:?} missing from snapshot"))
 }
 
-fn window_bounds(driver: &mut McpDriver, pid: u32, wid: u64) -> (f64, f64, f64, f64) {
-    let response = driver.call("list_windows", serde_json::json!({ "pid": pid as i64 }));
-    let window = response.structured()["windows"]
-        .as_array()
-        .and_then(|windows| {
-            windows
-                .iter()
-                .find(|window| window["window_id"].as_u64() == Some(wid))
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "WPF window {wid} is missing from list_windows: {}",
-                response.text()
-            )
-        });
-    let bounds = &window["bounds"];
-    (
-        bounds["x"].as_f64().expect("WPF window bounds need x"),
-        bounds["y"].as_f64().expect("WPF window bounds need y"),
-        bounds["width"]
-            .as_f64()
-            .expect("WPF window bounds need width"),
-        bounds["height"]
-            .as_f64()
-            .expect("WPF window bounds need height"),
-    )
-}
-
 fn pixel_center(state: &ToolResponse, target_id: &str, window: (f64, f64, f64, f64)) -> (f64, f64) {
     let (x, y, width, height) = pixel_frame(state, target_id, window);
     (x + width / 2.0, y + height / 2.0)
-}
-
-fn pixel_frame(
-    state: &ToolResponse,
-    target_id: &str,
-    window: (f64, f64, f64, f64),
-) -> (f64, f64, f64, f64) {
-    let target_index = ax::element_index_by_id(state.text(), target_id)
-        .unwrap_or_else(|| panic!("missing PX target {target_id:?}: {}", state.text()));
-    let elements = state.structured()["elements"]
-        .as_array()
-        .expect("PX targeting requires structured elements");
-    let target = elements
-        .iter()
-        .find(|element| element["element_index"].as_u64() == Some(target_index))
-        .and_then(|element| element["frame"].as_object())
-        .unwrap_or_else(|| panic!("element [{target_index}] has no structured frame"));
-    let target_w = target["w"].as_f64().unwrap_or(0.0);
-    let target_h = target["h"].as_f64().unwrap_or(0.0);
-    let (window_x, window_y, window_w, window_h) = window;
-    assert!(
-        target_w > 0.0 && target_h > 0.0 && window_w > 0.0 && window_h > 0.0,
-        "WPF PX target and window need positive geometry: target={target:?}, window={window:?}"
-    );
-    let screenshot_w = state.structured()["screenshot_width"]
-        .as_f64()
-        .expect("PX targeting requires screenshot_width");
-    let screenshot_h = state.structured()["screenshot_height"]
-        .as_f64()
-        .expect("PX targeting requires screenshot_height");
-    let scale_x = screenshot_w / window_w;
-    let scale_y = screenshot_h / window_h;
-    let x = (target["x"].as_f64().unwrap_or(0.0) + target_w / 2.0 - window_x) * scale_x;
-    let y = (target["y"].as_f64().unwrap_or(0.0) + target_h / 2.0 - window_y) * scale_y;
-    let width = target_w * scale_x;
-    let height = target_h * scale_y;
-    let x = x - width / 2.0;
-    let y = y - height / 2.0;
-    assert!(
-        x >= 0.0 && x + width <= screenshot_w && y >= 0.0 && y + height <= screenshot_h,
-        "WPF PX target frame ({x:.1}, {y:.1}, {width:.1}, {height:.1}) is outside the capture ({screenshot_w:.1}x{screenshot_h:.1})"
-    );
-    (x, y, width, height)
 }
 
 fn wait_for_fixture_file_text(path: &std::path::Path, id: &str, expected: &str) {
@@ -714,69 +628,10 @@ fn harness_wpf_left_click_px_background() {
             .expect("main window");
         wait_for_fixture_file_text(&state_path, "lbl-click-count", "clicks=0");
 
-        let config = driver.call(
-            "set_config",
-            serde_json::json!({"max_image_dimension": 200}),
-        );
-        assert!(
-            !config.is_error(),
-            "small capture config: {}",
-            config.text()
-        );
         let bounds = window_bounds(&mut driver, pid, wid);
-        let ready_state = snapshot(&mut driver, pid, wid);
-        let (x, y) = pixel_center(&ready_state, "border-click-target", bounds);
-        let small_width = ready_state.structured()["screenshot_width"]
-            .as_u64()
-            .expect("small screenshot width");
-        let mut observer = driver
-            .spawn_peer_unrecorded()
-            .expect("start independent capture client on the same daemon");
-        let config = observer.call("set_config", serde_json::json!({"max_image_dimension": 0}));
-        assert!(
-            !config.is_error(),
-            "native capture config: {}",
-            config.text()
-        );
-        let other = snapshot(&mut observer, pid, wid);
-        assert!(
-            other.structured()["screenshot_width"]
-                .as_u64()
-                .expect("native screenshot width")
-                > small_width
-        );
-        // Snapshots belong to the session that read them, so the driver's own
-        // frame stays valid after another client reads the window. A
-        // third client that never read it holds no frame and must be refused.
-        let mut stranger = driver
-            .spawn_peer_unrecorded()
-            .expect("start a client that has not read the window");
-        for (tool, args) in [
-            (
-                "click",
-                serde_json::json!({"count":2, "pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
-            ),
-            (
-                "click",
-                serde_json::json!({"button":"right", "pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
-            ),
-            (
-                "drag",
-                serde_json::json!({"pid":pid as i64,"window_id":wid,"from_x":x,"from_y":y,"to_x":x+1.0,"to_y":y+1.0,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
-            ),
-        ] {
-            let stale = stranger.call(tool, args);
-            assert_eq!(stale.structured()["code"], "screenshot_context_missing");
-        }
-        let stale = stranger.call(
-            "click",
-            serde_json::json!({
-                "pid": pid as i64, "window_id": wid,
-                "x": x, "y": y, "delivery_mode": "foreground"
-            }),
-        );
-        assert_eq!(stale.structured()["code"], "screenshot_context_missing");
-
+        let _observer = pointer::check_peers(&mut driver, pid, wid, "foreground", |_, s| {
+            pixel_frame(s, "border-click-target", bounds)
+        });
         let ready_state = snapshot(&mut driver, pid, wid);
         let (x, y) = pixel_center(&ready_state, "border-click-target", bounds);
         let geometry_probe = driver.call(

@@ -13,6 +13,7 @@
 
 #![cfg(target_os = "linux")]
 
+use serde_json::json;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -25,6 +26,9 @@ use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{ax, harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
 
+#[path = "support/pixels.rs"]
+mod pixels;
+use pointer::snapshot;
 #[path = "support/pointer.rs"]
 mod pointer;
 
@@ -87,13 +91,6 @@ fn wait_for_harness(driver: &mut McpDriver, expected_pid: Option<u32>) -> (u32, 
     panic!("required GTK3 harness window never appeared");
 }
 
-fn snapshot(driver: &mut McpDriver, pid: u32, window_id: u64) -> ToolResponse {
-    driver.call(
-        "get_window_state",
-        serde_json::json!({ "pid": pid as i64, "window_id": window_id }),
-    )
-}
-
 fn element_index(state: &ToolResponse, name: &str) -> u64 {
     ax::element_index_containing(state.tree_text(), name).unwrap_or_else(|| {
         panic!(
@@ -104,73 +101,21 @@ fn element_index(state: &ToolResponse, name: &str) -> u64 {
 }
 
 fn element_token(state: &ToolResponse, name: &str) -> String {
-    let index = element_index(state, name);
-    state.structured()["elements"]
-        .as_array()
-        .and_then(|elements| {
-            elements
-                .iter()
-                .find(|element| element["element_index"].as_u64() == Some(index))
-        })
-        .and_then(|element| element["element_token"].as_str())
-        .unwrap_or_else(|| panic!("{name:?} element_token not found"))
-        .to_owned()
+    state.element_token(element_index(state, name)).to_owned()
 }
 
 fn element_rect(
     driver: &mut McpDriver,
     pid: u32,
-    window_id: u64,
+    wid: u64,
     state: &ToolResponse,
     name: &str,
-) -> (f64, f64, f64, f64) {
-    let index = element_index(state, name);
-    let elements = state.structured()["elements"]
-        .as_array()
-        .expect("PX targeting requires structured GTK3 elements");
-    let target = elements
-        .iter()
-        .find(|element| element["element_index"].as_u64() == Some(index))
-        .and_then(|element| element["frame"].as_object())
-        .unwrap_or_else(|| panic!("GTK3 element [{index}] {name:?} has no frame"));
-    let windows = driver.call("list_windows", serde_json::json!({ "pid": pid as i64 }));
-    let window = windows.structured()["windows"]
-        .as_array()
-        .and_then(|windows| {
-            windows
-                .iter()
-                .find(|window| window["window_id"].as_u64() == Some(window_id))
-        })
-        .unwrap_or_else(|| panic!("GTK3 window {window_id} disappeared before PX targeting"));
-
-    let window_width = window["width"].as_f64().unwrap_or(0.0);
-    let window_height = window["height"].as_f64().unwrap_or(0.0);
-    let screenshot_width = state.structured()["screenshot_width"]
-        .as_f64()
-        .expect("PX targeting requires screenshot_width");
-    let screenshot_height = state.structured()["screenshot_height"]
-        .as_f64()
-        .expect("PX targeting requires screenshot_height");
-    assert!(
-        window_width > 0.0 && window_height > 0.0,
-        "GTK3 top-level frame has invalid geometry: {window:?}"
-    );
-    let scale_x = screenshot_width / window_width;
-    let scale_y = screenshot_height / window_height;
-    let x = (target["x"].as_f64().unwrap_or(0.0) - window["x"].as_f64().unwrap_or(0.0)) * scale_x;
-    let y = (target["y"].as_f64().unwrap_or(0.0) - window["y"].as_f64().unwrap_or(0.0)) * scale_y;
-    let width = target["w"].as_f64().unwrap_or(0.0) * scale_x;
-    let height = target["h"].as_f64().unwrap_or(0.0) * scale_y;
-    assert!(
-        width > 0.0
-            && height > 0.0
-            && x + width / 2.0 >= 0.0
-            && y + height / 2.0 >= 0.0
-            && x + width / 2.0 < screenshot_width
-            && y + height / 2.0 < screenshot_height,
-        "GTK3 PX target {name:?} is outside the capture: rect=({x},{y},{width},{height}) capture=({screenshot_width},{screenshot_height})"
-    );
-    (x, y, width, height)
+) -> pixels::Rect {
+    pixels::project(
+        state,
+        element_index(state, name),
+        pixels::window_bounds(driver, pid, wid),
+    )
 }
 
 fn wait_for_state(driver: &mut McpDriver, pid: u32, window_id: u64, expected: &str) -> String {
@@ -1021,148 +966,56 @@ fn invoke_operation(
                 ..
             }
         );
-    if resize_probe {
-        let config = driver.call(
-            "set_config",
-            serde_json::json!({"max_image_dimension": 200}),
-        );
-        assert!(
-            !config.is_error(),
-            "small capture config: {}",
-            config.text()
-        );
-    }
-    let mut pre = snapshot(driver, pid, window_id);
     let _observer = if let Operation::PxClick { target, .. } = row.operation {
         resize_probe.then(|| {
-            let small_width = pre.structured()["screenshot_width"]
-                .as_u64()
-                .expect("small screenshot width");
-            let (x, y, width, height) = element_rect(driver, pid, window_id, &pre, target);
-            let mut observer = driver
-                .spawn_peer_unrecorded()
-                .expect("start independent capture client on the same daemon");
-            let config = observer.call("set_config", serde_json::json!({"max_image_dimension": 0}));
-            assert!(
-                !config.is_error(),
-                "native capture config: {}",
-                config.text()
-            );
-            let other = snapshot(&mut observer, pid, window_id);
-            assert!(
-                other.structured()["screenshot_width"]
-                    .as_u64()
-                    .expect("native screenshot width")
-                    > small_width
-            );
-            // Snapshots belong to the session that read them, so the driver's own
-            // frame stays valid after another client reads the window. A
-            // third client that never read it holds no frame and must be refused.
-            let mut stranger = driver
-                .spawn_peer_unrecorded()
-                .expect("start a client that has not read the window");
-            for (tool, args) in [
-                (
-                    "click",
-                    serde_json::json!({"count":2, "pid":pid as i64,"window_id":window_id,"x":x,"y":y,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "click",
-                    serde_json::json!({"button":"right", "pid":pid as i64,"window_id":window_id,"x":x,"y":y,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "scroll",
-                    serde_json::json!({"pid":pid as i64,"window_id":window_id,"x":x,"y":y,"direction":"down","amount":1,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "drag",
-                    serde_json::json!({"pid":pid as i64,"window_id":window_id,"from_x":x,"from_y":y,"to_x":x+1.0,"to_y":y+1.0,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
-                ),
-            ] {
-                let stale = stranger.call(tool, args);
-                assert_eq!(
-                    stale.structured()["code"],
-                    "screenshot_context_missing",
-                    "{tool} must refuse another client's screenshot transform"
-                );
-            }
-            let stale = stranger.call(
-                "click",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": window_id,
-                    "x": x + width / 2.0, "y": y + height / 2.0,
-                    "delivery_mode": mode
-                }),
-            );
-            assert_eq!(stale.structured()["code"], "screenshot_context_missing");
-            pre = snapshot(driver, pid, window_id);
-            observer
+            pointer::check_peers(driver, pid, window_id, mode, |d, s| {
+                element_rect(d, pid, window_id, s, target)
+            })
         })
     } else {
         None
     };
+    let pre = snapshot(driver, pid, window_id);
     assert!(
         !ax::looks_empty(pre.tree_text()),
         "required GTK3 AT-SPI tree is empty"
     );
 
-    // An AX text set_value row also checks the structured `value` read-back.
-    // Slider rows keep their numeric Value formatting ("64.0") and are
-    // checked through the harness label only.
-    let mut value_check: Option<(&str, &str)> = None;
-    let (response, expected) = match row.operation {
-        Operation::AxClick { target, expected } => {
-            let index = element_index(&pre, target);
-            (
-                driver.call(
-                    "click",
-                    serde_json::json!({
-                        "pid": pid as i64, "window_id": window_id,
-                        "element_token": pre.element_token(index),
-                        "delivery_mode": mode
-                    }),
-                ),
-                expected,
-            )
+    // Keep the addressing and fixture checks common to all catalog rows.
+    let token = |name: &str| pre.element_token(element_index(&pre, name));
+    let mut rect = |target: &str| {
+        // A native Wayland refusal needs no compositor-attested screenshot.
+        // An occluded X11 drag still has to address the actual covered slider.
+        if refusal == Some(RefusalCode::BackgroundUnavailable) {
+            (0., 0., 1., 1.)
+        } else {
+            element_rect(driver, pid, window_id, &pre, target)
+        }
+    };
+    let mut args = json!({"pid":pid,"window_id":window_id,"delivery_mode":mode});
+    let (tool, expected) = match row.operation {
+        Operation::AxClick { target, expected } | Operation::Popover { target, expected } => {
+            args["element_token"] = json!(token(target));
+            ("click", expected)
         }
         Operation::AxTypeText {
             target,
             text,
             expected,
         } => {
-            let index = element_index(&pre, target);
-            (
-                driver.call(
-                    "type_text",
-                    serde_json::json!({
-                        "pid": pid as i64, "window_id": window_id,
-                        "element_token": pre.element_token(index),
-                        "text": text, "delivery_mode": mode
-                    }),
-                ),
-                expected,
-            )
+            args["element_token"] = json!(token(target));
+            args["text"] = json!(text);
+            ("type_text", expected)
         }
         Operation::AxSetValue {
             target,
             value,
             expected,
         } => {
-            let index = element_index(&pre, target);
-            if row.action == "set_value" {
-                value_check = Some((target, value));
-            }
-            (
-                driver.call(
-                    "set_value",
-                    serde_json::json!({
-                        "pid": pid as i64, "window_id": window_id,
-                        "element_token": pre.element_token(index),
-                        "value": value
-                    }),
-                ),
-                expected,
-            )
+            args.as_object_mut().unwrap().remove("delivery_mode");
+            args["element_token"] = json!(token(target));
+            args["value"] = json!(value);
+            ("set_value", expected)
         }
         Operation::PxClick {
             target,
@@ -1170,214 +1023,102 @@ fn invoke_operation(
             count,
             expected,
         } => {
-            // A native Wayland refusal is expected when compositor-attested
-            // capture geometry is unavailable. Use harmless coordinates so
-            // the driver can return its typed refusal without requiring a
-            // screenshot oracle that the compositor cannot prove.
-            let (x, y, width, height) = if expect_refusal {
-                (0.0, 0.0, 1.0, 1.0)
-            } else {
-                element_rect(driver, pid, window_id, &pre, target)
-            };
-            let args = serde_json::json!({
-                "pid": pid as i64, "window_id": window_id,
-                "x": x + width / 2.0, "y": y + height / 2.0,
-                "button": button, "count": count, "delivery_mode": mode
-            });
-            (driver.call("click", args), expected)
+            let (x, y, w, h) = rect(target);
+            args["x"] = json!(x + w / 2.);
+            args["y"] = json!(y + h / 2.);
+            args["button"] = json!(button);
+            args["count"] = json!(count);
+            ("click", expected)
         }
         Operation::PxTypeText {
             target,
             text,
             expected,
         } => {
-            let (x, y, width, height) = if expect_refusal {
-                (0.0, 0.0, 1.0, 1.0)
-            } else {
-                element_rect(driver, pid, window_id, &pre, target)
-            };
-            (
-                driver.call(
-                    "type_text",
-                    serde_json::json!({
-                        "pid": pid as i64, "window_id": window_id,
-                        "x": x + width / 2.0, "y": y + height / 2.0,
-                        "text": text, "delivery_mode": mode
-                    }),
-                ),
-                expected,
-            )
+            let (x, y, w, h) = rect(target);
+            args["x"] = json!(x + w / 2.);
+            args["y"] = json!(y + h / 2.);
+            args["text"] = json!(text);
+            ("type_text", expected)
         }
-        Operation::PressKey { key, expected } => (
-            driver.call(
-                "press_key",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": window_id,
-                    "key": key, "delivery_mode": mode
-                }),
-            ),
-            expected,
-        ),
-        Operation::Hotkey { expected } => (
-            driver.call(
-                "press_key",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": window_id,
-                    "key": "k", "modifiers": ["ctrl", "shift"], "delivery_mode": mode
-                }),
-            ),
-            expected,
-        ),
+        Operation::PressKey { key, expected } => {
+            args["key"] = json!(key);
+            ("press_key", expected)
+        }
+        Operation::Hotkey { expected } => {
+            args["key"] = json!("k");
+            args["modifiers"] = json!(["ctrl", "shift"]);
+            ("press_key", expected)
+        }
         Operation::Scroll {
             target,
             pixel,
             state_key,
         } => {
-            let mut args = serde_json::json!({
-                "pid": pid as i64, "window_id": window_id,
-                "direction": "down", "amount": 6, "delivery_mode": mode
-            });
             if pixel {
-                let (x, y, width, height) = if expect_refusal {
-                    (0.0, 0.0, 1.0, 1.0)
-                } else {
-                    element_rect(driver, pid, window_id, &pre, target)
-                };
-                args["x"] = serde_json::json!(x + width / 2.0);
-                args["y"] = serde_json::json!(y + height / 2.0);
+                let (x, y, w, h) = rect(target);
+                args["x"] = json!(x + w / 2.);
+                args["y"] = json!(y + h / 2.);
             } else {
-                args["element_token"] =
-                    serde_json::json!(pre.element_token(element_index(&pre, target)));
+                args["element_token"] = json!(token(target));
             }
-            let response = driver.call("scroll", args);
-            if let Some(code) = refusal {
-                assert_refusal_without_mutation(
-                    &response,
-                    code,
-                    pre.tree_text(),
-                    pid,
-                    window_id,
-                    driver,
-                );
-                return true;
-            }
-            assert!(
-                !response.is_error(),
-                "GTK3 scroll failed: {}",
-                response.text()
-            );
-            if !pixel
-                && mode == "foreground"
-                && platform_linux::wayland::is_wayland()
-                && platform_linux::wayland::hyprland::is_session()
-            {
-                assert_eq!(
-                    response.action_route(),
-                    Some("accessibility"),
-                    "GTK3 AX scroll must use its semantic action: {}",
-                    response.raw
-                );
-            }
-            wait_for_positive_state(driver, pid, window_id, state_key);
-            return false;
+            args["direction"] = json!("down");
+            args["amount"] = json!(6);
+            ("scroll", state_key)
         }
         Operation::Drag { target, state_key } => {
-            let (x, y, width, height) = if refusal == Some(RefusalCode::BackgroundUnavailable) {
-                (0.0, 0.0, 1.0, 1.0)
-            } else {
-                element_rect(driver, pid, window_id, &pre, target)
-            };
-            let response = driver.call(
-                "drag",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": window_id,
-                    "from_x": x + width * 0.05, "from_y": y + height / 2.0,
-                    "to_x": x + width * 0.90, "to_y": y + height / 2.0,
-                    "duration_ms": 500, "steps": 30, "delivery_mode": mode
-                }),
-            );
-            if let Some(code) = refusal {
-                assert_refusal_without_mutation(
-                    &response,
-                    code,
-                    pre.tree_text(),
-                    pid,
-                    window_id,
-                    driver,
-                );
-                return true;
-            }
-            assert!(
-                !response.is_error(),
-                "GTK3 drag failed: {}; raw={}",
-                response.text(),
-                response.raw
-            );
-            wait_for_positive_state(driver, pid, window_id, state_key);
-            return false;
-        }
-        Operation::Popover { target, expected } => {
-            let index = element_index(&pre, target);
-            let response = driver.call(
-                "click",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": window_id,
-                    "element_token": pre.element_token(index),
-                    "delivery_mode": mode
-                }),
-            );
-            assert!(
-                !response.is_error(),
-                "GTK3 popover click failed: {}",
-                response.text()
-            );
-            if mode == "foreground"
-                && platform_linux::wayland::is_wayland()
-                && platform_linux::wayland::hyprland::is_session()
-            {
-                assert_eq!(
-                    response.action_route(),
-                    Some("accessibility"),
-                    "GTK3 popover must use its semantic action: {}",
-                    response.raw
-                );
-            }
-            wait_for_state(driver, pid, window_id, expected);
-            assert_popover_marker(driver, pid, window_id);
-            return false;
+            let (x, y, w, h) = rect(target);
+            args["from_x"] = json!(x + w * 0.05);
+            args["from_y"] = json!(y + h / 2.);
+            args["to_x"] = json!(x + w * 0.90);
+            args["to_y"] = json!(y + h / 2.);
+            args["duration_ms"] = json!(500);
+            args["steps"] = json!(30);
+            ("drag", state_key)
         }
     };
-
+    let response = driver.call(tool, args);
     if let Some(code) = refusal {
         assert_refusal_without_mutation(&response, code, pre.tree_text(), pid, window_id, driver);
         return true;
     }
-
     assert!(
         !response.is_error(),
-        "GTK3 {} {:?}/{:?} failed: {}",
-        row.action,
-        row.targeting,
-        row.delivery,
-        response.text()
+        "GTK3 {row:?} failed: {}",
+        response.raw
     );
-    wait_for_state(driver, pid, window_id, expected);
-    if let Some((target, value)) = value_check {
-        // A named entry reports its typed text as `value`, separately from
-        // its label, as macOS and Windows do.
-        let post = snapshot(driver, pid, window_id);
-        let index = element_index(&post, target);
-        let element = post.structured()["elements"]
-            .as_array()
-            .and_then(|elements| {
-                elements
-                    .iter()
-                    .find(|element| element["element_index"].as_u64() == Some(index))
-            })
-            .cloned()
-            .unwrap_or_else(|| panic!("{target:?} missing from structured elements"));
-        assert_eq!(element["label"].as_str(), Some(target), "label: {element}");
-        assert_eq!(element["value"].as_str(), Some(value), "value: {element}");
+    if matches!(
+        row.operation,
+        Operation::Scroll { pixel: false, .. } | Operation::Popover { .. }
+    ) && row.delivery == Delivery::Foreground
+        && platform_linux::wayland::is_wayland()
+        && platform_linux::wayland::hyprland::is_session()
+    {
+        assert_eq!(
+            response.action_route(),
+            Some("accessibility"),
+            "GTK3 {tool} must use its semantic action: {}",
+            response.raw
+        );
+    }
+    match row.operation {
+        Operation::Scroll { .. } | Operation::Drag { .. } => {
+            wait_for_positive_state(driver, pid, window_id, expected);
+        }
+        _ => {
+            wait_for_state(driver, pid, window_id, expected);
+        }
+    }
+    match row.operation {
+        Operation::Popover { .. } => assert_popover_marker(driver, pid, window_id),
+        Operation::AxSetValue { target, value, .. } if row.action == "set_value" => {
+            // Editable text has a distinct structured value alongside its label.
+            let post = snapshot(driver, pid, window_id);
+            let element = post.element(element_index(&post, target));
+            assert_eq!(element["label"].as_str(), Some(target), "label: {element}");
+            assert_eq!(element["value"].as_str(), Some(value), "value: {element}");
+        }
+        _ => {}
     }
     false
 }
@@ -1635,476 +1376,141 @@ fn harness_gtk3_ax_tree() {
     );
 }
 
-macro_rules! catalog_test {
-    ($name:ident, $row:expr) => {
-        #[test]
-        #[ignore]
-        fn $name() {
-            run_catalog_row($row);
-        }
+// Keep the same operation and expected state for both delivery modes.
+// Each route remains a separate, selectable harness test.
+macro_rules! catalog_tests {
+    ($action:literal, $targeting:ident, $operation:expr;
+        $($name:ident: $delivery:ident => $route:ident),+ $(,)?) => {
+        $(
+            #[test]
+            #[ignore]
+            fn $name() {
+                run_catalog_row(CatalogRow {
+                    action: $action,
+                    targeting: Targeting::$targeting,
+                    delivery: Delivery::$delivery,
+                    route: DriverRoute::$route,
+                    operation: $operation,
+                });
+            }
+        )+
     };
 }
 
-catalog_test!(
-    harness_gtk3_left_click_ax_background,
-    CatalogRow {
-        action: "left_click",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxAtSpiAction,
-        operation: Operation::AxClick {
-            target: "btn-increment",
-            expected: "counter=1"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_left_click_ax_foreground,
-    CatalogRow {
-        action: "left_click",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxAtSpiAction,
-        operation: Operation::AxClick {
-            target: "btn-increment",
-            expected: "counter=1"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_left_click_px_background,
-    CatalogRow {
-        action: "left_click",
-        targeting: Targeting::Px,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxAtSpiAction,
-        operation: Operation::PxClick {
-            target: "btn-clicktarget",
-            button: "left",
-            count: 1,
-            expected: "last_action=click  clicks=1"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_left_click_px_foreground,
-    CatalogRow {
-        action: "left_click",
-        targeting: Targeting::Px,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxXTest,
-        operation: Operation::PxClick {
-            target: "btn-clicktarget",
-            button: "left",
-            count: 1,
-            expected: "last_action=click  clicks=1"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_right_click_px_background,
-    CatalogRow {
-        action: "right_click",
-        targeting: Targeting::Px,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxXSendEvent,
-        operation: Operation::PxClick {
-            target: "btn-clicktarget",
-            button: "right",
-            count: 1,
-            expected: "last_action=right_click  clicks=0"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_right_click_px_foreground,
-    CatalogRow {
-        action: "right_click",
-        targeting: Targeting::Px,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxXTest,
-        operation: Operation::PxClick {
-            target: "btn-clicktarget",
-            button: "right",
-            count: 1,
-            expected: "last_action=right_click  clicks=0"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_double_click_px_background,
-    CatalogRow {
-        action: "double_click",
-        targeting: Targeting::Px,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxXSendEvent,
-        operation: Operation::PxClick {
-            target: "btn-clicktarget",
-            button: "left",
-            count: 2,
-            expected: "last_action=double_click  clicks=2"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_double_click_px_foreground,
-    CatalogRow {
-        action: "double_click",
-        targeting: Targeting::Px,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxXTest,
-        operation: Operation::PxClick {
-            target: "btn-clicktarget",
-            button: "left",
-            count: 2,
-            expected: "last_action=double_click  clicks=2"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_type_text_ax_background,
-    CatalogRow {
-        action: "type_text",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxAtSpiValue,
-        operation: Operation::AxTypeText {
-            target: "txt-input",
-            text: "ax-typed",
-            expected: "mirror=ax-typed"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_type_text_ax_foreground,
-    CatalogRow {
-        action: "type_text",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxAtSpiValue,
-        operation: Operation::AxTypeText {
-            target: "txt-input",
-            // GTK3 reads InsertText's length as bytes: send any shorter unit
-            // and this arrives cut short, which ASCII alone can't show.
-            text: "ax-ñ🙂-typed",
-            expected: "mirror=ax-ñ🙂-typed"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_type_text_px_background,
-    CatalogRow {
-        action: "type_text",
-        targeting: Targeting::Px,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxXSendEvent,
-        operation: Operation::PxTypeText {
-            target: "txt-input",
-            text: "px-typed",
-            expected: "mirror=px-typed"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_type_text_px_foreground,
-    CatalogRow {
-        action: "type_text",
-        targeting: Targeting::Px,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxXTest,
-        operation: Operation::PxTypeText {
-            target: "txt-input",
-            text: "px-typed",
-            expected: "mirror=px-typed"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_set_value_ax_background,
-    CatalogRow {
-        action: "set_value",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxAtSpiValue,
-        operation: Operation::AxSetValue {
-            target: "txt-input",
-            value: "set-value",
-            expected: "mirror=set-value"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_set_value_ax_foreground,
-    CatalogRow {
-        action: "set_value",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxAtSpiValue,
-        operation: Operation::AxSetValue {
-            target: "txt-input",
-            value: "set-value",
-            expected: "mirror=set-value"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_check_ax_background,
-    CatalogRow {
-        action: "checkbox_toggle",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxAtSpiAction,
-        operation: Operation::AxClick {
-            target: "chk-agree",
-            expected: "agreed=True"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_check_ax_foreground,
-    CatalogRow {
-        action: "checkbox_toggle",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxAtSpiAction,
-        operation: Operation::AxClick {
-            target: "chk-agree",
-            expected: "agreed=True"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_slider_set_value_ax_background,
-    CatalogRow {
-        action: "slider_set_value",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxAtSpiValue,
-        operation: Operation::AxSetValue {
-            target: "sld-value",
-            value: "64",
-            expected: "slider_value=64"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_slider_set_value_ax_foreground,
-    CatalogRow {
-        action: "slider_set_value",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxAtSpiValue,
-        operation: Operation::AxSetValue {
-            target: "sld-value",
-            value: "64",
-            expected: "slider_value=64"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_press_key_px_background,
-    CatalogRow {
-        action: "press_key",
-        targeting: Targeting::Px,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxXSendEvent,
-        operation: Operation::PressKey {
-            key: "f5",
-            expected: "last_key=f5  key_presses=1"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_press_key_px_foreground,
-    CatalogRow {
-        action: "press_key",
-        targeting: Targeting::Px,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxXTest,
-        operation: Operation::PressKey {
-            key: "f5",
-            expected: "last_key=f5  key_presses=1"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_hotkey_px_background,
-    CatalogRow {
-        action: "hotkey",
-        targeting: Targeting::Px,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxXSendEvent,
-        operation: Operation::Hotkey {
-            expected: "last_hotkey=ctrl+shift+k  hotkeys=1"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_hotkey_px_foreground,
-    CatalogRow {
-        action: "hotkey",
-        targeting: Targeting::Px,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxXTest,
-        operation: Operation::Hotkey {
-            expected: "last_hotkey=ctrl+shift+k  hotkeys=1"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_scroll_ax_background,
-    CatalogRow {
-        action: "scroll",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxAtSpiAction,
-        operation: Operation::Scroll {
-            target: "scroll-tall-vertical",
-            pixel: false,
-            state_key: "scroll_offset="
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_scroll_ax_foreground,
-    CatalogRow {
-        action: "scroll",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxAtSpiAction,
-        operation: Operation::Scroll {
-            target: "scroll-tall-vertical",
-            pixel: false,
-            state_key: "scroll_offset="
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_scroll_px_background,
-    CatalogRow {
-        action: "scroll",
-        targeting: Targeting::Px,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxXSendEvent,
-        operation: Operation::Scroll {
-            target: "scroll-tall-viewport",
-            pixel: true,
-            state_key: "scroll_offset="
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_scroll_px_foreground,
-    CatalogRow {
-        action: "scroll",
-        targeting: Targeting::Px,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxXTest,
-        operation: Operation::Scroll {
-            target: "scroll-tall-viewport",
-            pixel: true,
-            state_key: "scroll_offset="
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_drag_px_background,
-    CatalogRow {
-        action: "drag",
-        targeting: Targeting::Px,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxXSendEvent,
-        operation: Operation::Drag {
-            target: "sld-value",
-            state_key: "slider_value="
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_drag_px_foreground,
-    CatalogRow {
-        action: "drag",
-        targeting: Targeting::Px,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxXTest,
-        operation: Operation::Drag {
-            target: "sld-value",
-            state_key: "slider_value="
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_child_window_ax_background,
-    CatalogRow {
-        action: "child_window",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Background,
-        route: DriverRoute::LinuxAtSpiAction,
-        operation: Operation::Popover {
-            target: "btn-open-popover",
-            expected: "popover_open=True"
-        },
-    }
-);
-catalog_test!(
-    harness_gtk3_child_window_ax_foreground,
-    CatalogRow {
-        action: "child_window",
-        targeting: Targeting::Ax,
-        delivery: Delivery::Foreground,
-        route: DriverRoute::LinuxAtSpiAction,
-        operation: Operation::Popover {
-            target: "btn-open-popover",
-            expected: "popover_open=True"
-        },
-    }
-);
+catalog_tests! {
+    "left_click", Ax, Operation::AxClick { target: "btn-increment", expected: "counter=1" };
+    harness_gtk3_left_click_ax_background: Background => LinuxAtSpiAction,
+    harness_gtk3_left_click_ax_foreground: Foreground => LinuxAtSpiAction
+}
+catalog_tests! {
+    "left_click", Px, Operation::PxClick { target: "btn-clicktarget", button: "left", count: 1, expected: "last_action=click  clicks=1" };
+    harness_gtk3_left_click_px_background: Background => LinuxAtSpiAction,
+    harness_gtk3_left_click_px_foreground: Foreground => LinuxXTest
+}
+catalog_tests! {
+    "right_click", Px, Operation::PxClick { target: "btn-clicktarget", button: "right", count: 1, expected: "last_action=right_click  clicks=0" };
+    harness_gtk3_right_click_px_background: Background => LinuxXSendEvent,
+    harness_gtk3_right_click_px_foreground: Foreground => LinuxXTest
+}
+catalog_tests! {
+    "double_click", Px, Operation::PxClick { target: "btn-clicktarget", button: "left", count: 2, expected: "last_action=double_click  clicks=2" };
+    harness_gtk3_double_click_px_background: Background => LinuxXSendEvent,
+    harness_gtk3_double_click_px_foreground: Foreground => LinuxXTest
+}
+catalog_tests! {
+    "type_text", Ax, Operation::AxTypeText { target: "txt-input", text: "ax-typed", expected: "mirror=ax-typed" };
+    harness_gtk3_type_text_ax_background: Background => LinuxAtSpiValue
+}
+// InsertText takes a byte length. A shorter unit would truncate this value.
+catalog_tests! {
+    "type_text", Ax, Operation::AxTypeText { target: "txt-input", text: "ax-ñ🙂-typed", expected: "mirror=ax-ñ🙂-typed" };
+    harness_gtk3_type_text_ax_foreground: Foreground => LinuxAtSpiValue
+}
+catalog_tests! {
+    "type_text", Px, Operation::PxTypeText { target: "txt-input", text: "px-typed", expected: "mirror=px-typed" };
+    harness_gtk3_type_text_px_background: Background => LinuxXSendEvent,
+    harness_gtk3_type_text_px_foreground: Foreground => LinuxXTest
+}
+catalog_tests! {
+    "set_value", Ax, Operation::AxSetValue { target: "txt-input", value: "set-value", expected: "mirror=set-value" };
+    harness_gtk3_set_value_ax_background: Background => LinuxAtSpiValue,
+    harness_gtk3_set_value_ax_foreground: Foreground => LinuxAtSpiValue
+}
+catalog_tests! {
+    "checkbox_toggle", Ax, Operation::AxClick { target: "chk-agree", expected: "agreed=True" };
+    harness_gtk3_check_ax_background: Background => LinuxAtSpiAction,
+    harness_gtk3_check_ax_foreground: Foreground => LinuxAtSpiAction
+}
+catalog_tests! {
+    "slider_set_value", Ax, Operation::AxSetValue { target: "sld-value", value: "64", expected: "slider_value=64" };
+    harness_gtk3_slider_set_value_ax_background: Background => LinuxAtSpiValue,
+    harness_gtk3_slider_set_value_ax_foreground: Foreground => LinuxAtSpiValue
+}
+catalog_tests! {
+    "press_key", Px, Operation::PressKey { key: "f5", expected: "last_key=f5  key_presses=1" };
+    harness_gtk3_press_key_px_background: Background => LinuxXSendEvent,
+    harness_gtk3_press_key_px_foreground: Foreground => LinuxXTest
+}
+catalog_tests! {
+    "hotkey", Px, Operation::Hotkey { expected: "last_hotkey=ctrl+shift+k  hotkeys=1" };
+    harness_gtk3_hotkey_px_background: Background => LinuxXSendEvent,
+    harness_gtk3_hotkey_px_foreground: Foreground => LinuxXTest
+}
+catalog_tests! {
+    "scroll", Ax, Operation::Scroll { target: "scroll-tall-vertical", pixel: false, state_key: "scroll_offset=" };
+    harness_gtk3_scroll_ax_background: Background => LinuxAtSpiAction,
+    harness_gtk3_scroll_ax_foreground: Foreground => LinuxAtSpiAction
+}
+catalog_tests! {
+    "scroll", Px, Operation::Scroll { target: "scroll-tall-viewport", pixel: true, state_key: "scroll_offset=" };
+    harness_gtk3_scroll_px_background: Background => LinuxXSendEvent,
+    harness_gtk3_scroll_px_foreground: Foreground => LinuxXTest
+}
+catalog_tests! {
+    "drag", Px, Operation::Drag { target: "sld-value", state_key: "slider_value=" };
+    harness_gtk3_drag_px_background: Background => LinuxXSendEvent,
+    harness_gtk3_drag_px_foreground: Foreground => LinuxXTest
+}
+catalog_tests! {
+    "child_window", Ax, Operation::Popover { target: "btn-open-popover", expected: "popover_open=True" };
+    harness_gtk3_child_window_ax_background: Background => LinuxAtSpiAction,
+    harness_gtk3_child_window_ax_foreground: Foreground => LinuxAtSpiAction
+}
 
 #[test]
 #[ignore]
 fn harness_gtk3_drag_path_px_foreground() {
-    run_case(
-        native_foreground_case(
-            "gtk3",
-            "drag_path",
-            Targeting::Px,
-            if DisplayServer::current() == DisplayServer::Wayland {
-                wayland_input_route()
-            } else {
-                DriverRoute::LinuxXTest
-            },
-        ),
-        |pid, wid, driver| {
-            pointer::stroke(driver, pid, wid, |d, s| {
-                element_rect(d, pid, wid, s, "sld-value")
-            });
-            Observation::delivered_with_fixture_state(Vec::new())
-        },
-    );
+    run_pointer_case("drag_path", |pid, wid, driver| {
+        pointer::stroke(driver, pid, wid, |d, s| {
+            element_rect(d, pid, wid, s, "sld-value")
+        });
+    });
 }
 
 #[test]
 #[ignore]
 fn harness_gtk3_region_click_px_foreground() {
+    run_pointer_case("region_click", |pid, wid, driver| {
+        pointer::crop_click(
+            driver,
+            pid,
+            wid,
+            |d, s| element_rect(d, pid, wid, s, "btn-increment"),
+            "counter=1",
+        );
+    });
+}
+
+fn run_pointer_case(action: &str, run: impl FnOnce(u32, u64, &mut McpDriver)) {
+    let route = if DisplayServer::current() == DisplayServer::Wayland {
+        wayland_input_route()
+    } else {
+        DriverRoute::LinuxXTest
+    };
     run_case(
-        native_foreground_case(
-            "gtk3",
-            "region_click",
-            Targeting::Px,
-            if DisplayServer::current() == DisplayServer::Wayland {
-                wayland_input_route()
-            } else {
-                DriverRoute::LinuxXTest
-            },
-        ),
+        native_foreground_case("gtk3", action, Targeting::Px, route),
         |pid, wid, driver| {
-            pointer::crop_click(
-                driver,
-                pid,
-                wid,
-                |d, s| element_rect(d, pid, wid, s, "btn-increment"),
-                "counter=1",
-            );
+            run(pid, wid, driver);
             Observation::delivered_with_fixture_state(Vec::new())
         },
     );

@@ -400,7 +400,7 @@ if [[ "${SUITE}" == shared || "${SUITE}" == all ]]; then
   run_test protected-permission-prompt-socket "${test_runner[@]}" test -p cua-driver \
     --test permission_prompt_authorization_test -- --test-threads=1
   run_test protected-host-self-launch "${test_runner[@]}" test -p platform-macos \
-    --lib launch_app::tests -- --test-threads=1
+    --lib os::launch::tests -- --test-threads=1
   run_test sdk-runtime-contract "${test_runner[@]}" test -p cua-driver-sdk --lib -- --test-threads=1
   run_test sdk-runtime-configuration "${test_runner[@]}" test -p cua-driver-sdk \
     --test runtime_configuration -- --test-threads=1

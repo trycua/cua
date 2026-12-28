@@ -233,6 +233,15 @@ pub fn wait(driver: &mut McpDriver, pid: u32, window_id: u64, done: impl Fn(&str
     }
 }
 
+pub fn slider_number(tree: &str, key: &str) -> Option<u32> {
+    tree.split_once(key)?
+        .1
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
 pub fn stroke(
     driver: &mut McpDriver,
     pid: u32,
@@ -251,14 +260,7 @@ pub fn stroke(
     );
     assert!(!result.is_error(), "drag(path): {}", result.text());
     wait(driver, pid, window_id, |tree| {
-        let number = |key: &str| {
-            tree.split_once(key)?
-                .1
-                .split(|c: char| !c.is_ascii_digit())
-                .next()?
-                .parse::<u32>()
-                .ok()
-        };
+        let number = |key| slider_number(tree, key);
         number("peak=").is_some_and(|v| v >= 70)
             && number("slider_value=").is_some_and(|v| (20..=55).contains(&v))
             && number("starts=") == Some(1)

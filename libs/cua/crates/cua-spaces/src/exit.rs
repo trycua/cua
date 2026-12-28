@@ -238,8 +238,8 @@ pub(crate) fn this_machine_saved(
     })
 }
 
-/// Dials through the SOCKS5 proxy at `url`, rules first (checked by the
-/// addresses the name resolves to here; the proxy resolves it again).
+/// Dials through the SOCKS5 proxy at `url`, rules first. The proxy is given
+/// the checked addresses, never the name, so it has nothing to resolve.
 pub fn socks5(policy: impl Into<LiveExitPolicy>, url: String) -> Result<Dialer> {
     let policy = policy.into();
     let target = cua_vmm::network::socks5_target(&url).map_err(|e| Error::invalid(e.0))?;
@@ -247,14 +247,12 @@ pub fn socks5(policy: impl Into<LiveExitPolicy>, url: String) -> Result<Dialer> 
     Ok(Arc::new(move |host: String, port: u16| {
         let (policy, target) = (policy.clone(), target.clone());
         Box::pin(async move {
-            policy.admit(&host, port).await?;
-            let mut s = tokio::net::TcpStream::connect((target.host.as_str(), target.port)).await?;
-            socks5_connect(
-                &mut s,
-                &host,
-                port,
+            let addrs = policy.admit(&host, port).await?;
+            let s = socks5_dial(
+                &addrs,
                 target.user.as_deref(),
                 target.pass.as_deref(),
+                || tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
             )
             .await?;
             Ok(boxed(s))
@@ -263,8 +261,9 @@ pub fn socks5(policy: impl Into<LiveExitPolicy>, url: String) -> Result<Dialer> 
 }
 
 /// Dials through the exit of Space `exit` (its `StartExit` listener,
-/// reached over its tunnel), rules first. The exit Space's own rules apply
-/// there too: its host enforces them on what it dials.
+/// reached over its tunnel), rules first. The exit is given the checked
+/// addresses, never the name. The exit Space's own rules apply there too:
+/// its host enforces them on what it dials.
 pub fn through_space(
     spaces: crate::Spaces,
     exit: String,
@@ -276,7 +275,7 @@ pub fn through_space(
         let (spaces, exit, policy, port) =
             (spaces.clone(), exit.clone(), policy.clone(), port.clone());
         Box::pin(async move {
-            policy.admit(&host, dport).await?;
+            let addrs = policy.admit(&host, dport).await?;
             let io = |e: Error| std::io::Error::other(e.to_string());
             let space = spaces.space(&exit).await.map_err(io)?;
             for attempt in 0..2 {
@@ -291,13 +290,9 @@ pub fn through_space(
                         }
                     }
                 };
-                let mut s = match space.open_loopback(p).await {
-                    Ok(s) => s,
-                    Err(_) if attempt == 0 => continue,
-                    Err(e) => return Err(io(e)),
-                };
-                match socks5_connect(&mut s, &host, dport, None, None).await {
-                    Ok(()) => return Ok(s),
+                let open = || async { space.open_loopback(p).await.map_err(io) };
+                match socks5_dial(&addrs, None, None, open).await {
+                    Ok(s) => return Ok(s),
                     // The exit's daemon restarted (a new listener): ask
                     // again once.
                     Err(_) if attempt == 0 => continue,
@@ -309,16 +304,43 @@ pub fn through_space(
     })
 }
 
-/// A SOCKS5 `CONNECT` to `host:port` over `s` (no authentication, or
-/// username and password).
-pub async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
+/// The first of the checked `addrs` the SOCKS5 server behind `open` connects
+/// to, each asked on a connection of its own. A server that can't be reached
+/// or refuses the login is not asked again for the other addresses.
+async fn socks5_dial<S, F, Fut>(
+    addrs: &[SocketAddr],
+    user: Option<&str>,
+    pass: Option<&str>,
+    open: F,
+) -> std::io::Result<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Fn() -> Fut,
+    Fut: Future<Output = std::io::Result<S>>,
+{
+    let mut last = std::io::Error::other("socks5: no address to connect to");
+    for addr in addrs {
+        let mut s = open().await?;
+        socks5_login(&mut s, user, pass).await?;
+        match socks5_request(&mut s, *addr).await {
+            Ok(()) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+fn socks5_error(why: &str) -> std::io::Error {
+    std::io::Error::other(format!("socks5: {why}"))
+}
+
+/// The SOCKS5 greeting over `s`: no authentication, or username and password.
+async fn socks5_login<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
-    host: &str,
-    port: u16,
     user: Option<&str>,
     pass: Option<&str>,
 ) -> std::io::Result<()> {
-    let bad = |why: &str| std::io::Error::other(format!("socks5: {why}"));
+    let bad = socks5_error;
     let creds = user.is_some();
     if creds {
         s.write_all(&[5, 2, 0, 2]).await?;
@@ -354,26 +376,29 @@ pub async fn socks5_connect<S: AsyncRead + AsyncWrite + Unpin + ?Sized>(
             ));
         }
     }
+    Ok(())
+}
+
+/// A SOCKS5 `CONNECT` to `addr` over `s`, after [`socks5_login`]. It takes an
+/// address and not a name: what connects is what the rules checked.
+async fn socks5_request<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    addr: SocketAddr,
+) -> std::io::Result<()> {
+    let bad = socks5_error;
     let mut req = vec![5, 1, 0];
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => {
+    // An IPv4-mapped IPv6 address is checked as its IPv4 address.
+    match addr.ip().to_canonical() {
+        IpAddr::V4(ip) => {
             req.push(1);
             req.extend_from_slice(&ip.octets());
         }
-        Ok(IpAddr::V6(ip)) => {
+        IpAddr::V6(ip) => {
             req.push(4);
             req.extend_from_slice(&ip.octets());
         }
-        Err(_) => {
-            if host.len() > 255 {
-                return Err(bad("name too long"));
-            }
-            req.push(3);
-            req.push(host.len() as u8);
-            req.extend_from_slice(host.as_bytes());
-        }
     }
-    req.extend_from_slice(&port.to_be_bytes());
+    req.extend_from_slice(&addr.port().to_be_bytes());
     s.write_all(&req).await?;
     let mut head = [0u8; 4];
     s.read_exact(&mut head).await?;
@@ -1898,55 +1923,151 @@ mod tests {
         assert!(!none.contains("printf"), "{none}");
     }
 
-    /// A SOCKS5 server that accepts one CONNECT and echoes.
-    async fn fake_socks(expect_auth: bool) -> (SocketAddr, tokio::task::JoinHandle<Vec<u8>>) {
+    /// A SOCKS5 server on loopback that answers each CONNECT with the next of
+    /// `replies` and passes on the request as it came: the address type, the
+    /// address and the port.
+    async fn fake_socks(
+        login: Option<(&'static str, &'static str)>,
+        replies: &'static [u8],
+    ) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        let task = tokio::spawn(async move {
-            let (mut c, _) = l.accept().await.unwrap();
-            let mut hello = [0u8; 2];
-            c.read_exact(&mut hello).await.unwrap();
-            let mut methods = vec![0u8; usize::from(hello[1])];
-            c.read_exact(&mut methods).await.unwrap();
-            if expect_auth {
-                c.write_all(&[5, 2]).await.unwrap();
-                let mut v = [0u8; 2];
-                c.read_exact(&mut v).await.unwrap();
-                let mut u = vec![0u8; usize::from(v[1])];
-                c.read_exact(&mut u).await.unwrap();
-                let mut pl = [0u8; 1];
-                c.read_exact(&mut pl).await.unwrap();
-                let mut p = vec![0u8; usize::from(pl[0])];
-                c.read_exact(&mut p).await.unwrap();
-                c.write_all(&[1, 0]).await.unwrap();
-            } else {
-                c.write_all(&[5, 0]).await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut c, _) = l.accept().await.unwrap();
+                let mut hello = [0u8; 2];
+                c.read_exact(&mut hello).await.unwrap();
+                let mut methods = vec![0u8; usize::from(hello[1])];
+                c.read_exact(&mut methods).await.unwrap();
+                if let Some((user, pass)) = login {
+                    c.write_all(&[5, 2]).await.unwrap();
+                    let mut want = vec![1, user.len() as u8];
+                    want.extend_from_slice(user.as_bytes());
+                    want.push(pass.len() as u8);
+                    want.extend_from_slice(pass.as_bytes());
+                    let mut got = vec![0u8; want.len()];
+                    c.read_exact(&mut got).await.unwrap();
+                    let ok = got == want;
+                    c.write_all(&[1, u8::from(!ok)]).await.unwrap();
+                    if !ok {
+                        continue;
+                    }
+                } else {
+                    c.write_all(&[5, 0]).await.unwrap();
+                }
+                let mut head = [0u8; 4];
+                c.read_exact(&mut head).await.unwrap();
+                let mut seen = vec![head[3]];
+                let len = match head[3] {
+                    1 => 4,
+                    4 => 16,
+                    3 => usize::from(c.read_u8().await.unwrap()),
+                    other => panic!("address type {other}"),
+                };
+                let mut rest = vec![0u8; len + 2];
+                c.read_exact(&mut rest).await.unwrap();
+                seen.extend_from_slice(&rest);
+                tx.send(seen).unwrap();
+                c.write_all(&[5, *reply, 0, 1, 0, 0, 0, 0, 0, 0])
+                    .await
+                    .unwrap();
             }
-            let mut head = [0u8; 5];
-            c.read_exact(&mut head).await.unwrap();
-            let mut name = vec![0u8; usize::from(head[4]) + 2];
-            c.read_exact(&mut name).await.unwrap();
-            c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
-            name
         });
-        (addr, task)
+        (addr, rx)
+    }
+
+    /// The request [`fake_socks`] passes on for `addr`.
+    fn asked_for(addr: &str) -> Vec<u8> {
+        let addr: SocketAddr = addr.parse().unwrap();
+        let mut v = match addr.ip() {
+            IpAddr::V4(ip) => [&[1][..], &ip.octets()].concat(),
+            IpAddr::V6(ip) => [&[4][..], &ip.octets()].concat(),
+        };
+        v.extend_from_slice(&addr.port().to_be_bytes());
+        v
     }
 
     #[tokio::test]
-    async fn socks5_connect_speaks_the_protocol() {
-        let (addr, task) = fake_socks(false).await;
-        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        socks5_connect(&mut s, "example.com", 443, None, None)
+    async fn a_socks5_exit_is_given_the_checked_address_not_the_name() {
+        let (proxy, mut asked) = fake_socks(None, &[0, 0, 0, 0]).await;
+        let mut s = with_loopback();
+        s.custom.allow.push("::1".into());
+        let policy = Arc::new(ExitPolicy::of(&s).unwrap());
+        let dial = socks5(policy.clone(), format!("socks5://{proxy}")).unwrap();
+        // A name goes out as the address it was checked by.
+        let checked = policy.admit("localhost", 443).await.unwrap();
+        dial("localhost".into(), 443).await.unwrap();
+        let sent = asked.recv().await.unwrap();
+        assert_eq!(sent, asked_for(&checked[0].to_string()));
+        assert_ne!(sent[0], 3, "never as a name");
+        // Literal addresses, IPv6 as address type 4.
+        dial("1.1.1.1".into(), 80).await.unwrap();
+        assert_eq!(asked.recv().await.unwrap(), asked_for("1.1.1.1:80"));
+        dial("2606:4700:4700::1111".into(), 443).await.unwrap();
+        assert_eq!(
+            asked.recv().await.unwrap(),
+            asked_for("[2606:4700:4700::1111]:443")
+        );
+        // What the rules refuse never reaches the proxy.
+        let e = dial("169.254.169.254".into(), 80).await.err().unwrap();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(asked.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn the_next_checked_address_is_asked_when_one_is_refused() {
+        let addrs: Vec<SocketAddr> = ["[2001:db8::1]:443", "[::ffff:192.0.2.7]:443"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        let (proxy, mut asked) = fake_socks(None, &[4, 0]).await;
+        socks5_dial(&addrs, None, None, || tokio::net::TcpStream::connect(proxy))
             .await
             .unwrap();
-        let name = task.await.unwrap();
-        assert_eq!(&name[..11], b"example.com");
-        assert_eq!(&name[11..], &443u16.to_be_bytes());
-        let (addr, task) = fake_socks(true).await;
-        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
-        socks5_connect(&mut s, "example.com", 80, Some("u"), Some("p"))
+        assert_eq!(asked.recv().await.unwrap(), asked_for("[2001:db8::1]:443"));
+        assert_eq!(
+            asked.recv().await.unwrap(),
+            asked_for("192.0.2.7:443"),
+            "an IPv4-mapped address goes out as IPv4"
+        );
+        // Every address refused: the last answer is the error.
+        let (proxy, _asked) = fake_socks(None, &[4, 5]).await;
+        let e = socks5_dial(&addrs, None, None, || tokio::net::TcpStream::connect(proxy))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("code 5"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_socks5_login_is_sent_and_a_refused_one_is_not_repeated() {
+        let addrs: Vec<SocketAddr> = ["192.0.2.1:80", "192.0.2.2:80"]
+            .iter()
+            .map(|a| a.parse().unwrap())
+            .collect();
+        let (proxy, mut asked) = fake_socks(Some(("u", "p")), &[0]).await;
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let open = || {
+            tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::net::TcpStream::connect(proxy)
+        };
+        socks5_dial(&addrs, Some("u"), Some("p"), open)
             .await
             .unwrap();
-        task.await.unwrap();
+        assert_eq!(asked.recv().await.unwrap(), asked_for("192.0.2.1:80"));
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let (proxy, mut asked) = fake_socks(Some(("u", "p")), &[0, 0]).await;
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let open = || {
+            tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::net::TcpStream::connect(proxy)
+        };
+        let e = socks5_dial(&addrs, Some("u"), Some("x"), open)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("username and password"), "{e}");
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(asked.try_recv().is_err());
     }
 }

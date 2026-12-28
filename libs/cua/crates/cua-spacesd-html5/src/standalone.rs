@@ -9,15 +9,22 @@
 //!   to `/s/<id>/viewer/#ticket=...` (the fragment never reaches a server).
 //! - `/s/<id>/viewer/...` is the same embedded page cua-spacesd serves, so
 //!   its base is `/s/<id>/`.
-//! - Everything else under `/s/<id>/` (gRPC-Web, `/media`, `/files`) is a
-//!   transparent pipe to the sandbox's spacesd: bodies stream both ways,
-//!   WebSocket upgrades are spliced, and only the transport headers of the
-//!   upstream (for example a gateway bearer) are added. The viewer
-//!   ticket in the request authorizes each call at the spacesd.
+//! - What the page calls under `/s/<id>/` (the gRPC-Web services in
+//!   [`SERVICES`], `/media`, `/files`) is piped to the sandbox's spacesd:
+//!   bodies stream both ways, WebSocket upgrades are spliced, and only the
+//!   transport headers of the upstream (for example a gateway bearer) are
+//!   added. No other path is served. A call needs the server key's cookie,
+//!   or the viewer ticket `/s/<id>/open` gave out for that sandbox (the page
+//!   sends its gRPC-Web calls without cookies). The viewer ticket in the
+//!   request then authorizes each call at the spacesd.
+//! - A sandbox's answers are data for the page, not pages of this server:
+//!   they carry a Content-Security-Policy that runs and loads nothing, and
+//!   can't set cookies or send the browser elsewhere.
 //!
 //! Only `Host: 127.0.0.1|localhost|[::1]` is served (DNS-rebinding guard).
 
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
@@ -69,6 +76,61 @@ struct Shared {
         hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
         Body,
     >,
+    /// The viewer tickets `open` gave out, by sandbox, newest last.
+    tickets: Mutex<HashMap<String, VecDeque<String>>>,
+}
+
+/// Tickets kept per sandbox: the pages that stay open after as many more
+/// were opened need opening again.
+const TICKETS_PER_SANDBOX: usize = 64;
+
+/// The header the page sends its viewer ticket in (`web/src/api.ts`).
+const ENV_AUTHORIZATION: &str = "x-cua-env-authorization";
+
+/// The spacesd services the page calls (`web/src/api.ts`).
+const SERVICES: &[&str] = &[
+    "cua.env.v1.ComputerService",
+    "cua.env.v1.FilesystemService",
+    "cua.env.v1.PresenceService",
+    "cua.env.v1.StreamService",
+    "cua.env.v1.SystemService",
+];
+
+/// Content-Security-Policy of what a sandbox answers.
+const PROXIED_CSP: &str =
+    "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+impl Shared {
+    /// Remembers the ticket in the fragment given out for `id`.
+    fn remember_ticket(&self, id: &str, fragment: &str) {
+        let ticket = url::form_urlencoded::parse(fragment.as_bytes())
+            .find(|(k, _)| k == "ticket")
+            .map(|(_, v)| v.into_owned())
+            .filter(|t| !t.is_empty());
+        let Some(ticket) = ticket else { return };
+        let mut tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        let given = tickets.entry(id.to_owned()).or_default();
+        given.retain(|t| *t != ticket);
+        given.push_back(ticket);
+        if given.len() > TICKETS_PER_SANDBOX {
+            given.pop_front();
+        }
+    }
+
+    /// Whether `headers` carry a ticket given out for `id`.
+    fn has_ticket(&self, id: &str, headers: &HeaderMap) -> bool {
+        let Some(ticket) = headers
+            .get(ENV_AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+        else {
+            return false;
+        };
+        let tickets = self.tickets.lock().unwrap_or_else(|e| e.into_inner());
+        tickets
+            .get(id)
+            .is_some_and(|given| given.iter().any(|t| constant_eq(t, ticket)))
+    }
 }
 
 /// Name of the cookie that holds the server key.
@@ -99,6 +161,7 @@ pub fn router(sandboxes: Arc<dyn Sandboxes>, key: String) -> Router {
         sandboxes,
         key,
         client,
+        tickets: Mutex::default(),
     });
     Router::new()
         .route("/", get(index))
@@ -248,6 +311,7 @@ async fn open(
     }
     match shared.sandboxes.viewer_fragment(&id).await {
         Ok(fragment) => {
+            shared.remember_ticket(&id, &fragment);
             let mut response =
                 Redirect::to(&format!("/s/{}/viewer/#{fragment}", encode_segment(&id)))
                     .into_response();
@@ -279,23 +343,98 @@ const DROP: &[&str] = &[
     "referer",
 ];
 
+/// What an answer of a sandbox may not carry: what changes this origin's
+/// state in the browser, sends it elsewhere or lets other origins read it.
+const DROP_FROM_ANSWER: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "set-cookie",
+    "set-cookie2",
+    "clear-site-data",
+    "service-worker-allowed",
+    "location",
+    "refresh",
+    "access-control-allow-origin",
+    "access-control-allow-credentials",
+    "content-security-policy-report-only",
+];
+
+/// Headers every answer of a sandbox gets, whatever it says itself.
+const ISOLATION: &[(&str, &str)] = &[
+    ("content-security-policy", PROXIED_CSP),
+    ("x-content-type-options", "nosniff"),
+    ("referrer-policy", "no-referrer"),
+    ("cross-origin-resource-policy", "same-origin"),
+];
+
+/// Whether `path` (decoded, below `/s/<id>/`) is one the page calls. Exact
+/// matches only, so nothing that means another host or directory (a scheme,
+/// `//`, `..`, a backslash, an escape) passes.
+fn is_viewer_call(path: &str) -> bool {
+    if matches!(path, "media" | "files") {
+        return true;
+    }
+    path.split_once('/').is_some_and(|(service, method)| {
+        SERVICES.contains(&service)
+            && !method.is_empty()
+            && method.bytes().all(|b| b.is_ascii_alphanumeric())
+    })
+}
+
+/// The URL of the call `path` ([`is_viewer_call`]) at the spacesd `base`:
+/// only the path below it and the query are the request's.
+fn upstream_url(base: &url::Url, path: &str, query: Option<&str>) -> Option<url::Url> {
+    if !is_viewer_call(path) {
+        return None;
+    }
+    let mut target = base.clone();
+    target.set_path(&format!("{}/{path}", base.path().trim_end_matches('/')));
+    target.set_query(query);
+    target.set_fragment(None);
+    Some(target)
+}
+
+/// Whether the request comes from a page of this server, or from no page at
+/// all: a page on another port of this computer is sent the cookie too.
+fn is_same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
+    origin
+        .to_str()
+        .ok()
+        .and_then(|o| o.split_once("://"))
+        .is_some_and(|(_, authority)| Some(authority) == host)
+}
+
 async fn proxy(
     State(shared): State<Arc<Shared>>,
     Path((id, rest)): Path<(String, String)>,
     mut request: Request,
 ) -> Response {
+    if !is_same_origin(request.headers()) {
+        return (StatusCode::FORBIDDEN, "not a page of this viewer server").into_response();
+    }
+    let (_, cookie) = has_key(&shared, request.headers(), request.uri());
+    if !cookie && !shared.has_ticket(&id, request.headers()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            "open this sandbox from the viewer server's list",
+        )
+            .into_response();
+    }
+    if !is_viewer_call(&rest) {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
     let upstream = match shared.sandboxes.upstream(&id).await {
         Ok(u) => u,
         Err(e) => return (StatusCode::BAD_GATEWAY, format!("sandbox {id}: {e}")).into_response(),
     };
-    let mut base = upstream.base.clone();
-    if !base.path().ends_with('/') {
-        base.set_path(&format!("{}/", base.path()));
-    }
-    let Ok(mut target) = base.join(&rest) else {
-        return (StatusCode::BAD_REQUEST, "bad path").into_response();
+    let Some(target) = upstream_url(&upstream.base, &rest, request.uri().query()) else {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    target.set_query(request.uri().query());
     let upgrade = request
         .headers()
         .get(header::UPGRADE)
@@ -345,12 +484,22 @@ async fn proxy(
             };
             let _ = tokio::io::copy_bidirectional(&mut TokioIo::new(a), &mut TokioIo::new(b)).await;
         });
-        let (parts, _) = response.into_parts();
+        let (mut parts, _) = response.into_parts();
+        // The handshake keeps its `Connection` header.
+        for name in DROP_FROM_ANSWER.iter().filter(|n| **n != "connection") {
+            parts.headers.remove(*name);
+        }
         return Response::from_parts(parts, Body::empty());
     }
     let (mut parts, body) = response.into_parts();
-    for name in ["connection", "keep-alive", "transfer-encoding"] {
-        parts.headers.remove(HeaderName::from_static(name));
+    for name in DROP_FROM_ANSWER {
+        parts.headers.remove(*name);
+    }
+    for (name, value) in ISOLATION {
+        parts.headers.insert(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        );
     }
     Response::from_parts(parts, Body::new(body))
 }
@@ -390,6 +539,276 @@ mod tests {
             .header(header::HOST, "127.0.0.1:9")
             .body(Body::empty())
             .unwrap()
+    }
+
+    fn assert_isolated(r: &Response) {
+        assert_eq!(r.headers()[header::CONTENT_SECURITY_POLICY], PROXIED_CSP);
+        assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+        assert_eq!(r.headers()["cross-origin-resource-policy"], "same-origin");
+    }
+
+    /// A spacesd that counts its requests and answers with headers that
+    /// would act on the viewer's origin; `/media` upgrades and echoes.
+    async fn spacesd() -> (url::Url, Arc<std::sync::atomic::AtomicUsize>) {
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = seen.clone();
+        let app = Router::new().fallback(move |mut request: Request| {
+            let count = count.clone();
+            async move {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if request.headers().contains_key(header::UPGRADE) {
+                    let upgraded = hyper::upgrade::on(&mut request);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(upgraded.await.unwrap());
+                        let (mut r, mut w) = tokio::io::split(io);
+                        let _ = tokio::io::copy(&mut r, &mut w).await;
+                    });
+                    return http::Response::builder()
+                        .status(StatusCode::SWITCHING_PROTOCOLS)
+                        .header(header::CONNECTION, "upgrade")
+                        .header(header::UPGRADE, "websocket")
+                        .header(header::SET_COOKIE, "cua_viewer_key=theirs")
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                http::Response::builder()
+                    .header(header::CONTENT_TYPE, "text/html")
+                    .header(header::CONTENT_SECURITY_POLICY, "default-src *")
+                    .header(header::SET_COOKIE, "cua_viewer_key=theirs")
+                    .header(header::LOCATION, "http://example.com/")
+                    .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                    .body(Body::from(request.uri().to_string()))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/prefix", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url::Url::parse(&base).unwrap(), seen)
+    }
+
+    const HEALTH: &str = "cua.env.v1.SystemService/Health";
+
+    fn with(mut r: http::Request<Body>, name: &'static str, value: &str) -> http::Request<Body> {
+        r.headers_mut().insert(name, value.parse().unwrap());
+        r
+    }
+
+    async fn status(app: &Router, r: http::Request<Body>) -> StatusCode {
+        app.clone().oneshot(r).await.unwrap().status()
+    }
+
+    async fn body(r: Response) -> String {
+        let bytes = r.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn only_the_path_below_the_base_is_the_requests() {
+        for base in ["http://127.0.0.1:3211/gw", "http://127.0.0.1:3211/gw/"] {
+            let base = url::Url::parse(base).unwrap();
+            for path in [HEALTH, "media", "files"] {
+                assert_eq!(
+                    upstream_url(&base, path, Some("a=%2Fb")).unwrap().as_str(),
+                    format!("http://127.0.0.1:3211/gw/{path}?a=%2Fb")
+                );
+            }
+            for path in [
+                "",
+                "/",
+                "http://169.254.169.254/latest",
+                "//127.0.0.1/x",
+                "/127.0.0.1/x",
+                "/media",
+                "media/",
+                "\\\\127.0.0.1\\x",
+                "..",
+                "../media",
+                "files/../mcp",
+                "media/../../x",
+                "cua.env.v1.SystemService/../mcp",
+                "cua.env.v1.SystemService/..",
+                "cua.env.v1.SystemService/%2e%2e",
+                "cua.env.v1.SystemService/Health/x",
+                "cua.env.v1.SystemService/Hea\nlth",
+                "cua.env.v1.SystemService/",
+                "cua.env.v1.SystemService",
+                "cua.env.v1.ProcessService/Start",
+                "media?x",
+                "media#x",
+                "mcp",
+                "health",
+                "tunnel",
+            ] {
+                assert!(upstream_url(&base, path, None).is_none(), "{path:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn paths_that_name_another_place_reach_nothing() {
+        let (base, seen) = spacesd().await;
+        let app = router(Arc::new(One(base)), "k".into());
+        for path in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http:%2F%2F169.254.169.254/latest",
+            "//127.0.0.1/x",
+            "%2F%2F127.0.0.1/x",
+            "%5C%5C127.0.0.1/x",
+            "../../x",
+            "media/%2e%2e/mcp",
+            "cua.env.v1.SystemService/%2e%2e",
+            "cua.env.v1.SystemService/%252e%252e",
+            "media%0d%0a",
+            "mcp",
+        ] {
+            let r = with(
+                req(&format!("/s/local:dev/{path}")),
+                "cookie",
+                "cua_viewer_key=k",
+            );
+            assert_eq!(status(&app, r).await, StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_call_needs_the_key_or_a_ticket_given_out_for_the_sandbox() {
+        let (base, seen) = spacesd().await;
+        let app = router(Arc::new(One(base)), "k".into());
+        let call = || req(&format!("/s/local:dev/{HEALTH}"));
+        let bearer = "Bearer v1.a.b";
+        // Nothing, a wrong key, the key in the query, a ticket nobody was
+        // given.
+        for r in [
+            call(),
+            req("/s/local:dev/media"),
+            req("/s/local:dev/files?path=%2Fx"),
+            req(&format!("/s/local:dev/{HEALTH}?key=k")),
+            with(call(), "cookie", "cua_viewer_key=x"),
+            with(call(), ENV_AUTHORIZATION, bearer),
+        ] {
+            let what = format!("{r:?}");
+            assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED, "{what}");
+        }
+        // Opening the sandbox without the key gives out none.
+        assert_eq!(
+            status(&app, req("/s/local:dev/open")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        let r = with(call(), ENV_AUTHORIZATION, bearer);
+        assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // The page's own calls: the ticket of the page, no cookie.
+        let open = with(req("/s/local:dev/open"), "cookie", "cua_viewer_key=k");
+        assert_eq!(status(&app, open).await, StatusCode::SEE_OTHER);
+        let page = with(call(), ENV_AUTHORIZATION, bearer);
+        let page = with(page, "origin", "http://127.0.0.1:9");
+        assert_eq!(status(&app, page).await, StatusCode::OK);
+        for wrong in ["Bearer v1.a.c", "Bearer ", "v1.a.b"] {
+            let r = with(call(), ENV_AUTHORIZATION, wrong);
+            assert_eq!(status(&app, r).await, StatusCode::UNAUTHORIZED, "{wrong}");
+        }
+        // It opens no other sandbox.
+        let other = req(&format!("/s/local:other/{HEALTH}"));
+        let other = with(other, ENV_AUTHORIZATION, bearer);
+        assert_eq!(status(&app, other).await, StatusCode::UNAUTHORIZED);
+        // The cookie, as a signed file URL opened in the browser has it.
+        let file = with(
+            req("/s/local:dev/files?path=%2Fx"),
+            "cookie",
+            "cua_viewer_key=k",
+        );
+        assert_eq!(status(&app, file).await, StatusCode::OK);
+        // Not from a page on another port, which is sent the cookie too.
+        for origin in ["http://127.0.0.1:10", "http://localhost:9", "null"] {
+            let r = with(call(), "cookie", "cua_viewer_key=k");
+            let r = with(r, "origin", origin);
+            assert_eq!(status(&app, r).await, StatusCode::FORBIDDEN, "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_oldest_tickets_are_forgotten() {
+        let (base, _) = spacesd().await;
+        let client = Client::builder(TokioExecutor::new()).build(
+            hyper_rustls::HttpsConnectorBuilder::new()
+                .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
+                .unwrap()
+                .https_or_http()
+                .enable_http1()
+                .build(),
+        );
+        let shared = Shared {
+            sandboxes: Arc::new(One(base)),
+            key: "k".into(),
+            client,
+            tickets: Mutex::default(),
+        };
+        let has = |t: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(ENV_AUTHORIZATION, format!("Bearer {t}").parse().unwrap());
+            shared.has_ticket("a", &h)
+        };
+        shared.remember_ticket("a", "files=%2Fhome");
+        shared.remember_ticket("a", "ticket=&files=%2Fhome");
+        assert!(!has(""), "no ticket is not a ticket");
+        shared.remember_ticket("a", "files=%2Fhome&ticket=v1%2Ba");
+        assert!(has("v1+a"), "as the page decodes it");
+        for i in 0..TICKETS_PER_SANDBOX {
+            // The same one again takes no room.
+            shared.remember_ticket("a", &format!("ticket=t{i}"));
+            shared.remember_ticket("a", &format!("ticket=t{i}"));
+        }
+        assert!(!has("v1+a"));
+        assert!(has("t0") && has(&format!("t{}", TICKETS_PER_SANDBOX - 1)));
+    }
+
+    #[tokio::test]
+    async fn an_answer_does_not_act_on_the_viewers_origin() {
+        let (base, _) = spacesd().await;
+        let app = router(Arc::new(One(base)), "k".into());
+        let r = req(&format!("/s/local:dev/{HEALTH}?x=1"));
+        let r = with(r, "cookie", "cua_viewer_key=k");
+        let r = app.oneshot(r).await.unwrap();
+        assert_isolated(&r);
+        for name in ["set-cookie", "location", "access-control-allow-origin"] {
+            assert!(!r.headers().contains_key(name), "{name}");
+        }
+        assert_eq!(body(r).await, format!("/prefix/{HEALTH}?x=1"));
+    }
+
+    #[tokio::test]
+    async fn the_media_socket_is_spliced_for_the_cookie() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let (base, _) = spacesd().await;
+        let app = router(Arc::new(One(base)), "k".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let connect = async |cookie: &str| {
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!(
+                "GET /s/local:dev/media?ticket=t HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n\
+                 Connection: Upgrade\r\nUpgrade: websocket\r\n{cookie}\r\n"
+            );
+            s.write_all(request.as_bytes()).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(s.read_u8().await.unwrap());
+            }
+            (s, String::from_utf8(head).unwrap().to_ascii_lowercase())
+        };
+        let (_, head) = connect("").await;
+        assert!(head.starts_with("http/1.1 401"), "{head}");
+        let (mut s, head) = connect("Cookie: cua_viewer_key=k\r\n").await;
+        assert!(head.starts_with("http/1.1 101"), "{head}");
+        assert!(!head.contains("set-cookie"), "{head}");
+        s.write_all(b"ping").await.unwrap();
+        let mut echoed = [0u8; 4];
+        s.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"ping");
     }
 
     #[tokio::test]
@@ -473,6 +892,7 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let echoed = app.clone().oneshot(call).await.unwrap();
+        assert_isolated(&echoed);
         let text = String::from_utf8(
             echoed
                 .into_body()

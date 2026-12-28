@@ -266,6 +266,18 @@ impl From<ToolResult> for Refusal {
     }
 }
 pub enum Outcome {
+    Batch(crate::batch_tools::Batch),
+    Desktop(Box<crate::engine::observe::DesktopObservation>),
+    Display(crate::os_backend::Display),
+    Pointer(Option<crate::os_backend::Pointer>),
+    Window(Box<crate::engine::observe::window::WindowObservation>),
+    Windows(crate::os_backend::WindowInventory),
+    Activated(crate::os_backend::Activation),
+    Frame(
+        &'static str,
+        Box<crate::action_record::ActionExecutionRecord>,
+    ),
+    Extra(usize, crate::os_backend::ExtraAnswer),
     Health(Box<crate::health_report::Report>),
     Apps(crate::os_backend::AppList),
     Delivered(Did, Place, Box<DeliveryOutcome>, RequestedDelivery),
@@ -279,7 +291,7 @@ pub enum Outcome {
 pub trait Request<Os: Backend>: Send {
     type Output;
     fn command(self) -> Command<Os>;
-    fn output(outcome: Outcome) -> Result<Self::Output, Refusal>;
+    fn output(outcome: Outcome, session: &Session<Os>) -> Result<Self::Output, Refusal>;
 }
 pub struct Command<Os: Backend> {
     pub(crate) name: String,
@@ -310,7 +322,7 @@ impl<Os: Backend> Request<Os> for Command<Os> {
     fn command(self) -> Self {
         self
     }
-    fn output(o: Outcome) -> Result<Outcome, Refusal> {
+    fn output(o: Outcome, _: &Session<Os>) -> Result<Outcome, Refusal> {
         Ok(o)
     }
 }
@@ -410,7 +422,10 @@ impl<Os: Backend> Session<Os> {
         state.in_flight += 1;
         Ok(CallGuard(self))
     }
-    async fn authorize(&self, cmd: &Command<Os>) -> Result<Option<ProcessFingerprint>, Refusal> {
+    async fn authorize(
+        &self,
+        cmd: &mut Command<Os>,
+    ) -> Result<Option<ProcessFingerprint>, Refusal> {
         let (name, a) = (cmd.name.as_str(), &cmd.args);
         let pid = a["pid"].as_i64();
         if pid == Some(i64::from(std::process::id())) {
@@ -512,9 +527,9 @@ impl<Os: Backend> Session<Os> {
                     })?;
             }
         }
-        if ask {
-            let prompt = wire::ConsentRequest::new(self, name, a, process.as_ref());
-            if !self
+        if ask || attach && self.driver.provider.is_some() {
+            let prompt = ConsentRequest::new(self, name, a, process.as_ref());
+            let approved = self
                 .life
                 .state
                 .lock()
@@ -522,9 +537,14 @@ impl<Os: Backend> Session<Os> {
                 .grants
                 .approvals
                 .get(&prompt.key)
-                .is_some_and(|until| *until > Instant::now())
-            {
+                .is_some_and(|until| *until > Instant::now());
+            if ask && !approved {
                 return Err(Refusal::NeedsConsent(Box::new(prompt)));
+            }
+            if attach && approved {
+                if let Body::Browser(browser) = &mut cmd.body {
+                    browser.approved()
+                }
             }
         }
         Ok(process)
@@ -535,27 +555,23 @@ impl<Os: Backend> Session<Os> {
     pub async fn run<R: Request<Os>>(&self, req: R) -> Result<R::Output, Refusal> {
         let _call = self.admit()?;
         let mut command = req.command();
-        let process = self.authorize(&command).await?;
-        if let Body::Browser(c) = &mut command.body {
-            if self.driver.provider.is_some()
-                && wire::is_existing_profile_prepare(&command.name, &command.args)
-                && self
-                    .life
-                    .state
-                    .lock()
-                    .unwrap()
-                    .grants
-                    .approvals
-                    .get(
-                        &ConsentRequest::new(self, &command.name, &command.args, process.as_ref())
-                            .key,
-                    )
-                    .is_some_and(|until| *until > Instant::now())
-            {
-                c.approved()
+        let process = self.authorize(&mut command).await?;
+        let physical = crate::lanes::is_physical_desktop_action(&command.name);
+        if physical
+            || matches!(
+                command.name.as_str(),
+                "get_window_state" | "get_desktop_state" | "debug_window_info"
+            )
+        {
+            if let Some(check) = &self.driver.lock_probe {
+                check(&command.args).map_err(ToolResult::from)?
             }
         }
-        self.driver.check_screen(&command, self.mode).await?;
+        if physical && self.mode != PermissionMode::Unrestricted {
+            if let Some(check) = &self.driver.prompt_probe {
+                check(&command.args).map_err(ToolResult::from)?
+            }
+        }
         let lanes = self.lanes(&command).await?;
         if let Some(expected) = crate::ui_tree_revision::parse(&command.name, &command.args)? {
             crate::ui_tree_revision::check(
@@ -593,9 +609,9 @@ impl<Os: Backend> Session<Os> {
         crate::cursor_events::end_tool(event);
         drop(lanes);
         if let Some(turn) = turn {
-            wire::finish_recording(&self.driver.recording, turn, &result)
+            self.driver.recording.finish_call(turn, &result)
         }
-        R::output(result?)
+        R::output(result?, self)
     }
     async fn lanes(&self, cmd: &Command<Os>) -> Result<crate::lanes::InputAdmission, Refusal> {
         use crate::lanes::*;
@@ -658,13 +674,15 @@ impl<Os: Backend> Session<Os> {
                         None
                     };
                     let result = self.os.execute(action, click, process).await?;
-                    if let (Some(before), Outcome::Launched(Launched { pid: Some(pid), .. })) =
-                        (before, &result)
-                    {
-                        if !before.contains(&i64::from(*pid)) {
+                    let launched = match &result {
+                        Outcome::Launched(app) => app.pid,
+                        _ => None,
+                    };
+                    if let (Some(before), Some(pid)) = (before, launched) {
+                        if !before.contains(&i64::from(pid)) {
                             if let Some(p) = self
                                 .os
-                                .fingerprint((*pid).into())
+                                .fingerprint(pid.into())
                                 .await
                                 .filter(|p| p.start_time.is_some())
                             {
@@ -674,7 +692,7 @@ impl<Os: Backend> Session<Os> {
                                     .unwrap()
                                     .grants
                                     .launched_apps
-                                    .insert(Pid(*pid), p);
+                                    .insert(Pid(pid), p);
                             }
                         }
                     }
@@ -711,8 +729,20 @@ impl<Os: Backend> Session<Os> {
                 Body::Stop => crate::recording::tools::stop_recording(&d.recording),
                 Body::Recording => crate::recording::tools::get_recording_state(&d.recording),
                 Body::Browser(c) => Box::pin(d.browser.as_ref().unwrap().run(c)).await,
-                Body::Steps(plan) => Box::pin(plan.run(self)).await,
-                Body::Host(call) => d.host_call(name, call, cmd.args, click).await,
+                Body::Steps(plan) => return Ok(Outcome::Batch(Box::pin(plan.run(self)).await)),
+                Body::Host(call) => {
+                    let result = d.host_call(name, call, cmd.args.clone(), click).await;
+                    if matches!(name, "get_window_state" | "get_desktop_state")
+                        && result.is_error != Some(true)
+                    {
+                        self.snapshots.frames.remember(
+                            name,
+                            &cmd.args,
+                            result.structured_content.as_ref(),
+                        );
+                    }
+                    result
+                }
             };
             Ok(Outcome::Reply(result))
         };
@@ -755,7 +785,7 @@ impl<B: crate::os_backend::Desktop> Request<B> for ListApps {
             true,
         )
     }
-    fn output(outcome: Outcome) -> Result<Self::Output, Refusal> {
+    fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Apps(apps) = outcome else {
             unreachable!("list_apps returned a different operation")
         };
@@ -774,7 +804,7 @@ impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::Permission
             true,
         )
     }
-    fn output(outcome: Outcome) -> Result<Self::Output, Refusal> {
+    fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Permissions(report) = outcome else {
             unreachable!("check_permissions returned a different operation")
         };
@@ -792,7 +822,7 @@ impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::Launch {
             false,
         )
     }
-    fn output(outcome: Outcome) -> Result<Self::Output, Refusal> {
+    fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Launched(app) = outcome else {
             unreachable!("launch_app returned a different operation")
         };
@@ -810,7 +840,7 @@ impl<B: crate::os_backend::Desktop> Request<B> for KillApp {
             false,
         )
     }
-    fn output(outcome: Outcome) -> Result<Self::Output, Refusal> {
+    fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Terminated(_, status) = outcome else {
             unreachable!("kill_app returned a different operation")
         };
@@ -902,14 +932,14 @@ mod tests {
         let session = driver.session(Default::default());
         session.run(command("launch_app", json!({}))).await.unwrap();
         let kill = || command("kill_app", json!({"pid":42}));
-        assert!(session.authorize(&kill()).await.is_ok());
+        assert!(session.authorize(&mut kill()).await.is_ok());
         assert!(driver
             .session(Default::default())
-            .authorize(&kill())
+            .authorize(&mut kill())
             .await
             .is_err());
         driver.os.0.fetch_add(1, Ordering::Release);
-        assert!(session.authorize(&kill()).await.is_err());
+        assert!(session.authorize(&mut kill()).await.is_err());
     }
     #[tokio::test]
     async fn end_waits_for_last_call_then_retires_only_its_snapshots() {

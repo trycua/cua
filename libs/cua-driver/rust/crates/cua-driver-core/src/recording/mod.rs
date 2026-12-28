@@ -834,6 +834,51 @@ fn validate_video_metadata(meta: VideoMetadata) -> anyhow::Result<VideoMetadata>
 mod tests;
 
 impl RecordingSession {
+    pub(crate) fn finish_call(
+        &self,
+        turn: PendingTurn,
+        result: &Result<crate::driver::Outcome, crate::driver::Refusal>,
+    ) {
+        use crate::{driver::Outcome, protocol::Content};
+        match result {
+            Ok(Outcome::Delivered(_, _, sent, _)) => {
+                self.finish_turn_with_outcome(turn, "", Some(&sent.record), false)
+            }
+            Ok(Outcome::Activated(a)) => self.finish_turn_with_outcome(turn, "", None, !a.landed),
+            Ok(Outcome::Frame(message, record)) => {
+                self.finish_turn_with_outcome(turn, message, Some(record), false)
+            }
+            Ok(Outcome::Extra(_, crate::os_backend::ExtraAnswer::ParallelDrag(route))) => {
+                let record = crate::os_backend::DeliveryOutcome::sent(
+                    *route,
+                    crate::action_record::ActualDelivery::Unknown,
+                )
+                .record;
+                self.finish_turn_with_outcome(turn, "", Some(&record), false)
+            }
+            Ok(Outcome::Reply(r)) => {
+                let message = r
+                    .content
+                    .iter()
+                    .find_map(|c| {
+                        if let Content::Text { text, .. } = c {
+                            Some(text.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_default();
+                self.finish_turn_with_outcome(
+                    turn,
+                    message,
+                    r.action_record.as_ref(),
+                    r.is_error == Some(true),
+                )
+            }
+            _ => self.finish_turn_with_outcome(turn, "", None, result.is_err()),
+        }
+    }
+
     pub(crate) fn begin_turn_if_armed<B: crate::driver::Backend>(
         &self,
         id: &str,

@@ -61,14 +61,20 @@ pub(crate) fn parse(
     };
     Ok(command)
 }
-pub(crate) async fn run<B: OsBackend>(os: &B, command: Extra) -> Result<ToolResult, ToolResult> {
+pub(crate) async fn run<B: OsBackend>(
+    os: &B,
+    command: Extra,
+) -> Result<(usize, ExtraAnswer), crate::os_backend::Refusal> {
     let count = match &command {
         Extra::ParallelDrag(d) => d.drags.len(),
         _ => 0,
     };
-    Ok(match os.extra(command).await? {
+    Ok((count, os.extra(command).await?))
+}
+pub(crate) fn answer(count: usize, answer: ExtraAnswer) -> ToolResult {
+    match answer {
         ExtraAnswer::AgentDisplay(answer) => agent_display::answered(answer),
         ExtraAnswer::ParallelDrag(route) => parallel_drag::answered(count, route),
         ExtraAnswer::WindowReport(report) => window_report::answered(*report),
-    })
+    }
 }

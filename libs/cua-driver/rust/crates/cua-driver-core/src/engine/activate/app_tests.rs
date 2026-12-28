@@ -98,7 +98,7 @@ impl AppFront for Fake {
 
 /// The text, the facts and whether it is an error, as a client reads them.
 fn told(activation: Activation) -> (String, Value, bool) {
-    let raw = serde_json::to_value(wire::activation(activation)).unwrap();
+    let raw = serde_json::to_value(crate::wire::activation(activation)).unwrap();
     let wire = conforming_tool_result("bring_to_front", raw.clone());
     assert_eq!(wire["content"], raw["content"]);
     for (key, value) in raw["structuredContent"].as_object().unwrap() {

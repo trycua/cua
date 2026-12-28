@@ -9,7 +9,7 @@ use crate::{
     clipboard::ClipboardBackend,
     command::Call,
     config_tools::Settings,
-    driver::{Backend, Command, Driver, Life, Outcome},
+    driver::{Backend, Driver, Life, Outcome},
     health_report::{HealthCheckProvider, HealthReportTool},
     observations::Observations,
     os_backend::{Desktop, Operation},
@@ -167,29 +167,6 @@ impl Services {
         self.perception = Some(Perception {
             client: client.into(),
         });
-    }
-    pub(crate) async fn check_screen<B: Backend>(
-        &self,
-        c: &Command<B>,
-        mode: PermissionMode,
-    ) -> Result<(), ToolResult> {
-        let physical = crate::lanes::is_physical_desktop_action(&c.name);
-        if physical
-            || matches!(
-                c.name.as_str(),
-                "get_window_state" | "get_desktop_state" | "debug_window_info"
-            )
-        {
-            if let Some(check) = &self.lock_probe {
-                check(&c.args)?
-            }
-        }
-        if physical && mode != PermissionMode::Unrestricted {
-            if let Some(check) = &self.prompt_probe {
-                check(&c.args)?
-            }
-        }
-        Ok(())
     }
     pub fn input_conformance_violations(&self, open: &[&str]) -> Vec<String> {
         let mut violations = Vec::new();

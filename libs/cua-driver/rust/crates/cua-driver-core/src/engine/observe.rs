@@ -12,11 +12,11 @@ use crate::{
     capture_runtime::CaptureTarget,
     command::Call,
     desktop_state::spawn_blocking,
+    driver::Outcome,
     image_utils::ScreenshotEncoding,
     os_backend::{DesktopDetail, OsBackend, RawDesktop, Refusal, RefusalCode},
     protocol::{Content, ToolResult},
     tool_args::desktop_state_input,
-    wire,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cua_driver_contract::{AgentOverlayCapture, DesktopMetadata, Platform};
@@ -139,8 +139,14 @@ fn capture_desktop<B: OsBackend>(
         .map_err(|error| Refusal::failed(format!("the desktop screenshot failed: {error}")))
 }
 
-/// `frame_note` on a display-only desktop response.
-const DESKTOP_DISPLAY_ONLY_FRAME_NOTE: &str = "Display-only preview; not registered for input actions. Obtain a normal get_desktop_state screenshot before acting.";
+pub struct DesktopObservation {
+    pub platform: Platform,
+    pub(crate) image: DesktopImage,
+    pub(crate) shown: Option<Content>,
+    pub file: Option<String>,
+    pub capture_id: Option<String>,
+    pub display_only: bool,
+}
 
 pub struct DesktopRead {
     call: Call,
@@ -163,7 +169,7 @@ impl DesktopRead {
 pub(crate) async fn desktop<B: OsBackend>(
     os: &B,
     read: DesktopRead,
-) -> Result<ToolResult, ToolResult> {
+) -> Result<Outcome, ToolResult> {
     let DesktopRead {
         input,
         encoding,
@@ -175,13 +181,13 @@ pub(crate) async fn desktop<B: OsBackend>(
         Some(DesktopMetadata::Display) => {
             let os = os.clone();
             let read = spawn_blocking(move || os.display()).await;
-            return Ok(wire::display(read.map_err(Refusal::task)??));
+            return Ok(Outcome::Display(read.map_err(Refusal::task)??));
         }
         Some(DesktopMetadata::Pointer) => {
             let os = os.clone();
             let read = spawn_blocking(move || os.pointer()).await;
             let pointer = read.map_err(Refusal::task)??;
-            return Ok(wire::pointer(pointer));
+            return Ok(Outcome::Pointer(pointer));
         }
         None => {}
     }
@@ -191,7 +197,7 @@ pub(crate) async fn desktop<B: OsBackend>(
     spawn_blocking(move || {
         let image = capture_desktop(&os, call.session(), input.max_image_dimension, encoding)?;
         os.admit_capture().map_err(Refusal::from)?;
-        let mut response = desktop_response(
+        let response = desktop_response(
             B::PLATFORM,
             os.capabilities().desktop_pixels_of_capture,
             image,
@@ -202,15 +208,7 @@ pub(crate) async fn desktop<B: OsBackend>(
                 register(&os, call.session(), target, png, encoded, native)
             },
         )?;
-        if let Some(data) = response
-            .structured_content
-            .as_mut()
-            .filter(|_| display_only)
-        {
-            data["display_only"] = json!(true);
-            data["frame_note"] = json!(DESKTOP_DISPLAY_ONLY_FRAME_NOTE);
-        }
-        Ok(response)
+        Ok(Outcome::Desktop(Box::new(response)))
     })
     .await
     .map_err(|e| ToolResult::error(format!("Desktop screenshot task error: {e}")))?
@@ -226,7 +224,7 @@ fn desktop_response(
     file: Option<String>,
     observation_only: bool,
     publish: impl FnOnce(Vec<u8>, (u32, u32), (u32, u32)) -> Result<Option<String>, Refusal>,
-) -> Result<ToolResult, Refusal> {
+) -> Result<DesktopObservation, Refusal> {
     let bytes = std::mem::take(&mut image.bytes);
     let shown = match &file {
         Some(path) => {
@@ -246,14 +244,14 @@ fn desktop_response(
     } else {
         None
     };
-    Ok(wire::desktop_image(
+    Ok(DesktopObservation {
         platform,
-        &image,
+        image,
         shown,
         file,
         capture_id,
-        observation_only,
-    ))
+        display_only: observation_only,
+    })
 }
 
 #[cfg(test)]
@@ -308,6 +306,7 @@ mod tests {
                     },
                 )
                 .unwrap();
+                let result = crate::wire::desktop_image(result);
                 let actionable = encoding == ScreenshotEncoding::Png && !observation_only;
                 assert_eq!(published, actionable.then(|| expected.clone()));
 
@@ -398,6 +397,7 @@ mod tests {
             Ok(None)
         })
         .unwrap();
+        let result = crate::wire::desktop_image(result);
         let data = result.structured_content.unwrap();
         assert_eq!(data["capture_coverage"], "x11_windows_only");
         assert_eq!(data["distorted_outputs"], json!(["DP-1"]));
@@ -428,6 +428,7 @@ mod tests {
             |_, _, _| panic!("a JPEG is never published"),
         )
         .unwrap();
+        let result = crate::wire::desktop_image(result);
         assert_eq!(std::fs::read(&path).unwrap(), expected);
         assert!(matches!(result.content.as_slice(), [Content::Text { .. }]));
         let data = result.structured_content.unwrap();

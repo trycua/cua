@@ -724,9 +724,9 @@ fn an_unanswered_walk_ends_the_call_only_without_an_image() {
         };
         finish(&os, read, observed)
     };
-    assert!(answer(Ok(image())).unwrap().is_error.is_none());
+    assert!(answer(Ok(image())).is_ok());
     assert_eq!(os.frame(), Ok(2.0));
-    let refused = answer(failed()).unwrap_err();
+    let refused = answer(failed()).err().expect("the read must be refused");
     assert_eq!(refused.code(), "app_unresponsive");
     assert_eq!(os.frame().unwrap_err()["reason"], "capture_failed");
 }

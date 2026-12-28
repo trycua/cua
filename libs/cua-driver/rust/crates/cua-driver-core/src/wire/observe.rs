@@ -7,7 +7,7 @@
 mod desktop;
 mod window;
 pub(crate) use desktop::desktop_image;
-pub(crate) use window::{closing, silent_tree, ResponseParts};
+pub(crate) use window::{closing, silent_tree, window_response, ResponseParts};
 
 use super::{append_overlay_note, frame};
 use crate::{

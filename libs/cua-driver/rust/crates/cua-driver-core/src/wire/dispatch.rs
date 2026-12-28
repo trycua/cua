@@ -5,8 +5,7 @@ use super::*;
 use crate::{
     command::{Call, Pixels},
     driver::{Backend, Body, Command, Life, Outcome, Refusal, Session},
-    protocol::{Content, ToolResult},
-    recording::{PendingTurn, RecordingSession},
+    protocol::ToolResult,
     security_prompt::PromptInput,
     session::SessionEndReason,
     tool_args::parse_typed_projection,
@@ -40,6 +39,18 @@ impl<B: Backend> Bound for Session<B> {
     async fn invoke(&self, name: &str, args: Value, pixels: Pixels, view: bool) -> ToolResult {
         let mut args = args;
         cua_driver_contract::window_id::normalize_window_id_args(&mut args);
+        self.dispatch_call(name, args, pixels, view, false).await
+    }
+}
+impl<B: Backend> Session<B> {
+    async fn dispatch_call(
+        &self,
+        name: &str,
+        args: Value,
+        pixels: Pixels,
+        view: bool,
+        step: bool,
+    ) -> ToolResult {
         let wait = match crate::desktop_state::Dispatch::current().action_wait(name, &args) {
             Ok(w) => w,
             Err((message, data)) => return ToolResult::error(message).with_structured(data),
@@ -48,7 +59,7 @@ impl<B: Backend> Bound for Session<B> {
         let pid = args["pid"].as_u64();
         let work = Box::pin(async {
             let call = crate::post_action_wait::scope(wait, async {
-                self.wire_call(name, args, pixels, view)
+                self.run_command(name, args, pixels, view, step)
                     .await
                     .unwrap_or_else(|e| e)
             });
@@ -74,6 +85,31 @@ impl<B: Backend> Bound for Session<B> {
         }
     }
 }
+/// Project a transport result before dropping the call guard. Shaping a
+/// window view publishes its revision, so it must finish before teardown.
+struct WireRequest<B: Backend>(Command<B>);
+impl<B: Backend> crate::driver::Request<B> for WireRequest<B> {
+    type Output = ToolResult;
+    fn command(self) -> Command<B> {
+        self.0
+    }
+    fn output(outcome: Outcome, session: &Session<B>) -> Result<ToolResult, Refusal> {
+        let read = match &outcome {
+            Outcome::Desktop(_) => Some("get_desktop_state"),
+            Outcome::Window(_) => Some("get_window_state"),
+            _ => None,
+        };
+        let result = encode(outcome, &session.snapshots.rows);
+        if let Some(name) = read {
+            session.snapshots.frames.remember(
+                name,
+                &Value::Null,
+                result.structured_content.as_ref(),
+            );
+        }
+        Ok(result)
+    }
+}
 impl<B: Backend> Session<B> {
     pub(crate) fn get_def(&self, name: &str) -> Option<&ToolDef> {
         self.driver.get_def(name)
@@ -81,26 +117,31 @@ impl<B: Backend> Session<B> {
     pub(crate) fn observations(&self) -> &dyn crate::observations::ReadLog {
         self.snapshots.rows.as_ref()
     }
-    pub(crate) fn nested<'a>(&'a self, name: &'a str, args: Value) -> BoxFuture<'a, ToolResult> {
-        Box::pin(self.invoke(name, args, Pixels::Screenshot, false))
+    /// Batch arguments have already passed alias, scalar and schema checks.
+    /// Resolve the live target only when its step is about to run.
+    pub(crate) fn run_step<'a>(&'a self, name: &'a str, args: Value) -> BoxFuture<'a, ToolResult> {
+        Box::pin(self.dispatch_call(name, args, Pixels::Screenshot, false, true))
     }
-    async fn wire_call(
+    async fn run_command(
         &self,
         name: &str,
         mut args: Value,
         pixels: Pixels,
         view: bool,
+        step: bool,
     ) -> Result<ToolResult, ToolResult> {
         let d = &self.driver;
         let def = d
             .get_def(name)
             .ok_or_else(|| ToolResult::error(format!("Unknown tool: {name}")))?;
-        normalize_argument_aliases(name, &mut args).map_err(|detail| {
-            ToolResult::error(&detail).with_structured(
-                serde_json::json!({"code":"invalid_arguments","tool":name,"detail":detail}),
-            )
-        })?;
-        coerce_string_scalars(&def.input_schema, &mut args);
+        if !step {
+            normalize_argument_aliases(name, &mut args).map_err(|detail| {
+                ToolResult::error(&detail).with_structured(
+                    serde_json::json!({"code":"invalid_arguments","tool":name,"detail":detail}),
+                )
+            })?;
+            coerce_string_scalars(&def.input_schema, &mut args);
+        }
         normalize_delivery_mode_args(def, &mut args);
         if name == "browser_prepare"
             && self.restrictions.bounded()
@@ -199,7 +240,7 @@ impl<B: Backend> Session<B> {
                 internal_view: view,
             })
         };
-        let mut outcome = Box::pin(self.run(decode()?)).await;
+        let mut outcome = Box::pin(self.run(WireRequest(decode()?))).await;
         if let (Err(Refusal::NeedsConsent(prompt)), Some(provider)) = (&outcome, &d.provider) {
             self.grant(prompt.ask(provider.as_ref()).await.map_err(|e| {
                 if is_existing_profile_prepare(name, &args) {
@@ -212,9 +253,9 @@ impl<B: Backend> Session<B> {
                 }
             })?)
             .map_err(|e| refusal(e, self.life.label.as_deref()))?;
-            outcome = Box::pin(self.run(decode()?)).await;
+            outcome = Box::pin(self.run(WireRequest(decode()?))).await;
         }
-        let mut result = encode(outcome.map_err(|e| refusal(e, self.life.label.as_deref()))?);
+        let mut result = outcome.map_err(|e| refusal(e, self.life.label.as_deref()))?;
         if result.action_record.is_none() && d.host.contains_key(name) {
             result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
                 name,
@@ -222,16 +263,18 @@ impl<B: Backend> Session<B> {
                 result.structured_content.as_ref().unwrap_or(&Value::Null),
             );
         }
-        if result.is_error != Some(true) {
-            self.snapshots
-                .frames
-                .remember(name, &args, result.structured_content.as_ref());
-            if result.action_record.is_some() {
+        if result.is_error != Some(true) && result.action_record.is_some() {
+            // Internal steps consume the record directly. Never serialize an
+            // action and parse it back just to extract its commit status.
+            if step {
+                reply::checked_action(&result)
+                    .map_err(|e| output_mismatch(name, "action_outcome_mismatch", e))?;
+            } else {
                 publish_action_result(&mut result)
                     .map_err(|e| output_mismatch(name, "action_outcome_mismatch", e))?
             }
         }
-        if result.is_error != Some(true) {
+        if result.is_error != Some(true) && !(step && result.action_record.is_some()) {
             if let Some(content) = &result.structured_content {
                 cua_driver_contract::validate_success_output(name, content.clone())
                     .map_err(|e| output_mismatch(name, "typed_output_mismatch", e.to_string()))?;
@@ -257,8 +300,22 @@ fn refusal(error: Refusal, label: Option<&str>) -> ToolResult {
         Refusal::Failed(e) => *e,
     }
 }
-pub(crate) fn encode(out: Outcome) -> ToolResult {
+pub(crate) fn encode<S: crate::observations::SnapshotPayload>(
+    out: Outcome,
+    rows: &crate::observations::Observations<S>,
+) -> ToolResult {
     match out {
+        Outcome::Batch(batch) => batch.render(),
+        Outcome::Activated(done) => activation(done),
+        Outcome::Windows(windows) => window_list(windows),
+        Outcome::Extra(count, answer) => crate::engine::extra::answer(count, answer),
+        Outcome::Frame(message, record) => ToolResult::text(message).with_action_record(*record),
+        Outcome::Display(d) => display(d),
+        Outcome::Pointer(p) => pointer(p),
+        Outcome::Window(data) => {
+            crate::blocking::run_blocking_section(|| observe::window_response(*data, rows))
+        }
+        Outcome::Desktop(data) => desktop_image(*data),
         Outcome::Delivered(d, p, o, r) => delivered(&d, &p, *o, r),
         Outcome::Health(report) => health_result(&report),
         Outcome::Apps(apps) => app_list(apps),
@@ -267,36 +324,5 @@ pub(crate) fn encode(out: Outcome) -> ToolResult {
         Outcome::Cursor(a) => cursor(a),
         Outcome::Permissions(p) => p.into(),
         Outcome::Reply(r) => r,
-    }
-}
-pub(crate) fn finish_recording(
-    recorder: &RecordingSession,
-    turn: PendingTurn,
-    result: &Result<Outcome, Refusal>,
-) {
-    match result {
-        Ok(Outcome::Delivered(_, _, sent, _)) => {
-            recorder.finish_turn_with_outcome(turn, "", Some(&sent.record), false)
-        }
-        Ok(Outcome::Reply(r)) => {
-            let message = r
-                .content
-                .iter()
-                .find_map(|c| {
-                    if let Content::Text { text, .. } = c {
-                        Some(text.as_str())
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or_default();
-            recorder.finish_turn_with_outcome(
-                turn,
-                message,
-                r.action_record.as_ref(),
-                r.is_error == Some(true),
-            )
-        }
-        _ => recorder.finish_turn_with_outcome(turn, "", None, result.is_err()),
     }
 }

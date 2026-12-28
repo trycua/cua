@@ -3,7 +3,9 @@
 
 use crate::protocol::{Content, ToolResult};
 use serde_json::Value;
-pub(crate) fn publish_action_result(result: &mut ToolResult) -> Result<(), String> {
+pub(super) fn checked_action(
+    result: &ToolResult,
+) -> Result<cua_driver_contract::ActionResult, String> {
     let action = result
         .action_record
         .as_ref()
@@ -23,6 +25,11 @@ pub(crate) fn publish_action_result(result: &mut ToolResult) -> Result<(), Strin
     public
         .validate_invariants()
         .map_err(|error| format!("invalid public projection: {error}"))?;
+    Ok(public)
+}
+
+pub(crate) fn publish_action_result(result: &mut ToolResult) -> Result<(), String> {
+    let public = checked_action(result)?;
     let structured =
         serde_json::to_value(public).map_err(|error| format!("projection failed: {error}"))?;
     // The breaking contract narrows machine-readable structured content. Keep

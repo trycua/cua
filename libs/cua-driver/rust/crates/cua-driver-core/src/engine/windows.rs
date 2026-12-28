@@ -113,12 +113,11 @@ impl ActivateWindow {
 pub(crate) async fn list<B: OsBackend>(
     os: &B,
     filter: WindowFilter,
-) -> Result<ToolResult, ToolResult> {
+) -> Result<WindowInventory, Refusal> {
     let os = os.clone();
-    let inventory = crate::desktop_state::spawn_blocking(move || inventory(&os, &filter))
+    crate::desktop_state::spawn_blocking(move || inventory(&os, &filter))
         .await
-        .map_err(Refusal::task)??;
-    Ok(wire::window_list(inventory))
+        .map_err(Refusal::task)?
 }
 
 fn inventory<B: OsBackend>(os: &B, filter: &WindowFilter) -> Result<WindowInventory, Refusal> {

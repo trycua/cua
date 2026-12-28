@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Desktop tools share a single adapter. The registry owns authorization,
-//! target resolution and the input lane. Native code owns OS handles, native
+//! Desktop operations share a typed adapter. The session controls access
+//! and input lanes. Native code owns OS handles, native
 //! events and the lifetime of observations made on that OS.
 
 mod cursor;
@@ -383,10 +383,10 @@ impl<B: Desktop> Backend for B {
         use NativeCommand as N;
         macro_rules! act {
             ($name:ident,$input:ident) => {
-                return said(&$input).of(act::$name(self, $input).await)
+                said(&$input).of(act::$name(self, $input).await)?
             };
         }
-        Ok(Outcome::Reply(match action {
+        Ok(match action {
             N::Click(mut input) => {
                 input.action.recorded = click;
                 act!(click, input)
@@ -404,7 +404,7 @@ impl<B: Desktop> Backend for B {
                     Some(ActualDelivery::Foreground) => RequestedDelivery::Foreground,
                     _ => RequestedDelivery::Background,
                 };
-                return Said {
+                Said {
                     did: Did::Menu(path),
                     place: Place {
                         pid: Some(pid),
@@ -413,29 +413,28 @@ impl<B: Desktop> Backend for B {
                     },
                     requested,
                 }
-                .of(Ok(sent));
+                .of(Ok(sent))?
             }
-            N::Extra(c) => extra::run(self, c).await?,
-            N::Cursor(c) => return Ok(Outcome::Cursor(self.cursor(c).await?)),
-            N::Permissions(r) => return Ok(Outcome::Permissions(self.permissions(r).await)),
+            N::Extra(c) => {
+                let (n, answer) = extra::run(self, c).await?;
+                Outcome::Extra(n, answer)
+            }
+            N::Cursor(c) => Outcome::Cursor(self.cursor(c).await?),
+            N::Permissions(r) => Outcome::Permissions(self.permissions(r).await),
             N::Desktop(read) => observe::desktop(self, read).await?,
-            N::Window(read) => observe::window::window(self, *read).await?,
-            N::Activate(a) => activate::bring_to_front(self, a).await?,
-            N::Apps => return Ok(Outcome::Apps(apps::list(self).await?)),
-            N::Windows(filter) => windows::list(self, filter).await?,
-            N::Launch(l) => {
-                return Ok(Outcome::Launched(
-                    launch::launch(self, l.validate()?).await?,
-                ))
+            N::Window(read) => {
+                Outcome::Window(Box::new(observe::window::window(self, *read).await?))
             }
-            N::Kill(pid) => {
-                return Ok(Outcome::Terminated(
-                    pid,
-                    apps::kill(self, pid, expected).await?,
-                ))
+            N::Activate(a) => Outcome::Activated(activate::bring_to_front(self, a).await?),
+            N::Apps => Outcome::Apps(apps::list(self).await?),
+            N::Windows(filter) => Outcome::Windows(windows::list(self, filter).await?),
+            N::Launch(l) => Outcome::Launched(launch::launch(self, l.validate()?).await?),
+            N::Kill(pid) => Outcome::Terminated(pid, apps::kill(self, pid, expected).await?),
+            N::Frame(f) => {
+                let (message, record) = frame::set_frame(self, f).await?;
+                Outcome::Frame(message, Box::new(record))
             }
-            N::Frame(f) => frame::set_frame(self, f).await?,
-        }))
+        })
     }
 }
 /// What a call asked for, kept while the native steps consume it.
@@ -503,7 +502,7 @@ impl<B: Desktop> TestOperation<B> {
         self.0
             .execute(action, None, None)
             .await
-            .map(crate::wire::encode)
+            .map(|out| crate::wire::encode(out, self.0.snapshots()))
             .unwrap_or_else(|e| e)
     }
 }

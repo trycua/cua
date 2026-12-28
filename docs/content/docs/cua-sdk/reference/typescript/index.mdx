@@ -162,6 +162,7 @@ function connectMcp(config, clientInfo?): Promise<any>;
 
 Connects the official SDK's `Client` to `config` over streamable HTTP.
 A provider's headers may be short-lived: fetch a fresh config per connection.
+A redirect from the endpoint is an error, never followed.
 
 #### Parameters
 

@@ -36,7 +36,7 @@ struct SettingsFileTests {
 
     @Test("only this user can read the file, also when it was written before")
     func privateFile() throws {
-        try manager.saveSettings(settings(apiKey: "key"))
+        try manager.update { $0 = settings(apiKey: "key") }
         #expect(try mode() == 0o600)
         try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
         _ = manager.getSettings()
@@ -54,7 +54,7 @@ struct SettingsFileTests {
         var saved = settings(apiKey: value)
         saved.vmLocations.append(VMLocation(name: "other", path: "/volumes/\(value)"))
         saved.cacheDirectory = value
-        try manager.saveSettings(saved)
+        try manager.update { $0 = saved }
         let loaded = manager.getSettings()
         #expect(loaded.registry?.gcs?.apiKey == value)
         #expect(loaded.cacheDirectory == value)
@@ -124,6 +124,47 @@ struct SettingsFileTests {
         #expect(names.count == count + 1)
     }
 
+    @Test("registry changes made at the same time are all kept")
+    func concurrentRegistryChanges() throws {
+        let home = folder.url
+        let changes: [@Sendable (SettingsManager) throws -> Void] = [
+            { try $0.setRegistryType(.gcs) },
+            { _ = try $0.setGHCR(registry: "registry.example.com", organization: nil) },
+            { _ = try $0.setGHCR(registry: nil, organization: "my-org") },
+            { _ = try $0.setGCS(apiUrl: "https://new.example.com", apiKey: nil) },
+            { _ = try $0.setGCS(apiUrl: nil, apiKey: "new") },
+            { try $0.setCachingEnabled(true) },
+        ]
+        for _ in 0..<10 {
+            try manager.update { settings in
+                settings = self.settings(apiKey: "old")
+                settings.registry?.type = .ghcr
+            }
+            DispatchQueue.concurrentPerform(iterations: changes.count) { index in
+                let manager = SettingsManager(layout: {
+                    LumeLayout.resolve(
+                        channel: .local, environment: ["LUME_HOME": home.path], userHome: home)
+                })
+                do { try changes[index](manager) } catch { Issue.record(error) }
+            }
+            let settings = manager.getSettings()
+            #expect(settings.registry == RegistryConfig(
+                type: .gcs,
+                ghcr: GHCRConfig(registry: "registry.example.com", organization: "my-org"),
+                gcs: GCSConfig(apiUrl: "https://new.example.com", apiKey: "new")))
+            #expect(settings.cachingEnabled)
+        }
+    }
+
+    @Test("a registry API without a URL or a key is not saved")
+    func incompleteGCS() throws {
+        #expect(throws: SettingsError.self) { try manager.setGCS(apiUrl: nil, apiKey: "k") }
+        #expect(throws: RegistryConfigError.self) {
+            try manager.setGCS(apiUrl: "https://example.com", apiKey: nil)
+        }
+        #expect(manager.getSettings().registry?.gcs == nil)
+    }
+
     @Test("a location name that means something else, or spans lines, is refused",
           arguments: ["ephemeral", "name\n", "a/b", "", "a b"])
     func locationNames(name: String) throws {
@@ -171,7 +212,7 @@ struct SettingsFileTests {
 
     @Test("debug output has no secret")
     func debugOutput() throws {
-        try manager.saveSettings(settings(apiKey: "hunter2"))
+        try manager.update { $0 = settings(apiKey: "hunter2") }
         let handle = try FileHandle(forWritingTo: file)
         try handle.seekToEnd()
         try handle.write(contentsOf: Data("# old key: hunter2\n".utf8))
@@ -194,7 +235,7 @@ struct SettingsFileTests {
                 try GCSConfig(apiUrl: url, apiKey: "k").requireSecureEndpoint()
             }
             #expect(throws: SettingsError.self, "\(url)") {
-                try manager.saveSettings(settings(apiKey: "k", apiUrl: url))
+                try manager.update { $0 = settings(apiKey: "k", apiUrl: url) }
             }
         }
     }

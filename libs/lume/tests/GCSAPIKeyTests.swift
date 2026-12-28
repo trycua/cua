@@ -22,18 +22,18 @@ struct GCSAPIKeyTests {
     private func resolve(
         argument: String? = nil,
         stdin: String? = nil,
-        saved: String = "",
+        hasSaved: Bool = false,
         environment: [String: String] = [:],
         isTerminal: Bool = false,
         prompt: () throws -> String = { throw UnexpectedPrompt() }
-    ) throws -> String {
+    ) throws -> String? {
         let pipe = Pipe()
         try pipe.fileHandleForWriting.write(contentsOf: Data((stdin ?? "").utf8))
         try pipe.fileHandleForWriting.close()
         return try GCSAPIKey.resolve(
             argument: argument,
             fromStandardInput: stdin != nil,
-            saved: saved,
+            hasSaved: hasSaved,
             environment: environment,
             standardInput: pipe.fileHandleForReading,
             isTerminal: isTerminal,
@@ -49,29 +49,28 @@ struct GCSAPIKeyTests {
     }
 
     @Test func standardInputIsReadWithoutItsNewline() throws {
-        #expect(try resolve(stdin: "\(Self.secret)\n", saved: "old") == Self.secret)
+        #expect(try resolve(stdin: "\(Self.secret)\n", hasSaved: true) == Self.secret)
         #expect(try resolve(stdin: "\(Self.secret)\r\n") == Self.secret)
         #expect(try resolve(stdin: Self.secret) == Self.secret)
     }
 
     @Test func standardInputInATerminalPrompts() throws {
         #expect(
-            try resolve(stdin: "", saved: "old", isTerminal: true, prompt: { Self.secret })
+            try resolve(stdin: "", hasSaved: true, isTerminal: true, prompt: { Self.secret })
                 == Self.secret)
     }
 
     @Test func environmentReplacesTheSavedKey() throws {
         let environment = [GCSAPIKey.environmentVariable: Self.secret]
-        #expect(try resolve(saved: "old", environment: environment) == Self.secret)
+        #expect(try resolve(hasSaved: true, environment: environment) == Self.secret)
         #expect(try resolve(argument: "arg", environment: environment) == "arg")
         #expect(try resolve(stdin: "piped", environment: environment) == "piped")
     }
 
     @Test func savedKeyIsKeptWithoutPrompting() throws {
-        #expect(try resolve(saved: Self.secret, isTerminal: true) == Self.secret)
+        #expect(try resolve(hasSaved: true, isTerminal: true) == nil)
         #expect(
-            try resolve(saved: Self.secret, environment: [GCSAPIKey.environmentVariable: ""])
-                == Self.secret)
+            try resolve(hasSaved: true, environment: [GCSAPIKey.environmentVariable: ""]) == nil)
     }
 
     @Test func missingKeyPromptsOnlyInATerminal() throws {
@@ -80,7 +79,7 @@ struct GCSAPIKeyTests {
     }
 
     @Test func emptyKeysAreRejected() {
-        #expect(throws: ValidationError.self) { try resolve(stdin: "\n", saved: "old") }
+        #expect(throws: ValidationError.self) { try resolve(stdin: "\n", hasSaved: true) }
         #expect(throws: ValidationError.self) { try resolve(argument: "") }
     }
 

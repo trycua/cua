@@ -66,6 +66,11 @@ const DEFAULT_SCOPE: &str = "openid profile offline_access organization:*";
 const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 /// Refresh this long before expiry.
 const REFRESH_SKEW_SECS: i64 = 60;
+/// Longest lifetime an access token is taken to have (a year); a date further
+/// off than a calendar holds cannot be stored.
+const MAX_EXPIRES_IN_SECS: i64 = 365 * 24 * 3600;
+/// Largest answer read from the identity provider.
+const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 /// The OS vault service of the session and the named secrets, from the
 /// channel and `CUA_ENV` (`CuaChannel::keychain_service`): `ai.cua.session`
 /// for Stable in production, `.staging` on staging, and `ai.cua.session.local`
@@ -282,10 +287,14 @@ impl Credentials {
 
     /// From an OAuth token endpoint response.
     pub fn from_token_response(v: &serde_json::Value) -> Result<Self> {
-        let access = v["access_token"].as_str().ok_or_else(|| {
-            Error::Unauthenticated("the identity provider returned no access token".into())
-        })?;
-        let expires_in = v["expires_in"].as_i64().unwrap_or(300).max(0);
+        // Not a refusal: the session a refresh was for may still be good.
+        let access = v["access_token"]
+            .as_str()
+            .ok_or_else(|| Error::Http("the identity provider returned no access token".into()))?;
+        let expires_in = v["expires_in"]
+            .as_i64()
+            .unwrap_or(300)
+            .clamp(0, MAX_EXPIRES_IN_SECS);
         let s = |k: &str| v[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
         Ok(Self {
             access_token: access.into(),
@@ -905,11 +914,17 @@ impl Store {
                 Err(e) => return Err(vault_err(e)),
             },
             #[cfg(target_os = "windows")]
-            Store::Keyring => match windows_vault().read(keyring_service(), KEYRING_ACCOUNT)? {
-                Some(s) => Some(s),
-                None if held.is_none() => return self.load_stored(Some(&self.lock()?)),
-                None => move_legacy_item(KEYRING_ACCOUNT)?,
-            },
+            Store::Keyring => {
+                // A session is several entries there: read while another
+                // process writes it, it would be part old and part new.
+                if held.is_none() {
+                    return self.load_stored(Some(&self.lock()?));
+                }
+                match windows_vault().read(keyring_service(), KEYRING_ACCOUNT)? {
+                    Some(s) => Some(s),
+                    None => move_legacy_item(KEYRING_ACCOUNT)?,
+                }
+            }
             #[cfg(target_os = "windows")]
             Store::Dpapi(d) => {
                 windows_dpapi::DpapiStore::new(d.clone(), windows_dpapi::SystemDpapi)
@@ -1031,11 +1046,12 @@ impl Store {
 
     fn remove_stored(&self) -> Result<bool> {
         match self {
-            Store::File(p) => match std::fs::remove_file(p) {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(store_err(e)),
-            },
+            Store::File(p) => {
+                let existed = remove_optional(p)?;
+                // Signing out leaves no token behind in a damaged copy.
+                remove_optional(&damaged_path(p))?;
+                Ok(existed)
+            }
             #[cfg(target_os = "macos")]
             Store::Keyring => {
                 // First, while the item itself still says a session is
@@ -1063,11 +1079,7 @@ impl Store {
                     .delete(keyring_service(), KEYRING_ACCOUNT)
                     .map_err(Error::Store)
             }
-            Store::TestKeychain(d) => match std::fs::remove_file(d.join("vault.json")) {
-                Ok(()) => Ok(true),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-                Err(e) => Err(store_err(e)),
-            },
+            Store::TestKeychain(d) => remove_optional(&d.join("vault.json")),
         }
     }
 
@@ -1788,8 +1800,13 @@ fn keychain_call<T: Send + 'static, E: Send + 'static>(
     if !keychain_noninteractive() {
         return f();
     }
-    let _quiet = macos_keychain::Quiet::new();
-    guarded(&BLOCKED_UNTIL, keychain_deadline(), f, blocked)
+    // Held by the call and not by this wait for it: what is left of a call
+    // given up on must not prompt either.
+    let quiet = move || {
+        let _quiet = macos_keychain::Quiet::new();
+        f()
+    };
+    guarded(&BLOCKED_UNTIL, keychain_deadline(), quiet, blocked)
 }
 
 #[cfg(target_os = "macos")]
@@ -2100,9 +2117,40 @@ fn vault_fallback_when(applies: bool, read: impl FnOnce() -> Option<String>) -> 
 }
 
 fn read_optional(path: &Path) -> Result<Option<String>> {
-    match std::fs::read_to_string(path) {
-        Ok(s) => Ok(Some(s)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(store_err(e)),
+    };
+    make_private(&f);
+    let mut s = String::new();
+    std::io::Read::read_to_string(&mut f, &mut s).map_err(store_err)?;
+    Ok(Some(s))
+}
+
+/// Takes other users' access to a file of the store away, when an older
+/// version, a backup or a copy left it with some. Best effort: the file may
+/// be on a read-only mount.
+fn make_private(f: &std::fs::File) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if let Ok(m) = f.metadata()
+            && m.is_file()
+            && m.permissions().mode() & 0o077 != 0
+        {
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = f;
+}
+
+/// Removes a file; whether there was one.
+fn remove_optional(path: &Path) -> Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(store_err(e)),
     }
 }
@@ -2119,13 +2167,18 @@ fn secret_entry(name: &str) -> Result<VaultEntry> {
     VaultEntry::new(keyring_service(), &format!("{KEYRING_ACCOUNT}.{name}")).map_err(store_err)
 }
 
-/// Keeps a damaged credentials file as `<name>.damaged`, owner-only. Best
-/// effort: a copy that cannot be written is not an error (the caller is
-/// already reporting the damage).
-fn keep_damaged(p: &Path, data: &[u8]) {
+/// Where a damaged credentials file is kept.
+fn damaged_path(p: &Path) -> PathBuf {
     let mut name = p.file_name().unwrap_or_default().to_os_string();
     name.push(".damaged");
-    let _ = write_private(&p.with_file_name(name), data);
+    p.with_file_name(name)
+}
+
+/// Keeps a damaged credentials file as `<name>.damaged`, owner-only, until
+/// the next sign-out. Best effort: a copy that cannot be written is not an
+/// error (the caller is already reporting the damage).
+fn keep_damaged(p: &Path, data: &[u8]) {
+    let _ = write_private(&damaged_path(p), data);
 }
 
 /// Writes a file readable only by the owner (0600 on Unix), atomically.
@@ -2148,6 +2201,35 @@ pub struct Discovery {
     pub device_authorization_endpoint: Option<String>,
     /// Revocation endpoint.
     pub revocation_endpoint: Option<String>,
+}
+
+impl Discovery {
+    /// From the discovery document `v` fetched from `issuer`.
+    fn parse(issuer: &str, v: &serde_json::Value) -> Result<Self> {
+        // OpenID Connect Discovery 4.3. A test issuer on this computer may be
+        // reached under another name than its own.
+        if issuer.starts_with("https:")
+            && v["issuer"]
+                .as_str()
+                .is_some_and(|i| i.trim_end_matches('/') != issuer)
+        {
+            return Err(Error::Http(
+                "the OIDC discovery document is another issuer's".into(),
+            ));
+        }
+        let s = |k: &str| match v[k].as_str() {
+            Some(u) if !is_secure_url(u) => Err(Error::Http(format!(
+                "the OIDC issuer returned a {k} that is not an https URL"
+            ))),
+            u => Ok(u.map(str::to_string)),
+        };
+        Ok(Discovery {
+            token_endpoint: s("token_endpoint")?.ok_or_else(incomplete)?,
+            authorization_endpoint: s("authorization_endpoint")?,
+            device_authorization_endpoint: s("device_authorization_endpoint")?,
+            revocation_endpoint: s("revocation_endpoint")?,
+        })
+    }
 }
 
 /// OIDC client settings.
@@ -2197,7 +2279,7 @@ impl Oidc {
     /// The shared client, asked for per request: most sessions only read the
     /// stored credentials, and a client reads the OS roots (F53).
     async fn http(&self) -> Result<reqwest::Client> {
-        http::shared_async(http::Shape {
+        http::shared_no_redirects(http::Shape {
             connect_timeout: Duration::from_secs(15),
             timeout: Duration::from_secs(60),
             user_agent: Some(concat!("cua-auth/", env!("CARGO_PKG_VERSION"))),
@@ -2215,15 +2297,28 @@ impl Oidc {
             .send()
             .await
             .map_err(net_err)?;
-        let status = r.status().as_u16();
-        let text = r.text().await.map_err(http_err)?;
-        let v = serde_json::from_str(&text)
-            .unwrap_or_else(|_| serde_json::json!({ "error_description": text }));
-        Ok((status, v))
+        let status = r.status();
+        if status.is_redirection() {
+            return Err(Error::Http(format!(
+                "the sign-in service answered with a redirect (HTTP {}), which is not followed",
+                status.as_u16()
+            )));
+        }
+        // An answer that is not JSON is some proxy's page: its text says
+        // nothing about the grant and stays out of errors and logs.
+        let v = serde_json::from_slice(&answer(r).await?).unwrap_or_default();
+        Ok((status.as_u16(), v))
     }
 
-    /// Fetches the discovery document.
+    /// Fetches the discovery document. The issuer and every endpoint it names
+    /// must be HTTPS, or HTTP on this computer: tokens are sent there, or the
+    /// person's browser is.
     pub async fn discover(&self) -> Result<Discovery> {
+        if !is_secure_url(&self.issuer) {
+            return Err(Error::InvalidArgument(
+                "the OIDC issuer must be an https URL (or http on this computer)".into(),
+            ));
+        }
         let url = format!("{}/.well-known/openid-configuration", self.issuer);
         let r = self.http().await?.get(&url).send().await.map_err(net_err)?;
         if !r.status().is_success() {
@@ -2232,14 +2327,8 @@ impl Oidc {
                 r.status().as_u16()
             )));
         }
-        let v: serde_json::Value = r.json().await.map_err(http_err)?;
-        let s = |k: &str| v[k].as_str().map(str::to_string);
-        Ok(Discovery {
-            token_endpoint: s("token_endpoint").ok_or_else(incomplete)?,
-            authorization_endpoint: s("authorization_endpoint"),
-            device_authorization_endpoint: s("device_authorization_endpoint"),
-            revocation_endpoint: s("revocation_endpoint"),
-        })
+        let v: serde_json::Value = serde_json::from_slice(&answer(r).await?).map_err(http_err)?;
+        Discovery::parse(&self.issuer, &v)
     }
 
     /// Exchanges the refresh token.
@@ -2261,15 +2350,20 @@ impl Oidc {
             )
             .await?;
         if status != 200 {
-            let msg = describe(&v, "your session expired; run 'cua auth login' again");
             // Only a refusal of the grant itself (`invalid_grant`, or a 401)
             // means the session is dead. Throttling, timeouts and other 4xx
             // or 5xx answers are transient and must never sign the user out.
             let dead = status == 401 || (status == 400 && v["error"] == "invalid_grant");
             return Err(if dead {
-                Error::Unauthenticated(msg)
+                Error::Unauthenticated(describe(
+                    &v,
+                    "your session expired; run 'cua auth login' again",
+                ))
             } else {
-                Error::Http(msg)
+                Error::Http(describe(
+                    &v,
+                    &format!("the sign-in service answered HTTP {status}"),
+                ))
             });
         }
         let mut n = Credentials::from_token_response(&v)?;
@@ -2300,13 +2394,47 @@ fn incomplete() -> Error {
     Error::Http("the OIDC issuer returned an incomplete discovery document".into())
 }
 
+/// Whether tokens, or the person's browser, may be sent to `url`: HTTPS, or
+/// HTTP that never leaves this computer.
+fn is_secure_url(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    let local = match u.host() {
+        Some(url::Host::Domain(d)) => d == "localhost",
+        Some(url::Host::Ipv4(a)) => a.is_loopback(),
+        Some(url::Host::Ipv6(a)) => a.is_loopback(),
+        None => return false,
+    };
+    u.scheme() == "https" || (u.scheme() == "http" && local)
+}
+
+/// The body of an identity provider's answer, up to [`MAX_ANSWER_BYTES`].
+async fn answer(mut r: reqwest::Response) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = r.chunk().await.map_err(http_err)? {
+        if body.len() + chunk.len() > MAX_ANSWER_BYTES {
+            return Err(Error::Http(
+                "the sign-in service's answer is too large".into(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 fn describe(v: &serde_json::Value, fallback: &str) -> String {
     v["error_description"]
         .as_str()
         .or_else(|| v["error"].as_str())
+        .map(printable)
         .filter(|s| !s.is_empty())
-        .unwrap_or(fallback)
-        .to_string()
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// The provider's words as one short line for a terminal or a log.
+fn printable(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).take(500).collect()
 }
 
 // ------------------------------------------------------------------ login
@@ -2504,7 +2632,8 @@ async fn begin_pkce(oidc: &Oidc, d: &Discovery) -> Result<PendingLogin, String> 
         .get(&url)
         .send()
         .await
-        .map_err(|e| format!("could not reach the identity provider: {e}"))?;
+        // The URL has this attempt's `state` in it.
+        .map_err(|e| format!("could not reach the identity provider: {}", e.without_url()))?;
     if !(r.status().is_success() || r.status().is_redirection()) {
         return Err(format!(
             "browser sign-in is not enabled for this client yet (HTTP {}); using a device code instead",
@@ -2559,6 +2688,12 @@ async fn begin_device(oidc: &Oidc, d: &Discovery) -> Result<PendingLogin> {
             "the identity provider returned an invalid device authorization response".into(),
         ));
     }
+    // Opened in the person's browser: never a file or another app's link.
+    if !is_secure_url(&verify) {
+        return Err(Error::Http(
+            "the identity provider returned a verification address that is not an https URL".into(),
+        ));
+    }
     Ok(PendingLogin {
         method: Method::Device,
         url: verify,
@@ -2569,7 +2704,7 @@ async fn begin_device(oidc: &Oidc, d: &Discovery) -> Result<PendingLogin> {
         token_endpoint: d.token_endpoint.clone(),
         pending: Pending::Device {
             device_code,
-            interval: v["interval"].as_u64().unwrap_or(5).max(1),
+            interval: v["interval"].as_u64().unwrap_or(5).clamp(1, 3600),
             expires_in: v["expires_in"].as_u64().unwrap_or(600).clamp(1, 3600),
         },
         cancel: LoginCanceller::default(),
@@ -2664,7 +2799,13 @@ impl PendingLogin {
                     Err(e) => Err(e),
                 };
                 let exchanged_ok = creds.is_ok();
+                let mut unwanted = None;
                 let kept = match creds {
+                    // Stopped during the exchange: another attempt won.
+                    Ok(c) if cancel.is_cancelled() => {
+                        unwanted = Some(c);
+                        Err(stopped())
+                    }
                     Ok(c) => save(c.clone()).await.map(|()| c),
                     Err(e) => Err(e),
                 };
@@ -2675,6 +2816,9 @@ impl PendingLogin {
                     Err(_) => ("502 Bad Gateway", Outcome::Failed),
                 };
                 respond_page(&mut browser, status, &outcome, to).await;
+                if let Some(c) = unwanted {
+                    let _ = oidc.revoke(&c).await;
+                }
                 kept
             }
             Pending::Device {
@@ -2710,6 +2854,10 @@ impl PendingLogin {
                     match polled {
                         Ok((200, v)) => {
                             let c = Credentials::from_token_response(&v)?;
+                            if cancel.is_cancelled() {
+                                let _ = oidc.revoke(&c).await;
+                                return Err(stopped());
+                            }
                             save(c.clone()).await?;
                             return Ok(c);
                         }
@@ -2745,13 +2893,15 @@ impl PendingLogin {
                         Err(e) if is_unreachable(&e) => last = Some(e),
                         Err(e) => return Err(e),
                     }
-                    if tokio::time::Instant::now() >= deadline {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
                         break;
                     }
+                    let next = (now + unit * interval as u32).min(deadline);
                     tokio::select! {
                         biased;
                         () = cancel.cancelled() => return Err(stopped()),
-                        () = tokio::time::sleep(unit * interval as u32) => {}
+                        () = tokio::time::sleep_until(next) => {}
                     }
                 }
                 Err(last.unwrap_or_else(|| {
@@ -2778,27 +2928,53 @@ async fn respond_page(
     let _ = sock.shutdown().await;
 }
 
+/// Reads one request's line and headers (GET has no body): 16 KiB and ten
+/// seconds at most.
+async fn read_head(mut sock: tokio::net::TcpStream) -> (tokio::net::TcpStream, String) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 2048];
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
+            match sock.read(&mut tmp).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+    })
+    .await;
+    let head = String::from_utf8_lossy(&buf).into_owned();
+    (sock, head)
+}
+
+/// Most connections whose request is being read at once.
+const CALLBACK_READS: usize = 16;
+
 /// Serves the loopback redirect until a request carries our `state` and a
-/// code (or an error). Bounded in connections and bytes. Returns the code
-/// and the browser's connection, answered once the code is exchanged.
+/// code (or an error). Bounded in connections and bytes; one that sends
+/// nothing (a browser opens some ahead of need) does not hold up the others.
+/// Returns the code and the browser's connection, answered once the code is
+/// exchanged.
 async fn await_callback(
     listener: &tokio::net::TcpListener,
     state: &str,
     to: Option<&ReturnTo>,
 ) -> Result<(String, tokio::net::TcpStream)> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for _ in 0..64 {
-        let (mut sock, _) = listener.accept().await.map_err(http_err)?;
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 2048];
-        // Request line and headers only (GET has no body); 16 KiB cap.
-        while !buf.windows(4).any(|w| w == b"\r\n\r\n") && buf.len() < 16 * 1024 {
-            match tokio::time::timeout(Duration::from_secs(10), sock.read(&mut tmp)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+    use tokio::io::AsyncWriteExt;
+    let mut reading = tokio::task::JoinSet::new();
+    let mut requests = 0;
+    while requests < 64 {
+        let (mut sock, head) = tokio::select! {
+            accepted = listener.accept(), if reading.len() < CALLBACK_READS => {
+                reading.spawn(read_head(accepted.map_err(http_err)?.0));
+                continue;
             }
-        }
-        let head = String::from_utf8_lossy(&buf).to_string();
+            Some(read) = reading.join_next() => match read {
+                Ok(read) => read,
+                Err(_) => continue,
+            },
+        };
+        requests += 1;
         let target = head
             .lines()
             .next()
@@ -2821,8 +2997,7 @@ async fn await_callback(
         if let Some(e) = q.get("error") {
             let msg = q
                 .get("error_description")
-                .cloned()
-                .unwrap_or_else(|| e.clone());
+                .map_or_else(|| printable(e), |d| printable(d));
             let outcome = if e == "access_denied" {
                 Outcome::Cancelled
             } else {
@@ -2868,12 +3043,23 @@ impl FileLock {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(store_err)?;
         }
-        let f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)
-            .map_err(store_err)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let f = cua_home::open_no_follow(path, &mut opts).map_err(store_err)?;
+        if !f.metadata().map_err(store_err)?.is_file() {
+            return Err(Error::Store(format!(
+                "{} is not a regular file",
+                path.display()
+            )));
+        }
+        // Another user who can open it can take the lock and keep it, and
+        // so hold up every refresh and sign-out.
+        make_private(&f);
         let deadline = std::time::Instant::now() + wait;
         loop {
             match f.try_lock() {
@@ -3093,7 +3279,7 @@ pub struct Session {
     shared: Shared,
     /// One refresh at a time in this process. Sign-in and sign-out do not
     /// wait for it.
-    refreshing: tokio::sync::Mutex<()>,
+    refreshing: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Session {
@@ -3105,7 +3291,7 @@ impl Session {
                 store,
                 cached: Arc::default(),
             },
-            refreshing: tokio::sync::Mutex::new(()),
+            refreshing: Arc::default(),
         }
     }
 
@@ -3233,11 +3419,27 @@ impl Session {
     /// Sign-in and sign-out do not wait for a refresh. One that happens
     /// while the refresh is on the network wins: the refreshed tokens are
     /// dropped (and revoked after a sign-out), not saved over it.
+    ///
+    /// A refresh that started finishes even when the caller stops waiting (a
+    /// timeout, a dropped request): the provider has spent the old refresh
+    /// token by then, and only this answer holds the next one.
     pub async fn access_token(&self, force: bool) -> Result<String> {
         let seen = self.blocking(Shared::current).await?;
         if !seen.creds.needs_refresh() && (!force || seen.rotated) {
             return Ok(seen.creds.access_token);
         }
+        let this = Self {
+            oidc: self.oidc.clone(),
+            shared: self.shared.clone(),
+            refreshing: self.refreshing.clone(),
+        };
+        tokio::spawn(async move { this.refresh_from(seen).await })
+            .await
+            .map_err(|e| Error::Http(format!("the refresh did not finish: {e}")))?
+    }
+
+    /// Refreshes the session, unless it was since `seen`.
+    async fn refresh_from(&self, seen: Current) -> Result<String> {
         let flight = self.refreshing.lock().await;
         let lock = RefreshLock::acquire(&self.shared.store).await?;
         // Another refresh may have finished while we waited for the lock.
@@ -3930,6 +4132,41 @@ mod tests {
         let stable = vault_fallback_applies(d, d, None, false, true, Stable);
         assert_eq!(vault_fallback_when(stable, read).as_deref(), Some("secret"));
         assert!(touched.get());
+    }
+
+    #[test]
+    fn a_discovery_document_must_be_the_issuers_own_and_name_secure_endpoints() {
+        let issuer = "https://idp.test/realms/r";
+        let doc = |issuer: &str, token: &str| {
+            Discovery::parse(
+                "https://idp.test/realms/r",
+                &serde_json::json!({ "issuer": issuer, "token_endpoint": token }),
+            )
+        };
+        assert!(doc(issuer, "https://idp.test/token").is_ok());
+        assert!(doc("https://idp.test/realms/r/", "https://idp.test/token").is_ok());
+        assert!(doc("https://other.test/realms/r", "https://idp.test/token").is_err());
+        assert!(doc(issuer, "http://idp.test/token").is_err());
+        for ok in [
+            "https://idp.test/x",
+            "http://127.0.0.1:8080/x",
+            "http://localhost/x",
+            "http://[::1]:1/x",
+        ] {
+            assert!(is_secure_url(ok), "{ok}");
+        }
+        for bad in [
+            "http://idp.test/x",
+            "http://localhost.idp.test/x",
+            "http://127.0.0.1@idp.test/x",
+            "http://10.0.0.1/x",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "/token",
+            "",
+        ] {
+            assert!(!is_secure_url(bad), "{bad}");
+        }
     }
 
     #[test]

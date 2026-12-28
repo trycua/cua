@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.46.23](https://github.com/trycua/cua/compare/cua-spaces-v0.46.22...cua-spaces-v0.46.23) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-keyvault:** keep power cuts from locking the vault and refuse unreadable rollback counters ([#10959](https://github.com/trycua/cua/issues/10959)) ([d1ed3cb](https://github.com/trycua/cua/commit/d1ed3cbe1c04be3c286ceb3b831f7aaa87dc32f2))
+* **cua-spaces:** ask before every delete, let the user time updates and keep agents apart ([#10941](https://github.com/trycua/cua/issues/10941)) ([e1cd0ce](https://github.com/trycua/cua/commit/e1cd0ce91584baf04f56c28f3f04be8e1dc398e6))
+* **cua-spacesd:** open private and team shares for people with non-ASCII names ([#10965](https://github.com/trycua/cua/issues/10965)) ([9180791](https://github.com/trycua/cua/commit/918079137b49707727cb9dd8cc19f2084c8426e0))
+* **cua-spaces:** keep shell profiles and saved settings, confirm shares and cancel closed joins ([#10947](https://github.com/trycua/cua/issues/10947)) ([4130d32](https://github.com/trycua/cua/commit/4130d327ada9255a38536fa7b06a37f7125347cd))
+* **cua-vmm:** identify VM processes, lock state changes and survive interrupted checkpoints ([#10942](https://github.com/trycua/cua/issues/10942)) ([c1a9985](https://github.com/trycua/cua/commit/c1a9985e2ddfd58b8b90c6bb4b3dc40c58a0b151))
+* **cua-vmm:** keep VM admission sums from wrapping and check WHPX setup by code ([#10952](https://github.com/trycua/cua/issues/10952)) ([78676f6](https://github.com/trycua/cua/commit/78676f699feff0a6c8663adaa2356c4c9d61e4b4))
+* **spaces-macos:** bundle cua 0.36.8 in Cua Spaces ([#10951](https://github.com/trycua/cua/issues/10951)) ([bad816c](https://github.com/trycua/cua/commit/bad816c62c8a8ae861fcce16984b6648a7c261b3))
+
 ## [0.46.22](https://github.com/trycua/cua/compare/cua-spaces-v0.46.21...cua-spaces-v0.46.22) (2026-12-28)
 
 

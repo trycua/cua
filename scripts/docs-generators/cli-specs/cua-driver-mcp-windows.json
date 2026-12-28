@@ -639,7 +639,7 @@
    "read_only": false
   },
   {
-   "description": "Drag between window screenshot points. Background title-bar moves, border resizes and modified drags return background_unavailable. Foreground activates the window and refuses with foreground_unavailable if the start is still covered. Foreground and desktop drags use SendInput to hold modifiers through release.",
+   "description": "Drag between window screenshot points (straight from_x/from_y to to_x/to_y, or a continuous multi-point `path` of [[x, y], ...] waypoints). Background title-bar moves, border resizes and modified drags return background_unavailable. Foreground activates the window and refuses with foreground_unavailable if the start is still covered. Foreground and desktop drags use SendInput to hold modifiers through release.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -702,6 +702,20 @@
       "items": {
        "type": "string"
       },
+      "type": "array"
+     },
+     "path": {
+      "description": "Ordered waypoints [[x, y], ...] (2–400 points, same coordinate frame as from_x/from_y). Presses once at the first point, drags continuously through every waypoint, and releases once at the last. Alternative to from_x/from_y/to_x/to_y.",
+      "items": {
+       "items": {
+        "type": "number"
+       },
+       "maxItems": 2,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 400,
+      "minItems": 2,
       "type": "array"
      },
      "pid": {
@@ -772,12 +786,7 @@
       "type": "integer"
      }
     },
-    "required": [
-     "from_x",
-     "from_y",
-     "to_x",
-     "to_y"
-    ],
+    "required": [],
     "type": "object"
    },
    "name": "drag",

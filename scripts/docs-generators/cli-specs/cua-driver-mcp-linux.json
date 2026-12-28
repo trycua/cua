@@ -613,7 +613,7 @@
    "read_only": false
   },
   {
-   "description": "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) holds the button through the path. A covering app causes target_occluded. A dialog in this app can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported background input returns background_unavailable.",
+   "description": "Drag between window screenshot points (straight from_x/from_y to to_x/to_y, or a continuous multi-point `path` of [[x, y], ...] waypoints). The X11 background virtual pointer (mpx_pointer) holds the button through the path. A covering app causes target_occluded. A dialog in this app can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. Unsupported background input returns background_unavailable.",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -691,6 +691,20 @@
       },
       "type": "array"
      },
+     "path": {
+      "description": "Ordered waypoints [[x, y], ...] (2–400 points, same coordinate frame as from_x/from_y). Presses once at the first point, drags continuously through every waypoint, and releases once at the last. Alternative to from_x/from_y/to_x/to_y.",
+      "items": {
+       "items": {
+        "type": "number"
+       },
+       "maxItems": 2,
+       "minItems": 2,
+       "type": "array"
+      },
+      "maxItems": 400,
+      "minItems": 2,
+      "type": "array"
+     },
      "pid": {
       "description": "Target process ID. Required unless scope is \"desktop\".",
       "type": "integer"
@@ -760,12 +774,7 @@
       "type": "integer"
      }
     },
-    "required": [
-     "from_x",
-     "from_y",
-     "to_x",
-     "to_y"
-    ],
+    "required": [],
     "type": "object"
    },
    "name": "drag",

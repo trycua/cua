@@ -91,8 +91,8 @@ pub trait Hovers: Perform<Hover> {
 
 #[async_trait]
 pub trait Drags: Perform<Drag> {
-    /// Both ends, in the pixels the native steps send.
-    fn drag_ends(&self, act: &Aimed<Self, Drag>) -> [(f64, f64); 2];
+    /// Ordered waypoints, in the pixels the native steps send (at least 2).
+    fn drag_waypoints(&self, act: &Aimed<Self, Drag>) -> Vec<(f64, f64)>;
     /// The agent cursor going along while a guard holds the foreground.
     fn follow(
         &self,

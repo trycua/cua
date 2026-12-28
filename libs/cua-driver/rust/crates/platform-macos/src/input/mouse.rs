@@ -866,11 +866,10 @@ pub fn click_pid(
     Ok(true)
 }
 
-/// A press-drag-release from one point to another.
-#[derive(Clone, Copy)]
+/// A press-drag-release through two or more ordered waypoints.
+#[derive(Clone)]
 pub struct Drag<'a> {
-    pub from: Aim,
-    pub to: Aim,
+    pub waypoints: Vec<Aim>,
     pub duration_ms: u64,
     pub steps: usize,
     pub modifiers: &'a [&'a str],
@@ -917,13 +916,13 @@ const DRAG_SESSION_POLL: Duration = Duration::from_millis(4);
 /// the primer pair [`PRIMER_WINDOW_LOCAL`]), and `None` before, which reads it
 /// as the screen point.
 fn background_drag_plan(
-    from: (f64, f64),
-    to: (f64, f64),
+    waypoints: &[(f64, f64)],
     steps: usize,
     duration_ms: u64,
     window_origin: Option<(f64, f64)>,
 ) -> Vec<PointerStep> {
-    let path = DragPath::new(from, to, steps);
+    let path = DragPath::through(waypoints.to_vec(), steps);
+    let (from, to) = (path.start(), path.end());
     let pause = path.pause(Duration::from_millis(duration_ms)).as_millis() as u64;
     let (origin, primer_local) = match window_origin {
         Some(origin) => (origin, PRIMER_WINDOW_LOCAL),
@@ -979,8 +978,13 @@ pub fn drag_background(
     mut observe: impl FnMut(f64, f64),
     mut session_open: impl FnMut() -> bool,
 ) -> anyhow::Result<BackgroundDragOutcome> {
-    let (from, to) = (drag.from.screen, drag.to.screen);
-    let (wid, local) = drag.from.window.ok_or_else(|| {
+    anyhow::ensure!(
+        drag.waypoints.len() >= 2,
+        "a background drag needs at least two waypoints"
+    );
+    let from = drag.waypoints[0].screen;
+    let to = drag.waypoints.last().expect("at least 2 waypoints").screen;
+    let (wid, local) = drag.waypoints[0].window.ok_or_else(|| {
         anyhow::anyhow!("a background drag needs the exact target window (window_id)")
     })?;
     let window_origin =
@@ -994,7 +998,8 @@ pub fn drag_background(
         flags: modifier_flags(drag.modifiers),
         id: gesture_id(),
     };
-    let plan = background_drag_plan(from, to, drag.steps, drag.duration_ms, window_origin);
+    let screen_points: Vec<(f64, f64)> = drag.waypoints.iter().map(|aim| aim.screen).collect();
+    let plan = background_drag_plan(&screen_points, drag.steps, drag.duration_ms, window_origin);
     let drop_point = *plan
         .iter()
         .rfind(|step| step.kind == PointerKind::Dragged)
@@ -1059,11 +1064,16 @@ pub fn drag_foreground(
     drag: Drag<'_>,
     mut observe: impl FnMut(f64, f64),
 ) -> anyhow::Result<()> {
-    let (from, to) = (drag.from.screen, drag.to.screen);
-    // The drag presses at its start and releases at its end; either landing
-    // on a prompt would answer it.
-    crate::security_prompt::refuse_points(prompt, &[from, to])?;
-    let path = DragPath::new(from, to, drag.steps);
+    anyhow::ensure!(
+        drag.waypoints.len() >= 2,
+        "a foreground drag needs at least two waypoints"
+    );
+    let screen_points: Vec<(f64, f64)> = drag.waypoints.iter().map(|aim| aim.screen).collect();
+    // Every waypoint is checked so neither the press, an interior waypoint, nor
+    // the release can land on a security prompt.
+    crate::security_prompt::refuse_points(prompt, &screen_points)?;
+    let from = screen_points[0];
+    let path = DragPath::through(screen_points, drag.steps);
     let step_delay = path.pause(Duration::from_millis(drag.duration_ms));
 
     let _invalidate_frontmost = InvalidateFrontmostOnDrop;
@@ -1494,8 +1504,7 @@ mod tests {
 
     fn drag(from: Aim, to: Aim) -> Drag<'static> {
         Drag {
-            from,
-            to,
+            waypoints: vec![from, to],
             duration_ms: 0,
             steps: 1,
             modifiers: &[],
@@ -2114,7 +2123,7 @@ mod tests {
     #[test]
     fn background_drag_plan_is_one_gesture_from_start_to_drop() {
         use PointerKind::*;
-        let plan = background_drag_plan((100.0, 200.0), (300.0, 100.0), 4, 400, None);
+        let plan = background_drag_plan(&[(100.0, 200.0), (300.0, 100.0)], 4, 400, None);
         let kinds: Vec<_> = plan.iter().map(|step| step.kind).collect();
         assert_eq!(
             kinds,
@@ -2146,11 +2155,32 @@ mod tests {
     }
 
     #[test]
+    fn background_drag_plan_follows_multipoint_waypoints_with_single_press_and_release() {
+        use PointerKind::*;
+        let plan = background_drag_plan(&[(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)], 4, 400, None);
+        let gesture: Vec<_> = plan[3..]
+            .iter()
+            .map(|step| (step.kind, step.point))
+            .collect();
+        assert_eq!(
+            gesture,
+            [
+                (Down, (0.0, 0.0)),
+                (Dragged, (50.0, 0.0)),
+                (Dragged, (100.0, 0.0)),
+                (Dragged, (100.0, 50.0)),
+                (Dragged, (100.0, 100.0)),
+                (Up, (100.0, 100.0)),
+            ]
+        );
+    }
+
+    #[test]
     fn macos_27_background_drag_stamps_window_local_points() {
         // A window at (170, 194): on macOS 27 a screen-point stamp at
         // (270, 294) would land at (270, 294) inside the window, not (100, 100).
         let origin = (170.0, 194.0);
-        let plan = |origin| background_drag_plan((270.0, 294.0), (370.0, 394.0), 2, 0, origin);
+        let plan = |origin| background_drag_plan(&[(270.0, 294.0), (370.0, 394.0)], 2, 0, origin);
         let stamps: Vec<_> = plan(Some(origin))
             .iter()
             .map(|step| (step.kind, step.local))
@@ -2182,7 +2212,7 @@ mod tests {
 
     #[test]
     fn background_drag_plan_keeps_one_drag_for_zero_steps() {
-        let plan = background_drag_plan((0.0, 0.0), (10.0, 0.0), 0, 0, None);
+        let plan = background_drag_plan(&[(0.0, 0.0), (10.0, 0.0)], 0, 0, None);
         let drags: Vec<_> = plan
             .iter()
             .filter(|step| step.kind == PointerKind::Dragged)

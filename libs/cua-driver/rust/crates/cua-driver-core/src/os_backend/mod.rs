@@ -10,7 +10,7 @@ pub use cursor::{CursorAnswer, CursorCommand};
 mod input;
 pub use input::{
     invalid_pointer_arguments, scale_points, Click, Drag, FocusClick, Hover, Input, Key, Scroll,
-    Text, FOCUS_CLICK_SETTLE,
+    Text, FOCUS_CLICK_SETTLE, MAX_DRAG_WAYPOINTS,
 };
 #[cfg(test)]
 mod boundary_guard;

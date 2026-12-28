@@ -237,11 +237,10 @@ pub(crate) fn keyboard_routes(desktop: Desktop) -> &'static [KeyboardRoute] {
     }
 }
 
-/// One desktop-frame drag.
+/// One desktop-frame drag through two or more ordered waypoints.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DesktopDrag<'a> {
-    pub from: (i32, i32),
-    pub to: (i32, i32),
+    pub path: &'a [(i32, i32)],
     pub steps: usize,
     pub duration_ms: u64,
     pub button: u8,

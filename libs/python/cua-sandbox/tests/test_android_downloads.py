@@ -4,13 +4,18 @@ unpacked or run before its digest matched the pin."""
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
+import http.server
 import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
+import tarfile
+import threading
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -219,6 +224,26 @@ def test_the_lock_has_a_digest_for_every_package():
         assert algorithm == "sha512" and len(base64.b64decode(digest)) == 64, path
 
 
+def test_the_lock_has_no_vulnerable_archive_or_image_parser():
+    found = {}
+    for path, package in _lock()["packages"].items():
+        name = path.rpartition("node_modules/")[2]
+        if name in ("tar", "extract-zip", "file-type"):
+            version = tuple(int(part) for part in package["version"].split("."))
+            found.setdefault(name, []).append((package.get("name", name), version))
+    # Every release of extract-zip itself is affected.
+    assert [name for name, _ in found["extract-zip"]] == ["@electron-internal/extract-zip"]
+    assert all(version >= (8, 0, 2) for _, version in found["tar"])
+    assert all(version >= (21, 3, 1) for _, version in found["file-type"])
+
+
+def _unedited_sources() -> dict[str, str]:
+    sources: dict[str, str] = {}
+    for file, old, _ in android._BUBBLEWRAP_EDITS:
+        sources[file] = sources.get(file, "") + old + "\n"
+    return sources
+
+
 @pytest.fixture
 def npm(tmp_path, monkeypatch):
     """A stand-in for ``npm ci`` that installs what ``npm.*`` says."""
@@ -228,14 +253,17 @@ def npm(tmp_path, monkeypatch):
         version = BUBBLEWRAP_VERSION
         gradle = "gradle-8.11.1-bin.zip"
         returncode = 0
+        sources: dict[str, str] = {}
         calls: list[list[str]] = []
 
     npm = Npm()
     npm.calls = []
+    npm.sources = _unedited_sources()
 
     def run(argv, **kwargs):
         npm.calls.append(argv)
-        assert argv[:2] == ["npm", "ci"] and "--ignore-scripts" in argv
+        assert argv[:2] == ["npm", "ci"]
+        assert {"--ignore-scripts", "--engine-strict"} <= set(argv)
         root = Path(argv[argv.index("--prefix") + 1])
         for name in ("package.json", "package-lock.json"):
             pinned = android._BUBBLEWRAP_LOCK_DIR / name
@@ -251,6 +279,9 @@ def npm(tmp_path, monkeypatch):
             (modules / "@bubblewrap" / package / "package.json").write_text(
                 json.dumps({"version": npm.version})
             )
+        for file, code in npm.sources.items():
+            (modules / file).parent.mkdir(parents=True, exist_ok=True)
+            (modules / file).write_text(code)
         (modules / ".bin").mkdir()
         (modules / ".bin/bubblewrap").write_text("")
         return subprocess.CompletedProcess(argv, npm.returncode, "", "EINTEGRITY")
@@ -275,14 +306,25 @@ def test_bubblewrap_is_installed_once_from_the_lock(npm):
     pin = f"distributionSha256Sum={android._BUBBLEWRAP_GRADLE_SHA256}"
     assert properties.read_text().splitlines()[-1] == pin
 
+    for file, old, new in android._BUBBLEWRAP_EDITS:
+        text = (binary.parent.parent / file).read_text()
+        assert old not in text and new in text
+
     assert android._bubblewrap_bin("npm", {}) == binary
     assert len(npm.calls) == 1
     assert len(os.listdir(npm.home / "bubblewrap")) == 2
 
 
-def test_another_pin_is_another_install(npm, monkeypatch):
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("_BUBBLEWRAP_GRADLE_SHA256", "0" * 64),
+        ("_BUBBLEWRAP_EDITS", android._BUBBLEWRAP_EDITS[:-1]),
+    ],
+)
+def test_another_pin_is_another_install(npm, monkeypatch, name, value):
     first = android._bubblewrap_bin("npm", {})
-    monkeypatch.setattr(android, "_BUBBLEWRAP_GRADLE_SHA256", "0" * 64)
+    monkeypatch.setattr(android, name, value)
     assert android._bubblewrap_bin("npm", {}) != first
 
 
@@ -292,6 +334,10 @@ def test_another_pin_is_another_install(npm, monkeypatch):
         ({"returncode": 1}, "EINTEGRITY"),
         ({"version": "9.9.9"}, "expected 1.28.1"),
         ({"gradle": "gradle-9.0-bin.zip"}, "does not use the pinned gradle"),
+        (
+            {"sources": {file: "" for file in _unedited_sources()}},
+            "does not have the expected code",
+        ),
     ],
 )
 def test_a_bad_bubblewrap_install_is_not_kept(npm, change, message):
@@ -300,3 +346,95 @@ def test_a_bad_bubblewrap_install_is_not_kept(npm, change, message):
     with pytest.raises(RuntimeError, match=message):
         android._bubblewrap_bin("npm", {})
     assert os.listdir(npm.home / "bubblewrap") == []
+
+
+# Runs the packages of the lock, as the overrides replace APIs that Bubblewrap calls.
+_REAL_BUBBLEWRAP = """
+const fs = require("fs");
+const path = require("path");
+const [modules, dir] = process.argv.slice(1);
+const Jimp = require(path.join(modules, "jimp"));
+const { ImageHelper } = require(path.join(modules, "@bubblewrap/core/dist/lib/ImageHelper"));
+const { util } = require(path.join(modules, "@bubblewrap/core"));
+(async () => {
+  for (const mime of ["image/png", "image/jpeg", "image/bmp", "image/gif", "image/tiff"]) {
+    const icon = await new Jimp(8, 8, 0xff0000ff).getBufferAsync(mime);
+    const file = path.join(dir, mime.split("/")[1] + ".png");
+    await new ImageHelper().saveIcon({ data: icon }, 4, file);
+    if ((await Jimp.read(file)).getWidth() !== 4) throw new Error(mime);
+  }
+  for (const [unpack, archive] of [["unzipFile", "a.zip"], ["untar", "a.tar.gz"]]) {
+    const out = path.join(dir, unpack);
+    fs.mkdirSync(out);
+    await util[unpack](path.join(dir, archive), out);
+    if (fs.readFileSync(path.join(out, "d/f.txt"), "utf8") !== "hello") throw new Error(unpack);
+  }
+  console.log("all ok");
+})().catch((e) => { console.error(e); process.exit(1); });
+"""
+
+
+def _node(*args, env: dict | None = None) -> str:
+    result = subprocess.run(
+        ["node", *map(str, args)], capture_output=True, text=True, env=env, timeout=60
+    )
+    assert result.returncode == 0, result.stderr
+    return result.stdout
+
+
+@pytest.mark.skipif(
+    os.environ.get("CUA_TEST_REAL_BUBBLEWRAP") != "1",
+    reason="downloads npm packages; set CUA_TEST_REAL_BUBBLEWRAP=1",
+)
+def test_the_locked_bubblewrap_runs(tmp_path, monkeypatch):
+    monkeypatch.setattr(android, "cua_home", lambda: tmp_path / "home")
+    binary = android._bubblewrap_bin(shutil.which("npm"), dict(os.environ))
+    modules = binary.parent.parent
+
+    # From a website to an Android project, as _build_pwa_apk does it.
+    site, project = tmp_path / "site", tmp_path / "project"
+    site.mkdir()
+    project.mkdir()
+    render = "new (require(process.argv[1]))(512, 512, 0xff0000ff).write(process.argv[2])"
+    _node("-e", render, modules / "jimp", site / "icon.png")
+    icon = {"src": "/icon.png", "sizes": "512x512", "type": "image/png"}
+    (site / "manifest.json").write_text(
+        json.dumps({"name": "App", "short_name": "App", "start_url": "/", "icons": [icon]})
+    )
+    config = tmp_path / ".bubblewrap" / "config.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps({"jdkPath": "/jdk", "androidSdkPath": "/sdk"}))
+    env = {
+        **os.environ,
+        "HOME": str(tmp_path),
+        "USERPROFILE": str(tmp_path),
+        "BUBBLEWRAP_NODE_MODULES": str(modules),
+    }
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=site)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/manifest.json"
+        init = Path(android.__file__).parent / "_bw_init.js"
+        _node(init, url, project, "com.example.app", env=env)
+        update = subprocess.run(
+            [str(binary), "update", "--skipPwaValidation"],
+            capture_output=True,
+            text=True,
+            cwd=project,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+        )
+        server.shutdown()
+    assert update.returncode == 0, update.stdout + update.stderr
+    launcher = project / "app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"
+    assert launcher.read_bytes().startswith(b"\x89PNG")
+
+    with zipfile.ZipFile(tmp_path / "a.zip", "w") as archive:
+        archive.writestr("d/f.txt", "hello")
+    with tarfile.open(tmp_path / "a.tar.gz", "w:gz") as archive:
+        member = tarfile.TarInfo("d/f.txt")
+        member.size = 5
+        archive.addfile(member, io.BytesIO(b"hello"))
+    # A promise that never settles also exits with 0, but prints nothing.
+    assert "all ok" in _node("-e", _REAL_BUBBLEWRAP, modules, tmp_path)

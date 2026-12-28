@@ -80,6 +80,30 @@ _CMDLINE_TOOLS = {
 #: ``package.json`` and ``package-lock.json`` of the pinned Bubblewrap. The lock
 #: has the SHA-512 of every package. Update it with ``BUBBLEWRAP_VERSION``.
 _BUBBLEWRAP_LOCK_DIR = Path(__file__).parent / "bubblewrap"
+#: Bubblewrap depends on releases of extract-zip and file-type with known
+#: vulnerabilities, so ``package.json`` overrides them. Their fixed replacements
+#: have another API; each (file, old code, new code) here moves a caller to it.
+_BUBBLEWRAP_EDITS = (
+    # extract-zip has no fixed release. Its replacement returns a promise and is
+    # native code. Only Bubblewrap's own JDK and SDK installers unzip, and we
+    # never run those, so load it on use.
+    (
+        "@bubblewrap/core/dist/lib/util.js",
+        'const extractZip = require("extract-zip");\n',
+        "",
+    ),
+    (
+        "@bubblewrap/core/dist/lib/util.js",
+        "const extractZipPromise = (0, util_1.promisify)(extractZip);",
+        'const extractZipPromise = (...args) => require("extract-zip").extract(...args);',
+    ),
+    # Detects the format of every icon.
+    (
+        "@jimp/core/dist/utils/image-bitmap.js",
+        "_fileType.default.fromBuffer(buffer)",
+        "_fileType.default.fileTypeFromBuffer(buffer)",
+    ),
+)
 #: The Gradle that Bubblewrap's project template downloads to build the APK, as published at
 #: https://services.gradle.org/distributions/gradle-8.11.1-bin.zip.sha256
 _BUBBLEWRAP_GRADLE = "gradle-8.11.1-bin.zip"
@@ -438,6 +462,16 @@ def _reusable_avd(name: str, env: dict) -> bool:
     return True
 
 
+def _adapt_bubblewrap(modules: Path) -> None:
+    """Make the packages in ``modules`` call the APIs of the versions the lock overrides."""
+    for name, old, new in _BUBBLEWRAP_EDITS:
+        path = modules / name
+        text = path.read_text(encoding="utf-8")
+        if text.count(old) != 1:
+            raise RuntimeError(f"bubblewrap's {name} does not have the expected code: {old}")
+        path.write_text(text.replace(old, new), encoding="utf-8")
+
+
 def _pin_gradle(core: Path) -> None:
     """Make every project of the Bubblewrap at ``core`` check the Gradle it downloads."""
     properties = core / "template_project" / "gradle" / "wrapper" / "gradle-wrapper.properties"
@@ -460,7 +494,10 @@ def _bubblewrap_bin(npm: str, env: dict) -> Path:
     complete, so an install made from other pins is never used.
     """
     lock = [(_BUBBLEWRAP_LOCK_DIR / n).read_bytes() for n in ("package.json", "package-lock.json")]
-    pins = hashlib.sha256(b"\0".join([*lock, _BUBBLEWRAP_GRADLE_SHA256.encode()])).hexdigest()
+    edits = json.dumps(_BUBBLEWRAP_EDITS).encode()
+    pins = hashlib.sha256(
+        b"\0".join([*lock, _BUBBLEWRAP_GRADLE_SHA256.encode(), edits])
+    ).hexdigest()
     root = cua_home() / "bubblewrap" / f"{BUBBLEWRAP_VERSION}-{pins[:16]}"
     ext = ".cmd" if _plat.system().lower() == "windows" else ""
     binary = Path("node_modules") / ".bin" / f"bubblewrap{ext}"
@@ -475,7 +512,17 @@ def _bubblewrap_bin(npm: str, env: dict) -> Path:
         (install / "package-lock.json").write_bytes(lock[1])
         _run_step(
             "Installing bubblewrap (npm ci)",
-            [npm, "ci", "--prefix", str(install), "--ignore-scripts", "--no-audit", "--no-fund"],
+            [
+                npm,
+                "ci",
+                "--prefix",
+                str(install),
+                "--ignore-scripts",
+                # Refuse a Node.js the packages do not run on, instead of warning.
+                "--engine-strict",
+                "--no-audit",
+                "--no-fund",
+            ],
             env=env,
             timeout=300,
         )
@@ -489,6 +536,7 @@ def _bubblewrap_bin(npm: str, env: dict) -> Path:
                 )
         if not (install / binary).exists():
             raise RuntimeError(f"bubblewrap {BUBBLEWRAP_VERSION} has no {binary}")
+        _adapt_bubblewrap(install / "node_modules")
         _pin_gradle(packages / "core")
         _publish_dir(install, root, binary)
     return root / binary
@@ -886,7 +934,7 @@ class AndroidEmulatorRuntime(Runtime):
         if not node or not npm:
             raise RuntimeError(
                 "node/npm not found on PATH; required for pwa_install.\n"
-                "Install Node.js: https://nodejs.org/"
+                "Install Node.js 22.12 or newer: https://nodejs.org/"
             )
         bw = _bubblewrap_bin(npm, env)
 

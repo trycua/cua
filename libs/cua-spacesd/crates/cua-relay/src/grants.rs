@@ -23,6 +23,11 @@
 //!   spacesd), until the account has been authorized again at its old role
 //!   or the mark outlives every ticket that could predate it.
 //!
+//! A signed file link (`/files?...&sig=`) names the account it was signed
+//! for the same way ([`parse_link`]) and is held to the same marks, and to
+//! one more rule: an account the relay has not seen on the machine is
+//! refused ([`crate::server::Relay`]'s `link_allowed`).
+//!
 //! Requests and revokes are ordered by a sequence number, not by the clock,
 //! which ties within a millisecond and can step back ([`Stamp`]). The clock
 //! only says when: for the horizon, and against a ticket's `iat`.
@@ -227,6 +232,56 @@ pub fn parse_ticket(ticket: &str) -> Option<TicketInfo> {
     })
 }
 
+/// The machine route signed file links open
+/// (`cua_proto::metadata::FILES_PATH`).
+pub const FILES_PATH: &str = "/files";
+/// Signed link parameter: the account it was signed for (the assertion's
+/// `sub`).
+pub const LINK_USER: &str = "by";
+/// Signed link parameter: the signing call's relay assertion `iat`.
+pub const LINK_ISSUED: &str = "iat";
+/// Signed link parameter: the enrolled device whose call signed it.
+pub const LINK_DEVICE: &str = "dev";
+
+/// The parameters of a signed link. The relay and the machine both read
+/// links with this, so they cannot disagree about what one says: a repeated
+/// or undecodable parameter is refused, never resolved to one of its values.
+pub fn link_params(query: &str) -> Result<BTreeMap<String, String>, &'static str> {
+    let mut found = BTreeMap::new();
+    for (k, v) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        let v = String::from_utf8(percent_bytes(v)).map_err(|_| "undecodable parameter")?;
+        if found.insert(k.to_owned(), v).is_some() {
+            return Err("repeated parameter");
+        }
+    }
+    Ok(found)
+}
+
+/// Whom a signed file link was signed for, read without verifying it (the
+/// machine checks the signature, which covers these). `forwarded` is the path
+/// and query the machine gets. `Ok(None)` when it is not a link to files, or
+/// one of the machine's own token, which names no account.
+pub fn parse_link(forwarded: &str) -> Result<Option<TicketInfo>, &'static str> {
+    let (path, query) = forwarded.split_once('?').unwrap_or((forwarded, ""));
+    if percent_decode(path).trim_end_matches('/') != FILES_PATH {
+        return Ok(None);
+    }
+    let mut q = link_params(query)?;
+    let issued = match q.remove(LINK_ISSUED) {
+        Some(iat) => Some(iat.parse().map_err(|_| "invalid iat")?),
+        None => None,
+    };
+    let user = q.remove(LINK_USER).unwrap_or_default();
+    let device = q.remove(LINK_DEVICE);
+    Ok(
+        (!user.is_empty() || device.is_some()).then_some(TicketInfo {
+            user,
+            issued,
+            device,
+        }),
+    )
+}
+
 /// The header the web viewer sends its ticket in (the machine's
 /// `cua_proto::metadata::ENV_AUTHORIZATION`).
 pub const VIEWER_TICKET_HEADER: &str = "x-cua-env-authorization";
@@ -292,13 +347,18 @@ pub fn tickets_in(uri: &axum::http::Uri, headers: &axum::http::HeaderMap) -> Vec
 }
 
 fn percent_decode(value: &str) -> String {
+    String::from_utf8_lossy(&percent_bytes(value)).into_owned()
+}
+
+fn percent_bytes(value: &str) -> Vec<u8> {
+    let hex = |b: u8| char::from(b).to_digit(16).map(|d| d as u8);
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
-                out.push(b);
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(hi << 4 | lo);
                 i += 3;
                 continue;
             }
@@ -306,7 +366,7 @@ fn percent_decode(value: &str) -> String {
         out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -663,6 +723,10 @@ impl Grants {
 pub const TICKET_REVOKED: &str =
     "your access to this machine changed after this ticket was issued; reconnect to get a new one";
 
+/// Why a signed file link is refused.
+pub const LINK_REVOKED: &str =
+    "the access this link was signed with has changed; ask for a new link";
+
 /// Whether a ticket for an account with mark `revoked` may be used, given
 /// how it was last seen and its role now (`None`: no access).
 pub fn ticket_allowed(
@@ -736,6 +800,39 @@ mod tests {
         assert_eq!(t.issued, Some(42));
         assert!(parse_ticket("t0").is_none());
         assert!(parse_ticket("v1.!!.x").is_none());
+    }
+
+    #[test]
+    fn a_signed_link_names_its_account_and_is_read_one_way_only() {
+        let link = parse_link;
+        assert_eq!(
+            link("/files?path=%2Fa&method=GET&exp=1&by=bob&iat=42&dev=d1&sig=x"),
+            Ok(Some(TicketInfo {
+                user: "bob".into(),
+                issued: Some(42),
+                device: Some("d1".into()),
+            }))
+        );
+        // A link of the machine's own token names no account.
+        assert_eq!(link("/files?path=%2Fa&method=GET&exp=1&sig=x"), Ok(None));
+        // Other routes keep their own parameters.
+        assert_eq!(link("/app?by=x&by=y&sig=x"), Ok(None));
+        // The path is recognized however it is written.
+        for path in ["/files/", "/%66iles"] {
+            assert_eq!(
+                link(&format!("{path}?by=bob&sig=x")).unwrap().unwrap().user,
+                "bob"
+            );
+        }
+        // Nothing with two readings.
+        for q in [
+            "by=ada&by=bob&sig=x",
+            "by=bob&iat=1&iat=9&sig=x",
+            "by=bob&iat=soon&sig=x",
+            "by=%FF&sig=x",
+        ] {
+            assert!(link(&format!("/files?{q}")).is_err(), "{q}");
+        }
     }
 
     #[test]

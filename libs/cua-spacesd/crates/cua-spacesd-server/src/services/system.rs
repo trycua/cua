@@ -584,9 +584,9 @@ async fn run_power_command(mode: ShutdownMode) {
 }
 
 /// Only the root-token holder (the Space's owner through its own
-/// credential) may attach or detach a relay: never a relay caller, a view
-/// share or a viewer ticket, and never an unauthenticated loopback caller
-/// when a token exists.
+/// credential) may set the driver up (`Init`), stop it, or attach or detach
+/// a relay: never a relay caller, a view share or a viewer ticket, and never
+/// an unauthenticated loopback caller when a token exists.
 fn require_root(caller: &crate::auth::CallerIdentity, what: &str) -> Result<(), Status> {
     if caller.asserted || caller.viewer.is_some() {
         return Err(status(
@@ -719,6 +719,10 @@ impl SystemService for SystemServiceImpl {
     }
 
     async fn init(&self, request: Request<InitRequest>) -> Result<Response<InitResponse>, Status> {
+        // It sets the token, the machine's identity and trust, and what every
+        // process starts with. A bootstrap Init has no credential yet and
+        // passes: the first one becomes the owner.
+        require_root(&crate::auth::caller(&request), "initialize the driver")?;
         // Gateway bootstrap: an Init that reached us without a token (the
         // driver has none yet on a non-loopback bind) must carry one.
         let bootstrapping = self.ctx.access_mode() == crate::auth::AccessMode::Bootstrap
@@ -976,6 +980,7 @@ impl SystemService for SystemServiceImpl {
         &self,
         request: Request<ShutdownRequest>,
     ) -> Result<Response<ShutdownResponse>, Status> {
+        require_root(&crate::auth::caller(&request), "shut the driver down")?;
         let body = request.into_inner();
         let mode = ShutdownMode::try_from(body.mode)
             .ok()

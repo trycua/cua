@@ -7,6 +7,7 @@ the machine's name replaced by stubs.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import os
@@ -199,7 +200,9 @@ async def test_an_installed_uv_is_used(tmp_path):
 
 
 async def test_windows_downloads_no_uv():
-    assert (await _uv_command("windows")).startswith("uv add ")
+    encoded = (await _uv_command("windows")).rpartition(" ")[2]
+    script = base64.b64decode(encoded).decode("utf-16-le")
+    assert "& 'uv' 'add' " in script and "http" not in script
 
 
 def test_the_uv_pin_is_part_of_the_cache_key(tmp_path, monkeypatch):

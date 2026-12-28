@@ -32,6 +32,12 @@ def _failed(code=1, stderr="boom"):
     return {"success": False, "return_code": code, "stderr": stderr}
 
 
+def _readable(command: str) -> str:
+    """``command``, with an encoded PowerShell script as text."""
+    head, encoded, script = command.partition("-EncodedCommand ")
+    return head + encoded + base64.b64decode(script).decode("utf-16-le") if encoded else command
+
+
 def _file(path: Path, content: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
@@ -323,11 +329,11 @@ def guest(monkeypatch):
     class Executor(executor.LayerExecutor):
         async def run_command(self, command, timeout=None):
             seen.commands.append(command)
-            if seen.fail and seen.fail in command:
+            if seen.fail and seen.fail in _readable(command):
                 return _failed(seen.code)
             return dict(OK)
 
-        async def write_file(self, path, content_b64, timeout=None):
+        async def write_file(self, path, content_b64, timeout=None, *, permissions=None):
             seen.files[path] = base64.b64decode(content_b64)
             return dict(OK)
 
@@ -457,9 +463,9 @@ async def test_a_qemu_build_has_a_token_only_while_it_runs(qemu_host, base, os_t
 
 
 STEPS = {
-    "env": (Image.windows("11").env(A="1"), "setx A"),
+    "env": (Image.windows("11").env(A="1"), "SetEnvironmentVariable('A'"),
     "run": (Image.windows("11").run("setup.exe"), "setup.exe"),
-    "install": (Image.windows("11").winget_install("Foo.Bar"), "winget install"),
+    "install": (Image.windows("11").winget_install("Foo.Bar"), "'winget' 'install'"),
 }
 
 
@@ -488,9 +494,8 @@ async def test_a_failed_token_removal_fails_without_shutdown(qemu_host, base, mo
     assert _cached_in(overlay.images_dir()) == []
 
 
-@pytest.mark.parametrize("fail", ["#!/bin/sh", "export A="])
-async def test_a_failed_linux_env_step_fails_the_build(qemu_host, base, fail):
-    qemu_host.fail = fail
+async def test_a_failed_linux_env_step_fails_the_build(qemu_host, base):
+    qemu_host.fail = "/etc/profile.d/cua-env.sh"
     with pytest.raises(RuntimeError, match="boom") as error:
         await build.build_user_image(Image.linux().env(A="hunter2"), base)
     assert "hunter2" not in str(error.value)
@@ -502,7 +507,9 @@ async def test_hyperv_builds_and_keys_env_files_and_layers(hyperv_host, tmp_path
     image = Image.windows("11").env(A="1").copy(str(source), "C:\\app\\config.json").run("go.exe")
     resolve = hyperv_host.runtime._resolve_backing_disk
     first = await resolve(image)
-    assert 'setx A "1" /M' in hyperv_host.commands and "go.exe" in hyperv_host.commands
+    set_env, *_ = map(_readable, hyperv_host.commands)
+    assert "SetEnvironmentVariable('A', '1', 'Machine')" in set_env
+    assert "go.exe" in hyperv_host.commands
     assert hyperv_host.files == {"C:\\app\\config.json": b"one"}
     assert await resolve(image) == first and hyperv_host.booted == 1
 

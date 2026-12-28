@@ -16,14 +16,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-import shlex
 import time
 import uuid
 from pathlib import Path
 from typing import Optional
 
 from cua_sandbox._atomic import publish, staging_dir
+from cua_sandbox._guest_commands import write_env
 from cua_sandbox.builder import build_guest, cache
 from cua_sandbox.builder._downloads import FETCH_VERIFIED_SH
 from cua_sandbox.builder.overlay import (
@@ -301,9 +300,6 @@ async def _build_linux_base(version: str, base_path: Path) -> Path:
     raise NotImplementedError("Linux base image building not yet implemented")
 
 
-_ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-
-
 def has_build_work(image: Image) -> bool:
     """Whether anything on this image has to be baked into a user disk.
 
@@ -324,39 +320,13 @@ def _require_success(result: dict, what: str) -> None:
 async def _apply_env(executor, image: Image) -> None:
     """Bake ``.env()`` variables into the image being built.
 
-    Linux/macOS get a sourceable ``/etc/profile.d/cua-env.sh`` (the same file the
-    Docker and Lume runtimes write, and the one ``LayerExecutor`` sources before
-    each ``run`` layer). Windows gets machine-scoped ``setx`` variables.
+    Linux/macOS get a sourceable ``/etc/profile.d/cua-env.sh``, the one
+    ``LayerExecutor`` sources before each ``run`` layer. Windows gets
+    machine-scoped variables.
     """
-    if not image._env:
-        return
-
-    for key, _ in image._env:
-        if not _ENV_NAME_RE.fullmatch(key):
-            raise ValueError(f"Unsafe env var name: {key!r}")
-
-    if image.os_type == "windows":
-        for key, value in image._env:
-            _require_success(
-                await executor.run_command(f'setx {key} "{value}" /M'), f"Setting {key}"
-            )
-        return
-
-    sudo = "echo lume | sudo -S" if image.os_type == "macos" else "sudo"
     _require_success(
-        await executor.run_command(
-            f"printf '#!/bin/sh\\n' | {sudo} tee /etc/profile.d/cua-env.sh > /dev/null"
-        ),
-        "Creating /etc/profile.d/cua-env.sh",
+        await write_env(executor, image._env, image.os_type), "Setting the environment variables"
     )
-    for key, value in image._env:
-        _require_success(
-            await executor.run_command(
-                f"printf 'export {key}=%s\\n' {shlex.quote(value)} "
-                f"| {sudo} tee -a /etc/profile.d/cua-env.sh > /dev/null"
-            ),
-            f"Setting {key}",
-        )
 
 
 async def apply_build_steps(executor, image: Image) -> None:

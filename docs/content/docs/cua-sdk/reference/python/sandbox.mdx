@@ -1143,8 +1143,9 @@ def to_cloud_init() -> str
 
 Generate a cloud-init user-data script from the image layers.
 
-Raises `ValueError` for a `pwa_install` layer with an unsafe manifest
-URL or with `builder="bubblewrap"`.
+Raises `ValueError` for an unsafe environment variable name or package
+spec, and for a `pwa_install` layer with an unsafe manifest URL or with
+`builder="bubblewrap"`.
 
 #### Image.local_support
 

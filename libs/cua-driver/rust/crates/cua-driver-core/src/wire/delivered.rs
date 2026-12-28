@@ -123,10 +123,7 @@ pub(crate) fn delivered(
         image,
     } = outcome;
     record.requested_delivery = requested;
-    // Only what the contract publishes as evidence confirms an effect.
-    if record.validate().is_err() && record.effect == ActionEffect::Confirmed {
-        record.effect = ActionEffect::Unverifiable;
-    }
+    record.effect = record.supported_effect();
     let mut text = format!(
         "{} {}{}{}.",
         lead(record.effect),

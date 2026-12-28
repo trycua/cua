@@ -1363,6 +1363,40 @@ fn refusals_without_a_tool_result_keep_their_reason() {
 }
 
 #[test]
+fn a_custom_delivery_matches_the_wire_even_without_native_finalization() {
+    use crate::{
+        action_record::{ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery},
+        driver::Outcome,
+        os_backend::{DeliveryOutcome, Did, Place},
+    };
+    let recorder = RecordingSession::new();
+    let dir = tempfile::tempdir().unwrap();
+    recorder.inner.lock().unwrap().recorder = Recorder::Live(live_at(dir.path()));
+    let mut turn = dispatch_pending(dir.path());
+    turn.click_point = None;
+    let sent = DeliveryOutcome::sent(
+        ActionTransport::LinuxAtSpiAction,
+        ActualDelivery::Foreground,
+    )
+    .effect(ActionEffect::Confirmed);
+    let outcome = Outcome::Delivered(
+        Did::Click {
+            button: "left".into(),
+            count: 1,
+            modifiers: vec![],
+        },
+        Place::default(),
+        Box::new(sent),
+        RequestedDelivery::Foreground,
+    );
+    recorder.finish_call(turn, &Ok(outcome));
+    let action: Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("action.json")).unwrap()).unwrap();
+    assert_eq!(action["action_truth"]["requested_delivery"], "foreground");
+    assert_eq!(action["action_truth"]["effect"], "unverifiable");
+}
+
+#[test]
 fn failed_click_preserves_the_minimized_refusal_and_any_attached_record() {
     use crate::{
         action_record::{ActionEffect, ActionTransport, RequestedDelivery},
@@ -1975,21 +2009,22 @@ fn moved_window() -> Vec<u8> {
     crate::image_utils::encode_rgba_to_png(&[9; 16], 2, 2).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn recorded_clicks_use_the_calling_sessions_snapshots_and_captures() {
+type ClickOs = crate::engine::observe::window::tests::Fake<'l'>;
+
+async fn recorded_click_session(
+    os: ClickOs,
+    dir: &Path,
+    state_budget: Option<StateCaptureBudget>,
+) -> (Arc<crate::driver::Session<ClickOs>>, Value) {
     use crate::{
         command::Pixels,
         driver::Driver,
-        engine::{act::tests::steps, observe::window::tests::Fake},
-        observations::{FrameUpdate, Rows},
         os_backend::{Operation, OsBackend},
         wire::Bound,
     };
-    use serde_json::json;
-    type Os = Fake<'l'>;
-    let mut driver = Driver::new(Os::default(), Default::default());
+    let mut driver = Driver::new(os, Default::default());
     for op in [Operation::Window, Operation::Click] {
-        driver.services.describe(op.definition(Os::PLATFORM));
+        driver.services.describe(op.definition(ClickOs::PLATFORM));
         driver.services.operations.insert(op.name().into(), op);
     }
     let recorder = driver.services.recording.clone();
@@ -1998,12 +2033,81 @@ async fn recorded_clicks_use_the_calling_sessions_snapshots_and_captures() {
     let read = session
         .invoke(
             "get_window_state",
-            json!({"pid":4,"window_id":9,"full_output":true}),
+            serde_json::json!({"pid":4,"window_id":9,"full_output":true}),
             Pixels::Screenshot,
             false,
         )
         .await;
-    let state = read.structured_content.unwrap();
+    // Arm the real dispatch path without starting video or the OS cursor sampler.
+    {
+        let mut inner = recorder.inner.lock().unwrap();
+        inner.state_budget = state_budget;
+        inner.recorder = Recorder::Live(Live {
+            owner: Some(session.id().into()),
+            ..live_at(dir)
+        });
+        recorder.armed.store(true, Ordering::Release);
+    }
+    (session, read.structured_content.unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_at_spi_click_without_a_point_records_the_requested_delivery() {
+    use crate::{
+        action_record::ActualDelivery, command::Pixels, engine::observe::window::tests::Desktop,
+        wire::Bound,
+    };
+    let mut desktop = Desktop::default();
+    desktop.acts.semantic_click = Some(ActualDelivery::Foreground);
+    let dir = tempfile::tempdir().unwrap();
+    // No state walk here. The spatial click test uses the same fake PID.
+    let (session, state) = recorded_click_session(ClickOs::on(desktop), dir.path(), None).await;
+    let args = serde_json::json!({
+        "pid": 4, "element_token": state["elements"][0]["element_token"], "delivery_mode": "foreground"
+    });
+    let reply = session
+        .invoke("click", args, Pixels::Screenshot, false)
+        .await;
+    assert_ne!(reply.is_error, Some(true), "{reply:?}");
+    let turn = dir.path().join("turn-00001");
+    let read = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(turn.join(name)).unwrap()).unwrap()
+    };
+    let action = read("action.json");
+    let truth = &action["action_truth"];
+    assert_eq!(truth["transport"], "linux_at_spi_action");
+    assert_eq!(truth["actual_delivery"], "foreground");
+    assert_eq!(truth["requested_delivery"], "foreground");
+    assert_eq!(*truth, reply.action_record.unwrap().debug_json());
+    assert!(semantic_action_without_point(&action));
+    let evidence = read("evidence.json");
+    for phase in ["before", "after"] {
+        assert_eq!(evidence[phase]["screenshot"]["status"], "captured");
+    }
+    assert_eq!(evidence["click"]["status"], "not_applicable");
+    assert_eq!(
+        evidence["click"]["classification"],
+        "semantic_action_without_point"
+    );
+    assert!(!turn.join("click.png").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recorded_clicks_use_the_calling_sessions_snapshots_and_captures() {
+    use crate::{
+        command::Pixels,
+        engine::act::tests::steps,
+        observations::{FrameUpdate, Rows},
+        wire::Bound,
+    };
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (session, state) = recorded_click_session(
+        ClickOs::default(),
+        dir.path(),
+        Some(StateCaptureBudget::default()),
+    )
+    .await;
     let token = state["elements"][0]["element_token"].as_str().unwrap();
     let capture = state["capture_id"].as_str().unwrap();
     // The latest window image now has a different scale from the named capture.
@@ -2014,13 +2118,6 @@ async fn recorded_clicks_use_the_calling_sessions_snapshots_and_captures() {
         Rows::Keep,
         FrameUpdate::of_read(Some((1.5, (8, 4))), None, None),
     );
-    let dir = tempfile::tempdir().unwrap();
-    // Arm the real dispatch path without starting video or the OS cursor sampler.
-    recorder.inner.lock().unwrap().recorder = Recorder::Live(Live {
-        owner: Some(session.id().into()),
-        ..live_at(dir.path())
-    });
-    recorder.armed.store(true, Ordering::Release);
     for (index, (args, pixels, expected)) in [
         (
             json!({"pid":4,"element_token":token}),
@@ -2073,7 +2170,12 @@ async fn recorded_clicks_use_the_calling_sessions_snapshots_and_captures() {
     captures
         .read_for_perception(capture.parse().unwrap(), &binding)
         .unwrap();
-    recorder.stop(StopBy::Anyone).unwrap();
+    session
+        .driver
+        .services
+        .recording
+        .stop(StopBy::Anyone)
+        .unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2124,6 +2226,10 @@ async fn registry_hands_the_recorded_click_through_the_window_guard() {
         serde_json::json!({"x": 1.0, "y": 1.0})
     );
     assert_eq!(action["click_point_image"], "click_source.png");
+    assert_eq!(
+        action["action_truth"],
+        recorded.action_record.unwrap().debug_json()
+    );
     assert_eq!(
         std::fs::read(turn.join("click_source.png")).unwrap(),
         moved_window()

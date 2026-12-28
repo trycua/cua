@@ -864,8 +864,16 @@ impl RecordingSession {
     ) {
         use crate::driver::{Outcome, Refusal};
         match result {
-            Ok(Outcome::Delivered(_, _, sent, _)) => {
-                self.finish_turn_with_outcome(turn, "", Some(&sent.record), false)
+            Ok(Outcome::Delivered(_, _, sent, requested)) => {
+                // Custom backends can construct Delivered without going through Said.
+                let mut record = std::borrow::Cow::Borrowed(&sent.record);
+                let effect = record.supported_effect();
+                if record.requested_delivery != *requested || record.effect != effect {
+                    let corrected = record.to_mut();
+                    corrected.requested_delivery = *requested;
+                    corrected.effect = effect;
+                }
+                self.finish_turn_with_outcome(turn, "", Some(&record), false)
             }
             Ok(Outcome::Activated(a)) => self.finish_turn_with_outcome(turn, "", None, !a.landed),
             Ok(Outcome::Frame(message, record)) => {

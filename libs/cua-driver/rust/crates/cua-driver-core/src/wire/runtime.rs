@@ -155,10 +155,20 @@ impl Services {
         &self,
         name: &str,
         call: Call,
-        args: Value,
+        args: &Value,
         click: Option<Arc<DispatchClick>>,
     ) -> ToolResult {
-        self.host[name](call, args, click).await
+        let mut result = self.host[name](call, args.clone(), click).await;
+        // Normalize successful host actions before recording. A bare error
+        // gives no evidence that the host dispatched input.
+        if result.action_record.is_none() && result.is_error != Some(true) {
+            result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
+                name,
+                args,
+                result.structured_content.as_ref().unwrap_or(&Value::Null),
+            );
+        }
+        result
     }
     pub fn register_health(&mut self, provider: Arc<dyn HealthCheckProvider>) {
         let health = HealthReportTool::new(provider);

@@ -759,9 +759,7 @@ impl<Os: Backend> Session<Os> {
                 Body::Browser(c) => Box::pin(d.browser.as_ref().unwrap().run(c)).await,
                 Body::Steps(plan) => return Ok(Outcome::Batch(Box::pin(plan.run(self)).await)),
                 Body::Host(call, _) => {
-                    let result = d
-                        .host_call(name, call, cmd.source.wire().clone(), click)
-                        .await;
+                    let result = d.host_call(name, call, cmd.source.wire(), click).await;
                     if matches!(name, "get_window_state" | "get_desktop_state")
                         && result.is_error != Some(true)
                     {

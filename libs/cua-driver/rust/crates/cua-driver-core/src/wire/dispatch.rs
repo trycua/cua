@@ -286,13 +286,6 @@ impl<B: Backend> Session<B> {
             outcome = Box::pin(self.run(WireRequest(decode()?))).await;
         }
         let mut result = outcome.map_err(|e| refusal(e, self.life.label.as_deref()))?;
-        if result.action_record.is_none() && d.host.contains_key(name) {
-            result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
-                name,
-                &args,
-                result.structured_content.as_ref().unwrap_or(&Value::Null),
-            );
-        }
         if result.is_error != Some(true) && result.action_record.is_some() {
             // Internal steps consume the record directly. Never serialize an
             // action and parse it back just to extract its commit status.

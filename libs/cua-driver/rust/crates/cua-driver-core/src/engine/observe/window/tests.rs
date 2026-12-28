@@ -112,7 +112,7 @@ impl<const OS: char> EvidenceSource for Fake<OS> {
             self.snapshots(),
             pid as i32,
             args,
-            click,
+            click && self.0.acts.semantic_click.is_none(),
             |_, _, row| Some((row as f64, 3.0)),
         )
     }

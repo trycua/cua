@@ -25,6 +25,8 @@ pub(crate) struct Acts {
     log: Log,
     /// Accessibility does it by itself.
     a11y: bool,
+    /// A control with no spatial bounds can still accept an AT-SPI action.
+    pub(crate) semantic_click: Option<ActualDelivery>,
     /// Even a foreground call reaches the target from behind.
     behind: bool,
     /// The input itself fails.
@@ -156,6 +158,12 @@ impl<const OS: char, T: Send + Sync + 'static> Perform<T> for Fake<OS> {
 #[async_trait]
 impl<const OS: char> Clicks for Fake<OS> {
     async fn control_press(&self, _: &mut Aimed<Self, Click>) -> Result<Attempt, Refusal> {
+        if let Some(mode) = self.0.acts.semantic_click {
+            return Ok(Attempt::Done(DeliveryOutcome::sent(
+                ActionTransport::LinuxAtSpiAction,
+                mode,
+            )));
+        }
         self.0.acts.attempt()
     }
     async fn bg_pointer(&self, act: Aimed<Self, Click>) -> Sent {
@@ -427,6 +435,27 @@ async fn the_foreground_is_left_alone_when_the_target_is_reached_without_it() {
     });
     click(&accessible, input(press(), FRONT)).await.unwrap();
     assert_eq!(steps(&accessible), ["aim", "show", "a11y"]);
+}
+
+#[tokio::test]
+async fn native_delivery_keeps_the_request_even_when_the_actual_mode_differs() {
+    use crate::{
+        action_record::RequestedDelivery,
+        driver::{Backend, Outcome},
+    };
+    let desk = os(Acts {
+        behind: true,
+        ..Acts::default()
+    });
+    let command = NativeCommand::Click(input(press(), FRONT));
+    let Outcome::Delivered(_, _, sent, _) = desk.execute(command, None, None).await.unwrap() else {
+        panic!("expected a delivered click");
+    };
+    assert_eq!(
+        sent.record.requested_delivery,
+        RequestedDelivery::Foreground
+    );
+    assert_eq!(sent.record.actual_delivery, Some(Behind));
 }
 
 #[tokio::test]

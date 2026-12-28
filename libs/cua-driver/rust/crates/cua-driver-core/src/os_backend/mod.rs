@@ -462,15 +462,18 @@ fn said<B: OsBackend, T: outcome::Describe>(input: &Input<B, T>) -> Said {
 }
 
 impl Said {
-    /// The refusal keeps the mode that was asked for in its record.
+    /// Recording reads the native result before the wire reply is rendered.
     fn of(self, done: Result<DeliveryOutcome, Refusal>) -> Result<Outcome, ToolResult> {
         match done {
-            Ok(sent) => Ok(Outcome::Delivered(
-                self.did,
-                self.place,
-                Box::new(sent),
-                self.requested,
-            )),
+            Ok(mut sent) => {
+                sent.record.requested_delivery = self.requested;
+                Ok(Outcome::Delivered(
+                    self.did,
+                    self.place,
+                    Box::new(sent),
+                    self.requested,
+                ))
+            }
             Err(refusal) => {
                 let mut result = ToolResult::from(refusal);
                 if let Some(record) = &mut result.action_record {

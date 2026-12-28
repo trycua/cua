@@ -9,6 +9,10 @@
 //!   its state are written, in this and other processes, and
 //! * after every entry's state and every disk chain was read. When one cannot
 //!   be, which layers it needs is unknown, and all of them stay.
+//!
+//! This is the only code that judges or removes a layer. Cache cleanup
+//! (`cua-disk`) goes through [`QemuRuntime::unused_layers`] and
+//! [`QemuRuntime::remove_unused_layers`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -16,6 +20,16 @@ use std::path::{Path, PathBuf};
 use super::golden::{GoldenLock, collect_overlays, present, resolved, root_dirs, unknown};
 use super::{EntryKind, LAYERS, QemuRuntime, QemuState, RUN_LINKS, export, next_backing};
 use crate::error::{Result, VmmError};
+
+/// Why no layer can be judged while the shared golden lock is held.
+pub(super) const BUSY: &str = "a VM is being created, forked, checkpointed, claimed or imported";
+
+/// What the entries lead to, and the layers they do not.
+struct Judged {
+    states: Vec<QemuState>,
+    used: BTreeSet<PathBuf>,
+    unused: Vec<PathBuf>,
+}
 
 /// The disks reached so far, by canonical path.
 struct Chains {
@@ -75,19 +89,64 @@ impl Chains {
 }
 
 impl QemuRuntime {
+    /// The layers no entry leads to; removes nothing. Fails when that cannot
+    /// be told: a disk is being made (in this or another process), or some
+    /// entry or disk cannot be read. Then every layer counts as in use.
+    pub fn unused_layers(&self) -> Result<Vec<PathBuf>> {
+        // Looking makes no state root (the lock file is in it).
+        let layers = self.layers_dir();
+        if present(&layers, std::fs::metadata(&layers))?.is_none() {
+            return Ok(vec![]);
+        }
+        let lock = self.lock_goldens()?.ok_or_else(|| VmmError::other(BUSY))?;
+        Ok(self.judge_layers(&lock)?.map_or(vec![], |j| j.unused))
+    }
+
+    /// Deletes the layers and imported checkpoints no entry leads to, as
+    /// every VM delete does, and returns each unused layer with how its
+    /// removal went. Never waits. Fails, with nothing deleted, where
+    /// [`Self::unused_layers`] does.
+    pub fn remove_unused_layers(&self) -> Result<Vec<(PathBuf, std::io::Result<()>)>> {
+        let lock = self.lock_goldens()?.ok_or_else(|| VmmError::other(BUSY))?;
+        self.gc_layers(&lock)
+    }
+
     /// Deletes the layers and imported checkpoints no entry leads to. Fails,
     /// with nothing deleted, when any entry or disk that could name one
     /// cannot be read.
-    pub(super) fn gc_layers(&self, _lock: &GoldenLock) -> Result<()> {
+    pub(super) fn gc_layers(
+        &self,
+        lock: &GoldenLock,
+    ) -> Result<Vec<(PathBuf, std::io::Result<()>)>> {
+        let Some(judged) = self.judge_layers(lock)? else {
+            return Ok(vec![]);
+        };
+        let mut removed = Vec::new();
+        for path in judged.unused {
+            tracing::debug!(layer = %path.display(), "removing unreferenced layer");
+            let r = std::fs::remove_file(&path);
+            if let Err(e) = &r {
+                tracing::debug!(layer = %path.display(), error = %e, "an unreferenced layer was not deleted");
+            }
+            removed.push((path, r));
+        }
+        self.gc_imported(&judged.states, &judged.used);
+        Ok(removed)
+    }
+
+    /// Tells the layers in use from the others. `None`: there is neither a
+    /// layer nor an imported checkpoint. Only holds while `_lock` does.
+    fn judge_layers(&self, _lock: &GoldenLock) -> Result<Option<Judged>> {
         let layers = self.layers_dir();
         let listed = match present(&layers, std::fs::read_dir(&layers))? {
             Some(rd) => rd
                 .collect::<std::io::Result<Vec<_>>>()
                 .map_err(|e| unknown(&layers, e))?,
-            None if !self.cfg.root.join(export::IMPORTED).is_dir() => return Ok(()),
+            None if !self.cfg.root.join(export::IMPORTED).is_dir() => return Ok(None),
             None => vec![],
         };
         let (states, used) = self.used_disks()?;
+        let mut unused = Vec::new();
         for e in listed {
             let path = e.path();
             if !e.file_type().is_ok_and(|t| t.is_file()) {
@@ -97,16 +156,15 @@ impl QemuRuntime {
             let Ok(real) = std::fs::canonicalize(&path) else {
                 continue;
             };
-            if used.contains(&real) {
-                continue;
-            }
-            tracing::debug!(layer = %path.display(), "removing unreferenced layer");
-            if let Err(e) = std::fs::remove_file(&path) {
-                tracing::debug!(layer = %path.display(), error = %e, "an unreferenced layer was not deleted");
+            if !used.contains(&real) {
+                unused.push(path);
             }
         }
-        self.gc_imported(&states, &used);
-        Ok(())
+        Ok(Some(Judged {
+            states,
+            used,
+            unused,
+        }))
     }
 
     /// Every entry's state, and every disk the entries and golden snapshots

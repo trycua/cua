@@ -340,6 +340,9 @@ pub async fn run(
                     Some(e) => line(out, format!("could not remove {what}: {e}")),
                 }
             }
+            for n in &g.notes {
+                line(out, format!("note: {n}"));
+            }
             line(
                 out,
                 format!(

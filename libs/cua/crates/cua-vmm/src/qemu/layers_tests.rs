@@ -15,6 +15,7 @@ fn rt(root: &Path) -> QemuRuntime {
 
 fn gc(r: &QemuRuntime) -> Result<()> {
     r.gc_layers(&r.lock_goldens().unwrap().expect("free"))
+        .map(drop)
 }
 
 fn overlay(backing: &Path, disk: &Path) {
@@ -63,8 +64,11 @@ fn refused(r: &QemuRuntime, why: &str) {
         names
     };
     let before = list();
+    let look = r.unused_layers().expect_err("not all can be read");
+    let remove = r.remove_unused_layers().expect_err("nor here");
     let err = gc(r).expect_err("not all can be read").to_string();
     assert!(err.contains("cannot tell") && err.contains(why), "{err}");
+    assert_eq!((look.to_string(), remove.to_string()), (err.clone(), err));
     assert_eq!(list(), before);
 }
 
@@ -277,6 +281,37 @@ async fn a_collection_gives_up_on_a_long_write() {
     assert!(frozen.exists());
 }
 
+/// Cache cleanup's way in: refused at once while a disk is being made, and
+/// looking removes nothing.
+#[tokio::test]
+async fn cache_cleanup_judges_layers_only_while_no_disk_is_made() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("root");
+    let (a, b) = (rt(&root), rt(&root));
+    assert!(b.unused_layers().unwrap().is_empty());
+    assert!(!root.exists(), "looking makes no state root");
+
+    let hold = a.hold_goldens().await.unwrap();
+    let frozen = layer(&a, "frozen", None);
+    let unused = layer(&a, "unused", None);
+    for r in [
+        b.unused_layers().map(drop),
+        b.remove_unused_layers().map(drop),
+    ] {
+        assert!(r.unwrap_err().to_string().contains(BUSY));
+    }
+    assert!(frozen.exists() && unused.exists());
+    vm(&a, "dev", &frozen);
+    drop(hold);
+
+    assert_eq!(b.unused_layers().unwrap(), vec![unused.clone()]);
+    assert!(unused.exists());
+    let removed = b.remove_unused_layers().unwrap();
+    assert_eq!(removed.len(), 1);
+    assert!(removed[0].0 == unused && removed[0].1.is_ok());
+    assert!(frozen.exists() && !unused.exists());
+}
+
 /// A fork in another process waits for a collection under way.
 #[tokio::test]
 async fn a_fork_waits_for_a_collection() {
@@ -301,6 +336,83 @@ async fn a_fork_waits_for_a_collection() {
     assert!(low.exists());
     a.delete("f1").await.unwrap();
     assert!(!low.exists());
+}
+
+/// A freeze, and a fork from a named snapshot, take the lock before the
+/// first disk moves.
+#[tokio::test]
+async fn checkpoints_and_forks_move_no_disk_during_a_collection() {
+    let d = tempfile::tempdir().unwrap();
+    let (a, b) = (rt(d.path()), rt(d.path()));
+    let low = layer(&a, "low", None);
+    let st = vm(&a, "dev", &low);
+    let disk = std::fs::read(&st.disk).unwrap();
+    let lock = a.lock_goldens().unwrap().expect("free");
+    let wait = Duration::from_millis(200);
+    let checkpoint = tokio::time::timeout(wait, b.checkpoint("dev", "ck")).await;
+    let fork = tokio::time::timeout(wait, b.fork("dev", "f1")).await;
+    let named = tokio::time::timeout(wait, b.fork("dev@snap", "f2")).await;
+    assert!(checkpoint.is_err() && fork.is_err() && named.is_err());
+    assert_eq!(std::fs::read(&st.disk).unwrap(), disk);
+    assert_eq!(std::fs::read_dir(a.layers_dir()).unwrap().count(), 1);
+    for name in ["ck", "f1", "f2"] {
+        assert!(!a.dir(name).exists(), "{name}");
+    }
+    drop(lock);
+}
+
+/// Freezes, forks and forks from named snapshots, with another process
+/// collecting all the while: no disk loses a layer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_collection_never_takes_a_layer_in_the_making() {
+    use super::super::{backing_files, img};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let Ok(qemu_img) = img::qemu_img() else {
+        eprintln!("qemu-img missing; skipping");
+        return;
+    };
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().join("root");
+    let a = rt(&root);
+    let mut dev = test_instance_state("dev", &a.dir("dev"), false);
+    dev.disk = a.dir("dev").join("disk.qcow2");
+    img::create_blank(&dev.disk, 1).await.unwrap();
+    a.save(&dev).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let collector = std::thread::spawn({
+        let (b, stop) = (rt(&root), stop.clone());
+        move || {
+            let mut ran = 0;
+            while !stop.load(SeqCst) {
+                ran += usize::from(b.remove_unused_layers().is_ok());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            ran
+        }
+    });
+    for i in 0..5 {
+        a.checkpoint("dev", &format!("ck{i}")).await.unwrap();
+        a.fork("dev", &format!("live{i}")).await.unwrap();
+        crate::host::run(
+            &qemu_img,
+            &["snapshot", "-c", "snap", &dev.disk.display().to_string()],
+        )
+        .await
+        .unwrap();
+        a.fork("dev@snap", &format!("named{i}")).await.unwrap();
+    }
+    stop.store(true, SeqCst);
+    assert!(collector.join().unwrap() > 0, "the collections ran");
+    let states = a.all_states().unwrap();
+    assert_eq!(states.len(), 16);
+    for st in states {
+        assert!(st.disk.exists(), "{}", st.name);
+        for file in backing_files(&st.disk) {
+            assert!(file.exists(), "'{}' lost {}", st.name, file.display());
+        }
+    }
+    assert!(a.unused_layers().unwrap().is_empty());
 }
 
 /// An imported checkpoint stays while a state or a disk leads to it.

@@ -2534,11 +2534,10 @@ fn legacy_share_redirect(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Optio
         crate::share_web::ShareKind::Public => ('p', format!("/share/pub/{sid}")),
         crate::share_web::ShareKind::Private => ('s', format!("/share/{sid}")),
     };
-    let derived = crate::share_web::derived_label(id)?;
-    let machine = relay
-        .directory
-        .get(id)
-        .map_or(derived, |record| record.share_label);
+    let machine = match relay.directory.get(id) {
+        Some(record) => record.share_label,
+        None => crate::share_web::derived_label(id)?,
+    };
     let label = format!("{letter}{sid}-{machine}");
     crate::share_web::parse_label(&label)?;
     let path = tail.strip_prefix(&base)?;
@@ -4783,6 +4782,31 @@ mod tests {
                 &h
             ),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn registered_non_hex_machine_redirects_to_its_issued_share_label() {
+        const ID: &str = "space-0123456789abcdef";
+        let r = kept("m.share.example");
+        let h = HeaderMap::new();
+        let token = "a".repeat(40);
+        let go = |path: &str| legacy_share_redirect(&r, &path.parse().unwrap(), &h);
+        assert_eq!(crate::share_web::derived_label(ID), None);
+        assert_eq!(go(&format!("/m/{ID}/share/aaaa1111bbbb2222/")), None);
+        let (record, _) = r
+            .register_machine(&person("ada"), ID, None, None, true)
+            .await
+            .unwrap();
+        let label = &record.share_label;
+        assert!(crate::share_web::is_machine_label(label));
+        assert_eq!(
+            go(&format!("/m/{ID}/share/aaaa1111bbbb2222/app?v=1")).as_deref(),
+            Some(format!("https://saaaa1111bbbb2222-{label}.m.share.example/app?v=1").as_str())
+        );
+        assert_eq!(
+            go(&format!("/m/{ID}/share/pub/{token}")).as_deref(),
+            Some(format!("https://p{token}-{label}.m.share.example/").as_str())
         );
     }
 

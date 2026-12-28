@@ -140,3 +140,60 @@ test("a key claimed late by a fenced-out client is free for the current epoch", 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+// Match cua-spacesd (ProcessManager::fence): epoch 0 is unfenced. AdvanceEpoch(0) and a
+// non-advancing AdvanceEpoch(current) are no-ops, a lower positive epoch is refused, an
+// unfenced spawn is allowed at any epoch, and advancing only kills running processes with
+// a lower positive epoch.
+test("epoch 0 is unfenced: AdvanceEpoch spares epoch 0 and kills lower positive epochs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ledger-"))
+  const spacesd = new LocalSpacesd(join(dir, "s"))
+  const waitPid = async (proc) => {
+    for (let i = 0; i < 300 && !proc.pid(); i++) await new Promise((r) => setTimeout(r, 10))
+    assert.ok(proc.pid() > 0, "process recorded its pid")
+  }
+  const stateOf = async (requestId) =>
+    JSON.parse(await spacesd.callJson("ProcessService/GetExecRecord", JSON.stringify({ requestId }))).record?.state
+  const advance = async (epoch) =>
+    JSON.parse(await spacesd.callJson("ProcessService/AdvanceEpoch", JSON.stringify({ epoch: String(epoch) })))
+  try {
+    const unfenced = await spacesd.spawn({ requestId: "u1", tag: "unfenced", epoch: 0, program: "/bin/sh", args: ["-c", "sleep 30"], cwd: dir })
+    await waitPid(unfenced)
+
+    assert.deepEqual(await advance(1), { epoch: "1", killed: 0 })
+    assert.equal(await stateOf("u1"), "EXEC_STATE_RUNNING", "AdvanceEpoch(1) spares epoch 0")
+
+    // An explicit epoch 0 spawn is still allowed after the epoch advances.
+    const probe = await spacesd.spawn({ requestId: "u-probe", epoch: 0, program: "true", args: [], cwd: dir })
+    let probeExit
+    for (let event; (event = await probe.nextEvent()); ) {
+      if (event.kind === 3) {
+        probeExit = event.exit
+        break
+      }
+    }
+    assert.equal(probeExit?.success, true)
+
+    const fenced = await spacesd.spawn({ requestId: "f1", tag: "fenced", epoch: 1, program: "/bin/sh", args: ["-c", "sleep 30"], cwd: dir })
+    await waitPid(fenced)
+
+    // Epoch 0 and same-epoch advances are no-ops that leave the current epoch and processes alone.
+    assert.deepEqual(await advance(0), { epoch: "1", killed: 0 })
+    assert.deepEqual(await advance(1), { epoch: "1", killed: 0 })
+    assert.equal(spacesd.epoch(), 1)
+    assert.equal(await stateOf("u1"), "EXEC_STATE_RUNNING")
+    assert.equal(await stateOf("f1"), "EXEC_STATE_RUNNING")
+
+    assert.deepEqual(await advance(2), { epoch: "2", killed: 1 })
+    assert.equal(spacesd.epoch(), 2)
+    assert.equal(await stateOf("u1"), "EXEC_STATE_RUNNING", "AdvanceEpoch(2) still spares epoch 0")
+    for (let i = 0; i < 300 && (await stateOf("f1")) === "EXEC_STATE_RUNNING"; i++) await new Promise((r) => setTimeout(r, 10))
+    assert.notEqual(await stateOf("f1"), "EXEC_STATE_RUNNING", "AdvanceEpoch(2) kills epoch 1")
+
+    await assert.rejects(advance(1), /older than the Space's current epoch 2/)
+  } finally {
+    await spacesd.callJson("ProcessService/SignalProcess", JSON.stringify({ process: { tag: "unfenced" } }))
+    await spacesd.callJson("ProcessService/SignalProcess", JSON.stringify({ process: { tag: "fenced" } }))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

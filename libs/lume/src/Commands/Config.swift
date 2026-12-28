@@ -327,11 +327,11 @@ struct Config: ParsableCommand {
                     print("")
                     print("GCS configuration:")
                     print("  API URL: \(gcs.apiUrl)")
-                    print("  API Key: \(gcs.apiKey.prefix(8))...")
+                    print("  API Key: \(GCSAPIKey.status(gcs.apiKey))")
                 } else if registry.type == .gcs {
                     print("")
                     print("GCS configuration: not set")
-                    print("  Run 'lume config registry gcs --api-url <url> --api-key <key>' to configure")
+                    print("  Run 'lume config registry gcs --api-url <url> --api-key-stdin' to configure")
                 }
             }
         }
@@ -411,28 +411,50 @@ struct Config: ParsableCommand {
         struct GCS: ParsableCommand {
             static let configuration = CommandConfiguration(
                 commandName: "gcs",
-                abstract: "Configure GCS registry settings"
+                abstract: "Configure GCS registry settings",
+                discussion: """
+                    Pass the API key with --api-key-stdin: it prompts without echo in a
+                    terminal, and otherwise reads the key from standard input.
+
+                      lume config registry gcs --api-url <url> --api-key-stdin < key-file
+
+                    With --api-url, the key can also come from the \(GCSAPIKey.environmentVariable)
+                    environment variable. If no key is given or saved, a terminal prompts for it.
+                    --api-key is deprecated, because other processes can read it from the
+                    command line.
+                    """
             )
 
             @Option(name: .long, help: "API URL for signed URL generation")
             var apiUrl: String?
 
-            @Option(name: .long, help: "API key for authentication")
+            @Option(name: .long, help: "API key for authentication (deprecated: visible in process listings; use --api-key-stdin)")
             var apiKey: String?
+
+            // Hidden from the option list only: the generated CLI reference
+            // (CommandDocExtractor) does not have it. The discussion covers it.
+            @Flag(name: .customLong("api-key-stdin"), help: .hidden)
+            var apiKeyStdin: Bool = false
+
+            func validate() throws {
+                if apiKey != nil && apiKeyStdin {
+                    throw ValidationError("--api-key cannot be combined with --api-key-stdin.")
+                }
+            }
 
             func run() throws {
                 let settings = SettingsManager.shared.getSettings()
                 let currentRegistry = settings.registry ?? .defaultConfig
 
                 // If no flags, just print current
-                if apiUrl == nil && apiKey == nil {
+                if apiUrl == nil && apiKey == nil && !apiKeyStdin {
                     if let gcs = currentRegistry.gcs {
                         print("GCS configuration:")
                         print("  API URL: \(gcs.apiUrl)")
-                        print("  API Key: \(gcs.apiKey.prefix(8))...")
+                        print("  API Key: \(GCSAPIKey.status(gcs.apiKey))")
                     } else {
                         print("GCS configuration: not set")
-                        print("  Use --api-url and --api-key to configure")
+                        print("  Use --api-url and --api-key-stdin to configure")
                     }
                     return
                 }
@@ -442,14 +464,15 @@ struct Config: ParsableCommand {
                 let currentGcs = reg.gcs ?? GCSConfig(apiUrl: "", apiKey: "")
 
                 let newApiUrl = apiUrl ?? currentGcs.apiUrl
-                let newApiKey = apiKey ?? currentGcs.apiKey
-
                 if newApiUrl.isEmpty {
                     throw ValidationError("API URL is required. Use --api-url <url>")
                 }
-                if newApiKey.isEmpty {
-                    throw ValidationError("API key is required. Use --api-key <key>")
+
+                if apiKey != nil {
+                    FileHandle.standardError.write(Data((GCSAPIKey.argumentWarning + "\n").utf8))
                 }
+                let newApiKey = try GCSAPIKey.resolve(
+                    argument: apiKey, fromStandardInput: apiKeyStdin, saved: currentGcs.apiKey)
 
                 reg.gcs = GCSConfig(apiUrl: newApiUrl, apiKey: newApiKey)
                 updated.registry = reg
@@ -457,7 +480,7 @@ struct Config: ParsableCommand {
 
                 print("GCS configuration updated:")
                 print("  API URL: \(newApiUrl)")
-                print("  API Key: \(newApiKey.prefix(8))...")
+                print("  API Key: \(GCSAPIKey.status(newApiKey))")
             }
         }
     }
@@ -497,5 +520,66 @@ struct Config: ParsableCommand {
                 print("Usage: lume run <vm-name> --network bridged:\(interfaces.first?.identifier ?? "en0")")
             }
         }
+    }
+}
+
+// MARK: - GCS API key input
+
+enum GCSAPIKey {
+    static let environmentVariable = "LUME_GCS_API_KEY"
+    static let argumentWarning =
+        "Warning: --api-key is deprecated: other processes can read it from the command line. "
+        + "Use --api-key-stdin or \(environmentVariable)."
+
+    /// What commands print in place of the key. Never part of the key itself.
+    static func status(_ key: String) -> String {
+        key.isEmpty ? "not configured" : "configured"
+    }
+
+    /// The key to save: the one asked for on the command line, then the
+    /// environment, then the one already saved, then a prompt.
+    static func resolve(
+        argument: String?,
+        fromStandardInput: Bool,
+        saved: String,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        standardInput: FileHandle = .standardInput,
+        isTerminal: Bool = isatty(STDIN_FILENO) == 1,
+        prompt: () throws -> String = promptWithoutEcho
+    ) throws -> String {
+        if fromStandardInput {
+            if isTerminal { return try validated(prompt()) }
+            let data = try standardInput.readToEnd() ?? Data()
+            return try validated(String(decoding: data, as: UTF8.self))
+        }
+        if let argument { return try validated(argument) }
+        if let value = environment[environmentVariable], !value.isEmpty {
+            return try validated(value)
+        }
+        if !saved.isEmpty { return saved }
+        guard isTerminal else {
+            throw ValidationError(
+                "API key is required. Pipe it to --api-key-stdin or set \(environmentVariable).")
+        }
+        return try validated(prompt())
+    }
+
+    /// Errors must not quote the key: they reach the terminal and logs.
+    private static func validated(_ raw: String) throws -> String {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw ValidationError("The API key is empty.") }
+        guard !key.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+            throw ValidationError("The API key must be a single line without control characters.")
+        }
+        return key
+    }
+
+    // Not getpass(), which silently cuts input at 128 characters.
+    static func promptWithoutEcho() throws -> String {
+        var buffer = [CChar](repeating: 0, count: 4096)
+        guard readpassphrase("GCS API key: ", &buffer, buffer.count, RPP_REQUIRE_TTY) != nil else {
+            throw ValidationError("Could not read the API key from the terminal.")
+        }
+        return buffer.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 }

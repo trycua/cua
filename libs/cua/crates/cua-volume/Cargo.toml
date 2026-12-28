@@ -16,7 +16,7 @@ default = []
 s3 = ["dep:aws-sdk-s3", "dep:aws-credential-types", "dep:aws-smithy-types"]
 # The localhost NFSv3 server macOS mounts natively (no kernel or system
 # extension), through nfsserve (BSD-3-Clause).
-nfs = ["dep:nfsserve"]
+nfs = ["dep:nfsserve", "dep:subtle"]
 # FUSE on Linux (fuser, MIT; no libfuse, mounts through fusermount3).
 fuse = ["dep:fuser"]
 
@@ -36,6 +36,7 @@ aws-sdk-s3 = { version = "1.150", default-features = false, features = ["rt-toki
 aws-credential-types = { version = "1.3", optional = true }
 aws-smithy-types = { version = "1.8", optional = true }
 nfsserve = { version = "0.11", optional = true }
+subtle = { version = "2", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

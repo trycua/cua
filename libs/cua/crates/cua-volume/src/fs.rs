@@ -503,8 +503,9 @@ impl FsBackend {
         Ok(meta)
     }
 
-    fn copy_blocking(&self, from: &str, to: &str) -> Result<ObjectMeta> {
+    fn copy_blocking(&self, from: &str, to: &str, cond: Condition) -> Result<ObjectMeta> {
         let _lock = self.lock()?;
+        Self::check(&cond, self.read_head(to)?.as_ref(), to)?;
         let src = self
             .read_head(from)?
             .ok_or_else(|| Error::NotFound(from.to_string()))?;
@@ -890,7 +891,12 @@ impl Backend for FsBackend {
 
     async fn copy(&self, from: &str, to: &str) -> Result<ObjectMeta> {
         let (me, from, to) = (self.clone(), from.to_string(), to.to_string());
-        blocking(move || me.copy_blocking(&from, &to)).await
+        blocking(move || me.copy_blocking(&from, &to, Condition::None)).await
+    }
+
+    async fn copy_new(&self, from: &str, to: &str) -> Result<ObjectMeta> {
+        let (me, from, to) = (self.clone(), from.to_string(), to.to_string());
+        blocking(move || me.copy_blocking(&from, &to, Condition::IfNoneMatch)).await
     }
 
     fn identity(&self) -> String {

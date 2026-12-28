@@ -22,7 +22,7 @@ use fuser::{
 };
 
 use crate::mountpoint::MountPoint;
-use crate::vfs::{Attr, FsOps, errno};
+use crate::vfs::{Attr, FsOps, RenameMode, errno};
 use crate::{Error, Result};
 
 /// How long the kernel may cache attributes and lookups. Short: the change
@@ -203,21 +203,19 @@ impl Filesystem for DriveFs {
         n: &OsStr,
         newparent: INodeNo,
         newname: &OsStr,
-        _flags: RenameFlags,
+        flags: RenameFlags,
         reply: ReplyEmpty,
     ) {
         let (Ok(from), Ok(to)) = (name(n), name(newname)) else {
             return reply.error(Errno::EINVAL);
         };
+        let mode = match RenameMode::from_flags(flags.bits()) {
+            Ok(mode) => mode,
+            Err(e) => return reply.error(to_errno(&e)),
+        };
         let vfs = self.vfs.clone();
         self.rt.spawn(async move {
-            // Replacing an existing file (an editor's safe save).
-            if let Ok(a) = vfs.lookup(newparent.0, &to).await
-                && !a.is_dir
-            {
-                let _ = vfs.unlink(newparent.0, &to).await;
-            }
-            match vfs.rename(parent.0, &from, newparent.0, &to).await {
+            match vfs.rename(parent.0, &from, newparent.0, &to, mode).await {
                 Ok(()) => reply.ok(),
                 Err(e) => reply.error(to_errno(&e)),
             }

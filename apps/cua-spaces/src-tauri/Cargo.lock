@@ -2619,6 +2619,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "thiserror 2.0.20",
  "tokio",
  "tracing",

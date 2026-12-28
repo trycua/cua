@@ -10,7 +10,7 @@ import type {
   ComputerInfo,
   InferenceConfig,
 } from './types';
-import type { AgentMessage, Chat, ModelProvider } from '../types';
+import type { AgentMessage, Chat, Model, ModelProvider } from '../types';
 import {
   loadItemsFromLocalStorage,
   saveItemsToLocalStorage,
@@ -170,19 +170,65 @@ class LocalComputerAdapter implements ComputerAdapter {
 // Local Inference Adapter
 // =============================================================================
 
+type ProviderId = keyof NonNullable<LocalAdapterConfig['providerApiKeys']>;
+
+interface LocalProvider {
+  id: ProviderId;
+  name: string;
+  envVar: string;
+  /** Matches the provider's own model ids, including ones no longer offered below. */
+  modelPattern: RegExp;
+  models: Model[];
+}
+
+const PROVIDERS: LocalProvider[] = [
+  {
+    id: 'anthropic',
+    name: 'Anthropic',
+    envVar: 'ANTHROPIC_API_KEY',
+    modelPattern: /^claude-/,
+    models: [
+      { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4' },
+      { id: 'claude-3-5-sonnet-20241022', name: 'Claude 3.5 Sonnet' },
+    ],
+  },
+  {
+    id: 'openai',
+    name: 'OpenAI',
+    envVar: 'OPENAI_API_KEY',
+    modelPattern: /^(gpt-|chatgpt-|computer-use-|o\d)/,
+    models: [
+      { id: 'gpt-4o', name: 'GPT-4o' },
+      { id: 'gpt-4o-mini', name: 'GPT-4o Mini' },
+    ],
+  },
+];
+
+/**
+ * The provider whose key a model needs. Accepts ids such as `gpt-4o`, `openai/gpt-4o` and
+ * `cua/openai/gpt-4o`. Returns undefined for anything else, including the same models served by a
+ * third party (`azure/gpt-4o`), which must not receive these keys.
+ */
+function findProvider(modelId: string): LocalProvider | undefined {
+  const id = modelId.replace(/^cua\//, '');
+  return PROVIDERS.find(
+    (provider) => id.startsWith(`${provider.id}/`) || provider.modelPattern.test(id)
+  );
+}
+
 class LocalInferenceAdapter implements InferenceAdapter {
   constructor(private config: LocalAdapterConfig) {}
 
-  async getConfig(computer: ComputerInfo): Promise<InferenceConfig> {
+  async getConfig(computer: ComputerInfo, model: Model): Promise<InferenceConfig> {
     // Check the destination before handing out any key.
     const baseUrl = requireSecureAgentUrl(computer.agentUrl);
     const env: Record<string, string> = {};
 
-    if (this.config.providerApiKeys?.anthropic) {
-      env.ANTHROPIC_API_KEY = this.config.providerApiKeys.anthropic;
-    }
-    if (this.config.providerApiKeys?.openai) {
-      env.OPENAI_API_KEY = this.config.providerApiKeys.openai;
+    // Only the selected model's provider key: the computer has no use for the others.
+    const provider = findProvider(model.id);
+    const apiKey = provider && this.config.providerApiKeys?.[provider.id];
+    if (apiKey) {
+      env[provider.envVar] = apiKey;
     }
 
     return {
@@ -192,29 +238,9 @@ class LocalInferenceAdapter implements InferenceAdapter {
   }
 
   async getAvailableModels(): Promise<ModelProvider[]> {
-    const providers: ModelProvider[] = [];
-
-    if (this.config.providerApiKeys?.anthropic) {
-      providers.push({
-        name: 'Anthropic',
-        models: [
-          { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4' },
-          { id: 'claude-3-5-sonnet-20241022', name: 'Claude 3.5 Sonnet' },
-        ],
-      });
-    }
-
-    if (this.config.providerApiKeys?.openai) {
-      providers.push({
-        name: 'OpenAI',
-        models: [
-          { id: 'gpt-4o', name: 'GPT-4o' },
-          { id: 'gpt-4o-mini', name: 'GPT-4o Mini' },
-        ],
-      });
-    }
-
-    return providers;
+    return PROVIDERS.filter(({ id }) => this.config.providerApiKeys?.[id]).map(
+      ({ name, models }) => ({ name, models })
+    );
   }
 }
 

@@ -4,6 +4,7 @@
 import { AnimatePresence, motion } from 'motion/react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { EmptyStateWithInput } from './EmptyState';
+import { PersistenceErrorNotice } from './PersistenceErrorNotice';
 import { PlaygroundLayout } from './PlaygroundLayout';
 import { ChatProvider } from '../../context/ChatProvider';
 import {
@@ -13,6 +14,7 @@ import {
   usePlayground,
 } from '../../hooks/usePlayground';
 import type { Chat, Computer } from '../../types';
+import { getErrorMessage } from '../../utils/errors';
 import { AddSandboxModal } from '../modals/AddSandboxModal';
 
 // Re-export for convenience
@@ -231,6 +233,7 @@ export function PlaygroundContent({
     } catch (error) {
       console.error('Failed to create chat:', error);
       onToast?.('Failed to create chat', 'error');
+      dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
     }
   };
 
@@ -333,7 +336,14 @@ export function PlaygroundContent({
         chatsLoading={chatsLoading}
         onToast={onToast}
       >
-        {renderContent()}
+        <PersistenceErrorNotice />
+        {state.error ? (
+          <div role="alert" className="flex flex-1 items-center justify-center p-6 text-center">
+            <p className="text-red-600">{state.error}</p>
+          </div>
+        ) : (
+          renderContent()
+        )}
       </PlaygroundLayout>
 
       {settingsModal}

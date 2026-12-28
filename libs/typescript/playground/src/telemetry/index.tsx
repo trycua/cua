@@ -4,6 +4,7 @@ import type { Model } from '../types';
 /** Coarse classification of a failed trajectory (sent instead of the message). */
 export type TrajectoryErrorType =
   | 'agent_error'
+  | 'step_limit'
   | 'timeout'
   | 'network'
   | 'http_error'

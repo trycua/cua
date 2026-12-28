@@ -111,6 +111,7 @@ export function ChatSidebar({
     } catch (error) {
       console.error('Failed to create chat:', error);
       const message = error instanceof Error ? error.message : 'Unknown error occurred';
+      dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: message });
       onToast?.(`Failed to create chat: ${message}`);
     } finally {
       setIsCreating(false);
@@ -136,6 +137,7 @@ export function ChatSidebar({
     } catch (error) {
       console.error('Failed to delete chat from DB:', error);
       const message = error instanceof Error ? error.message : 'Unknown error occurred';
+      dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: message });
       onToast?.(`Failed to delete chat: ${message}`);
     } finally {
       setIsDeleting(false);

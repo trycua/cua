@@ -11,6 +11,8 @@ import {
 import type React from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useDarkMode } from '../../hooks/useDarkMode';
+import { getErrorMessage } from '../../utils/errors';
+import { loadTrajectoryZip } from '../../utils/trajectoryZip';
 
 interface FileEntry {
   name: string;
@@ -103,6 +105,9 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     !!(mp4Url && jsonUrl) || !!zipUrl || !!(files && files.length > 0)
   );
 
+  // Why the zip archive could not be loaded
+  const [loadError, setLoadError] = useState<string | null>(null);
+
   const animationRef = useRef<number | null>(null);
   const clickAnimationRef = useRef<number | null>(null);
   const dragAnimationRef = useRef<number | null>(null);
@@ -125,6 +130,9 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
 
   // Ref to track processed MP4/JSON URLs to prevent infinite loops
   const processedUrlsRef = useRef<string>('');
+
+  // Ref to track the current ZIP URL to prevent infinite loops and stale results
+  const processedZipUrlRef = useRef<string>('');
 
   // Refs for lazy frame loading from MP4
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -908,101 +916,17 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
   // Function to fetch and process zip file from URL
   const processZipUrl = useCallback(
     async (url: string) => {
+      setIsLoading(true);
+      setLoadError(null);
       try {
-        setIsLoading(true);
-
-        // Import zip.js dynamically to avoid issues with SSR
-        const { BlobReader, ZipReader, TextWriter, BlobWriter } = await import('@zip.js/zip.js');
-
-        // Fetch the zip file
-        const response = await fetch(url);
-        if (!response.ok) {
-          throw new Error(`Failed to fetch zip: ${response.status} ${response.statusText}`);
-        }
-
-        const zipBlob = await response.blob();
-
-        // Create a zip reader
-        const zipReader = new ZipReader(new BlobReader(zipBlob));
-
-        // Get all entries from the zip file
-        const entries = await zipReader.getEntries();
-
-        if (entries.length === 0) {
-          setIsLoading(false);
-          throw new Error('Zip file is empty');
-        }
-
-        // Convert zip entries to File objects for processing
-        const extractedFiles: File[] = [];
-
-        // Find the base directory name (trajectory folder)
-        let trajectoryFolderName = '';
-
-        // Look for the first turn_001 folder to identify the trajectory folder
-        for (const entry of entries) {
-          const pathParts = entry.filename.split('/');
-          if (pathParts.length >= 2 && pathParts[1].startsWith('turn_')) {
-            trajectoryFolderName = pathParts[0];
-            break;
-          }
-        }
-
-        if (!trajectoryFolderName) {
-          console.error(
-            '[Trajectory Viewer] Could not find a valid trajectory folder with turn_XXX subfolders'
-          );
-          return;
-        }
-
-        // Process each entry
-        for (const entry of entries) {
-          if (!entry.directory) {
-            try {
-              // For text files (like JSON)
-              let fileData: Blob;
-              if (entry.filename.endsWith('.json')) {
-                const text = (await entry?.getData?.(new TextWriter())) || '';
-                fileData = new Blob([text], { type: 'application/json' });
-              } else {
-                // For binary files (like images)
-                const blobData = await entry?.getData?.(new BlobWriter());
-                fileData = blobData || new Blob([]);
-              }
-
-              // Create a File object with the correct path information
-              const file = new File([fileData], entry.filename.split('/').pop() || '', {
-                type: entry.filename.endsWith('.json')
-                  ? 'application/json'
-                  : entry.filename.endsWith('.png')
-                    ? 'image/png'
-                    : entry.filename.endsWith('.jpg')
-                      ? 'image/jpeg'
-                      : 'application/octet-stream',
-              });
-
-              // Add webkitRelativePath to mimic file input with webkitdirectory
-              Object.defineProperty(file, 'webkitRelativePath', {
-                value: entry.filename,
-                writable: false,
-              });
-
-              extractedFiles.push(file);
-            } catch (err) {
-              console.error(`[Trajectory Viewer] Error extracting ${entry.filename}:`, err);
-            }
-          }
-        }
-
-        // Close the zip reader
-        await zipReader.close();
-
-        // Process the extracted files
-        if (extractedFiles.length > 0) {
-          processFiles(extractedFiles);
-        }
+        const extractedFiles = await loadTrajectoryZip(url);
+        if (processedZipUrlRef.current !== url) return;
+        processFiles(extractedFiles);
       } catch (error) {
         console.error('[Trajectory Viewer] Error processing zip URL:', error);
+        // A newer URL may have replaced this one while it was loading
+        if (processedZipUrlRef.current !== url) return;
+        setLoadError(getErrorMessage(error));
         setIsLoading(false);
       }
     },
@@ -1272,9 +1196,6 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
     }
   }, [files]);
 
-  // Ref to track processed ZIP URL to prevent infinite loops
-  const processedZipUrlRef = useRef<string>('');
-
   // Process zip URL when provided
   useEffect(() => {
     if (zipUrl && processedZipUrlRef.current !== zipUrl) {
@@ -1341,8 +1262,20 @@ const TrajectoryViewer: React.FC<TrajectoryViewerProps> = ({
         </div>
       )}
 
+      {!isLoading && loadError && (
+        <div
+          role="alert"
+          className="flex h-full flex-col items-center justify-center gap-1 p-6 text-center text-sm"
+        >
+          <p className="font-medium text-neutral-900 dark:text-white">
+            Could not load this trajectory
+          </p>
+          <p className="text-neutral-600 dark:text-neutral-400">{loadError}</p>
+        </div>
+      )}
+
       {/* Trajectory viewer */}
-      {!isLoading && folders.length > 0 && (
+      {!isLoading && !loadError && folders.length > 0 && (
         <div className="flex h-full min-h-0 flex-col">
           {/* Browser-like tab bar */}
           {showToolbar && (

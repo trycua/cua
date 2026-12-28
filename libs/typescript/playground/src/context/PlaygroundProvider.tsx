@@ -23,6 +23,7 @@ const initialState: PlaygroundState = {
   selectedModel: null,
   isLoading: true,
   error: null,
+  persistenceError: null,
   generatingChatIds: new Set(),
   requestStartTimes: new Map(),
   lastRequestDurations: new Map(),
@@ -93,6 +94,12 @@ function playgroundReducer(state: PlaygroundState, action: PlaygroundAction): Pl
     case 'SET_ERROR':
       return { ...state, error: action.payload };
 
+    case 'SET_PERSISTENCE_ERROR':
+      // Reported after every save, so skip the re-render when nothing changed
+      return state.persistenceError === action.payload
+        ? state
+        : { ...state, persistenceError: action.payload };
+
     case 'SET_CHAT_GENERATING': {
       const newGeneratingChatIds = new Set(state.generatingChatIds);
       const newRequestStartTimes = new Map(state.requestStartTimes);
@@ -151,13 +158,20 @@ interface PlaygroundProviderProps {
   children: ReactNode;
   /** Optional initial chats (for SSR or pre-loading) */
   initialChats?: Chat[];
+  /** Most agent steps one message or retry may run (a positive integer, default 100) */
+  maxAgentSteps?: number;
 }
 
 // =============================================================================
 // Provider Component
 // =============================================================================
 
-export function PlaygroundProvider({ adapters, children, initialChats }: PlaygroundProviderProps) {
+export function PlaygroundProvider({
+  adapters,
+  children,
+  initialChats,
+  maxAgentSteps,
+}: PlaygroundProviderProps) {
   const [state, dispatch] = useReducer(playgroundReducer, {
     ...initialState,
     chats: initialChats || [],
@@ -223,8 +237,9 @@ export function PlaygroundProvider({ adapters, children, initialChats }: Playgro
       adapters,
       state,
       dispatch,
+      maxAgentSteps,
     }),
-    [adapters, state]
+    [adapters, state, maxAgentSteps]
   );
 
   return <PlaygroundContext.Provider value={contextValue}>{children}</PlaygroundContext.Provider>;

@@ -99,14 +99,18 @@ describe('local adapter', () => {
     status: 'running',
   });
 
+  const model = { id: 'claude-sonnet-4-20250514', name: 'Claude Sonnet 4' };
+
   beforeEach(() => localStorage.clear());
   afterEach(() => vi.unstubAllGlobals());
 
   it('hands out keys only for a secure destination', async () => {
     await expect(
-      adapters.inference.getConfig(computer('http://remote.example.com'))
+      adapters.inference.getConfig(computer('http://remote.example.com'), model)
     ).rejects.toThrow(/must use https/);
-    await expect(adapters.inference.getConfig(computer('http://localhost:8080'))).resolves.toEqual({
+    await expect(
+      adapters.inference.getConfig(computer('http://localhost:8080'), model)
+    ).resolves.toEqual({
       baseUrl: 'http://localhost:8080',
       env: { ANTHROPIC_API_KEY: 'secret' },
     });

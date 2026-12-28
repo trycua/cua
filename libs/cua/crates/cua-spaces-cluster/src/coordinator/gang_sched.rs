@@ -72,8 +72,9 @@ impl Coordinator {
     /// A flight that ends without its host's record of it (it never
     /// arrived, its host refused or was lost or removed): a gang member
     /// ends now (`started`: it may have run, which counts as a failure of
-    /// its gang) and its gang decides what is next; any other job goes back
-    /// to the queue (`retry`: counted as a lost attempt).
+    /// its gang) and its gang decides what is next; a job its owner canceled
+    /// ends canceled; any other job goes back to the queue (`retry`: counted
+    /// as a lost attempt).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn give_up(
         &self,
@@ -101,6 +102,14 @@ impl Coordinator {
                     state::ERROR
                 },
                 error,
+            ));
+        } else if f.user_cancel {
+            g.land(&f);
+            changes.push(super::member_end(
+                id,
+                f.attempt,
+                state::CANCELED,
+                super::BY_OWNER.into(),
             ));
         } else {
             changes.push(Change::Requeue {
@@ -337,12 +346,16 @@ impl Coordinator {
             now_ms: now_ms(),
             members: gp.members.clone(),
         };
+        let mut failed = None;
         let ids: Vec<i64> = match self.persist_ops(vec![op]).await {
             Ok(outs) => match outs.into_iter().next() {
                 Some(OpOut::Submitted(v)) => v.into_iter().map(|(id, _)| id).collect(),
                 _ => vec![],
             },
-            Err(_) => vec![],
+            Err(e) => {
+                failed = Some(e);
+                vec![]
+            }
         };
         let mut sends: BTreeMap<String, Vec<(i64, JobSpec)>> = BTreeMap::new();
         let mut links: HashMap<String, Arc<dyn NodeLink>> = HashMap::new();
@@ -361,6 +374,11 @@ impl Coordinator {
                 }
                 if let Some(r) = g.gangs.get_mut(&gp.run) {
                     r.placing = false;
+                    if let Some(e) = failed {
+                        // Not again at once: it may fail every time.
+                        r.ready_at = Instant::now() + Duration::from_secs(10);
+                        r.waiting = format!("its placement could not be recorded: {e}");
+                    }
                 }
                 return;
             }
@@ -371,7 +389,12 @@ impl Coordinator {
             g.forget_departed(&gp.run);
             if let Some(r) = g.gangs.get_mut(&gp.run) {
                 r.placing = false;
-                r.state = gstate::RUNNING.into();
+                // Canceled while its placement was being recorded: it stays
+                // so, and its next step (it is marked changed) stops the
+                // members placed here.
+                if r.state != gstate::CANCELING {
+                    r.state = gstate::RUNNING.into();
+                }
                 r.attempt = gp.attempt;
                 r.size = gp.members.len() as u32;
                 r.placed_at = Instant::now();
@@ -785,16 +808,9 @@ impl Coordinator {
     /// Its owner cancels gang `run` (when it is one that has not ended).
     /// Whether it was a gang.
     pub(super) async fn cancel_gang(&self, run: &str) -> bool {
-        let live = self
-            .sched
-            .lock()
-            .expect("sched")
-            .gangs
-            .get(run)
-            .map(|r| r.state.clone());
-        let Some(was) = live else {
+        if !self.sched.lock().expect("sched").gangs.contains_key(run) {
             return false;
-        };
+        }
         let applied = self
             .persist_ops(vec![Op::GangCancel {
                 run: run.to_string(),
@@ -805,8 +821,18 @@ impl Coordinator {
             .and_then(|o| o.first().map(OpOut::applied))
             .unwrap_or(false);
         if applied {
+            // What the cancel did is what the record says now: the gang may
+            // have been placed since this call began.
+            let r = run.to_string();
+            let ended = match self.store.call(move |c| gang::gang(c, &r)).await {
+                Ok(row) => row.is_none_or(|r| r.state == gstate::CANCELED),
+                Err(e) => {
+                    tracing::warn!(%run, "reading a canceled gang: {e}");
+                    false
+                }
+            };
             let mut g = self.sched.lock().expect("sched");
-            if was == gstate::QUEUED {
+            if ended {
                 g.gangs.remove(run);
                 g.forget_departed(run);
                 g.gang_jobs.retain(|_, r| r != run);

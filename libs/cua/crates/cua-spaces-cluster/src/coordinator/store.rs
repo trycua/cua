@@ -312,6 +312,21 @@ pub enum Change {
     },
 }
 
+impl Change {
+    /// Bytes of output it carries.
+    pub fn output_bytes(&self) -> usize {
+        match self {
+            Change::Complete {
+                stdout,
+                stderr,
+                result,
+                ..
+            } => stdout.len() + stderr.len() + result.len(),
+            _ => 0,
+        }
+    }
+}
+
 /// A job to submit.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NewJob {
@@ -360,17 +375,36 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// How a file that only this user may read is created.
+pub(super) fn private_file() -> std::fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut o = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        o.mode(0o600);
+    }
+    o
+}
+
 impl Store {
     /// Opens (creating) the database at `path`.
     pub fn open(path: &Path) -> StoreResult<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
         }
+        // Host env tokens and jobs' environments live here: this user's only
+        // from its first byte.
+        private_file()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|err| format!("{}: {err}", path.display()))?;
         let conn = Connection::open(path).map_err(e)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            // Host env tokens live here.
+            // An older version may have left it readable to others.
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
         }
         conn.execute_batch(
@@ -1195,7 +1229,10 @@ mod b64 {
 /// of the pool log (`rfcs/pool-self-coordination.md`). Applying the same
 /// ops in the same order to the same state gives the same state, which is
 /// what lets another machine take over from the log.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// Its `Debug` says which op it is and for what job, never what it holds
+/// (environments, a session's bundle, a Space's token).
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
     /// A job changes ([`Change`]).
@@ -1388,6 +1425,17 @@ impl Op {
         }
     }
 
+    /// Bytes of the outputs and bundles it carries (what makes one large).
+    pub fn payload_bytes(&self) -> usize {
+        match self {
+            Op::Change { change } => change.output_bytes(),
+            Op::Submit { jobs, .. } => jobs.iter().map(|j| j.spec.bundle.len()).sum(),
+            Op::GangSubmit { gang, .. } => gang.spec.bundle.len(),
+            Op::GangPlace { members, .. } => members.iter().map(|m| m.spec.bundle.len()).sum(),
+            _ => 0,
+        }
+    }
+
     /// Whether it goes to the pool log. A host's feed position does not: a
     /// coordinator that takes over reads every host's feed from the start.
     pub fn replicated(&self) -> bool {
@@ -1425,6 +1473,15 @@ impl Op {
                 change: Change::Complete { .. } | Change::EndQueued { .. }
             }
         )
+    }
+}
+
+impl std::fmt::Debug for Op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Op")
+            .field("kind", &self.kind())
+            .field("job", &self.job())
+            .finish_non_exhaustive()
     }
 }
 

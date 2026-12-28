@@ -200,6 +200,10 @@ pub struct GrpcLink {
 /// How long a dispatch, a lookup and a cancel may take.
 const CALL: Duration = Duration::from_secs(30);
 
+/// How long a call waits for the connection to its host (made by it or by
+/// another call of the same link).
+const CONNECT: Duration = Duration::from_secs(30);
+
 impl GrpcLink {
     /// A link to `target` with the host's env token.
     pub fn new(target: Target, token: impl Into<String>) -> Self {
@@ -236,7 +240,19 @@ impl GrpcLink {
         &self.target
     }
 
+    /// The connection, made when there is none. A host that takes the
+    /// connection and never answers holds up no call past [`CONNECT`].
     async fn client(&self) -> Result<SpacesdClient, LinkError> {
+        tokio::time::timeout(CONNECT, self.connected())
+            .await
+            .unwrap_or_else(|_| {
+                Err(LinkError::Unreachable(format!(
+                    "no connection within {CONNECT:?}"
+                )))
+            })
+    }
+
+    async fn connected(&self) -> Result<SpacesdClient, LinkError> {
         let mut g = self.client.lock().await;
         if let Some(c) = g.as_ref() {
             return Ok(c.clone());
@@ -319,15 +335,20 @@ impl GrpcLink {
         use cua_spacesd_client::old_host;
         const WHAT: &str = "cluster jobs";
         let c = self.client().await?;
-        if self.probe
-            && let Ok(caps) = c.capabilities().await
-            && let Some(old) = old_host::too_old(&caps)
-        {
-            return Err(LinkError::Refused(old_host::message(
-                &self.describe(),
-                Some(&old),
-                WHAT,
-            )));
+        if self.probe {
+            let Ok(caps) = tokio::time::timeout(CALL, c.capabilities()).await else {
+                self.forget().await;
+                return Err(LinkError::Unreachable(format!("no answer within {CALL:?}")));
+            };
+            if let Ok(caps) = caps
+                && let Some(old) = old_host::too_old(&caps)
+            {
+                return Err(LinkError::Refused(old_host::message(
+                    &self.describe(),
+                    Some(&old),
+                    WHAT,
+                )));
+            }
         }
         self.call(timeout, f).await.map_err(|e| match e {
             LinkError::Refused(m)
@@ -894,5 +915,21 @@ mod tests {
             machine: "abcd1234".into(),
         };
         assert_eq!(t.url(), "https://relay.example/m/abcd1234");
+    }
+
+    /// A connection that never comes about ends every call waiting for it,
+    /// the one making it and the ones behind it.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_hangs_ends_the_calls_waiting_for_it() {
+        let link = GrpcLink::with_connector(
+            Arc::new(|| Box::pin(std::future::pending())),
+            "a host that hangs",
+        );
+        let calls = async { tokio::join!(link.host(), link.get("j")) };
+        let (a, b) = tokio::time::timeout(Duration::from_secs(300), calls)
+            .await
+            .expect("still waiting after 5 minutes");
+        assert!(matches!(a, Err(LinkError::Unreachable(_))), "{a:?}");
+        assert!(matches!(b, Err(LinkError::Unreachable(_))), "{b:?}");
     }
 }

@@ -467,7 +467,13 @@ impl PoolAgent {
                     if let Err(e) = keys.sync().await {
                         tracing::debug!("pool keys: {e}");
                     }
-                    continue;
+                    if Instant::now() >= deadline {
+                        return (
+                            503,
+                            json!({"error": "the pool's keys keep changing: try again in a moment"}),
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
                 }
                 Err(PoolError::Unsupported(_)) => {
                     tracing::info!(

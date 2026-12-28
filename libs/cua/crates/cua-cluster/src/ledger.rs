@@ -222,6 +222,7 @@ pub fn load(dir: &Path, retention: Duration) -> std::io::Result<Loaded> {
     let mut latest: HashMap<String, JobRecord> = HashMap::new();
     let mut last_seq = 0;
     let mut lines = 0usize;
+    let mut whole = true;
     if regular {
         let f = std::fs::File::open(&path)?;
         #[cfg(unix)]
@@ -230,10 +231,18 @@ pub fn load(dir: &Path, retention: Duration) -> std::io::Result<Loaded> {
             use std::os::unix::fs::PermissionsExt as _;
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        for line in std::io::BufReader::new(f).lines() {
-            let Ok(line) = line else { break };
+        // Bytes, not text: a damaged line costs that line, never the records
+        // after it.
+        let mut reader = std::io::BufReader::new(f);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
             lines += 1;
-            let Ok(rec) = serde_json::from_str::<JobRecord>(&line) else {
+            whole = line.ends_with(b"\n");
+            let Ok(rec) = serde_json::from_slice::<JobRecord>(&line) else {
                 tracing::warn!(path = %path.display(), "skipped an unreadable job ledger line");
                 continue;
             };
@@ -255,8 +264,10 @@ pub fn load(dir: &Path, retention: Duration) -> std::io::Result<Loaded> {
         .filter(|r| !(r.state().is_terminal() && r.finished_at_ms > 0 && r.finished_at_ms < cutoff))
         .collect();
     records.sort_by_key(|r| r.seq);
-    // Compact when it pays: superseded or expired lines.
-    if regular && lines > records.len() {
+    // Compact when it pays: superseded, expired or unreadable lines. A last
+    // line without its end is written again, or the next record would be
+    // glued to it and both lost.
+    if regular && (lines > records.len() || !whole) {
         let mut buf = Vec::new();
         for r in &records {
             serde_json::to_writer(&mut buf, r)?;
@@ -539,5 +550,47 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(published.lock().unwrap().len(), 1);
+    }
+
+    /// A damaged line costs that line only: the records after it stay (what
+    /// fences old attempts and holds results).
+    #[test]
+    fn a_damaged_line_does_not_lose_the_records_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        load(dir.path(), Duration::from_secs(3600)).unwrap();
+        let line = |id: &str, seq| {
+            let mut r = rec(id, HostJobState::Running, 0);
+            r.seq = seq;
+            let mut l = serde_json::to_vec(&r).unwrap();
+            l.push(b'\n');
+            l
+        };
+        let mut file = line("a", 1);
+        file.extend(b"{\"job_id\":\"\xff\xfe\"}\n");
+        file.extend(line("b", 3));
+        std::fs::write(ledger_path(dir.path()), file).unwrap();
+        for _ in 0..2 {
+            let l = load(dir.path(), Duration::from_secs(3600)).unwrap();
+            let ids: Vec<&str> = l.records.iter().map(|r| r.job_id.as_str()).collect();
+            assert_eq!((ids, l.last_seq), (vec!["a", "b"], 3));
+        }
+    }
+
+    /// A last line cut before its newline does not swallow the next record.
+    #[tokio::test]
+    async fn a_last_line_without_its_end_does_not_swallow_the_next_record() {
+        let dir = tempfile::tempdir().unwrap();
+        load(dir.path(), Duration::from_secs(3600)).unwrap();
+        let mut r = rec("a", HostJobState::Running, 0);
+        r.seq = 1;
+        std::fs::write(ledger_path(dir.path()), serde_json::to_vec(&r).unwrap()).unwrap();
+        let l = load(dir.path(), Duration::from_secs(3600)).unwrap();
+        let w = Writer::start(dir.path(), l.last_seq, Arc::new(|_, _| ())).unwrap();
+        w.append(vec![rec("b", HostJobState::Running, 0)], true)
+            .await
+            .unwrap();
+        let l = load(dir.path(), Duration::from_secs(3600)).unwrap();
+        let ids: Vec<&str> = l.records.iter().map(|r| r.job_id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
     }
 }

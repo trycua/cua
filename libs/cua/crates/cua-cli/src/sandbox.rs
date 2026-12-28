@@ -13,6 +13,9 @@ use cua_sdk::{Cua, CuaError, ReadinessProbe, SandboxCreateOptions, SandboxInfo};
 use std::{io::Write, path::PathBuf, sync::Arc};
 
 mod bake;
+mod port_forward;
+
+pub(crate) use port_forward::{DaemonSource, run as port_forward};
 
 /// `--on`: where it runs (`local`, `direct:<addr>`, or a
 /// registered provider).
@@ -2443,7 +2446,7 @@ pub async fn run(
             no_wait,
         } => {
             let name = at.apply(&name)?;
-            return port_forward(cua, &name, &spec, no_wait, json_global, out).await;
+            return port_forward(cua, None, &name, &spec, no_wait, json_global, out).await;
         }
         SandboxCmd::Info {
             name,
@@ -3706,73 +3709,6 @@ async fn logs(
     );
     let o = env.sh(script, Some(60_000)).await?;
     out.write_all(&o.stdout).ok();
-    Ok(0)
-}
-
-/// `sb port-forward NAME PORT[:LOCAL]`.
-async fn port_forward(
-    cua: &Arc<Cua>,
-    name: &str,
-    spec: &str,
-    no_wait: bool,
-    json: bool,
-    out: &mut dyn Write,
-) -> Result<i32, CuaError> {
-    let (port, local) = match spec.split_once(':') {
-        Some((p, l)) => (p, Some(l)),
-        None => (spec, None),
-    };
-    let bad = || CuaError::InvalidArgument(format!("bad port spec {spec:?} (PORT or PORT:LOCAL)"));
-    let port: u16 = port.parse().map_err(|_| bad())?;
-    let local: Option<u16> = local.map(|l| l.parse().map_err(|_| bad())).transpose()?;
-    let space = space_for(cua, name).await?;
-    let sb = match &space {
-        Some(_) => None,
-        None => Some(sandbox_with_token(cua, name).await?),
-    };
-    // Every provider gets a loopback forward: local runtimes through the
-    // published port (an unpublished one over the spacesd's /tunnel) and
-    // url: sandboxes over the spacesd's /tunnel WebSocket; a Space on a pool
-    // host through the Spaces API.
-    let fwd = match (&space, &sb) {
-        (Some(space), _) => space.forward(port, None).await?,
-        (None, Some(sb)) => sb.forward(port).await?,
-        (None, None) => unreachable!("one of the two is set"),
-    };
-    let target = fwd.local_addr();
-    let listen = match (local, &target) {
-        (Some(l), Some(t)) => {
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", l))
-                .await
-                .map_err(|e| CuaError::InvalidArgument(format!("127.0.0.1:{l}: {e}")))?;
-            let t = t.clone();
-            tokio::spawn(async move {
-                while let Ok((mut inbound, _)) = listener.accept().await {
-                    let t = t.clone();
-                    tokio::spawn(async move {
-                        if let Ok(mut up) = tokio::net::TcpStream::connect(&t).await {
-                            let _ = tokio::io::copy_bidirectional(&mut inbound, &mut up).await;
-                        }
-                    });
-                }
-            });
-            Some(format!("127.0.0.1:{l}"))
-        }
-        _ => target.clone(),
-    };
-    let addr = listen.clone().or_else(|| fwd.url()).unwrap_or_default();
-    print(
-        out,
-        serde_json::json!({"name": name, "guest_port": port, "local_addr": listen, "url": fwd.url()}),
-        json,
-        || format!("Forwarding {addr} -> {name}:{port}"),
-    );
-    let _ = out.flush();
-    if !no_wait {
-        eprintln!("Press Ctrl-C to stop.");
-        let _ = tokio::signal::ctrl_c().await;
-    }
-    let _ = fwd.close().await;
     Ok(0)
 }
 

@@ -1245,6 +1245,15 @@ fn stranger_daemon_for(
 /// an embedded runtime (relay and hosted Spaces features); the token
 /// refreshes itself.
 async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
+    open_with_source(cli, with_session)
+        .await
+        .map(|(cua, _)| cua)
+}
+
+async fn open_with_source(
+    cli: &Cli,
+    with_session: bool,
+) -> Result<(Arc<Cua>, Option<sandbox::DaemonSource>), CuaError> {
     let embedded = move || {
         Cua::embedded(CuaConfig {
             state_dir: cli.state_dir.clone(),
@@ -1254,11 +1263,16 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
     };
     if cli.embedded {
         let _ = TOPOLOGY.set("embedded");
-        return embedded();
+        return Ok((embedded()?, None));
     }
-    if cli.daemon.is_some() {
+    if let Some(address) = cli.daemon.clone() {
         let _ = TOPOLOGY.set("daemon");
-        return Cua::connect(cli.daemon.clone(), cli.daemon_token.clone());
+        let token = cli.daemon_token.clone();
+        let cua = Cua::connect(Some(address.clone()), token.clone())?;
+        return Ok((
+            cua,
+            Some(sandbox::DaemonSource::Explicit { address, token }),
+        ));
     }
     // Inside a Space with children on: its spawn channel, where every
     // Space made is a child of this one.
@@ -1266,7 +1280,10 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
         cua_daemon::client::spawn_channel()
     {
         let _ = TOPOLOGY.set("space");
-        return Cua::connect(Some(url), Some(token));
+        return Ok((
+            Cua::connect(Some(url), Some(token))?,
+            Some(sandbox::DaemonSource::SpawnChannel),
+        ));
     }
     // A daemon that is starting is waited for (bounded), never raced with
     // a runtime of this process's own (a `cua volume mount` would mount
@@ -1297,10 +1314,10 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
             cua_daemon::identity::check(&info)?;
         }
         let _ = TOPOLOGY.set("daemon");
-        return Ok(c);
+        return Ok((c, Some(sandbox::DaemonSource::Auto)));
     }
     let _ = TOPOLOGY.set("embedded");
-    embedded()
+    Ok((embedded()?, None))
 }
 
 /// Which runtime this command used (`embedded`, `daemon`), for the
@@ -2095,9 +2112,29 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             .await
             .map_err(|e| CuaError::Internal(format!("the cua daemon: {e}")))?;
     }
-    let cua = open(&cli, needs_session).await?;
+    let (cua, daemon_source) = open_with_source(&cli, needs_session).await?;
     match cli.command {
-        Command::Sandbox(cmd) => return sandbox::run(&cua, *cmd, json, out).await,
+        Command::Sandbox(cmd) => match *cmd {
+            sandbox::SandboxCmd::PortForward {
+                name,
+                at,
+                spec,
+                no_wait,
+            } => {
+                let name = at.apply(&name)?;
+                return sandbox::port_forward(
+                    &cua,
+                    daemon_source,
+                    &name,
+                    &spec,
+                    no_wait,
+                    json,
+                    out,
+                )
+                .await;
+            }
+            other => return sandbox::run(&cua, other, json, out).await,
+        },
         Command::Viewer { listen, no_open } => {
             return extension::viewer(cua.clone(), &listen, no_open, out).await;
         }

@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.27.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.26.0...cua-spacesd-v0.27.0) (2026-12-28)
+
+
+### Features
+
+* **cua-relay:** look up and decide device pairing requests from any enrolled device ([#10968](https://github.com/trycua/cua/issues/10968)) ([c709fe5](https://github.com/trycua/cua/commit/c709fe57012d38b47740629ebbcebb65be70dd5f))
+
+
+### Bug Fixes
+
+* **cua-relay:** bound the pool mailbox in bytes and free abandoned requests ([#10960](https://github.com/trycua/cua/issues/10960)) ([1c189b5](https://github.com/trycua/cua/commit/1c189b53ba127216c94c17758f97f7c4ee7acfe8))
+* **cua-relay:** enforce the relay's response policy and give each account its own join share ([#10963](https://github.com/trycua/cua/issues/10963)) ([548ae59](https://github.com/trycua/cua/commit/548ae592a8299690ee748f9daaaa0dcac043a54f))
+* **cua-relay:** keep share link sign-in on the relay's origin and in one browser ([#10964](https://github.com/trycua/cua/issues/10964)) ([34c0f11](https://github.com/trycua/cua/commit/34c0f116154596b34d6f2e2291fa81c2a65a3cd8))
+* **cua-spacesd:** keep in-flight uploads private and lock the volume bind registry ([#10962](https://github.com/trycua/cua/issues/10962)) ([a9ac971](https://github.com/trycua/cua/commit/a9ac9712419fbd01be673f77c68b23b0e8b54811))
+* **cua-spacesd:** keep service files private, serialize service changes and check https health ([#10967](https://github.com/trycua/cua/issues/10967)) ([558781d](https://github.com/trycua/cua/commit/558781d78065f5ea71a0929ced7985558ef4c85f))
+* **cua-spacesd:** open private and team shares for people with non-ASCII names ([#10965](https://github.com/trycua/cua/issues/10965)) ([9180791](https://github.com/trycua/cua/commit/918079137b49707727cb9dd8cc19f2084c8426e0))
+
 ## [0.26.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.9...cua-spacesd-v0.26.0) (2026-12-28)
 
 

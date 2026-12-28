@@ -30,7 +30,7 @@ private func requestGuestPowerAction(
   _ action: GuestPowerAction,
   name: String,
   user: String,
-  password: String,
+  passwordOptions: GuestPasswordOptions,
   storage: String?,
   timeout: Int
 ) async throws {
@@ -52,6 +52,7 @@ private func requestGuestPowerAction(
     throw SSHError.sshNotAvailable(name)
   }
 
+  let password = try passwordOptions.resolve()
   let result = try await executeGuestPowerCommand(
     action.remoteCommand,
     host: ipAddress,
@@ -115,8 +116,7 @@ struct Shutdown: AsyncParsableCommand {
   @Option(name: [.short, .long], help: "SSH username (default: lume)")
   var user: String = "lume"
 
-  @Option(name: [.short, .long], help: "SSH and sudo password (default: lume)")
-  var password: String = "lume"
+  @OptionGroup var passwordOptions: GuestPasswordOptions
 
   @Option(name: .customLong("storage"), help: "VM storage location to use")
   var storage: String?
@@ -131,7 +131,7 @@ struct Shutdown: AsyncParsableCommand {
       .shutdown,
       name: name,
       user: user,
-      password: password,
+      passwordOptions: passwordOptions,
       storage: storage,
       timeout: timeout
     )
@@ -150,8 +150,7 @@ struct Restart: AsyncParsableCommand {
   @Option(name: [.short, .long], help: "SSH username (default: lume)")
   var user: String = "lume"
 
-  @Option(name: [.short, .long], help: "SSH and sudo password (default: lume)")
-  var password: String = "lume"
+  @OptionGroup var passwordOptions: GuestPasswordOptions
 
   @Option(name: .customLong("storage"), help: "VM storage location to use")
   var storage: String?
@@ -166,7 +165,7 @@ struct Restart: AsyncParsableCommand {
       .restart,
       name: name,
       user: user,
-      password: password,
+      passwordOptions: passwordOptions,
       storage: storage,
       timeout: timeout
     )

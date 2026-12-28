@@ -1,4 +1,5 @@
 import Foundation
+import Yams
 
 /// Manages the application settings using a config file
 struct LumeSettings: Codable, Sendable {
@@ -82,8 +83,12 @@ final class SettingsManager: @unchecked Sendable {
     // MARK: - Settings Access
 
     func getSettings() -> LumeSettings {
-        if let settings = readSettingsFromFile() {
-            return settings
+        do {
+            if let settings = try readSettingsFromFile() { return settings }
+        } catch {
+            // The file stays as it is, for its owner to repair.
+            Logger.error(error.localizedDescription)
+            return LumeSettings.defaults(layout: layout)
         }
 
         // No settings file found, use defaults
@@ -95,48 +100,57 @@ final class SettingsManager: @unchecked Sendable {
         return defaultSettings
     }
 
+    /// Writes the settings file. It can hold the registry's API key, so only
+    /// this user can read it. A file that cannot be read is never overwritten.
     func saveSettings(_ settings: LumeSettings) throws {
+        let current = try readSettingsFromFile()
+        if let gcs = settings.registry?.gcs, gcs != current?.registry?.gcs {
+            try gcs.requireSecureEndpoint()
+        }
         try fileManager.createDirectory(atPath: configDir, withIntermediateDirectories: true)
+        // Written where a link the user put there leads, so the link stays.
+        try PrivateFile.write(
+            Data(Self.yaml(for: settings).utf8),
+            to: URL(fileURLWithPath: configFilePath).resolvingSymlinksInPath())
+    }
 
-        // Create a human-readable YAML-like configuration file
+    /// The settings file's text. Other Cua tools read it line by line, so its
+    /// layout stays: one key per line, strings in double quotes.
+    private static func yaml(for settings: LumeSettings) -> String {
         var yamlContent = "# Lume Configuration\n\n"
 
-        // Default location
-        yamlContent += "defaultLocationName: \"\(settings.defaultLocationName)\"\n"
-
-        // Cache directory
-        yamlContent += "cacheDirectory: \"\(settings.cacheDirectory)\"\n"
-
-        // Caching enabled flag
+        yamlContent += "defaultLocationName: \(quoted(settings.defaultLocationName))\n"
+        yamlContent += "cacheDirectory: \(quoted(settings.cacheDirectory))\n"
         yamlContent += "cachingEnabled: \(settings.cachingEnabled)\n"
-
-        // Telemetry enabled flag
         yamlContent += "telemetryEnabled: \(settings.telemetryEnabled)\n"
 
-        // VM locations
         yamlContent += "\n# VM Locations\nvmLocations:\n"
         for location in settings.vmLocations {
-            yamlContent += "  - name: \"\(location.name)\"\n"
-            yamlContent += "    path: \"\(location.path)\"\n"
+            yamlContent += "  - name: \(quoted(location.name))\n"
+            yamlContent += "    path: \(quoted(location.path))\n"
         }
 
-        // Registry configuration
         if let registry = settings.registry {
             yamlContent += "\n# Registry Configuration\nregistry:\n"
-            yamlContent += "  type: \"\(registry.type.rawValue)\"\n"
+            yamlContent += "  type: \(quoted(registry.type.rawValue))\n"
             yamlContent += "  ghcr:\n"
-            yamlContent += "    registry: \"\(registry.ghcr.registry)\"\n"
-            yamlContent += "    organization: \"\(registry.ghcr.organization)\"\n"
+            yamlContent += "    registry: \(quoted(registry.ghcr.registry))\n"
+            yamlContent += "    organization: \(quoted(registry.ghcr.organization))\n"
             if let gcs = registry.gcs {
                 yamlContent += "  gcs:\n"
-                yamlContent += "    apiUrl: \"\(gcs.apiUrl)\"\n"
-                yamlContent += "    apiKey: \"\(gcs.apiKey)\"\n"
+                yamlContent += "    apiUrl: \(quoted(gcs.apiUrl))\n"
+                yamlContent += "    apiKey: \(quoted(gcs.apiKey))\n"
             }
         }
+        return yamlContent
+    }
 
-        // Write YAML content to file
-        try yamlContent.write(
-            to: URL(fileURLWithPath: configFilePath), atomically: true, encoding: .utf8)
+    /// `value` as a double-quoted YAML scalar on one line. A JSON string is one.
+    private static func quoted(_ value: String) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .withoutEscapingSlashes
+        // A Swift string always encodes.
+        return String(decoding: (try? encoder.encode(value)) ?? Data("\"\"".utf8), as: UTF8.self)
     }
 
     // MARK: - VM Location Management
@@ -291,231 +305,108 @@ final class SettingsManager: @unchecked Sendable {
         try? fileManager.createDirectory(atPath: configDir, withIntermediateDirectories: true)
     }
 
-    private func readSettingsFromFile() -> LumeSettings? {
-        // Read from YAML file
-        if fileExists(at: configFilePath) {
-            do {
-                let yamlString = try String(
-                    contentsOf: URL(fileURLWithPath: configFilePath), encoding: .utf8)
-                return parseYamlSettings(yamlString)
-            } catch {
-                Logger.error(
-                    "Failed to read settings from YAML file",
-                    metadata: ["error": error.localizedDescription]
-                )
-            }
+    /// The settings in the file, or nil when there is no file.
+    private func readSettingsFromFile() throws -> LumeSettings? {
+        guard fileExists(at: configFilePath) else { return nil }
+        makeFilePrivate()
+        do {
+            let text = try String(contentsOf: URL(fileURLWithPath: configFilePath), encoding: .utf8)
+            // Lume used to write strings unescaped, which is not always YAML.
+            return try (try? parseYamlSettings(text))
+                ?? parseYamlSettings(Self.escapingUnescapedStrings(in: text))
+        } catch {
+            // The parser's own message quotes the file, which can hold the API key.
+            throw SettingsError.unreadable(path: configFilePath)
         }
-        return nil
     }
 
-    private func parseYamlSettings(_ yamlString: String) -> LumeSettings? {
-        // This is a very basic YAML parser for our specific config format
-        // A real implementation would use a proper YAML library
+    /// Rewrites each `key: "value"` line so that `value` stands for itself.
+    private static func escapingUnescapedStrings(in text: String) -> String {
+        text.split(separator: "\n", omittingEmptySubsequences: false).map { line in
+            guard let open = line.range(of: ": \""), line.hasSuffix("\""),
+                open.upperBound < line.endIndex
+            else { return String(line) }
+            let value = line[open.upperBound..<line.index(before: line.endIndex)]
+            return line[..<open.lowerBound] + ": " + quoted(String(value))
+        }.joined(separator: "\n")
+    }
 
-        var defaultLocationName = "home"
-        var cacheDirectory = layout.cacheSetting
-        var cachingEnabled = false  // default to false to save disk space
-        var telemetryEnabled = true  // default to true for anonymous usage tracking
-        var vmLocations: [VMLocation] = []
+    /// Lume used to write the file with the default permissions.
+    private func makeFilePrivate() {
+        var info = stat()
+        guard stat(configFilePath, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o077 != 0
+        else { return }
+        chmod(configFilePath, 0o600)
+    }
 
-        // Registry config parsing state
-        var registryType: RegistryType = .ghcr
-        var ghcrRegistry = "ghcr.io"
-        var ghcrOrganization = "trycua"
-        var gcsApiUrl: String?
-        var gcsApiKey: String?
+    /// What a settings file may hold; whatever is missing has a default.
+    private struct SettingsFile: Decodable {
+        struct Location: Decodable {
+            let name: String?
+            let path: String?
+        }
+        struct Registry: Decodable {
+            struct GHCR: Decodable {
+                let registry: String?
+                let organization: String?
+            }
+            struct GCS: Decodable {
+                let apiUrl: String?
+                let apiKey: String?
+            }
+            let type: String?
+            let ghcr: GHCR?
+            let gcs: GCS?
+        }
+        var defaultLocationName: String?
+        var cacheDirectory: String?
+        var cachingEnabled: Bool?
+        var telemetryEnabled: Bool?
+        var vmLocations: [Location]?
+        var registry: Registry?
+    }
 
-        enum ParserSection {
-            case top
-            case vmLocations
-            case registry
-            case registryGhcr
-            case registryGcs
+    private func parseYamlSettings(_ text: String) throws -> LumeSettings {
+        let decoder = YAMLDecoder()
+        let file: SettingsFile
+        if try Yams.compose(yaml: text) == nil {
+            file = SettingsFile()  // Empty, or only comments.
+        } else {
+            file = try decoder.decode(SettingsFile.self, from: text)
         }
 
-        var currentSection: ParserSection = .top
-        var currentLocation: (name: String?, path: String?) = (nil, nil)
-
-        let lines = yamlString.split(separator: "\n")
-
-        for (_, line) in lines.enumerated() {
-            let trimmedLine = line.trimmingCharacters(in: .whitespaces)
-
-            // Skip comments and empty lines
-            if trimmedLine.hasPrefix("#") || trimmedLine.isEmpty {
-                continue
-            }
-
-            // Check for section markers
-            if trimmedLine == "vmLocations:" {
-                // Save any pending location before switching sections
-                if let name = currentLocation.name, let path = currentLocation.path {
-                    vmLocations.append(VMLocation(name: name, path: path))
-                }
-                currentLocation = (nil, nil)
-                currentSection = .vmLocations
-                continue
-            } else if trimmedLine == "registry:" {
-                // Save any pending location before switching sections
-                if let name = currentLocation.name, let path = currentLocation.path {
-                    vmLocations.append(VMLocation(name: name, path: path))
-                }
-                currentLocation = (nil, nil)
-                currentSection = .registry
-                continue
-            } else if trimmedLine == "ghcr:" && currentSection == .registry {
-                currentSection = .registryGhcr
-                continue
-            } else if trimmedLine == "gcs:" && currentSection == .registry {
-                currentSection = .registryGcs
-                continue
-            }
-
-            // Handle indentation-based section detection
-            let lineIndent = line.prefix(while: { $0 == " " }).count
-
-            // Process based on current section
-            switch currentSection {
-            case .vmLocations:
-                if trimmedLine.hasPrefix("-") || trimmedLine.contains("- name:") {
-                    // Process the previous location before starting a new one
-                    if let name = currentLocation.name, let path = currentLocation.path {
-                        vmLocations.append(VMLocation(name: name, path: path))
-                    }
-                    currentLocation = (nil, nil)
-                }
-
-                // Process the key-value pairs within a location
-                if let colonIndex = trimmedLine.firstIndex(of: ":") {
-                    let key = trimmedLine[..<colonIndex].trimmingCharacters(in: .whitespaces)
-                    let rawValue = trimmedLine[trimmedLine.index(after: colonIndex)...]
-                        .trimmingCharacters(in: .whitespaces)
-                    let value = extractValueFromYaml(rawValue)
-
-                    if key.hasSuffix("name") {
-                        currentLocation.name = value
-                    } else if key.hasSuffix("path") {
-                        currentLocation.path = value
-                    }
-                }
-
-            case .registry:
-                if let colonIndex = trimmedLine.firstIndex(of: ":") {
-                    let key = trimmedLine[..<colonIndex].trimmingCharacters(in: .whitespaces)
-                    let rawValue = trimmedLine[trimmedLine.index(after: colonIndex)...]
-                        .trimmingCharacters(in: .whitespaces)
-                    let value = extractValueFromYaml(rawValue)
-
-                    if key == "type" {
-                        registryType = RegistryType(rawValue: value) ?? .ghcr
-                    }
-                }
-
-            case .registryGhcr:
-                if lineIndent < 4 && !trimmedLine.isEmpty {
-                    // Back to registry section or new section
-                    if trimmedLine == "gcs:" {
-                        currentSection = .registryGcs
-                        continue
-                    } else if !trimmedLine.hasPrefix("registry") && !trimmedLine.hasPrefix("organization") {
-                        currentSection = .top
-                    }
-                }
-
-                if let colonIndex = trimmedLine.firstIndex(of: ":") {
-                    let key = trimmedLine[..<colonIndex].trimmingCharacters(in: .whitespaces)
-                    let rawValue = trimmedLine[trimmedLine.index(after: colonIndex)...]
-                        .trimmingCharacters(in: .whitespaces)
-                    let value = extractValueFromYaml(rawValue)
-
-                    if key == "registry" {
-                        ghcrRegistry = value
-                    } else if key == "organization" {
-                        ghcrOrganization = value
-                    }
-                }
-
-            case .registryGcs:
-                if lineIndent < 4 && !trimmedLine.isEmpty && !trimmedLine.hasPrefix("apiUrl") && !trimmedLine.hasPrefix("apiKey") {
-                    currentSection = .top
-                }
-
-                if let colonIndex = trimmedLine.firstIndex(of: ":") {
-                    let key = trimmedLine[..<colonIndex].trimmingCharacters(in: .whitespaces)
-                    let rawValue = trimmedLine[trimmedLine.index(after: colonIndex)...]
-                        .trimmingCharacters(in: .whitespaces)
-                    let value = extractValueFromYaml(rawValue)
-
-                    if key == "apiUrl" {
-                        gcsApiUrl = value
-                    } else if key == "apiKey" {
-                        gcsApiKey = value
-                    }
-                }
-
-            case .top:
-                // Process top-level keys
-                if let colonIndex = trimmedLine.firstIndex(of: ":") {
-                    let key = trimmedLine[..<colonIndex].trimmingCharacters(in: .whitespaces)
-                    let rawValue = trimmedLine[trimmedLine.index(after: colonIndex)...]
-                        .trimmingCharacters(in: .whitespaces)
-                    let value = extractValueFromYaml(rawValue)
-
-                    if key == "defaultLocationName" {
-                        defaultLocationName = value
-                    } else if key == "cacheDirectory" {
-                        cacheDirectory = value
-                    } else if key == "cachingEnabled" {
-                        cachingEnabled = value.lowercased() == "true"
-                    } else if key == "telemetryEnabled" {
-                        telemetryEnabled = value.lowercased() == "true"
-                    }
-                }
-            }
+        var vmLocations = (file.vmLocations ?? []).compactMap { location -> VMLocation? in
+            guard let name = location.name, let path = location.path else { return nil }
+            return VMLocation(name: name, path: path)
         }
-
-        // Don't forget to add the last location
-        if let name = currentLocation.name, let path = currentLocation.path {
-            vmLocations.append(VMLocation(name: name, path: path))
-        }
-
         // Ensure at least one location exists
         if vmLocations.isEmpty {
             vmLocations.append(VMLocation(name: "home", path: layout.homeSetting))
         }
 
-        // Build registry config
-        let ghcrConfig = GHCRConfig(registry: ghcrRegistry, organization: ghcrOrganization)
-        var gcsConfig: GCSConfig?
-        if let apiUrl = gcsApiUrl, let apiKey = gcsApiKey {
-            gcsConfig = GCSConfig(apiUrl: apiUrl, apiKey: apiKey)
+        var gcs: GCSConfig?
+        if let apiUrl = file.registry?.gcs?.apiUrl, let apiKey = file.registry?.gcs?.apiKey {
+            gcs = GCSConfig(apiUrl: apiUrl, apiKey: apiKey)
         }
-        let registryConfig = RegistryConfig(type: registryType, ghcr: ghcrConfig, gcs: gcsConfig)
-
+        let ghcr = GHCRConfig.defaultConfig
         return LumeSettings(
             vmLocations: vmLocations,
-            defaultLocationName: defaultLocationName,
-            cacheDirectory: cacheDirectory,
-            cachingEnabled: cachingEnabled,
-            registry: registryConfig,
-            telemetryEnabled: telemetryEnabled
+            defaultLocationName: file.defaultLocationName ?? "home",
+            cacheDirectory: file.cacheDirectory ?? layout.cacheSetting,
+            cachingEnabled: file.cachingEnabled ?? false,  // off saves disk space
+            registry: RegistryConfig(
+                type: file.registry?.type.flatMap(RegistryType.init(rawValue:)) ?? .ghcr,
+                ghcr: GHCRConfig(
+                    registry: file.registry?.ghcr?.registry ?? ghcr.registry,
+                    organization: file.registry?.ghcr?.organization ?? ghcr.organization),
+                gcs: gcs),
+            telemetryEnabled: file.telemetryEnabled ?? true
         )
     }
 
-    // Helper method to extract a value from YAML, handling quotes
-    private func extractValueFromYaml(_ rawValue: String) -> String {
-        if rawValue.hasPrefix("\"") && rawValue.hasSuffix("\"") && rawValue.count >= 2 {
-            // Remove the surrounding quotes
-            let startIndex = rawValue.index(after: rawValue.startIndex)
-            let endIndex = rawValue.index(before: rawValue.endIndex)
-            return String(rawValue[startIndex..<endIndex])
-        }
-        return rawValue
-    }
-
-    // Helper method to output debug information about the current settings
+    /// Debug information about the current settings, without secrets.
     func debugSettings() -> String {
-        let settings = getSettings()
+        var settings = getSettings()
 
         var output = "Current Settings:\n"
         output += "- Default VM storage: \(settings.defaultLocationName)\n"
@@ -528,13 +419,10 @@ final class SettingsManager: @unchecked Sendable {
             output += "  \(i+1). \(location.name): \(location.path)\(defaultMark)\n"
         }
 
-        // Also add raw file content
-        if fileExists(at: configFilePath) {
-            if let content = try? String(contentsOf: URL(fileURLWithPath: configFilePath)) {
-                output += "\nRaw YAML file content:\n"
-                output += content
-            }
-        }
+        // Rendered from the settings: the file's own text could hold a secret anywhere.
+        settings.registry?.gcs?.apiKey = "<redacted>"
+        output += "\nSettings as YAML (secrets redacted):\n"
+        output += Self.yaml(for: settings)
 
         return output
     }
@@ -544,15 +432,38 @@ final class SettingsManager: @unchecked Sendable {
     }
 }
 
+// MARK: - Registry Endpoint
+
+extension GCSConfig {
+    /// Throws unless the API is reached over HTTPS, or runs on this Mac: every
+    /// request carries the API key.
+    func requireSecureEndpoint() throws {
+        let components = URLComponents(string: apiUrl)
+        let host = components?.host?.lowercased() ?? ""
+        let isLocal = ["localhost", "127.0.0.1", "::1", "[::1]"].contains(host)
+        switch components?.scheme?.lowercased() {
+        case "https" where !host.isEmpty: return
+        case "http" where isLocal: return
+        default: throw SettingsError.insecureEndpoint(url: apiUrl)
+        }
+    }
+}
+
 // MARK: - Errors
 
 enum SettingsError: Error, LocalizedError {
+    case unreadable(path: String)
+    case insecureEndpoint(url: String)
     case notADirectory(path: String)
     case directoryNotWritable(path: String)
     case directoryCreationFailed(path: String, error: Error)
 
     var errorDescription: String? {
         switch self {
+        case .unreadable(let path):
+            return "The settings file at \(path) is not readable YAML. It was left unchanged; repair or remove it."
+        case .insecureEndpoint(let url):
+            return "The registry API URL must start with https://: \(url)"
         case .notADirectory(let path):
             return "Path is not a directory: \(path)"
         case .directoryNotWritable(let path):

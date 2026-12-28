@@ -82,13 +82,6 @@ private func waitUntil(
   }
 }
 
-/// Path of the VirtioFS file that publishes VNC credentials to the guest.
-private func vncEnvURL(forVMNamed name: String) -> URL {
-  FileManager.default.temporaryDirectory
-    .appendingPathComponent("lume-config-\(name)")
-    .appendingPathComponent("vnc.env")
-}
-
 // MARK: - CLI surface
 
 @Test("run defaults to an enabled VNC server")
@@ -212,14 +205,17 @@ func noVNCSessionRoundTrip() throws {
 func disabledRunNeverStartsVNC() async throws {
   let (root, context) = try makeVMTestDirectory()
   defer { try? FileManager.default.removeItem(at: root) }
-  let envURL = vncEnvURL(forVMNamed: context.name)
+  var shared: [SharedDirectory]?
 
   let service = MockVMVirtualizationService()
   let vnc = MockVNCService(vmDirectory: context.dir)
   let presenter = RecordingPresenter()
   let vm = MockVM(
     vmDirContext: context,
-    virtualizationServiceFactory: { _ in service },
+    virtualizationServiceFactory: {
+      shared = $0.sharedDirectories
+      return service
+    },
     vncServiceFactory: { _ in vnc },
     displayPresenterFactory: { _, _ in presenter }
   )
@@ -234,7 +230,8 @@ func disabledRunNeverStartsVNC() async throws {
   #expect(vm.getVNCUrl() == nil)
   let displayContext = try #require(presenter.lastContext)
   #expect(displayContext.vncURL == nil)
-  #expect(!FileManager.default.fileExists(atPath: envURL.path))
+  // No directory that could hand credentials to the guest.
+  #expect(shared?.isEmpty == true)
 
   let session = try context.dir.loadSession()
   #expect(!session.isVNCEnabled)
@@ -247,7 +244,6 @@ func disabledRunNeverStartsVNC() async throws {
 
   #expect(vnc.startCallCount == 0)
   #expect(!context.dir.sessionsPath.exists())
-  #expect(!FileManager.default.fileExists(atPath: envURL.path))
 }
 
 @MainActor

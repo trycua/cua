@@ -147,7 +147,6 @@ func runRefusesStartWhenHostVolumeIsNearlyFull() async throws {
     let configBefore = try Data(contentsOf: vmDir.configPath.url)
     let diskSizeBefore = try FileManager.default.attributesOfItem(atPath: vmDir.diskPath.path)[.size]
         as? UInt64
-    defer { SharedVM.shared.removeVM(name: name) }
 
     do {
         try await controller.runVM(
@@ -166,7 +165,7 @@ func runRefusesStartWhenHostVolumeIsNearlyFull() async throws {
 
     // No virtual machine was configured, so the guest never ran.
     #expect(factory.services.isEmpty)
-    #expect(SharedVM.shared.getVM(name: name) == nil)
+    #expect(SharedVM.shared.liveVMs(named: name).isEmpty)
     #expect(try Data(contentsOf: vmDir.configPath.url) == configBefore)
     #expect(
         try FileManager.default.attributesOfItem(atPath: vmDir.diskPath.path)[.size] as? UInt64
@@ -194,7 +193,6 @@ func runStartsWhenHostVolumeHasRoom() async throws {
         os: "linux", cpuCount: 1, memorySize: 1024, diskSize: 50 * gib, display: "1024x768")
     config.setMacAddress("00:11:22:33:44:58")
     try vmDir.saveConfig(config)
-    defer { SharedVM.shared.removeVM(name: name) }
 
     let run = Task { @MainActor in
         try await controller.runVM(

@@ -195,21 +195,25 @@ final class Home {
         return results
     }
 
-    /// Clones a complete VM state using APFS clonefile for disk.img (and a saved machine
-    /// state, when `includeSavedState`) and regular copies for auxiliary files. macOS disk
-    /// and auxiliary storage must remain paired because boot policy state spans both files.
+    /// Clones a VM, and its saved machine state when `includeSavedState`, copy-on-write
+    /// where the volume can. macOS disk and auxiliary storage must remain paired because
+    /// boot policy state spans both files.
+    /// Only the files that make up the VM are copied: what a run, a push or a resize
+    /// left in the directory (sessions, owner records, locks, caches, backups) is not.
     /// - Parameters:
     ///   - sourceName: Name of the source VM
     ///   - destName: Name for the destination VM
     ///   - sourceLocation: Optional name of the source location
     ///   - destLocation: Optional name of the destination location
+    ///   - prepare: Finishes the copy before it appears at the destination
     /// - Throws: HomeError if the clone operation fails
     func cloneVMDirectory(
         from sourceName: String,
         to destName: String,
         sourceLocation: String? = nil,
         destLocation: String? = nil,
-        includeSavedState: Bool = false
+        includeSavedState: Bool = false,
+        prepare: (VMDirectory) throws -> Void = { _ in }
     ) throws {
         let sourceDir = try getVMDirectory(sourceName, storage: sourceLocation)
         let destDir = try getVMDirectory(destName, storage: destLocation)
@@ -224,68 +228,45 @@ final class Home {
         let destURL = try VMStorage.createStaging(for: destDir)
         defer { try? fileManager.removeItem(at: destURL) }
 
-        // Enumerate files in the source directory and copy/clone each one
-        let sourceURL = sourceDir.dir.url
-        let contents: [URL]
-        do {
-            contents = try fileManager.contentsOfDirectory(
-                at: sourceURL,
-                includingPropertiesForKeys: nil
-            )
-        } catch {
-            throw HomeError.directoryCreationFailed(path: sourceDir.dir.path)
+        let staged = VMDirectory(Path(destURL))
+
+        var files = [
+            (sourceDir.diskPath, staged.diskPath), (sourceDir.nvramPath, staged.nvramPath),
+            (sourceDir.configPath, staged.configPath),
+            (sourceDir.manifestDigestPath, staged.manifestDigestPath),
+        ]
+        // A saved machine state is cloned only when asked for (the clone then
+        // keeps the source's MAC address and machine identifier, which the
+        // state is bound to), together with its device marker.
+        if includeSavedState {
+            files += [
+                (sourceDir.statePath, staged.statePath),
+                (sourceDir.stateVsockPath, staged.stateVsockPath),
+            ]
         }
-
-        for fileURL in contents {
-            let fileName = fileURL.lastPathComponent
-            let destFileURL = destURL.appendingPathComponent(fileName)
-
-            // A saved machine state is cloned only when asked for (the clone
-            // then keeps the source's MAC address and machine identifier,
-            // which the state is bound to); a half-written one never.
-            if fileName.hasPrefix(sourceDir.statePath.name) {
-                guard includeSavedState, fileName == sourceDir.statePath.name else { continue }
-            }
-            // The state's device marker goes with the state; a running VM's
-            // forwards never go to a clone.
-            if fileName == sourceDir.stateVsockPath.name && !includeSavedState { continue }
-            if fileName == sourceDir.vsockSessionPath.name { continue }
-
-            // A copied link would make both VMs write to one file.
-            let type = try? fileManager.attributesOfItem(atPath: fileURL.path)[.type] as? FileAttributeType
-            guard type == .typeRegular || type == .typeDirectory else {
-                throw HomeError.unsupportedVMFile(path: fileURL.path)
-            }
-
-            if fileName == "disk.img" || fileName == sourceDir.statePath.name {
-                // Use clonefile(2) for disk.img (instant APFS copy-on-write)
-                let result = Darwin.clonefile(
-                    fileURL.path,
-                    destFileURL.path,
-                    0
-                )
-                if result != 0 {
-                    // Fallback to regular copy if clonefile fails (e.g., cross-volume)
-                    Logger.info(
-                        "clonefile failed for disk.img, falling back to regular copy",
-                        metadata: ["errno": "\(errno)"]
-                    )
-                    do {
-                        try fileManager.copyItem(at: fileURL, to: destFileURL)
-                    } catch {
-                        throw HomeError.directoryCreationFailed(path: destDir.dir.path)
-                    }
-                }
-            } else {
-                // Regular copy for small files (config.json, nvram.bin, etc.)
-                do {
-                    try fileManager.copyItem(at: fileURL, to: destFileURL)
-                } catch {
-                    throw HomeError.directoryCreationFailed(path: destDir.dir.path)
-                }
-            }
+        for (source, destination) in files {
+            try cloneVMFile(source, to: destination)
         }
+        try prepare(staged)
         try VMStorage.install(destURL, at: destDir)
+    }
+
+    /// Copies one file of a VM, if the VM has it (copy-on-write on APFS).
+    private func cloneVMFile(_ source: Path, to destination: Path) throws {
+        guard let attributes = try? fileManager.attributesOfItem(atPath: source.path) else { return }
+        // A copied link would make both VMs write to one file.
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw HomeError.unsupportedVMFile(path: source.path)
+        }
+        if Darwin.clonefile(source.path, destination.path, 0) == 0 { return }
+        Logger.info(
+            "clonefile failed, falling back to regular copy",
+            metadata: ["file": source.name, "errno": "\(errno)"])
+        do {
+            try fileManager.copyItem(at: source.url, to: destination.url)
+        } catch {
+            throw HomeError.directoryCreationFailed(path: destination.path)
+        }
     }
 
     // MARK: - Location Management

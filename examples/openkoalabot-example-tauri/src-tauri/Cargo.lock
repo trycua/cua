@@ -1725,6 +1725,7 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "rand 0.9.5",
+ "reqwest 0.13.4",
  "rmcp",
  "serde",
  "serde_json",

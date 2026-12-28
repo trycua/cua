@@ -9,8 +9,6 @@
 
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
 use super::publish::{self, Staged, blocking};
 use crate::error::{Result, VmmError};
 use crate::host;
@@ -182,29 +180,49 @@ pub fn kernel_path(root: &Path) -> PathBuf {
         .join(format!("vmlinux-{KERNEL_VERSION}-{}", Arch::host().qemu()))
 }
 
+/// The largest file [`download`] fetches (a kernel or a tool: tens of
+/// megabytes).
+const MAX_DOWNLOAD: u64 = 1 << 30;
+
 /// Downloads `url` to `dest`, which gets the file `sha256` pins or nothing.
+/// A lost or silent connection is tried again from where it was.
 pub(super) async fn download(url: &str, dest: &Path, sha256: &str) -> Result<()> {
     if let Some(p) = dest.parent() {
         tokio::fs::create_dir_all(p).await?;
     }
     tracing::info!(url, dest = %dest.display(), "downloading");
-    let resp = reqwest::get(url)
-        .await
-        .map_err(|e| VmmError::other(format!("download {url}: {e}")))?
-        .error_for_status()
-        .map_err(|e| VmmError::other(format!("download {url}: {e}")))?;
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| VmmError::other(format!("download {url}: {e}")))?;
-    let got = format!("{:x}", Sha256::digest(&bytes));
-    if got != sha256 {
-        return Err(VmmError::other(format!(
-            "download {url}: SHA-256 {got} does not match the pinned {sha256}"
-        )));
-    }
+    // In a directory of its own: two downloads at once both finish.
+    let staged = Staged::dir(dest)?;
+    let file = staged.path().join("download");
+    crate::fetch::fetch_at_most(
+        &crate::fetch::Fetch {
+            url,
+            bearer: None,
+            size: None,
+            sha256,
+        },
+        &file,
+        &crate::fetch::Policy {
+            attempts: 4,
+            ..Default::default()
+        },
+        MAX_DOWNLOAD,
+        &mut |_| {},
+    )
+    .await
+    .map_err(|e| match e {
+        crate::fetch::FetchError::Unauthorized => {
+            VmmError::other(format!("download {url}: the server refused it"))
+        }
+        crate::fetch::FetchError::Failed(e) => e,
+    })?;
     let dest = dest.to_path_buf();
-    blocking(move || Ok(host::write_durable(&dest, &bytes)?)).await
+    blocking(move || {
+        host::publish_file(&file, &dest)?;
+        drop(staged);
+        Ok(())
+    })
+    .await
 }
 
 /// The guest kernel, downloaded (and verified) on first use.
@@ -349,6 +367,7 @@ fn userns_allowed() -> bool {
 #[cfg(test)]
 mod first_use_tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::sync::{Arc, Mutex};
 
     fn capture() -> (Arc<Mutex<Vec<String>>>, crate::progress::Sink) {
@@ -433,6 +452,63 @@ mod first_use_tests {
             "echo Firecracker v9.0.0; exit 1"
         )));
         assert!(!is_current(&d.path().join("missing")));
+    }
+
+    /// Answers each connection with the next of `answers`, then hangs up, or
+    /// holds the last one open.
+    async fn server(answers: Vec<Vec<u8>>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/f", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let last = answers.len() - 1;
+            for (i, a) in answers.iter().enumerate() {
+                let (mut s, _) = l.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s.write_all(a).await;
+                if i == last {
+                    let _ = s.read(&mut buf).await;
+                }
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn a_download_cut_off_is_resumed() {
+        let url = server(vec![
+            b"HTTP/1.1 200 OK\r\ncontent-length: 8\r\n\r\nabcd".to_vec(),
+            b"HTTP/1.1 206 X\r\ncontent-range: bytes 4-7/8\r\ncontent-length: 4\r\n\r\nefgh"
+                .to_vec(),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("vmlinux");
+        let sha = format!("{:x}", Sha256::digest(b"abcdefgh"));
+        download(&url, &to, &sha).await.unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"abcdefgh");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_download_of_absurd_size_is_refused_and_leaves_nothing() {
+        let url = server(vec![
+            b"HTTP/1.1 200 OK\r\ncontent-length: 1099511627776\r\n\r\n".to_vec(),
+        ])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("vmlinux");
+        let sha = "0".repeat(64);
+        let e = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            download(&url, &to, &sha),
+        )
+        .await
+        .expect("refused at once")
+        .unwrap_err();
+        assert!(e.to_string().contains("too large"), "{e}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]

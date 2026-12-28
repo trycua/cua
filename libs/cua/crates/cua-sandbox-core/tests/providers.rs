@@ -963,6 +963,40 @@ async fn local_command_env_and_named_service_probes() {
     sb.delete().await.unwrap();
 }
 
+/// A page that never ends (an event stream) has answered all the same.
+#[tokio::test]
+async fn a_probe_does_not_wait_for_the_end_of_a_streamed_page() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: 1\n\n",
+                    )
+                    .await;
+                // Open until the client leaves.
+                let _ = s.read(&mut buf).await;
+            });
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(FakeRuntime::default());
+    rt.map(8765, port);
+    let sbx = Sandboxes::builder().local(rt).state_dir(dir.path()).build();
+    let mut o = CreateOptions::new(ProviderKind::Local, "python:3.12-slim")
+        .name("cua-e2e-stream")
+        .service("events", 8765)
+        .wait_for_service("events", Some("stream"))
+        .unwrap();
+    o.ready_timeout = Duration::from_secs(5);
+    let sb = sbx.create(o).await.expect("the service answered");
+    sb.delete().await.unwrap();
+}
+
 // ------------------------------------------------ spacesd readiness on create
 
 #[tokio::test]

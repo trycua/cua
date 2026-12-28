@@ -24,10 +24,15 @@ use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+
+/// How long a connection may take to send a request head, and how long it may
+/// idle between requests, so that stalled clients do not hold sockets for good.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where one proxied request goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,11 +159,14 @@ pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type Https = hyper_rustls::HttpsConnector<HttpConnector>;
 
 /// A running proxy. Dropping it (or [`HttpProxy::close`]) stops the
-/// listener; connections in flight finish on their own.
+/// listener. Requests in flight (and spliced upgrades) finish on their own;
+/// a connection kept alive gets no further request through.
 #[derive(Debug)]
 pub struct HttpProxy {
     local_addr: SocketAddr,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Tells the open connections that the proxy is closed.
+    closed: CancellationToken,
 }
 
 impl HttpProxy {
@@ -171,9 +179,12 @@ impl HttpProxy {
     ) -> Result<Self> {
         let listener = TcpListener::bind(bind).await?;
         let local_addr = listener.local_addr()?;
+        let closed = CancellationToken::new();
+        let task = tokio::spawn(serve(listener, callers, router, closed.clone()));
         Ok(Self {
             local_addr,
-            task: Some(tokio::spawn(serve(listener, callers, router))),
+            task: Some(task),
+            closed,
         })
     }
 
@@ -193,42 +204,62 @@ impl HttpProxy {
         format!("http://{}", self.local_addr)
     }
 
-    /// Stops accepting connections.
-    pub fn close(mut self) {
-        if let Some(t) = self.task.take() {
-            t.abort();
-        }
-    }
+    /// Stops accepting connections and requests.
+    pub fn close(self) {}
 }
 
 impl Drop for HttpProxy {
     fn drop(&mut self) {
+        self.closed.cancel();
         if let Some(t) = self.task.take() {
             t.abort();
         }
     }
 }
 
-/// Serves the connections of `listener` until the task is aborted.
-async fn serve<L>(listener: L, callers: Callers, router: Arc<dyn ProxyRouter>)
-where
+/// Serves the connections of `listener` until the task is aborted, and their
+/// requests until `closed`.
+async fn serve<L>(
+    listener: L,
+    callers: Callers,
+    router: Arc<dyn ProxyRouter>,
+    closed: CancellationToken,
+) where
     L: Listener<Conn = TcpStream> + Sync,
 {
     let client = client();
     loop {
         let stream = accept(&listener, "local HTTP proxy").await;
         let (router, client) = (router.clone(), client.clone());
+        let closed = closed.clone();
         tokio::spawn(async move {
+            let gate = closed.clone();
             let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
                 let (router, client) = (router.clone(), client.clone());
+                // A connection that has sent nothing yet survives the graceful
+                // shutdown below with one request to go.
+                let refused = gate.is_cancelled();
                 async move {
-                    Ok::<_, std::convert::Infallible>(handle(req, callers, &*router, &client).await)
+                    Ok::<_, std::convert::Infallible>(if refused {
+                        plain(503, "this proxy is closed".into())
+                    } else {
+                        handle(req, callers, &*router, &client).await
+                    })
                 }
             });
-            let _ = hyper::server::conn::http1::Builder::new()
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEAD_TIMEOUT)
                 .serve_connection(TokioIo::new(stream), svc)
-                .with_upgrades()
-                .await;
+                .with_upgrades();
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                () = closed.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+            }
         });
     }
 }
@@ -392,9 +423,14 @@ async fn forward_with(
         Ok(r) => r,
         Err(e) => return plain(502, format!("upstream unreachable: {e}")),
     };
-    if resp.status() == StatusCode::SWITCHING_PROTOCOLS
-        && let Some(client_upgrade) = client_upgrade
-    {
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let Some(client_upgrade) = client_upgrade else {
+            // Passed on, the client would read what follows as another protocol.
+            return plain(
+                502,
+                "upstream switched protocols without being asked".into(),
+            );
+        };
         let upstream_upgrade = hyper::upgrade::on(&mut resp);
         tokio::spawn(async move {
             if let (Ok(a), Ok(b)) = (client_upgrade.await, upstream_upgrade.await) {
@@ -581,6 +617,99 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n], b"ping");
+    }
+
+    /// One keep-alive request on `s`; what came back within 5 s.
+    async fn keep_alive_get(s: &mut TcpStream) -> String {
+        let _ = s
+            .write_all(b"GET /x HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await;
+        let mut buf = vec![0u8; 4096];
+        match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await {
+            Ok(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+            _ => String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_proxy_lends_its_token_to_no_open_connection() {
+        let p = with_token().await;
+        let mut used = TcpStream::connect(p.local_addr()).await.unwrap();
+        let first = keep_alive_get(&mut used).await;
+        assert!(first.contains("auth=Bearer token"), "{first}");
+        // Accepted, but nothing sent on it before the close.
+        let mut fresh = TcpStream::connect(p.local_addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        p.close();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for s in [&mut used, &mut fresh] {
+            let r = keep_alive_get(s).await;
+            assert!(!r.contains("auth=Bearer token"), "{r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_in_flight_finishes_after_the_close() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = l.local_addr().unwrap();
+        let p = forward_to(format!("http://{up}"), vec![]).await.unwrap();
+        let mut s = TcpStream::connect(p.local_addr()).await.unwrap();
+        s.write_all(b"GET /x HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let (mut at_upstream, _) = l.accept().await.unwrap();
+        let mut head = [0u8; 1024];
+        assert!(at_upstream.read(&mut head).await.unwrap() > 0);
+        p.close();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        at_upstream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\ndone")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+            .await
+            .expect("the connection closes after the response")
+            .unwrap();
+        assert!(out.ends_with(b"done"), "{}", String::from_utf8_lossy(&out));
+    }
+
+    /// Time is simulated: it moves on when everything here waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_never_finishes_its_request_is_hung_up_on() {
+        let p = forward_to("http://127.0.0.1:1".into(), vec![])
+            .await
+            .unwrap();
+        let mut s = TcpStream::connect(p.local_addr()).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nhost: local").await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(600), s.read_to_end(&mut out))
+            .await
+            .expect("the stalled connection is closed")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_101_nobody_asked_for_is_a_bad_gateway() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut head = [0u8; 1024];
+            let _ = s.read(&mut head).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\n\
+                      upgrade: echo\r\n\r\n",
+                )
+                .await;
+            // Open until the proxy lets go.
+            let _ = s.read(&mut head).await;
+        });
+        let p = forward_to(format!("http://{up}"), vec![]).await.unwrap();
+        let mut s = TcpStream::connect(p.local_addr()).await.unwrap();
+        let r = keep_alive_get(&mut s).await;
+        assert!(r.starts_with("HTTP/1.1 502"), "{r}");
     }
 
     #[tokio::test]
@@ -790,7 +919,12 @@ mod tests {
         let router = |_: &str| -> RouteFuture {
             Box::pin(async { RouteDecision::Refuse(404, "alive".into()) })
         };
-        let task = tokio::spawn(serve(l, Callers::RouterChecked, Arc::new(router)));
+        let task = tokio::spawn(serve(
+            l,
+            Callers::RouterChecked,
+            Arc::new(router),
+            CancellationToken::new(),
+        ));
         for _ in 0..2 {
             let r = raw(
                 addr,

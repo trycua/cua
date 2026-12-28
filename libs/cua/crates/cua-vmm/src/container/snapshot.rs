@@ -292,20 +292,7 @@ pub fn write_record(kind: &str, rec: &SnapRecord) -> Result<()> {
         );
     }
     let p = d.join(format!("{}.json", rec.name));
-    let tmp = d.join(format!(".{}.json.tmp", rec.name));
-    {
-        use std::io::Write;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(rec).map_err(|e| VmmError::other(e.to_string()))?)?;
-    }
-    std::fs::rename(tmp, p)?;
+    host::write_private(&p, &serde_json::to_vec_pretty(rec)?)?;
     Ok(())
 }
 
@@ -1389,6 +1376,27 @@ impl GoldenJob {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_written_at_once_do_not_break_each_other() {
+        host::temp_home();
+        let rec: SnapRecord = serde_json::from_value(serde_json::json!({
+            "name": "written-at-once", "dir": "/d", "engine": "e", "image_id": "i",
+            "env": ["TOKEN=t"], "cpus": 1, "memory_mb": 512, "created": 1,
+        }))
+        .unwrap();
+        let kind = "written-at-once";
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        write_record(kind, &rec).unwrap();
+                        assert_eq!(read_record(kind, &rec.name).as_ref(), Some(&rec));
+                    }
+                });
+            }
+        });
+    }
 
     /// gVisor refuses to restore into a container whose mounts differ from the
     /// checkpoint's, so a fork must be created with the source's (the repo

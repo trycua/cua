@@ -277,14 +277,11 @@ fn read_gateway(dir: &std::path::Path) -> Option<LumeGateway> {
         .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
-/// Writes [`GATEWAY_FILE`] into `dir` atomically via a temporary file and
-/// rename (matching [`crate::netgw::write_rules_named`]) so concurrent readers
+/// Writes [`GATEWAY_FILE`] into `dir` atomically (matching [`crate::netgw::write_rules_named`]) so concurrent readers
 /// never see a half-written record.
 fn write_gateway(dir: &std::path::Path, gw: &LumeGateway) -> Result<()> {
     let path = dir.join(GATEWAY_FILE);
-    let tmp = dir.join(format!("{GATEWAY_FILE}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(gw)?)?;
-    std::fs::rename(&tmp, &path)
+    host::write_atomic(&path, &serde_json::to_vec_pretty(gw)?)
         .map_err(|e| VmmError::other(format!("write the gateway record {}: {e}", path.display())))
 }
 
@@ -5975,6 +5972,25 @@ mod tests {
             let err = exec.login().unwrap_err();
             assert!(err.to_string().contains("forwards no SSH port"), "{err}");
         }
+    }
+
+    #[test]
+    fn gateway_records_written_at_once_do_not_break_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = LumeGateway {
+            network: "gateway:/a".into(),
+            ports: [(22, 50022)].into(),
+        };
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        write_gateway(dir.path(), &gw).unwrap();
+                        assert!(read_gateway(dir.path()).is_some());
+                    }
+                });
+            }
+        });
     }
 
     #[test]

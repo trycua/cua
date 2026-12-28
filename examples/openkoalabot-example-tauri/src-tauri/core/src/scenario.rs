@@ -628,14 +628,16 @@ async fn routine_checks(ctx: &mut Ctx, step: &Value, bots: &Arc<Bots>) -> Result
     let ms = |k: &str, d: u64| chrono::Duration::milliseconds(u(step, k, d) as i64);
     let created = chrono::Utc::now() - ms("createdAgoMs", 61_000);
     let title = ctx.fill(s(&spec, "title").unwrap_or("Routine"));
-    let r = store.create(
-        &bot.id,
-        &title,
-        &ctx.fill(s(&spec, "prompt").unwrap_or("")),
-        schedule,
-        true,
-        created,
-    );
+    let r = store
+        .create(
+            &bot.id,
+            &title,
+            &ctx.fill(s(&spec, "prompt").unwrap_or("")),
+            schedule,
+            true,
+            created,
+        )
+        .map_err(cua_spaces::Error::from)?;
     let early = store.tick(r.created_at + ms("notDueAtMs", 30_000)).await;
     if !early.is_empty() {
         return Err(Error::Invalid(format!("fired before its slot: {early:?}")));

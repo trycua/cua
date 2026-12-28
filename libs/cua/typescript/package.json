@@ -39,6 +39,10 @@
       "types": "./dist/spaces/routines.d.ts",
       "import": "./dist/spaces/routines.js"
     },
+    "./spaces/routines-file": {
+      "types": "./dist/spaces/routines-file.d.ts",
+      "import": "./dist/spaces/routines-file.js"
+    },
     "./spaces/groups": {
       "types": "./dist/spaces/groups.d.ts",
       "import": "./dist/spaces/groups.js"

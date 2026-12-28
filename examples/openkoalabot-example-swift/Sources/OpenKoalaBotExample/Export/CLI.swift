@@ -199,7 +199,7 @@ if args.count >= 3, args[1] == "routine-fire" {
             defer { try? FileManager.default.removeItem(at: scratch) }
             let routines = RoutineStore(fileURL: scratch)
             routines.attach(runner: BotStoreRoutineRunner(store: store))
-            let routine = routines.create(
+            let routine = try routines.create(
                 botID: botID,
                 title: "routine-fire proof",
                 prompt: "echo openkoalabots-routine-fire; date",

@@ -300,6 +300,29 @@ async fn private_links_reach_the_gateway_with_the_relay_verified_caller() {
 }
 
 #[tokio::test]
+async fn a_caller_with_a_non_ascii_name_reaches_the_gateway_by_name() {
+    let s = setup(OPEN).await;
+    // The issuer names an account after its subject.
+    for sub in ["Zo\u{eb}", "\u{7530}\u{4e2d}", "\u{1f980}", "del\u{7f}"] {
+        let token = s
+            .issuer
+            .token(sub, Some("bob@example.com"), "cua-relay", 600);
+        let (status, _, seen) = call(
+            "GET",
+            &s.relayed("/share/0123456789abcdef/"),
+            &[("authorization", &format!("Bearer {token}"))],
+            "",
+        )
+        .await;
+        assert_eq!(status, http::StatusCode::OK, "{seen}");
+        let c = caller(&seen).expect("a caller");
+        assert_eq!(c["name"], format!("User {sub}"));
+        assert_eq!(c["email"], "bob@example.com");
+        assert_eq!(c["role"], "shared");
+    }
+}
+
+#[tokio::test]
 async fn public_links_are_anonymous_and_carry_no_caller() {
     let s = setup(OPEN).await;
     let (status, _, seen) = call(

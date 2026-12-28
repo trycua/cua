@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.46.24](https://github.com/trycua/cua/compare/cua-spaces-v0.46.23...cua-spaces-v0.46.24) (2026-12-28)
+
+
+### Bug Fixes
+
+* **agents:** harden agent setup, chat history and agent runs ([#11008](https://github.com/trycua/cua/issues/11008)) ([1ab9dbb](https://github.com/trycua/cua/commit/1ab9dbbcf0f0396c48a8c84b23c4a5a517c12cfd))
+* **cluster:** keep cancels, results and credentials safe in the job runner and pool coordinator ([#11007](https://github.com/trycua/cua/issues/11007)) ([988e5e5](https://github.com/trycua/cua/commit/988e5e5a06ce49791551cc1656c3b5b646f23631))
+* **cua-auth:** keep tokens and machine keys safe from hostile answers and races ([#10985](https://github.com/trycua/cua/issues/10985)) ([88d9fa2](https://github.com/trycua/cua/commit/88d9fa2e1b5b468b58e7478224184ba6bf42466b))
+* **cua-daemon:** keep child budgets, VM records and local sockets safe from hostile input and races ([#11001](https://github.com/trycua/cua/issues/11001)) ([b9d8d90](https://github.com/trycua/cua/commit/b9d8d90f5ad62e67b4f8a5176c747ecf58424823))
+* **cua-hotspot:** keep one connection from holding up or exhausting the peer ([#10981](https://github.com/trycua/cua/issues/10981)) ([fd85bfe](https://github.com/trycua/cua/commit/fd85bfe376ab9f6e66393785df569aa9f8f254dc))
+* **cua-keyvault, cua-home:** close gaps in Keyvault consent, storage and site grouping ([#10990](https://github.com/trycua/cua/issues/10990)) ([f9a73d3](https://github.com/trycua/cua/commit/f9a73d37cdc5879171fdd1c0bf106f8fce21b672))
+* **cua-mesh,cua-byoc:** harden peers, cloud share rules and stored state ([#11002](https://github.com/trycua/cua/issues/11002)) ([2167711](https://github.com/trycua/cua/commit/2167711fa85326c8598cbb360e696a45eafc25a5))
+* **cua-spaces-app-core:** gate teleport confirm on site list, pin approvals and redact secrets ([#11004](https://github.com/trycua/cua/issues/11004)) ([d28ffbb](https://github.com/trycua/cua/commit/d28ffbba9f07e08e8f11c30b26b20aff3c11c187))
+* **cua-spaces, cua-sdk:** bound what a Space can cost this host and keep keys out of logs and redirects ([#11009](https://github.com/trycua/cua/issues/11009)) ([d202e34](https://github.com/trycua/cua/commit/d202e34cf06ed3f19e3882e677be3bac4c57f06e))
+* **cua-spaces:** bound and check what a Space or a browser profile hands us ([#10992](https://github.com/trycua/cua/issues/10992)) ([f98ce18](https://github.com/trycua/cua/commit/f98ce18a83386a8db97f551eca821c504f2b7fc5))
+* **cua-spaces:** drop answers that arrive too late and wait for people ([#11011](https://github.com/trycua/cua/issues/11011)) ([01358d3](https://github.com/trycua/cua/commit/01358d3a5d3e583b98379666fd913f8f13f24c17))
+* **cua-viewer:** recover from stalled servers and bound media input ([#10994](https://github.com/trycua/cua/issues/10994)) ([5292436](https://github.com/trycua/cua/commit/529243667397abaec5f178035920cc041aed98c6))
+* **cua-vmm, cua-sandbox-core:** bound guest and network input, close proxies fully, keep tokens local ([#11005](https://github.com/trycua/cua/issues/11005)) ([40cd540](https://github.com/trycua/cua/commit/40cd540eb7e0c819f50c9bb862fb93f66795204b))
+* **cua-volume,cua-share:** harden share lifetimes, key compare, sync and replication ([#10996](https://github.com/trycua/cua/issues/10996)) ([4b25e9d](https://github.com/trycua/cua/commit/4b25e9dc123ecf122762ffe450d678a230b3627f))
+* **cua:** bound media, push and repo cache input from remote hosts ([#11012](https://github.com/trycua/cua/issues/11012)) ([b899d18](https://github.com/trycua/cua/commit/b899d1872e214a99f082274049f670adc7a3bfdc))
+* **cua:** bound Space responses in cua-spacesd-client and html5 viewer ([#10998](https://github.com/trycua/cua/issues/10998)) ([d634f93](https://github.com/trycua/cua/commit/d634f93eeb4337328d45f21f89e4447bf2db051f))
+* **teleport:** keep session secrets private while they are captured and sent ([#10986](https://github.com/trycua/cua/issues/10986)) ([39124b7](https://github.com/trycua/cua/commit/39124b7f792fdeede7d92398eac6152795eb24cf))
+
 ## [0.46.23](https://github.com/trycua/cua/compare/cua-spaces-v0.46.22...cua-spaces-v0.46.23) (2026-12-28)
 
 

@@ -62,7 +62,6 @@ pub fn clear_cursor_event_sink() {
 
 fn explicit_session(args: &Value) -> Option<String> {
     args.get("session")
-        .or_else(|| args.get("_session_id"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|session| !session.is_empty())
@@ -75,12 +74,27 @@ pub fn begin_tool(name: &str, args: &Value) -> Option<String> {
 
 fn begin_tool_with(name: &str, args: &Value, mut emit: impl FnMut(CursorEvent)) -> Option<String> {
     let session = explicit_session(args)?;
-    if let Some(label) = args
-        .get("_public_session_label")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|label| !label.is_empty())
-    {
+    begin_scoped(name, args, &session, None, &mut emit)
+}
+
+pub(crate) fn for_session(
+    name: &str,
+    args: &Value,
+    session: &str,
+    label: Option<&str>,
+) -> Option<String> {
+    begin_scoped(name, args, session, label, emit)
+}
+
+fn begin_scoped(
+    name: &str,
+    args: &Value,
+    key: &str,
+    label: Option<&str>,
+    mut emit: impl FnMut(CursorEvent),
+) -> Option<String> {
+    let session = key.to_owned();
+    if let Some(label) = label {
         emit(CursorEvent::SetSessionLabel {
             session: session.clone(),
             label: label.to_owned(),
@@ -189,14 +203,11 @@ mod tests {
     #[test]
     fn public_label_metadata_is_emitted_separately_from_private_cursor_key() {
         let mut events = Vec::new();
-        begin_tool_with(
+        begin_scoped(
             "click",
-            &json!({
-                "session":"__cua_runtime_private:research",
-                "_public_session_label":"Research run",
-                "x":1,
-                "y":2
-            }),
+            &json!({"x":1,"y":2}),
+            "__cua_runtime_private:research",
+            Some("Research run"),
             |e| events.push(e),
         );
 

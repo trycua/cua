@@ -508,9 +508,11 @@ impl HealthReportTool {
     }
 
     pub async fn invoke(&self, args: Value) -> ToolResult {
-        let include = parse_string_set(args.get("include"));
-        let skip = parse_string_set(args.get("skip"));
-
+        let report = self.report(HealthQuery::parse(&args)).await;
+        crate::wire::health_result(&report)
+    }
+    pub(crate) async fn report(&self, query: HealthQuery) -> Report {
+        let HealthQuery { include, skip } = query;
         let all = self.provider.check_names();
         let to_run = select_checks(all, &include, &skip);
 
@@ -540,7 +542,7 @@ impl HealthReportTool {
             .await;
 
         let capture_readiness = self.provider.capture_readiness();
-        let report = Report {
+        Report {
             schema_version: "1".to_owned(),
             platform: self.provider.platform().to_owned(),
             driver_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -552,17 +554,7 @@ impl HealthReportTool {
                 .as_ref()
                 .and_then(|status| status.reason.clone()),
             capture_warmup_ms: capture_readiness.and_then(|status| status.warmup_ms),
-        };
-
-        let text = text_summary(&report);
-        let structured = serde_json::to_value(&report)
-            .unwrap_or_else(|_| json!({ "schema_version": "1", "error": "serialize_failed" }));
-
-        // health_report is the consumer's "what's broken?" probe — it
-        // must NEVER itself set isError, regardless of how degraded
-        // the report is, or consumers can't tell apart "tool broken"
-        // from "driver degraded".
-        ToolResult::text(text).with_structured(structured)
+        }
     }
 }
 
@@ -1017,5 +1009,19 @@ mod tests {
             ..Default::default()
         }
         .is_empty());
+    }
+}
+
+#[derive(Default)]
+pub struct HealthQuery {
+    pub include: BTreeSet<String>,
+    pub skip: BTreeSet<String>,
+}
+impl HealthQuery {
+    pub(crate) fn parse(args: &Value) -> Self {
+        Self {
+            include: parse_string_set(args.get("include")),
+            skip: parse_string_set(args.get("skip")),
+        }
     }
 }

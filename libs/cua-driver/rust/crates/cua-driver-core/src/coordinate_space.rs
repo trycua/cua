@@ -553,3 +553,58 @@ fn resolve_target_dimensions(
         )),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::Call;
+    #[test]
+    fn rescaled_desktop_frame_is_scoped_and_composes_with_native_pixels() {
+        let frames = Frames::default();
+        let other = Frames::default();
+        let service = CaptureService::default();
+        let screenshot = json!({"screenshot_width":1000,"screenshot_height":500,
+                              "screenshot_original_width":2000,"screenshot_original_height":1500});
+        frames.remember("get_desktop_state", &json!({}), Some(&screenshot));
+        let point =
+            json!({"scope":"desktop","x":25,"y":10,"coordinate_space":{"width":500,"height":250}});
+        let map = |ring: &Frames| {
+            let mut args = point.clone();
+            let mut call = Call::parse(&args);
+            ring.map("click", &mut args, "test", &service, &mut call)?;
+            Ok::<_, ToolResult>(args)
+        };
+        let mapped = map(&frames).unwrap();
+        assert_eq!(
+            (mapped["x"].as_f64(), mapped["y"].as_f64()),
+            (Some(100.), Some(60.))
+        );
+        assert!(mapped.get("coordinate_space").is_none());
+        assert!(map(&other).is_err());
+        frames.clear();
+        assert!(map(&frames).is_err());
+    }
+    #[test]
+    fn native_pixels_never_inherit_the_screenshot_scale() {
+        let frames = Frames::default();
+        frames.remember(
+            "get_window_state",
+            &json!({"pid":5,"window_id":7}),
+            Some(&json!({"screenshot_width":800,"screenshot_height":400})),
+        );
+        let mut args = json!({"pid":5,"window_id":7,"x":5,"y":11,"coordinate_space":{"width":400,"height":200}});
+        let mut call = Call::parse(&args);
+        call.pixels = crate::command::Pixels::Native;
+        let service = CaptureService::default();
+        frames
+            .map("click", &mut args, "test", &service, &mut call)
+            .unwrap();
+        assert_eq!(args["x"], 5);
+        call.pixels = crate::command::Pixels::Screenshot;
+        frames
+            .map("click", &mut args, "test", &service, &mut call)
+            .unwrap();
+        assert_eq!(args["x"].as_f64(), Some(10.));
+        assert_eq!(args["y"].as_f64(), Some(22.));
+    }
+}

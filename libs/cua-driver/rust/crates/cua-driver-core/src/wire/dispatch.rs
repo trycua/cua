@@ -157,8 +157,10 @@ impl<B: Backend> Session<B> {
                     "clipboard_read" => Body::Read(parse_typed_projection(name, &args)?),
                     "clipboard_write" => Body::Write(parse_typed_projection(name, &args)?),
                     "get_config" | "set_config" => Body::Config(name == "get_config"),
-                    "health_report" => Body::Health,
-                    "start_recording" => Body::Start,
+                    "health_report" => {
+                        Body::Health(crate::health_report::HealthQuery::parse(&args))
+                    }
+                    "start_recording" => Body::Start(crate::recording::tools::parse_start(&args)?),
                     "stop_recording" => Body::Stop,
                     "get_recording_state" => Body::Recording,
                     "parse_visual_regions" => {
@@ -258,6 +260,7 @@ fn refusal(error: Refusal, label: Option<&str>) -> ToolResult {
 pub(crate) fn encode(out: Outcome) -> ToolResult {
     match out {
         Outcome::Delivered(d, p, o, r) => delivered(&d, &p, *o, r),
+        Outcome::Health(report) => health_result(&report),
         Outcome::Apps(apps) => app_list(apps),
         Outcome::Launched(l) => launched(l),
         Outcome::Terminated(p, t) => terminated(p, t),

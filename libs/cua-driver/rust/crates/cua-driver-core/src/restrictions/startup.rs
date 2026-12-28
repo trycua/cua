@@ -227,7 +227,22 @@ pub fn status_json() -> Value {
 pub fn status_json_with_provider(host: Option<&str>) -> Value {
     let mode = configured_permission_mode();
     let manifest = configured_capability_manifest();
+    let adapters = crate::wire::enforcement_adapter_inventory_json();
+    let by_state = |state: &str| {
+        adapters
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["state"] == state)
+            .map(|a| a["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let active = by_state("active");
+    let metadata = by_state("metadata_only");
     let mut status = serde_json::json!({
+    "active_risk_enforcement":active,"effective_active_risk_enforcement":active,
+    "metadata_only_risk_enforcement":metadata,"effective_metadata_only_risk_enforcement":metadata,
+    "not_exposed_risk_enforcement":by_state("not_exposed"),
     "session_mode_delegation_ready":false,"session_mode_delegation_enabled":false,
     "session_mode_delegation_blocker":"authenticated_action_connection_required",
     "effective_session_mode_source":"process","daemon_authorization_ceiling":{"allowed_modes":mode.as_ref().ok().into_iter().collect::<Vec<_>>()},
@@ -240,7 +255,7 @@ pub fn status_json_with_provider(host: Option<&str>) -> Value {
     "capability_manifest_approved_at_startup":env_flag(CAPABILITY_MANIFEST_APPROVED_ENV),
     "capability_manifest_valid":manifest.is_ok(),
     "capability_manifest":manifest.ok().flatten().and_then(|r|r.manifests().next().map(|m|m.status(&r))),
-    "enforcement_adapters":crate::wire::enforcement_adapter_inventory_json(),"risk_metadata_version":"1",
+    "enforcement_adapters":adapters,"risk_metadata_version":"1",
     });
     for (key, layer) in [
         ("user", configured_policy()),

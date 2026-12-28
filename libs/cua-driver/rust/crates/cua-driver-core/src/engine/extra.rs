@@ -43,9 +43,13 @@ pub(crate) fn definition(operation: Operation) -> Option<ToolDef> {
     })
 }
 
-pub(crate) fn parse(operation: Operation, args: &Value) -> Result<Extra, ToolResult> {
+pub(crate) fn parse(
+    operation: Operation,
+    args: &Value,
+    session: Option<&str>,
+) -> Result<Extra, ToolResult> {
     let command = match operation {
-        Operation::AgentDisplay => Extra::AgentDisplay(agent_display::parse(args)?),
+        Operation::AgentDisplay => Extra::AgentDisplay(agent_display::parse(args, session)?),
         Operation::ParallelDrag => {
             let drags = parallel_drag::parse(args)?;
 

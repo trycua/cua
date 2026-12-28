@@ -259,7 +259,7 @@ impl Restrictions {
         if !doc.as_object().is_some_and(|o| !o.is_empty()) {
             return Err("expected a nonempty restrictions document".into());
         }
-        let mut policy: Self = if doc.get("allow").is_some()
+        let policy: Self = if doc.get("allow").is_some()
             || doc.get("deny").is_some()
             || doc.get("ask").is_some()
         {
@@ -273,7 +273,7 @@ impl Restrictions {
         } else {
             serde_json::from_value(doc).map_err(|e| e.to_string())?
         };
-        for rule in &mut policy.rules {
+        for rule in &policy.rules {
             if let Rule::Tool {
                 tool, constraints, ..
             } = rule

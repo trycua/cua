@@ -97,18 +97,23 @@ fn start_recording_def() -> ToolDef {
 }
 
 pub fn start_recording(session: &RecordingSession, args: &Value) -> ToolResult {
-    start_owned(session, args, None)
-}
-pub(crate) fn start_owned(
-    session: &RecordingSession,
-    args: &Value,
-    owner: Option<&str>,
-) -> ToolResult {
-    use crate::tool_args::ArgsExt;
-    let output_dir = args.opt_str("output_dir");
-    if output_dir.as_deref().map(str::is_empty).unwrap_or(true) {
-        return ToolResult::error("`output_dir` is required.");
+    match parse_start(args) {
+        Ok(request) => start_owned(session, request, None),
+        Err(refusal) => refusal,
     }
+}
+pub(crate) struct Start {
+    directory: String,
+    video: bool,
+    budget: Option<super::StateCaptureBudget>,
+    redactions: super::Redactions,
+}
+pub(crate) fn parse_start(args: &Value) -> Result<Start, ToolResult> {
+    use crate::tool_args::ArgsExt;
+    let directory = args
+        .opt_str("output_dir")
+        .filter(|dir| !dir.is_empty())
+        .ok_or_else(|| ToolResult::error("`output_dir` is required."))?;
     let record_video = args.bool_or("record_video", false);
     let state_budget = args.bool_or("include_accessibility_tree", true).then(|| {
         crate::recording::StateCaptureBudget {
@@ -116,17 +121,26 @@ pub(crate) fn start_owned(
         }
     });
 
-    let redactions = match parse_redact_values(args.get("redact_values")) {
-        Ok(redactions) => redactions,
-        Err(message) => return ToolResult::error(message),
-    };
-
+    let redactions = parse_redact_values(args.get("redact_values")).map_err(ToolResult::error)?;
+    Ok(Start {
+        directory,
+        video: record_video,
+        budget: state_budget,
+        redactions,
+    })
+}
+pub(crate) fn start_owned(
+    session: &RecordingSession,
+    request: Start,
+    owner: Option<&str>,
+) -> ToolResult {
+    let record_video = request.video;
     match session.start_with_redactions(
-        output_dir.as_deref().unwrap(),
+        &request.directory,
         record_video,
         owner,
-        state_budget,
-        redactions,
+        request.budget,
+        request.redactions,
     ) {
         Ok(()) => {
             let state = session.current_state();

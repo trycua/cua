@@ -148,14 +148,46 @@ impl Resources {
     }
     fn file(&self, kind: &str, raw: &str) -> bool {
         let path = Path::new(raw);
+        // Never let a relative component or symlink leave an approved directory.
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return false;
+        }
+        let target = match path.canonicalize() {
+            Ok(path) => path,
+            Err(e) if kind == "write" && e.kind() == std::io::ErrorKind::NotFound => {
+                let (Some(parent), Some(file)) = (path.parent(), path.file_name()) else {
+                    return false;
+                };
+                if path.is_symlink() {
+                    return false;
+                }
+                let Ok(parent) = parent.canonicalize() else {
+                    return false;
+                };
+                parent.join(file)
+            }
+            Err(_) => return false,
+        };
         !self.denied(path)
+            && !self.denied(&target)
             && entries(&self.data["files"][kind]).any(|v| {
-                v.as_str() == Some(raw)
+                (v.as_str() == Some(raw)
+                    && path.parent().is_some_and(|p| {
+                        p.canonicalize()
+                            .is_ok_and(|root| target.parent() == Some(&root))
+                    }))
                     || v["dir"].as_str().is_some_and(|dir| {
+                        let Ok(root) = Path::new(dir).canonicalize() else {
+                            return false;
+                        };
                         if v["recursive"] == true {
-                            path.starts_with(dir)
+                            path.starts_with(dir) && target.starts_with(root)
                         } else {
-                            path.parent() == Some(Path::new(dir))
+                            path.parent() == Some(Path::new(dir)) && target.parent() == Some(&root)
                         }
                     })
             })

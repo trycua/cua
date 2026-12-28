@@ -82,7 +82,7 @@ pub(super) fn definition() -> ToolDef {
     }
 }
 
-pub(super) fn parse(args: &Value) -> Result<DisplayCommand, ToolResult> {
+pub(super) fn parse(args: &Value, session: Option<&str>) -> Result<DisplayCommand, ToolResult> {
     let whole = |key: &str| {
         let number = args[key].as_u64();
         number.and_then(|n| u32::try_from(n).ok())
@@ -103,7 +103,7 @@ pub(super) fn parse(args: &Value) -> Result<DisplayCommand, ToolResult> {
                 .opt_str("name")
                 .filter(|name| !name.is_empty())
                 .unwrap_or_else(|| "Agent Desktop".into()),
-            session: args.opt_str("_session_id").unwrap_or_default(),
+            session: session.unwrap_or_default().to_owned(),
         }),
         Some("list") => Ok(DisplayCommand::List),
         Some("remove") => whole("display_id")
@@ -168,14 +168,18 @@ pub(super) fn answered(answer: DisplayAnswer) -> ToolResult {
 
 #[test]
 fn a_display_command_is_whole_or_refused() {
-    let created = parse(&json!({"action": "create", "width": 800, "name": ""})).unwrap();
+    let created = parse(
+        &json!({"action": "create", "width": 800, "name": ""}),
+        Some("display-session"),
+    )
+    .unwrap();
     assert_eq!(
         created,
         DisplayCommand::Create {
             width: 800,
             height: 1080,
             name: "Agent Desktop".into(),
-            session: String::new(),
+            session: "display-session".into(),
         }
     );
     for args in [
@@ -183,6 +187,6 @@ fn a_display_command_is_whole_or_refused() {
         json!({"action": "remove"}),
         json!({"action": "create", "height": -1}),
     ] {
-        assert!(parse(&args).is_err(), "{args}");
+        assert!(parse(&args, None).is_err(), "{args}");
     }
 }

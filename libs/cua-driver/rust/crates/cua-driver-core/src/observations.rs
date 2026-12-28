@@ -36,12 +36,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
-/// Reserved dispatch argument marking window-relative pixels as native
-/// window pixels. Dispatch strips every caller-supplied underscore argument,
-/// so only [`crate::wire::Wire::invoke_with_native_window_pixels`]
-/// (an in-process Rust API) can set it.
-pub const NATIVE_WINDOW_PIXELS_ARG: &str = "_native_window_pixels";
-
 /// How many retired reads a runtime remembers.
 const RETIRED_READS: usize = 256;
 /// Printed texts remembered per window, across windows, and for how long.
@@ -731,7 +725,7 @@ impl<S: SnapshotPayload> Observations<S> {
 
     /// The native-image / delivered-image scale for a window-relative pixel
     /// action: 1.0 for a trusted in-process call whose pixels are already
-    /// native ([`NATIVE_WINDOW_PIXELS_ARG`]), otherwise the scale of the
+    /// native ([`crate::command::Pixels::Native`]), otherwise the scale of the
     /// session's current screenshot of the window (refused without one).
     pub fn screenshot_scale(
         &self,

@@ -397,14 +397,7 @@ fn build_registry(options: &RuntimeOptions) -> Wire {
     if let Some(register_host_tools) = options.register_host_tools {
         register_host_tools(&mut registry);
     }
-    let perception_registered = registry.tools_list()["tools"]
-        .as_array()
-        .is_some_and(|tools| {
-            tools.iter().any(|tool| {
-                tool.get("name").and_then(Value::as_str) == Some("parse_visual_regions")
-            })
-        });
-    if !perception_registered {
+    if !registry.is_known_tool("parse_visual_regions") {
         registry.register_perception_tool(crate::configured_perception_client());
     }
     registry
@@ -486,6 +479,15 @@ mod tests {
     fn canonical_inventory_advertises_unavailable_perception_tool() {
         let inventory = tool_inventory(RuntimeOptions::embedded());
         let tools = inventory["tools"].as_array().unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            let names: std::collections::BTreeSet<_> = tools
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names.len(), 37, "{names:?}");
+            assert_eq!(tools.len(), names.len());
+        }
         assert_eq!(
             tools
                 .iter()

@@ -133,6 +133,15 @@ impl Dispatch {
         }
     }
 
+    pub(crate) fn for_session_tool(self, name: &str, args: &serde_json::Value, key: &str) -> Self {
+        let mut dispatch = self.for_tool(name, args);
+        if dispatch.mode == DesktopMode::Foreground {
+            dispatch.cursor_requested =
+                matches!(name, "set_agent_cursor" | "get_agent_cursor_state")
+                    || crate::agent_cursor::explicit_for(key);
+        }
+        dispatch
+    }
     pub(crate) fn for_target(mut self, target: Window) -> Self {
         self.target = target;
         self

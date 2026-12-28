@@ -344,7 +344,9 @@ impl<B: Desktop> Backend for B {
                 m.prompt = call.prompt;
                 N::Menu(m)
             }
-            AgentDisplay | ParallelDrag | WindowReport => N::Extra(extra::parse(op, &args)?),
+            AgentDisplay | ParallelDrag | WindowReport => {
+                N::Extra(extra::parse(op, &args, call.session())?)
+            }
             Permissions => N::Permissions(PermissionRequest::parse(&args)),
             SetCursor => N::Cursor(CursorCommand::set(args, call.session())?),
             CursorState => N::Cursor(CursorCommand::get(call.session())?),

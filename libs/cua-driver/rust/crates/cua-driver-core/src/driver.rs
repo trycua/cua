@@ -266,6 +266,7 @@ impl From<ToolResult> for Refusal {
     }
 }
 pub enum Outcome {
+    Health(Box<crate::health_report::Report>),
     Apps(crate::os_backend::AppList),
     Delivered(Did, Place, Box<DeliveryOutcome>, RequestedDelivery),
     Launched(Launched),
@@ -297,8 +298,8 @@ pub(crate) enum Body<Os: Backend> {
     ),
     Browser(crate::browser::BrowserCommand),
     Config(bool),
-    Health,
-    Start,
+    Health(crate::health_report::HealthQuery),
+    Start(crate::recording::tools::Start),
     Stop,
     Recording,
     Steps(crate::batch_tools::Plan),
@@ -578,7 +579,12 @@ impl<Os: Backend> Session<Os> {
         let click = turn
             .as_ref()
             .and_then(crate::recording::PendingTurn::dispatch_click);
-        let event = crate::cursor_events::begin_tool(name, &command.args);
+        let event = crate::cursor_events::for_session(
+            name,
+            &command.args,
+            self.id(),
+            self.life.label.as_deref(),
+        );
         let action = Box::pin(self.dispatch(command, click, process));
         let result = match &lanes.desktop {
             Some(call) => call.scope(action).await,
@@ -600,7 +606,8 @@ impl<Os: Backend> Session<Os> {
             lanes.admit(lane).await?
         }
         if is_physical_desktop_action(name) {
-            let dispatch = crate::desktop_state::Dispatch::current().for_tool(name, args);
+            let dispatch =
+                crate::desktop_state::Dispatch::current().for_session_tool(name, args, self.id());
             let lease = dispatch
                 .prepare(cmd.target(), args["delivery_mode"] == "foreground")
                 .await
@@ -627,7 +634,8 @@ impl<Os: Backend> Session<Os> {
         let d = &self.driver;
         let target = cmd.target();
         let name = cmd.name.as_str();
-        let dispatch = crate::desktop_state::Dispatch::current().for_tool(name, &cmd.args);
+        let dispatch =
+            crate::desktop_state::Dispatch::current().for_session_tool(name, &cmd.args, self.id());
         if crate::lanes::is_physical_desktop_action(name) {
             dispatch.start_action(target)
         } else if name == "get_window_state" {
@@ -685,14 +693,20 @@ impl<Os: Backend> Session<Os> {
                         .invoke(&self.snapshots.captures, binding, input)
                         .await
                 }
-                Body::Health => d.health.as_ref().unwrap().invoke(cmd.args).await,
+                Body::Health(query) => {
+                    let health = d
+                        .health
+                        .as_ref()
+                        .ok_or_else(|| Refusal::Denied("health provider unavailable".into()))?;
+                    return Ok(Outcome::Health(Box::new(health.report(query).await)));
+                }
                 Body::Config(read) => d.settings.as_ref().unwrap().invoke(
                     &cmd.args,
                     read,
                     self.life.label.as_ref().map(|_| self.id()),
                 ),
-                Body::Start => {
-                    crate::recording::tools::start_owned(&d.recording, &cmd.args, Some(self.id()))
+                Body::Start(request) => {
+                    crate::recording::tools::start_owned(&d.recording, request, Some(self.id()))
                 }
                 Body::Stop => crate::recording::tools::stop_recording(&d.recording),
                 Body::Recording => crate::recording::tools::get_recording_state(&d.recording),
@@ -905,6 +919,16 @@ mod tests {
         let token = first.snapshots.rows.publish(1, 2, ());
         let other = second.snapshots.rows.publish(1, 2, ());
         assert_ne!(token, other);
+        use crate::{observations::ReadLog, window_state_view::ViewKey};
+        let view = ViewKey {
+            query: None,
+            max_elements: 16,
+            max_depth: None,
+        };
+        let a = first.snapshots.rows.revise((1, 2), &view, "first");
+        let b = second.snapshots.rows.revise((1, 2), &view, "second");
+        assert!(b > a);
+        assert_eq!(first.snapshots.rows.revision((1, 2)), Some(a));
         assert!(second
             .snapshots
             .rows

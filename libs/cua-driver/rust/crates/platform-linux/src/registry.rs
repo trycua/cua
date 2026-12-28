@@ -83,9 +83,9 @@ impl ToolState {
     pub(crate) fn tool(
         self: &Arc<Self>,
         operation: Operation,
-    ) -> os_backend::TestOperation<Native> {
+    ) -> cua_driver_core::os_backend::TestOperation<Native> {
         let state = self.clone();
-        os_backend::TestOperation::new(Native { state }, operation)
+        cua_driver_core::os_backend::TestOperation::new(Native { state }, operation)
     }
 }
 
@@ -136,9 +136,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         }
         Ok(())
     }));
-    r.prompt_probe = Some(Arc::new(|a| {
-        crate::security_prompt::check(a).map_err(Into::into)
-    }));
+    r.prompt_probe = Some(Arc::new(crate::security_prompt::check));
 
     cua_driver_core::video::set_video_backend(crate::video::start);
     cursor_overlay::tools::bind_sessions(&mut r, state.cursor_registry.clone());

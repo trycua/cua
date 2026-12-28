@@ -660,6 +660,17 @@ pub(crate) fn recover_staged(kc: Keychain<'_>, service: &str, account: &str) -> 
     }
 }
 
+/// Deletes the staged copy an interrupted recreate of `account` left, which
+/// [`recover_staged`] would bring back once the item itself is gone; whether
+/// there was one. Never prompts.
+pub(crate) fn drop_staged(kc: Keychain<'_>, service: &str, account: &str) -> Result<bool, Status> {
+    let _quiet = Quiet::new();
+    match find_item(kc, service, &format!("{account}{STAGING_SUFFIX}"))? {
+        Some(staged) => check(unsafe { SecKeychainItemDelete(staged.0) }).map(|()| true),
+        None => Ok(false),
+    }
+}
+
 /// After this process read `secret` from the item: a Cua-signed process
 /// recreates an item that lacks the Cua access list (written by an older or
 /// ad hoc build), so later Cua builds read it without a prompt. Returns
@@ -687,6 +698,13 @@ pub(crate) fn adopt(
         return Ok(false);
     }
     recreate(kc, item, service, account, secret, true)
+}
+
+/// Whether [`adopt`] by a Cua-signed process would recreate the item (reads
+/// its attributes only).
+pub(crate) fn adoption_due(kc: Keychain<'_>, service: &str, account: &str) -> bool {
+    let _quiet = Quiet::new();
+    matches!(find_item(kc, service, account), Ok(Some(item)) if must_recreate(comment(&item).as_deref(), true))
 }
 
 /// What reading one Cua item found.
@@ -1207,6 +1225,13 @@ mod tests {
             read_secret(t.at(), SERVICE, "cua-cli").unwrap().as_deref(),
             Some(&b"s1"[..])
         );
+        assert!(!recover_staged(t.at(), SERVICE, "cua-cli"));
+        // Signed out: neither the item nor a staged copy of it is left.
+        create(t.at(), SERVICE, "cua-cli~staging", b"tokens", true).unwrap();
+        assert!(drop_staged(t.at(), SERVICE, "cua-cli").unwrap());
+        assert!(!drop_staged(t.at(), SERVICE, "cua-cli").unwrap());
+        let item = find_item(t.at(), SERVICE, "cua-cli").unwrap().unwrap();
+        check(unsafe { SecKeychainItemDelete(item.0) }).unwrap();
         assert!(!recover_staged(t.at(), SERVICE, "cua-cli"));
     }
 

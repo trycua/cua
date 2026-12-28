@@ -1,70 +1,127 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The one order in which every action runs on every OS: prove the target,
-//! show the cursor, place the focus, try accessibility, send. Nothing goes out
-//! before the target is proven, and a refusal there has no effect. Only here
-//! is the foreground taken for input, once per action.
-
+//! Shared ordering for resolved input. The OS supplies its native target
+//! and delivery functions. A guard never crosses an await.
 mod value;
-pub(crate) use value::set_value;
+use crate::os::{with_foreground, DeliveryOutcome, FocusClick, Input, Os, Refusal};
+use cua_driver_contract::ActionCommit;
+pub use value::{confirm_write, focus_after_write, Edit};
 
-use crate::{
-    drag_path::DragPath,
-    os_backend::{
-        with_foreground, Aimed, Attempt, Click, Clicks, DeliveryOutcome, Drag, Drags, FocusClick,
-        Foreground, Hover, Hovers, Input, Key, Keys, Menu, Menus, OsBackend, Perform, Refusal,
-        Scroll, Scrolls, Text, Types,
-    },
-};
+pub type Sent = Result<DeliveryOutcome, Refusal>;
 
-type Sent = Result<DeliveryOutcome, Refusal>;
-
-/// Prove the target and show the cursor there.
-async fn aimed<B: Perform<T>, T: Send + Sync + 'static>(
-    os: &B,
-    input: Input<B, T>,
-) -> Result<Aimed<B, T>, Refusal> {
-    let aim = os.aim(&input).await?;
-    let act = Aimed { input, aim };
-    os.show(&act).await;
-    Ok(act)
+/// What a step on the control itself made of the call.
+#[expect(clippy::large_enum_variant, reason = "one is made per call")]
+pub enum Attempt {
+    Done(DeliveryOutcome),
+    /// Nothing was sent: this one takes real input.
+    Fallback,
 }
 
-/// [`aimed`] for an action of the keyboard. A pixel names the widget that
-/// takes the keys, so it gets the focus first.
-async fn focused<B: Clicks + Perform<T>, T: Send + Sync + 'static>(
-    os: &B,
-    input: Input<B, T>,
-) -> Result<Aimed<B, T>, Refusal> {
-    let mut act = aimed(os, input).await?;
-    if let Some(point) = act.input.point {
-        if !Perform::<T>::focus_at(os, &mut act).await? {
+/// Input bound to the native target that passed the platform checks.
+pub struct Aimed<O: Os, T, A = ()> {
+    pub input: Input<O, T>,
+    pub aim: A,
+}
+
+impl<O: Os, T: Send + Sync + 'static, A: Send + Sync + 'static> Aimed<O, T, A> {
+    pub async fn prepare(
+        os: &O,
+        input: Input<O, T>,
+        resolve: impl AsyncFnOnce(&O, &Input<O, T>) -> Result<A, Refusal>,
+        show: impl AsyncFnOnce(&O, &Self),
+    ) -> Result<Self, Refusal> {
+        let aim = resolve(os, &input).await?;
+        let act = Self { input, aim };
+        show(os, &act).await;
+        Ok(act)
+    }
+
+    /// Place keyboard focus with a full, guarded click only when required.
+    pub async fn focus(&self, os: &O) -> Result<(), Refusal> {
+        if let Some(point) = self.input.point {
             let click = FocusClick {
-                pid: act.input.pid,
-                window_id: act.input.window_id,
+                pid: self.input.pid,
+                window_id: self.input.window_id,
                 point,
-                native: false,
-                parent: &act.input.call,
+                native: self.input.call.pixels == crate::command::Pixels::Native,
+                parent: &self.input.call,
             };
-            let foreground = act.input.call.delivery.is_foreground();
-            click.send(os, foreground).await?;
+            click
+                .send(os, self.input.call.delivery.is_foreground())
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub fn front(&self, os: &O, target: fn(&O, &Self) -> Option<O::Front>) -> Option<O::Front> {
+        self.input
+            .call
+            .delivery
+            .is_foreground()
+            .then(|| target(os, self))
+            .flatten()
+    }
+
+    pub async fn deliver(
+        self,
+        os: &O,
+        target: fn(&O, &Self) -> Option<O::Front>,
+        behind: impl AsyncFnOnce(&O, Self) -> Sent,
+        send: fn(&O, &O::ForegroundGuard, &Self) -> Sent,
+    ) -> Sent {
+        match self.front(os, target) {
+            Some(front) => held(os, front, move |os, guard| send(os, guard, &self)).await,
+            None => behind(os, self).await,
         }
     }
-    Ok(act)
 }
 
-/// What the call takes to the front, if it asked to and needs to.
-fn front<B: Perform<T>, T: Send + Sync + 'static>(os: &B, act: &Aimed<B, T>) -> Option<B::Front> {
-    let asked = act.input.call.delivery.is_foreground();
-    asked.then(|| os.front(act)).flatten()
+impl<O: Os, A: Send + Sync + 'static> Aimed<O, crate::os::Drag, A> {
+    /// Start one gesture. Every waypoint goes to both delivery modes.
+    pub async fn stroke<F: std::future::Future<Output = ()> + Send + 'static>(
+        self,
+        os: &O,
+        waypoints: Vec<(f64, f64)>,
+        target: fn(&O, &Self) -> Option<O::Front>,
+        behind: impl AsyncFnOnce(&O, Self, &crate::drag_path::DragPath) -> Sent,
+        send: fn(&O, &O::ForegroundGuard, &Self, &crate::drag_path::DragPath) -> Sent,
+        follow: impl FnOnce(&O, &Self, crate::drag_path::DragPath) -> F,
+    ) -> Sent {
+        let path =
+            crate::drag_path::DragPath::through(waypoints, self.input.action.path.step_count());
+        let Some(front) = self.front(os, target) else {
+            return behind(os, self, &path).await;
+        };
+        let trail = follow(os, &self, path.clone());
+        let gesture = held(os, front, move |os, guard| send(os, guard, &self, &path));
+        tokio::join!(gesture, trail).0
+    }
+}
+
+pub async fn menu<O: Os>(
+    os: &O,
+    menu: crate::os::Menu,
+    attempt: Attempt,
+    front: fn(&O, &crate::os::Menu) -> Result<O::Front, Refusal>,
+    send: fn(&O, &O::ForegroundGuard, &crate::os::Menu) -> Sent,
+) -> Sent {
+    match attempt {
+        Attempt::Done(sent) => Ok(sent),
+        Attempt::Fallback => {
+            held(os, front(os, &menu)?, move |os, guard| {
+                send(os, guard, &menu)
+            })
+            .await
+        }
+    }
 }
 
 /// Run `send` while a guard holds the foreground. What the guard saw is added
 /// once the foreground was given back, strictly inside `in_turn` on its
 /// blocking thread: `AfterRelease` hooks may block or call `block_on`, so they
 /// must never escape across `.await` onto a tokio async worker thread.
-async fn held<B: OsBackend>(
+pub async fn held<B: Os>(
     os: &B,
     front: B::Front,
     send: impl FnOnce(&B, &B::ForegroundGuard) -> Sent + Send + 'static,
@@ -73,100 +130,34 @@ async fn held<B: OsBackend>(
     os.in_turn(front, move |front| {
         let (sent, after) = with_foreground(
             || native.acquire_foreground(front),
-            |guard| Ok::<_, Refusal>((send(&native, guard)?, guard.after())),
+            |guard| Ok::<_, Refusal>((send(&native, guard)?, B::after_release(guard))),
         )?;
         Ok(after(sent))
     })
     .await?
 }
 
-pub(crate) async fn click<B: Clicks>(os: &B, input: Input<B, Click>) -> Sent {
-    if input.desktop {
-        return os.on_screen(input).await;
-    }
-    let mut act = aimed(os, input).await?;
-    if let Attempt::Done(sent) = os.control_press(&mut act).await? {
-        return Ok(sent);
-    }
-    match front(os, &act) {
-        Some(front) => held(os, front, move |os, guard| os.fg_pointer(guard, &act)).await,
-        None => os.bg_pointer(act).await,
-    }
+/// What an accessibility write did.
+pub enum Written {
+    /// The control was judged by native code already.
+    Done(DeliveryOutcome),
+    /// The write was accepted, which proves nothing. Core reads it back.
+    Accepted(DeliveryOutcome),
+    /// Nothing was written: the control takes its value from keys alone.
+    NeedsTyping,
 }
 
-pub(crate) async fn hover<B: Hovers>(os: &B, input: Input<B, Hover>) -> Sent {
-    if input.desktop {
-        return os.on_screen(input).await;
-    }
-    let act = aimed(os, input).await?;
-    match front(os, &act) {
-        Some(front) => held(os, front, move |os, guard| os.fg_hover(guard, &act)).await,
-        None => os.bg_hover(act).await,
-    }
+/// What keeps keys on their way to the field while a value is typed.
+pub enum Held<'a, G, K> {
+    Front(&'a G),
+    Behind(&'a K),
 }
 
-pub(crate) async fn drag<B: Drags>(os: &B, input: Input<B, Drag>) -> Sent {
-    if input.desktop {
-        return os.on_screen(input).await;
-    }
-    let act = aimed(os, input).await?;
-    let path = DragPath::through(os.drag_waypoints(&act), act.input.action.steps);
-    let Some(front) = front(os, &act) else {
-        return os.bg_drag(act, &path).await;
-    };
-    let follow = os.follow(&act, path.clone());
-    let send = held(os, front, move |os, guard| os.fg_drag(guard, &act, &path));
-    tokio::join!(send, follow).0
-}
-
-pub(crate) async fn scroll<B: Scrolls>(os: &B, input: Input<B, Scroll>) -> Sent {
-    if input.desktop {
-        return os.on_screen(input).await;
-    }
-    let mut act = aimed(os, input).await?;
-    if let Attempt::Done(sent) = os.control_scroll(&mut act).await? {
-        return Ok(sent);
-    }
-    match front(os, &act) {
-        Some(front) => held(os, front, move |os, guard| os.fg_scroll(guard, &act)).await,
-        None => os.bg_scroll(act).await,
-    }
-}
-
-pub(crate) async fn key<B: Clicks + Keys>(os: &B, input: Input<B, Key>) -> Sent {
-    if input.desktop {
-        return Perform::<Key>::on_screen(os, input).await;
-    }
-    let mut act = focused(os, input).await?;
-    if let Attempt::Done(sent) = os.control_key(&mut act).await? {
-        return Ok(sent);
-    }
-    match front(os, &act) {
-        Some(front) => held(os, front, move |os, guard| os.fg_key(guard, &act)).await,
-        None => os.bg_key(act).await,
-    }
-}
-
-pub(crate) async fn type_text<B: Clicks + Types>(os: &B, input: Input<B, Text>) -> Sent {
-    if input.desktop {
-        return Perform::<Text>::on_screen(os, input).await;
-    }
-    let mut act = focused(os, input).await?;
-    if let Attempt::Done(sent) = os.control_insert_text(&mut act).await? {
-        return Ok(sent);
-    }
-    match front(os, &act) {
-        Some(front) => held(os, front, move |os, guard| os.fg_text(guard, &act)).await,
-        None => os.bg_text(act).await,
-    }
-}
-
-pub(crate) async fn menu<B: Menus>(os: &B, menu: Menu) -> Sent {
-    if let Attempt::Done(sent) = os.control_menu(&menu).await? {
-        return Ok(sent);
-    }
-    let front = os.menu_front(&menu)?;
-    held(os, front, move |os, guard| os.fg_menu(guard, &menu)).await
+/// Whether the app took a typed value as final, and what puts it in doubt.
+#[derive(Debug, Default)]
+pub struct Committed {
+    pub state: Option<ActionCommit>,
+    pub why: Option<String>,
 }
 
 #[cfg(test)]

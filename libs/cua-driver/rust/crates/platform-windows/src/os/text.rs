@@ -21,13 +21,11 @@ use crate::uia::{
     text::{read_element_value, read_focused_value, ValueAttempt, ValueReadback},
 };
 use crate::unfocused_text::{decide_untargeted_text_route, UntargetedTextRoute};
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
     desktop_state::spawn_blocking,
-    os_backend::{
-        notes, Aimed, Attempt, DeliveryOutcome, Input, Perform, Refusal, RefusalCode, Text, Types,
-    },
+    os::{notes, Aimed, Attempt, DeliveryOutcome, Input, Refusal, RefusalCode, Text},
     pacing,
     typed_text::{retype_dropped_tail, typed_text_observed},
 };
@@ -40,11 +38,23 @@ pub(crate) struct Aim {
     still: Option<NoActivateGuard>,
 }
 
-#[async_trait]
-impl Perform<Text> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Text, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_text(&self, input: Input<Self, Text>) -> Sent {
+        if input.desktop {
+            return self.text_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::text_aim, Self::text_show).await?;
+        act.focus(self).await?;
+        if let Attempt::Done(sent) = self.control_insert_text(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::text_front, Self::bg_text, Self::fg_text)
+            .await
+    }
+
+    async fn text_screen(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
         let window = crate::input::mouse::foreground_window()?;
         self.show_keys(&input.call, window, None);
         let text = input.action.text;
@@ -62,7 +72,7 @@ impl Perform<Text> for Native {
         Ok(on_desktop())
     }
 
-    async fn aim(&self, input: &Input<Self, Text>) -> Result<Aim, Refusal> {
+    async fn text_aim(&self, input: &Input<Self, Text>) -> Result<Aim, Refusal> {
         let target = Target::of(input).await?;
         target.refuse_unready(true).await?;
         let (hwnd, element) = (target.hwnd, target.element());
@@ -113,7 +123,7 @@ impl Perform<Text> for Native {
         })
     }
 
-    async fn show(&self, act: &Aimed<Self, Text>) {
+    async fn text_show(&self, act: &Act) {
         let (call, target) = (&act.input.call, &act.aim.target);
         if let Some(element) = target.element() {
             self.pin(call, target.hwnd);
@@ -125,20 +135,19 @@ impl Perform<Text> for Native {
         }
     }
 
-    fn front(&self, act: &Aimed<Self, Text>) -> Option<Front> {
+    fn text_front(&self, act: &Act) -> Option<Front> {
         act.aim.target.front(Purpose::Keys)
     }
 }
 
-#[async_trait]
-impl Types for Native {
+impl Native {
     /// PostMessage WM_CHAR doesn't reach modern XAML / WinUI3 hosts
     /// (CUA-543), so a background element gets UIA ValuePattern.SetValue first:
     /// it works for WPF / WinForms / UWP / XAML and many web inputs, and sets
     /// the value through the accessibility channel. A foreground call without
     /// an element appends to the focused document, if it is one that can be
     /// read back.
-    async fn control_insert_text(&self, act: &mut Aimed<Self, Text>) -> Result<Attempt, Refusal> {
+    async fn control_insert_text(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let Aimed { input, aim } = act;
         let (target, text) = (&aim.target, input.action.text.as_str());
         if input.call.delivery.is_background() {
@@ -164,7 +173,7 @@ impl Types for Native {
         Ok(Attempt::Fallback)
     }
 
-    async fn bg_text(&self, act: Aimed<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_text(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
         let clicked = input.point.is_some();
         let Text { text, delay_ms, .. } = input.action;
@@ -174,11 +183,7 @@ impl Types for Native {
 
     /// SendInput Unicode lands on VCL/LibreOffice document grids and other
     /// targets where PostMessage WM_CHAR is silently dropped.
-    fn fg_text(
-        &self,
-        front: &Fronted,
-        act: &Aimed<Self, Text>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_text(&self, front: &Fronted, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let Aim { target, at, .. } = &act.aim;
         let Text { text, delay_ms, .. } = &act.input.action;
         let focus = || target.focus(front, *at);

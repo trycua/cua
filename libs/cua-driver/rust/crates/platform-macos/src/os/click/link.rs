@@ -9,7 +9,7 @@ use crate::{
     ax::snapshot::RetainedElement,
     input::mouse::Aim,
 };
-use cua_driver_core::os_backend::{Refusal, RefusalCode};
+use cua_driver_core::os::{Refusal, RefusalCode};
 
 /// The link that a pixel click was resolved from.
 #[derive(Clone)]

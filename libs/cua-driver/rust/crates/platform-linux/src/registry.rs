@@ -14,7 +14,7 @@ use {
         window_target,
     },
     cua_driver_core::{
-        capture_runtime::CaptureService, config_tools::DriverConfig, os_backend::Operation,
+        capture_runtime::CaptureService, config_tools::DriverConfig, os::Operation,
         window_target::TargetResolver,
     },
     cursor_overlay::{CursorRegistry, OVERLAY},
@@ -83,9 +83,9 @@ impl ToolState {
     pub(crate) fn tool(
         self: &Arc<Self>,
         operation: Operation,
-    ) -> cua_driver_core::os_backend::TestOperation<Native> {
+    ) -> cua_driver_core::wire::TestOperation<Native> {
         let state = self.clone();
-        cua_driver_core::os_backend::TestOperation::new(Native { state }, operation)
+        cua_driver_core::wire::TestOperation::new(Native { state }, operation)
     }
 }
 
@@ -131,7 +131,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         use cua_driver_core::screen_lock::admit;
         if scope.needs_probe() {
             admit(scope, &crate::interaction::lock_probe::locked(), None)
-                .map_err(cua_driver_core::os_backend::Refusal::from)?;
+                .map_err(cua_driver_core::os::Refusal::from)?;
         }
         Ok(())
     }));

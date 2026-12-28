@@ -143,7 +143,7 @@ pub fn enforce_delivery_target(tool_name: &str, args: &Value) -> Result<(), Tool
         return Ok(());
     }
 
-    Err(crate::os_backend::Refusal::background(message).into())
+    Err(crate::os::Refusal::background(message).into())
 }
 
 #[cfg(test)]

@@ -5,7 +5,7 @@
 //! the HID tap, so toolkits that read it (Tk, Java) see the point. In the background it is routed
 //! to the pid and the pointer stays, so such a toolkit refuses.
 
-use cua_driver_core::os_backend::Refusal;
+use cua_driver_core::os::Refusal;
 
 use crate::input::pointer_toolkit::{PointerReadingToolkit, ProcessToolkitInfo};
 

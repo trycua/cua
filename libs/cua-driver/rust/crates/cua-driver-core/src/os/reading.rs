@@ -8,7 +8,7 @@
 
 use super::{RawCapture, Refusal, RefusalCode, WindowId};
 use crate::{
-    accessibility::{Frame, Node, TreeText},
+    accessibility::{Frame, Node, Projection, TreeText},
     walk_budget::{WalkBudget, WalkOutcome},
     window_target::WindowTargetCandidate,
 };
@@ -51,20 +51,46 @@ impl TreeWalk {
     }
 }
 
-/// The rows of a walk, with the native handles they borrow from.
-pub trait NativeTree: Send + 'static {
-    /// The rows in walk order.
-    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_>;
+pub(crate) type FocusProbe = Box<dyn Fn() -> Option<String> + Send>;
+type Project =
+    dyn for<'q> FnOnce(Option<u32>, Option<&'q str>, &str) -> (Projection<'q>, FocusProbe) + Send;
 
-    /// The index of the row that has the keyboard focus now.
-    fn focused(&self) -> Option<usize> {
-        None
+/// Own the native rows until projection. Borrow labels directly and defer
+/// asking the app for focus until the caller requests it.
+pub struct TreeRows {
+    pub(crate) empty: bool,
+    pub(crate) actionable: bool,
+    pub(crate) project: Box<Project>,
+}
+
+impl TreeRows {
+    pub fn new<T: Send + 'static>(
+        nodes: Vec<T>,
+        row: impl Fn(&T) -> Node<'_> + Send + 'static,
+        focused: impl Fn(&[T]) -> Option<usize> + Send + 'static,
+    ) -> Self {
+        Self {
+            empty: nodes.is_empty(),
+            actionable: nodes.iter().any(|n| row(n).index.is_some()),
+            project: Box::new(move |snapshot, query, text| {
+                let projection = Projection::new(nodes.iter().map(&row), snapshot, query, text);
+                let focus = move || {
+                    let index = focused(&nodes)?;
+                    let node = nodes.iter().map(&row).find(|n| n.index == Some(index))?;
+                    Some(crate::wire::focused_row(&node))
+                };
+                (projection, Box::new(focus))
+            }),
+        }
+    }
+    pub fn fixed(nodes: Vec<Node<'static>>, focused: Option<usize>) -> Self {
+        Self::new(nodes, |n| n.clone(), move |_| focused)
     }
 }
 
 /// The tree one walk produced.
 pub struct RawTree<S> {
-    pub nodes: Box<dyn NativeTree>,
+    pub nodes: TreeRows,
     /// The rows element tokens resolve to; `None` when nothing proves that
     /// the walk read this window.
     pub snapshot: Option<S>,

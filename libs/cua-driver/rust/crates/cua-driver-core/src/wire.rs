@@ -2,12 +2,12 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! The wording and the JSON of every answer. Native code and the workflows
-//! speak in the types of [`crate::os_backend`]; only this module turns them
+//! speak in the types of [`crate::os`]; only this module turns them
 //! into what a client reads.
 
 use crate::{
     accessibility::Frame,
-    os_backend::{
+    os::{
         AppList, CursorAnswer, Display, Monitor, Pid, Pointer, PointerSource, Terminated,
         WindowDetail, WindowInventory, WindowRecord,
     },
@@ -17,6 +17,15 @@ use cua_driver_contract::{AgentOverlayCapture, WindowKind};
 use serde_json::{json, Value};
 
 mod activate;
+pub(crate) mod decode;
+mod desktop;
+pub(crate) mod extra;
+mod headless;
+mod input;
+mod refusal;
+pub(crate) use decode::decode;
+pub use decode::TestOperation;
+pub use input::invalid_pointer_arguments;
 mod delivered;
 mod launch;
 pub(crate) mod observe;
@@ -389,7 +398,7 @@ pub fn append_overlay_note(summary: &mut String, report: &AgentOverlayCapture) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::os_backend::{Monitors, WindowId};
+    use crate::os::{Monitors, WindowId};
 
     fn listed(native: WindowDetail) -> WindowRecord {
         WindowRecord {

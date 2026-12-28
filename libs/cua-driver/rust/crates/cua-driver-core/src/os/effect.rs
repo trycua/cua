@@ -7,32 +7,12 @@
 
 use crate::{
     desktop_state::{desktop, DesktopSnapshot},
-    os_backend::DeliveryOutcome,
+    os::DeliveryOutcome,
 };
 use std::time::{Duration, Instant};
 
-/// Something the OS will announce, armed before the act that causes it so that
-/// an answer that comes at once is not missed. Dropping it releases whatever
-/// the OS holds for it.
-pub trait SignalToken {
-    /// Block until the announcement or for at most `limit`. An early return is
-    /// harmless: only a read-back says that the effect is there.
-    fn wait(&mut self, limit: Duration);
-}
-
-/// For an effect nothing announces: it is read again only when the time is up.
-pub struct NothingToWaitFor;
-impl SignalToken for NothingToWaitFor {
-    fn wait(&mut self, limit: Duration) {
-        std::thread::sleep(limit);
-    }
-}
-
-impl<S: SignalToken> SignalToken for &mut S {
-    fn wait(&mut self, limit: Duration) {
-        (**self).wait(limit);
-    }
-}
+/// An armed notification source. Dropping the closure disarms it.
+pub type Signal = Box<dyn FnMut(Duration)>;
 
 /// The desktop event feed as a signal: any structural change ends the wait. A
 /// connected feed is trusted for `missed`; without one nothing announces a
@@ -53,8 +33,8 @@ impl FeedSignal {
     }
 }
 
-impl SignalToken for FeedSignal {
-    fn wait(&mut self, limit: Duration) {
+impl FeedSignal {
+    pub fn wait(&mut self, limit: Duration) {
         let tick = if self.before.connected {
             self.missed
         } else {
@@ -68,7 +48,7 @@ impl SignalToken for FeedSignal {
 /// Act, then read the effect back until it shows or `cap` is over. `None` is
 /// an act that was accepted and never seen to work. The effect is read at once
 /// after the act, on each signal, and one last time when the time is up.
-pub fn wait_for_effect<S: SignalToken, T, E>(
+pub fn wait_for_effect<S: FnMut(Duration), T, E>(
     mut armed: S,
     act: impl FnOnce(&S) -> Result<(), E>,
     mut read_back: impl FnMut(&S) -> Option<T>,
@@ -84,17 +64,7 @@ pub fn wait_for_effect<S: SignalToken, T, E>(
         if left.is_zero() {
             return Ok(None);
         }
-        armed.wait(left);
-    }
-}
-
-/// The foreground, held by one call. Dropping it gives back whatever was
-/// borrowed to get it.
-pub trait Foreground {
-    /// Asked for while it is still held, and applied to the outcome once it
-    /// was given back: what the call saw happen to the desktop.
-    fn after(&self) -> AfterRelease {
-        Box::new(|sent| sent)
+        armed(left);
     }
 }
 
@@ -115,14 +85,6 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
 
-    /// Announces at once and counts how often it was waited on.
-    struct Prompt<'a>(&'a Cell<u32>);
-    impl SignalToken for Prompt<'_> {
-        fn wait(&mut self, _limit: Duration) {
-            self.0.set(self.0.get() + 1);
-        }
-    }
-
     const LONG: Duration = Duration::from_secs(60);
 
     #[test]
@@ -130,7 +92,7 @@ mod tests {
         let (waits, acted) = (Cell::new(0), Cell::new(false));
         let mut reads = 0;
         let seen = wait_for_effect(
-            Prompt(&waits),
+            |_| waits.set(waits.get() + 1),
             |_| {
                 acted.set(true);
                 Ok::<_, ()>(())
@@ -149,14 +111,14 @@ mod tests {
     fn a_rejected_act_is_never_read_back_and_a_silent_one_is_read_once_more() {
         let waits = Cell::new(0);
         let rejected = wait_for_effect(
-            Prompt(&waits),
+            |_| waits.set(waits.get() + 1),
             |_| Err("no"),
             |_| -> Option<()> { panic!("nothing was done") },
             LONG,
         );
         assert_eq!(rejected, Err("no"));
         let silent = wait_for_effect(
-            Prompt(&waits),
+            |_| waits.set(waits.get() + 1),
             |_| Ok::<_, ()>(()),
             |_| None::<()>,
             Duration::ZERO,

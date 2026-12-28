@@ -24,14 +24,11 @@ use crate::uia::{
     snapshot::SnapshotKind,
     windows_enum::{self, PointInvokeOutcome},
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionAttempt, ActionFallback, ActionTransport, ActualDelivery},
     desktop_state::spawn_blocking,
-    os_backend::{
-        notes, Aimed, Attempt, Click, Clicks, DeliveryOutcome, Effect, Input, Perform, Refusal,
-        RefusalCode,
-    },
+    os::{notes, Aimed, Attempt, Click, DeliveryOutcome, Effect, Input, Refusal, RefusalCode},
 };
 use windows::Win32::UI::Accessibility::UIA_ButtonControlTypeId;
 
@@ -51,11 +48,22 @@ pub(crate) struct Aim {
     _still: Option<NoActivateGuard>,
 }
 
-#[async_trait]
-impl Perform<Click> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Click, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_click(&self, input: Input<Self, Click>) -> Sent {
+        if input.desktop {
+            return self.click_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::click_aim, Self::click_show).await?;
+        if let Attempt::Done(sent) = self.control_press(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::click_front, Self::bg_pointer, Self::fg_pointer)
+            .await
+    }
+
+    async fn click_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let (x, y) = input.point.unwrap_or_default();
         let admitted = self.admit(&input, WindowsCaptureTarget::PrimaryDesktop)?;
         let at = admitted.unwrap_or((x as i32, y as i32));
@@ -75,7 +83,7 @@ impl Perform<Click> for Native {
             .noted(closed.then_some("The window at the point closed.")))
     }
 
-    async fn aim(&self, input: &Input<Self, Click>) -> Result<Aim, Refusal> {
+    async fn click_aim(&self, input: &Input<Self, Click>) -> Result<Aim, Refusal> {
         let background = input.call.delivery.is_background();
         let target = Target::of(input).await?;
         let hwnd = target.hwnd;
@@ -132,24 +140,23 @@ impl Perform<Click> for Native {
         })
     }
 
-    async fn show(&self, act: &Aimed<Self, Click>) {
+    async fn click_show(&self, act: &Act) {
         self.pin(&act.input.call, act.aim.target.hwnd);
         self.glide(&act.input.call, act.aim.at);
     }
 
-    fn front(&self, act: &Aimed<Self, Click>) -> Option<Front> {
+    fn click_front(&self, act: &Act) -> Option<Front> {
         act.aim.target.front(Purpose::Pointer)
     }
 }
 
-#[async_trait]
-impl Clicks for Native {
+impl Native {
     /// What UI Automation can do itself. An explicit `action` is a semantic
     /// request, not a pixel gesture hint, and goes through the element's
     /// pattern in both modes: this reliably opens WPF/WinUI menus and tree
     /// nodes whose visual target is transient or scroll-adjusted. Any other
     /// foreground click is real input, which the caller chose.
-    async fn control_press(&self, act: &mut Aimed<Self, Click>) -> Result<Attempt, Refusal> {
+    async fn control_press(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let Aimed { input, aim } = act;
         let action = &input.action;
         let background = input.call.delivery.is_background();
@@ -185,7 +192,7 @@ impl Clicks for Native {
 
     /// Injected or posted, without a foreground swap; the caller must verify
     /// the resulting state.
-    async fn bg_pointer(&self, act: Aimed<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_pointer(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, mut aim } = act;
         let transport = match aim.send_behind(input.action).await {
             Ok(transport) => transport,
@@ -195,11 +202,7 @@ impl Clicks for Native {
         Ok(sent.at(aim.at.0.into(), aim.at.1.into()))
     }
 
-    fn fg_pointer(
-        &self,
-        front: &Fronted,
-        act: &Aimed<Self, Click>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_pointer(&self, front: &Fronted, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
         aim.recheck()?;
         let transport = if aim.is_msaa() {

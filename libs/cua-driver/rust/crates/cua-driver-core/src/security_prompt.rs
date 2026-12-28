@@ -36,7 +36,7 @@
 //!   are therefore not detected by this guard.
 
 use crate::{
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
     restrictions::PermissionMode,
 };
 /// The enforcement adapter that owns this refusal.

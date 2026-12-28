@@ -5,7 +5,7 @@
 
 use std::{future::Future, path::Path, time::Duration};
 
-use cua_driver_core::os_backend::{PermissionReport, PermissionRequest};
+use cua_driver_core::os::{PermissionReport, PermissionRequest};
 
 use super::answer::{
     self, DirectCapture, DirectCaptureVerification, EvidenceFault, MacPermissions, TccIdentity,

@@ -13,7 +13,7 @@ pub use window_report::*;
 
 use crate::{
     action_record::ActionTransport,
-    os_backend::{Operation, OsBackend},
+    os::{Operation, Os},
     protocol::ToolResult,
     wire::ToolDef,
 };
@@ -61,10 +61,10 @@ pub(crate) fn parse(
     };
     Ok(command)
 }
-pub(crate) async fn run<B: OsBackend>(
+pub(crate) async fn run<B: Os>(
     os: &B,
     command: Extra,
-) -> Result<(usize, ExtraAnswer), crate::os_backend::Refusal> {
+) -> Result<(usize, ExtraAnswer), crate::os::Refusal> {
     let count = match &command {
         Extra::ParallelDrag(d) => d.drags.len(),
         _ => 0,

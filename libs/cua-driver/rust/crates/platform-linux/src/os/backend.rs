@@ -17,14 +17,16 @@ use crate::{
 };
 use async_trait::async_trait;
 use cua_driver_contract::Platform;
+use cua_driver_core::os::Input;
+use cua_driver_core::os::{Click, Drag, Hover, Key, Menu, Scroll, Sent, Text};
 use cua_driver_core::{
     action_record::ActionTransport,
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
     desktop_state::spawn_blocking,
-    os_backend::{
+    os::{
         ActivateWindow, Activation, AppList, CursorAnswer, CursorCommand, Display, Extra,
-        ExtraAnswer, FrameReadback, Launch, Launched, Operation, OsBackend, OsCapabilities,
+        ExtraAnswer, FrameReadback, Launch, Launched, Operation, Os, OsCapabilities,
         PermissionReport, PermissionRequest, PidWindow, Pointer, RawDesktop, RawTree, Rect,
         Refusal, RefusalCode, ShotRead, ShotRequest, Terminated, TreeWalk, WindowFacts,
         WindowInventory, WindowScope, WindowTarget, FOCUS_CLICK_SETTLE,
@@ -39,11 +41,11 @@ pub(crate) struct Native {
 }
 
 #[async_trait]
-impl OsBackend for Native {
+impl Os for Native {
     const PLATFORM: Platform = Platform::Linux;
 
     type Snapshot = crate::atspi::snapshot::AtspiSnapshot;
-    fn scoped(&self, rows: Arc<crate::atspi::Snapshots>, captures: Arc<CaptureService>) -> Self {
+    fn bind(&self, rows: Arc<crate::atspi::Snapshots>, captures: Arc<CaptureService>) -> Self {
         let mut state = (*self.state).clone();
         state.snapshots = rows;
         state.capture_service = captures;
@@ -57,8 +59,8 @@ impl OsBackend for Native {
     fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
     }
-    fn processes(&self) -> &dyn BrowserPlatform {
-        &crate::browser_platform::LinuxBrowserPlatform
+    fn processes(&self) -> Option<&dyn BrowserPlatform> {
+        Some(&crate::browser_platform::LinuxBrowserPlatform)
     }
     async fn cursor(&self, command: CursorCommand) -> Result<CursorAnswer, Refusal> {
         cursor::sessions(&self.state).apply(command).await
@@ -84,7 +86,10 @@ impl OsBackend for Native {
             spawn_blocking(move || crate::input::settle_client(window, FOCUS_CLICK_SETTLE)).await;
     }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits = observe::WALK_LIMITS;
-    type VerifiedWindow = observe::Window;
+    type Window = observe::Window;
+    fn process_instance(&self, window: &Self::Window) -> Option<u64> {
+        window.instance
+    }
     fn window_of(&self, pid: u32) -> PidWindow {
         observe::window_of(pid)
     }
@@ -148,6 +153,33 @@ impl OsBackend for Native {
             });
         }
         worked(spawn_blocking(move || Ok(bring_to_front(pid, named))).await)?
+    }
+    async fn click(&self, input: Input<Self, Click>) -> Sent {
+        self.send_click(input).await
+    }
+    async fn hover(&self, input: Input<Self, Hover>) -> Sent {
+        self.send_hover(input).await
+    }
+    async fn drag(&self, input: Input<Self, Drag>) -> Sent {
+        self.send_drag(input).await
+    }
+    async fn scroll(&self, input: Input<Self, Scroll>) -> Sent {
+        self.send_scroll(input).await
+    }
+    async fn key(&self, input: Input<Self, Key>) -> Sent {
+        self.send_key(input).await
+    }
+    async fn type_text(&self, input: Input<Self, Text>) -> Sent {
+        self.send_text(input).await
+    }
+    async fn set_value(&self, input: Input<Self, String>) -> Sent {
+        self.send_value(input).await
+    }
+    async fn invoke_menu(&self, input: Menu) -> Sent {
+        self.send_menu(input).await
+    }
+    fn after_release(guard: &Self::ForegroundGuard) -> cua_driver_core::os::AfterRelease {
+        guard.after()
     }
     type Front = Front;
     type ForegroundGuard = ForegroundGuard;

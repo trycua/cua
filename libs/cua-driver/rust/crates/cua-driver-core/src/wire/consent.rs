@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::{
-    driver::{Backend, Command, Grant, Session},
+    driver::{Command, Grant, Session},
+    os::Os,
     restrictions::{now_unix_ms, PermissionMode},
 };
 use async_trait::async_trait;
@@ -64,7 +65,7 @@ pub trait ProtectedConsentProvider: Send + Sync + 'static {
 }
 
 impl ConsentRequest {
-    pub(crate) fn new<B: Backend>(
+    pub(crate) fn new<B: Os>(
         s: &Session<B>,
         cmd: &Command<B>,
         process: Option<&crate::browser::ProcessFingerprint>,

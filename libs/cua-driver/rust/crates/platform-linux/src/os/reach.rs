@@ -15,7 +15,7 @@ use crate::{
 use cua_driver_core::{
     background_input::Aimed,
     desktop_state::spawn_blocking,
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 use std::time::Duration;
 

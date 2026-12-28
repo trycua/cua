@@ -6,7 +6,7 @@
 use super::observe::Window;
 use cua_driver_core::{
     desktop_state::desktop,
-    os_backend::{FrameReadback, Rect, Refusal, RefusalCode, Verified},
+    os::{FrameReadback, Rect, Refusal, RefusalCode},
 };
 use std::time::{Duration, Instant};
 pub(crate) mod parking;
@@ -208,7 +208,7 @@ enum Operation<'a> {
     Move(&'a mut parking::Journal),
     Restore(
         &'a parking::Parked,
-        Option<&'a cua_driver_core::os_backend::DisplayInfo>,
+        Option<&'a cua_driver_core::os::DisplayInfo>,
     ),
 }
 

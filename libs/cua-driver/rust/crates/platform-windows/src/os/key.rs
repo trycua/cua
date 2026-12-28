@@ -14,11 +14,11 @@ use crate::input::{
     delivery::{self, Event},
     keyboard,
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EscalationKind},
     desktop_state::spawn_blocking,
-    os_backend::{Aimed, Attempt, DeliveryOutcome, FocusClick, Input, Key, Keys, Perform, Refusal},
+    os::{Aimed, Attempt, DeliveryOutcome, FocusClick, Input, Key, Refusal},
 };
 
 pub(crate) struct Aim {
@@ -39,11 +39,23 @@ enum Route {
     MenuCommand,
 }
 
-#[async_trait]
-impl Perform<Key> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Key, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_key(&self, input: Input<Self, Key>) -> Sent {
+        if input.desktop {
+            return self.key_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::key_aim, Self::key_show).await?;
+        act.focus(self).await?;
+        if let Attempt::Done(sent) = self.control_key(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::key_front, Self::bg_key, Self::fg_key)
+            .await
+    }
+
+    async fn key_screen(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
         let window = crate::input::mouse::foreground_window()?;
         self.show_keys(&input.call, window, None);
         let Key { key, modifiers, .. } = input.action;
@@ -55,7 +67,7 @@ impl Perform<Key> for Native {
         Ok(on_desktop())
     }
 
-    async fn aim(&self, input: &Input<Self, Key>) -> Result<Aim, Refusal> {
+    async fn key_aim(&self, input: &Input<Self, Key>) -> Result<Aim, Refusal> {
         let target = Target::of(input).await?;
         target.refuse_unready(false).await?;
         let route = if input.call.delivery.is_background() {
@@ -69,7 +81,7 @@ impl Perform<Key> for Native {
     /// A pixel's focus click moves the cursor itself, and a command has no
     /// place. Otherwise place a named session's cursor so a keyboard-first
     /// session stays visible.
-    async fn show(&self, act: &Aimed<Self, Key>) {
+    async fn key_show(&self, act: &Act) {
         let Aim { target, route } = &act.aim;
         if act.input.point.is_none() && matches!(route, Route::Post | Route::PostToPage) {
             let center = target.element().map(|element| element.center);
@@ -77,16 +89,15 @@ impl Perform<Key> for Native {
         }
     }
 
-    fn front(&self, act: &Aimed<Self, Key>) -> Option<Front> {
+    fn key_front(&self, act: &Act) -> Option<Front> {
         act.aim.target.front(Purpose::Keys)
     }
 }
 
-#[async_trait]
-impl Keys for Native {
+impl Native {
     /// The command a background chord stands for, where the target drops the
     /// chord itself.
-    async fn control_key(&self, act: &mut Aimed<Self, Key>) -> Result<Attempt, Refusal> {
+    async fn control_key(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let action = &act.input.action;
         let mut keys = action.modifiers.clone();
         keys.push(action.key.clone());
@@ -98,7 +109,7 @@ impl Keys for Native {
         Ok(Attempt::Done(done))
     }
 
-    async fn bg_key(&self, act: Aimed<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_key(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
         let Aim { target, route } = aim;
         if route == Route::PostToPage {
@@ -131,7 +142,7 @@ impl Keys for Native {
     /// `PostMessageW` does not update Win32 `GetKeyState`, so Electron and
     /// Tauri/WebView2 would drop modifier state (such as `Ctrl+Shift`) here
     /// even though the renderer control is focused.
-    fn fg_key(&self, front: &Fronted, act: &Aimed<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_key(&self, front: &Fronted, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let target = &act.aim.target;
         let Key { key, modifiers, .. } = &act.input.action;
         keyboard::send_key(front, key, modifiers, || {

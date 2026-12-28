@@ -3,7 +3,7 @@
 
 //! Whose Windows token the driver uses, and at which integrity level.
 
-use cua_driver_core::os_backend::PermissionReport;
+use cua_driver_core::os::PermissionReport;
 use serde::Serialize;
 
 /// The process that runs the driver, as it was configured.

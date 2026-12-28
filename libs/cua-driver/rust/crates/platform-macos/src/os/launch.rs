@@ -8,7 +8,7 @@ use crate::{
 };
 use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking, UndoWatch},
-    os_backend::{is_protected_host, Launch, Launched, Refusal, RefusalCode, WindowRecord},
+    os::{is_protected_host, Launch, Launched, Refusal, RefusalCode, WindowRecord},
 };
 use std::{
     collections::HashMap,

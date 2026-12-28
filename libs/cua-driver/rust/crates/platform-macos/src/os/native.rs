@@ -11,6 +11,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use cua_driver_contract::Platform;
+use cua_driver_core::os::{Click, Drag, Hover, Key, Menu, Scroll, Sent, Text};
 use cua_driver_core::{
     action_record::ActionTransport,
     agent_cursor::OverlayUnavailableReason,
@@ -20,9 +21,9 @@ use cua_driver_core::{
     command::DeliveryMode,
     config_tools::{DriverConfig, SessionConfigRegistry},
     element_token::ResolvedElement,
-    os_backend::{
+    os::{
         ActivateWindow, Activation, AppList, AppNames, CursorAnswer, CursorCommand, Display, Extra,
-        ExtraAnswer, FrameReadback, Input, Launch, Launched, Operation, OsBackend, OsCapabilities,
+        ExtraAnswer, FrameReadback, Input, Launch, Launched, Operation, Os, OsCapabilities,
         PermissionReport, PermissionRequest, Pointer, RawDesktop, RawTree, Rect, Refusal, ShotRead,
         ShotRequest, Terminated, TreeWalk, WindowFacts, WindowId, WindowInventory, WindowScope,
         WindowTarget,
@@ -161,21 +162,21 @@ impl State {
     pub(crate) fn tool(
         self: &Arc<Self>,
         operation: Operation,
-    ) -> cua_driver_core::os_backend::TestOperation<Native> {
+    ) -> cua_driver_core::wire::TestOperation<Native> {
         let state = self.clone();
-        cua_driver_core::os_backend::TestOperation::new(Native { state }, operation)
+        cua_driver_core::wire::TestOperation::new(Native { state }, operation)
     }
 }
 
 #[async_trait]
-impl OsBackend for Native {
+impl Os for Native {
     const PLATFORM: Platform = Platform::Macos;
 
     type Snapshot = crate::ax::snapshot::AxSnapshot;
     fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
     }
-    fn scoped(&self, rows: Arc<Snapshots>, captures: Arc<CaptureService>) -> Self {
+    fn bind(&self, rows: Arc<Snapshots>, captures: Arc<CaptureService>) -> Self {
         let mut state = (*self.state).clone();
         state.snapshots = rows;
         state.capture_bindings = Arc::new(MacCaptureBindings::new(captures));
@@ -204,8 +205,8 @@ impl OsBackend for Native {
     ) -> Result<(), Refusal> {
         crate::security_prompt::refuse_pid(prompt, pid as i32)
     }
-    fn processes(&self) -> &dyn BrowserPlatform {
-        &crate::browser::MacOsBrowserPlatform
+    fn processes(&self) -> Option<&dyn BrowserPlatform> {
+        Some(&crate::browser::MacOsBrowserPlatform)
     }
     async fn cursor(&self, command: CursorCommand) -> Result<CursorAnswer, Refusal> {
         let _invalidate = matches!(command, CursorCommand::Set { .. })
@@ -238,7 +239,7 @@ impl OsBackend for Native {
         }
     }
     const WALK_LIMITS: WalkLimits = observe::WALK_LIMITS;
-    type VerifiedWindow = observe::Window;
+    type Window = observe::Window;
     fn verify_window(&self, target: WindowTarget) -> Result<observe::Window, Refusal> {
         observe::verify(target)
     }
@@ -302,6 +303,33 @@ impl OsBackend for Native {
     async fn bring_forward(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         front::bring_forward(target).await
+    }
+    async fn click(&self, input: Input<Self, Click>) -> Sent {
+        self.send_click(input).await
+    }
+    async fn hover(&self, input: Input<Self, Hover>) -> Sent {
+        self.send_hover(input).await
+    }
+    async fn drag(&self, input: Input<Self, Drag>) -> Sent {
+        self.send_drag(input).await
+    }
+    async fn scroll(&self, input: Input<Self, Scroll>) -> Sent {
+        self.send_scroll(input).await
+    }
+    async fn key(&self, input: Input<Self, Key>) -> Sent {
+        self.send_key(input).await
+    }
+    async fn type_text(&self, input: Input<Self, Text>) -> Sent {
+        self.send_text(input).await
+    }
+    async fn set_value(&self, input: Input<Self, String>) -> Sent {
+        self.send_value(input).await
+    }
+    async fn invoke_menu(&self, input: Menu) -> Sent {
+        self.send_menu(input).await
+    }
+    fn after_release(guard: &Self::ForegroundGuard) -> cua_driver_core::os::AfterRelease {
+        guard.after()
     }
     type Front = foreground::Front;
     type ForegroundGuard = foreground::Guard;

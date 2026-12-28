@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::{
-    action_record::ActionTransport, os_backend::DeliveryOutcome, protocol::ToolResult,
-    tool_args::ArgsExt, wire::ToolDef,
+    action_record::ActionTransport, os::DeliveryOutcome, protocol::ToolResult, tool_args::ArgsExt,
+    wire::ToolDef,
 };
 use serde_json::{json, Value};
 

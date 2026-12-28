@@ -13,7 +13,7 @@ use crate::{
 };
 use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking, DesktopMode, UndoWatch},
-    os_backend::{windows_target, Launch, Launched, Refusal, RefusalCode, WindowRecord},
+    os::{windows_target, Launch, Launched, Refusal, RefusalCode, WindowRecord},
     window_target::z_index_from_front_to_back,
 };
 use std::{

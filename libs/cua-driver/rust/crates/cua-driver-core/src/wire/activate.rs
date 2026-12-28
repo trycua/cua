@@ -5,7 +5,7 @@
 
 use super::answer;
 use crate::{
-    os_backend::{Activation, Effect, Refusal, RefusalCode},
+    os::{Activation, Effect, Refusal, RefusalCode},
     protocol::ToolResult,
 };
 use serde_json::json;

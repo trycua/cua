@@ -6,7 +6,7 @@
 
 use crate::{
     action_record::{ActionEffect, ActualDelivery, EvidenceKind, RequestedDelivery},
-    os_backend::{DeliveryOutcome, Did, ElementName, Place},
+    os::{DeliveryOutcome, Did, ElementName, Place},
     protocol::{Content, ToolResult},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -160,7 +160,7 @@ mod tests {
     use super::*;
     use crate::{
         action_record::{ActionTransport, EscalationKind},
-        os_backend::{notes, Changes},
+        os::{notes, Changes},
     };
 
     fn said(did: Did, aimed: Place, outcome: DeliveryOutcome) -> String {

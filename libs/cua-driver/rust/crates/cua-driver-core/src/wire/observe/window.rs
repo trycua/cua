@@ -6,15 +6,15 @@
 
 use super::{append_overlay_note, preamble, walk, PAGE_PENDING};
 use crate::{
-    accessibility::{Frame, Node, Projection, TreeText},
+    accessibility::{Frame, TreeText},
     engine::observe::{
         place,
         window::{ImageSize, Walked, WindowImage, WindowView},
     },
     observations::SnapshotUpdate,
-    os_backend::{
-        backing_scale, Extent, NativeTree, RawTree, Refusal, TreeScope, TreeSource, WindowFacts,
-        WindowTarget,
+    os::{
+        backing_scale, Extent, FocusProbe, RawTree, Refusal, TreeRows, TreeScope, TreeSource,
+        WindowFacts, WindowTarget,
     },
     protocol::Content,
     walk_budget::{WalkOutcome, WalkStop},
@@ -23,14 +23,6 @@ use crate::{
 use cua_driver_contract::Platform;
 use serde_json::{json, Value};
 use std::time::Duration;
-
-struct NoRows;
-
-impl NativeTree for NoRows {
-    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_> {
-        Box::new(std::iter::empty())
-    }
-}
 
 /// The tree of a walk that never returned.
 pub(crate) fn silent_tree<S>(
@@ -62,7 +54,7 @@ pub(crate) fn silent_tree<S>(
         Platform::Linux => (WalkStop::Timeout, TreeSource::Process(Default::default())),
     };
     RawTree {
-        nodes: Box::new(NoRows),
+        nodes: TreeRows::fixed(Vec::new(), None),
         snapshot: None,
         text: TreeText::unanswered(window),
         walk: WalkOutcome {
@@ -107,7 +99,7 @@ impl ResponseParts<'_> {
         query: Option<&str>,
         mut image: Option<&mut WindowImage>,
         facts: Option<&WindowFacts>,
-    ) -> Option<Box<dyn NativeTree>> {
+    ) -> Option<FocusProbe> {
         let (pid, window_id) = self.window.key();
         let mut summary = format!("window_id={window_id} pid={pid}");
         let size = image.as_ref().map(|image| image.size);
@@ -131,7 +123,7 @@ impl ResponseParts<'_> {
         walk(&walked, facts, self.structured);
         let mut tree = walked.tree;
         let mut markdown = std::mem::take(&mut tree.text).into_string();
-        let mut rows = Projection::new(tree.nodes.rows(), snapshot, query, &markdown);
+        let (mut rows, focus) = (tree.nodes.project)(snapshot, query, &markdown);
         if !walked.bound {
             // The rows may be of another window of the app.
             rows.observations = None;
@@ -153,7 +145,7 @@ impl ResponseParts<'_> {
             self.content.push(Content::text(PAGE_PENDING));
         }
         rows.publish(self.structured, self.platform, markdown, tree.complete);
-        Some(tree.nodes)
+        Some(focus)
     }
 
     /// Write what the read did to earlier snapshots, and its image or why
@@ -330,12 +322,7 @@ pub(crate) fn window_response<S: crate::observations::SnapshotPayload>(
         timings.publish(window, encode, attempts, structured)
     });
     if !view.observation_only {
-        let focused = || {
-            let nodes = nodes.as_ref()?;
-            let index = nodes.focused()?;
-            let row = nodes.rows().find(|row| row.index == Some(index))?;
-            Some(wire::focused_row(&row))
-        };
+        let focused = || nodes.as_ref()?();
         window_state_view::apply(
             rows,
             &view.options,

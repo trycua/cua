@@ -13,7 +13,7 @@ use core_foundation::{
     uuid::{CFUUIDCreateString, CFUUIDRef, CFUUID},
 };
 use core_graphics::display::CGDisplay;
-use cua_driver_core::os_backend::{DisplayInfo, ParkedWindow};
+use cua_driver_core::os::{DisplayInfo, ParkedWindow};
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,

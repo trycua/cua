@@ -31,7 +31,7 @@ use crate::input::Request;
 use crate::routes::{CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, Outcome};
 use cua_driver_core::action_record::ActionTransport;
 use cua_driver_core::drag_path::DragPath;
-use cua_driver_core::os_backend::{Pointer, PointerSource};
+use cua_driver_core::os::{Pointer, PointerSource};
 use wayland_client::protocol::wl_pointer::{Axis, AxisSource, ButtonState};
 use wayland_client::Connection;
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;

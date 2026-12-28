@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! [`OsBackend`] on Windows, and the state its adapters share.
+//! [`Os`] on Windows, and the state its adapters share.
 
 use super::{
     apps, frame, front, launch, observe, permissions, process, report, screen,
@@ -14,17 +14,19 @@ use crate::{
 };
 use async_trait::async_trait;
 use cua_driver_contract::Platform;
+use cua_driver_core::os::Input;
+use cua_driver_core::os::{Click, Drag, Hover, Key, Menu, Scroll, Sent, Text};
 use cua_driver_core::{
     action_record::ActionTransport,
     browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
     config_tools::DriverConfig,
-    os_backend::{
+    os::{
         ActivateWindow, Activation, AppList, CursorAnswer, CursorCommand, Display, Extra,
-        ExtraAnswer, Foreground, FrameReadback, Launch, Launched, Operation, OsBackend,
-        OsCapabilities, PermissionReport, PermissionRequest, Pid, Pointer, RawDesktop, RawTree,
-        Rect, Refusal, ShotRead, ShotRequest, Terminated, TreeWalk, WindowFacts, WindowInventory,
-        WindowScope, WindowTarget,
+        ExtraAnswer, FrameReadback, Launch, Launched, Operation, Os, OsCapabilities,
+        PermissionReport, PermissionRequest, Pid, Pointer, RawDesktop, RawTree, Rect, Refusal,
+        ShotRead, ShotRequest, Terminated, TreeWalk, WindowFacts, WindowInventory, WindowScope,
+        WindowTarget,
     },
 };
 use cursor_overlay::CursorRegistry;
@@ -75,22 +77,17 @@ impl Native {
         }
     }
 
-    pub(super) fn tool(
-        &self,
-        operation: Operation,
-    ) -> cua_driver_core::os_backend::TestOperation<Self> {
-        cua_driver_core::os_backend::TestOperation::new(self.clone(), operation)
+    pub(super) fn tool(&self, operation: Operation) -> cua_driver_core::wire::TestOperation<Self> {
+        cua_driver_core::wire::TestOperation::new(self.clone(), operation)
     }
 }
 
-impl Foreground for Fronted {}
-
 #[async_trait]
-impl OsBackend for Native {
+impl Os for Native {
     const PLATFORM: Platform = Platform::Windows;
 
     type Snapshot = crate::uia::snapshot::UiaSnapshot;
-    fn scoped(&self, rows: Arc<Snapshots>, captures: Arc<CaptureService>) -> Self {
+    fn bind(&self, rows: Arc<Snapshots>, captures: Arc<CaptureService>) -> Self {
         let mut state = (*self.state).clone();
         rows.set_window_owner_resolver(Arc::new(crate::win32::window_owner));
         state.snapshots = rows;
@@ -102,15 +99,15 @@ impl OsBackend for Native {
     }
     fn resolver(
         &self,
-        op: cua_driver_core::os_backend::Operation,
+        op: cua_driver_core::os::Operation,
     ) -> Option<cua_driver_core::window_target::TargetResolver> {
         crate::registry::native::resolver(op, self.state.snapshots.token_pid_resolver())
     }
     fn snapshots(&self) -> &cua_driver_core::observations::Observations<Self::Snapshot> {
         &self.state.snapshots
     }
-    fn processes(&self) -> &dyn BrowserPlatform {
-        &crate::browser_platform::WindowsBrowserPlatform
+    fn processes(&self) -> Option<&dyn BrowserPlatform> {
+        Some(&crate::browser_platform::WindowsBrowserPlatform)
     }
     fn capabilities(&self) -> OsCapabilities {
         OsCapabilities::WINDOWS
@@ -122,12 +119,12 @@ impl OsBackend for Native {
     /// Posted keys go to the focused child, which no event ties to the click.
     async fn settle_focus_click(&self, _window_id: Option<u64>, foreground: bool) {
         if !foreground {
-            tokio::time::sleep(cua_driver_core::os_backend::FOCUS_CLICK_SETTLE).await;
+            tokio::time::sleep(cua_driver_core::os::FOCUS_CLICK_SETTLE).await;
         }
     }
     const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits = observe::WALK_LIMITS;
     const FRAME_ROUTE: ActionTransport = ActionTransport::WindowsSetWindowPos;
-    type VerifiedWindow = observe::Window;
+    type Window = observe::Window;
     fn set_frame(&self, window: &observe::Window, to: Rect) -> Result<FrameReadback, Refusal> {
         frame::set(window, to)
     }
@@ -167,6 +164,30 @@ impl OsBackend for Native {
     }
     async fn bring_forward(&self, target: &ActivateWindow) -> Result<Activation, Refusal> {
         front::bring(target).await
+    }
+    async fn click(&self, input: Input<Self, Click>) -> Sent {
+        self.send_click(input).await
+    }
+    async fn hover(&self, input: Input<Self, Hover>) -> Sent {
+        self.send_hover(input).await
+    }
+    async fn drag(&self, input: Input<Self, Drag>) -> Sent {
+        self.send_drag(input).await
+    }
+    async fn scroll(&self, input: Input<Self, Scroll>) -> Sent {
+        self.send_scroll(input).await
+    }
+    async fn key(&self, input: Input<Self, Key>) -> Sent {
+        self.send_key(input).await
+    }
+    async fn type_text(&self, input: Input<Self, Text>) -> Sent {
+        self.send_text(input).await
+    }
+    async fn set_value(&self, input: Input<Self, String>) -> Sent {
+        self.send_value(input).await
+    }
+    async fn invoke_menu(&self, input: Menu) -> Sent {
+        self.send_menu(input).await
     }
     type Front = Front;
     type ForegroundGuard = Fronted;

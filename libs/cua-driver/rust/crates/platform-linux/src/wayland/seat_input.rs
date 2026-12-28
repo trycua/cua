@@ -17,7 +17,7 @@ use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery},
     command::Call,
     desktop_state::spawn_blocking,
-    os_backend::{DeliveryOutcome, Effect, Refusal, RefusalCode},
+    os::{DeliveryOutcome, Effect, Refusal, RefusalCode},
 };
 use serde_json::{json, Value};
 use std::borrow::Cow;

@@ -2,17 +2,17 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Transport routing is erased once, at the boundary around the entire driver.
+use super::headless::Headless;
 use super::*;
 use crate::{
-    browser::{BrowserEngine, BrowserPlatform, ProcessFingerprint},
-    capture_runtime::CaptureService,
+    browser::{BrowserEngine, BrowserPlatform},
     clipboard::ClipboardBackend,
     command::Call,
     config_tools::Settings,
-    driver::{Backend, Driver, Life, Outcome},
+    driver::{Driver, Life},
     health_report::{HealthCheckProvider, HealthReportTool},
-    observations::Observations,
-    os_backend::{Desktop, Operation},
+    os::Operation,
+    os::Os,
     perception_client::PerceptionClientHandle,
     perception_tools::Perception,
     protocol::ToolResult,
@@ -20,7 +20,6 @@ use crate::{
     restrictions::{self, PermissionMode, Restrictions},
     session,
 };
-use async_trait::async_trait;
 use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use std::{
@@ -37,7 +36,7 @@ type HostHandler = Box<
     dyn Fn(Call, Value, Option<Arc<DispatchClick>>) -> BoxFuture<'static, ToolResult> + Send + Sync,
 >;
 type Release = Box<dyn Fn(&str) + Send + Sync>;
-type Probe<T> = Arc<dyn Fn(&T) -> Result<(), crate::os_backend::Refusal> + Send + Sync>;
+type Probe<T> = Arc<dyn Fn(&T) -> Result<(), crate::os::Refusal> + Send + Sync>;
 
 struct RuntimeCleanup(Box<dyn Fn() + Send + Sync>);
 
@@ -236,7 +235,7 @@ pub(super) trait Factory: Send + Sync {
         mode: PermissionMode,
     ) -> Arc<dyn Bound>;
 }
-impl<B: Backend> Factory for Driver<B> {
+impl<B: Os> Factory for Driver<B> {
     fn services(&self) -> &Services {
         &self.services
     }
@@ -256,40 +255,6 @@ impl<B: Backend> Factory for Driver<B> {
         mode: PermissionMode,
     ) -> Arc<dyn Bound> {
         self.open(life, r, mode)
-    }
-}
-#[derive(Clone, Default)]
-struct Headless {
-    #[cfg(test)]
-    batch_probe: bool,
-}
-#[async_trait]
-impl Backend for Headless {
-    type Rows = ();
-    type Action = std::convert::Infallible;
-    fn bind(&self, _rows: Arc<Observations<()>>, _: Arc<CaptureService>) -> Self {
-        #[cfg(test)]
-        if self.batch_probe {
-            _rows.publish_as(1, 42, 9, ());
-        }
-        self.clone()
-    }
-    #[cfg(test)]
-    fn has_independent_input_lane(&self, _: &str) -> bool {
-        // Batch probes only record arguments. Waiting on native input from
-        // another test would make a paused-clock step depend on wall time.
-        self.batch_probe
-    }
-    fn decode(&self, _: Operation, _: Value, _: Call) -> Result<Self::Action, ToolResult> {
-        Err(ToolResult::error("no desktop backend"))
-    }
-    async fn execute(
-        &self,
-        a: Self::Action,
-        _: Option<Arc<DispatchClick>>,
-        _: Option<ProcessFingerprint>,
-    ) -> Result<Outcome, ToolResult> {
-        match a {}
     }
 }
 pub struct Wire {
@@ -322,7 +287,10 @@ impl Default for Wire {
 impl Wire {
     #[cfg(test)]
     pub(crate) fn for_batch_probes() -> Self {
-        Self::build(Headless { batch_probe: true })
+        Self::build(Headless {
+            batch_probe: true,
+            ..Default::default()
+        })
     }
     #[cfg(test)]
     pub(crate) fn for_browser(
@@ -420,7 +388,7 @@ impl Wire {
         wire.provider = provider;
         wire
     }
-    fn build<B: Backend>(os: B) -> Self {
+    fn build<B: Os>(os: B) -> Self {
         let base = restrictions::configured_restrictions().unwrap_or_else(|_| Restrictions {
             default_decision: restrictions::Decision::Deny,
             ..Default::default()
@@ -440,7 +408,7 @@ impl Wire {
             sweeper: Default::default(),
         }
     }
-    pub fn install_desktop<B: Desktop>(&mut self, os: B, clipboard: Arc<dyn ClipboardBackend>) {
+    pub fn install_desktop<B: Os>(&mut self, os: B, clipboard: Arc<dyn ClipboardBackend>) {
         use Operation::*;
         let mut wire = Self::build(os.clone());
         wire.provider = self.provider.take();

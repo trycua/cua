@@ -11,7 +11,7 @@
 use crate::wayland::agent_seat;
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 pub use cua_driver_core::command::DeliveryMode;
-use cua_driver_core::os_backend::{Refusal, RefusalCode};
+use cua_driver_core::os::{Refusal, RefusalCode};
 use std::borrow::Cow;
 
 /// Why a background delivery can't be performed.

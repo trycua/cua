@@ -11,7 +11,7 @@ use crate::{
         ActionEffect, ActionEscalation, ActionEvidence, ActionExecutionRecord, ActionTransport,
         ActualDelivery, EscalationKind, EvidenceKind, RequestedDelivery,
     },
-    os_backend::{Input, OsBackend},
+    os::{Input, Os},
 };
 use std::{borrow::Cow, collections::BTreeMap, fmt};
 
@@ -76,70 +76,65 @@ pub struct Place {
     pub point: Option<(f64, f64)>,
 }
 
-/// An action in the words of [`Did`].
-pub(crate) trait Describe {
-    fn did(&self) -> Did;
-}
-
-impl Describe for Click {
-    fn did(&self) -> Did {
+impl From<&Click> for Did {
+    fn from(action: &Click) -> Self {
         Did::Click {
-            button: self.button.clone(),
-            count: self.count,
-            modifiers: self.modifiers.clone(),
+            button: action.button.clone(),
+            count: action.count,
+            modifiers: action.modifiers.clone(),
         }
     }
 }
 
-impl Describe for Hover {
-    fn did(&self) -> Did {
+impl From<&Hover> for Did {
+    fn from(_: &Hover) -> Self {
         Did::Hover
     }
 }
 
-impl Describe for Drag {
-    fn did(&self) -> Did {
+impl From<&Drag> for Did {
+    fn from(action: &Drag) -> Self {
         Did::Drag {
-            to: self.end(),
-            button: self.button.clone(),
-            modifiers: self.modifiers.clone(),
+            to: action.path.end(),
+            button: action.button.clone(),
+            modifiers: action.modifiers.clone(),
         }
     }
 }
 
-impl Describe for Scroll {
-    fn did(&self) -> Did {
+impl From<&Scroll> for Did {
+    fn from(action: &Scroll) -> Self {
         Did::Scroll {
-            direction: self.direction.as_str(),
-            by: self.by.as_str(),
-            amount: self.amount,
+            direction: action.direction.as_str(),
+            by: action.by.as_str(),
+            amount: action.amount,
         }
     }
 }
 
-impl Describe for Key {
-    fn did(&self) -> Did {
-        let mut chord = self.modifiers.clone();
-        chord.push(self.key.clone());
+impl From<&Key> for Did {
+    fn from(action: &Key) -> Self {
+        let mut chord = action.modifiers.clone();
+        chord.push(action.key.clone());
         Did::Key(chord.join("+"))
     }
 }
 
-impl Describe for Text {
-    fn did(&self) -> Did {
+impl From<&Text> for Did {
+    fn from(action: &Text) -> Self {
         Did::Text {
-            chars: self.text.chars().count(),
+            chars: action.text.chars().count(),
         }
     }
 }
 
-impl Describe for String {
-    fn did(&self) -> Did {
-        Did::Value(self.clone())
+impl From<&String> for Did {
+    fn from(action: &String) -> Self {
+        Did::Value(action.clone())
     }
 }
 
-impl<B: OsBackend, T> Input<B, T> {
+impl<B: Os, T> Input<B, T> {
     pub(crate) fn place(&self) -> Place {
         Place {
             pid: (!self.desktop && self.pid != 0).then_some(self.pid),

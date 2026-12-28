@@ -11,7 +11,7 @@ use cua_driver_core::{
         CaptureActionError, CaptureActionRequest, CaptureIdParseError, CaptureService,
         CaptureTarget, NativeActionDimensions,
     },
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 use std::sync::Arc;
 

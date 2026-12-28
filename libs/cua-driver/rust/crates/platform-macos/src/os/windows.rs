@@ -4,9 +4,7 @@
 use crate::windows::WindowInfo;
 use cua_driver_core::{
     accessibility::Frame,
-    os_backend::{
-        AppNames, Pid, WindowDetail, WindowId, WindowInventory, WindowRecord, WindowScope,
-    },
+    os::{AppNames, Pid, WindowDetail, WindowId, WindowInventory, WindowRecord, WindowScope},
 };
 
 impl From<&WindowInfo> for WindowRecord {

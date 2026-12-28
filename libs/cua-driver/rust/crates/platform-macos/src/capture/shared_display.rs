@@ -20,7 +20,7 @@ use crate::windows::{
 };
 use cua_driver_core::{
     image_utils::{CapturedImage, RgbaFrame},
-    os_backend::{backing_scale, RawCapture},
+    os::{backing_scale, RawCapture},
 };
 use image::ImageFormat;
 use std::{

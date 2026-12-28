@@ -18,7 +18,7 @@ use cua_driver_core::{
     command::Call,
     desktop_state::{spawn_blocking, Window},
     element_token::ResolvedElement,
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
     screen_lock::LockScope,
 };
 

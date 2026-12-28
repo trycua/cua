@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::os_backend::{
+use cua_driver_core::os::{
     DesktopDetail, Display, Pointer, PointerSource, RawCapture, RawDesktop, Refusal,
 };
 use windows::Win32::Foundation::POINT;

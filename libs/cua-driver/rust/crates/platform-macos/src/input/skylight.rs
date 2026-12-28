@@ -20,7 +20,7 @@ use crate::key_focus_guard::KEY_FOCUS;
 use core_graphics::geometry::CGPoint;
 use cua_driver_core::{
     desktop_state::{desktop, Dispatch, Mode, Window, Worker},
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 use libc::pid_t;
 use std::cell::RefCell;

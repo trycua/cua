@@ -21,7 +21,7 @@ use crate::wayland::{compositor, gate, PointerButton};
 use cua_driver_core::desktop_state::foreground::{hold, CLEANUP_CAP, POLL};
 use cua_driver_core::desktop_state::{DesktopMode, Window, Worker};
 use cua_driver_core::lanes::DesktopLease;
-use cua_driver_core::os_backend::{AfterRelease, DeliveryOutcome, Foreground};
+use cua_driver_core::os::{AfterRelease, DeliveryOutcome};
 use cua_driver_core::screen_lock::{admit, LockScope};
 
 pub mod lock_probe;
@@ -292,8 +292,8 @@ impl Drop for ForegroundGuard {
     }
 }
 
-impl Foreground for ForegroundGuard {
-    fn after(&self) -> AfterRelease {
+impl ForegroundGuard {
+    pub(crate) fn after(&self) -> AfterRelease {
         let report = match &self.held {
             Held::X11(front) => Some(front.report(self.request())),
             _ => None,

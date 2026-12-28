@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::os_backend::PermissionReport;
+use cua_driver_core::os::PermissionReport;
 use serde::Serialize;
 
 /// What the session offers the driver.

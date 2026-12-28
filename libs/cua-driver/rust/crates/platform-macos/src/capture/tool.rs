@@ -12,7 +12,7 @@
 //! sets the variable to `0`.
 
 use super::{CapturedImage, Miss};
-use cua_driver_core::{os_backend::AttemptOutcome, process::wait_or_kill};
+use cua_driver_core::{os::AttemptOutcome, process::wait_or_kill};
 use std::{
     ffi::OsStr,
     fs::{self, DirBuilder, File},

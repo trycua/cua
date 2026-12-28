@@ -7,7 +7,7 @@ use crate::windows::{on_screen_descriptions, OnScreenWindows, WindowDescription}
 use cua_driver_core::{
     action_record::EscalationKind,
     desktop_pointer::{self, WindowUnderPoint},
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 
 /// The topmost ordinary window at a screen point, the driver's own left out. `windows` is front to

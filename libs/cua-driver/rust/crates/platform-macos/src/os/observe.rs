@@ -24,11 +24,11 @@ use crate::{
     },
 };
 use cua_driver_core::{
-    accessibility::{Frame, Node},
+    accessibility::Frame,
     background_input::{BackgroundAction, BackgroundTargetFacts},
-    os_backend::{
-        NativeFacts, NativeTree, RawTree, Refusal, RefusalCode, Renderer, ShotRead, ShotRequest,
-        TreeCount, TreeScope, TreeSource, TreeWalk, Verified, WindowFacts, WindowId, WindowTarget,
+    os::{
+        NativeFacts, RawTree, Refusal, RefusalCode, Renderer, ShotRead, ShotRequest, TreeCount,
+        TreeRows, TreeScope, TreeSource, TreeWalk, WindowFacts, WindowId, WindowTarget,
     },
     walk_defaults::WalkLimits,
 };
@@ -60,8 +60,8 @@ impl Window {
     }
 }
 
-impl Verified for Window {
-    fn target(&self) -> WindowTarget {
+impl Window {
+    pub(super) fn target(&self) -> WindowTarget {
         self.target
     }
 }
@@ -120,23 +120,6 @@ pub(crate) fn verify(target: WindowTarget) -> Result<Window, Refusal> {
     })
 }
 
-struct Rows {
-    pid: i32,
-    nodes: Vec<AXNode>,
-}
-
-impl NativeTree for Rows {
-    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_> {
-        Box::new(self.nodes.iter().map(AXNode::row))
-    }
-
-    fn focused(&self) -> Option<usize> {
-        let focused = focused_element_of_pid(self.pid);
-        let is_it = |node: &AXNode| node.element.is_some() && node.element == focused;
-        self.nodes.iter().position(is_it)
-    }
-}
-
 impl From<AXEnumerationSummary> for TreeCount {
     fn from(seen: AXEnumerationSummary) -> Self {
         Self {
@@ -193,9 +176,11 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AxSnapshot> {
             scope,
             launch_wait: Duration::from_millis(tree.launch_wait_ms),
         },
-        nodes: Box::new(Rows {
-            pid,
-            nodes: tree.nodes,
+        nodes: TreeRows::new(tree.nodes, AXNode::row, move |nodes| {
+            let focused = focused_element_of_pid(pid);
+            nodes
+                .iter()
+                .position(|node| node.element.is_some() && node.element == focused)
         }),
     }
 }

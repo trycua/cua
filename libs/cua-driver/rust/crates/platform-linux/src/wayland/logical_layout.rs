@@ -19,7 +19,7 @@ use wayland_protocols::xdg::xdg_output::zv1::client::{
 use super::connection::{client_state, Client, Global, Globals};
 use super::frame::{DesktopFrame, FrameOutput};
 use crate::routes::Backend;
-use cua_driver_core::os_backend::Monitor;
+use cua_driver_core::os::Monitor;
 
 /// One output's logical rectangle plus its current mode, as announced.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

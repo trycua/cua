@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::element_token::TokenOwner;
-use crate::os_backend::{Refusal, RefusalCode};
+use crate::os::{Refusal, RefusalCode};
 use crate::protocol::ToolResult;
 
 /// Caller-recoverable metadata for an eligible top-level window.

@@ -3,7 +3,7 @@
 
 use crate::events::AxWait;
 use crate::os::frame::parking;
-use cua_driver_core::os_backend::DisplayInfo;
+use cua_driver_core::os::DisplayInfo;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex, MutexGuard};

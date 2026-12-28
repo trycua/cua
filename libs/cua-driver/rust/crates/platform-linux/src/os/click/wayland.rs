@@ -14,7 +14,7 @@ use crate::{
 use anyhow::{Error, Result};
 use cua_driver_core::{
     desktop_state::spawn_blocking,
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 
 /// The centre of an element in its window, and on the output unless the nested

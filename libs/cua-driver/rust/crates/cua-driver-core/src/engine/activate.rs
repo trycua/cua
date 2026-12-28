@@ -12,11 +12,11 @@
 
 use crate::{
     desktop_state::{desktop, DesktopSnapshot, Window},
-    os_backend::{ActivateWindow, OsBackend, Refusal, WindowTarget},
+    os::{ActivateWindow, Os, Refusal, WindowTarget},
 };
 use std::time::{Duration, Instant};
 
-pub(crate) async fn bring_to_front<B: OsBackend>(
+pub(crate) async fn bring_to_front<B: Os>(
     os: &B,
     target: ActivateWindow,
 ) -> Result<Activation, Refusal> {

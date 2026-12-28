@@ -62,10 +62,10 @@ pub(crate) mod native {
     }
 
     pub(crate) fn resolver(
-        op: cua_driver_core::os_backend::Operation,
+        op: cua_driver_core::os::Operation,
         token: TokenPidResolver,
     ) -> Option<TargetResolver> {
-        use cua_driver_core::os_backend::Operation::*;
+        use cua_driver_core::os::Operation::*;
         matches!(
             op,
             Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll

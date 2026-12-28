@@ -342,9 +342,7 @@ pub fn run_permissions_host_request_if_requested() -> Option<i32> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     let args = std::env::args().skip(1).collect::<Vec<_>>();
-    if args.first().map(String::as_str)
-        != Some(cua_driver_core::os_backend::PERMISSIONS_HOST_REQUEST_ARG)
-    {
+    if args.first().map(String::as_str) != Some(cua_driver_core::os::PERMISSIONS_HOST_REQUEST_ARG) {
         return None;
     }
     if !crate::bundle::is_executable_inside_cuadriver_app() {
@@ -463,7 +461,7 @@ fn launchservices_permission_host(
         "-g".to_owned(),
         app_path.to_owned(),
         "--args".to_owned(),
-        cua_driver_core::os_backend::PERMISSIONS_HOST_REQUEST_ARG.to_owned(),
+        cua_driver_core::os::PERMISSIONS_HOST_REQUEST_ARG.to_owned(),
         "--result-file".to_owned(),
         result_file.to_string_lossy().into_owned(),
     ];

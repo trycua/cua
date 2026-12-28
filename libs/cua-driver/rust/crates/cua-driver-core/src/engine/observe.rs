@@ -14,36 +14,20 @@ use crate::{
     desktop_state::spawn_blocking,
     driver::Outcome,
     image_utils::ScreenshotEncoding,
-    os_backend::{DesktopDetail, OsBackend, RawDesktop, Refusal, RefusalCode},
+    os::{DesktopDetail, Os, RawDesktop, Refusal, RefusalCode},
     protocol::{Content, ToolResult},
-    tool_args::desktop_state_input,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cua_driver_contract::{AgentOverlayCapture, DesktopMetadata, Platform};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// `~/` is the home directory in the environments that name one.
-fn output_path(path: String) -> String {
+pub(crate) fn output_path(path: String) -> String {
     let relative = path.strip_prefix("~/");
     match relative.zip(std::env::var("HOME").ok()) {
         Some((relative, home)) => format!("{home}/{relative}"),
         None => path,
     }
-}
-
-/// Read `screenshot_format` and `screenshot_quality`.
-fn screenshot_encoding(tool: &str, args: &Value) -> Result<ScreenshotEncoding, ToolResult> {
-    ScreenshotEncoding::from_args(
-        "screenshot_format",
-        args.get("screenshot_format"),
-        "screenshot_quality",
-        args.get("screenshot_quality"),
-    )
-    .map_err(|detail| {
-        ToolResult::error(format!("{tool}: {detail}")).with_structured(json!({
-            "code": "invalid_arguments", "tool": tool, "detail": detail,
-        }))
-    })
 }
 
 /// An image part with the MIME type of its encoding.
@@ -57,7 +41,7 @@ fn image_content(bytes: &[u8], encoding: ScreenshotEncoding) -> Content {
 
 /// Register the PNG a caller receives, so that an action can name it. `None`
 /// where nothing keeps captures.
-fn register<B: OsBackend>(
+fn register<B: Os>(
     os: &B,
     session: Option<&str>,
     target: CaptureTarget,
@@ -127,7 +111,7 @@ impl DesktopImage {
 
 /// Capture the desktop and encode it once, scaled to the call's own limit, or
 /// else to the one the session is set to.
-fn capture_desktop<B: OsBackend>(
+fn capture_desktop<B: Os>(
     os: &B,
     session: Option<&str>,
     cap: Option<u32>,
@@ -149,27 +133,12 @@ pub struct DesktopObservation {
 }
 
 pub struct DesktopRead {
-    call: Call,
-    display_only: bool,
-    encoding: Result<ScreenshotEncoding, ToolResult>,
-    input: cua_driver_contract::GetDesktopStateInput,
+    pub(crate) call: Call,
+    pub(crate) display_only: bool,
+    pub(crate) encoding: Result<ScreenshotEncoding, ToolResult>,
+    pub(crate) input: cua_driver_contract::GetDesktopStateInput,
 }
-impl DesktopRead {
-    pub(crate) fn parse(args: Value, call: Call) -> Result<Self, ToolResult> {
-        let display_only = args["display_only"] == true;
-        let encoding = screenshot_encoding("get_desktop_state", &args);
-        Ok(Self {
-            display_only,
-            encoding,
-            input: desktop_state_input(args)?,
-            call,
-        })
-    }
-}
-pub(crate) async fn desktop<B: OsBackend>(
-    os: &B,
-    read: DesktopRead,
-) -> Result<Outcome, ToolResult> {
+pub(crate) async fn desktop<B: Os>(os: &B, read: DesktopRead) -> Result<Outcome, ToolResult> {
     let DesktopRead {
         input,
         encoding,
@@ -258,7 +227,9 @@ fn desktop_response(
 mod tests {
     use super::*;
     use crate::image_utils::CapturedImage;
-    use crate::os_backend::{Distorted, RawCapture};
+    use crate::os::{Distorted, RawCapture};
+    use crate::wire::decode::screenshot_encoding;
+    use serde_json::json;
 
     fn desktop_image(encoding: ScreenshotEncoding) -> DesktopImage {
         let pixels = crate::image_utils::RgbaFrame {

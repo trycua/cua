@@ -8,7 +8,7 @@ pub(crate) use crate::hybrid_chromium::Event;
 use crate::hybrid_chromium::HybridEventDecision;
 use cua_driver_core::{
     background_input::Aimed,
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 use windows::Win32::{
     Foundation::HWND,

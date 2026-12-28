@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::{capture::DisplayCoverage, routes::Backend};
-use cua_driver_core::os_backend::{
+use cua_driver_core::os::{
     DesktopDetail, Display, Distorted, Monitors, RawCapture, RawDesktop, Refusal,
 };
 use cursor_overlay::capture_exclusion::{

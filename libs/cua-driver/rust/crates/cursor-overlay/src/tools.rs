@@ -10,7 +10,7 @@ use crate::{CursorRegistry, OverlayCommand, OVERLAY};
 use cua_driver_contract::{Platform, SetAgentCursorInput};
 use cua_driver_core::{
     agent_cursor::{overlay_suppressed, set_explicit_cursor, OverlayUnavailableReason},
-    os_backend::{CursorAnswer, CursorCommand, Refusal},
+    os::{CursorAnswer, CursorCommand, Refusal},
     session,
     wire::Wire,
 };

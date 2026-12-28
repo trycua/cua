@@ -55,7 +55,7 @@ pub const CAPTURE_FAILED: &str = "capture_failed";
 pub const TARGET_UNAVAILABLE: &str = "target_unavailable";
 
 /// What a platform shows the recorder about a turn's target. Each session's
-/// [`OsBackend`](crate::os_backend::OsBackend) resolves its own tokens and
+/// [`Os`](crate::os::Os) resolves its own tokens and
 /// captures. The recorder calls it only from a blocking context.
 pub trait EvidenceSource: Send + Sync {
     /// Photograph the window, the pid's main window, or the whole display when
@@ -890,8 +890,8 @@ impl RecordingSession {
             Ok(Outcome::Frame(message, record)) => {
                 self.finish_turn_with_outcome(turn, message, Some(record), false)
             }
-            Ok(Outcome::Extra(_, crate::os_backend::ExtraAnswer::ParallelDrag(route))) => {
-                let record = crate::os_backend::DeliveryOutcome::sent(
+            Ok(Outcome::Extra(_, crate::os::ExtraAnswer::ParallelDrag(route))) => {
+                let record = crate::os::DeliveryOutcome::sent(
                     *route,
                     crate::action_record::ActualDelivery::Unknown,
                 )
@@ -951,7 +951,7 @@ impl RecordingSession {
         );
     }
 
-    pub(crate) fn begin_turn_if_armed<B: crate::driver::Backend>(
+    pub(crate) fn begin_turn_if_armed<B: crate::os::Os>(
         &self,
         session: &crate::driver::Session<B>,
         cmd: &crate::driver::Command<B>,
@@ -976,7 +976,8 @@ impl RecordingSession {
         };
         crate::blocking::run_blocking_section(|| {
             let mut options = TurnOptions {
-                source: session.os.evidence_source(),
+                source: (!session.driver.services.operations.is_empty())
+                    .then(|| Arc::new(session.os.clone()) as Arc<dyn EvidenceSource>),
                 private: name == "browser_cdp" || cmd.existing_profile(),
                 ..Default::default()
             };
@@ -985,8 +986,10 @@ impl RecordingSession {
                     .snapshots
                     .captures
                     .predict_for_session(&args, caller.session);
-                if let crate::driver::Body::Native(action) = &cmd.body {
-                    options.native_point = session.os.recording_point(action);
+                if let crate::driver::Body::Native(crate::engine::NativeCommand::Click(input)) =
+                    &cmd.body
+                {
+                    options.native_point = input.recording_point(&session.os);
                 }
             }
             self.begin_turn_with_capture(name, &args, now_ms(), caller, options)

@@ -8,7 +8,7 @@ use crate::{
     capture,
     windows::{self, describe_window_coalesced, WindowBounds, WindowDescription},
 };
-use cua_driver_core::os_backend::{backing_scale, PixelPoint, Refusal, RefusalCode};
+use cua_driver_core::os::{backing_scale, PixelPoint, Refusal, RefusalCode};
 use std::time::Instant;
 
 /// A window's screen origin plus the physical-pixels-per-logical-point scale

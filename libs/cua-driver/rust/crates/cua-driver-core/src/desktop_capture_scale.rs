@@ -6,7 +6,7 @@ use crate::{
     command::{Call, Pixels},
     element_token::SESSION_SCOPED_SNAPSHOTS,
     observations::ObservationRefusal,
-    os_backend::Refusal,
+    os::Refusal,
 };
 use serde_json::{json, Value};
 fn positive_f64(value: Option<&Value>) -> Option<f64> {

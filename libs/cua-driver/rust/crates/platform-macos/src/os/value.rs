@@ -36,15 +36,15 @@ use crate::{
     key_focus_guard::KEY_FOCUS,
     windows::OnScreenWindows,
 };
-use async_trait::async_trait;
 use cua_driver_contract::ActionCommit;
+use cua_driver_core::os::{act, Sent};
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
     background_input::BackgroundAction,
     desktop_state::{spawn_blocking, DesktopMode, Undone},
-    os_backend::{
-        notes, Aimed, Committed, DeliveryOutcome, Held, Input, Perform, Refusal, RefusalCode,
-        SignalToken, Values, Written,
+    os::{
+        notes, Aimed, Committed, DeliveryOutcome, Held, Input, Refusal, RefusalCode, Signal,
+        Written,
     },
 };
 use std::{
@@ -66,15 +66,73 @@ enum Route {
     Write(WritePlan),
 }
 
-#[async_trait]
-impl Perform<String> for Native {
-    type Aim = ValueAim;
+type Act = Aimed<Native, String, ValueAim>;
 
-    async fn on_screen(&self, _input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_value(&self, input: Input<Self, String>) -> Sent {
+        if input.desktop {
+            return self.value_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::value_aim, Self::value_show).await?;
+        let written = self.control_set_value(&mut act).await?;
+        let sent = match written {
+            Written::Done(sent) => sent,
+            Written::Accepted(sent) => {
+                let os = self.clone();
+                let read = cua_driver_core::desktop_state::spawn_blocking(move || {
+                    act::confirm_write(
+                        sent,
+                        &act.input.action,
+                        || os.control_read_value(&act),
+                        os.watch_value(&act),
+                    )
+                });
+                read.await.map_err(Refusal::task)?
+            }
+            Written::NeedsTyping => {
+                if let Some(front) = act.front(self, Self::value_front) {
+                    return act::held(self, front, move |os, guard| {
+                        os.retype(&Held::Front(guard), &act)
+                    })
+                    .await;
+                }
+                let os = self.clone();
+                return self
+                    .hold_keys(act, move |keys, act| os.retype(&Held::Behind(keys), act))
+                    .await;
+            }
+        };
+        Ok(sent)
+    }
+    fn retype(
+        &self,
+        held: &Held<'_, super::foreground::Guard, Option<WindowKeyScope>>,
+        act: &Act,
+    ) -> Sent {
+        self.control_focus(held, act)?;
+        let mode = match held {
+            Held::Front(_) => ActualDelivery::Foreground,
+            Held::Behind(_) => ActualDelivery::Background,
+        };
+        act::Edit {
+            read: &|| self.control_read_value(act),
+            watch: &|| self.watch_value(act),
+            ready: &|| self.keys_reach(act),
+            select: &|| self.select_value(held, act),
+            send: &|text| self.send_text_chunk(held, act, text),
+            delete: &|| self.delete_selection(held, act),
+            commit: &|| self.commit_value(held, act),
+        }
+        .retype(&act.input.action, self.typed_by(held), mode, || {
+            self.without_keys(act)
+        })
+    }
+
+    async fn value_screen(&self, _input: Input<Self, String>) -> Result<DeliveryOutcome, Refusal> {
         Err(needs_element())
     }
 
-    async fn aim(&self, input: &Input<Self, String>) -> Result<ValueAim, Refusal> {
+    async fn value_aim(&self, input: &Input<Self, String>) -> Result<ValueAim, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (index, window, element) = self.target(input)?;
         let (Some(index), Some(window), Some(element)) = (index, window, element) else {
@@ -123,7 +181,7 @@ impl Perform<String> for Native {
         spawn_blocking(read).await.map_err(Refusal::task)
     }
 
-    async fn show(&self, Aimed { input, aim }: &Aimed<Self, String>) {
+    async fn value_show(&self, Aimed { input, aim }: &Act) {
         let Field {
             window, element, ..
         } = &aim.field;
@@ -131,7 +189,7 @@ impl Perform<String> for Native {
     }
 
     /// A value never needs the front.
-    fn front(&self, _act: &Aimed<Self, String>) -> Option<Self::Front> {
+    fn value_front(&self, _act: &Act) -> Option<super::foreground::Front> {
         None
     }
 }
@@ -140,12 +198,8 @@ fn needs_element() -> Refusal {
     bad_argument("set_value needs an element of a window")
 }
 
-#[async_trait]
-impl Values for Native {
-    async fn control_set_value(
-        &self,
-        Aimed { input, aim }: &mut Aimed<Self, String>,
-    ) -> Result<Written, Refusal> {
+impl Native {
+    async fn control_set_value(&self, Aimed { input, aim }: &mut Act) -> Result<Written, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (field, value) = (aim.field.clone(), input.action.clone());
         let pid = field.pid;
@@ -192,15 +246,10 @@ impl Values for Native {
     }
 
     /// The exact window as its app's key window.
-    type KeyHold = Option<WindowKeyScope>;
 
-    async fn hold_keys<J>(
-        &self,
-        act: Aimed<Self, String>,
-        job: J,
-    ) -> Result<DeliveryOutcome, Refusal>
+    async fn hold_keys<J>(&self, act: Act, job: J) -> Result<DeliveryOutcome, Refusal>
     where
-        J: FnOnce(&Self::KeyHold, &Aimed<Self, String>) -> Result<DeliveryOutcome, Refusal>
+        J: FnOnce(&Option<WindowKeyScope>, &Act) -> Result<DeliveryOutcome, Refusal>
             + Send
             + 'static,
     {
@@ -212,14 +261,17 @@ impl Values for Native {
         .await
     }
 
-    fn typed_by(&self, _held: &Held<'_, Self>) -> ActionTransport {
+    fn typed_by(
+        &self,
+        _held: &Held<'_, super::foreground::Guard, Option<WindowKeyScope>>,
+    ) -> ActionTransport {
         ActionTransport::MacosCgEventPid
     }
 
     fn control_focus(
         &self,
-        _held: &Held<'_, Self>,
-        act: &Aimed<Self, String>,
+        _held: &Held<'_, super::foreground::Guard, Option<WindowKeyScope>>,
+        act: &Act,
     ) -> Result<(), Refusal> {
         if act.aim.field.take_keyboard_focus() {
             Ok(())
@@ -228,18 +280,19 @@ impl Values for Native {
         }
     }
 
-    fn control_read_value(&self, act: &Aimed<Self, String>) -> Option<String> {
+    fn control_read_value(&self, act: &Act) -> Option<String> {
         act.aim.field.read()
     }
 
-    fn watch_value(&self, act: &Aimed<Self, String>) -> impl SignalToken {
-        AxNotices::arm(act.aim.field.pid, &[AxSignal::ValueChanged])
+    fn watch_value(&self, act: &Act) -> Signal {
+        let mut signal = AxNotices::arm(act.aim.field.pid, &[AxSignal::ValueChanged]);
+        Box::new(move |limit| signal.wait(limit))
     }
 
     fn select_value(
         &self,
-        _held: &Held<'_, Self>,
-        act: &Aimed<Self, String>,
+        _held: &Held<'_, super::foreground::Guard, Option<WindowKeyScope>>,
+        act: &Act,
     ) -> Result<(), Refusal> {
         let field = &act.aim.field;
         let Some(old) = field.read() else {
@@ -263,14 +316,14 @@ impl Values for Native {
         }
     }
 
-    fn keys_reach(&self, act: &Aimed<Self, String>) -> bool {
+    fn keys_reach(&self, act: &Act) -> bool {
         act.aim.field.keys_reach()
     }
 
     fn send_text_chunk(
         &self,
-        _held: &Held<'_, Self>,
-        act: &Aimed<Self, String>,
+        _held: &Held<'_, super::foreground::Guard, Option<WindowKeyScope>>,
+        act: &Act,
         text: &str,
     ) -> Result<(), Refusal> {
         let &Field { pid, window, .. } = &act.aim.field;
@@ -281,8 +334,8 @@ impl Values for Native {
 
     fn delete_selection(
         &self,
-        _held: &Held<'_, Self>,
-        act: &Aimed<Self, String>,
+        _held: &Held<'_, super::foreground::Guard, Option<WindowKeyScope>>,
+        act: &Act,
     ) -> Result<(), Refusal> {
         Ok(keyboard::press_key(act.aim.field.pid, "delete", &[])?)
     }
@@ -291,8 +344,8 @@ impl Values for Native {
     /// another control, so the key goes only to this field.
     fn commit_value(
         &self,
-        _held: &Held<'_, Self>,
-        Aimed { input, aim }: &Aimed<Self, String>,
+        _held: &Held<'_, super::foreground::Guard, Option<WindowKeyScope>>,
+        Aimed { input, aim }: &Act,
     ) -> Result<Committed, Refusal> {
         let field = &aim.field;
         Ok(field.end_edit("tab", field.keys_reach(), &input.action, false, true))
@@ -300,7 +353,7 @@ impl Values for Native {
 
     /// A field hosted out of the app's process (a save panel's name field)
     /// never sees keys posted to the app.
-    fn without_keys(&self, act: &Aimed<Self, String>) -> Option<Result<DeliveryOutcome, Refusal>> {
+    fn without_keys(&self, act: &Act) -> Option<Result<DeliveryOutcome, Refusal>> {
         let why = "typed keys did not reach the field, so its value was written without them";
         let plan = WritePlan::Alone(ActionCommit::Unproven, why);
         Some(act.aim.field.write(&act.input.action, plan))
@@ -936,7 +989,7 @@ mod tests {
             let refused = refused.unwrap_err();
             assert!(refused.is(code), "{cause}: {refused}");
             let effect = refused.fault().unwrap().effect;
-            let expected = cua_driver_core::os_backend::Effect::Uncertain;
+            let expected = cua_driver_core::os::Effect::Uncertain;
             assert_eq!(effect == expected, uncertain, "{cause}");
         }
     }

@@ -6,15 +6,19 @@
 
 use super::{backend::Native, observe};
 use crate::focus::{Front, Fronted, Purpose};
-use async_trait::async_trait;
+use cua_driver_core::os::{act, Sent};
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EvidenceKind},
-    os_backend::{Attempt, DeliveryOutcome, Menu, Menus, Refusal, RefusalCode},
+    os::{Attempt, DeliveryOutcome, Menu, Refusal, RefusalCode},
 };
 use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindow};
 
-#[async_trait]
-impl Menus for Native {
+impl Native {
+    pub(super) async fn send_menu(&self, menu: Menu) -> Sent {
+        let attempt = self.control_menu(&menu).await?;
+        act::menu(self, menu, attempt, Self::menu_front, Self::fg_menu).await
+    }
+
     async fn control_menu(&self, _menu: &Menu) -> Result<Attempt, Refusal> {
         Ok(Attempt::Fallback)
     }

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use cua_driver_core::desktop_state::desktop;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
-    os_backend::{notes, DeliveryOutcome, Refusal, RefusalCode},
+    os::{notes, DeliveryOutcome, Refusal, RefusalCode},
 };
 
 use super::{

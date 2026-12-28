@@ -11,13 +11,13 @@ use crate::{
     uia::text::{self, ValueRefused, ValueSet},
     win32::{combo, edit},
 };
-use async_trait::async_trait;
 use cua_driver_contract::ActionCommit;
+use cua_driver_core::os::{act, Sent};
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EvidenceKind},
-    os_backend::{
-        notes, Aimed, Committed, DeliveryOutcome, FeedSignal, Held, Input, Perform, Refusal,
-        RefusalCode, SignalToken, Values, Written,
+    os::{
+        notes, Aimed, Committed, DeliveryOutcome, FeedSignal, Held, Input, Refusal, RefusalCode,
+        Signal, Written,
     },
     pacing,
     typed_text::normalize_newlines,
@@ -36,11 +36,70 @@ pub(crate) struct Aim {
     direct_write: bool,
 }
 
-#[async_trait]
-impl Perform<String> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, String, Aim>;
 
-    async fn aim(&self, input: &Input<Self, String>) -> Result<Aim, Refusal> {
+impl Native {
+    pub(super) async fn send_value(&self, input: Input<Self, String>) -> Sent {
+        let mut act = Aimed::prepare(self, input, Self::value_aim, Self::value_show).await?;
+        let written = self.control_set_value(&mut act).await?;
+        let sent = match written {
+            Written::Done(sent) => sent,
+            Written::Accepted(sent) => {
+                let os = self.clone();
+                let read = cua_driver_core::desktop_state::spawn_blocking(move || {
+                    let check = act::confirm_write(
+                        sent,
+                        &act.input.action,
+                        || os.control_read_value(&act),
+                        os.watch_value(&act),
+                    );
+                    (act, check)
+                });
+                let (returned, sent) = read.await.map_err(Refusal::task)?;
+                act = returned;
+                sent
+            }
+            Written::NeedsTyping => {
+                if let Some(front) = act.front(self, Self::value_front) {
+                    return act::held(self, front, move |os, guard| {
+                        os.retype(&Held::Front(guard), &act)
+                    })
+                    .await;
+                }
+                let os = self.clone();
+                return self
+                    .hold_keys(act, move |keys, act| os.retype(&Held::Behind(keys), act))
+                    .await;
+            }
+        };
+        let front = self
+            .focus_written(&act)
+            .then(|| act.front(self, Self::value_front))
+            .flatten();
+        Ok(act::focus_after_write(self, front, sent, move |os, guard| {
+            os.control_focus(&Held::Front(guard), &act)
+        })
+        .await)
+    }
+    fn retype(&self, held: &Held<'_, Fronted, Infallible>, act: &Act) -> Sent {
+        self.control_focus(held, act)?;
+        let mode = match held {
+            Held::Front(_) => ActualDelivery::Foreground,
+            Held::Behind(_) => ActualDelivery::Background,
+        };
+        act::Edit {
+            read: &|| self.control_read_value(act),
+            watch: &|| self.watch_value(act),
+            ready: &|| self.keys_reach(act),
+            select: &|| self.select_value(held, act),
+            send: &|text| self.send_text_chunk(held, act, text),
+            delete: &|| self.delete_selection(held, act),
+            commit: &|| self.commit_value(held, act),
+        }
+        .retype(&act.input.action, self.typed_by(held), mode, || None)
+    }
+
+    async fn value_aim(&self, input: &Input<Self, String>) -> Result<Aim, Refusal> {
         let target = Target::of(input).await?;
         let uia = target.element().is_some_and(|element| element.is_uia());
         if uia
@@ -61,13 +120,13 @@ impl Perform<String> for Native {
     }
 
     /// The viewer can see *where* the agent is acting, as for a click.
-    async fn show(&self, act: &Aimed<Self, String>) {
+    async fn value_show(&self, act: &Act) {
         let target = &act.aim.target;
         self.pin(&act.input.call, target.hwnd);
         self.glide(&act.input.call, center(target));
     }
 
-    fn front(&self, act: &Aimed<Self, String>) -> Option<Front> {
+    fn value_front(&self, act: &Act) -> Option<Front> {
         act.aim.target.front(Purpose::Keys)
     }
 }
@@ -80,9 +139,8 @@ fn no_route(target: &Target, why: impl Into<std::borrow::Cow<'static, str>>) -> 
     target.refusal(RefusalCode::SetValueUnavailable, why)
 }
 
-#[async_trait]
-impl Values for Native {
-    async fn control_set_value(&self, act: &mut Aimed<Self, String>) -> Result<Written, Refusal> {
+impl Native {
+    async fn control_set_value(&self, act: &mut Act) -> Result<Written, Refusal> {
         let (target, mode) = (act.aim.target.clone(), act.input.call.delivery);
         // A WPF/XAML automation peer calls UIElement.Focus() →
         // SetForegroundWindow during ValuePattern.SetValue. WS_EX_NOACTIVATE on
@@ -105,16 +163,9 @@ impl Values for Native {
 
     /// Windows has no way to type into one field of a window behind another:
     /// only a call that may take the front types a value.
-    type KeyHold = Infallible;
-    async fn hold_keys<J>(
-        &self,
-        act: Aimed<Self, String>,
-        _job: J,
-    ) -> Result<DeliveryOutcome, Refusal>
+    async fn hold_keys<J>(&self, act: Act, _job: J) -> Result<DeliveryOutcome, Refusal>
     where
-        J: FnOnce(&Infallible, &Aimed<Self, String>) -> Result<DeliveryOutcome, Refusal>
-            + Send
-            + 'static,
+        J: FnOnce(&Infallible, &Act) -> Result<DeliveryOutcome, Refusal> + Send + 'static,
     {
         Err(no_route(
             &act.aim.target,
@@ -122,18 +173,18 @@ impl Values for Native {
         ))
     }
 
-    fn typed_by(&self, _held: &Held<'_, Self>) -> ActionTransport {
+    fn typed_by(&self, _held: &Held<'_, Fronted, Infallible>) -> ActionTransport {
         ActionTransport::WindowsSendInput
     }
 
-    fn focus_written(&self, act: &Aimed<Self, String>) -> bool {
+    fn focus_written(&self, act: &Act) -> bool {
         act.aim.direct_write
     }
 
     fn control_focus(
         &self,
-        held: &Held<'_, Self>,
-        act: &Aimed<Self, String>,
+        held: &Held<'_, Fronted, Infallible>,
+        act: &Act,
     ) -> Result<(), Refusal> {
         let front = front(held);
         if act.aim.direct_write {
@@ -143,7 +194,7 @@ impl Values for Native {
         }
     }
 
-    fn control_read_value(&self, act: &Aimed<Self, String>) -> Option<String> {
+    fn control_read_value(&self, act: &Act) -> Option<String> {
         let shown = text::read_element_value(act.aim.target.element()?)?;
         // Controls store a line break as CR, LF or both.
         Some(if act.input.action.contains('\r') {
@@ -154,28 +205,29 @@ impl Values for Native {
     }
 
     /// The desktop feed does not report a value, so it is read each tick too.
-    fn watch_value(&self, _act: &Aimed<Self, String>) -> impl SignalToken {
+    fn watch_value(&self, _act: &Act) -> Signal {
         let tick = Duration::from_millis(20);
-        FeedSignal::arm(tick, tick)
+        let mut signal = FeedSignal::arm(tick, tick);
+        Box::new(move |limit| signal.wait(limit))
     }
 
     fn select_value(
         &self,
-        held: &Held<'_, Self>,
-        _act: &Aimed<Self, String>,
+        held: &Held<'_, Fronted, Infallible>,
+        _act: &Act,
     ) -> Result<(), Refusal> {
         keyboard::send_key(front(held), "a", &["ctrl".to_owned()], || Ok(()))
     }
 
-    fn keys_reach(&self, act: &Aimed<Self, String>) -> bool {
+    fn keys_reach(&self, act: &Act) -> bool {
         let element = act.aim.target.element();
         element.and_then(|element| element.element_has_keyboard_focus()) == Some(true)
     }
 
     fn send_text_chunk(
         &self,
-        held: &Held<'_, Self>,
-        _act: &Aimed<Self, String>,
+        held: &Held<'_, Fronted, Infallible>,
+        _act: &Act,
         text: &str,
     ) -> Result<(), Refusal> {
         keyboard::send_text(front(held), text, pacing::DEFAULT_DELAY_MS, || Ok(()))
@@ -183,8 +235,8 @@ impl Values for Native {
 
     fn delete_selection(
         &self,
-        held: &Held<'_, Self>,
-        _act: &Aimed<Self, String>,
+        held: &Held<'_, Fronted, Infallible>,
+        _act: &Act,
     ) -> Result<(), Refusal> {
         keyboard::send_key(front(held), "delete", &[], || Ok(()))
     }
@@ -192,8 +244,8 @@ impl Values for Native {
     /// Enter or Tab could submit a form or move on, so the edit stays open.
     fn commit_value(
         &self,
-        _held: &Held<'_, Self>,
-        _act: &Aimed<Self, String>,
+        _held: &Held<'_, Fronted, Infallible>,
+        _act: &Act,
     ) -> Result<Committed, Refusal> {
         Ok(Committed {
             state: Some(ActionCommit::Unproven),
@@ -202,7 +254,7 @@ impl Values for Native {
     }
 }
 
-fn front<'a>(held: &Held<'a, Native>) -> &'a Fronted {
+fn front<'a>(held: &Held<'a, Fronted, Infallible>) -> &'a Fronted {
     match held {
         Held::Front(front) => front,
         Held::Behind(never) => match **never {},

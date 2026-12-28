@@ -13,12 +13,12 @@ use crate::input::{
     delivery::{self, Event},
     inject, mouse,
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
     desktop_state::spawn_blocking,
     drag_path::DragPath,
-    os_backend::{Aimed, DeliveryOutcome, Drag, Drags, Input, Perform, Refusal},
+    os::{Aimed, DeliveryOutcome, Drag, Input, Refusal},
 };
 use std::future::Future;
 
@@ -30,11 +30,27 @@ pub(crate) struct Aim {
     posted: bool,
 }
 
-#[async_trait]
-impl Perform<Drag> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Drag, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_drag(&self, input: Input<Self, Drag>) -> Sent {
+        if input.desktop {
+            return self.drag_screen(input).await;
+        }
+        let act = Aimed::prepare(self, input, Self::drag_aim, Self::drag_show).await?;
+        let waypoints = self.drag_waypoints(&act);
+        act.stroke(
+            self,
+            waypoints,
+            Self::drag_front,
+            Self::bg_drag,
+            Self::fg_drag,
+            Self::follow,
+        )
+        .await
+    }
+
+    async fn drag_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
         let waypoints: Vec<(i32, i32)> = input
             .waypoints(1.0)
             .into_iter()
@@ -47,7 +63,7 @@ impl Perform<Drag> for Native {
                 .iter()
                 .map(|&(x, y)| (f64::from(x), f64::from(y)))
                 .collect(),
-            input.action.steps,
+            input.action.path.step_count(),
         );
         let follow = self.trail(&input, &path);
         let drag = input.action;
@@ -56,7 +72,7 @@ impl Perform<Drag> for Native {
         Ok(on_desktop())
     }
 
-    async fn aim(&self, input: &Input<Self, Drag>) -> Result<Aim, Refusal> {
+    async fn drag_aim(&self, input: &Input<Self, Drag>) -> Result<Aim, Refusal> {
         let background = input.call.delivery.is_background();
         if background && !input.action.modifiers.is_empty() {
             return Err(Refusal::background(
@@ -104,21 +120,20 @@ impl Perform<Drag> for Native {
         Ok(aim)
     }
 
-    async fn show(&self, act: &Aimed<Self, Drag>) {
+    async fn drag_show(&self, act: &Act) {
         self.pin(&act.input.call, act.aim.target.hwnd);
         if act.input.call.delivery.is_background() {
             self.glide(&act.input.call, act.aim.waypoints[0]);
         }
     }
 
-    fn front(&self, act: &Aimed<Self, Drag>) -> Option<Front> {
+    fn drag_front(&self, act: &Act) -> Option<Front> {
         act.aim.target.front(Purpose::Pointer)
     }
 }
 
-#[async_trait]
-impl Drags for Native {
-    fn drag_waypoints(&self, act: &Aimed<Self, Drag>) -> Vec<(f64, f64)> {
+impl Native {
+    fn drag_waypoints(&self, act: &Act) -> Vec<(f64, f64)> {
         act.aim
             .waypoints
             .iter()
@@ -126,19 +141,11 @@ impl Drags for Native {
             .collect()
     }
 
-    fn follow(
-        &self,
-        act: &Aimed<Self, Drag>,
-        path: DragPath,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    fn follow(&self, act: &Act, path: DragPath) -> impl Future<Output = ()> + Send + 'static {
         self.trail(&act.input, &path)
     }
 
-    async fn bg_drag(
-        &self,
-        act: Aimed<Self, Drag>,
-        path: &DragPath,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_drag(&self, act: Act, path: &DragPath) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
         aim.target.refuse_blocked()?;
         self.pulse(&input.call, aim.waypoints[0]);
@@ -169,7 +176,7 @@ impl Drags for Native {
     fn fg_drag(
         &self,
         front: &Fronted,
-        act: &Aimed<Self, Drag>,
+        act: &Act,
         path: &DragPath,
     ) -> Result<DeliveryOutcome, Refusal> {
         mouse::drag(front, path, &act.input.action)?;
@@ -195,7 +202,7 @@ impl Native {
 
 #[cfg(test)]
 mod drag_modifier_tests {
-    use cua_driver_core::os_backend::Operation;
+    use cua_driver_core::os::Operation;
     use serde_json::json;
 
     // A background drag posts mouse messages or injects pen input, neither of

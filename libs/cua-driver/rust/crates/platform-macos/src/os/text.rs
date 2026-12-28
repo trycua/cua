@@ -38,14 +38,14 @@ use crate::{
     key_focus_guard::KEY_FOCUS,
     windows::OnScreenWindows,
 };
-use async_trait::async_trait;
 use cua_driver_contract::ActionCommit;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, EscalationKind, EvidenceKind},
     background_input::BackgroundAction,
-    os_backend::{
-        notes, Aimed, Attempt, DeliveryOutcome, ElementName, FocusClick, Input, Perform, Refusal,
-        RefusalCode, Text, Types,
+    os::{
+        notes, Aimed, Attempt, DeliveryOutcome, ElementName, FocusClick, Input, Refusal,
+        RefusalCode, Text,
     },
     typed_text::{
         appends_prefix, await_typed_delivery, ax_insert_progress, reported_delivery, retype_from,
@@ -76,11 +76,25 @@ pub(crate) struct TextAim {
     scope: Option<WindowKeyScope>,
 }
 
-#[async_trait]
-impl Perform<Text> for Native {
-    type Aim = TextAim;
+type Act = Aimed<Native, Text, TextAim>;
 
-    async fn on_screen(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_text(&self, input: Input<Self, Text>) -> Sent {
+        if input.desktop {
+            return self.text_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::text_aim, Self::text_show).await?;
+        if act.input.point.is_some() && !self.text_focus_at(&mut act).await? {
+            act.focus(self).await?;
+        }
+        if let Attempt::Done(sent) = self.control_insert_text(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::text_front, Self::bg_text, Self::fg_text)
+            .await
+    }
+
+    async fn text_screen(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let Text { text, delay_ms, .. } = input.action;
         let delay_ms = delay_ms.unwrap_or(DEFAULT_DELAY_MS).min(200);
@@ -95,7 +109,7 @@ impl Perform<Text> for Native {
 
     /// A background insert into a window proves its delivery before any input, a focus click
     /// included.
-    async fn aim(&self, input: &Input<Self, Text>) -> Result<TextAim, Refusal> {
+    async fn text_aim(&self, input: &Input<Self, Text>) -> Result<TextAim, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let pid = input.pid as i32;
         let foreground = input.call.delivery.is_foreground();
@@ -164,7 +178,7 @@ impl Perform<Text> for Native {
         Ok(aim)
     }
 
-    async fn show(&self, Aimed { input, aim }: &Aimed<Self, Text>) {
+    async fn text_show(&self, Aimed { input, aim }: &Act) {
         match (&aim.element, aim.window) {
             (Some((element, _)), Some(wid)) => {
                 position_element_cursor(&self.state, &input.call, wid, element).await;
@@ -179,10 +193,7 @@ impl Perform<Text> for Native {
 
     /// The click gives a Chromium or Electron renderer the keyboard focus that
     /// accessibility cannot.
-    async fn focus_at(
-        &self,
-        Aimed { input, aim }: &mut Aimed<Self, Text>,
-    ) -> Result<bool, Refusal> {
+    async fn text_focus_at(&self, Aimed { input, aim }: &mut Act) -> Result<bool, Refusal> {
         if let Some(point) = input.point {
             let click = FocusClick {
                 pid: input.pid,
@@ -196,7 +207,7 @@ impl Perform<Text> for Native {
         Ok(true)
     }
 
-    fn front(&self, Aimed { input, aim }: &Aimed<Self, Text>) -> Option<Front> {
+    fn text_front(&self, Aimed { input, aim }: &Act) -> Option<Front> {
         let (pid, window) = (input.pid as i32, aim.window?);
         Some(Front::Typing {
             target: if aim.forwards_keys {
@@ -211,11 +222,10 @@ impl Perform<Text> for Native {
 
 /// Typing can open autocomplete popovers or a "Save Password?" prompt, so it
 /// runs guarded and the result names the windows it opened.
-#[async_trait]
-impl Types for Native {
+impl Native {
     async fn control_insert_text(
         &self,
-        Aimed { input, aim }: &mut Aimed<Self, Text>,
+        Aimed { input, aim }: &mut Act,
     ) -> Result<Attempt, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let pid = input.pid as i32;
@@ -274,10 +284,7 @@ impl Types for Native {
 
     /// Pid-routed keys. Under a lock nothing is read back, and each chunk needs
     /// [`locked_keys_may_send`].
-    async fn bg_text(
-        &self,
-        Aimed { input, mut aim }: Aimed<Self, Text>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_text(&self, Aimed { input, mut aim }: Act) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         // The process-scoped keys could reach a sibling window.
         if let Some(refusal) = aim.no_keys.take() {
@@ -325,7 +332,7 @@ impl Types for Native {
     fn fg_text(
         &self,
         front: &Guard,
-        Aimed { input, aim }: &Aimed<Self, Text>,
+        Aimed { input, aim }: &Act,
     ) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let typed = type_in_front(front, aim, input).map_err(|error| aim.failed(input, error))?;

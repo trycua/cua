@@ -8,18 +8,19 @@ use super::*;
 use crate::{
     accessibility::{Frame, Node, TreeText},
     action_record::ActionTransport,
-    browser::platform::BrowserPlatform,
     capture_runtime::CaptureService,
     image_utils::{CapturedImage, RgbaFrame},
     observations::{Observations, ReadLog},
-    os_backend::*,
+    os::*,
     recording::{EvidenceSource, StateCaptureBudget},
     screen_lock::{admit, LockScope, LockState},
     snapshot_test_support::Payload,
     walk_budget::WalkOutcome,
 };
+use crate::{protocol::ToolResult, walk_defaults::WalkLimits};
 use async_trait::async_trait;
 use cua_driver_contract::{AgentOverlayCapture, Platform};
+use serde_json::{json, Value};
 use std::sync::{Barrier, Mutex};
 
 const LINUX: char = 'l';
@@ -37,6 +38,7 @@ const SESSION: &str = "reader";
 type Shot = Result<WindowShot, Refusal>;
 
 pub(crate) struct Desktop {
+    pub generation: std::sync::atomic::AtomicU64,
     locked: bool,
     verified: bool,
     /// What captures give in turn. The last one repeats.
@@ -56,6 +58,7 @@ pub(crate) struct Desktop {
 impl Default for Desktop {
     fn default() -> Self {
         Self {
+            generation: Default::default(),
             locked: false,
             verified: true,
             shots: vec![|| Ok(image())],
@@ -80,15 +83,6 @@ pub(crate) struct Fake<const OS: char>(
 impl<const OS: char> Default for Fake<OS> {
     fn default() -> Self {
         Self::on(Desktop::default())
-    }
-}
-
-impl Verified for WindowTarget {
-    fn target(&self) -> WindowTarget {
-        *self
-    }
-    fn process_instance(&self) -> Option<u64> {
-        Some(1)
     }
 }
 
@@ -131,7 +125,7 @@ impl<const OS: char> EvidenceSource for Fake<OS> {
 }
 
 #[async_trait]
-impl<const OS: char> OsBackend for Fake<OS> {
+impl<const OS: char> Os for Fake<OS> {
     const FRAME_ROUTE: ActionTransport = ActionTransport::MacosAxWindowFrame;
     fn capabilities(&self) -> OsCapabilities {
         OsCapabilities::of(Self::PLATFORM)
@@ -146,13 +140,16 @@ impl<const OS: char> OsBackend for Fake<OS> {
         max_depth: None,
     };
     type Snapshot = Payload;
-    fn scoped(&self, store: Arc<Observations<Payload>>, captures: Arc<CaptureService>) -> Self {
+    fn bind(&self, store: Arc<Observations<Payload>>, captures: Arc<CaptureService>) -> Self {
         Self(self.0.clone(), store, captures)
     }
     fn snapshots(&self) -> &Observations<Payload> {
         &self.1
     }
-    type VerifiedWindow = WindowTarget;
+    type Window = WindowTarget;
+    fn process_instance(&self, _: &Self::Window) -> Option<u64> {
+        Some(1)
+    }
     fn verify_window(&self, target: WindowTarget) -> Result<WindowTarget, Refusal> {
         let missing = || Refusal::new(RefusalCode::WindowNotFound, "no such window");
         self.0.verified.then_some(target).ok_or_else(missing)
@@ -162,7 +159,7 @@ impl<const OS: char> OsBackend for Fake<OS> {
         self.0.walks.lock().unwrap().push(walk.timeout_ms);
         std::thread::sleep(self.0.walk_time);
         RawTree {
-            nodes: Box::new(TwoRows),
+            nodes: TreeRows::fixed(two_rows(), Some(0)),
             snapshot: self.0.bound.then(|| Payload(vec![1])),
             text: self.tree_text(),
             walk: WalkOutcome {
@@ -231,14 +228,22 @@ impl<const OS: char> OsBackend for Fake<OS> {
         }
     }
 
-    fn processes(&self) -> &dyn BrowserPlatform {
-        unimplemented!()
+    async fn fingerprint(&self, pid: i64) -> Option<crate::browser::ProcessFingerprint> {
+        Some(crate::browser::ProcessFingerprint {
+            pid,
+            start_time: Some(self.0.generation.load(std::sync::atomic::Ordering::Acquire)),
+            executable: None,
+        })
     }
     fn applications(&self) -> AppList {
         unimplemented!()
     }
     async fn launch(&self, _: Launch) -> Result<Launched, Refusal> {
-        unimplemented!()
+        Ok(Launched {
+            pid: Some(42),
+            running: Some(true),
+            ..Default::default()
+        })
     }
     fn terminate(&self, _: u32) -> Result<Terminated, Refusal> {
         unimplemented!()
@@ -249,12 +254,39 @@ impl<const OS: char> OsBackend for Fake<OS> {
     async fn bring_forward(&self, _: &ActivateWindow) -> Result<Activation, Refusal> {
         unimplemented!()
     }
+    async fn click(&self, input: Input<Self, Click>) -> Sent {
+        self.send_click(input).await
+    }
+    async fn hover(&self, input: Input<Self, Hover>) -> Sent {
+        self.send_hover(input).await
+    }
+    async fn drag(&self, input: Input<Self, Drag>) -> Sent {
+        self.send_drag(input).await
+    }
+    async fn scroll(&self, input: Input<Self, Scroll>) -> Sent {
+        self.send_scroll(input).await
+    }
+    async fn key(&self, input: Input<Self, Key>) -> Sent {
+        self.send_key(input).await
+    }
+    async fn type_text(&self, input: Input<Self, Text>) -> Sent {
+        self.send_text(input).await
+    }
+    async fn set_value(&self, input: Input<Self, String>) -> Sent {
+        self.send_value(input).await
+    }
+    async fn invoke_menu(&self, input: Menu) -> Sent {
+        self.send_menu(input).await
+    }
+    fn after_release(guard: &Self::ForegroundGuard) -> AfterRelease {
+        guard.after()
+    }
     type Front = &'static str;
     type ForegroundGuard = crate::engine::act::tests::Guard;
     fn acquire_foreground(&self, front: &'static str) -> Result<Self::ForegroundGuard, Refusal> {
         self.0.acts.acquire(front)
     }
-    fn set_frame(&self, _: &Self::VerifiedWindow, _: Rect) -> Result<FrameReadback, Refusal> {
+    fn set_frame(&self, _: &Self::Window, _: Rect) -> Result<FrameReadback, Refusal> {
         unimplemented!()
     }
     fn capture_display(&self, _: u32) -> Result<RawDesktop, Refusal> {
@@ -275,29 +307,22 @@ impl<const OS: char> OsBackend for Fake<OS> {
 }
 
 /// Two rows, one of them actionable.
-struct TwoRows;
-
-impl NativeTree for TwoRows {
-    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_> {
-        let button = Node {
-            index: Some(0),
-            role: "button",
-            name: Some("OK"),
-            title: Some("OK"),
-            label: Some("OK"),
-            frame: Some(Frame::Pixels(12, 22, 4, 2)),
-            ..Default::default()
-        };
-        let label = Node {
-            role: "label",
-            label: Some("Ready"),
-            ..Default::default()
-        };
-        Box::new([button, label].into_iter())
-    }
-    fn focused(&self) -> Option<usize> {
-        Some(0)
-    }
+fn two_rows() -> Vec<Node<'static>> {
+    let button = Node {
+        index: Some(0),
+        role: "button",
+        name: Some("OK"),
+        title: Some("OK"),
+        label: Some("OK"),
+        frame: Some(Frame::Pixels(12, 22, 4, 2)),
+        ..Default::default()
+    };
+    let label = Node {
+        role: "label",
+        label: Some("Ready"),
+        ..Default::default()
+    };
+    vec![button, label]
 }
 
 fn source(platform: Platform) -> TreeSource {
@@ -359,8 +384,8 @@ impl<const OS: char> Fake<OS> {
     }
 
     fn tree_text(&self) -> TreeText {
-        let rows: Vec<_> = TwoRows
-            .rows()
+        let rows: Vec<_> = two_rows()
+            .into_iter()
             .take(1)
             .map(|row| (0, row.text(Self::PLATFORM)))
             .collect();
@@ -381,7 +406,7 @@ impl<const OS: char> Fake<OS> {
         if args["session"].is_null() {
             args["session"] = json!(SESSION);
         }
-        let tool = TestOperation::new(self.clone(), Operation::Window);
+        let tool = crate::wire::TestOperation::new(self.clone(), Operation::Window);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let answer = runtime.block_on(tool.invoke(args));
         // A native call that is still running keeps its thread.

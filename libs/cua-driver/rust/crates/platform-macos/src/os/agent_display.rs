@@ -6,7 +6,7 @@
 use std::sync::LazyLock;
 
 use cua_driver_core::{
-    os_backend::{DisplayAnswer, DisplayCommand, Refusal},
+    os::{DisplayAnswer, DisplayCommand, Refusal},
     session_resources::SessionResources,
 };
 

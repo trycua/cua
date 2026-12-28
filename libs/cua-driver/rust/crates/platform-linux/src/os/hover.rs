@@ -15,17 +15,16 @@ use crate::{
         action::spawn_blocking_bounded, clamp_hover_dwell, focus_guard::guarded,
         send_real_pointer_hover, send_virtual_pointer_hover, HoverObservation, VirtualPointerHover,
     },
-    interaction::Front,
     wayland::{
         agent_seat::{self, Action, DeliveryRoute::Background},
         is_wayland, seat_input, window_local_to_output, DesktopInputSpace,
     },
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, EvidenceKind},
     desktop_state::spawn_blocking,
-    os_backend::{notes, Aimed, DeliveryOutcome, Hover, Hovers, Input, Perform, Refusal},
+    os::{notes, Aimed, DeliveryOutcome, Hover, Input, Refusal},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use std::{borrow::Cow, time::Duration};
@@ -40,11 +39,18 @@ pub(crate) enum Aim {
     },
 }
 
-#[async_trait]
-impl Perform<Hover> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Hover, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_hover(&self, input: Input<Self, Hover>) -> Sent {
+        if input.desktop {
+            return self.hover_screen(input).await;
+        }
+        let act = Aimed::prepare(self, input, Self::hover_aim, Self::hover_show).await?;
+        self.bg_hover(act).await
+    }
+
+    async fn hover_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
         let at = rounded(input.point.unwrap_or_default());
         let wayland = is_wayland();
         // X11 with dwell_ms: move the user's real pointer, wait, and return
@@ -68,7 +74,7 @@ impl Perform<Hover> for Native {
         worked(sent.await).map(DeliveryOutcome::untargeted)
     }
 
-    async fn aim(&self, input: &Input<Self, Hover>) -> Result<Aim, Refusal> {
+    async fn hover_aim(&self, input: &Input<Self, Hover>) -> Result<Aim, Refusal> {
         let (x, y) = input.point.unwrap_or_default();
         let Some(xid) = input.window_id else {
             return Ok(Aim::Cursor((x, y)));
@@ -86,7 +92,7 @@ impl Perform<Hover> for Native {
         Ok(Aim::Window { xid, local, screen })
     }
 
-    async fn show(&self, act: &Aimed<Self, Hover>) {
+    async fn hover_show(&self, act: &Act) {
         let id = cursor::key(&act.input.call);
         let screen = match &act.aim {
             Aim::Cursor(screen) => {
@@ -102,19 +108,13 @@ impl Perform<Hover> for Native {
             cursor::reveal(&self.state, &id, x, y, false);
         }
     }
-
-    /// No hover needs the foreground.
-    fn front(&self, _act: &Aimed<Self, Hover>) -> Option<Front> {
-        None
-    }
 }
 
-#[async_trait]
-impl Hovers for Native {
+impl Native {
     /// X11 hovers through a second pointer of the agent's own, and Hyprland
     /// through the lane's agent seat. Neither touches the user's pointer,
     /// focus or stacking. Other desktops have no hover route.
-    async fn bg_hover(&self, act: Aimed<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_hover(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
         let Aim::Window { xid, local, screen } = aim else {
             return Ok(DeliveryOutcome::untargeted(

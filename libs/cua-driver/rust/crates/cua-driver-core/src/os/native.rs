@@ -4,7 +4,7 @@
 //! What native code reports, as values. No type here can hold a tool result,
 //! a JSON value or the wording of an answer: [`crate::wire`] writes those.
 
-use super::{Pid, WindowId, WindowTarget};
+use super::{Pid, WindowId};
 use crate::{accessibility::Frame, image_utils::CapturedImage};
 use cua_driver_contract::{AgentOverlayCapture, AppInfo, WindowKind};
 use std::time::Duration;
@@ -76,7 +76,7 @@ pub enum LaunchBy {
 /// What each OS is like. An adapter starts from its own and adds what depends
 /// on the session.
 impl OsCapabilities {
-    const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         prompts_for_permissions: false,
         independent_drag: false,
         pixels_need_focus: false,
@@ -317,17 +317,4 @@ pub struct RawCapture {
     /// Its size in capture pixels. The image is smaller when the OS already
     /// scaled it.
     pub native: (u32, u32),
-}
-
-/// Proof that a window existed and belonged to the process a call named when
-/// the OS was last asked. Only [`super::OsBackend::verify_window`] makes one,
-/// so a step that takes one cannot run on a window nobody checked.
-pub trait Verified: Send + Sync + 'static {
-    fn target(&self) -> WindowTarget;
-
-    /// Which run of the process this is, where apps build their tree only
-    /// once it is asked for. Their first walk gets longer.
-    fn process_instance(&self) -> Option<u64> {
-        None
-    }
 }

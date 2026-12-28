@@ -20,7 +20,7 @@ use crate::{
 use cua_driver_core::{
     background_input::BackgroundAction,
     desktop_state::{spawn_blocking, DesktopMode},
-    os_backend::{FocusClick, Refusal},
+    os::{FocusClick, Refusal},
 };
 use std::time::Duration;
 
@@ -298,7 +298,7 @@ mod tests {
     };
     use cua_driver_core::{
         command::{Call, Pixels},
-        os_backend::Operation,
+        os::Operation,
         protocol::ToolResult,
     };
     use serde_json::json;

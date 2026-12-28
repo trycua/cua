@@ -12,7 +12,7 @@ use crate::{
 };
 use cua_driver_core::{
     desktop_state::{foreground::operation_deadline, spawn_blocking, DesktopMode},
-    os_backend::{
+    os::{
         owner_of_launch, Launch, LaunchOwner, LaunchSearch, Launched, Refusal, WindowId,
         WindowRecord,
     },
@@ -459,7 +459,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_that_does_not_exist_leaves_the_error_plain() {
-        use cua_driver_core::os_backend::Operation;
+        use cua_driver_core::os::Operation;
         let result = crate::registry::ToolState::new()
             .tool(Operation::Launch)
             .invoke(serde_json::json!({ "name": "cua-driver-nonexistent-binary-9950" }))

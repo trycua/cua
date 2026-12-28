@@ -5,7 +5,7 @@
 //! them: a wrapper script runs the real program, a splash screen comes first,
 //! and a D-Bus activation goes to a process that already runs.
 
-use crate::os_backend::{Pid, WindowId, WindowRecord};
+use crate::os::{Pid, WindowId, WindowRecord};
 use std::collections::HashSet;
 
 pub struct LaunchSearch<'a> {
@@ -92,7 +92,7 @@ fn program(command: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{accessibility::Frame, os_backend::WindowDetail};
+    use crate::{accessibility::Frame, os::WindowDetail};
 
     #[test]
     fn launched_commands_name_the_app_of_a_window() {

@@ -4,7 +4,7 @@
 //! The answer of `launch_app`.
 
 use super::{answer, quoted_title, window_records};
-use crate::{os_backend::Launched, protocol::ToolResult};
+use crate::{os::Launched, protocol::ToolResult};
 use serde_json::json;
 
 /// The process runs and has no window yet. Launching again would start a
@@ -72,7 +72,7 @@ mod tests {
     use super::*;
     use crate::{
         accessibility::Frame,
-        os_backend::{Pid, WindowDetail, WindowId, WindowRecord},
+        os::{Pid, WindowDetail, WindowId, WindowRecord},
     };
     use serde_json::Value;
 

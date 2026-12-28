@@ -35,7 +35,7 @@ use crate::{
     window_change_detector::{Snapshot, WindowChangeDetector},
     windows::{ActionWindowSnapshot, InvalidateWindowCacheGuard, OnScreenWindows},
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::ActionTransport,
     background_input::BackgroundAction,
@@ -43,7 +43,7 @@ use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking, Dispatch, UndoWatch},
     element_token::ResolvedElement,
     interactive_input::PointerButton,
-    os_backend::{Aimed, Attempt, Click, Clicks, DeliveryOutcome, Input, Perform, Refusal},
+    os::{Aimed, Attempt, Click, DeliveryOutcome, Input, Refusal},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use element::{
@@ -135,16 +135,27 @@ impl ClickAim {
     }
 }
 
-#[async_trait]
-impl Perform<Click> for Native {
-    type Aim = ClickAim;
+type Act = Aimed<Native, Click, ClickAim>;
 
-    async fn on_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_click(&self, input: Input<Self, Click>) -> Sent {
+        if input.desktop {
+            return self.click_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::click_aim, Self::click_show).await?;
+        if let Attempt::Done(sent) = self.control_press(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::click_front, Self::bg_pointer, Self::fg_pointer)
+            .await
+    }
+
+    async fn click_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let _cache_guard = InvalidateWindowCacheGuard::new();
         self.desktop_click(input).await
     }
 
-    async fn aim(&self, input: &Input<Self, Click>) -> Result<ClickAim, Refusal> {
+    async fn click_aim(&self, input: &Input<Self, Click>) -> Result<ClickAim, Refusal> {
         let foreground = input.call.delivery.is_foreground();
         let has_element = !matches!(input.element, ResolvedElement::None);
         let _cache_guard =
@@ -164,7 +175,7 @@ impl Perform<Click> for Native {
     }
 
     /// The overlay goes above the target window before the cursor glides in.
-    async fn show(&self, Aimed { input, aim }: &Aimed<Self, Click>) {
+    async fn click_show(&self, Aimed { input, aim }: &Act) {
         let key = resolve_cursor_key(&input.call);
         let window = aim.window();
         let point = match &aim.to {
@@ -182,7 +193,7 @@ impl Perform<Click> for Native {
 
     /// Without a window there is nothing to bring forward, so the click goes to
     /// the process all the same.
-    fn front(&self, Aimed { input, aim }: &Aimed<Self, Click>) -> Option<Front> {
+    fn click_front(&self, Aimed { input, aim }: &Act) -> Option<Front> {
         let window = aim.window()?;
         let modified = !input.action.modifiers.is_empty();
         let (hid, owner_verified, windows) = match &aim.to {
@@ -208,11 +219,10 @@ impl Perform<Click> for Native {
     }
 }
 
-#[async_trait]
-impl Clicks for Native {
+impl Native {
     /// A background press: of the element, or of what is under the point, so that no window has to
     /// become key for it. Web content takes the routed pixel path (`hit_test_acts_on`).
-    async fn control_press(&self, act: &mut Aimed<Self, Click>) -> Result<Attempt, Refusal> {
+    async fn control_press(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let Aimed { input, aim } = act;
         if input.call.delivery.is_foreground() {
             return Ok(Attempt::Fallback);
@@ -258,7 +268,7 @@ impl Clicks for Native {
         pressed.map(Attempt::Done)
     }
 
-    async fn bg_pointer(&self, act: Aimed<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_pointer(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, mut aim } = act;
         match &mut aim.to {
             ClickTarget::Element(click) => {
@@ -284,7 +294,7 @@ impl Clicks for Native {
     fn fg_pointer(
         &self,
         front: &Guard,
-        Aimed { input, aim }: &Aimed<Self, Click>,
+        Aimed { input, aim }: &Act,
     ) -> Result<DeliveryOutcome, Refusal> {
         match &aim.to {
             ClickTarget::Element(click) => click.click_in_front(front).inspect(|_| {

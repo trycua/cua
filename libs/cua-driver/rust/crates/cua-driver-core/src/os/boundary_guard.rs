@@ -147,7 +147,7 @@ fn no_platform_file_writes_a_tool_result_or_its_content() {
     assert!(
         users.is_empty(),
         "these files write a tool result: {users:#?}\nReturn a typed value or an \
-         `os_backend::Refusal` and let `wire` write the result."
+         `os::Refusal` and let `wire` write the result."
     );
 }
 
@@ -185,44 +185,19 @@ fn no_platform_file_writes_the_text_of_a_tree() {
     assert!(writers.is_empty(), "these files render rows: {writers:#?}");
 }
 
-/// Which input goes out, in what order, and what holds the foreground
-/// meanwhile is decided in `engine::act`. (That a platform crate can't call
-/// `with_foreground` or `probe_and_burst` is up to their visibility.)
+/// Dispatch, authorization and the foreground lifetime stay in core.
 #[test]
 fn no_native_step_runs_a_workflow() {
-    let steps = [
-        "aim(",
-        "acquire_foreground(",
-        "in_turn(",
-        "bring_forward(",
-        "control_press(",
-        "control_scroll(",
-        "control_key(",
-        "control_insert_text(",
-        "control_set_value(",
-        "bg_pointer(",
-        "bg_drag(",
-        "bg_scroll(",
-        "bg_key(",
-        "bg_text(",
-        "fg_pointer(",
-        "fg_drag(",
-        "fg_scroll(",
-        "fg_key(",
-        "fg_text(",
-        "fg_menu(",
-    ];
     let callers = offenders(|_, code| {
-        let calls = |step: &&str| {
-            [
-                format!("self.{step}"),
-                format!("os.{step}"),
-                format!("Self::{step}"),
-            ]
-            .iter()
-            .any(|call| code.contains(call.as_str()))
-        };
-        steps.iter().any(calls)
+        [
+            ".acquire_foreground(",
+            ".in_turn(",
+            "self.bring_forward(",
+            ".authorize(",
+            "engine::execute(",
+        ]
+        .iter()
+        .any(|step| code.contains(step))
     });
     assert!(callers.is_empty(), "these files order steps: {callers:#?}");
 }
@@ -235,7 +210,7 @@ fn the_contract_knows_no_toolkit_and_no_accessibility_api() {
         include_str!("effect.rs"),
         include_str!("mod.rs"),
         include_str!("outcome.rs"),
-        include_str!("perform.rs"),
+        include_str!("input.rs"),
         include_str!("reading.rs"),
         include_str!("refusal.rs"),
     ] {
@@ -258,25 +233,17 @@ fn the_contract_knows_no_toolkit_and_no_accessibility_api() {
     }
 }
 
-/// The body of `pub trait name` in `source`.
-fn trait_body<'a>(source: &'a str, name: &str) -> &'a str {
-    let from = source.find(&format!("pub trait {name}")).unwrap();
-    let body = &source[from..];
-    &body[..body.find("\n}\n").unwrap()]
-}
-
 #[test]
 fn the_contract_with_native_code_has_no_json_in_it() {
-    let backend = production(include_str!("mod.rs"));
-    let perform = production(include_str!("perform.rs"));
-    let steps = [
-        "Perform", "Clicks", "Hovers", "Drags", "Scrolls", "Keys", "Types", "Values", "Menus",
-    ];
-    let steps = steps.map(|name| (&perform, name));
-    for (source, name) in steps.into_iter().chain([(&backend, "OsBackend")]) {
-        let body = trait_body(source, name);
+    for file in [
+        include_str!("mod.rs"),
+        include_str!("input.rs"),
+        include_str!("cursor.rs"),
+        include_str!("native.rs"),
+    ] {
+        let code = production(file);
         for word in ["Value", "json", "ToolResult", "Content"] {
-            assert!(!names(body, word), "{name} has a {word}");
+            assert!(!names(&code, word), "OS interface has a {word}");
         }
     }
 }

@@ -5,16 +5,11 @@ use crate::{
     command::Call,
     command::DeliveryMode,
     engine::apps::WindowFilter,
-    os_backend::{
-        OsBackend, OsCapabilities, Refusal, RefusalCode, WindowInventory, WindowRecord, WindowScope,
-    },
-    protocol::ToolResult,
+    os::{Os, Refusal, WindowInventory, WindowRecord, WindowScope},
     security_prompt::PromptInput,
-    tool_args::{app_filter_matches, parse_typed_input},
+    tool_args::app_filter_matches,
     wire,
 };
-use cua_driver_contract::InvokeMenuInput;
-use serde_json::Value;
 use std::{cell::RefCell, collections::HashMap};
 
 pub struct Menu {
@@ -25,102 +20,20 @@ pub struct Menu {
     pub prompt: PromptInput,
 }
 
-impl Menu {
-    pub(crate) fn parse(
-        mut args: Value,
-        default_window: impl FnOnce(u32) -> Option<u64>,
-    ) -> Result<Self, ToolResult> {
-        let prompt = PromptInput::Refuse;
-        let delivery = DeliveryMode::from_args(&args);
-        if args["window_id"].is_null() {
-            let pid = args["pid"].as_u64().and_then(|pid| pid.try_into().ok());
-            if let Some(window) = pid.and_then(default_window) {
-                args["window_id"] = window.into();
-            }
-        }
-        let input: InvokeMenuInput = parse_typed_input("invoke_menu", args)?;
-        if !(1..=16).contains(&input.path.len()) {
-            return Err(menu_path(
-                "invoke_menu: path must contain between 1 and 16 segments",
-            ));
-        }
-        let path = input
-            .path
-            .into_iter()
-            .enumerate()
-            .map(|(index, segment)| {
-                let segment = segment.trim();
-                if segment.is_empty() {
-                    Err(menu_path(format!(
-                        "invoke_menu: path segment {index} is empty"
-                    )))
-                } else {
-                    Ok(segment.to_owned())
-                }
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self {
-            pid: input.pid,
-            window_id: input.window_id,
-            path,
-            delivery,
-            prompt,
-        })
-    }
-}
-
-fn menu_path(message: impl Into<String>) -> ToolResult {
-    Refusal::new(RefusalCode::MenuPathUnavailable, message.into()).into()
-}
-
 pub struct ActivateWindow {
     pub pid: u32,
     pub window_id: Option<u64>,
     pub call: Call,
 }
 
-impl ActivateWindow {
-    pub(crate) fn parse(args: &Value, os: &OsCapabilities) -> Result<Self, ToolResult> {
-        use crate::tool_args::ArgsExt;
-        let pid = match args.get("pid").and_then(Value::as_i64) {
-            Some(pid)
-                if (1..=i64::from(u32::MAX)).contains(&pid) && os.addresses(pid as u32, 0) =>
-            {
-                pid as u32
-            }
-            Some(pid) => {
-                let detail = format!("pid {pid} is out of range");
-                return Err(Refusal::new(RefusalCode::InvalidArguments, detail).into());
-            }
-            None if os.windows_without_pid && args.get("pid").is_none() => 0,
-            None => return Err(ToolResult::error("Missing required integer field: pid")),
-        };
-        let window_id = args.opt_u64("window_id");
-        if let Some(value) = args.get("window_id") {
-            if window_id.is_none_or(|id| id == 0 || !os.addresses(0, id)) {
-                let detail = format!("window_id {value} is out of range");
-                return Err(Refusal::new(RefusalCode::InvalidArguments, detail).into());
-            }
-        }
-        Ok(Self {
-            pid,
-            window_id,
-            call: Call::parse(args),
-        })
-    }
-}
-
-pub(crate) async fn list<B: OsBackend>(
-    os: &B,
-    filter: WindowFilter,
-) -> Result<WindowInventory, Refusal> {
+pub(crate) async fn list<B: Os>(os: &B, filter: WindowFilter) -> Result<WindowInventory, Refusal> {
     let os = os.clone();
     crate::desktop_state::spawn_blocking(move || inventory(&os, &filter))
         .await
         .map_err(Refusal::task)?
 }
 
-fn inventory<B: OsBackend>(os: &B, filter: &WindowFilter) -> Result<WindowInventory, Refusal> {
+fn inventory<B: Os>(os: &B, filter: &WindowFilter) -> Result<WindowInventory, Refusal> {
     let names = RefCell::new(HashMap::new());
     let (own, can) = (std::process::id(), os.capabilities());
     let wanted = |pid: u32, app: &str| {
@@ -172,7 +85,8 @@ pub(crate) fn dense_z(windows: &mut [WindowRecord]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::os::OsCapabilities;
+    use serde_json::{json, Value};
 
     #[test]
     fn menu_trims_labels_and_rejects_empty_or_unbounded_paths() {
@@ -218,7 +132,7 @@ mod tests {
 
     #[test]
     fn order_is_dense_from_zero_and_unknown_order_stays_unknown() {
-        use crate::os_backend::{Pid, WindowDetail, WindowId};
+        use crate::os::{Pid, WindowDetail, WindowId};
         let rank = |order: &[Option<usize>]| {
             let mut windows: Vec<_> = order
                 .iter()

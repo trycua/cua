@@ -6,7 +6,7 @@
 //! `set_value` types a popup's title instead. A SwiftUI `Menu` has no other route, so its press
 //! waits until the user is idle and otherwise returns `user_busy`.
 
-use cua_driver_core::os_backend::Refusal;
+use cua_driver_core::os::Refusal;
 use cua_driver_core::user_activity;
 
 use crate::ax::bindings::{copy_action_names, copy_string_attr, AXUIElementRef};

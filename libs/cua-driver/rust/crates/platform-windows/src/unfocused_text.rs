@@ -10,7 +10,7 @@
 //! the text goes directly to that control. Otherwise the call is refused
 //! instead of reporting dropped characters as sent.
 
-use cua_driver_core::os_backend::{Refusal, RefusalCode};
+use cua_driver_core::os::{Refusal, RefusalCode};
 
 /// Why nothing in the window takes the characters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

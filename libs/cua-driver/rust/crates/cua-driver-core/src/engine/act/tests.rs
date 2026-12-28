@@ -4,19 +4,20 @@
 //! The order of the native steps, on the desktop that isn't there.
 
 use super::*;
+use crate::os::Os;
 use crate::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
     command::Call,
     command::DeliveryMode,
     element_token::ResolvedElement,
     engine::observe::window::tests::{Desktop as Screen, Fake},
-    os_backend::*,
+    os::*,
 };
-use async_trait::async_trait;
+use crate::{drag_path::DragPath, engine::NativeCommand, wire::TestOperation};
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
-type Os = Fake<'l'>;
+type TestOs = Fake<'l'>;
 type Log = Arc<Mutex<Vec<String>>>;
 
 /// What the fake desktop does with input.
@@ -74,8 +75,8 @@ impl Drop for Guard {
     }
 }
 
-impl Foreground for Guard {
-    fn after(&self) -> AfterRelease {
+impl Guard {
+    pub(crate) fn after(&self) -> AfterRelease {
         let log = self.log.clone();
         let acquired_on = self.acquired_on;
         let check = self.after_blocks_on_runtime;
@@ -140,23 +141,129 @@ impl Acts {
 
 use ActualDelivery::{Background as Behind, Foreground as Front};
 
-#[async_trait]
-impl<const OS: char, T: Send + Sync + 'static> Perform<T> for Fake<OS> {
-    type Aim = ();
-    async fn aim(&self, _: &Input<Self, T>) -> Result<(), Refusal> {
+impl<const OS: char> Fake<OS> {
+    pub(crate) async fn send_click(&self, input: Input<Self, Click>) -> Sent {
+        let mut act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
+        if let Attempt::Done(sent) = self.control_press(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::front, Self::bg_pointer, Self::fg_pointer)
+            .await
+    }
+    pub(crate) async fn send_hover(&self, input: Input<Self, Hover>) -> Sent {
+        let act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
+        self.bg_hover(act).await
+    }
+    pub(crate) async fn send_drag(&self, input: Input<Self, Drag>) -> Sent {
+        let act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
+        let waypoints = self.drag_waypoints(&act);
+        act.stroke(
+            self,
+            waypoints,
+            Self::front,
+            Self::bg_drag,
+            Self::fg_drag,
+            |_, _, _| std::future::ready(()),
+        )
+        .await
+    }
+    pub(crate) async fn send_scroll(&self, input: Input<Self, Scroll>) -> Sent {
+        let act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
+        act.deliver(self, Self::front, Self::bg_scroll, Self::fg_scroll)
+            .await
+    }
+    pub(crate) async fn send_key(&self, input: Input<Self, Key>) -> Sent {
+        let act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
+        act.focus(self).await?;
+        act.deliver(self, Self::front, Self::bg_key, Self::fg_key)
+            .await
+    }
+    pub(crate) async fn send_text(&self, input: Input<Self, Text>) -> Sent {
+        let mut act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
+        act.focus(self).await?;
+        if let Attempt::Done(sent) = self.control_insert_text(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::front, Self::bg_text, Self::fg_text)
+            .await
+    }
+    pub(crate) async fn send_value(&self, input: Input<Self, String>) -> Sent {
+        let mut act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
+        let written = self.control_set_value(&mut act).await?;
+        let sent = match written {
+            Written::Done(sent) => sent,
+            Written::Accepted(sent) => {
+                let os = self.clone();
+                let read = crate::desktop_state::spawn_blocking(move || {
+                    let check = act::confirm_write(
+                        sent,
+                        &act.input.action,
+                        || os.control_read_value(&act),
+                        os.watch_value(&act),
+                    );
+                    (act, check)
+                });
+                let (returned, sent) = read.await.map_err(Refusal::task)?;
+                act = returned;
+                sent
+            }
+            Written::NeedsTyping => {
+                if let Some(front) = act.front(self, Self::front) {
+                    return act::held(self, front, move |os, guard| {
+                        os.retype(&Held::Front(guard), &act)
+                    })
+                    .await;
+                }
+                let os = self.clone();
+                return self
+                    .hold_keys(act, move |keys, act| os.retype(&Held::Behind(keys), act))
+                    .await;
+            }
+        };
+        let front = self
+            .focus_written(&act)
+            .then(|| act.front(self, Self::front))
+            .flatten();
+        Ok(act::focus_after_write(self, front, sent, move |os, guard| {
+            os.control_focus(&Held::Front(guard), &act)
+        })
+        .await)
+    }
+    fn retype(&self, held: &Held<'_, Guard, Guard>, act: &Aimed<Self, String>) -> Sent {
+        self.control_focus(held, act)?;
+        let mode = match held {
+            Held::Front(_) => ActualDelivery::Foreground,
+            Held::Behind(_) => ActualDelivery::Background,
+        };
+        act::Edit {
+            read: &|| self.control_read_value(act),
+            watch: &|| self.watch_value(act),
+            ready: &|| true,
+            select: &|| self.select_value(held, act),
+            send: &|text| self.send_text_chunk(held, act, text),
+            delete: &|| self.delete_selection(held, act),
+            commit: &|| self.commit_value(held, act),
+        }
+        .retype(&act.input.action, self.typed_by(held), mode, || {
+            self.without_keys(act)
+        })
+    }
+    pub(crate) async fn send_menu(&self, menu: Menu) -> Sent {
+        let attempt = self.control_menu(&menu).await?;
+        act::menu(self, menu, attempt, Self::menu_front, Self::fg_menu).await
+    }
+
+    async fn aim<T>(&self, _: &Input<Self, T>) -> Result<(), Refusal> {
         self.0.acts.say("aim");
         Ok(())
     }
-    async fn show(&self, _: &Aimed<Self, T>) {
+    async fn show<T>(&self, _: &Aimed<Self, T>) {
         self.0.acts.say("show");
     }
-    fn front(&self, _: &Aimed<Self, T>) -> Option<&'static str> {
+    fn front<T>(&self, _: &Aimed<Self, T>) -> Option<&'static str> {
         (!self.0.acts.behind).then_some("window")
     }
-}
 
-#[async_trait]
-impl<const OS: char> Clicks for Fake<OS> {
     async fn control_press(&self, _: &mut Aimed<Self, Click>) -> Result<Attempt, Refusal> {
         if let Some(mode) = self.0.acts.semantic_click {
             return Ok(Attempt::Done(DeliveryOutcome::sent(
@@ -176,17 +283,11 @@ impl<const OS: char> Clicks for Fake<OS> {
     fn fg_pointer(&self, _: &Guard, _: &Aimed<Self, Click>) -> Sent {
         self.0.acts.send("press in front", Front)
     }
-}
 
-#[async_trait]
-impl<const OS: char> Hovers for Fake<OS> {
     async fn bg_hover(&self, _: Aimed<Self, Hover>) -> Sent {
         self.0.acts.send("hover behind", Behind)
     }
-}
 
-#[async_trait]
-impl<const OS: char> Drags for Fake<OS> {
     fn drag_waypoints(&self, act: &Aimed<Self, Drag>) -> Vec<(f64, f64)> {
         act.input.waypoints(2.0)
     }
@@ -198,30 +299,21 @@ impl<const OS: char> Drags for Fake<OS> {
         let points: Vec<_> = path.points().collect();
         self.0.acts.send(format!("drag in front {points:?}"), Front)
     }
-}
 
-#[async_trait]
-impl<const OS: char> Scrolls for Fake<OS> {
     async fn bg_scroll(&self, _: Aimed<Self, Scroll>) -> Sent {
         self.0.acts.send("scroll behind", Behind)
     }
     fn fg_scroll(&self, _: &Guard, _: &Aimed<Self, Scroll>) -> Sent {
         self.0.acts.send("scroll in front", Front)
     }
-}
 
-#[async_trait]
-impl<const OS: char> Keys for Fake<OS> {
     async fn bg_key(&self, _: Aimed<Self, Key>) -> Sent {
         self.0.acts.send("key behind", Behind)
     }
     fn fg_key(&self, _: &Guard, _: &Aimed<Self, Key>) -> Sent {
         self.0.acts.send("key in front", Front)
     }
-}
 
-#[async_trait]
-impl<const OS: char> Types for Fake<OS> {
     async fn control_insert_text(&self, _: &mut Aimed<Self, Text>) -> Result<Attempt, Refusal> {
         self.0.acts.attempt()
     }
@@ -231,10 +323,7 @@ impl<const OS: char> Types for Fake<OS> {
     fn fg_text(&self, _: &Guard, _: &Aimed<Self, Text>) -> Sent {
         self.0.acts.send("text in front", Front)
     }
-}
 
-#[async_trait]
-impl<const OS: char> Menus for Fake<OS> {
     async fn control_menu(&self, _: &Menu) -> Result<Attempt, Refusal> {
         self.0.acts.attempt()
     }
@@ -248,7 +337,7 @@ impl<const OS: char> Menus for Fake<OS> {
 
 /// Announces at once, so that nothing here waits for a silent field.
 struct Now(u32);
-impl SignalToken for Now {
+impl Now {
     fn wait(&mut self, limit: std::time::Duration) {
         self.0 += 1;
         if self.0 > 2 {
@@ -256,9 +345,7 @@ impl SignalToken for Now {
         }
     }
 }
-
-#[async_trait]
-impl<const OS: char> Values for Fake<OS> {
+impl<const OS: char> Fake<OS> {
     async fn control_set_value(&self, act: &mut Aimed<Self, String>) -> Result<Written, Refusal> {
         let acts = &self.0.acts;
         if !acts.a11y {
@@ -280,7 +367,6 @@ impl<const OS: char> Values for Fake<OS> {
             }
         })
     }
-    type KeyHold = Guard;
     async fn hold_keys<J>(&self, act: Aimed<Self, String>, job: J) -> Sent
     where
         J: FnOnce(&Guard, &Aimed<Self, String>) -> Sent + Send + 'static,
@@ -295,13 +381,17 @@ impl<const OS: char> Values for Fake<OS> {
             &act,
         )
     }
-    fn typed_by(&self, _: &Held<'_, Self>) -> ActionTransport {
+    fn typed_by(&self, _: &Held<'_, Guard, Guard>) -> ActionTransport {
         ActionTransport::LinuxXTest
     }
     fn focus_written(&self, _: &Aimed<Self, String>) -> bool {
         self.0.acts.focus_written
     }
-    fn control_focus(&self, _: &Held<'_, Self>, _: &Aimed<Self, String>) -> Result<(), Refusal> {
+    fn control_focus(
+        &self,
+        _: &Held<'_, Guard, Guard>,
+        _: &Aimed<Self, String>,
+    ) -> Result<(), Refusal> {
         self.0.acts.say("focus");
         if let Some(detail) = self.0.acts.focus_refused {
             return Err(Refusal::new(RefusalCode::ForegroundUnavailable, detail));
@@ -312,17 +402,22 @@ impl<const OS: char> Values for Fake<OS> {
         let field = self.0.acts.field.lock().unwrap();
         (!field.silent).then(|| field.text.clone())
     }
-    fn watch_value(&self, _: &Aimed<Self, String>) -> impl SignalToken {
-        Now(0)
+    fn watch_value(&self, _: &Aimed<Self, String>) -> Signal {
+        let mut signal = Now(0);
+        Box::new(move |limit| signal.wait(limit))
     }
-    fn select_value(&self, _: &Held<'_, Self>, _: &Aimed<Self, String>) -> Result<(), Refusal> {
+    fn select_value(
+        &self,
+        _: &Held<'_, Guard, Guard>,
+        _: &Aimed<Self, String>,
+    ) -> Result<(), Refusal> {
         self.0.acts.say("select");
         self.0.acts.field.lock().unwrap().selected = true;
         Ok(())
     }
     fn send_text_chunk(
         &self,
-        _: &Held<'_, Self>,
+        _: &Held<'_, Guard, Guard>,
         _: &Aimed<Self, String>,
         text: &str,
     ) -> Result<(), Refusal> {
@@ -337,14 +432,18 @@ impl<const OS: char> Values for Fake<OS> {
         field.takes = field.takes.saturating_sub(text.chars().count());
         Ok(())
     }
-    fn delete_selection(&self, _: &Held<'_, Self>, _: &Aimed<Self, String>) -> Result<(), Refusal> {
+    fn delete_selection(
+        &self,
+        _: &Held<'_, Guard, Guard>,
+        _: &Aimed<Self, String>,
+    ) -> Result<(), Refusal> {
         self.0.acts.say("delete");
         self.0.acts.field.lock().unwrap().text.clear();
         Ok(())
     }
     fn commit_value(
         &self,
-        _: &Held<'_, Self>,
+        _: &Held<'_, Guard, Guard>,
         _: &Aimed<Self, String>,
     ) -> Result<Committed, Refusal> {
         self.0.acts.say("commit");
@@ -356,13 +455,13 @@ impl<const OS: char> Values for Fake<OS> {
     }
 }
 
-fn os(acts: Acts) -> Os {
+fn os(acts: Acts) -> TestOs {
     let mut screen = Screen::default();
     screen.acts = acts;
     Fake::on(screen)
 }
 
-fn input<T>(action: T, delivery: DeliveryMode) -> Input<Os, T> {
+fn input<T>(action: T, delivery: DeliveryMode) -> Input<TestOs, T> {
     let mut call = Call::parse(&json!({}));
     call.delivery = delivery;
     Input {
@@ -387,7 +486,7 @@ fn press() -> Click {
     }
 }
 
-pub(crate) fn steps(os: &Os) -> Vec<String> {
+pub(crate) fn steps(os: &TestOs) -> Vec<String> {
     std::mem::take(&mut *os.0.acts.log.lock().unwrap())
 }
 
@@ -397,7 +496,7 @@ const BEHIND: DeliveryMode = DeliveryMode::BackgroundStrict;
 #[tokio::test]
 async fn the_foreground_is_taken_once_after_the_target_is_proven_and_given_back() {
     let desk = os(Acts::default());
-    let sent = click(&desk, input(press(), FRONT)).await.unwrap();
+    let sent = desk.click(input(press(), FRONT)).await.unwrap();
     let held = [
         "aim",
         "show",
@@ -414,41 +513,41 @@ async fn the_foreground_is_taken_once_after_the_target_is_proven_and_given_back(
         fails: true,
         ..Acts::default()
     });
-    assert!(click(&broken, input(press(), FRONT)).await.is_err());
+    assert!(broken.click(input(press(), FRONT)).await.is_err());
     assert_eq!(steps(&broken), held[..6]);
 }
 
 #[tokio::test]
 async fn the_foreground_is_left_alone_when_the_target_is_reached_without_it() {
     let desk = os(Acts::default());
-    click(&desk, input(press(), BEHIND)).await.unwrap();
+    desk.click(input(press(), BEHIND)).await.unwrap();
     assert_eq!(steps(&desk), ["aim", "show", "a11y can't", "press behind"]);
     let anyway = os(Acts {
         behind: true,
         ..Acts::default()
     });
-    click(&anyway, input(press(), FRONT)).await.unwrap();
+    anyway.click(input(press(), FRONT)).await.unwrap();
     assert_eq!(steps(&anyway).last().unwrap(), "press behind");
     let accessible = os(Acts {
         a11y: true,
         ..Acts::default()
     });
-    click(&accessible, input(press(), FRONT)).await.unwrap();
+    accessible.click(input(press(), FRONT)).await.unwrap();
     assert_eq!(steps(&accessible), ["aim", "show", "a11y"]);
 }
 
 #[tokio::test]
 async fn native_delivery_keeps_the_request_even_when_the_actual_mode_differs() {
-    use crate::{
-        action_record::RequestedDelivery,
-        driver::{Backend, Outcome},
-    };
+    use crate::{action_record::RequestedDelivery, driver::Outcome};
     let desk = os(Acts {
         behind: true,
         ..Acts::default()
     });
     let command = NativeCommand::Click(input(press(), FRONT));
-    let Outcome::Delivered(_, _, sent, _) = desk.execute(command, None, None).await.unwrap() else {
+    let Outcome::Delivered(_, _, sent, _) = crate::engine::execute(&desk, command, None, None)
+        .await
+        .unwrap()
+    else {
         panic!("expected a delivered click");
     };
     assert_eq!(
@@ -463,15 +562,14 @@ async fn both_kinds_of_drag_take_the_same_path() {
     for (delivery, step) in [(FRONT, "drag in front"), (BEHIND, "drag behind")] {
         let desk = os(Acts::default());
         let drag_to = Drag {
-            waypoints: vec![(1.0, 0.0), (5.0, 0.0)],
+            path: DragPath::through(vec![(1.0, 0.0), (5.0, 0.0)], 2),
             button: "left".into(),
             modifiers: Vec::new(),
             duration_ms: 0,
-            steps: 2,
         };
         let mut call = input(drag_to, delivery);
         call.point = Some((1.0, 0.0));
-        drag(&desk, call).await.unwrap();
+        desk.drag(call).await.unwrap();
         let sent = format!("{step} [(6.0, 0.0), (10.0, 0.0)]");
         assert!(steps(&desk).contains(&sent));
     }
@@ -487,15 +585,14 @@ async fn a_multipoint_drag_routes_all_waypoints_through_both_delivery_modes() {
     ] {
         let desk = os(Acts::default());
         let drag_to = Drag {
-            waypoints: vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)],
+            path: DragPath::through(vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)], 4),
             button: "left".into(),
             modifiers: Vec::new(),
             duration_ms: 0,
-            steps: 4,
         };
         let mut call = input(drag_to, mode);
         call.point = Some((0.0, 0.0));
-        drag(&desk, call).await.unwrap();
+        desk.drag(call).await.unwrap();
         let sent = format!("{step} [(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (20.0, 20.0)]");
         assert!(steps(&desk).contains(&sent));
 
@@ -507,7 +604,7 @@ async fn a_multipoint_drag_routes_all_waypoints_through_both_delivery_modes() {
             .insert("drag".into(), Operation::Drag);
         driver
             .services
-            .describe(Operation::Drag.definition(Os::PLATFORM));
+            .describe(Operation::Drag.definition(TestOs::PLATFORM));
         let session = Arc::new(driver).session(Default::default());
         let result = session
             .invoke(
@@ -574,7 +671,7 @@ async fn keys_at_a_point_follow_a_click_there() {
     };
     let mut call = input(text, FRONT);
     call.point = Some((1.0, 2.0));
-    type_text(&desk, call).await.unwrap();
+    desk.type_text(call).await.unwrap();
     let steps = steps(&desk).join(", ");
     let place = "aim, show, aim, show, a11y can't, take window, press in front, give back, look";
     let keys = "a11y can't, take window, text in front, give back, look";
@@ -591,7 +688,7 @@ async fn a_menu_goes_to_the_front_only_when_accessibility_can_t_choose() {
         prompt: crate::security_prompt::PromptInput::Refuse,
     };
     let desk = os(Acts::default());
-    menu(&desk, choose()).await.unwrap();
+    desk.invoke_menu(choose()).await.unwrap();
     let held = [
         "a11y can't",
         "take menu",
@@ -604,7 +701,7 @@ async fn a_menu_goes_to_the_front_only_when_accessibility_can_t_choose() {
         a11y: true,
         ..Acts::default()
     });
-    menu(&accessible, choose()).await.unwrap();
+    accessible.invoke_menu(choose()).await.unwrap();
     assert_eq!(steps(&accessible), ["a11y"]);
 }
 
@@ -621,7 +718,7 @@ async fn typed(field: TextField, value: &str, delivery: DeliveryMode) -> (Sent, 
         field: Mutex::new(field),
         ..Acts::default()
     });
-    let sent = set_value(&desk, input(value.to_owned(), delivery)).await;
+    let sent = desk.set_value(input(value.to_owned(), delivery)).await;
     (sent, steps(&desk).split_off(2))
 }
 
@@ -631,7 +728,8 @@ async fn an_accepted_write_counts_once_the_control_shows_it() {
         a11y: true,
         ..Acts::default()
     });
-    let sent = set_value(&desk, input("40".to_owned(), BEHIND))
+    let sent = desk
+        .set_value(input("40".to_owned(), BEHIND))
         .await
         .unwrap();
     assert_eq!(steps(&desk), ["aim", "show", "a11y"]);
@@ -650,7 +748,7 @@ async fn an_accepted_write_counts_once_the_control_shows_it() {
         field: Mutex::new(field),
         ..Acts::default()
     });
-    let sent = set_value(&desk, input("40".to_owned(), BEHIND)).await;
+    let sent = desk.set_value(input("40".to_owned(), BEHIND)).await;
     let sent = sent.unwrap();
     assert_eq!(sent.record.effect, ActionEffect::SuspectedNoop);
     assert_eq!(sent.notes, [notes::reads_back("10")]);
@@ -741,7 +839,8 @@ async fn a_direct_foreground_write_focuses_the_control_when_requested() {
             }),
             ..Acts::default()
         });
-        let sent = set_value(&desk, input("https://example.com".to_owned(), FRONT))
+        let sent = desk
+            .set_value(input("https://example.com".to_owned(), FRONT))
             .await
             .unwrap();
         assert_eq!(
@@ -789,7 +888,8 @@ async fn a_direct_write_never_takes_focus_in_background_or_without_opt_in_or_on_
             }),
             ..Acts::default()
         });
-        let sent = set_value(&desk, input("after".to_owned(), delivery))
+        let sent = desk
+            .set_value(input("after".to_owned(), delivery))
             .await
             .unwrap();
         assert_eq!(steps(&desk), ["aim", "show", "a11y"], "{label}");
@@ -814,7 +914,8 @@ async fn an_unconfirmed_post_write_focus_keeps_the_write_and_marks_commit_unprov
         }),
         ..Acts::default()
     });
-    let sent = set_value(&unfocusable, input("after".to_owned(), FRONT))
+    let sent = unfocusable
+        .set_value(input("after".to_owned(), FRONT))
         .await
         .unwrap();
     assert_eq!(
@@ -844,7 +945,8 @@ async fn an_unconfirmed_post_write_focus_keeps_the_write_and_marks_commit_unprov
         front_refused: Some("Windows kept another window in front"),
         ..Acts::default()
     });
-    let sent = set_value(&locked, input("after".to_owned(), FRONT))
+    let sent = locked
+        .set_value(input("after".to_owned(), FRONT))
         .await
         .unwrap();
     assert_eq!(steps(&locked), ["aim", "show", "a11y", "take window"]);
@@ -867,7 +969,8 @@ async fn an_unconfirmed_post_write_focus_keeps_the_write_and_marks_commit_unprov
         }),
         ..Acts::default()
     });
-    let sent = set_value(&preserved, input("after".to_owned(), FRONT))
+    let sent = preserved
+        .set_value(input("after".to_owned(), FRONT))
         .await
         .unwrap();
     assert_eq!(sent.record.committed, Some(ActionCommit::NotCommitted));
@@ -880,7 +983,7 @@ async fn foreground_after_runs_inside_in_turn_not_on_a_tokio_worker() {
             after_blocks_on_runtime: true,
             ..Acts::default()
         });
-        let sent = click(&clicked, input(press(), FRONT)).await.unwrap();
+        let sent = clicked.click(input(press(), FRONT)).await.unwrap();
         assert_eq!(sent.notes, ["A window opened."]);
         assert!(steps(&clicked).ends_with(&["give back".to_owned(), "look".to_owned()]));
 
@@ -892,7 +995,8 @@ async fn foreground_after_runs_inside_in_turn_not_on_a_tokio_worker() {
                 after_blocks_on_runtime: true,
                 ..Acts::default()
             });
-            let sent = set_value(&written, input("after".to_owned(), FRONT))
+            let sent = written
+                .set_value(input("after".to_owned(), FRONT))
                 .await
                 .unwrap();
             assert_eq!(

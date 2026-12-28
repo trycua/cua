@@ -40,7 +40,7 @@ use core_foundation::{
     string::CFString,
 };
 use cua_driver_contract::WindowKind;
-use cua_driver_core::os_backend::{Refusal, RefusalCode};
+use cua_driver_core::os::{Refusal, RefusalCode};
 use cua_driver_core::{desktop_state::desktop, window_target::z_index_from_front_to_back};
 use serde::{Deserialize, Serialize};
 use std::{

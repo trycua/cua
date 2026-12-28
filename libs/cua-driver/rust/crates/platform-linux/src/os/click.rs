@@ -46,11 +46,11 @@ use crate::{
     },
 };
 use anyhow::Result;
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, EvidenceKind},
     desktop_state::{spawn_blocking, Dispatch, Window},
-    os_backend::{Aimed, Attempt, Click, Clicks, DeliveryOutcome, Input, Perform, Refusal},
+    os::{Aimed, Attempt, Click, DeliveryOutcome, Input, Refusal},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 
@@ -173,11 +173,22 @@ impl Aim {
     }
 }
 
-#[async_trait]
-impl Perform<Click> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Click, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_click(&self, input: Input<Self, Click>) -> Sent {
+        if input.desktop {
+            return self.click_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::click_aim, Self::click_show).await?;
+        if let Attempt::Done(sent) = self.control_press(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::click_front, Self::bg_pointer, Self::fg_pointer)
+            .await
+    }
+
+    async fn click_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let (press, call) = (Press::of(&input.action), &input.call);
         let (x, y) = input.point.unwrap_or_default();
         let wayland = is_wayland();
@@ -209,7 +220,7 @@ impl Perform<Click> for Native {
         Ok(super::sent::on_desktop())
     }
 
-    async fn aim(&self, input: &Input<Self, Click>) -> Result<Aim, Refusal> {
+    async fn click_aim(&self, input: &Input<Self, Click>) -> Result<Aim, Refusal> {
         let (press, call, pid) = (Press::of(&input.action), &input.call, input.pid);
         let xid = input.window_id.unwrap_or_default();
         if call.delivery.is_foreground() && press.modified() {
@@ -300,13 +311,13 @@ impl Perform<Click> for Native {
         })
     }
 
-    async fn show(&self, act: &Aimed<Self, Click>) {
+    async fn click_show(&self, act: &Act) {
         act.aim.show(&self.state, &cursor::key(&act.input.call));
     }
 
     /// A compositor's seat and the nested compositor's socket address one
     /// window, whatever is in front.
-    fn front(&self, act: &Aimed<Self, Click>) -> Option<Front> {
+    fn click_front(&self, act: &Act) -> Option<Front> {
         let aim = &act.aim;
         if aim.seat.is_some() || is_inject_mode() {
             return None;
@@ -322,9 +333,8 @@ impl Perform<Click> for Native {
     }
 }
 
-#[async_trait]
-impl Clicks for Native {
-    async fn control_press(&self, act: &mut Aimed<Self, Click>) -> Result<Attempt, Refusal> {
+impl Native {
+    async fn control_press(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let (pid, delivery) = (act.input.pid, act.input.call.delivery);
         let (aim, xid, plain) = (&act.aim, act.aim.xid, act.aim.press.plain_left());
         let token = match &aim.target {
@@ -373,7 +383,7 @@ impl Clicks for Native {
         Ok(Attempt::Fallback)
     }
 
-    async fn bg_pointer(&self, act: Aimed<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_pointer(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let (pid, xid) = (act.input.pid, act.aim.xid);
         let (button, count) = (act.aim.press.button, act.aim.press.count);
         let (call, inject) = (act.input.call.clone(), is_inject_mode());
@@ -417,11 +427,7 @@ impl Clicks for Native {
         act.aim.located(worked(sent.await))
     }
 
-    fn fg_pointer(
-        &self,
-        front: &ForegroundGuard,
-        act: &Aimed<Self, Click>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_pointer(&self, front: &ForegroundGuard, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let (pid, aim, press) = (act.input.pid, &act.aim, &act.aim.press);
         if let Target::Element {
             token,
@@ -496,7 +502,7 @@ impl Native {
     /// has none and a pointer may still press there.
     async fn at_point(
         &self,
-        act: &Aimed<Self, Click>,
+        act: &Act,
         local: (f64, f64),
         accessible_only: bool,
     ) -> Option<Result<DeliveryOutcome, Refusal>> {

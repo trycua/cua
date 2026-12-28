@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+use super::{Os, Refusal};
+use crate::{
+    command::{Call, DeliveryMode, Pixels},
+    element_token::ResolvedElement,
+    observations::SnapshotPayload,
+    security_prompt::PromptInput,
+};
+use cua_driver_contract::{ScrollBy, ScrollDirection};
+use std::sync::Arc;
+
+pub struct Key {
+    pub key: String,
+    pub modifiers: Vec<String>,
+    /// Hold the background lock across the check, the keys and the readback.
+    pub locked: bool,
+}
+
+pub struct Text {
+    pub text: String,
+    /// The pause between characters, if the caller asked for one.
+    pub delay_ms: Option<u64>,
+    pub locked: bool,
+}
+
+/// One action on one resolved target. A token's window takes precedence over
+/// an inferred one.
+pub struct Input<B: Os, T> {
+    pub call: Call,
+    pub action: T,
+    pub desktop: bool,
+    pub pid: u32,
+    pub window_id: Option<u64>,
+    pub element: ResolvedElement<<B::Snapshot as SnapshotPayload>::Element>,
+    pub point: Option<(f64, f64)>,
+}
+impl<B: Os, T> Input<B, T> {
+    pub fn index(&self) -> Option<usize> {
+        match &self.element {
+            ResolvedElement::None => None,
+            ResolvedElement::Element { element_index, .. } => Some(*element_index),
+        }
+    }
+}
+/// Maximum number of waypoints accepted by `drag.path`.
+pub const MAX_DRAG_WAYPOINTS: usize = 400;
+
+/// A press at the first waypoint, held continuously through every waypoint to
+/// the last. `path` always holds at least two finite points.
+#[derive(Clone)]
+pub struct Drag {
+    pub path: crate::drag_path::DragPath,
+    pub button: String,
+    pub modifiers: Vec<String>,
+    pub duration_ms: u64,
+}
+
+impl<B: Os> Input<B, Drag> {
+    /// Both ends, scaled from the caller's pixels.
+    pub fn ends(&self, ratio: f64) -> [(f64, f64); 2] {
+        scale_points([self.action.path.start(), self.action.path.end()], ratio)
+    }
+
+    /// All ordered waypoints, scaled from the caller's pixels.
+    pub fn waypoints(&self, ratio: f64) -> Vec<(f64, f64)> {
+        self.action
+            .path
+            .waypoints()
+            .iter()
+            .map(|&(x, y)| (x * ratio, y * ratio))
+            .collect()
+    }
+}
+pub fn scale_points<const N: usize>(points: [(f64, f64); N], ratio: f64) -> [(f64, f64); N] {
+    points.map(|(x, y)| (x * ratio, y * ratio))
+}
+pub struct Scroll {
+    pub direction: ScrollDirection,
+    pub by: ScrollBy,
+    pub amount: usize,
+}
+
+impl Scroll {
+    /// Content coordinates in screen order. Right and down are positive.
+    pub fn delta(&self, step: i32) -> (i32, i32) {
+        match self.direction {
+            ScrollDirection::Up => (0, -step),
+            ScrollDirection::Down => (0, step),
+            ScrollDirection::Right => (step, 0),
+            ScrollDirection::Left => (-step, 0),
+        }
+    }
+}
+
+/// The longest wait for a focus click to take effect before keys follow it.
+pub const FOCUS_CLICK_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// A keyboard tool's preliminary click uses the same snapshot, session,
+/// coordinate transform and structured refusals as a standalone click.
+pub struct FocusClick<'a> {
+    pub pid: u32,
+    pub window_id: Option<u64>,
+    pub point: (f64, f64),
+    /// `point` is in native window pixels, not screenshot pixels.
+    pub native: bool,
+    pub parent: &'a Call,
+}
+
+impl FocusClick<'_> {
+    pub fn call(&self, foreground: bool) -> Call {
+        let mut call = self.parent.clone();
+        call.delivery = if foreground {
+            DeliveryMode::Foreground
+        } else {
+            DeliveryMode::BackgroundStrict
+        };
+        call.pixels = if self.native {
+            Pixels::Native
+        } else {
+            Pixels::Screenshot
+        };
+        // Placing the focus never answers a security prompt.
+        call.prompt = PromptInput::Refuse;
+        call.capture_id = None;
+        call.desktop_read = None;
+        call
+    }
+
+    pub async fn send<B: Os>(&self, os: &B, foreground: bool) -> Result<(), Refusal> {
+        let call = self.call(foreground);
+        os.admit_pid(self.pid, call.prompt)?;
+        let focus_only = os.capabilities().focus_without_press && !foreground;
+        let click = Input {
+            call,
+            action: Click {
+                button: "left".into(),
+                count: 1,
+                modifiers: Vec::new(),
+                action: if focus_only { "focus" } else { "press" }.into(),
+                debug_image_out: None,
+                recorded: None,
+            },
+            desktop: false,
+            pid: self.pid,
+            window_id: self.window_id,
+            element: ResolvedElement::None,
+            point: Some(self.point),
+        };
+        os.click(click).await?;
+        if !crate::desktop_state::DesktopMode::foreground() {
+            os.settle_focus_click(self.window_id, foreground).await;
+        }
+        Ok(())
+    }
+}
+
+/// A pointer move without a button press. Without a window it moves only the
+/// drawn cursor.
+pub struct Hover {
+    pub dwell_ms: Option<u64>,
+}
+
+pub struct Click {
+    pub button: String,
+    pub count: usize,
+    pub modifiers: Vec<String>,
+    pub action: String,
+    /// Where to write an image of the clicked point, for diagnostics.
+    pub debug_image_out: Option<String>,
+    /// Set when the call's turn is being recorded. A backend that moves the
+    /// aim while it prepares the target captures the final one here.
+    pub recorded: Option<Arc<crate::recording::DispatchClick>>,
+}
+
+impl<B: Os> Input<B, Click> {
+    /// Recording precedes admission. Use the named image's own transform even
+    /// if a newer screenshot has since replaced the window's default scale.
+    pub(crate) fn recording_point(&self, os: &B) -> Option<(f64, f64)> {
+        use crate::capture_runtime::CaptureTarget;
+        let (x, y) = self.point?;
+        if let Some(id) = &self.call.capture_id {
+            let captures = os.captures()?;
+            let binding = captures.session_binding(self.call.session()).ok()?;
+            let capture = captures
+                .read_for_perception(id.parse().ok()?, &binding)
+                .ok()?;
+            let target = if self.desktop {
+                CaptureTarget::PrimaryDesktop
+            } else {
+                CaptureTarget::Window {
+                    pid: self.pid,
+                    window_id: self.window_id?,
+                }
+            };
+            return (capture.target() == &target)
+                .then(|| capture.screenshot_to_action().apply(x, y));
+        }
+        if self.desktop || self.call.desktop_frame {
+            return Some((x, y));
+        }
+        let scale = os
+            .snapshots()
+            .screenshot_scale(self.pid as i32, self.window_id, &self.call)
+            .ok()?;
+        Some((x * scale, y * scale))
+    }
+}

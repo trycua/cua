@@ -6,7 +6,7 @@
 use super::geometry::Rect;
 use crate::routes::Backend;
 use anyhow::{bail, Context, Result};
-use cua_driver_core::os_backend::Monitor;
+use cua_driver_core::os::Monitor;
 
 const MAX_LOGICAL_PIXELS: u64 = 64 * 1024 * 1024;
 

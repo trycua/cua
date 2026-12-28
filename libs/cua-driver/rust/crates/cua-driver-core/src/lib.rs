@@ -117,7 +117,7 @@ pub mod lanes;
 pub mod launch_guard;
 pub mod mcp_result;
 pub mod observations;
-pub mod os_backend;
+pub mod os;
 pub mod pacing;
 pub mod paths;
 pub mod perception_client;

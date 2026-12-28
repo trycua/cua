@@ -4,7 +4,7 @@
 //! Reading and writing text through UI Automation, off the input queue.
 
 use super::{fg_bypass::run_with_uwp_bypass, snapshot::RetainedElement};
-use cua_driver_core::os_backend::{Refusal, RefusalCode};
+use cua_driver_core::os::{Refusal, RefusalCode};
 use std::mem::ManuallyDrop;
 use windows::core::{Interface, BOOL, BSTR};
 use windows::Win32::UI::Accessibility::{

@@ -4,9 +4,7 @@
 use crate::{wayland, x11::WindowInfo};
 use cua_driver_core::{
     accessibility::Frame,
-    os_backend::{
-        Pid, Refusal, WindowDetail, WindowId, WindowInventory, WindowRecord, WindowScope,
-    },
+    os::{Pid, Refusal, WindowDetail, WindowId, WindowInventory, WindowRecord, WindowScope},
 };
 
 impl From<&WindowInfo> for WindowRecord {
@@ -49,7 +47,7 @@ pub(crate) fn list(scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
 #[cfg(test)]
 mod tests {
     use crate::{test_env, wayland::ENABLE_WAYLAND_ENV};
-    use cua_driver_core::os_backend::Operation;
+    use cua_driver_core::os::Operation;
     use serde_json::json;
 
     #[tokio::test]

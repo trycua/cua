@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The native steps behind [`cua_driver_core::os_backend::OsBackend`]. Their order, state and
+//! The native steps behind [`cua_driver_core::os::Os`]. Their order, state and
 //! answers belong to core.
 
 pub(crate) mod agent_display;
@@ -38,7 +38,7 @@ pub(crate) mod windows;
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use cua_driver_core::{os_backend::Refusal, protocol::ToolResult};
+    use cua_driver_core::{os::Refusal, protocol::ToolResult};
 
     /// The object a client reads beside the message.
     pub(crate) fn published(refusal: Refusal) -> serde_json::Value {

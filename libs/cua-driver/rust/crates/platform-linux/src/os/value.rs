@@ -33,13 +33,16 @@ use crate::{
     wayland::is_wayland,
 };
 use anyhow::Error;
-use async_trait::async_trait;
+use cua_driver_core::{
+    action_record::ActualDelivery,
+    os::{act, Sent},
+};
 use cua_driver_core::{
     action_record::{ActionTransport, EvidenceKind},
     desktop_state::{spawn_blocking, Window},
-    os_backend::{
-        notes, Aimed, Committed, DeliveryOutcome, Held, Input, Perform, Refusal, RefusalCode,
-        SignalToken, Values, Written,
+    os::{
+        notes, Aimed, Committed, DeliveryOutcome, Held, Input, Refusal, RefusalCode, Signal,
+        Written,
     },
     typed_text::values_agree,
 };
@@ -50,11 +53,64 @@ pub(crate) struct Aim {
     token: TokenElement,
 }
 
-#[async_trait]
-impl Perform<String> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, String, Aim>;
 
-    async fn aim(&self, input: &Input<Self, String>) -> Result<Aim, Refusal> {
+impl Native {
+    pub(super) async fn send_value(&self, input: Input<Self, String>) -> Sent {
+        let mut act = Aimed::prepare(self, input, Self::value_aim, Self::value_show).await?;
+        let written = self.control_set_value(&mut act).await?;
+        let sent = match written {
+            Written::Done(sent) => sent,
+            Written::Accepted(sent) => {
+                let os = self.clone();
+                let read = cua_driver_core::desktop_state::spawn_blocking(move || {
+                    act::confirm_write(
+                        sent,
+                        &act.input.action,
+                        || os.control_read_value(&act),
+                        os.watch_value(&act),
+                    )
+                });
+                read.await.map_err(Refusal::task)?
+            }
+            Written::NeedsTyping => {
+                if let Some(front) = act.front(self, Self::value_front) {
+                    return act::held(self, front, move |os, guard| {
+                        os.retype(&Held::Front(guard), &act)
+                    })
+                    .await;
+                }
+                let os = self.clone();
+                return self
+                    .hold_keys(act, move |keys, act| os.retype(&Held::Behind(keys), act))
+                    .await;
+            }
+        };
+        Ok(sent)
+    }
+    fn retype(
+        &self,
+        held: &Held<'_, crate::interaction::ForegroundGuard, KeyHold>,
+        act: &Act,
+    ) -> Sent {
+        self.control_focus(held, act)?;
+        let mode = match held {
+            Held::Front(_) => ActualDelivery::Foreground,
+            Held::Behind(_) => ActualDelivery::Background,
+        };
+        act::Edit {
+            read: &|| self.control_read_value(act),
+            watch: &|| self.watch_value(act),
+            ready: &|| true,
+            select: &|| self.select_value(held, act),
+            send: &|text| self.send_text_chunk(held, act, text),
+            delete: &|| self.delete_selection(held, act),
+            commit: &|| self.commit_value(held, act),
+        }
+        .retype(&act.input.action, self.typed_by(held), mode, || None)
+    }
+
+    async fn value_aim(&self, input: &Input<Self, String>) -> Result<Aim, Refusal> {
         let (pid, xid) = (input.pid, input.window_id.unwrap_or_default());
         admit_keys(pid, xid).await?;
         let token = prove_token_element(pid, &input.element).await?;
@@ -65,13 +121,13 @@ impl Perform<String> for Native {
         })
     }
 
-    async fn show(&self, act: &Aimed<Self, String>) {
+    async fn value_show(&self, act: &Act) {
         let (call, Window { pid, id: xid }) = (&act.input.call, act.aim.window);
         let token = Some(act.aim.token.clone());
         cursor::reveal_keyboard(&self.state, call, pid, xid, token, None, true).await;
     }
 
-    fn front(&self, act: &Aimed<Self, String>) -> Option<Front> {
+    fn value_front(&self, act: &Act) -> Option<Front> {
         let budget = foreground_budget(act.input.action.len());
         let (options, mode) = (ForegroundOptions::keyboard(), session_policy().menu);
         Some(Front::new(act.aim.window, options, mode, budget))
@@ -96,7 +152,7 @@ impl KeyHold {
 /// Ends a wait when the field says that something in it changed.
 struct ValueSignal(Option<Changes>);
 
-impl SignalToken for ValueSignal {
+impl ValueSignal {
     fn wait(&mut self, limit: Duration) {
         match &mut self.0 {
             Some(changes) => changes.pause(READ_GAP, limit),
@@ -105,9 +161,11 @@ impl SignalToken for ValueSignal {
     }
 }
 
-type Act = Aimed<Native, String>;
-
-fn strike(held: &Held<'_, Native>, act: &Act, keys: Keystrokes<'_>) -> Result<(), Refusal> {
+fn strike(
+    held: &Held<'_, crate::interaction::ForegroundGuard, KeyHold>,
+    act: &Act,
+    keys: Keystrokes<'_>,
+) -> Result<(), Refusal> {
     match (held, keys) {
         (Held::Front(front), keys) => front.run(|req| keys.by_xtest(req)).map_err(input_refusal),
         (Held::Behind(hold), keys) => {
@@ -122,8 +180,7 @@ fn strike(held: &Held<'_, Native>, act: &Act, keys: Keystrokes<'_>) -> Result<()
     }
 }
 
-#[async_trait]
-impl Values for Native {
+impl Native {
     /// A focus-free accessibility write on the exact snapshot object, or, for
     /// a combo box, an option picked from its popup.
     async fn control_set_value(&self, act: &mut Act) -> Result<Written, Refusal> {
@@ -177,8 +234,6 @@ impl Values for Native {
         }
     }
 
-    type KeyHold = KeyHold;
-
     /// Whatever the keys open may take the focus: guard and restore.
     async fn hold_keys<J>(&self, act: Act, job: J) -> Result<DeliveryOutcome, Refusal>
     where
@@ -197,12 +252,19 @@ impl Values for Native {
         sent.map(|sent| with_focus_guard(sent, guard.as_ref()))
     }
 
-    fn typed_by(&self, held: &Held<'_, Self>) -> ActionTransport {
+    fn typed_by(
+        &self,
+        held: &Held<'_, crate::interaction::ForegroundGuard, KeyHold>,
+    ) -> ActionTransport {
         typed_by(matches!(held, Held::Front(_)))
     }
 
     /// Click into the field.
-    fn control_focus(&self, held: &Held<'_, Self>, act: &Act) -> Result<(), Refusal> {
+    fn control_focus(
+        &self,
+        held: &Held<'_, crate::interaction::ForegroundGuard, KeyHold>,
+        act: &Act,
+    ) -> Result<(), Refusal> {
         let Aim { window, token } = &act.aim;
         let xid = window.id;
         let at = element_local_center(window.pid, token, xid).map_err(input_refusal)?;
@@ -228,24 +290,42 @@ impl Values for Native {
         Some(if same { value.clone() } else { shown })
     }
 
-    fn watch_value(&self, act: &Act) -> impl SignalToken {
-        ValueSignal(act.aim.token.object().ok().map(Changes::of))
+    fn watch_value(&self, act: &Act) -> Signal {
+        let mut signal = ValueSignal(act.aim.token.object().ok().map(Changes::of));
+        Box::new(move |limit| signal.wait(limit))
     }
 
-    fn select_value(&self, held: &Held<'_, Self>, act: &Act) -> Result<(), Refusal> {
+    fn select_value(
+        &self,
+        held: &Held<'_, crate::interaction::ForegroundGuard, KeyHold>,
+        act: &Act,
+    ) -> Result<(), Refusal> {
         strike(held, act, Keystrokes::Chord("a", &["ctrl"]))
     }
 
-    fn send_text_chunk(&self, held: &Held<'_, Self>, act: &Act, text: &str) -> Result<(), Refusal> {
+    fn send_text_chunk(
+        &self,
+        held: &Held<'_, crate::interaction::ForegroundGuard, KeyHold>,
+        act: &Act,
+        text: &str,
+    ) -> Result<(), Refusal> {
         strike(held, act, Keystrokes::Text(text, TypePacing::default()))
     }
 
-    fn delete_selection(&self, held: &Held<'_, Self>, act: &Act) -> Result<(), Refusal> {
+    fn delete_selection(
+        &self,
+        held: &Held<'_, crate::interaction::ForegroundGuard, KeyHold>,
+        act: &Act,
+    ) -> Result<(), Refusal> {
         strike(held, act, Keystrokes::Chord("Delete", &[]))
     }
 
     /// Toolkits commit a typed value as the focus leaves the field.
-    fn commit_value(&self, held: &Held<'_, Self>, act: &Act) -> Result<Committed, Refusal> {
+    fn commit_value(
+        &self,
+        held: &Held<'_, crate::interaction::ForegroundGuard, KeyHold>,
+        act: &Act,
+    ) -> Result<Committed, Refusal> {
         strike(held, act, Keystrokes::Chord("Tab", &[]))?;
         settle_client(act.aim.window.id, COMMIT_SETTLE);
         Ok(Committed::default())

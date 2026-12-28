@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::permissions_report::{report, Found};
-use cua_driver_core::{desktop_state::spawn_blocking, os_backend::PermissionReport};
+use cua_driver_core::{desktop_state::spawn_blocking, os::PermissionReport};
 use x11rb::rust_connection::RustConnection;
 
 pub(super) async fn read() -> PermissionReport {

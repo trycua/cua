@@ -2364,7 +2364,7 @@ mod tests {
     #[test]
     fn hid_pointer_primitives_send_nothing_onto_a_security_prompt() {
         use crate::security_prompt::fixture::PromptShown;
-        use cua_driver_core::os_backend::{Refusal, RefusalCode};
+        use cua_driver_core::os::{Refusal, RefusalCode};
         type Primitive = fn(PromptInput) -> anyhow::Result<()>;
         let primitives: [(&str, Primitive); 5] = [
             ("click_desktop", |prompt| {
@@ -2418,7 +2418,7 @@ mod tests {
     #[test]
     fn a_hid_drag_is_refused_when_either_end_is_on_a_prompt() {
         use crate::security_prompt::fixture::PromptShown;
-        use cua_driver_core::os_backend::{Refusal, RefusalCode};
+        use cua_driver_core::os::{Refusal, RefusalCode};
         // The prompt covers (100..200, 100..200); the other end is off it.
         let _prompt = PromptShown::over((100.0, 100.0, 100.0, 100.0));
         for (from, to) in [

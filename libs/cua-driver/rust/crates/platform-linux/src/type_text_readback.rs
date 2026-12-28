@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
-    os_backend::{notes, DeliveryOutcome},
+    os::{notes, DeliveryOutcome},
     typed_text::ReadbackVerdict,
 };
 

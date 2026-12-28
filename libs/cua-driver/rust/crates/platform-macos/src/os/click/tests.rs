@@ -10,7 +10,7 @@ use crate::{
 };
 use cua_driver_core::{
     action_record::{ActionEffect, ActualDelivery, EscalationKind, EvidenceKind},
-    os_backend::RefusalCode,
+    os::RefusalCode,
 };
 use std::{cell::Cell, time::Duration};
 

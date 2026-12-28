@@ -13,7 +13,7 @@ use crate::focus::{self, foreground_refused, window_label, Fronted};
 use anyhow::{anyhow, bail, Result};
 use cua_driver_core::desktop_state::{desktop, DesktopMode, Dispatch, Worker};
 use cua_driver_core::drag_path::DragPath;
-use cua_driver_core::os_backend::{Click, Drag, Refusal, RefusalCode};
+use cua_driver_core::os::{Click, Drag, Refusal, RefusalCode};
 use cua_driver_core::pacing;
 use std::thread::sleep;
 use std::time::{Duration, Instant};

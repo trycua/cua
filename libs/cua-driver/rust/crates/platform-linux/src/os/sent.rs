@@ -23,7 +23,7 @@ use anyhow::Error;
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
     desktop_state::Window,
-    os_backend::{notes, DeliveryOutcome, Refusal},
+    os::{notes, DeliveryOutcome, Refusal},
 };
 
 pub(crate) fn behind(transport: ActionTransport) -> DeliveryOutcome {

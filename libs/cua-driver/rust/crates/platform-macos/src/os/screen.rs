@@ -6,7 +6,7 @@ use core_graphics::display::{
     CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGDisplayRegisterReconfigurationCallback,
     CGMainDisplayID,
 };
-use cua_driver_core::os_backend::{
+use cua_driver_core::os::{
     DesktopDetail, Display, Pointer, PointerSource, RawDesktop, Refusal, RefusalCode,
 };
 use std::sync::{

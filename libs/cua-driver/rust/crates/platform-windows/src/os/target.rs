@@ -20,7 +20,7 @@ use cua_driver_core::{
     command::Call,
     desktop_state::{desktop, spawn_blocking},
     element_token::ResolvedElement,
-    os_backend::{Effect, Input, Refusal, RefusalCode},
+    os::{Effect, Input, Refusal, RefusalCode},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use std::time::{Duration, Instant};
@@ -581,9 +581,7 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::{
-        observations::SnapshotPayload, os_backend::Operation, protocol::ToolResult,
-    };
+    use cua_driver_core::{observations::SnapshotPayload, os::Operation, protocol::ToolResult};
     use serde_json::{json, Value};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

@@ -10,14 +10,12 @@ use crate::input::{
     delivery::{self, Event},
     mouse, NoActivateGuard,
 };
-use async_trait::async_trait;
 use cua_driver_contract::{ScrollBy, ScrollDirection};
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
     desktop_state::spawn_blocking,
-    os_backend::{
-        Aimed, Attempt, DeliveryOutcome, Input, Perform, Refusal, RefusalCode, Scroll, Scrolls,
-    },
+    os::{Aimed, Attempt, DeliveryOutcome, Input, Refusal, RefusalCode, Scroll},
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
@@ -53,11 +51,22 @@ fn detents(action: &Scroll, page: i32) -> (i32, bool) {
     }
 }
 
-#[async_trait]
-impl Perform<Scroll> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Scroll, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_scroll(&self, input: Input<Self, Scroll>) -> Sent {
+        if input.desktop {
+            return self.scroll_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::scroll_aim, Self::scroll_show).await?;
+        if let Attempt::Done(sent) = self.control_scroll(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::scroll_front, Self::bg_scroll, Self::fg_scroll)
+            .await
+    }
+
+    async fn scroll_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
         let (x, y) = input.point.unwrap_or_default();
         // On the desktop a page is one detent too.
         let (ticks, horizontal) = detents(&input.action, 1);
@@ -65,7 +74,7 @@ impl Perform<Scroll> for Native {
         Ok(on_desktop())
     }
 
-    async fn aim(&self, input: &Input<Self, Scroll>) -> Result<Aim, Refusal> {
+    async fn scroll_aim(&self, input: &Input<Self, Scroll>) -> Result<Aim, Refusal> {
         let target = Target::of(input).await?;
         target.refuse_unready(false).await?;
         let (mut at, mut wheel) = (None, None);
@@ -83,24 +92,23 @@ impl Perform<Scroll> for Native {
     }
 
     /// Only a wheel has a place the user could look at.
-    async fn show(&self, act: &Aimed<Self, Scroll>) {
+    async fn scroll_show(&self, act: &Act) {
         if let Some(Wheel { at, .. }) = act.aim.wheel {
             self.show_keys(&act.input.call, act.aim.target.hwnd, Some(at));
         }
     }
 
-    fn front(&self, act: &Aimed<Self, Scroll>) -> Option<Front> {
+    fn scroll_front(&self, act: &Act) -> Option<Front> {
         act.aim.target.front(Purpose::Pointer)
     }
 }
 
-#[async_trait]
-impl Scrolls for Native {
+impl Native {
     /// WebView2/Tauri hosts can expose the indexed scroll container through
     /// UIA while their top-level HWND ignores WM_VSCROLL. The message path
     /// remains the fallback for native Win32 scrollbars. A Chromium top
     /// level is refused only after this route fails, never before it.
-    async fn control_scroll(&self, act: &mut Aimed<Self, Scroll>) -> Result<Attempt, Refusal> {
+    async fn control_scroll(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let target = &act.aim.target;
         let Some(element) = target.element().filter(|element| element.is_uia()).cloned() else {
             return Ok(Attempt::Fallback);
@@ -146,7 +154,7 @@ impl Scrolls for Native {
         Ok(Attempt::Done(done.by("UIA Scroll")))
     }
 
-    async fn bg_scroll(&self, act: Aimed<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_scroll(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
         let hwnd = aim.target.hwnd;
         if let Some(wheel) = aim.wheel {
@@ -172,11 +180,7 @@ impl Scrolls for Native {
     /// A wheel at the point, or at the window's center. It is routed to the
     /// window under the pointer as queue-origin input, which Chromium and GTK
     /// accept.
-    fn fg_scroll(
-        &self,
-        _front: &Fronted,
-        act: &Aimed<Self, Scroll>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_scroll(&self, _front: &Fronted, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let target = &act.aim.target;
         let center = || window_center(target.pid, target.hwnd);
         let at = act.aim.at.or_else(center).ok_or_else(|| {
@@ -296,7 +300,7 @@ fn post_scrollbar(
 #[cfg(test)]
 mod element_refusal_tests {
     use super::super::backend::{live_uia_root_snapshot, Native};
-    use cua_driver_core::os_backend::Operation;
+    use cua_driver_core::os::Operation;
 
     #[tokio::test]
     #[ignore = "needs a live UIA root (interactive desktop); drives the per-process gate"]

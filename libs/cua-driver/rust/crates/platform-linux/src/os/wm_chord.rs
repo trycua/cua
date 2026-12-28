@@ -14,7 +14,7 @@ use crate::{
 use cua_driver_core::{
     action_record::{ActionTransport, EvidenceKind},
     desktop_state::spawn_blocking,
-    os_backend::{notes, DeliveryOutcome, Refusal},
+    os::{notes, DeliveryOutcome, Refusal},
 };
 use std::time::Duration;
 

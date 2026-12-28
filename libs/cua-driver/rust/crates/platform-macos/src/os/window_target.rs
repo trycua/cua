@@ -4,7 +4,7 @@
 //! Which window a call that names only a process means.
 
 use cua_driver_core::{
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
     window_target::WindowTargetCandidate,
 };
 

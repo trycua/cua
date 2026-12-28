@@ -21,7 +21,7 @@ use crate::{
 use anyhow::{Context, Result};
 use cua_driver_core::{
     action_record::ActionTransport,
-    os_backend::{DragShape, ParallelDrag, PointerDrag, Refusal},
+    os::{DragShape, ParallelDrag, PointerDrag, Refusal},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use std::{sync::Arc, time::Duration};

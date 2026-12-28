@@ -5,7 +5,7 @@
 
 use crate::{
     engine::observe::{response, DesktopObservation},
-    os_backend::DesktopDetail,
+    os::DesktopDetail,
     protocol::{Content, ToolResult},
     window_state_view::append_capture_id,
     wire,

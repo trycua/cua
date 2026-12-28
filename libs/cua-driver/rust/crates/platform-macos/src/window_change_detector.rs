@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use cua_driver_core::{
     action_record::ActionEffect,
     desktop_state::{desktop, DesktopState, Dispatch, Window},
-    os_backend::{Changes as Seen, DeliveryOutcome},
+    os::{Changes as Seen, DeliveryOutcome},
     window_observation::{window_change_timeout, MacReport},
 };
 

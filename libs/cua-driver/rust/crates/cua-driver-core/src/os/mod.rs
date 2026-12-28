@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Desktop operations share a typed adapter. The session controls access
+//! and input lanes. Native code owns OS handles, native
+//! events and the lifetime of observations made on that OS.
+
+mod cursor;
+pub use cursor::{CursorAnswer, CursorCommand};
+mod input;
+pub use input::{
+    scale_points, Click, Drag, FocusClick, Hover, Input, Key, Scroll, Text, FOCUS_CLICK_SETTLE,
+    MAX_DRAG_WAYPOINTS,
+};
+#[cfg(test)]
+mod boundary_guard;
+mod effect;
+mod native;
+mod outcome;
+
+mod permissions;
+mod reading;
+mod refusal;
+
+mod types;
+
+pub use crate::engine::act::{self, Aimed, Attempt, Committed, Held, Sent, Written};
+pub use crate::engine::{
+    activate::{
+        await_process, borrow_window, bring_window, Activation, AppFront, FrontView, Requested,
+    },
+    apps::{Applications, WindowFilter},
+    frame::{whole_pixels, FrameReadback, Rect},
+    launch::{
+        is_protected_host, launched_process_running, owner_of_launch, windows_target, Launch,
+        LaunchOwner, LaunchSearch, Launched, PERMISSIONS_HOST_REQUEST_ARG,
+    },
+    windows::{ActivateWindow, Menu},
+};
+pub use crate::wire::extra::*;
+pub(crate) use effect::with_foreground;
+pub use effect::{wait_for_effect, AfterRelease, FeedSignal, Signal};
+pub use native::{
+    AppList, AppNames, DesktopDetail, Display, Distorted, LaunchBy, Monitor, Monitors,
+    OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated, WindowDetail,
+    WindowInventory, WindowRecord, WindowScope,
+};
+pub use outcome::{notes, Changes, DeliveryOutcome, Did, ElementName, Place};
+pub use permissions::*;
+pub(crate) use reading::FocusProbe;
+pub use reading::{
+    backing_scale, AttemptOutcome, Extent, IntegrityBar, NativeFacts, OpenKind, OpenWindow,
+    PidWindow, ProcessTree, RawTree, Renderer, ShotAttempt, ShotRead, ShotRequest, TreeCount,
+    TreeRows, TreeScope, TreeSource, TreeWalk, WindowFacts, WindowShot, FRAME_MISMATCH,
+};
+pub use refusal::{Effect, Fault, PixelPoint, Refusal, RefusalCode};
+pub use types::{Pid, WindowId, WindowTarget};
+
+use crate::{
+    action_record::ActionTransport,
+    background_input::{BackgroundAction, BackgroundTargetFacts},
+    browser::platform::BrowserPlatform,
+    capture_runtime::CaptureService,
+    recording::EvidenceSource,
+    security_prompt::PromptInput,
+};
+use async_trait::async_trait;
+use cua_driver_contract::Platform;
+use std::{sync::Arc, time::Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Click,
+    Hover,
+    PressKey,
+    TypeText,
+    Scroll,
+    Drag,
+    SetValue,
+    Window,
+    Desktop,
+    ListWindows,
+    Activate,
+    ListApps,
+    Launch,
+    Kill,
+    SetFrame,
+    Menu,
+    SetCursor,
+    CursorState,
+    Permissions,
+    /// The tools of one OS.
+    AgentDisplay,
+    ParallelDrag,
+    WindowReport,
+}
+
+/// A clone shares the native session, snapshot store and capture service.
+/// No native handles cross the platform boundary. As an [`EvidenceSource`] it
+/// also shows the registry's recorder what each action did.
+#[async_trait]
+pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
+    const PLATFORM: Platform;
+    type Snapshot: crate::observations::SnapshotPayload<Element: Send + Sync>;
+    fn snapshots(&self) -> &crate::observations::Observations<Self::Snapshot>;
+
+    /// A session gets fresh observations and capture generations. Everything
+    /// else (native queues, configuration and overlay) remains shared.
+    fn bind(
+        &self,
+        _rows: Arc<crate::observations::Observations<Self::Snapshot>>,
+        _captures: Arc<CaptureService>,
+    ) -> Self {
+        self.clone()
+    }
+    fn resolver(&self, _op: Operation) -> Option<crate::window_target::TargetResolver> {
+        None
+    }
+    fn capabilities(&self) -> OsCapabilities;
+
+    /// Refuse a process that input may not reach, before anything about the
+    /// target is resolved.
+    fn admit_pid(&self, _pid: u32, _prompt: PromptInput) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    fn processes(&self) -> Option<&dyn BrowserPlatform> {
+        None
+    }
+    async fn fingerprint(&self, pid: i64) -> Option<crate::browser::ProcessFingerprint> {
+        self.processes()?.process_fingerprint(pid).await
+    }
+    fn app_bundle(&self, pid: u32) -> Option<String> {
+        self.app_names(pid).bundle_id
+    }
+    fn has_independent_input_lane(&self, name: &str) -> bool {
+        name == "drag" && self.capabilities().independent_drag
+    }
+    fn process_instance(&self, _window: &Self::Window) -> Option<u64> {
+        None
+    }
+    fn applications(&self) -> AppList;
+    /// Start what the call names in the background, and wait for its window
+    /// as long as its kind of app may take.
+    async fn launch(&self, launch: Launch) -> Result<Launched, Refusal>;
+    /// End a process at once, and see it end where the OS can tell.
+    fn terminate(&self, pid: u32) -> Result<Terminated, Refusal>;
+    /// The windows in `scope`. A pid the window system does not report is
+    /// asked about as 0.
+    fn windows(&self, scope: WindowScope<'_>) -> Result<WindowInventory, Refusal>;
+    /// What else `pid` is called.
+    fn app_names(&self, _pid: u32) -> AppNames {
+        AppNames::default()
+    }
+    /// The app that has the foreground.
+    fn front_app(&self) -> Option<(Pid, String)> {
+        None
+    }
+    /// Put the window, or the app, a call names in front, and leave it there.
+    /// Returns once the OS says who is, which need not be the target.
+    async fn bring_forward(&self, target: &ActivateWindow) -> Result<Activation, Refusal>;
+    /// What an action takes to the front, and what native code needs to do so
+    /// from the thread that sends it.
+    type Front: Send + 'static;
+    /// Dropping it gives back the front window, the focus and the pointer.
+    type ForegroundGuard;
+    fn after_release(_guard: &Self::ForegroundGuard) -> AfterRelease {
+        Box::new(|sent| sent)
+    }
+    async fn click(&self, input: Input<Self, Click>) -> Sent;
+    async fn hover(&self, input: Input<Self, Hover>) -> Sent;
+    async fn drag(&self, input: Input<Self, Drag>) -> Sent;
+    async fn scroll(&self, input: Input<Self, Scroll>) -> Sent;
+    async fn key(&self, input: Input<Self, Key>) -> Sent;
+    async fn type_text(&self, input: Input<Self, Text>) -> Sent;
+    async fn set_value(&self, input: Input<Self, String>) -> Sent;
+    async fn invoke_menu(&self, menu: Menu) -> Sent;
+    /// Take the foreground for one action. It blocks until the target can take
+    /// input, and only `engine::act` calls it.
+    fn acquire_foreground(&self, front: Self::Front) -> Result<Self::ForegroundGuard, Refusal>;
+    /// Run the blocking `job` that takes `front`. An OS whose input can be cut
+    /// off half way bounds it here.
+    async fn in_turn<R, J>(&self, front: Self::Front, job: J) -> Result<R, Refusal>
+    where
+        R: Send + 'static,
+        J: FnOnce(Self::Front) -> R + Send + 'static,
+    {
+        let done = crate::desktop_state::spawn_blocking(move || job(front));
+        done.await.map_err(Refusal::task)
+    }
+    /// The window a menu call means when it names only the app.
+    fn default_window(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+    const WALK_LIMITS: crate::walk_defaults::WalkLimits;
+    /// The long edge a desktop image is held to when the call names none; 0
+    /// for no limit.
+    fn desktop_image_cap(&self, _session: Option<&str>) -> u32 {
+        0
+    }
+    /// Capture the primary display. `cap` lets the OS scale the image down as
+    /// it takes it.
+    fn capture_display(&self, cap: u32) -> Result<RawDesktop, Refusal>;
+    fn display(&self) -> Result<Display, Refusal>;
+    /// `None` when nothing in the session says where the pointer is.
+    fn pointer(&self) -> Result<Option<Pointer>, Refusal>;
+
+    type Window: Send + Sync + 'static;
+    /// The window of `pid` that a read without a window id is about.
+    fn window_of(&self, _pid: u32) -> PidWindow {
+        PidWindow::Listed {
+            windows: Vec::new(),
+            note: None,
+        }
+    }
+    /// Prove that the window exists and belongs to the process.
+    fn verify_window(&self, target: WindowTarget) -> Result<Self::Window, Refusal>;
+    /// Walk the window's accessibility tree within the budget. Runs beside
+    /// [`Self::capture_window`].
+    fn walk_tree(&self, window: &Self::Window, walk: &TreeWalk) -> RawTree<Self::Snapshot>;
+    fn capture_window(&self, window: &Self::Window, request: ShotRequest) -> ShotRead;
+    /// What the window system says of the window now, or why it no longer is
+    /// the one that was read.
+    fn window_facts(&self, window: &Self::Window) -> Result<WindowFacts, Refusal>;
+    /// The route [`Self::set_frame`] takes.
+    const FRAME_ROUTE: ActionTransport;
+    /// Write the window's rectangle, and read it back until it is the one
+    /// asked for or the app has had its time.
+    fn set_frame(&self, window: &Self::Window, frame: Rect) -> Result<FrameReadback, Refusal>;
+    /// Whether a web engine draws the window: its first tree takes longer.
+    fn has_web_renderer(&self, _window: &Self::Window) -> bool {
+        false
+    }
+    /// The window whose tree holds this one, when the app gives it none of
+    /// its own.
+    fn host_window(&self, _window: &Self::Window) -> Option<WindowId> {
+        None
+    }
+    /// Whether apps publish no windows because the screen is locked.
+    fn screen_locked(&self) -> bool {
+        false
+    }
+    /// What background input to the window would find, read by `deadline`.
+    fn background_facts(
+        &self,
+        _window: &Self::Window,
+        _deadline: Instant,
+    ) -> Option<(BackgroundTargetFacts, BackgroundAction)> {
+        None
+    }
+    /// The long edge a window image is held to when the call names none; 0
+    /// for no limit.
+    fn window_image_cap(&self, session: Option<&str>) -> u32;
+    /// Where images that actions may name are kept, if this session has it.
+    fn captures(&self) -> Option<&CaptureService>;
+    /// Whether an image may leave the driver now: the screen can lock after
+    /// it was taken.
+    fn admit_capture(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// What the OS lets this process do. Ask the user for it only when the
+    /// request says so and the host leaves its prompts to the driver.
+    async fn permissions(&self, request: PermissionRequest) -> PermissionReport;
+    /// A tool only this OS has, and the one it is listed after.
+    fn extension(&self) -> Option<(Operation, Operation)> {
+        None
+    }
+    /// Do what [`Self::extension`] names.
+    async fn extra(&self, _command: Extra) -> Result<ExtraAnswer, Refusal> {
+        Err(Refusal::failed("This OS has no such tool."))
+    }
+    async fn cursor(&self, command: CursorCommand) -> Result<CursorAnswer, Refusal>;
+
+    /// Wait until keys sent next reach the widget a focus click named. An
+    /// adapter returns early only on proof that the click was handled or that
+    /// the keys queue behind it; without one it waits [`FOCUS_CLICK_SETTLE`].
+    async fn settle_focus_click(&self, _window_id: Option<u64>, _foreground: bool) {
+        tokio::time::sleep(FOCUS_CLICK_SETTLE).await;
+    }
+}

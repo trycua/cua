@@ -33,7 +33,7 @@ use cua_driver_core::{
     health_report::CaptureReadiness,
     image_utils::RgbaFrame,
     observations::{screenshot_size, WindowGeometry},
-    os_backend::{
+    os::{
         backing_scale, AttemptOutcome, Extent, RawCapture, Refusal, RefusalCode, ShotAttempt,
         ShotRead, ShotRequest, WindowShot,
     },

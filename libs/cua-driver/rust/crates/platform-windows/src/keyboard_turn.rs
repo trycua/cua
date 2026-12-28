@@ -5,7 +5,7 @@
 //! Windows `SendInput` keyboard turns. Lives outside the Windows-only `input`
 //! module so its unit tests run on every host.
 
-use cua_driver_core::os_backend::Refusal;
+use cua_driver_core::os::Refusal;
 
 /// What became of the input of one turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

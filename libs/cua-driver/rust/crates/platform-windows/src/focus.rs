@@ -12,7 +12,7 @@ use crate::win32::{
 };
 use cua_driver_core::{
     desktop_state::{desktop, DesktopMode, Dispatch, Mode, Release, Window, Worker},
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 use std::sync::{Mutex, PoisonError};
 use std::thread::sleep;

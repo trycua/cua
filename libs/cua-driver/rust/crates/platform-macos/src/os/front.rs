@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! The native steps of an activation, for
-//! [`bring_window`](cua_driver_core::os_backend::bring_window) and its kin.
+//! [`bring_window`](cua_driver_core::os::bring_window) and its kin.
 
 use crate::{
     ax::bindings::{raise_exact_window_of_pid, scan_dock_windows, DockRank, DockScan, DockWindow},
@@ -15,7 +15,7 @@ use crate::{
 use core_graphics::display::CGDisplay;
 use cua_driver_core::{
     desktop_state::{desktop, spawn_blocking},
-    os_backend::{
+    os::{
         await_process, borrow_window, bring_window, ActivateWindow, Activation, AppFront,
         FrontView, Refusal, RefusalCode, Requested, WindowTarget,
     },
@@ -486,7 +486,7 @@ fn observe_window(pid: i32, window_id: u32) -> FrontView {
 mod tests {
     use super::*;
     use crate::windows::{fixture, listed};
-    use cua_driver_core::os_backend::WindowId;
+    use cua_driver_core::os::WindowId;
 
     fn window(window_id: u32, pid: i32, x: f64) -> WindowDescription {
         fixture(window_id, pid, 0, [x, 100.0, 800.0, 600.0])

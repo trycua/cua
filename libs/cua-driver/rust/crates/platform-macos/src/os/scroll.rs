@@ -34,16 +34,14 @@ use crate::{
     key_focus_guard::KEY_FOCUS,
     windows::{self, window_bounds_by_id, OnScreenWindows, PanelRoute},
 };
-use async_trait::async_trait;
 use cua_driver_contract::{ScrollBy, ScrollDirection};
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::ActionTransport,
     background_input::BackgroundAction,
     desktop_capture_scale::require_desktop_state,
     desktop_state::{spawn_blocking, Dispatch},
-    os_backend::{
-        Aimed, Attempt, DeliveryOutcome, Input, Perform, Refusal, RefusalCode, Scroll, Scrolls,
-    },
+    os::{Aimed, Attempt, DeliveryOutcome, Input, Refusal, RefusalCode, Scroll},
     pacing::poll_until,
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
@@ -121,11 +119,22 @@ impl ScrollAim {
     }
 }
 
-#[async_trait]
-impl Perform<Scroll> for Native {
-    type Aim = ScrollAim;
+type Act = Aimed<Native, Scroll, ScrollAim>;
 
-    async fn on_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_scroll(&self, input: Input<Self, Scroll>) -> Sent {
+        if input.desktop {
+            return self.scroll_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::scroll_aim, Self::scroll_show).await?;
+        if let Attempt::Done(sent) = self.control_scroll(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::scroll_front, Self::bg_scroll, Self::fg_scroll)
+            .await
+    }
+
+    async fn scroll_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let point = input
             .point
@@ -141,7 +150,7 @@ impl Perform<Scroll> for Native {
         Ok(DeliveryOutcome::untargeted(ActionTransport::MacosCgEventHid).at(x, y))
     }
 
-    async fn aim(&self, input: &Input<Self, Scroll>) -> Result<ScrollAim, Refusal> {
+    async fn scroll_aim(&self, input: &Input<Self, Scroll>) -> Result<ScrollAim, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let pid = input.pid as i32;
         let background = !input.call.delivery.is_foreground();
@@ -176,7 +185,7 @@ impl Perform<Scroll> for Native {
         Ok(aim)
     }
 
-    async fn show(&self, Aimed { input, aim }: &Aimed<Self, Scroll>) {
+    async fn scroll_show(&self, Aimed { input, aim }: &Act) {
         let Route::Wheel(at) = &aim.route else { return };
         let key = resolve_cursor_key(&input.call);
         if let Some(window) = aim.window {
@@ -187,7 +196,7 @@ impl Perform<Scroll> for Native {
     }
 
     /// Keys take the focus of the window that has it, so they need no front.
-    fn front(&self, Aimed { input, aim }: &Aimed<Self, Scroll>) -> Option<Front> {
+    fn scroll_front(&self, Aimed { input, aim }: &Act) -> Option<Front> {
         let window = aim.window.filter(|_| !matches!(aim.route, Route::Keys))?;
         Some(Front::Window {
             target: ForegroundTarget::assist(input.pid as i32, window),
@@ -197,9 +206,8 @@ impl Perform<Scroll> for Native {
     }
 }
 
-#[async_trait]
-impl Scrolls for Native {
-    async fn control_scroll(&self, act: &mut Aimed<Self, Scroll>) -> Result<Attempt, Refusal> {
+impl Native {
+    async fn control_scroll(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let Aimed { input, aim } = act;
         let (pid, amount) = (input.pid as i32, input.action.amount);
@@ -215,14 +223,11 @@ impl Scrolls for Native {
             )));
         }
         aim.route = self.wheel_or_keys(input, aim).await?;
-        Perform::<Scroll>::show(self, act).await;
+        self.scroll_show(act).await;
         Ok(Attempt::Fallback)
     }
 
-    async fn bg_scroll(
-        &self,
-        Aimed { input, mut aim }: Aimed<Self, Scroll>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_scroll(&self, Aimed { input, mut aim }: Act) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         // Whatever was read of the window order is from before the cursor moved.
         aim.windows.clear();
@@ -235,7 +240,7 @@ impl Scrolls for Native {
     fn fg_scroll(
         &self,
         front: &Guard,
-        Aimed { input, aim }: &Aimed<Self, Scroll>,
+        Aimed { input, aim }: &Act,
     ) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (pid, mode, amount) = (input.pid as i32, input.call.delivery, input.action.amount);

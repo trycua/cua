@@ -13,7 +13,7 @@ use crate::events::{AxSignal, AxWait};
 use crate::input::pointer_toolkit::PointerReadingToolkit;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EvidenceKind},
-    os_backend::{notes, DeliveryOutcome, Refusal},
+    os::{notes, DeliveryOutcome, Refusal},
 };
 use std::time::Duration;
 

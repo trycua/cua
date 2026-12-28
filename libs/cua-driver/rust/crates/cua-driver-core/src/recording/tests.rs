@@ -1367,7 +1367,7 @@ fn a_custom_delivery_matches_the_wire_even_without_native_finalization() {
     use crate::{
         action_record::{ActionEffect, ActionTransport, ActualDelivery, RequestedDelivery},
         driver::Outcome,
-        os_backend::{DeliveryOutcome, Did, Place},
+        os::{DeliveryOutcome, Did, Place},
     };
     let recorder = RecordingSession::new();
     let dir = tempfile::tempdir().unwrap();
@@ -1401,7 +1401,7 @@ fn failed_click_preserves_the_minimized_refusal_and_any_attached_record() {
     use crate::{
         action_record::{ActionEffect, ActionTransport, RequestedDelivery},
         driver::Refusal,
-        os_backend::{Refusal as NativeRefusal, RefusalCode},
+        os::{Refusal as NativeRefusal, RefusalCode},
         protocol::ToolResult,
     };
     let recorder = RecordingSession::new();
@@ -2019,7 +2019,7 @@ async fn recorded_click_session(
     use crate::{
         command::Pixels,
         driver::Driver,
-        os_backend::{Operation, OsBackend},
+        os::{Operation, Os},
         wire::Bound,
     };
     let mut driver = Driver::new(os, Default::default());

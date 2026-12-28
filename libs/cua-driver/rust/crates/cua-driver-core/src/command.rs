@@ -7,7 +7,6 @@ use crate::{
     security_prompt::PromptInput,
 };
 use cua_driver_contract::Platform;
-use serde_json::Value;
 
 /// Which pixels a call's coordinates count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,11 +21,11 @@ pub enum Pixels {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Call {
     /// The caller's own `session` label.
-    label: Option<String>,
+    pub(crate) label: Option<String>,
     /// The runtime session, which owns snapshots, captures and the lifecycle.
-    session: Option<String>,
-    transport: Option<String>,
-    cursor_id: Option<String>,
+    pub(crate) session: Option<String>,
+    pub(crate) transport: Option<String>,
+    pub(crate) cursor_id: Option<String>,
     pub prompt: PromptInput,
     pub delivery: DeliveryMode,
     pub pixels: Pixels,
@@ -39,39 +38,6 @@ pub struct Call {
 }
 
 impl Call {
-    pub fn parse(args: &Value) -> Self {
-        Self::decode(
-            args,
-            args["session"].as_str(),
-            None,
-            PromptInput::Refuse,
-            Pixels::Screenshot,
-        )
-    }
-    pub(crate) fn decode(
-        args: &Value,
-        id: Option<&str>,
-        owner: Option<&str>,
-        prompt: PromptInput,
-        pixels: Pixels,
-    ) -> Self {
-        let text = |key: &str| args[key].as_str().map(str::to_owned);
-        let desktop_scope = args["scope"] == "desktop";
-        Self {
-            label: text("session").map(|label| id.unwrap_or(&label).to_owned()),
-            session: id.map(str::to_owned),
-            transport: owner.map(str::to_owned),
-            cursor_id: text("cursor_id"),
-            prompt,
-            pixels,
-            delivery: DeliveryMode::from_args(args),
-            desktop_scope,
-            desktop_frame: desktop_scope || args["coordinate_frame"] == "desktop",
-            desktop_read: None,
-            capture_id: text("capture_id"),
-        }
-    }
-
     pub fn session(&self) -> Option<&str> {
         self.session.as_deref()
     }
@@ -135,7 +101,7 @@ impl Call {
 ///
 /// - `BackgroundPreferred` (default, `delivery_mode` omitted): inject without
 ///   activating or raising the target. When the platform cannot do that, the
-///   tool refuses with [`crate::os_backend::Refusal::background`] instead of fronting,
+///   tool refuses with [`crate::os::Refusal::background`] instead of fronting,
 ///   unless the operator allowed a brief foreground step or `run_steps` was
 ///   given `foreground_fallback`.
 /// - `BackgroundStrict` (explicit `"background"`): the same injection, and the
@@ -162,11 +128,6 @@ impl DeliveryMode {
             Some(s) if s.eq_ignore_ascii_case("background") => Self::BackgroundStrict,
             _ => Self::BackgroundPreferred,
         }
-    }
-
-    /// Parse from a tool's JSON args, reading the `delivery_mode` field.
-    pub fn from_args(args: &Value) -> Self {
-        Self::parse(args.get("delivery_mode").and_then(Value::as_str))
     }
 
     pub fn is_foreground(self) -> bool {
@@ -243,35 +204,6 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn from_args(args: &Value) -> Self {
-        Self {
-            pid: args.get("pid").and_then(Value::as_i64),
-            window_id: args.get("window_id").and_then(Value::as_u64),
-            drag_windows: args
-                .get("drags")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|drag| drag.get("window_id")?.as_u64())
-                .collect(),
-            snapshot: args
-                .get("element_token")
-                .and_then(Value::as_str)
-                .and_then(crate::element_token::parse_token)
-                .map(|(id, _)| id),
-            scope: crate::screen_lock::scope_for_args(args),
-            delivery: Self::delivery_from_args(args),
-        }
-    }
-
-    pub(crate) fn delivery_from_args(args: &Value) -> Option<RequestedDelivery> {
-        args.get("delivery_mode").map(|v| match v.as_str() {
-            Some("foreground") => RequestedDelivery::Foreground,
-            Some("background") => RequestedDelivery::Background,
-            _ => RequestedDelivery::NotApplicable,
-        })
-    }
-
     pub(crate) fn window(&self) -> crate::desktop_state::Window {
         crate::desktop_state::Window {
             pid: self.pid.filter(|n| *n >= 0).unwrap_or_default() as u32,

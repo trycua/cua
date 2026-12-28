@@ -9,7 +9,7 @@
 use crate::wayland_display::IpcCompositor::Hyprland;
 use anyhow::{bail, Context, Result};
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
-use cua_driver_core::os_backend;
+use cua_driver_core::os;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -544,29 +544,26 @@ fn windows_from_clients(clients: Vec<Client>, active: &HashSet<i64>) -> Result<V
 /// list always describe the same layout. Sizes and positions are
 /// desktop-frame (logical) pixels; positions are `None` for monitors outside
 /// the frame (standby). Mirrors are omitted: they repeat another output.
-pub fn screen_report() -> Result<(DesktopFrame, Vec<os_backend::Monitor>)> {
+pub fn screen_report() -> Result<(DesktopFrame, Vec<os::Monitor>)> {
     screen_report_from_monitors(query("j/monitors")?)
 }
 
 fn screen_report_from_monitors(
     monitors: Vec<DisplayMonitor>,
-) -> Result<(DesktopFrame, Vec<os_backend::Monitor>)> {
+) -> Result<(DesktopFrame, Vec<os::Monitor>)> {
     let frame = desktop_frame_from_monitors(&monitors)?;
     let report = monitor_report_for(&monitors, &frame);
     Ok((frame, report))
 }
 
-fn monitor_report_for(
-    monitors: &[DisplayMonitor],
-    frame: &DesktopFrame,
-) -> Vec<os_backend::Monitor> {
+fn monitor_report_for(monitors: &[DisplayMonitor], frame: &DesktopFrame) -> Vec<os::Monitor> {
     monitors
         .iter()
         .filter(|m| m.in_layout())
         .map(|m| {
             let size = m.logical_size().ok();
             let in_frame = frame.outputs.iter().any(|o| o.name == m.name);
-            os_backend::Monitor {
+            os::Monitor {
                 name: m.name.clone(),
                 size,
                 scale: m.scale,

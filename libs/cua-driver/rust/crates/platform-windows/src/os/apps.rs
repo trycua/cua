@@ -4,7 +4,7 @@
 //! `list_apps`: the running and the installed applications.
 
 use cua_driver_contract::AppInfo;
-use cua_driver_core::os_backend::{AppList, Applications};
+use cua_driver_core::os::{AppList, Applications};
 use std::collections::{HashMap, HashSet};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 

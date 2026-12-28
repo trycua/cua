@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The native steps behind [`cua_driver_core::os_backend::OsBackend`]. Each
+//! The native steps behind [`cua_driver_core::os::Os`]. Each
 //! asks the desktop one thing and returns what it said; the order of the
 //! steps, their state and the answer a client reads belong to core.
 
@@ -29,7 +29,7 @@ mod windows;
 
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
-    os_backend::{DeliveryOutcome, Refusal},
+    os::{DeliveryOutcome, Refusal},
 };
 
 /// Run `job` where it may block, in the order of the call.

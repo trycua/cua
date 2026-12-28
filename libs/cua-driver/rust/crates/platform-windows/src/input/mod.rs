@@ -24,7 +24,7 @@ pub(crate) use inject::{
 pub(crate) use keyboard::{has_xaml_descendant_window, is_xaml_host_hwnd};
 pub(crate) use mouse::{has_chromium_descendant, is_chromium_target_window};
 
-use cua_driver_core::os_backend::{IntegrityBar, Refusal, RefusalCode};
+use cua_driver_core::os::{IntegrityBar, Refusal, RefusalCode};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,

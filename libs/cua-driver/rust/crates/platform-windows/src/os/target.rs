@@ -736,7 +736,7 @@ mod tests {
         let (x, y) = bitmap_to_screen(hwnd, 12, 15);
         let native = Native::for_test();
         let args = json!({
-            "window_id": hwnd, "session": "hover-test",
+            "pid": std::process::id(), "window_id": hwnd, "session": "hover-test",
             "x": 12, "y": 15
         });
         let result = native
@@ -749,7 +749,7 @@ mod tests {
             .await;
         unsafe { DestroyWindow(window).unwrap() };
         assert_ne!((x, y), (12, 15));
-        assert_ne!(result.is_error, Some(true));
+        assert_ne!(result.is_error, Some(true), "{result:?}");
         let cursor = native.state.cursor_registry.position("hover-test");
         assert_eq!(cursor, Some((x.into(), y.into())));
     }

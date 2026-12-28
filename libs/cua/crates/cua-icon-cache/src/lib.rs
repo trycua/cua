@@ -27,6 +27,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
@@ -37,6 +38,18 @@ pub const SIZE_1X: u32 = 32;
 pub const SIZE_2X: u32 = 64;
 /// Largest source image accepted.
 pub const MAX_SOURCE_BYTES: usize = 4 * 1024 * 1024;
+/// Largest source PNG accepted, pixels on a side. The guest picks the image,
+/// and a few kilobytes of PNG can claim gigabytes of pixels.
+pub const MAX_SOURCE_SIDE: u32 = 2048;
+/// Most memory decoding one source PNG may take ([`MAX_SOURCE_SIDE`] squared
+/// at 16 bits a channel, with room to spare).
+const MAX_DECODE_BYTES: u64 = 64 * 1024 * 1024;
+/// Most "this app has no icon" answers kept in memory.
+const MAX_NEGATIVES: usize = 4096;
+/// A temp file this old was left by a write that never finished.
+const STALE_TEMP: Duration = Duration::from_secs(60 * 60);
+/// How every complete PNG ends.
+const PNG_END: &[u8] = b"IEND\xae\x42\x60\x82";
 
 /// A stable app identity.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -114,7 +127,7 @@ pub fn normalize(source: &[u8]) -> Option<Icon> {
             bytes_1x: Vec::new(),
         }),
         _ => {
-            let img = image::load_from_memory_with_format(source, image::ImageFormat::Png).ok()?;
+            let img = decode_png(source)?;
             Some(Icon {
                 content_type: "image/png",
                 bytes: square_png(&img, SIZE_2X)?,
@@ -122,6 +135,18 @@ pub fn normalize(source: &[u8]) -> Option<Icon> {
             })
         }
     }
+}
+
+/// Decodes an untrusted PNG within [`MAX_SOURCE_SIDE`] and
+/// [`MAX_DECODE_BYTES`], both checked before its pixels are allocated.
+fn decode_png(source: &[u8]) -> Option<image::DynamicImage> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SOURCE_SIDE);
+    limits.max_image_height = Some(MAX_SOURCE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    let mut reader = image::ImageReader::with_format(Cursor::new(source), image::ImageFormat::Png);
+    reader.limits(limits);
+    reader.decode().ok()
 }
 
 fn square_png(img: &image::DynamicImage, size: u32) -> Option<Vec<u8>> {
@@ -152,6 +177,9 @@ fn square_png(img: &image::DynamicImage, size: u32) -> Option<Vec<u8>> {
 pub struct Config {
     /// Icons kept decoded in memory.
     pub memory_entries: usize,
+    /// Memory budget for them, bytes (an SVG is kept as it came, so it can
+    /// be a thousand times the size of a normalized PNG).
+    pub memory_bytes: usize,
     /// Disk budget, bytes.
     pub disk_bytes: u64,
     /// How long "this app has no icon" is remembered.
@@ -162,6 +190,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             memory_entries: 512,
+            memory_bytes: 32 * 1024 * 1024,
             disk_bytes: 32 * 1024 * 1024,
             negative_ttl: Duration::from_secs(5 * 60),
         }
@@ -212,7 +241,48 @@ pub struct IconCache {
 #[derive(Default)]
 struct Lru {
     tick: u64,
+    /// Bytes of every icon in `entries`.
+    bytes: usize,
     entries: HashMap<IconKey, (Arc<Icon>, u64)>,
+}
+
+impl Icon {
+    fn size(&self) -> usize {
+        self.bytes.len() + self.bytes_1x.len()
+    }
+}
+
+/// The keys one [`IconCache::get_or_fetch_many`] call is fetching. Whatever
+/// ends the call (an answer, an error, a panic, or the caller dropping it),
+/// the keys it did not answer stop being "in flight", so the next request
+/// fetches them again.
+struct Owned<'a> {
+    inflight: &'a Mutex<HashMap<IconKey, Pending>>,
+    pending: HashMap<IconKey, watch::Sender<Outcome>>,
+}
+
+impl Owned<'_> {
+    fn land(&mut self, key: &IconKey, icon: Option<Arc<Icon>>) {
+        if let Some(tx) = self.pending.remove(key) {
+            locked(self.inflight).remove(key);
+            let _ = tx.send(Some(icon));
+        }
+    }
+}
+
+impl Drop for Owned<'_> {
+    fn drop(&mut self) {
+        // Waiters see the sender dropped: no icon this time.
+        let mut inflight = locked(self.inflight);
+        for key in self.pending.keys() {
+            inflight.remove(key);
+        }
+    }
+}
+
+/// A map's lock, also after a panic elsewhere: every update leaves it whole.
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 impl IconCache {
@@ -280,10 +350,7 @@ impl IconCache {
             }
         }
         if self.disk_negative(key) {
-            self.negatives
-                .lock()
-                .expect("negatives")
-                .insert(key.clone(), Instant::now());
+            self.remember_negative(key);
             self.stats.lock().expect("stats").negative_hits += 1;
             return Lookup::Negative;
         }
@@ -300,10 +367,7 @@ impl IconCache {
     /// the negative TTL). Returns the normalized icon.
     pub fn put(&self, key: &IconKey, source: Option<&[u8]>) -> Option<Arc<Icon>> {
         let Some(icon) = source.and_then(normalize) else {
-            self.negatives
-                .lock()
-                .expect("negatives")
-                .insert(key.clone(), Instant::now());
+            self.remember_negative(key);
             self.write_negative(key);
             return None;
         };
@@ -346,50 +410,41 @@ impl IconCache {
         Fut: Future<Output = Result<Vec<Option<Vec<u8>>>, E>>,
     {
         let mut results: Vec<Option<Arc<Icon>>> = vec![None; keys.len()];
-        let mut owned: Vec<(usize, watch::Sender<Outcome>)> = Vec::new();
+        let mut indices: Vec<usize> = Vec::new();
+        let mut owned = Owned {
+            inflight: &self.inflight,
+            pending: HashMap::new(),
+        };
         let mut waits: Vec<(usize, Pending)> = Vec::new();
         for (i, key) in keys.iter().enumerate() {
             match self.lookup(key) {
                 Lookup::Hit(icon) => results[i] = Some(icon),
                 Lookup::Negative => {}
                 Lookup::Miss => {
-                    let mut inflight = self.inflight.lock().expect("inflight");
+                    let mut inflight = locked(&self.inflight);
                     if let Some(rx) = inflight.get(key) {
                         waits.push((i, rx.clone()));
                     } else {
                         let (tx, rx) = watch::channel(None);
                         inflight.insert(key.clone(), rx);
-                        owned.push((i, tx));
+                        owned.pending.insert(key.clone(), tx);
+                        indices.push(i);
                     }
                 }
             }
         }
-        if !owned.is_empty() {
-            let indices: Vec<usize> = owned.iter().map(|(i, _)| *i).collect();
+        if !indices.is_empty() {
             {
                 let mut s = self.stats.lock().expect("stats");
                 s.fetch_calls += 1;
                 s.fetched += indices.len() as u64;
             }
-            let fetched = fetch(indices).await;
-            match fetched {
-                Ok(sources) => {
-                    let mut sources = sources.into_iter();
-                    for (i, tx) in owned {
-                        let source = sources.next().flatten();
-                        let icon = self.put(&keys[i], source.as_deref());
-                        self.inflight.lock().expect("inflight").remove(&keys[i]);
-                        let _ = tx.send(Some(icon.clone()));
-                        results[i] = icon;
-                    }
-                }
-                Err(e) => {
-                    // Waiters see the sender dropped: no icon this time.
-                    for (i, _) in owned {
-                        self.inflight.lock().expect("inflight").remove(&keys[i]);
-                    }
-                    return Err(e);
-                }
+            let mut sources = fetch(indices.clone()).await?.into_iter();
+            for i in indices {
+                let source = sources.next().flatten();
+                let icon = self.put(&keys[i], source.as_deref());
+                owned.land(&keys[i], icon.clone());
+                results[i] = icon;
             }
         }
         for (i, mut rx) in waits {
@@ -404,8 +459,13 @@ impl IconCache {
         let mut m = self.memory.lock().expect("memory");
         m.tick += 1;
         let tick = m.tick;
-        m.entries.insert(key.clone(), (icon, tick));
-        while m.entries.len() > self.config.memory_entries.max(1) {
+        m.bytes += icon.size();
+        if let Some((old, _)) = m.entries.insert(key.clone(), (icon, tick)) {
+            m.bytes -= old.size();
+        }
+        while m.entries.len() > self.config.memory_entries.max(1)
+            || (m.bytes > self.config.memory_bytes && m.entries.len() > 1)
+        {
             let Some(oldest) = m
                 .entries
                 .iter()
@@ -414,8 +474,24 @@ impl IconCache {
             else {
                 break;
             };
-            m.entries.remove(&oldest);
+            if let Some((old, _)) = m.entries.remove(&oldest) {
+                m.bytes -= old.size();
+            }
         }
+    }
+
+    /// Remembers in memory that the app has no icon, dropping answers that
+    /// expired (and, past [`MAX_NEGATIVES`], all of them: the disk still
+    /// knows).
+    fn remember_negative(&self, key: &IconKey) {
+        let mut n = self.negatives.lock().expect("negatives");
+        if n.len() >= MAX_NEGATIVES {
+            n.retain(|_, at| at.elapsed() < self.config.negative_ttl);
+            if n.len() >= MAX_NEGATIVES {
+                n.clear();
+            }
+        }
+        n.insert(key.clone(), Instant::now());
     }
 
     fn paths(&self, key: &IconKey) -> Option<(PathBuf, PathBuf, PathBuf)> {
@@ -437,9 +513,10 @@ impl IconCache {
         let Some(path) = self.negative_path(key) else {
             return false;
         };
-        let Some(age) = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
+        let Some(age) = std::fs::symlink_metadata(&path)
             .ok()
+            .filter(std::fs::Metadata::is_file)
+            .and_then(|m| m.modified().ok())
             .and_then(|t| t.elapsed().ok())
         else {
             return false;
@@ -458,32 +535,35 @@ impl IconCache {
         if cua_home::guard_write(dir).is_err() {
             return;
         }
-        if let Err(error) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, b"")) {
-            tracing::debug!(%error, "icon cache: could not remember a missing icon");
+        match std::fs::create_dir_all(dir).and_then(|_| write_atomic(&path, b"")) {
+            Ok(()) => self.trim_disk(),
+            Err(error) => {
+                tracing::debug!(%error, "icon cache: could not remember a missing icon");
+            }
         }
     }
 
     fn read_disk(&self, key: &IconKey) -> Option<Icon> {
         let (png2, png1, svg) = self.paths(key)?;
-        let icon = if let Ok(bytes) = std::fs::read(&png2) {
+        // Half a file (a full disk, a crash) is not an icon.
+        let png = |path: &Path| {
+            read_entry(path).filter(|b| source_type(b) == Some("image/png") && b.ends_with(PNG_END))
+        };
+        if let Some(bytes) = png(&png2) {
             touch(&png2);
-            Icon {
+            return Some(Icon {
                 content_type: "image/png",
                 bytes,
-                bytes_1x: std::fs::read(&png1)
-                    .inspect(|_| touch(&png1))
-                    .unwrap_or_default(),
-            }
-        } else {
-            let bytes = std::fs::read(&svg).ok()?;
-            touch(&svg);
-            Icon {
-                content_type: "image/svg+xml",
-                bytes,
-                bytes_1x: Vec::new(),
-            }
-        };
-        (!icon.bytes.is_empty()).then_some(icon)
+                bytes_1x: png(&png1).inspect(|_| touch(&png1)).unwrap_or_default(),
+            });
+        }
+        let bytes = read_entry(&svg).filter(|b| source_type(b) == Some("image/svg+xml"))?;
+        touch(&svg);
+        Some(Icon {
+            content_type: "image/svg+xml",
+            bytes,
+            bytes_1x: Vec::new(),
+        })
     }
 
     fn write_disk(&self, key: &IconKey, icon: &Icon) {
@@ -513,7 +593,9 @@ impl IconCache {
         }
     }
 
-    /// Evicts the least recently used files until the directory fits the
+    /// Deletes what no lookup can use any more (expired negatives, which are
+    /// empty files the budget never counts, and abandoned temp files), then
+    /// evicts the least recently used files until the directory fits the
     /// disk budget.
     fn trim_disk(&self) {
         let Some(dir) = self.dir.as_ref() else {
@@ -526,13 +608,21 @@ impl IconCache {
             .flatten()
             .filter_map(|e| {
                 let m = e.metadata().ok()?;
-                m.is_file().then(|| {
-                    (
-                        m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-                        m.len(),
-                        e.path(),
-                    )
-                })
+                if !m.is_file() {
+                    return None;
+                }
+                let modified = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                let path = e.path();
+                let keep_for = match path.extension().and_then(|x| x.to_str()) {
+                    Some("none") => Some(self.config.negative_ttl),
+                    Some(x) if x.starts_with("tmp") => Some(STALE_TEMP),
+                    _ => None,
+                };
+                if keep_for.is_some_and(|ttl| modified.elapsed().is_ok_and(|age| age >= ttl)) {
+                    let _ = std::fs::remove_file(&path);
+                    return None;
+                }
+                Some((modified, m.len(), path))
             })
             .collect();
         let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
@@ -556,15 +646,51 @@ pub fn default_dir() -> PathBuf {
     cua_home::cua_home().join("cache").join("icons")
 }
 
+/// Replaces `path` with `bytes` in one step, through a temp file of this
+/// write's own: created exclusively, so concurrent writers never share one
+/// and a planted symlink is never followed. Not synced: an entry a crash cut
+/// short is refused on read and fetched again.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    use std::io::Write as _;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}-{nanos:x}-{n}.tmp", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let mut file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    let written = file.write_all(bytes);
+    drop(file);
+    written
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
+}
+
+/// A cache file's bytes: a regular file (never through a symlink) of at most
+/// [`MAX_SOURCE_BYTES`], which is all this cache writes.
+fn read_entry(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let file = cua_home::open_no_follow(path, std::fs::File::options().read(true)).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= MAX_SOURCE_BYTES).then_some(bytes)
 }
 
 /// Marks a file used (its mtime orders the disk LRU).
 fn touch(path: &Path) {
-    if let Ok(f) = std::fs::File::options().append(true).open(path) {
+    if let Ok(f) = cua_home::open_no_follow(path, std::fs::File::options().append(true)) {
         let _ = f.set_modified(SystemTime::now());
     }
 }

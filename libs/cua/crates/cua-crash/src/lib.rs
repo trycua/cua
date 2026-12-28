@@ -67,10 +67,33 @@ impl Config {
 /// Whether reports are allowed right now. Called for every event.
 pub type Consent = Arc<dyn Fn() -> bool + Send + Sync>;
 
-/// The "Share usage data" rule: telemetry enabled and the notice shown.
+/// The "Share usage data" rule: telemetry enabled and the notice shown, as
+/// the switches are now (a report must not use an answer from before the
+/// user turned them off).
 pub fn telemetry_consent() -> bool {
-    let s = cua_telemetry::global().status();
-    s.enabled && s.notice_shown
+    let t = cua_telemetry::global();
+    t.refresh();
+    t.is_enabled() && t.notice_shown()
+}
+
+/// The SDK's HTTP transport over [`cua_telemetry::sink::http_agent`]. The
+/// SDK's own client has no timeout, and closing it waits for the request
+/// under way: an ingest that accepts and never answers hung the exit of the
+/// process for good. It also followed redirects, taking the report to a host
+/// the DSN does not name.
+struct BoundedTransport;
+
+impl sentry::TransportFactory for BoundedTransport {
+    fn create_transport_with_options(
+        &self,
+        options: sentry::TransportOptions,
+    ) -> Arc<dyn sentry::Transport> {
+        Arc::new(
+            sentry::transports::UreqHttpTransportOptions::from(options)
+                .with_agent(cua_telemetry::sink::http_agent())
+                .build(),
+        )
+    }
 }
 
 /// Keeps the SDK alive; dropping it flushes what is queued and closes the
@@ -159,6 +182,7 @@ pub fn init_with(cfg: Config, consent: Consent) -> Option<Guard> {
     options.max_breadcrumbs = 0;
     options.shutdown_timeout = FLUSH_TIMEOUT;
     options.before_send = Some(Arc::new(before_send));
+    options.transport = Some(Arc::new(BoundedTransport));
     options.before_breadcrumb = Some(Arc::new(|_| None));
     let guard = sentry::init(options);
     if !guard.is_enabled() {

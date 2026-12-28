@@ -476,7 +476,7 @@ pub struct DeviceListing {
 }
 
 /// `POST /v1/devices` response.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Enrollment {
     /// The device.
     pub device: DeviceView,
@@ -493,6 +493,18 @@ pub struct Enrollment {
     /// empty from relays that predate it.
     #[serde(default)]
     pub superseded: Vec<String>,
+}
+
+impl std::fmt::Debug for Enrollment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Enrollment")
+            .field("device", &self.device)
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .field("enforce_after", &self.enforce_after)
+            .field("ttl_secs", &self.ttl_secs)
+            .field("superseded", &self.superseded)
+            .finish()
+    }
 }
 
 /// One audit event of the account.
@@ -577,12 +589,21 @@ struct AuditList {
 }
 
 /// `POST /v1/devices/session` response.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct DeviceSession {
     /// Session token.
     pub session: String,
     /// Expiry (Unix seconds).
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for DeviceSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceSession")
+            .field("session", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Most times one request is sent while the proxy throttles this client.
@@ -643,12 +664,24 @@ const READ_RETRY_BASE: Duration = Duration::from_millis(250);
 const READ_RETRY_BASE: Duration = Duration::from_millis(5);
 
 /// HTTP client for one relay.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RelayClient {
     base: String,
     pub(crate) http: reqwest::Client,
     device_session: Option<String>,
     sleeper: Sleeper,
+}
+
+impl std::fmt::Debug for RelayClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayClient")
+            .field("base", &self.base)
+            .field(
+                "device_session",
+                &self.device_session.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// Waits between throttled attempts. Unit tests of this crate record the
@@ -676,15 +709,7 @@ impl RelayClient {
     /// `wss://…` is accepted and mapped to `https://…`).
     pub fn new(base: &str) -> Result<Self> {
         let base = normalize_base(base)?;
-        // One client per process (cua_auth::http): a client per call read
-        // the OS roots and opened a new TLS connection for every relay call
-        // (F53). Its pool keeps connections to the relay alive between calls.
-        let http = cua_auth::http::shared(cua_auth::http::Shape {
-            connect_timeout: Duration::from_secs(10),
-            timeout: Duration::from_secs(30),
-            user_agent: None,
-        })
-        .map_err(|e| Error::Relay(e.to_string()))?;
+        let http = crate::http::client().map_err(|e| Error::Relay(e.to_string()))?;
         Ok(Self {
             base,
             http,
@@ -715,7 +740,7 @@ impl RelayClient {
 
     /// Opens `url` once the way a signed-in device would: GET with the
     /// account token (when given) and this client's device session, and
-    /// redirects followed only within the same host (the credentials never
+    /// redirects followed only within the same origin (the credentials never
     /// leave it). Reads at most `max_body` bytes. Used to confirm a shared
     /// link loads before it is handed to anyone.
     pub async fn open_link(
@@ -726,19 +751,10 @@ impl RelayClient {
     ) -> Result<LinkProbe> {
         let start =
             reqwest::Url::parse(url).map_err(|e| Error::InvalidArgument(format!("{url}: {e}")))?;
-        let host = start.host_str().map(str::to_owned);
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
-            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= 5 {
-                    attempt.error("too many redirects")
-                } else if attempt.url().host_str().map(str::to_owned) == host {
-                    attempt.follow()
-                } else {
-                    attempt.stop()
-                }
-            }))
+            .redirect(crate::http::same_origin_redirects())
             .build()
             .map_err(|e| Error::Relay(e.to_string()))?;
         let mut req = http.get(start);
@@ -848,10 +864,20 @@ impl RelayClient {
         let status = resp.status();
         let limit = plan_limit(resp.headers());
         let retry_after = retry_after(resp.headers());
-        let body = resp
-            .text()
+        if status.is_redirection() {
+            return Err((
+                Error::Relay(format!(
+                    "{}: answered with a redirect to another address (HTTP {}), which is not \
+                     followed; check the relay URL",
+                    self.base,
+                    status.as_u16()
+                )),
+                false,
+            ));
+        }
+        let body = crate::http::read_text(resp, crate::http::MAX_RESPONSE_BYTES)
             .await
-            .map_err(|e| (Error::Relay(e.to_string()), false))?;
+            .map_err(|e| (Error::Relay(e), false))?;
         if !status.is_success() {
             // A plan limit is a decision, not a hiccup: sending it again
             // gets the same answer.

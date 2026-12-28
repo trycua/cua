@@ -40,6 +40,9 @@ pub const LAST_LOG_LEN: usize = 100;
 
 const SPOOL_FILE: &str = "spool.jsonl";
 const LAST_FILE: &str = "last_events.jsonl";
+/// Largest spool or `show-last` log read back (far above what
+/// [`MAX_SPOOL`] and [`LAST_LOG_LEN`] events take).
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const FIRST_RUN_FILE: &str = "first_run_recorded";
 const FUNNEL_DIR: &str = "funnel";
 const HOURLY_DIR: &str = "hourly";
@@ -102,6 +105,9 @@ struct Inner {
     notice_mode: Mutex<NoticeMode>,
     sink: Arc<dyn Sink>,
     queue: Mutex<Queue>,
+    /// Held to read, change and replace the spool or the `show-last` log, so
+    /// the sender thread and an exiting process do not undo each other.
+    files: Mutex<()>,
     cond: Condvar,
     identity: Mutex<Option<Identity>>,
     session_id: String,
@@ -207,6 +213,7 @@ impl Builder {
                     flush_requested: false,
                     spool_loaded: false,
                 }),
+                files: Mutex::new(()),
                 cond: Condvar::new(),
                 identity: Mutex::new(None),
                 session_id: hex::encode(id),
@@ -227,6 +234,13 @@ impl Builder {
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Prints a line to stderr. `eprintln!` panics when stderr is a pipe nobody
+/// reads any more, and telemetry must never fail the product call it is in.
+fn say(text: &str) -> bool {
+    use std::io::Write as _;
+    writeln!(std::io::stderr(), "{text}").is_ok()
 }
 
 static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
@@ -332,6 +346,7 @@ impl Telemetry {
         if !enabled {
             lock(&self.inner.queue).events.clear();
             if let Some(dir) = self.state_dir() {
+                let _files = lock(&self.inner.files);
                 fsutil::remove(&dir.join(SPOOL_FILE))?;
                 // Off also stops linking; the next sign-in offers it again.
                 fsutil::remove(&dir.join(link::ACCOUNT_FILE))?;
@@ -565,13 +580,17 @@ impl Telemetry {
             return false;
         }
         if !self.notice_shown() {
-            eprintln!("{}", notice::TEXT);
+            if !say(notice::TEXT) {
+                return false;
+            }
             self.acknowledge_notice();
             self.inner.notice_shown_here.store(true, Ordering::SeqCst);
             return true;
         }
         if self.link_notice_due() {
-            eprintln!("{}", link::NOTICE_TEXT);
+            if !say(link::NOTICE_TEXT) {
+                return false;
+            }
             self.acknowledge_link_notice();
             self.inner
                 .link_notice_shown_here
@@ -774,7 +793,7 @@ impl Telemetry {
             .and_then(config::parse_bool)
             .unwrap_or(false)
         {
-            eprintln!("[cua telemetry] {payload}");
+            say(&format!("[cua telemetry] {payload}"));
         }
         self.enqueue(payload);
         Captured::Queued
@@ -981,7 +1000,8 @@ impl Telemetry {
             "status": status,
             "payload": payload,
         });
-        let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        let _files = lock(&self.inner.files);
+        let mut lines: Vec<String> = fsutil::read_text_capped(&path, MAX_FILE_BYTES)
             .map(|t| t.lines().map(str::to_string).collect())
             .unwrap_or_default();
         lines.push(line.to_string());
@@ -999,7 +1019,8 @@ impl Telemetry {
         let Some(dir) = self.state_dir() else {
             return vec![];
         };
-        let text = std::fs::read_to_string(dir.join(LAST_FILE)).unwrap_or_default();
+        let text =
+            fsutil::read_text_capped(&dir.join(LAST_FILE), MAX_FILE_BYTES).unwrap_or_default();
         let mut order: Vec<String> = Vec::new();
         let mut by_id: std::collections::HashMap<String, Value> = Default::default();
         for l in text.lines() {
@@ -1076,17 +1097,15 @@ impl Telemetry {
             batch.extend(self.take_spool());
         }
         let mut delivered = 0;
-        if !batch.is_empty() {
-            // Re-check the switch: a user who turned telemetry off since
-            // these were queued gets nothing sent.
-            if !self.is_enabled() {
-                batch.clear();
-            }
-        }
-        // No project for this `CUA_ENV`: `is_enabled` is already false, so
-        // the batch is empty; never fall back to production's key.
+        // No project for this `CUA_ENV`: telemetry is off, so nothing is
+        // sent below; never fall back to production's key.
         let api_key = config::posthog_key(&*self.inner.env).unwrap_or_default();
         for chunk in batch.chunks(BATCH_SIZE) {
+            // Re-check the switch, uncached: a user who turned telemetry off
+            // since these were queued gets nothing sent.
+            if !self.is_enabled_now() {
+                break;
+            }
             let body = serde_json::json!({
                 "api_key": api_key,
                 "batch": chunk,
@@ -1104,9 +1123,10 @@ impl Telemetry {
                     }
                 }
                 Err(SendError::Failed(_)) => {
-                    self.spool(chunk);
-                    for e in chunk {
-                        self.log_last(e, "spooled");
+                    if self.spool(chunk) {
+                        for e in chunk {
+                            self.log_last(e, "spooled");
+                        }
                     }
                 }
             }
@@ -1158,8 +1178,7 @@ impl Telemetry {
     pub fn shutdown(&self, budget: Duration) {
         self.flush(budget);
         let rest: Vec<Value> = lock(&self.inner.queue).events.drain(..).collect();
-        if !rest.is_empty() && self.is_enabled() {
-            self.spool(&rest);
+        if !rest.is_empty() && self.spool(&rest) {
             for e in &rest {
                 self.log_last(e, "spooled");
             }
@@ -1171,10 +1190,26 @@ impl Telemetry {
         lock(&self.inner.queue).events.len()
     }
 
-    fn spool(&self, events: &[Value]) {
-        let Some(dir) = self.state_dir() else { return };
+    /// [`Self::is_enabled`] as the switches are now, not as they were up to
+    /// 5 s ago.
+    fn is_enabled_now(&self) -> bool {
+        self.refresh();
+        self.is_enabled()
+    }
+
+    /// Keeps `events` for a later process. Returns false, keeping nothing,
+    /// when telemetry is off by now: off means nothing is kept for later.
+    fn spool(&self, events: &[Value]) -> bool {
+        let Some(dir) = self.state_dir() else {
+            return false;
+        };
         let path = dir.join(SPOOL_FILE);
-        let mut lines: Vec<String> = std::fs::read_to_string(&path)
+        let _files = lock(&self.inner.files);
+        // Under the lock: turning telemetry off deletes the spool under it.
+        if !self.is_enabled_now() {
+            return false;
+        }
+        let mut lines: Vec<String> = fsutil::read_text_capped(&path, MAX_FILE_BYTES)
             .map(|t| t.lines().map(str::to_string).collect())
             .unwrap_or_default();
         lines.extend(events.iter().map(Value::to_string));
@@ -1182,7 +1217,7 @@ impl Telemetry {
             let cut = lines.len() - MAX_SPOOL;
             lines.drain(..cut);
         }
-        let _ = fsutil::write_atomic(&path, (lines.join("\n") + "\n").as_bytes());
+        fsutil::write_atomic(&path, (lines.join("\n") + "\n").as_bytes()).is_ok()
     }
 
     fn take_spool(&self) -> Vec<Value> {
@@ -1190,10 +1225,12 @@ impl Telemetry {
             return vec![];
         };
         let path = dir.join(SPOOL_FILE);
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return vec![];
+        let text = {
+            let _files = lock(&self.inner.files);
+            let text = fsutil::read_text_capped(&path, MAX_FILE_BYTES);
+            let _ = fsutil::remove(&path);
+            text.unwrap_or_default()
         };
-        let _ = fsutil::remove(&path);
         let oldest = SystemTime::now()
             .checked_sub(SPOOL_MAX_AGE)
             .map(rfc3339)
@@ -1201,13 +1238,12 @@ impl Telemetry {
         text.lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
             .filter(|v| {
-                v["timestamp"]
-                    .as_str()
-                    .is_some_and(|t| t >= oldest.as_str())
-                    && v["event"]
+                payload_ok(v)
+                    && v["timestamp"]
                         .as_str()
-                        .is_some_and(|e| e == "$identify" || schema::spec(e).is_some())
+                        .is_some_and(|t| t >= oldest.as_str())
             })
+            .take(MAX_SPOOL)
             .collect()
     }
 
@@ -1219,7 +1255,7 @@ impl Telemetry {
     /// Whether the offline spool holds events.
     pub fn spooled(&self) -> usize {
         self.state_dir()
-            .and_then(|d| std::fs::read_to_string(d.join(SPOOL_FILE)).ok())
+            .and_then(|d| fsutil::read_text_capped(&d.join(SPOOL_FILE), MAX_FILE_BYTES).ok())
             .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
             .unwrap_or(0)
     }
@@ -1275,6 +1311,56 @@ pub struct Status {
     pub config_path: String,
     /// Events waiting in the offline spool.
     pub spooled: usize,
+}
+
+/// Whether `payload` is one this client could have built. The spool is a
+/// plain file, so what comes back from it is checked like a fresh event: only
+/// declared properties with values from their vocabulary, and ids and a time
+/// of the right shape. Anything else never leaves the machine.
+fn payload_ok(payload: &Value) -> bool {
+    let Some(p) = payload.as_object() else {
+        return false;
+    };
+    let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or_default();
+    let shaped = |s: &str, like: &str| {
+        s.len() == like.len()
+            && s.bytes().zip(like.bytes()).all(|(c, l)| match l {
+                b'0' => c.is_ascii_digit(),
+                b'f' => c.is_ascii_hexdigit(),
+                l => c == l,
+            })
+    };
+    let install_id = |s: &str| schema::value_ok(schema::Kind::RandomId, &Value::from(s));
+    let Some(props) = p.get("properties").and_then(Value::as_object) else {
+        return false;
+    };
+    if p.len() != 5
+        || !shaped(text("uuid"), "ffffffff-ffff-ffff-ffff-ffffffffffff")
+        || !shaped(text("timestamp"), "0000-00-00T00:00:00Z")
+    {
+        return false;
+    }
+    let linked = link::valid_account_id(text("distinct_id"));
+    if text("event") == "$identify" {
+        let prop = |k: &str| props.get(k).and_then(Value::as_str).unwrap_or_default();
+        return linked
+            && props.len() == 5
+            && install_id(prop("$anon_distinct_id"))
+            && schema::PRODUCTS.contains(&prop("product"))
+            && props.get("$geoip_disable") == Some(&Value::Bool(true))
+            && prop("$lib") == "cua-telemetry"
+            && schema::is_strict_version(prop("$lib_version"));
+    }
+    // A linked event belongs to the account's person (see `capture_inner`);
+    // the schema declares the anonymous form.
+    if !(linked || install_id(text("distinct_id")))
+        || props.get("$process_person_profile") != Some(&Value::Bool(linked))
+    {
+        return false;
+    }
+    let mut anonymous = props.clone();
+    anonymous.insert("$process_person_profile".into(), Value::Bool(false));
+    schema::validate(text("event"), &anonymous).is_ok()
 }
 
 fn random_uuid() -> String {

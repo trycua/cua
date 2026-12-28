@@ -91,14 +91,23 @@ impl Sink for HttpSink {
     }
 }
 
+/// The HTTP client usage data and crash reports leave through: every request
+/// ends within [`SEND_TIMEOUT`], and redirects are never followed. A followed
+/// one would hand the payload to a host nobody configured, or turn the POST
+/// into a GET whose success reads as a delivery.
 #[cfg(feature = "http")]
-fn post(endpoint: &str, body: &Value) -> Result<(), SendError> {
-    let agent = ureq::Agent::config_builder()
+pub fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .timeout_global(Some(SEND_TIMEOUT))
         .http_status_as_error(false)
+        .max_redirects(0)
         .build()
-        .new_agent();
-    match agent
+        .new_agent()
+}
+
+#[cfg(feature = "http")]
+fn post(endpoint: &str, body: &Value) -> Result<(), SendError> {
+    match http_agent()
         .post(endpoint)
         .header("Content-Type", "application/json")
         .send(serde_json::to_vec(body).unwrap_or_default())

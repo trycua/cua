@@ -212,7 +212,7 @@ pub struct RemovalAccount<'a> {
 }
 
 /// Options for [`Host::setup`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SetupOptions {
     /// Relay or direct.
     pub mode: HostMode,
@@ -284,6 +284,35 @@ pub struct SetupOptions {
     /// signed in on is not listed as a new, unconfirmed computer. `None`
     /// (not enrolled, or a pairing code) leaves the relay to flag it.
     pub device_session: Option<String>,
+}
+
+impl std::fmt::Debug for SetupOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupOptions")
+            .field("mode", &self.mode)
+            .field("name", &self.name)
+            .field("allow_rename", &self.allow_rename)
+            .field("allow", &self.allow)
+            .field("driver_bin", &self.driver_bin)
+            .field("runner", &self.runner)
+            .field("share_desktop", &self.share_desktop)
+            .field("provide_spaces", &self.provide_spaces)
+            .field("max_spaces", &self.max_spaces)
+            .field("max_memory_gb", &self.max_memory_gb)
+            .field("max_disk_gb", &self.max_disk_gb)
+            .field("max_run_minutes", &self.max_run_minutes)
+            .field("cua_bin", &self.cua_bin)
+            .field("allow_any_address", &self.allow_any_address)
+            .field("static_relay", &self.static_relay)
+            .field("tailnet", &self.tailnet)
+            .field("download_first", &self.download_first)
+            .field("dedicated", &self.dedicated)
+            .field(
+                "device_session",
+                &self.device_session.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// A relay in static-token mode ([`SetupOptions::static_relay`]).
@@ -3556,26 +3585,37 @@ impl Host {
         write_json(&path, &pending)
     }
 
+    /// Reads, changes with `f` and saves the pending removals as one step in
+    /// this process, so a removal queued while others are being finished is
+    /// never written over.
+    fn update_pending_removals(&self, f: impl FnOnce(&mut Vec<PendingRemoval>)) -> Result<()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _one = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self.read_pending_removals();
+        f(&mut pending);
+        self.save_pending_removals(&pending)
+    }
+
     fn add_pending_removals(&self, targets: &[PendingRemoval]) -> Result<()> {
         if targets.is_empty() {
             return Ok(());
         }
-        let mut pending = self.read_pending_removals();
-        for t in targets {
-            match pending
-                .iter_mut()
-                .find(|p| p.same(&t.relay_url, &t.machine_id))
-            {
-                // The newest token wins.
-                Some(p) => {
-                    if !t.machine_token.is_empty() {
-                        p.machine_token = t.machine_token.clone();
+        self.update_pending_removals(|pending| {
+            for t in targets {
+                match pending
+                    .iter_mut()
+                    .find(|p| p.same(&t.relay_url, &t.machine_id))
+                {
+                    // The newest token wins.
+                    Some(p) => {
+                        if !t.machine_token.is_empty() {
+                            p.machine_token = t.machine_token.clone();
+                        }
                     }
+                    None => pending.push(t.clone()),
                 }
-                None => pending.push(t.clone()),
             }
-        }
-        self.save_pending_removals(&pending)
+        })
     }
 
     /// The computers (relay URL, machine id) whose removal from a relay is
@@ -3613,33 +3653,40 @@ impl Host {
         account: Option<&RemovalAccount<'_>>,
         live: Option<(String, String)>,
     ) -> Vec<PendingRemoval> {
-        let pending = self.read_pending_removals();
-        if pending.is_empty() {
-            return pending;
-        }
-        let mut left = Vec::new();
-        for mut p in pending {
+        for p in self.read_pending_removals() {
             // Registered again since (setup reuses the id): it is live, not
             // a leftover.
-            if live.as_ref().is_some_and(|(url, id)| p.same(url, id)) {
-                continue;
+            let is_live = live.as_ref().is_some_and(|(url, id)| p.same(url, id));
+            let failed = if is_live {
+                None
+            } else {
+                p.try_delete(account).await.err().map(|e| e.to_string())
+            };
+            if let Some(e) = &failed {
+                tracing::warn!(machine = %p.machine_id, "relay removal still pending: {e}");
             }
-            match p.try_delete(account).await {
-                Ok(()) => {}
-                Err(e) => {
-                    tracing::warn!(machine = %p.machine_id, "relay removal still pending: {e}");
-                    p.last_error = Some(e.to_string());
-                    // A year of refusals is an answer: stop asking.
-                    if now_ms().saturating_sub(p.since_ms) < PENDING_REMOVAL_GIVE_UP_MS {
-                        left.push(p);
+            // A year of refusals is an answer: stop asking.
+            let give_up = now_ms().saturating_sub(p.since_ms) >= PENDING_REMOVAL_GIVE_UP_MS;
+            // Saved one by one, and only this one: others may be queued while
+            // the relay is asked, and the caller may stop waiting.
+            let saved = self.update_pending_removals(|pending| {
+                let queued = |q: &PendingRemoval| {
+                    q.same(&p.relay_url, &p.machine_id) && q.machine_token == p.machine_token
+                };
+                match failed {
+                    Some(e) if !give_up => {
+                        if let Some(q) = pending.iter_mut().find(|q| queued(q)) {
+                            q.last_error = Some(e);
+                        }
                     }
+                    _ => pending.retain(|q| !queued(q)),
                 }
+            });
+            if let Err(e) = saved {
+                tracing::warn!("could not save the pending relay removals: {e}");
             }
         }
-        if let Err(e) = self.save_pending_removals(&left) {
-            tracing::warn!("could not save the pending relay removals: {e}");
-        }
-        left
+        self.read_pending_removals()
     }
 
     /// [`Host::finish_removals`] from [`Host::status`]: with the computer's
@@ -3926,13 +3973,25 @@ async fn confirm_running(
 }
 
 /// The last 3 lines of the driver's log, joined with ` | ` ("" when none).
+///
+/// Reads only the log's end: nothing rotates it, so on a host up for months
+/// it can be larger than memory.
 fn log_tail(log: &Path) -> String {
-    std::fs::read_to_string(log)
-        .map(|t| {
-            let lines: Vec<&str> = t.lines().rev().take(3).collect();
-            lines.into_iter().rev().collect::<Vec<_>>().join(" | ")
-        })
-        .unwrap_or_default()
+    use std::io::{Read as _, Seek as _};
+    const TAIL_BYTES: u64 = 16 * 1024;
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(log)?;
+        let start = f.metadata()?.len().saturating_sub(TAIL_BYTES);
+        f.seek(std::io::SeekFrom::Start(start))?;
+        let mut end = Vec::new();
+        f.take(TAIL_BYTES).read_to_end(&mut end)?;
+        Ok(end)
+    };
+    let end = read().unwrap_or_default();
+    let text = String::from_utf8_lossy(&end);
+    let mut lines: Vec<&str> = text.lines().rev().take(3).collect();
+    lines.reverse();
+    lines.join(" | ")
 }
 
 /// Locates (or downloads) cua-spacesd and installs it at `dest`.
@@ -4270,6 +4329,21 @@ mod tests {
         assert!(host.set_share_edges(&[]).unwrap());
         assert!(host.policy().unwrap().unwrap().edges.is_empty());
         assert!(!tf.exists());
+    }
+
+    /// Only the log's end is read, whatever came before it: here far more
+    /// than fits, and a byte that is not text.
+    #[test]
+    fn the_log_tail_reads_only_the_end() {
+        use std::io::{Seek as _, Write as _};
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("driver.log");
+        let mut f = std::fs::File::create(&log).unwrap();
+        // Sparse: takes no disk, but reading it whole would take 1 GiB.
+        f.seek(std::io::SeekFrom::Start(1 << 30)).unwrap();
+        f.write_all(b"\xff\none\ntwo\nthree\nfour\n").unwrap();
+        assert_eq!(super::log_tail(&log), "two | three | four");
+        assert_eq!(super::log_tail(&dir.path().join("none")), "");
     }
 
     #[tokio::test]

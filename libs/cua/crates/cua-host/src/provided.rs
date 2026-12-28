@@ -458,9 +458,19 @@ fn read_chain(path: &Path) -> std::result::Result<(Vec<AuditLine>, Option<String
 /// Appends one event to the host's Spaces audit (hash-chained after the
 /// last verified line; a log that no longer verifies is refused rather
 /// than extended, so tampering stays visible).
+///
+/// One writer at a time, in every process (the daemon and the CLI both
+/// write): two that chained after the same line broke the chain, and with it
+/// every later entry.
 pub fn audit(host_dir: &Path, action: &str, who: &str, space: &str, detail: &str) -> Result<()> {
     std::fs::create_dir_all(host_dir)?;
     let path = audit_path(host_dir);
+    let lock = cua_home::open_private(
+        &host_dir.join("spaces-audit.lock"),
+        std::fs::File::options().create(true).append(true),
+    )?;
+    // Released when `lock` is closed, also if this process dies.
+    lock.lock()?;
     let (lines, error) = read_chain(&path)?;
     if let Some(e) = error {
         return Err(Error::Internal(format!(
@@ -483,7 +493,8 @@ pub fn audit(host_dir: &Path, action: &str, who: &str, space: &str, detail: &str
     };
     let hash = audit_hash(&body);
     let line = serde_json::to_string(&AuditLine { body, hash })
-        .map_err(|e| Error::Internal(e.to_string()))?;
+        .map_err(|e| Error::Internal(e.to_string()))?
+        + "\n";
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -492,7 +503,12 @@ pub fn audit(host_dir: &Path, action: &str, who: &str, space: &str, detail: &str
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut f = opts.open(&path)?;
-    writeln!(f, "{line}")?;
+    let before = f.metadata()?.len();
+    if let Err(e) = f.write_all(line.as_bytes()) {
+        // Half a line (a full disk) would break the chain for good.
+        let _ = f.set_len(before);
+        return Err(e.into());
+    }
     f.sync_all()?;
     Ok(())
 }
@@ -800,6 +816,26 @@ mod tests {
                 .contains("altered")
         );
         assert!(audit(dir.path(), "create", "x", "y", "").is_err());
+    }
+
+    /// Creates and deletes running at once each get their line, and the chain
+    /// still verifies.
+    #[test]
+    fn concurrent_audits_keep_one_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let dir = dir.path();
+                s.spawn(move || {
+                    for i in 0..10 {
+                        audit(dir, "create", "ada", &format!("space-{t}-{i}"), "").unwrap();
+                    }
+                });
+            }
+        });
+        let r = read_audit(dir.path(), 1000);
+        assert_eq!(r.error, None);
+        assert_eq!(r.recent.len(), 80);
     }
 
     #[test]

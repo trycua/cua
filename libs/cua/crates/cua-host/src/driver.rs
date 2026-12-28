@@ -214,32 +214,57 @@ pub async fn install_to(source: &DriverSource, dest: &Path) -> Result<()> {
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = dest.with_extension("partial");
-    match source {
+    let staged = match source {
         DriverSource::Local(p) => {
             if same_file(p, dest) {
                 return Ok(());
             }
-            std::fs::copy(p, &tmp)?;
+            Staged::write(dest, &mut std::fs::File::open(p)?)?
         }
         DriverSource::Download(url) => {
             let bytes = download_verified(url).await?;
-            let binary = extract_binary(&bytes)?;
-            std::fs::write(&tmp, binary)?;
+            Staged::write(dest, &mut extract_binary(&bytes)?.as_slice())?
         }
         DriverSource::Release { version, url } => {
             let work = dest.parent().unwrap_or(Path::new("."));
             let bytes = download_release(version, url, &Cosign::pinned()?, work).await?;
-            let binary = extract_binary(&bytes)?;
-            std::fs::write(&tmp, binary)?;
+            Staged::write(dest, &mut extract_binary(&bytes)?.as_slice())?
         }
+    };
+    replace_file(&staged.0, dest, |from, to| std::fs::rename(from, to))
+}
+
+/// A complete, executable copy waiting beside its destination, deleted when
+/// it is not moved there. Its name is its own and it is created exclusively:
+/// with one shared name, two installs at once (the app and the CLI) wrote
+/// into the same file, and one of them installed the mix.
+struct Staged(PathBuf);
+
+impl Staged {
+    fn write(dest: &Path, from: &mut dyn std::io::Read) -> Result<Self> {
+        let mut name = std::ffi::OsString::from(".");
+        name.push(dest.file_name().unwrap_or_default());
+        name.push(format!(".{:016x}.partial", rand::random::<u64>()));
+        let path = dest.with_file_name(name);
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let staged = Self(path);
+        std::io::copy(from, &mut file)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(staged)
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    replace_file(&tmp, dest, |from, to| std::fs::rename(from, to))
 }
 
 /// The path [`install_to`] renames a running executable aside to on Windows so
@@ -321,7 +346,7 @@ fn allowed_download_url(url: &url::Url) -> bool {
 /// Why a download failed: `missing` when the file is not there (HTTP
 /// 404/410: a release that never published or is still a draft).
 #[derive(Debug)]
-struct FetchError {
+pub(crate) struct FetchError {
     missing: bool,
     /// Worth trying again: no connection, a timeout, a dropped transfer,
     /// or a 5xx / 429 from the server or its CDN.
@@ -430,7 +455,7 @@ fn check_sha256(what: &str, bytes: &[u8], expected: &str) -> std::result::Result
 const MAX_SIDECAR_BYTES: usize = 1024 * 1024;
 
 /// `GET url`, at most `max` bytes, tried again after a transient failure.
-async fn fetch(url: &str, max: usize) -> std::result::Result<Vec<u8>, FetchError> {
+pub(crate) async fn fetch(url: &str, max: usize) -> std::result::Result<Vec<u8>, FetchError> {
     let mut delay = FETCH_RETRY_BASE;
     let mut attempt = 0;
     loop {
@@ -778,6 +803,36 @@ mod tests {
         std::fs::write(&tmp, b"newer").unwrap();
         replace_file(&tmp, &dest, locked).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"newer");
+    }
+
+    /// Installs running at once each install a whole driver, and leave
+    /// nothing else behind (also not when they fail).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_installs_never_mix() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("bin").join("cua-spacesd");
+        const LEN: usize = 4 * 1024 * 1024;
+        for _ in 0..5 {
+            let mut tasks = Vec::new();
+            for n in 0..8u8 {
+                let source = dir.path().join(format!("source-{n}"));
+                std::fs::write(&source, vec![n; LEN]).unwrap();
+                let dest = dest.clone();
+                tasks.push(tokio::spawn(async move {
+                    install_to(&DriverSource::Local(source), &dest).await
+                }));
+            }
+            for t in tasks {
+                t.await.unwrap().unwrap();
+            }
+            let got = std::fs::read(&dest).unwrap();
+            assert_eq!(got.len(), LEN);
+            assert!(got.iter().all(|b| *b == got[0]), "a mixed driver");
+        }
+        let missing = DriverSource::Local(dir.path().join("missing"));
+        assert!(install_to(&missing, &dest).await.is_err());
+        let left = std::fs::read_dir(dest.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 1, "only the driver stays");
     }
 
     #[test]

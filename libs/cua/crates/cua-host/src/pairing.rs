@@ -127,10 +127,11 @@ impl PairingCodeToken {
     /// From what the person typed (see [`normalize_pairing_code`]).
     pub fn parse(input: &str) -> Result<Self> {
         normalize_pairing_code(input).map(Self).ok_or_else(|| {
-            Error::InvalidArgument(format!(
-                "{:?} is not a pairing code (12 letters and digits, like K7QM-4XPB-2RHD)",
-                input.trim()
-            ))
+            // Not what was typed: it is a working code but for a slip, and
+            // errors end up in logs and reports.
+            Error::InvalidArgument(
+                "that is not a pairing code (12 letters and digits, like K7QM-4XPB-2RHD)".into(),
+            )
         })
     }
 
@@ -164,7 +165,7 @@ pub struct PairingCodeRequest {
 }
 
 /// A pairing code of the account.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairingCode {
     /// `pc_…`.
     pub id: String,
@@ -192,6 +193,22 @@ pub struct PairingCode {
     /// The machine it added.
     #[serde(default)]
     pub machine: Option<String>,
+}
+
+impl std::fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingCode")
+            .field("id", &self.id)
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .field("state", &self.state)
+            .field("name", &self.name)
+            .field("team", &self.team)
+            .field("created_at", &self.created_at)
+            .field("expires_at", &self.expires_at)
+            .field("used_at", &self.used_at)
+            .field("machine", &self.machine)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]

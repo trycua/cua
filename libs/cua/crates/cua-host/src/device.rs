@@ -303,7 +303,7 @@ fn key_hash(id: &str) -> u64 {
 /// and `cua devices enroll` reuses it instead of re-registering: a new
 /// registration replaces the code and silently invalidates the one the user
 /// may be typing on the other device.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PendingCode {
     /// Relay base URL.
     pub relay: String,
@@ -313,6 +313,17 @@ pub struct PendingCode {
     pub code: String,
     /// Unix seconds the code expires at.
     pub expires_at: u64,
+}
+
+impl std::fmt::Debug for PendingCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingCode")
+            .field("relay", &self.relay)
+            .field("device_id", &self.device_id)
+            .field("code", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// A pending code's lifetime when the relay does not say.

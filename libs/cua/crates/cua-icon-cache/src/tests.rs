@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 
 /// A `w` x `h` opaque PNG.
 fn png(w: u32, h: u32) -> Vec<u8> {
@@ -228,4 +228,134 @@ fn previews_are_reused_briefly_and_errors_are_not_kept() {
     t.put("b", Some(vec![2]));
     t.put("c", Some(vec![3]));
     assert!(t.get("a").is_none() && t.get("c").is_some());
+}
+
+/// A request dropped while it was fetching (a closed picker, a timeout) must
+/// not leave its icon "in flight" for good.
+#[tokio::test]
+async fn a_cancelled_fetch_does_not_block_the_icon_for_good() {
+    let c = IconCache::new(None, Config::default());
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(20),
+        c.get_or_fetch(&key("firefox"), || async {
+            std::future::pending::<Result<Option<Vec<u8>>, ()>>().await
+        }),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    let again = c
+        .get_or_fetch(&key("firefox"), || async { Ok::<_, ()>(Some(png(8, 8))) })
+        .await
+        .unwrap();
+    assert!(again.is_some(), "the icon was never fetched again");
+}
+
+/// Many writers of one icon: none fails, no reader sees half a file, and no
+/// temp file is left behind.
+#[test]
+fn concurrent_writes_of_one_icon_never_collide() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("icon.png");
+    std::thread::scope(|s| {
+        for t in 0..8u8 {
+            let path = &path;
+            s.spawn(move || {
+                for _ in 0..100 {
+                    write_atomic(path, &vec![t; 64 * 1024]).unwrap();
+                    let got = std::fs::read(path).unwrap();
+                    assert_eq!(got.len(), 64 * 1024);
+                    assert!(got.iter().all(|b| *b == got[0]), "a torn write");
+                }
+            });
+        }
+    });
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// A planted symlink never makes the cache write to, empty or serve a file
+/// outside it.
+#[cfg(unix)]
+#[test]
+fn planted_symlinks_are_neither_written_through_nor_read() {
+    let outside = tempfile::tempdir().unwrap();
+    let victim = outside.path().join("victim");
+    let secret = png(64, 64);
+    std::fs::write(&victim, &secret).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path(), Config::default());
+
+    let none = c.negative_path(&key("gone")).unwrap();
+    std::os::unix::fs::symlink(&victim, &none).unwrap();
+    c.put(&key("gone"), None);
+    assert_eq!(std::fs::read(&victim).unwrap(), secret, "emptied");
+
+    let (png2, _, _) = c.paths(&key("linked")).unwrap();
+    std::os::unix::fs::symlink(&victim, &png2).unwrap();
+    assert_eq!(c.lookup(&key("linked")), Lookup::Miss);
+}
+
+/// The guest picks the image: one that claims a huge canvas is refused
+/// before it is decoded.
+#[test]
+fn a_huge_canvas_is_refused() {
+    let img = image::GrayImage::new(MAX_SOURCE_SIDE + 1, 1);
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(img)
+        .write_to(&mut out, image::ImageFormat::Png)
+        .unwrap();
+    assert_eq!(normalize(&out.into_inner()), None);
+    assert!(normalize(&png(1024, 1024)).is_some());
+}
+
+/// SVGs are kept as they came, so memory is bounded in bytes too.
+#[test]
+fn memory_is_bounded_in_bytes() {
+    let c = IconCache::new(None, Config::default());
+    for i in 0..20 {
+        let mut svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\">".to_vec();
+        svg.resize(MAX_SOURCE_BYTES, b' ');
+        assert!(c.put(&key(&format!("app-{i}")), Some(&svg)).is_some());
+    }
+    let held: usize = c
+        .memory
+        .lock()
+        .unwrap()
+        .entries
+        .values()
+        .map(|(icon, _)| icon.bytes.len())
+        .sum();
+    assert!(held <= 32 * 1024 * 1024, "{held} bytes held");
+}
+
+/// "No icon" files are empty, so the byte budget never evicts them: expired
+/// ones are swept.
+#[test]
+fn expired_negatives_do_not_pile_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(
+        dir.path(),
+        Config {
+            negative_ttl: Duration::from_millis(30),
+            ..Config::default()
+        },
+    );
+    for i in 0..20 {
+        c.put(&key(&format!("app-{i}")), None);
+    }
+    std::thread::sleep(Duration::from_millis(60));
+    c.put(&key("last"), None);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+/// A file a crash cut short is fetched again, not shown.
+#[test]
+fn a_truncated_entry_is_a_miss() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = cache(dir.path(), Config::default());
+    c.put(&key("cut"), Some(&png(64, 64)));
+    let (png2, _, _) = c.paths(&key("cut")).unwrap();
+    let whole = std::fs::read(&png2).unwrap();
+    std::fs::write(&png2, &whole[..whole.len() / 2]).unwrap();
+    c.clear_memory();
+    assert_eq!(c.lookup(&key("cut")), Lookup::Miss);
 }

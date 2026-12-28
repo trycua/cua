@@ -64,6 +64,10 @@ fn region_kinds_schema(_: &mut SchemaGenerator) -> Schema {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VisualCaptureSource {
+    BrowserTab {
+        target_id: String,
+        tab_id: String,
+    },
     Window {
         pid: u32,
         window_id: u64,
@@ -556,6 +560,11 @@ impl ParseVisualRegionsOutput {
             return Err(VisualContractValidationError::EmptyCaptureId);
         }
         match &self.capture.source {
+            VisualCaptureSource::BrowserTab { target_id, tab_id }
+                if !nonempty(target_id) || !nonempty(tab_id) =>
+            {
+                return Err(VisualContractValidationError::InvalidCaptureSource);
+            }
             VisualCaptureSource::Window { pid, window_id } if *pid == 0 || *window_id == 0 => {
                 return Err(VisualContractValidationError::InvalidCaptureSource);
             }

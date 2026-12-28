@@ -6,6 +6,7 @@
 
 pub mod cdp;
 pub mod grants;
+mod observe;
 pub mod platform;
 mod session;
 mod tools;

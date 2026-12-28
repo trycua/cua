@@ -792,7 +792,9 @@ impl<O: Os> Session<O> {
                 }
                 Body::Stop => crate::recording::tools::stop_recording(&d.recording),
                 Body::Recording => crate::recording::tools::get_recording_state(&d.recording),
-                Body::Browser(c) => Box::pin(d.browser.as_ref().unwrap().run(c)).await,
+                Body::Browser(c) => {
+                    Box::pin(d.browser.as_ref().unwrap().run(c, &self.snapshots.captures)).await
+                }
                 Body::Steps(plan) => return Ok(Outcome::Batch(Box::pin(plan.run(self)).await)),
                 Body::Host(call, _) => {
                     let result = d.host_call(name, call, cmd.source.wire(), click).await;

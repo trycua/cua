@@ -110,8 +110,16 @@ impl fmt::Debug for ContentDigest {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum CaptureTarget {
-    Window { pid: u32, window_id: u64 },
+    Window {
+        pid: u32,
+        window_id: u64,
+    },
     PrimaryDesktop,
+    /// Viewport pixels never authorize native window or desktop input.
+    BrowserTab {
+        target_id: String,
+        tab_id: String,
+    },
 }
 
 impl CaptureTarget {
@@ -120,7 +128,10 @@ impl CaptureTarget {
             Self::Window { pid, window_id } if *pid == 0 || *window_id == 0 => {
                 Err(CaptureStoreError::InvalidTarget)
             }
-            Self::Window { .. } | Self::PrimaryDesktop => Ok(()),
+            Self::BrowserTab { target_id, tab_id } if target_id.is_empty() || tab_id.is_empty() => {
+                Err(CaptureStoreError::InvalidTarget)
+            }
+            _ => Ok(()),
         }
     }
 }

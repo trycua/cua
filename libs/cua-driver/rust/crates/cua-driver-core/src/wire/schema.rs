@@ -473,9 +473,9 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
         } else {
             "Use the exact screenshot's pixels. A successful admission consumes this capture once, including for an entire drag path."
         };
-        properties.entry("capture_id").or_insert_with(|| {
-            json!({"type":"string","minLength":1,"description":description})
-        });
+        properties
+            .entry("capture_id")
+            .or_insert_with(|| json!({"type":"string","minLength":1,"description":description}));
         properties
             .entry(crate::coordinate_space::COORDINATE_SPACE_ARG)
             .or_insert_with(crate::coordinate_space::schema);

@@ -278,7 +278,10 @@ impl QemuRuntime {
         self.drop_golden_dir(&snap.dir)
     }
 
-    pub(super) fn drop_golden_dir(&self, dir: &Path) -> Result<()> {
+    /// Removes the golden snapshot in `dir`. Refused, with nothing removed,
+    /// while anything uses it, while a disk that may be layered on it is
+    /// being made, and when some entry or disk cannot be read.
+    pub fn drop_golden_dir(&self, dir: &Path) -> Result<()> {
         let root = self.golden_root();
         let Some(key) = dir
             .file_name()

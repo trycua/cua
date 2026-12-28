@@ -2120,8 +2120,7 @@ impl QemuRuntime {
                 Ok(Some(lock)) => break (g, Ok(lock)),
                 Ok(None) if tokio::time::Instant::now() < deadline => {}
                 Ok(None) => {
-                    let busy = "a VM is being created, forked, checkpointed, claimed or imported";
-                    break (g, Err(VmmError::other(busy)));
+                    break (g, Err(VmmError::other(layers::BUSY)));
                 }
                 Err(e) => break (g, Err(e)),
             }

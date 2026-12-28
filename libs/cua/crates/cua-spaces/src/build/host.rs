@@ -402,8 +402,9 @@ impl Spaces {
     /// fork given other vCPUs, memory or a bigger disk is resized right
     /// after the fork (it boots again from its own disk, which has every
     /// build step on it); options that would reshape it otherwise are
-    /// refused, and so is any network but the default
-    /// ([`refuse_network_rules`]).
+    /// refused, and so are any network but the default, a parent
+    /// ([`refuse_network_rules`]), volumes, `reuse`, `forkable` and
+    /// `relay=off`.
     pub(crate) async fn create_from_build(
         &self,
         reference: &str,
@@ -421,7 +422,7 @@ impl Spaces {
                 opts.on.as_ref().map(|o| o.to_string()).unwrap_or_default()
             )));
         }
-        refuse_network_rules(&opts)?;
+        refuse_network_rules(&opts, "a build")?;
         let reshape = cua_sandbox_core::Resize {
             cpus: opts.cpus,
             memory_mb: opts.memory_mb,
@@ -443,6 +444,18 @@ impl Spaces {
         if !opts.mounts.is_empty() {
             return refuse("mounts");
         }
+        if !opts.volumes.is_empty() {
+            return refuse("volumes");
+        }
+        if opts.reuse {
+            return refuse("reuse");
+        }
+        if opts.forkable {
+            return refuse("forkable");
+        }
+        if crate::registry::asks_relay_off(&opts) {
+            return refuse("relay=off");
+        }
         let Some(checkpoint) = self.build_checkpoint(reference) else {
             return Err(Error::NotFound(format!(
                 "build {reference} (build it first: `cua build -t {reference}`)"
@@ -452,41 +465,38 @@ impl Spaces {
         let create = async {
             report(Progress::phase(Phase::Creating));
             let info = self.fork_local(&checkpoint, opts.name.clone()).await?;
-            if !reshape.is_empty() {
-                let name = info
-                    .id
-                    .strip_prefix("local:")
-                    .unwrap_or(&info.id)
-                    .to_string();
-                let sized = async {
-                    let runtime = self.sandboxes().get(&name).await?.runtime_type;
+            let finish = async {
+                if !reshape.is_empty() {
+                    let name = info.id.strip_prefix("local:").unwrap_or(&info.id);
+                    let runtime = self.sandboxes().get(name).await?.runtime_type;
                     if runtime != "qemu" {
                         return Err(Error::invalid(format!(
                             "cpus, memory and disk_gb of a Space made from a build need a VM build \
                              (this one runs on {runtime}); set them when you build instead"
                         )));
                     }
-                    self.sandboxes().resize(&name, &reshape).await?;
-                    Ok(())
+                    self.sandboxes().resize(name, &reshape).await?;
                 }
-                .await;
-                if let Err(e) = sized {
+                let mut config = self.build_config(reference).unwrap_or_default();
+                // `env` of the create is the Space's environment, over the image's.
+                config.env.extend(opts.env.clone());
+                if !config.is_default() {
+                    self.record_image_config(&info.id, &config)?;
+                    if let Ok(space) = self.space(&info.id).await {
+                        space.set_image_config(config);
+                    }
+                }
+                self.find(&info.id).await
+            };
+            let info = match finish.await {
+                Ok(info) => info,
+                Err(e) => {
                     // Nothing half-made stays behind.
                     let _ = self.delete(&info.id).await;
                     return Err(e);
                 }
-            }
-            let mut config = self.build_config(reference).unwrap_or_default();
-            // `env` of the create is the Space's environment, over the image's.
-            config.env.extend(opts.env.clone());
-            if !config.is_default() {
-                self.record_image_config(&info.id, &config)?;
-                if let Ok(space) = self.space(&info.id).await {
-                    space.set_image_config(config);
-                }
-            }
+            };
             report(Progress::phase(Phase::Ready));
-            let info = self.find(&info.id).await?;
             Ok(SpaceCreated::Ready {
                 info,
                 reused: false,
@@ -538,27 +548,42 @@ impl Spaces {
     }
 }
 
-/// Refuses a create from a build that asks for any network but the default.
-/// A fork boots with the network its checkpoint was taken with, and rules set
-/// once it runs would leave it open until then, so they cannot be enforced
-/// from its first instruction. `network_settings` holds what
-/// [`Spaces::create`] resolved (a restricted parent's rules included); the
-/// older options are checked too, so a caller that did not resolve them is
-/// refused the same way.
-fn refuse_network_rules(opts: &SpaceCreate) -> Result<()> {
+/// Refuses a create from `source` ("a build", "a checkpoint") that asks for
+/// any network but the default, or for a place in a tree of Spaces. A fork
+/// boots with the network its source was saved with, and rules set once it
+/// runs would leave it open until then, so they cannot be enforced from its
+/// first instruction; a parent's or tree's rules are such rules.
+/// `network_settings` holds what [`Spaces::create`] resolved; the options it
+/// resolves are checked too, so a caller that did not is refused the same way.
+pub(crate) fn refuse_network_rules(opts: &SpaceCreate, source: &str) -> Result<()> {
     let default_settings = opts
         .network_settings
         .as_ref()
         .is_none_or(|s| *s == NetworkSettings::internet());
-    if default_settings && opts.network == NetworkMode::Default && opts.egress.is_empty() {
+    // Blank means none, as `Spaces::create` reads it.
+    let named = |v: &Option<String>| v.as_deref().is_some_and(|v| !v.trim().is_empty());
+    let asked: Vec<&str> = [
+        (
+            !default_settings || opts.network != NetworkMode::Default,
+            "network settings",
+        ),
+        (!opts.egress.is_empty(), "egress policy"),
+        (named(&opts.parent), "parent"),
+        (named(&opts.tree), "tree"),
+        (opts.widen, "widen"),
+    ]
+    .into_iter()
+    .filter_map(|(asked, what)| asked.then_some(what))
+    .collect();
+    if asked.is_empty() {
         return Ok(());
     }
-    Err(Error::invalid(
-        "network and egress settings do not apply to a Space made from a build: it is a fork of \
-         the build's machine and starts with the default network (internet), so they would not \
-         hold from its start and nothing was created. Create the Space from an image to restrict \
-         its network",
-    ))
+    Err(Error::invalid(format!(
+        "a Space made from {source} takes no {}: it is a fork and starts with the network its \
+         source was saved with, so network rules would not hold from its start and nothing was \
+         created. Create the Space from an image to restrict its network",
+        asked.join(", ")
+    )))
 }
 
 /// The create request of a builder Space. A build runs every step through
@@ -626,6 +651,9 @@ mod create_from_build_tests {
 
     /// A runtime that forks; every instance is one mock cua-spacesd.
     struct ForkingRuntime {
+        backend: &'static str,
+        /// A resize writes this file over with something unreadable.
+        spoiled_by_resize: Mutex<Option<std::path::PathBuf>>,
         port: u16,
         running: Mutex<BTreeSet<String>>,
         forks: Mutex<Vec<String>>,
@@ -636,7 +664,17 @@ mod create_from_build_tests {
     #[async_trait]
     impl LocalRuntime for ForkingRuntime {
         fn backend(&self) -> String {
-            "fake".into()
+            self.backend.into()
+        }
+        async fn resize(
+            &self,
+            name: &str,
+            _: &cua_sandbox_core::Resize,
+        ) -> RtResult<LocalInstance> {
+            if let Some(path) = self.spoiled_by_resize.lock().unwrap().take() {
+                std::fs::write(path, "{").unwrap();
+            }
+            self.resume(name).await
         }
         async fn start(&self, spec: &LocalStartSpec) -> RtResult<LocalInstance> {
             self.resume(&spec.name).await
@@ -649,7 +687,7 @@ mod create_from_build_tests {
             self.running.lock().unwrap().insert(name.into());
             Ok(LocalInstance {
                 name: name.into(),
-                backend: "fake".into(),
+                backend: self.backend.into(),
                 status: InstanceStatus::Running,
                 endpoints: self.endpoints(name).await?,
             })
@@ -699,14 +737,32 @@ mod create_from_build_tests {
         }
     }
 
-    /// Against a build that exists and forks: a create with network rules
-    /// fails before anything is forked, and the same create without them
-    /// works (so it is the rules that were refused).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn network_rules_are_refused_and_no_space_is_left() {
+    const LAYER: &str = "build-0123456789ab";
+
+    struct Fixture {
+        _guest: cua_spacesd_client::testing::MockServer,
+        _dirs: (tempfile::TempDir, tempfile::TempDir),
+        rt: Arc<ForkingRuntime>,
+        spaces: Spaces,
+    }
+
+    impl Fixture {
+        fn assert_nothing_made(&self, what: &str) {
+            assert!(self.rt.forks.lock().unwrap().is_empty(), "{what}: forked");
+            assert!(self.rt.running.lock().unwrap().is_empty(), "{what}: runs");
+            let made = self.spaces.registry().get("local:from-build").unwrap();
+            assert!(made.is_none(), "{what}: registered");
+        }
+    }
+
+    /// The build `app`, which exists and forks (as checkpoint [`LAYER`] too),
+    /// and a Space `local:parent` with no network. Nothing runs.
+    async fn fixture(backend: &'static str) -> Fixture {
         let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
         let (home, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let rt = Arc::new(ForkingRuntime {
+            backend,
+            spoiled_by_resize: Mutex::default(),
             port: guest.addr.port(),
             running: Mutex::default(),
             forks: Mutex::default(),
@@ -731,16 +787,15 @@ mod create_from_build_tests {
             })
             .await
             .unwrap();
-        let layer = "build-0123456789ab";
-        spaces.save_layer("local:builder", layer).await.unwrap();
+        spaces.save_layer("local:builder", LAYER).await.unwrap();
         spaces.drop_builder("local:builder").await;
         let key = "0123456789abcdef";
         store::save_record(
             home.path(),
             &store::BuildRecord {
                 key: key.into(),
-                checkpoint: layer.into(),
-                layers: vec![layer.into()],
+                checkpoint: LAYER.into(),
+                layers: vec![LAYER.into()],
                 config: Default::default(),
                 created_at: "2026-01-01T00:00:00Z".into(),
             },
@@ -748,89 +803,215 @@ mod create_from_build_tests {
         .unwrap();
         store::set_tag(home.path(), "app", key).unwrap();
         assert!(spaces.build_checkpoint("app").is_some());
-        assert!(rt.running.lock().unwrap().is_empty());
-
-        // A parent with no network: its child asks for nothing itself.
         spaces
             .registry()
             .update_meta("local:parent", |m| {
                 m.network = Some(NetworkSettings::none())
             })
             .unwrap();
+        let f = Fixture {
+            _guest: guest,
+            _dirs: (home, state),
+            rt,
+            spaces,
+        };
+        f.assert_nothing_made("fixture");
+        f
+    }
+
+    /// A create with network rules fails before anything is forked, from a
+    /// build and from a checkpoint, through [`Spaces::create`] and directly;
+    /// the same create without them works (so it is the rules that were
+    /// refused).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn network_rules_are_refused_and_no_space_is_left() {
+        let f = fixture("fake").await;
+        let settings = |s| SpaceCreate {
+            network_settings: Some(s),
+            ..from_build()
+        };
         let cases = [
             (
-                "network=none",
+                "network settings",
                 SpaceCreate {
                     network: NetworkMode::None,
                     ..from_build()
                 },
             ),
             (
-                "egress",
+                "egress policy",
                 SpaceCreate {
                     egress: deny_all(),
                     ..from_build()
                 },
             ),
+            ("network settings", settings(NetworkSettings::none())),
             (
-                "settings none",
-                SpaceCreate {
-                    network_settings: Some(NetworkSettings::none()),
-                    ..from_build()
-                },
+                "network settings",
+                settings(NetworkSettings::preset(NetworkPreset::Lan)),
             ),
             (
-                "settings lan",
-                SpaceCreate {
-                    network_settings: Some(NetworkSettings::preset(NetworkPreset::Lan)),
-                    ..from_build()
-                },
+                "network settings",
+                settings(NetworkSettings::preset(NetworkPreset::Custom)),
             ),
             (
-                "egress beside default settings",
+                "egress policy",
                 SpaceCreate {
-                    network_settings: Some(NetworkSettings::internet()),
                     egress: deny_all(),
-                    ..from_build()
+                    ..settings(NetworkSettings::internet())
                 },
             ),
+            // The parent has no network; its child asks for nothing itself.
             (
-                "a restricted parent",
+                "parent",
                 SpaceCreate {
                     parent: Some("local:parent".into()),
                     ..from_build()
                 },
             ),
+            (
+                "widen",
+                SpaceCreate {
+                    parent: Some("local:parent".into()),
+                    widen: true,
+                    ..from_build()
+                },
+            ),
+            (
+                "tree",
+                SpaceCreate {
+                    tree: Some("computer/local:root".into()),
+                    ..from_build()
+                },
+            ),
         ];
+        let checkpoint = format!("checkpoint:{LAYER}");
         for (what, opts) in cases {
-            let Err(e) = spaces.create(opts).await else {
+            let from_checkpoint = SpaceCreate {
+                image: Some(checkpoint.clone()),
+                ..opts.clone()
+            };
+            for (from, made) in [
+                ("a build", f.spaces.create(opts.clone()).await),
+                ("a build", f.spaces.create_from_build("app", opts).await),
+                (
+                    "a checkpoint",
+                    f.spaces.create(from_checkpoint.clone()).await,
+                ),
+                (
+                    "a checkpoint",
+                    f.spaces.create_from_checkpoint(from_checkpoint).await,
+                ),
+            ] {
+                let Err(e) = made else {
+                    panic!("{what} from {from}: created");
+                };
+                let e = e.to_string();
+                assert!(
+                    e.contains(&format!("a Space made from {from} takes no")) && e.contains(what),
+                    "{what} from {from}: {e}"
+                );
+                f.assert_nothing_made(what);
+            }
+        }
+
+        f.spaces.create(from_build()).await.unwrap();
+        assert_eq!(*f.rt.forks.lock().unwrap(), ["from-build"]);
+        f.spaces
+            .create(SpaceCreate {
+                image: Some(checkpoint),
+                name: Some("from-checkpoint".into()),
+                ..from_build()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            *f.rt.forks.lock().unwrap(),
+            ["from-build", "from-checkpoint"]
+        );
+    }
+
+    /// What a Space made from a build cannot have is refused, not dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn options_a_fork_cannot_have_are_refused() {
+        let f = fixture("fake").await;
+        let volume: crate::named_volumes::VolumeMount =
+            serde_json::from_value(serde_json::json!({ "name": "data", "path": "/data" })).unwrap();
+        for (what, opts) in [
+            (
+                "relay=off",
+                SpaceCreate {
+                    relay: Some(false),
+                    ..from_build()
+                },
+            ),
+            (
+                "relay=off",
+                SpaceCreate {
+                    labels: [(crate::registry::RELAY_LABEL.into(), "off".into())].into(),
+                    ..from_build()
+                },
+            ),
+            (
+                "volumes",
+                SpaceCreate {
+                    volumes: vec![volume],
+                    ..from_build()
+                },
+            ),
+            (
+                "reuse",
+                SpaceCreate {
+                    reuse: true,
+                    ..from_build()
+                },
+            ),
+            (
+                "forkable",
+                SpaceCreate {
+                    forkable: true,
+                    ..from_build()
+                },
+            ),
+        ] {
+            let Err(e) = f.spaces.create(opts).await else {
                 panic!("{what}: created");
             };
             assert!(
-                e.to_string().contains("network and egress settings"),
+                e.to_string().contains(&format!("{what} does not apply")),
                 "{what}: {e}"
             );
-            assert!(rt.forks.lock().unwrap().is_empty(), "{what}: forked");
-            assert!(rt.running.lock().unwrap().is_empty(), "{what}: running");
-            assert!(spaces.registry().get("local:from-build").unwrap().is_none());
+            f.assert_nothing_made(what);
         }
-        // Options `Spaces::create` did not resolve are refused here too.
-        for opts in [
-            SpaceCreate {
-                network: NetworkMode::None,
+        // Asking for what it has anyway is fine.
+        f.spaces
+            .create(SpaceCreate {
+                relay: Some(true),
+                parent: Some(" ".into()),
                 ..from_build()
-            },
-            SpaceCreate {
-                egress: deny_all(),
-                ..from_build()
-            },
-        ] {
-            assert!(spaces.create_from_build("app", opts).await.is_err());
-            assert!(rt.forks.lock().unwrap().is_empty());
-        }
+            })
+            .await
+            .unwrap();
+    }
 
-        spaces.create(from_build()).await.unwrap();
-        assert_eq!(*rt.forks.lock().unwrap(), ["from-build"]);
-        assert!(rt.running.lock().unwrap().contains("from-build"));
+    /// The fork runs when its image configuration is recorded: failing that,
+    /// it is deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fork_whose_configuration_is_not_recorded_is_deleted() {
+        let f = fixture("qemu").await;
+        *f.rt.spoiled_by_resize.lock().unwrap() = Some(f.spaces.registry().credentials_path());
+        let made = f
+            .spaces
+            .create(SpaceCreate {
+                cpus: Some(3),
+                env: [("A".into(), "1".into())].into(),
+                ..from_build()
+            })
+            .await;
+        assert!(made.is_err());
+        assert!(f.rt.spoiled_by_resize.lock().unwrap().is_none(), "resized");
+        assert_eq!(*f.rt.forks.lock().unwrap(), ["from-build"]);
+        assert!(f.rt.running.lock().unwrap().is_empty(), "left running");
+        assert!(f.spaces.sandboxes().get("from-build").await.is_err());
     }
 }

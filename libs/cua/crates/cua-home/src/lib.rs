@@ -324,6 +324,27 @@ pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
     Err(last.unwrap_or_else(|| io::Error::other("no free temp name")))
 }
 
+/// Opens `path` with `opts` without following a symlink at its last
+/// component. What was opened is what the returned handle's metadata says, so
+/// a caller that checks it there leaves no gap between check and use. On Unix
+/// a symlink is an error; on Windows the link itself is opened and its handle
+/// reports one. Opening a FIFO does not wait for its other end.
+pub fn open_no_follow(path: &Path, opts: &mut std::fs::OpenOptions) -> io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT, and FILE_FLAG_BACKUP_SEMANTICS so a
+        // directory opens (and is then seen to be one).
+        opts.custom_flags(0x0020_0000 | 0x0200_0000);
+    }
+    opts.open(path)
+}
+
 /// Renames `from` over `to`, briefly retrying transient Windows sharing /
 /// access violations (e.g., an antivirus scan or concurrent reader).
 fn rename_replacing(from: &Path, to: &Path) -> io::Result<()> {
@@ -387,6 +408,24 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_no_follow_refuses_a_symlink_and_opens_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let (file, link) = (d.path().join("file"), d.path().join("link"));
+        std::fs::write(&file, b"x").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let read = || {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            opts
+        };
+        let f = open_no_follow(&file, &mut read()).unwrap();
+        assert!(f.metadata().unwrap().is_file());
+        let e = open_no_follow(&link, &mut read()).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{e}");
     }
 
     #[test]

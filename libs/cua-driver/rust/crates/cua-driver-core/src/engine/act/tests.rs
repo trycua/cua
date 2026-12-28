@@ -191,35 +191,15 @@ impl<const OS: char> Fake<OS> {
     pub(crate) async fn send_value(&self, input: Input<Self, String>) -> Sent {
         let mut act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
         let written = self.control_set_value(&mut act).await?;
-        let sent = match written {
-            Written::Done(sent) => sent,
-            Written::Accepted(sent) => {
-                let os = self.clone();
-                let read = crate::desktop_state::spawn_blocking(move || {
-                    let check = act::confirm_write(
-                        sent,
-                        &act.input.action,
-                        || os.control_read_value(&act),
-                        os.watch_value(&act),
-                    );
-                    (act, check)
-                });
-                let (returned, sent) = read.await.map_err(Refusal::task)?;
-                act = returned;
-                sent
-            }
-            Written::NeedsTyping => {
-                if let Some(front) = act.front(self, Self::front) {
-                    return act::held(self, front, move |os, guard| {
-                        os.retype(&Held::Front(guard), &act)
-                    })
-                    .await;
-                }
-                let os = self.clone();
-                return self
-                    .hold_keys(act, move |keys, act| os.retype(&Held::Behind(keys), act))
-                    .await;
-            }
+        let (act, sent) = act
+            .confirm(self, written, Self::control_read_value, Self::watch_value)
+            .await?;
+        let Some(sent) = sent else {
+            return act
+                .deliver(self, Self::front, Self::type_behind, |os, guard, act| {
+                    os.retype(&Held::Front(guard), act)
+                })
+                .await;
         };
         let front = self
             .focus_written(&act)
@@ -232,10 +212,6 @@ impl<const OS: char> Fake<OS> {
     }
     fn retype(&self, held: &Held<'_, Guard, Guard>, act: &Aimed<Self, String>) -> Sent {
         self.control_focus(held, act)?;
-        let mode = match held {
-            Held::Front(_) => ActualDelivery::Foreground,
-            Held::Behind(_) => ActualDelivery::Background,
-        };
         act::Edit {
             read: &|| self.control_read_value(act),
             watch: &|| self.watch_value(act),
@@ -245,7 +221,7 @@ impl<const OS: char> Fake<OS> {
             delete: &|| self.delete_selection(held, act),
             commit: &|| self.commit_value(held, act),
         }
-        .retype(&act.input.action, self.typed_by(held), mode, || {
+        .retype(&act.input.action, self.typed_by(held), held.mode(), || {
             self.without_keys(act)
         })
     }
@@ -376,17 +352,14 @@ impl<const OS: char> Fake<OS> {
             }
         })
     }
-    async fn hold_keys<J>(&self, act: Aimed<Self, String>, job: J) -> Sent
-    where
-        J: FnOnce(&Guard, &Aimed<Self, String>) -> Sent + Send + 'static,
-    {
+    async fn type_behind(&self, act: Aimed<Self, String>) -> Sent {
         self.0.acts.say("hold keys");
-        job(
-            &Guard {
+        self.retype(
+            &Held::Behind(&Guard {
                 log: self.0.acts.log.clone(),
                 acquired_on: std::thread::current().id(),
                 after_blocks_on_runtime: self.0.acts.after_blocks_on_runtime,
-            },
+            }),
             &act,
         )
     }

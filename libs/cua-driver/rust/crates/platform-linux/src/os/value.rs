@@ -34,7 +34,6 @@ use crate::{
 };
 use anyhow::Error;
 use cua_driver_core::{
-    action_record::ActualDelivery,
     os::{act, Sent},
 };
 use cua_driver_core::{
@@ -59,32 +58,18 @@ impl Native {
     pub(super) async fn send_value(&self, input: Input<Self, String>) -> Sent {
         let mut act = Aimed::prepare(self, input, Self::value_aim, Self::value_show).await?;
         let written = self.control_set_value(&mut act).await?;
-        let sent = match written {
-            Written::Done(sent) => sent,
-            Written::Accepted(sent) => {
-                let os = self.clone();
-                let read = cua_driver_core::desktop_state::spawn_blocking(move || {
-                    act::confirm_write(
-                        sent,
-                        &act.input.action,
-                        || os.control_read_value(&act),
-                        os.watch_value(&act),
-                    )
-                });
-                read.await.map_err(Refusal::task)?
-            }
-            Written::NeedsTyping => {
-                if let Some(front) = act.front(self, Self::value_front) {
-                    return act::held(self, front, move |os, guard| {
-                        os.retype(&Held::Front(guard), &act)
-                    })
-                    .await;
-                }
-                let os = self.clone();
-                return self
-                    .hold_keys(act, move |keys, act| os.retype(&Held::Behind(keys), act))
-                    .await;
-            }
+        let (act, sent) = act
+            .confirm(self, written, Self::control_read_value, Self::watch_value)
+            .await?;
+        let Some(sent) = sent else {
+            return act
+                .deliver(
+                    self,
+                    Self::value_front,
+                    Self::type_behind,
+                    |os, guard, act| os.retype(&Held::Front(guard), act),
+                )
+                .await;
         };
         Ok(sent)
     }
@@ -94,10 +79,6 @@ impl Native {
         act: &Act,
     ) -> Sent {
         self.control_focus(held, act)?;
-        let mode = match held {
-            Held::Front(_) => ActualDelivery::Foreground,
-            Held::Behind(_) => ActualDelivery::Background,
-        };
         act::Edit {
             read: &|| self.control_read_value(act),
             watch: &|| self.watch_value(act),
@@ -107,7 +88,7 @@ impl Native {
             delete: &|| self.delete_selection(held, act),
             commit: &|| self.commit_value(held, act),
         }
-        .retype(&act.input.action, self.typed_by(held), mode, || None)
+        .retype(&act.input.action, self.typed_by(held), held.mode(), || None)
     }
 
     async fn value_aim(&self, input: &Input<Self, String>) -> Result<Aim, Refusal> {
@@ -235,10 +216,8 @@ impl Native {
     }
 
     /// Whatever the keys open may take the focus: guard and restore.
-    async fn hold_keys<J>(&self, act: Act, job: J) -> Result<DeliveryOutcome, Refusal>
-    where
-        J: FnOnce(&KeyHold, &Act) -> Result<DeliveryOutcome, Refusal> + Send + 'static,
-    {
+    async fn type_behind(&self, act: Act) -> Sent {
+        let os = self.clone();
         let (pid, cursor_id) = (act.input.pid, cursor::key(&act.input.call));
         let budget = foreground_budget(act.input.action.len());
         let typed = spawn_blocking_bounded("set_value keys", budget, move |req| {
@@ -246,7 +225,7 @@ impl Native {
                 action: req.action.cloned(),
                 cursor_id,
             };
-            guarded(req, Some(pid), || Ok(job(&hold, &act)))
+            guarded(req, Some(pid), || Ok(os.retype(&Held::Behind(&hold), &act)))
         });
         let (sent, guard) = worked(typed.await)?;
         sent.map(|sent| with_focus_guard(sent, guard.as_ref()))

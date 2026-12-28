@@ -4,7 +4,7 @@
 //! `set_value`: write the value through accessibility, and type it over the
 //! old one where the control takes keys alone.
 
-use super::{held, Committed, Sent};
+use super::{held, Aimed, Committed, Sent, Written};
 use crate::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
     os::{notes, wait_for_effect, DeliveryOutcome, Effect, Os, Refusal, RefusalCode, Signal},
@@ -18,16 +18,31 @@ const WRITE_SETTLE: Duration = Duration::from_millis(150);
 /// How long one key may take to show in the field.
 const KEY_SETTLE: Duration = Duration::from_millis(500);
 
-/// Re-read an accessibility write on a blocking worker. An accepted write
-/// is not proof that the requested value appeared.
-pub fn confirm_write(
-    sent: DeliveryOutcome,
-    wanted: &str,
-    read: impl Fn() -> Option<String>,
-    watch: Signal,
-) -> DeliveryOutcome {
-    shows(&read, watch, wanted, WRITE_SETTLE);
-    judged(sent, wanted, read())
+impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
+    /// Read an accepted accessibility write back on a worker. Only a
+    /// control that accepted nothing may fall back to typing.
+    pub async fn confirm(
+        self,
+        os: &O,
+        written: Written,
+        read: fn(&O, &Self) -> Option<String>,
+        watch: fn(&O, &Self) -> Signal,
+    ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
+        let sent = match written {
+            Written::Done(sent) => return Ok((self, Some(sent))),
+            Written::NeedsTyping => return Ok((self, None)),
+            Written::Accepted(sent) => sent,
+        };
+        let os = os.clone();
+        crate::desktop_state::spawn_blocking(move || {
+            let value = &self.input.action;
+            shows(&|| read(&os, &self), watch(&os, &self), value, WRITE_SETTLE);
+            let sent = judged(sent, value, read(&os, &self));
+            (self, Some(sent))
+        })
+        .await
+        .map_err(Refusal::task)
+    }
 }
 
 /// After a direct foreground write on an OS where that leaves the keyboard

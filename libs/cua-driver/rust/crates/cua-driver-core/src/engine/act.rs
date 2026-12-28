@@ -6,7 +6,7 @@
 mod value;
 use crate::os::{with_foreground, DeliveryOutcome, FocusClick, Input, Os, Refusal};
 use cua_driver_contract::ActionCommit;
-pub use value::{confirm_write, focus_after_write, Edit};
+pub use value::{focus_after_write, Edit};
 
 pub type Sent = Result<DeliveryOutcome, Refusal>;
 
@@ -151,6 +151,16 @@ pub enum Written {
 pub enum Held<'a, G, K> {
     Front(&'a G),
     Behind(&'a K),
+}
+
+impl<G, K> Held<'_, G, K> {
+    pub fn mode(&self) -> crate::action_record::ActualDelivery {
+        use crate::action_record::ActualDelivery;
+        match self {
+            Self::Front(_) => ActualDelivery::Foreground,
+            Self::Behind(_) => ActualDelivery::Background,
+        }
+    }
 }
 
 /// Whether the app took a typed value as final, and what puts it in doubt.

@@ -75,32 +75,18 @@ impl Native {
         }
         let mut act = Aimed::prepare(self, input, Self::value_aim, Self::value_show).await?;
         let written = self.control_set_value(&mut act).await?;
-        let sent = match written {
-            Written::Done(sent) => sent,
-            Written::Accepted(sent) => {
-                let os = self.clone();
-                let read = cua_driver_core::desktop_state::spawn_blocking(move || {
-                    act::confirm_write(
-                        sent,
-                        &act.input.action,
-                        || os.control_read_value(&act),
-                        os.watch_value(&act),
-                    )
-                });
-                read.await.map_err(Refusal::task)?
-            }
-            Written::NeedsTyping => {
-                if let Some(front) = act.front(self, Self::value_front) {
-                    return act::held(self, front, move |os, guard| {
-                        os.retype(&Held::Front(guard), &act)
-                    })
-                    .await;
-                }
-                let os = self.clone();
-                return self
-                    .hold_keys(act, move |keys, act| os.retype(&Held::Behind(keys), act))
-                    .await;
-            }
+        let (act, sent) = act
+            .confirm(self, written, Self::control_read_value, Self::watch_value)
+            .await?;
+        let Some(sent) = sent else {
+            return act
+                .deliver(
+                    self,
+                    Self::value_front,
+                    Self::type_behind,
+                    |os, guard, act| os.retype(&Held::Front(guard), act),
+                )
+                .await;
         };
         Ok(sent)
     }
@@ -110,10 +96,6 @@ impl Native {
         act: &Act,
     ) -> Sent {
         self.control_focus(held, act)?;
-        let mode = match held {
-            Held::Front(_) => ActualDelivery::Foreground,
-            Held::Behind(_) => ActualDelivery::Background,
-        };
         act::Edit {
             read: &|| self.control_read_value(act),
             watch: &|| self.watch_value(act),
@@ -123,7 +105,7 @@ impl Native {
             delete: &|| self.delete_selection(held, act),
             commit: &|| self.commit_value(held, act),
         }
-        .retype(&act.input.action, self.typed_by(held), mode, || {
+        .retype(&act.input.action, self.typed_by(held), held.mode(), || {
             self.without_keys(act)
         })
     }
@@ -247,16 +229,14 @@ impl Native {
 
     /// The exact window as its app's key window.
 
-    async fn hold_keys<J>(&self, act: Act, job: J) -> Result<DeliveryOutcome, Refusal>
-    where
-        J: FnOnce(&Option<WindowKeyScope>, &Act) -> Result<DeliveryOutcome, Refusal>
-            + Send
-            + 'static,
-    {
+    async fn type_behind(&self, act: Act) -> Sent {
+        let os = self.clone();
         guarded_write(act.aim.field.pid, move || {
             let field = &act.aim.field;
             let scope = key_scope_or_refusal(field.pid, field.window)?;
-            Ok(job(&scope, &act)?.on(&*field.role, &*field.label))
+            Ok(os
+                .retype(&Held::Behind(&scope), &act)?
+                .on(&*field.role, &*field.label))
         })
         .await
     }

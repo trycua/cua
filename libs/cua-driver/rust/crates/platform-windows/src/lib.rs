@@ -65,6 +65,11 @@ mod keyboard_turn;
 // pass that lives in this commit).
 mod lparam;
 
+// Pure point-ownership decision for coordinate-routed foreground clicks;
+// cfg-independent so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod foreground_hit;
+
 #[cfg(target_os = "windows")]
 mod pointer_shape;
 

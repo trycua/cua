@@ -61,11 +61,14 @@ pub mod fuse;
 pub mod guest;
 pub mod journal;
 pub mod lease;
+mod loopback;
 // Used on Linux; its path handling is tested on any Unix.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub mod mountpoint;
 #[cfg(feature = "nfs")]
 pub mod nfs;
+#[cfg(feature = "nfs")]
+mod nfs_gate;
 pub mod path;
 pub mod remote;
 pub mod replica;

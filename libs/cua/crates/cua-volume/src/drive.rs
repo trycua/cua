@@ -1100,6 +1100,15 @@ impl Session {
     /// secret scanner runs on the source when the copy lands in an agent
     /// home it was not already in.
     pub async fn copy(&self, from: &str, to: &str) -> Result<ObjectMeta> {
+        self.copy_checked(from, to, false).await
+    }
+
+    /// [`Session::copy`] only if nothing is at `to`.
+    pub async fn copy_new(&self, from: &str, to: &str) -> Result<ObjectMeta> {
+        self.copy_checked(from, to, true).await
+    }
+
+    async fn copy_checked(&self, from: &str, to: &str, only_new: bool) -> Result<ObjectMeta> {
         let src = Self::file_key(from)?;
         let dst = Self::file_key(to)?;
         if is_internal(&src) || is_internal(&dst) {
@@ -1142,7 +1151,11 @@ impl Session {
                 });
             }
         }
-        let m = backend.copy(&src, &dst).await?;
+        let m = if only_new {
+            backend.copy_new(&src, &dst).await?
+        } else {
+            backend.copy(&src, &dst).await?
+        };
         if !self.quiet() {
             self.drive
                 .log(&self.who(), "copy", &dst, &format!("from={src}"));

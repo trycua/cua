@@ -570,6 +570,26 @@ impl Backend for S3Backend {
         })
     }
 
+    async fn copy_new(&self, from: &str, to: &str) -> Result<ObjectMeta> {
+        let src = self
+            .head(from)
+            .await?
+            .ok_or_else(|| Error::NotFound(from.to_string()))?;
+        if src.size <= MULTIPART_THRESHOLD {
+            let (bytes, _) = self.get(from, None).await?;
+            return self.put(to, bytes, Condition::IfNoneMatch).await;
+        }
+        // Too large to pass through here, and a precondition on CopyObject
+        // is ignored by stores that predate it. An empty object takes the
+        // name first, so two creators never both succeed.
+        let taken = self.put(to, vec![], Condition::IfNoneMatch).await?;
+        let copied = self.copy(from, to).await;
+        if copied.is_err() {
+            let _ = self.delete(to, Condition::IfMatch(taken.etag)).await;
+        }
+        copied
+    }
+
     fn remote(&self) -> bool {
         true
     }

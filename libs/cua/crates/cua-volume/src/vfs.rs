@@ -100,6 +100,40 @@ pub struct Attr {
     pub writable: bool,
 }
 
+/// What a rename does when the new name is taken.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenameMode {
+    /// Replaces a file, or an empty folder with a folder.
+    #[default]
+    Replace,
+    /// Fails with EEXIST and changes nothing.
+    NoReplace,
+}
+
+impl RenameMode {
+    /// The mode renameat2(2)'s flags ask for. RENAME_EXCHANGE is refused
+    /// with EINVAL, as the call documents for a filesystem without it: the
+    /// store changes one name at a time, so a swap could stop halfway.
+    pub fn from_flags(flags: u32) -> Result<RenameMode> {
+        const RENAME_NOREPLACE: u32 = 1;
+        match flags {
+            0 => Ok(RenameMode::Replace),
+            RENAME_NOREPLACE => Ok(RenameMode::NoReplace),
+            _ => Err(Error::Invalid(format!("rename flags {flags:#x}"))),
+        }
+    }
+}
+
+fn exists(key: &str) -> Error {
+    Error::Precondition(format!("{key} already exists"))
+}
+
+/// Whether two keys name one file on some disks (`Note.md`, `note.md`).
+fn same_file(a: &str, b: &str) -> bool {
+    let fold = |k: &str| k.split('/').map(fold_component).collect::<Vec<_>>();
+    fold(a) == fold(b)
+}
+
 /// The operations a mount adapter needs, over a local [`Vfs`] or a remote
 /// one (a Space's guest reaching its host through
 /// [`crate::remote::RemoteFs`]).
@@ -115,7 +149,14 @@ pub trait FsOps: Send + Sync {
     async fn mkdir(&self, parent: u64, name: &str) -> Result<Attr>;
     async fn unlink(&self, parent: u64, name: &str) -> Result<()>;
     async fn rmdir(&self, parent: u64, name: &str) -> Result<()>;
-    async fn rename(&self, from_dir: u64, from: &str, to_dir: u64, to: &str) -> Result<()>;
+    async fn rename(
+        &self,
+        from_dir: u64,
+        from: &str,
+        to_dir: u64,
+        to: &str,
+        mode: RenameMode,
+    ) -> Result<()>;
     /// Uploads the file behind `ino` now (a close or an fsync).
     async fn flush_ino(&self, ino: u64) -> Result<()>;
     /// Uploads everything pending (unmount).
@@ -160,8 +201,15 @@ impl FsOps for Vfs {
     async fn rmdir(&self, parent: u64, name: &str) -> Result<()> {
         Vfs::rmdir(self, parent, name).await
     }
-    async fn rename(&self, from_dir: u64, from: &str, to_dir: u64, to: &str) -> Result<()> {
-        Vfs::rename(self, from_dir, from, to_dir, to).await
+    async fn rename(
+        &self,
+        from_dir: u64,
+        from: &str,
+        to_dir: u64,
+        to: &str,
+        mode: RenameMode,
+    ) -> Result<()> {
+        self.rename_with(from_dir, from, to_dir, to, mode).await
     }
     async fn flush_ino(&self, ino: u64) -> Result<()> {
         let key = self.key_of(ino)?;
@@ -1040,9 +1088,23 @@ impl Vfs {
         Ok(())
     }
 
-    /// Renames a file or folder (a copy and a delete in the store; a
-    /// folder moves every file under it).
+    /// [`Vfs::rename_with`], replacing what is at the new name.
     pub async fn rename(&self, from_dir: u64, from: &str, to_dir: u64, to: &str) -> Result<()> {
+        self.rename_with(from_dir, from, to_dir, to, RenameMode::Replace)
+            .await
+    }
+
+    /// Renames a file or folder (a copy and a delete in the store; a
+    /// folder moves every file under it). What it replaces is never removed
+    /// first, so a rename that fails leaves both names as they were.
+    pub async fn rename_with(
+        &self,
+        from_dir: u64,
+        from: &str,
+        to_dir: u64,
+        to: &str,
+        mode: RenameMode,
+    ) -> Result<()> {
         let fp = self.dir_node(from_dir)?;
         let tp = self.dir_node(to_dir)?;
         check_name(from)?;
@@ -1054,67 +1116,53 @@ impl Vfs {
             if let Some(d) = b.parent() {
                 fs::create_dir_all(d)?;
             }
-            fs::rename(a, b)?;
+            match mode {
+                RenameMode::Replace => fs::rename(a, b)?,
+                // Unlike a rename, a link never replaces.
+                RenameMode::NoReplace => {
+                    fs::hard_link(&a, b).map_err(|e| match e.kind() {
+                        std::io::ErrorKind::AlreadyExists => exists(&dst),
+                        _ => e.into(),
+                    })?;
+                    fs::remove_file(a)?;
+                }
+            }
             return Ok(());
         }
         if src == dst {
-            return Ok(());
+            return match mode {
+                RenameMode::Replace => Ok(()),
+                RenameMode::NoReplace => Err(exists(&dst)),
+            };
         }
         if is_internal(&src) || is_internal(&dst) {
             return Err(Error::Invalid(format!("{src} -> {dst}: reserved name")));
         }
+        let from_folder = format!("{src}/");
+        if dst.starts_with(&from_folder) {
+            return Err(Error::Invalid(format!("{dst} is inside {src}")));
+        }
         // Before anything changes, here or in the store.
         let session = self.session();
         session.require_write_all([src.as_str(), dst.as_str()], "move")?;
+        self.settle(&src).await;
+        self.settle(&dst).await;
         let backend = session.drive().backend();
-        if self.rename_spooled(&src, &dst).await? {
-            // Moved with its unsaved writes.
-        } else if backend.head(&src).await?.is_some() {
-            session.copy(&src, &dst).await?;
-            session.delete(&src, Condition::None).await?;
+        let is_file =
+            self.dirty.lock().unwrap().contains_key(&src) || backend.head(&src).await?.is_some();
+        if is_file {
+            let replaces = self.check_target(&src, &dst, true, mode).await?;
+            if !self.rename_spooled(&src, &dst, mode).await? {
+                self.rename_stored(&session, &src, &dst, mode, replaces)
+                    .await?;
+            }
         } else {
-            // A folder: move everything under it.
-            let from_folder = format!("{src}/");
-            let to_folder = format!("{dst}/");
-            let moves: Vec<(String, String)> = backend
-                .list(&from_folder)
-                .await?
-                .into_iter()
-                .map(|m| {
-                    let target = format!("{to_folder}{}", &m.key[from_folder.len()..]);
-                    (m.key, target)
-                })
-                .collect();
-            if moves.is_empty() {
-                return Err(Error::NotFound(src));
-            }
-            // Before anything moves: a read-only folder inside, on either
-            // side, or one of the drive's own files keeps it all in place.
-            session.require_write_all(
-                moves.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]),
-                "move",
-            )?;
-            let is_marker = |key: &str| name_of(key) == FOLDER_MARKER;
-            if let Some((key, _)) = moves.iter().find(|(key, _)| {
-                is_internal(if is_marker(key) {
-                    &key[..key.len() - FOLDER_MARKER.len()]
-                } else {
-                    key
-                })
-            }) {
-                return Err(Error::Invalid(format!("{key}: reserved name")));
-            }
-            for (key, target) in moves {
-                if is_marker(&key) {
-                    session.mkdir(&parent_of(&target)).await?;
-                    let _ = backend.delete(&key, Condition::None).await;
-                    continue;
-                }
-                session.copy(&key, &target).await?;
-                session.delete(&key, Condition::None).await?;
-            }
+            let moves = self.folder_moves(&session, &src, &dst).await?;
+            self.check_target(&src, &dst, false, mode).await?;
+            let moved = self.move_objects(&session, &moves, mode, false).await;
             self.invalidate_key(&from_folder);
-            self.invalidate_key(&to_folder);
+            self.invalidate_key(&format!("{dst}/"));
+            moved?;
         }
         // Keep inode numbers: the moved node (and its children) now name
         // the new keys.
@@ -1136,30 +1184,258 @@ impl Vfs {
         Ok(())
     }
 
+    /// Every object a rename of folder `src` moves, with its new key.
+    async fn folder_moves(
+        &self,
+        session: &Session,
+        src: &str,
+        dst: &str,
+    ) -> Result<Vec<(String, String)>> {
+        let folder = format!("{src}/");
+        // Files written here and not uploaded yet move with the rest.
+        let unsaved: Vec<String> = {
+            let d = self.dirty.lock().unwrap();
+            d.keys()
+                .filter(|k| k.starts_with(&folder))
+                .cloned()
+                .collect()
+        };
+        for key in unsaved {
+            self.flush(&key).await?;
+        }
+        let objects = session.drive().backend().list(&folder).await?;
+        let moves: Vec<(String, String)> = objects
+            .into_iter()
+            .map(|m| {
+                let target = format!("{dst}/{}", &m.key[folder.len()..]);
+                (m.key, target)
+            })
+            .collect();
+        if moves.is_empty() {
+            return Err(Error::NotFound(src.to_string()));
+        }
+        // Before anything moves: a read-only folder inside, on either
+        // side, or one of the drive's own files keeps it all in place.
+        session.require_write_all(
+            moves.iter().flat_map(|(a, b)| [a.as_str(), b.as_str()]),
+            "move",
+        )?;
+        if let Some((key, _)) = moves
+            .iter()
+            .find(|(key, _)| is_internal(key.strip_suffix(FOLDER_MARKER).unwrap_or(key)))
+        {
+            return Err(Error::Invalid(format!("{key}: reserved name")));
+        }
+        Ok(moves)
+    }
+
+    /// Refuses a rename onto something it may not replace. Returns whether
+    /// a file is there to replace.
+    async fn check_target(
+        &self,
+        src: &str,
+        dst: &str,
+        is_file: bool,
+        mode: RenameMode,
+    ) -> Result<bool> {
+        let backend = self.drive.backend();
+        let folder = format!("{dst}/");
+        let (unsaved_file, unsaved_inside) = {
+            let d = self.dirty.lock().unwrap();
+            (
+                d.contains_key(dst),
+                d.keys().any(|k| k.starts_with(&folder)),
+            )
+        };
+        // A disk that ignores case answers with the source itself.
+        let stored = backend.head(dst).await?.is_some_and(|m| m.key != src);
+        let inside: Vec<String> = if same_file(src, dst) {
+            let from_folder = format!("{src}/");
+            let objects = backend.list(&folder).await?;
+            objects
+                .into_iter()
+                .map(|m| m.key)
+                .filter(|k| !k.starts_with(&from_folder))
+                .collect()
+        } else {
+            let (files, folders) = backend.list_dir(&folder).await?;
+            files.into_iter().map(|m| m.key).chain(folders).collect()
+        };
+        let file = unsaved_file || stored;
+        let is_folder = unsaved_inside || !inside.is_empty();
+        if mode == RenameMode::NoReplace && (file || is_folder) {
+            return Err(exists(dst));
+        }
+        if is_file && is_folder {
+            return Err(Error::Precondition(format!("{dst} is a folder")));
+        }
+        if !is_file {
+            if file {
+                return Err(Error::Precondition(format!("{dst} is a file")));
+            }
+            let marker = format!("{folder}{FOLDER_MARKER}");
+            if unsaved_inside || inside.iter().any(|k| *k != marker) {
+                return Err(Error::Precondition(format!("{folder} is not empty")));
+            }
+        }
+        Ok(file)
+    }
+
+    /// Renames a file that is in the store and has no unsaved writes.
+    async fn rename_stored(
+        &self,
+        session: &Session,
+        src: &str,
+        dst: &str,
+        mode: RenameMode,
+        replaces: bool,
+    ) -> Result<()> {
+        // Unsaved writes to the file being replaced must not upload over
+        // the new one: held back now, and dropped once it is there.
+        let held = match self.dirty.lock().unwrap().get_mut(dst) {
+            Some(_) if mode == RenameMode::NoReplace => return Err(exists(dst)),
+            Some(x) if x.uploading => {
+                return Err(Error::Backend(format!("{dst} is still uploading")));
+            }
+            Some(x) => {
+                x.uploading = true;
+                true
+            }
+            None => false,
+        };
+        let moves = [(src.to_string(), dst.to_string())];
+        let moved = self.move_objects(session, &moves, mode, replaces).await;
+        if held {
+            let mut d = self.dirty.lock().unwrap();
+            if moved.is_err() {
+                if let Some(x) = d.get_mut(dst) {
+                    x.uploading = false;
+                }
+            } else if let Some(x) = d.remove(dst) {
+                let _ = fs::remove_file(x.spool);
+                drop(d);
+                if let Some(f) = &self.feed {
+                    f.set_pending(dst, None);
+                }
+            }
+        }
+        self.invalidate_key(src);
+        self.invalidate_key(dst);
+        moved
+    }
+
+    /// Copies every object to its new key, then deletes the old ones. A
+    /// failure before the first delete takes the copies back, unless they
+    /// replaced something (`replaces`).
+    async fn move_objects(
+        &self,
+        session: &Session,
+        moves: &[(String, String)],
+        mode: RenameMode,
+        replaces: bool,
+    ) -> Result<()> {
+        let backend = session.drive().backend();
+        let is_marker = |key: &str| name_of(key) == FOLDER_MARKER;
+        let mut made: Vec<(&str, Condition)> = vec![];
+        let mut failed = None;
+        for (key, target) in moves {
+            let there = if is_marker(key) || same_file(key, target) {
+                backend.head(target).await
+            } else {
+                Ok(None)
+            };
+            let copied = match &there {
+                Err(e) => Err(e.clone()),
+                Ok(_) if is_marker(key) => session
+                    .mkdir(&parent_of(target))
+                    .await
+                    .map(|_| Condition::None),
+                // The same file under another case: this renames it.
+                Ok(Some(m)) if m.key == *key => session
+                    .copy(key, target)
+                    .await
+                    .map(|m| Condition::IfMatch(m.etag)),
+                Ok(_) => match mode {
+                    RenameMode::NoReplace => session.copy_new(key, target).await,
+                    RenameMode::Replace => session.copy(key, target).await,
+                }
+                .map(|m| Condition::IfMatch(m.etag)),
+            };
+            match copied {
+                Ok(cond) if !replaces && matches!(there, Ok(None)) => made.push((target, cond)),
+                Ok(_) => {}
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
+        if failed.is_none() {
+            for (i, (key, target)) in moves.iter().enumerate() {
+                // Gone already where both names are one file.
+                if same_file(key, target) && backend.head(key).await?.is_none_or(|m| m.key != *key)
+                {
+                    continue;
+                }
+                let deleted = if is_marker(key) {
+                    let _ = backend.delete(key, Condition::None).await;
+                    Ok(())
+                } else {
+                    session.delete(key, Condition::None).await
+                };
+                match deleted {
+                    Ok(()) | Err(Error::NotFound(_)) => {}
+                    Err(e) if i == 0 => {
+                        failed = Some(e);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let Some(e) = failed else {
+            return Ok(());
+        };
+        for (target, cond) in made {
+            let undone = if is_marker(target) {
+                backend.delete(target, cond).await
+            } else {
+                session.delete(target, cond).await
+            };
+            if let Err(e) = undone {
+                tracing::warn!(error = %e, "drive: a failed rename left a copy at {target}");
+            }
+        }
+        Err(e)
+    }
+
     /// Renames a file written here and not uploaded yet: its spool uploads
     /// as `dst`, then `src` goes. `false` when `src` has no spool. The spool
     /// stays `src`'s until `dst` is stored, so after a failure `src` is
     /// still pending with its content and `dst` never was.
-    async fn rename_spooled(&self, src: &str, dst: &str) -> Result<bool> {
-        self.settle(src).await;
-        self.settle(dst).await;
-        let (spool, base, generation) = {
+    async fn rename_spooled(&self, src: &str, dst: &str, mode: RenameMode) -> Result<bool> {
+        let (spool, generation, held) = {
             let mut d = self.dirty.lock().unwrap();
             let Some(x) = d.get(src) else {
                 return Ok(false);
             };
-            let job = (x.spool.clone(), x.base_etag.clone(), x.generation);
-            for k in [src, dst] {
-                if d.get(k).is_some_and(|x| x.uploading) {
-                    return Err(Error::Backend(format!("{k} is still uploading")));
-                }
+            let (spool, generation) = (x.spool.clone(), x.generation);
+            if mode == RenameMode::NoReplace && d.contains_key(dst) {
+                return Err(exists(dst));
             }
-            for k in [src, dst] {
-                if let Some(x) = d.get_mut(k) {
+            let held: Vec<&str> = [src, dst]
+                .into_iter()
+                .filter(|k| d.contains_key(*k))
+                .collect();
+            if let Some(k) = held.iter().find(|k| d[**k].uploading) {
+                return Err(Error::Backend(format!("{k} is still uploading")));
+            }
+            for k in &held {
+                if let Some(x) = d.get_mut(*k) {
                     x.uploading = true;
                 }
             }
-            job
+            (spool, generation, held)
         };
         let session = self.session();
         let delete_src = || async {
@@ -1168,17 +1444,27 @@ impl Vfs {
                 Err(e) => Err(e),
             }
         };
-        // `Note.md` to `note.md` is one file on some disks: deleting the old
-        // name last would delete the new one.
-        let fold = |k: &str| k.split('/').map(fold_component).collect::<Vec<_>>();
-        let same_file = fold(src) == fold(dst);
+        let cond = match mode {
+            RenameMode::Replace => Condition::None,
+            RenameMode::NoReplace => Condition::IfNoneMatch,
+        };
+        if let Some(f) = &self.feed {
+            let size = fs::metadata(&spool).map(|m| m.len()).unwrap_or(0);
+            f.event("upload_started", dst, "", size, "", "");
+        }
+        // Deleting the old name last would delete the new one.
+        let same_file = same_file(src, dst);
         let stored: Result<ObjectMeta> = async {
             if same_file {
                 delete_src().await?;
             }
-            let meta = self.upload(dst, &spool, base.as_deref()).await?;
-            if !same_file {
-                delete_src().await?;
+            let meta = session.write_file(dst, &spool, cond).await?;
+            if !same_file && let Err(e) = delete_src().await {
+                if mode == RenameMode::NoReplace {
+                    let made = Condition::IfMatch(meta.etag);
+                    let _ = session.delete(dst, made).await;
+                }
+                return Err(e);
             }
             Ok(meta)
         }
@@ -1187,7 +1473,7 @@ impl Vfs {
         let meta = match stored {
             Ok(meta) => meta,
             Err(e) => {
-                for k in [src, dst] {
+                for k in held {
                     if let Some(x) = d.get_mut(k) {
                         x.uploading = false;
                     }
@@ -1200,7 +1486,9 @@ impl Vfs {
             }
         };
         // Unsaved writes to the file that was replaced go with it.
-        if let Some(x) = d.remove(dst) {
+        if mode == RenameMode::Replace
+            && let Some(x) = d.remove(dst)
+        {
             let _ = fs::remove_file(x.spool);
         }
         let mut pending = None;
@@ -1208,15 +1496,21 @@ impl Vfs {
             if x.generation == generation {
                 let _ = fs::remove_file(x.spool);
             } else {
-                // Written again during the upload: the rest follows as `dst`.
-                pending = Some(fs::metadata(&x.spool).map(|m| m.len()).unwrap_or(0));
+                // Written again during the upload: the rest follows as
+                // `dst`, or stays when a new file took that name since.
                 x.uploading = false;
-                x.base_etag = Some(meta.etag);
-                d.insert(dst.to_string(), x);
+                if d.contains_key(dst) {
+                    d.insert(src.to_string(), x);
+                } else {
+                    pending = Some(fs::metadata(&x.spool).map(|m| m.len()).unwrap_or(0));
+                    x.base_etag = Some(meta.etag.clone());
+                    d.insert(dst.to_string(), x);
+                }
             }
         }
         drop(d);
         if let Some(f) = &self.feed {
+            f.event("upload_done", dst, "", meta.size, &meta.version, "");
             f.set_pending(src, None);
             f.set_pending(dst, pending);
         }
@@ -1859,6 +2153,196 @@ mod tests {
             keys(&d, "volumes/").await,
             ["volumes/ro/b.txt", "volumes/rw/keep.txt"]
         );
+    }
+
+    async fn read_key(d: &Drive, key: &str) -> Vec<u8> {
+        d.backend().get(key, None).await.unwrap().0
+    }
+
+    /// `public/` with `a.txt` and `b.txt`, each saved or still pending.
+    async fn two_files(dir: &Path, unsaved: [bool; 2]) -> (Drive, Arc<Vfs>, u64) {
+        let (d, _f, v) = home(dir, "a", &dir.join("data"));
+        let public = find(&v, "public").await.unwrap().ino;
+        for (name, unsaved) in ["a.txt", "b.txt"].into_iter().zip(unsaved) {
+            let f = v.create(public, name).await.unwrap();
+            v.write(f.ino, 0, name.as_bytes()).await.unwrap();
+            if !unsaved {
+                v.flush(&format!("public/{name}")).await.unwrap();
+            }
+        }
+        (d, v, public)
+    }
+
+    #[test]
+    fn only_known_rename_flags_are_taken() {
+        assert_eq!(RenameMode::from_flags(0).unwrap(), RenameMode::Replace);
+        assert_eq!(RenameMode::from_flags(1).unwrap(), RenameMode::NoReplace);
+        // EXCHANGE, NOREPLACE with it, WHITEOUT, and one from the future.
+        for flags in [2, 3, 4, 5, 8, 1 << 31] {
+            let e = RenameMode::from_flags(flags).unwrap_err();
+            assert_eq!(errno(&e), libc_errno::EINVAL, "{flags}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rename_that_may_not_replace_leaves_both_files() {
+        for unsaved in [[false, false], [false, true], [true, false], [true, true]] {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, v, public) = two_files(dir.path(), unsaved).await;
+            for to in ["b.txt", "a.txt"] {
+                let e = v
+                    .rename_with(public, "a.txt", public, to, RenameMode::NoReplace)
+                    .await
+                    .unwrap_err();
+                assert_eq!(errno(&e), libc_errno::EEXIST, "{unsaved:?} {to}");
+            }
+            assert_eq!(v.pending().len(), unsaved.iter().filter(|u| **u).count());
+            v.flush_all().await.unwrap();
+            assert_eq!(keys(&d, "public/").await, ["public/a.txt", "public/b.txt"]);
+            assert_eq!(read_key(&d, "public/a.txt").await, b"a.txt");
+            assert_eq!(read_key(&d, "public/b.txt").await, b"b.txt");
+            // A free name is taken.
+            v.rename_with(public, "a.txt", public, "c.txt", RenameMode::NoReplace)
+                .await
+                .unwrap();
+            assert_eq!(keys(&d, "public/").await, ["public/b.txt", "public/c.txt"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rename_replaces_without_a_conflict_copy() {
+        for unsaved in [[false, false], [false, true], [true, false], [true, true]] {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, v, public) = two_files(dir.path(), unsaved).await;
+            v.rename(public, "a.txt", public, "b.txt").await.unwrap();
+            assert!(v.pending().is_empty(), "{unsaved:?}");
+            v.flush_all().await.unwrap();
+            assert_eq!(keys(&d, "public/").await, ["public/b.txt"], "{unsaved:?}");
+            assert_eq!(read_key(&d, "public/b.txt").await, b"a.txt", "{unsaved:?}");
+        }
+    }
+
+    /// Two computers take the same free name: the store lets one have it.
+    #[tokio::test]
+    async fn one_of_two_racing_renames_gets_the_name() {
+        for unsaved in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let d = Drive::open_local(dir.path());
+            let mut views = vec![];
+            for i in 0..4 {
+                let state = dir.path().join(format!("m{i}"));
+                let v = Vfs::new(&d, Context::user(), None, None, &state).unwrap();
+                let public = find(&v, "public").await.unwrap().ino;
+                let name = format!("from-{i}");
+                let f = v.create(public, &name).await.unwrap();
+                v.write(f.ino, 0, name.as_bytes()).await.unwrap();
+                if !unsaved {
+                    v.flush_all().await.unwrap();
+                }
+                views.push((v, public, name));
+            }
+            let mut tasks = tokio::task::JoinSet::new();
+            for (v, public, name) in views.clone() {
+                tasks.spawn(async move {
+                    let to = "taken";
+                    let r = v
+                        .rename_with(public, &name, public, to, RenameMode::NoReplace)
+                        .await;
+                    (name, r)
+                });
+            }
+            let (won, lost): (Vec<_>, Vec<_>) = tasks
+                .join_all()
+                .await
+                .into_iter()
+                .partition(|r| r.1.is_ok());
+            assert_eq!(won.len(), 1, "{won:?}");
+            assert_eq!(read_key(&d, "public/taken").await, won[0].0.as_bytes());
+            for (v, ..) in views {
+                v.flush_all().await.unwrap();
+            }
+            for (name, e) in lost {
+                assert_eq!(errno(&e.unwrap_err()), libc_errno::EEXIST);
+                let kept = read_key(&d, &format!("public/{name}")).await;
+                assert_eq!(kept, name.as_bytes());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_saved_file_survives_a_change_of_case() {
+        for mode in [RenameMode::Replace, RenameMode::NoReplace] {
+            let dir = tempfile::tempdir().unwrap();
+            let (d, v, public) = two_files(dir.path(), [false, false]).await;
+            v.rename_with(public, "a.txt", public, "A.txt", mode)
+                .await
+                .unwrap();
+            assert_eq!(keys(&d, "public/").await, ["public/A.txt", "public/b.txt"]);
+            assert_eq!(read_key(&d, "public/A.txt").await, b"a.txt");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_only_replaces_an_empty_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, v, public) = two_files(dir.path(), [false, false]).await;
+        for folder in ["from", "full", "empty"] {
+            v.mkdir(public, folder).await.unwrap();
+        }
+        let from = find(&v, "public/from").await.unwrap().ino;
+        let full = find(&v, "public/full").await.unwrap().ino;
+        for (at, body) in [(from, "new"), (full, "old")] {
+            let f = v.create(at, "x").await.unwrap();
+            v.write(f.ino, 0, body.as_bytes()).await.unwrap();
+        }
+        let (replace, no_replace) = (RenameMode::Replace, RenameMode::NoReplace);
+        for (name, to, mode, want) in [
+            ("from", "full", replace, libc_errno::ENOTEMPTY),
+            ("from", "full", no_replace, libc_errno::EEXIST),
+            ("from", "empty", no_replace, libc_errno::EEXIST),
+            ("from", "a.txt", replace, libc_errno::EEXIST),
+            ("a.txt", "full", replace, libc_errno::EEXIST),
+            ("a.txt", "empty", no_replace, libc_errno::EEXIST),
+            ("nope", "b.txt", replace, libc_errno::ENOENT),
+        ] {
+            let r = v.rename_with(public, name, public, to, mode).await;
+            assert_eq!(errno(&r.unwrap_err()), want, "{name} -> {to} {mode:?}");
+        }
+        let e = v.rename(public, "from", from, "inside").await.unwrap_err();
+        assert_eq!(errno(&e), libc_errno::EINVAL);
+        v.flush_all().await.unwrap();
+        assert_eq!(read_key(&d, "public/full/x").await, b"old");
+        assert_eq!(read_key(&d, "public/from/x").await, b"new");
+        assert_eq!(read_key(&d, "public/a.txt").await, b"a.txt");
+        assert_eq!(read_key(&d, "public/b.txt").await, b"b.txt");
+
+        // Unsaved writes inside move with the folder.
+        let x = find(&v, "public/from/x").await.unwrap().ino;
+        v.write(x, 0, b"NEW").await.unwrap();
+        v.rename(public, "from", public, "empty").await.unwrap();
+        assert!(v.pending().is_empty());
+        assert_eq!(read_key(&d, "public/empty/x").await, b"NEW");
+        assert!(keys(&d, "public/from/").await.is_empty());
+        v.rename_with(public, "empty", public, "fresh", no_replace)
+            .await
+            .unwrap();
+        assert_eq!(read_key(&d, "public/fresh/x").await, b"NEW");
+    }
+
+    #[tokio::test]
+    async fn a_local_only_file_is_not_replaced_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_d, v, public) = two_files(dir.path(), [false, false]).await;
+        for name in ["._a", "._b"] {
+            let f = v.create(public, name).await.unwrap();
+            v.write(f.ino, 0, name.as_bytes()).await.unwrap();
+        }
+        let rename = |to| v.rename_with(public, "._a", public, to, RenameMode::NoReplace);
+        assert_eq!(errno(&rename("._b").await.unwrap_err()), libc_errno::EEXIST);
+        assert_eq!(fs::read(v.local_path("public/._b")).unwrap(), b"._b");
+        rename("._c").await.unwrap();
+        assert_eq!(fs::read(v.local_path("public/._c")).unwrap(), b"._a");
+        assert!(!v.local_path("public/._a").exists());
     }
 
     #[tokio::test]

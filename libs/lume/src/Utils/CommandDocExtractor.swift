@@ -214,9 +214,10 @@ enum CommandDocExtractor {
                 OptionDoc(name: "organization", shortName: nil, help: "Organization to pull from", type: "String", defaultValue: "trycua", isOptional: true),
                 OptionDoc(name: "storage", shortName: nil, help: "VM storage location name, or a direct path to the VM location", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "username", shortName: nil, help: "Registry username for authentication", type: "String", defaultValue: nil, isOptional: true),
-                OptionDoc(name: "password", shortName: nil, help: "Registry password for authentication", type: "String", defaultValue: nil, isOptional: true),
+                OptionDoc(name: "password", shortName: nil, help: "Registry password for authentication. Deprecated: other local users can read it; use --password-stdin", type: "String", defaultValue: nil, isOptional: true),
             ],
             flags: [
+                FlagDoc(name: "password-stdin", shortName: nil, help: "Read the registry password as one line from standard input; prompts without echo on a terminal. Requires --username", defaultValue: false),
                 FlagDoc(name: "force", shortName: nil, help: "Download again even if the image is cached", defaultValue: false),
                 FlagDoc(name: "verbose", shortName: nil, help: "Enable verbose logging", defaultValue: false),
             ],
@@ -536,11 +537,13 @@ enum CommandDocExtractor {
             ],
             options: [
                 OptionDoc(name: "user", shortName: "u", help: "SSH username", type: "String", defaultValue: "lume", isOptional: true),
-                OptionDoc(name: "password", shortName: "p", help: "SSH and sudo password", type: "String", defaultValue: "lume", isOptional: true),
+                OptionDoc(name: "password", shortName: "p", help: "SSH and sudo password. Deprecated: other local users can read it; use --password-stdin", type: "String", defaultValue: "lume", isOptional: true),
                 OptionDoc(name: "storage", shortName: nil, help: "VM storage location to use", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "timeout", shortName: "t", help: "SSH command timeout in seconds", type: "Int", defaultValue: "30", isOptional: true),
             ],
-            flags: [],
+            flags: [
+                FlagDoc(name: "password-stdin", shortName: nil, help: "Read the guest password as one line from standard input; prompts without echo on a terminal", defaultValue: false),
+            ],
             subcommands: [],
             examples: [
                 ExampleDoc("lume \(name) my-vm"),
@@ -562,11 +565,13 @@ enum CommandDocExtractor {
             ],
             options: [
                 OptionDoc(name: "user", shortName: "u", help: "SSH username", type: "String", defaultValue: "lume", isOptional: true),
-                OptionDoc(name: "password", shortName: "p", help: "SSH password", type: "String", defaultValue: "lume", isOptional: true),
+                OptionDoc(name: "password", shortName: "p", help: "SSH password. Deprecated: other local users can read it; use --password-stdin", type: "String", defaultValue: "lume", isOptional: true),
                 OptionDoc(name: "storage", shortName: nil, help: "Storage location name or path", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "timeout", shortName: "t", help: "Command timeout in seconds (0 for no timeout)", type: "Int", defaultValue: "60", isOptional: true),
             ],
-            flags: [],
+            flags: [
+                FlagDoc(name: "password-stdin", shortName: nil, help: "Read the guest password as one line from standard input; prompts without echo on a terminal", defaultValue: false),
+            ],
             subcommands: [],
             examples: [
                 ExampleDoc("lume ssh my-vm", "Interactive shell"),
@@ -589,11 +594,12 @@ enum CommandDocExtractor {
             ],
             options: [
                 OptionDoc(name: "user", shortName: "u", help: "SSH username", type: "String", defaultValue: "lume", isOptional: true),
-                OptionDoc(name: "password", shortName: "p", help: "SSH password", type: "String", defaultValue: "lume", isOptional: true),
+                OptionDoc(name: "password", shortName: "p", help: "SSH password. Deprecated: other local users can read it; use --password-stdin", type: "String", defaultValue: "lume", isOptional: true),
                 OptionDoc(name: "storage", shortName: nil, help: "Storage location name or path", type: "String", defaultValue: nil, isOptional: true),
                 OptionDoc(name: "timeout", shortName: "t", help: "Transfer timeout in seconds (0 for no timeout)", type: "Int", defaultValue: "600", isOptional: true),
             ],
             flags: [
+                FlagDoc(name: "password-stdin", shortName: nil, help: "Read the guest password as one line from standard input; prompts without echo on a terminal", defaultValue: false),
                 FlagDoc(name: "recursive", shortName: "r", help: "Copy directories recursively", defaultValue: false),
             ],
             subcommands: [],

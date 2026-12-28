@@ -22,6 +22,11 @@ struct SSH: AsyncParsableCommand {
             A single command argument is passed to the remote shell unchanged, so it
             may use shell syntax (pipes, &&, redirection). Several arguments are run
             as one argv: each is shell-quoted so its boundaries survive the remote shell.
+
+            --password-stdin reads the guest password as one line from standard input,
+            or prompts for it without echo on a terminal. An interactive shell receives
+            whatever follows that line. A command receives no standard input. Put --
+            before a command that has its own --password-stdin option.
             """
     )
 
@@ -34,8 +39,7 @@ struct SSH: AsyncParsableCommand {
     @Option(name: [.short, .long], help: "SSH username (default: lume)")
     var user: String = "lume"
 
-    @Option(name: [.short, .long], help: "SSH password (default: lume)")
-    var password: String = "lume"
+    @OptionGroup var passwordOptions: GuestPasswordOptions
 
     @Option(name: .customLong("storage"), help: "Storage location name or path")
     var storage: String?
@@ -71,16 +75,19 @@ struct SSH: AsyncParsableCommand {
             throw SSHError.sshNotAvailable(name)
         }
 
+        // Read once: the fallback below must not consume a second line.
+        let password = try passwordOptions.resolve()
+
         // Try NIO SSH first, fall back to system SSH on connection failure
         do {
-            try await executeWithNIOSSH(host: ipAddress)
+            try await executeWithNIOSSH(host: ipAddress, password: password)
         } catch let error as SSHError {
             // Only fall back on connection errors (not auth failures, timeouts, etc.)
             if case .connectionFailed = error {
                 Logger.debug(
                     "NIO SSH connection failed, falling back to system SSH",
                     metadata: ["host": "\(ipAddress)"])
-                try executeWithSystemSSH(host: ipAddress)
+                try executeWithSystemSSH(host: ipAddress, password: password)
             } else {
                 throw error
             }
@@ -89,7 +96,7 @@ struct SSH: AsyncParsableCommand {
 
     /// Execute using the built-in NIO SSH client
     @MainActor
-    private func executeWithNIOSSH(host: String) async throws {
+    private func executeWithNIOSSH(host: String, password: String) async throws {
         let sshClient = SSHClient(
             host: host,
             port: 22,
@@ -117,7 +124,7 @@ struct SSH: AsyncParsableCommand {
     }
 
     /// Execute using the system /usr/bin/ssh binary (fallback for restricted environments)
-    private func executeWithSystemSSH(host: String) throws {
+    private func executeWithSystemSSH(host: String, password: String) throws {
         let systemClient = SystemSSHClient(
             host: host,
             port: 22,

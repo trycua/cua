@@ -183,42 +183,38 @@ struct Run: AsyncParsableCommand {
         }
     }
 
-    private var parsedSharedDirectories: [SharedDirectory] {
-        get throws {
-            try sharedDirectories.map { dirString -> SharedDirectory in
-                let components = dirString.split(separator: ":", maxSplits: 1)
-                let hostPath = String(components[0])
+    var parsedSharedDirectories: [SharedDirectory] {
+        get throws { try sharedDirectories.map(Self.parseSharedDirectory) }
+    }
 
-                // If no tag is provided, default to read-write
-                if components.count == 1 {
-                    return SharedDirectory(
-                        hostPath: hostPath,
-                        tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag,
-                        readOnly: false
-                    )
-                }
-
-                // Parse the tag if provided
-                let tag = String(components[1])
-                let readOnly: Bool
-                switch tag.lowercased() {
-                case "ro":
-                    readOnly = true
-                case "rw":
-                    readOnly = false
-                default:
-                    throw ValidationError(
-                        "Invalid tag value. Must be either 'ro' for read-only or 'rw' for read-write"
-                    )
-                }
-
-                return SharedDirectory(
-                    hostPath: hostPath,
-                    tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag,
-                    readOnly: readOnly
-                )
-            }
+    /// Parses `PATH`, `PATH:ro` or `PATH:rw`.
+    static func parseSharedDirectory(_ argument: String) throws -> SharedDirectory {
+        // Empty parts are kept: ":ro" has no path, it is not a path named "ro".
+        let components = argument.split(
+            separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let hostPath = String(components[0])
+        guard !hostPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ValidationError(
+                "Invalid --shared-dir '\(argument)': the path is empty. Expected PATH, PATH:ro or PATH:rw.")
         }
+
+        let readOnly: Bool
+        switch components.count == 1 ? "rw" : components[1].lowercased() {
+        case "ro":
+            readOnly = true
+        case "rw":
+            readOnly = false
+        default:
+            throw ValidationError(
+                "Invalid --shared-dir '\(argument)': the part after ':' must be 'ro' for read-only or 'rw' for read-write."
+            )
+        }
+
+        return SharedDirectory(
+            hostPath: hostPath,
+            tag: VZVirtioFileSystemDeviceConfiguration.macOSGuestAutomountTag,
+            readOnly: readOnly
+        )
     }
 
     private var parsedUSBStorageDevices: [Path] {
@@ -233,6 +229,10 @@ struct Run: AsyncParsableCommand {
     }
 
     func validate() throws {
+        // Checked here so --detach reports a bad value instead of starting a
+        // background process that fails.
+        _ = try parsedSharedDirectories
+        _ = try parsedNetworkMode
         if clipboard && noClipboardDevice {
             throw ValidationError("'--clipboard' cannot be combined with '--no-clipboard-device'.")
         }

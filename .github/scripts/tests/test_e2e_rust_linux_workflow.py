@@ -35,7 +35,6 @@ def test_release_gate_call_matches_dispatch_and_ignores_caller_artifacts() -> No
     assert "pattern: rust-linux-*" in workflow
 
 
-
 class XServerTests(unittest.TestCase):
     """The desktop lanes run on Xvfb, or on request on TigerVNC's Xvnc."""
 
@@ -81,7 +80,11 @@ class XServerTests(unittest.TestCase):
         workflow = WORKFLOW.read_text(encoding="utf-8")
         for lane in ("shared", "native", "capture"):
             job = workflow.split(f"\n  {lane}:\n", 1)[1].split("\n      - name: Upload", 1)[0]
-            self.assertIn("run: scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh", job)
+            self.assertIn(
+                "run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh", job
+            )
+            # Release rebuilds run main's workflow on tags older than the script.
+            self.assertIn("ref: ${{ github.workflow_sha }}\n          path: workflow-source\n", job)
             self.assertIn("inputs.x_server == 'xvnc' && 'tigervnc-standalone-server'", job)
         self.assertIn("inputs.x_server != 'xvnc'", workflow.split("\n  certify:\n", 1)[1])
 

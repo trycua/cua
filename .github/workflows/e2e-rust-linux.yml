@@ -231,6 +231,15 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
+      # The workflow can test an older commit that has no session script.
+      - name: Check out this workflow's session script
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+          sparse-checkout: scripts/ci/linux/x11-session.sh
+          sparse-checkout-cone-mode: false
       - name: Download this run's desktop binaries
         uses: ./.github/actions/download-fresh-artifact
         with:
@@ -273,7 +282,7 @@ jobs:
       - name: Run shared Rust behavior matrix
         env:
           CUA_E2E_INTERNAL_LANE: shared
-        run: scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
+        run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
       - name: Upload shared results
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
@@ -296,6 +305,15 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
+      # The workflow can test an older commit that has no session script.
+      - name: Check out this workflow's session script
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+          sparse-checkout: scripts/ci/linux/x11-session.sh
+          sparse-checkout-cone-mode: false
       - name: Download this run's desktop binaries
         uses: ./.github/actions/download-fresh-artifact
         with:
@@ -319,7 +337,7 @@ jobs:
       - name: Run GTK3 and GTK4 native Rust harnesses
         env:
           CUA_E2E_INTERNAL_LANE: native
-        run: scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
+        run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
       - name: Upload native results
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
@@ -342,6 +360,15 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
+      # The workflow can test an older commit that has no session script.
+      - name: Check out this workflow's session script
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow-source
+          persist-credentials: false
+          sparse-checkout: scripts/ci/linux/x11-session.sh
+          sparse-checkout-cone-mode: false
       - name: Download this run's desktop binaries
         uses: ./.github/actions/download-fresh-artifact
         with:
@@ -365,7 +392,7 @@ jobs:
       - name: Run capture and desktop-scope contracts
         env:
           CUA_E2E_INTERNAL_LANE: capture
-        run: scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
+        run: workflow-source/scripts/ci/linux/x11-session.sh scripts/ci/linux/run-rust-e2e.sh
       - name: Upload capture results
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4

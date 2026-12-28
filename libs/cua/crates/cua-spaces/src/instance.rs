@@ -38,6 +38,13 @@ pub enum SpaceEnd {
 pub trait SpaceRetirement: Send + Sync {
     /// `space` (its canonical id) ended; `instance` is its instance id.
     async fn retire(&self, space: &str, instance: &str, end: SpaceEnd);
+
+    /// `space` was removed or deleted from here: what was learned to
+    /// recognise it by (its sealing key) goes too, and whatever is added at
+    /// its id next is trusted anew. Never called because a listing left it
+    /// out, or because it was added again: the relay or the network decides
+    /// those. `instance` is the instance id it had, if any.
+    fn removed(&self, space: &str, instance: Option<&str>);
 }
 
 impl Spaces {
@@ -148,6 +155,20 @@ impl Spaces {
         }
     }
 
+    /// Tells the retirement hook that `id` was removed or deleted from here
+    /// ([`SpaceRetirement::removed`]).
+    pub(crate) fn forget_trust(&self, id: &SpaceId, instance: Option<&str>) {
+        let hook = self
+            .inner
+            .retirement
+            .read()
+            .expect("space retirement")
+            .clone();
+        if let Some(hook) = hook {
+            hook.removed(&id.to_string(), instance);
+        }
+    }
+
     /// Ends `id`'s instance while the Space still answers: it is about to be
     /// forgotten here (or replaced by another at the same address).
     pub(crate) async fn end_instance(&self, id: &SpaceId) -> Result<()> {
@@ -219,6 +240,10 @@ mod tests {
         async fn retire(&self, space: &str, instance: &str, end: SpaceEnd) {
             let row = (space.to_string(), instance.to_string(), end);
             self.0.lock().unwrap().push(row);
+        }
+
+        fn removed(&self, space: &str, _: Option<&str>) {
+            panic!("{space} was not removed by anyone");
         }
     }
 

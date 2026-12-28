@@ -50,11 +50,12 @@ Keyvault site-login and teleport session-bundle deliveries are sealed to the
 destination machine's own key (an established construction over a vetted
 crate, never hand-rolled) so the relay forwards ciphertext for these two
 payload kinds specifically, once the machine's key is pinned. A machine
-whose image predates pinning has no such key: delivery over a `relay:` path
-is refused unless the caller explicitly opts in per delivery, with a clear
-warning that the relay could read the secret. Local and direct paths are
+whose image predates sealing cannot open them. A site login is then refused
+on every path, and nothing overrides that. A teleport bundle is refused over
+a `relay:` path unless the person explicitly opts in per delivery, with a
+clear warning that the relay could read it; local and direct paths are
 unaffected (no relay in the path). See `cua-machine-seal` and
-`cua_teleport::send`/`cua_spaces_ext::daemon::keyvault` for the current
+`cua_teleport::send`/`cua_spaces_ext::daemon::site_login` for the current
 state of this work.
 
 ## The mesh

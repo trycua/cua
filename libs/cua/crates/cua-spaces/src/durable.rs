@@ -372,6 +372,9 @@ impl Spaces {
                 self.retire_instance(&s, &instance, crate::instance::SpaceEnd::Deleted)
                     .await;
             }
+            if let Ok(id) = crate::SpaceId::parse(&s) {
+                self.forget_trust(&id, None);
+            }
             let _ = self.relay_machines().await;
         }
         Ok(format!(

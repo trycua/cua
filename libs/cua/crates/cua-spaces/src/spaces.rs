@@ -1750,6 +1750,7 @@ impl Spaces {
         // of reach once its record is gone.
         if !matches!(id, SpaceId::Local { .. }) {
             self.end_instance(&id).await?;
+            self.forget_trust(&id, None);
         }
         let _ = crate::lifetimes::forget(self.home_dir(), &canonical);
         self.drop_connection(&id).await;
@@ -4387,6 +4388,7 @@ impl Spaces {
         }
         let instance = self.recorded_instance_id(&id);
         let (message, end) = self.delete_space(&id).await?;
+        self.forget_trust(&id, instance.as_deref());
         // Its Keyvault logins, grants and rules end with it. (One that was
         // only forgotten ended while it still answered.)
         if end == SpaceEnd::Deleted

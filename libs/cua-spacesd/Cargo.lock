@@ -1805,7 +1805,9 @@ dependencies = [
 name = "cua-spacesd-doctor"
 version = "0.25.5"
 dependencies = [
+ "async-trait",
  "bytes",
+ "cua-driver-core",
  "cua-hotspot",
  "cua-media-codec",
  "cua-media-protocol",

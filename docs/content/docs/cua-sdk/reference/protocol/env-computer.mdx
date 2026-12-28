@@ -96,6 +96,7 @@ evolve with the cua-driver contract, not with this package.
 | --- | --- | --- | --- |
 | [`ListTools`](#driverservicelisttools) | [`ListToolsRequest`](#listtoolsrequest) | [`ListToolsResponse`](#listtoolsresponse) | unary |
 | [`CallTool`](#driverservicecalltool) | [`CallToolRequest`](#calltoolrequest) | [`CallToolResponse`](#calltoolresponse) | unary |
+| [`CallSealedTool`](#driverservicecallsealedtool) | [`CallSealedToolRequest`](#callsealedtoolrequest) | [`CallSealedToolResponse`](#callsealedtoolresponse) | unary |
 
 ### DriverService.ListTools
 
@@ -108,6 +109,15 @@ Lists the tools the linked cua-driver registry exposes on this platform.
 `/cua.env.v1.DriverService/CallTool`, unary: [`CallToolRequest`](#calltoolrequest) to [`CallToolResponse`](#calltoolresponse).
 
 Invokes one tool.
+
+### DriverService.CallSealedTool
+
+`/cua.env.v1.DriverService/CallSealedTool`, unary: [`CallSealedToolRequest`](#callsealedtoolrequest) to [`CallSealedToolResponse`](#callsealedtoolresponse).
+
+Invokes one tool with a call only this guest can read: it is sealed to
+`GetCapabilitiesResponse.machine_seal_public_key`, so whatever carries the
+connection sees ciphertext. The Keyvault types saved passwords with it
+(feature `driver.sealed_call`).
 
 ## WindowsService
 
@@ -753,6 +763,25 @@ Request for `DriverService.CallTool`.
 | `name` | 1 | `string` | Tool name. |
 | `arguments_json` | 2 | `string` | Arguments object as JSON text. Empty means `{}`. |
 | `timeout` | 3 | `google.protobuf.Duration` | Abort the call after this long. Unset means the tool's own default. |
+
+### CallSealedToolRequest
+
+Request for `DriverService.CallSealedTool`.
+
+| Field | # | Type | Description |
+| --- | --- | --- | --- |
+| `sealed_call` | 1 | `bytes` | A `cua-machine-seal` envelope with purpose `keyvault.site_login`, bound to `GetCapabilitiesResponse.machine_seal_guest_id`. It holds the call as JSON text: `{"name": "browser_cdp", "arguments": {...}}`; no other tool runs. An envelope that is stale, replayed, altered or sealed to another key or guest is refused. |
+| `timeout` | 2 | `google.protobuf.Duration` | Abort the call after this long. Unset means the tool's own default. |
+
+### CallSealedToolResponse
+
+Response for `DriverService.CallSealedTool`. A result can repeat an argument
+(a page's own error text, a refusal), so all of it is sealed; a call that
+could not be dispatched is a gRPC error with no text from the tool.
+
+| Field | # | Type | Description |
+| --- | --- | --- | --- |
+| `sealed_result` | 1 | `bytes` | The result, sealed with a key only the sender of the call has (a `cua-machine-seal` answer). It holds JSON text: `{"is_error": <bool>, "structured": <structured result or null>}`. |
 
 ### ToolImage
 

@@ -563,6 +563,9 @@ pub trait Backend: Send + Sync {
             "this Keyvault cannot sign in to sites in a Space".into(),
         ))
     }
+    /// The user removed or deleted `space` (its id; `instance` is the
+    /// instance id it had, if any): forgets the key it was recognised by.
+    fn space_removed(&self, _space: &str, _instance: Option<&str>) {}
 }
 
 /// Saved passwords to import from a browser profile.
@@ -608,11 +611,6 @@ pub struct LoginFill {
     pub password: zeroize::Zeroizing<String>,
     /// The tab to fill, when the caller named one.
     pub browser: BrowserRef,
-    /// Lets this fill proceed over a relay connection that predates
-    /// end-to-end sealing (S1), even though the relay could read the
-    /// password in transit. `false` by default: such a Space refuses the
-    /// fill instead, with [`crate::Error::Forbidden`].
-    pub relay_plaintext_ack: bool,
 }
 
 impl std::fmt::Debug for LoginFill {
@@ -660,9 +658,6 @@ pub struct LoginRequest {
     /// The tab to fill.
     #[serde(default)]
     pub browser: BrowserRef,
-    /// See [`LoginFill::relay_plaintext_ack`].
-    #[serde(default)]
-    pub relay_plaintext_ack: bool,
 }
 
 impl std::fmt::Debug for LoginRequest {
@@ -674,7 +669,6 @@ impl std::fmt::Debug for LoginRequest {
             .field("username", &self.username)
             .field("agent", &self.agent)
             .field("browser", &self.browser)
-            .field("relay_plaintext_ack", &self.relay_plaintext_ack)
             .finish()
     }
 }
@@ -4032,8 +4026,8 @@ impl Broker {
     /// Signs in to a site in a target Space with a saved password. The
     /// Keyvault picks the saved login for the page's exact origin and has
     /// the backend fill and submit the form through the Space's cua-driver;
-    /// the password never leaves the daemon except as keystrokes into that
-    /// page, and never appears in a result, error or audit entry.
+    /// the password leaves the daemon only sealed to that Space's own key, and
+    /// never appears in a result, error or audit entry.
     ///
     /// Authorization is the same as teleport's, with the `login` action:
     /// a third party needs a capability token from an approved request
@@ -4238,7 +4232,6 @@ impl Broker {
             username: login.username.clone(),
             password: zeroize::Zeroizing::new(login.password.clone()),
             browser: req.browser.clone(),
-            relay_plaintext_ack: req.relay_plaintext_ack,
         };
         drop(login);
         let res = self.backend.fill_login(&target, &fill).await;
@@ -4287,6 +4280,12 @@ impl Broker {
                 && (first || d.caller_fp == fp)
         })
         .await
+    }
+
+    /// The user removed or deleted a Space: see [`Backend::space_removed`].
+    /// Only the daemon calls this.
+    pub fn space_removed(&self, space: &str, instance: Option<&str>) {
+        self.backend.space_removed(space, instance);
     }
 
     /// Closes what is bound to a Space that ended: its grants and unattended

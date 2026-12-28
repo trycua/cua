@@ -117,7 +117,7 @@ async fn seal_for_relay(
     let Some(key) = key else {
         return Ok(None);
     };
-    let recipient = MachinePublicKey(key);
+    let recipient = MachinePublicKey::from_bytes(key).map_err(|e| pin_error(e.to_string()))?;
     check_relay_pin(pin_path, machine_id, recipient)?;
     let plaintext = source.read_at(0, total as usize).await?;
     let envelope = cua_machine_seal::seal(
@@ -792,6 +792,8 @@ pub async fn upload_bundle(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
 
     fn item(rel: &str, sensitive: bool, default_checked: bool) -> ManifestItem {
@@ -889,8 +891,12 @@ mod tests {
         assert_ne!(random_import_id(), random_import_id());
     }
 
-    const KEY: MachinePublicKey = MachinePublicKey([7; 32]);
-    const OTHER: MachinePublicKey = MachinePublicKey([9; 32]);
+    static KEY: LazyLock<MachinePublicKey> = LazyLock::new(|| key_of([7; 32]));
+    static OTHER: LazyLock<MachinePublicKey> = LazyLock::new(|| key_of([9; 32]));
+
+    fn key_of(bytes: [u8; 32]) -> MachinePublicKey {
+        MachinePublicKey::from_bytes(bytes).unwrap()
+    }
 
     fn pin_file() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -901,7 +907,7 @@ mod tests {
     #[test]
     fn a_missing_pin_file_pins_on_first_use_and_matches_afterwards() {
         let (_dir, path) = pin_file();
-        check_relay_pin(&path, "m1", KEY).unwrap();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
         let saved = std::fs::read(&path).unwrap();
         #[cfg(unix)]
         {
@@ -909,11 +915,11 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        check_relay_pin(&path, "m1", KEY).unwrap();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         // Another Space gets a pin of its own beside it.
-        check_relay_pin(&path, "m2", OTHER).unwrap();
-        check_relay_pin(&path, "m1", KEY).unwrap();
+        check_relay_pin(&path, "m2", *OTHER).unwrap();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
         // Saving leaves no temporary file behind, only the lock's.
         let mut left: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -926,10 +932,12 @@ mod tests {
     #[test]
     fn a_different_key_is_refused_and_the_pin_kept() {
         let (_dir, path) = pin_file();
-        check_relay_pin(&path, "m1", KEY).unwrap();
-        let e = check_relay_pin(&path, "m1", OTHER).unwrap_err().to_string();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
+        let e = check_relay_pin(&path, "m1", *OTHER)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("changed unexpectedly"), "{e}");
-        check_relay_pin(&path, "m1", KEY).unwrap();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
     }
 
     #[test]
@@ -944,7 +952,7 @@ mod tests {
         ] {
             let (_dir, path) = pin_file();
             std::fs::write(&path, raw).unwrap();
-            let e = check_relay_pin(&path, "m1", KEY).unwrap_err().to_string();
+            let e = check_relay_pin(&path, "m1", *KEY).unwrap_err().to_string();
             assert!(e.contains("can't be checked"), "{raw:?}: {e}");
             assert_eq!(std::fs::read(&path).unwrap(), raw);
         }
@@ -954,7 +962,7 @@ mod tests {
     fn a_pin_path_that_is_not_a_file_is_refused() {
         let (_dir, path) = pin_file();
         std::fs::create_dir(&path).unwrap();
-        let e = check_relay_pin(&path, "m1", KEY).unwrap_err().to_string();
+        let e = check_relay_pin(&path, "m1", *KEY).unwrap_err().to_string();
         assert!(e.contains("not a regular file"), "{e}");
     }
 
@@ -963,12 +971,14 @@ mod tests {
     fn an_unreadable_pin_file_is_refused() {
         use std::os::unix::fs::PermissionsExt as _;
         let (_dir, path) = pin_file();
-        check_relay_pin(&path, "m1", KEY).unwrap();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&path).is_ok() {
             return; // root reads it whatever its mode
         }
-        let e = check_relay_pin(&path, "m1", OTHER).unwrap_err().to_string();
+        let e = check_relay_pin(&path, "m1", *OTHER)
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("can't be checked"), "{e}");
     }
 
@@ -980,9 +990,9 @@ mod tests {
         // Dangling, then to a store that would accept the key.
         std::os::unix::fs::symlink(&target, &path).unwrap();
         for _ in 0..2 {
-            let e = check_relay_pin(&path, "m1", KEY).unwrap_err().to_string();
+            let e = check_relay_pin(&path, "m1", *KEY).unwrap_err().to_string();
             assert!(e.contains("symlink"), "{e}");
-            check_relay_pin(&target, "m1", KEY).unwrap();
+            check_relay_pin(&target, "m1", *KEY).unwrap();
         }
     }
 
@@ -990,7 +1000,7 @@ mod tests {
     fn an_id_that_would_corrupt_the_store_is_refused() {
         let (_dir, path) = pin_file();
         for id in ["", "a b", "a\nb"] {
-            assert!(check_relay_pin(&path, id, KEY).is_err(), "{id:?}");
+            assert!(check_relay_pin(&path, id, *KEY).is_err(), "{id:?}");
         }
         assert!(!path.exists());
     }
@@ -1001,7 +1011,7 @@ mod tests {
         for raw in ["\n", "   ", " \n\t\n", conflict.as_str()] {
             let (_dir, path) = pin_file();
             std::fs::write(&path, raw).unwrap();
-            let e = check_relay_pin(&path, "m1", KEY).unwrap_err().to_string();
+            let e = check_relay_pin(&path, "m1", *KEY).unwrap_err().to_string();
             assert!(e.contains("can't be checked"), "{raw:?}: {e}");
             assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
         }
@@ -1020,15 +1030,15 @@ mod tests {
                     check_relay_pin(path, id, key)
                 })
             };
-            let (a, b, c) = (check("m1", KEY), check("m2", OTHER), check("m1", OTHER));
+            let (a, b, c) = (check("m1", *KEY), check("m2", *OTHER), check("m1", *OTHER));
             (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
         });
         two.unwrap();
-        check_relay_pin(&path, "m2", OTHER).unwrap();
+        check_relay_pin(&path, "m2", *OTHER).unwrap();
         // Of two keys racing to be the first of m1, exactly one is trusted.
         let (kept, lost) = match (one, raced) {
-            (Ok(()), Err(e)) => (KEY, e),
-            (Err(e), Ok(())) => (OTHER, e),
+            (Ok(()), Err(e)) => (*KEY, e),
+            (Err(e), Ok(())) => (*OTHER, e),
             other => panic!("{other:?}"),
         };
         assert!(lost.to_string().contains("changed unexpectedly"), "{lost}");
@@ -1070,7 +1080,7 @@ mod tests {
     /// The whole relay path: a key the pins cannot vouch for seals nothing.
     #[tokio::test]
     async fn a_relay_delivery_is_not_sealed_to_an_unverified_key() {
-        let (_mock, env) = relay_guest(OTHER.0.to_vec()).await;
+        let (_mock, env) = relay_guest(OTHER.to_bytes().to_vec()).await;
 
         let (_dir, path) = pin_file();
         std::fs::write(&path, "garbage").unwrap();
@@ -1078,13 +1088,13 @@ mod tests {
         assert!(e.contains("can't be checked"), "{e}");
 
         let (_dir, path) = pin_file();
-        check_relay_pin(&path, "m1", KEY).unwrap();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
         let e = seal(&env, &path).await.unwrap_err().to_string();
         assert!(e.contains("changed unexpectedly"), "{e}");
 
         let (_dir, path) = pin_file();
         assert!(seal(&env, &path).await.unwrap().is_some());
-        check_relay_pin(&path, "m1", OTHER).unwrap();
+        check_relay_pin(&path, "m1", *OTHER).unwrap();
     }
 
     /// Only a Space with no pin may say it has no key.
@@ -1093,9 +1103,9 @@ mod tests {
         let (_mock, env) = relay_guest(vec![]).await;
 
         let (_dir, path) = pin_file();
-        check_relay_pin(&path, "m2", KEY).unwrap();
+        check_relay_pin(&path, "m2", *KEY).unwrap();
         assert!(seal(&env, &path).await.unwrap().is_none());
-        check_relay_pin(&path, "m1", KEY).unwrap();
+        check_relay_pin(&path, "m1", *KEY).unwrap();
         let e = seal(&env, &path).await.unwrap_err();
         assert!(!matches!(e, Error::RelayUnsealed), "{e}");
         assert!(e.to_string().contains("no longer reports"), "{e}");
@@ -1129,14 +1139,14 @@ mod tests {
             .unwrap();
         let mut big = tokio::fs::File::from_std(big);
         for (key, pinned) in [
-            (KEY.0.to_vec(), false),
-            (KEY.0.to_vec(), true),
+            (KEY.to_bytes().to_vec(), false),
+            (KEY.to_bytes().to_vec(), true),
             (vec![], false),
         ] {
             let (_mock, env) = relay_guest(key).await;
             let (_dir, path) = pin_file();
             if pinned {
-                check_relay_pin(&path, "m1", KEY).unwrap();
+                check_relay_pin(&path, "m1", *KEY).unwrap();
             }
             let e = seal_for_relay(&env, "tp-1", &mut BundleSource::File(&mut big), &path)
                 .await

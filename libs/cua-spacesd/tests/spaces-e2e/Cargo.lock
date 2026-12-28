@@ -2860,6 +2860,7 @@ dependencies = [
  "cua-home",
  "cua-host",
  "cua-keyvault",
+ "cua-machine-seal",
  "cua-media-client",
  "cua-media-protocol",
  "cua-media-transport",
@@ -2876,6 +2877,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "pbjson-types",
  "quinn",
  "rand 0.9.5",
  "reqwest 0.12.28",
@@ -2888,6 +2890,7 @@ dependencies = [
  "tokio-tungstenite 0.29.0",
  "tracing",
  "url",
+ "zeroize",
 ]
 
 [[package]]

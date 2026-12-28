@@ -3486,6 +3486,7 @@ dependencies = [
  "cua-home",
  "cua-host",
  "cua-keyvault",
+ "cua-machine-seal",
  "cua-media-client",
  "cua-media-protocol",
  "cua-media-transport",
@@ -3505,6 +3506,7 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "pbjson-types",
  "png",
  "quinn",
  "rand 0.9.5",
@@ -3522,6 +3524,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "zeroize",
 ]
 
 [[package]]

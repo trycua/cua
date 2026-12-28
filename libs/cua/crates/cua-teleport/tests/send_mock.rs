@@ -273,7 +273,8 @@ async fn a_relay_delivery_is_sealed_and_the_relay_sees_no_plaintext() {
     })
     .await;
     let guest = cua_machine_seal::MachineKeypair::generate();
-    mock.state.set_machine_seal_public_key(guest.public().0);
+    mock.state
+        .set_machine_seal_public_key(guest.public().to_bytes());
 
     let home = fake_chrome();
     let (_host, t) = teleporter(home.path());
@@ -350,7 +351,8 @@ async fn a_dropped_key_is_refused_even_with_the_plaintext_ack() {
     })
     .await;
     let guest = cua_machine_seal::MachineKeypair::generate();
-    mock.state.set_machine_seal_public_key(guest.public().0);
+    mock.state
+        .set_machine_seal_public_key(guest.public().to_bytes());
     let home = fake_chrome();
     let (_host, t) = teleporter(home.path());
     let t = t.options(SendOptions {

@@ -472,6 +472,7 @@ impl crate::Spaces {
         let id = crate::SpaceId::Relay {
             machine_id: machine_id.to_string(),
         };
+        self.forget_trust(&id, None);
         self.drop_connection(&id).await;
         self.relay_forget(machine_id);
         let _ = self.inner.registry.remove(&id.to_string());

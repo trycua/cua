@@ -25,6 +25,12 @@ const CLOSE: u8 = 3;
 const LOG: u8 = 4;
 const EXIT: u8 = 5;
 
+/// The largest frame taken from the guest; the script sends 64 KiB pieces.
+const MAX_FRAME: usize = 1 << 20;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FrameTooLarge(pub usize);
+
 /// One frame: type, connection, payload length (big endian), payload.
 pub fn frame(kind: u8, conn: u32, payload: &[u8]) -> Bytes {
     let mut b = BytesMut::with_capacity(9 + payload.len());
@@ -46,18 +52,23 @@ impl Decoder {
         self.buf.extend_from_slice(data);
     }
 
-    pub fn next_frame(&mut self) -> Option<(u8, u32, Bytes)> {
+    /// The next whole frame. One larger than the guest script ever sends
+    /// is an error: it would otherwise be collected without end.
+    pub fn next_frame(&mut self) -> Result<Option<(u8, u32, Bytes)>, FrameTooLarge> {
         if self.buf.len() < 9 {
-            return None;
+            return Ok(None);
         }
         let kind = self.buf[0];
         let conn = u32::from_be_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]);
         let len = u32::from_be_bytes([self.buf[5], self.buf[6], self.buf[7], self.buf[8]]) as usize;
+        if len > MAX_FRAME {
+            return Err(FrameTooLarge(len));
+        }
         if self.buf.len() < 9 + len {
-            return None;
+            return Ok(None);
         }
         self.buf.advance(9);
-        Some((kind, conn, self.buf.split_to(len).freeze()))
+        Ok(Some((kind, conn, self.buf.split_to(len).freeze())))
     }
 }
 
@@ -66,6 +77,11 @@ fn feed(buf: &mut String, data: &[u8], fd: usize, logs: &LogSink) {
     while let Some(i) = buf.find('\n') {
         let line: String = buf.drain(..=i).collect();
         logs(fd, &line);
+    }
+    // A line without end (a progress bar) goes out in pieces.
+    if buf.len() >= crate::modal::image::MAX_LINE {
+        logs(fd, buf);
+        buf.clear();
     }
 }
 
@@ -151,11 +167,22 @@ pub async fn serve(
     let mut lines = [String::new(), String::new()];
     let mut entry_exit: Option<i32> = None;
     let mut bridge_exit: Option<i32> = None;
-    while let Some(ev) = out.recv().await {
+    'bridge: while let Some(ev) = out.recv().await {
         match ev {
             Out::Stdout(data) => {
                 dec.push(&data);
-                while let Some((kind, conn, payload)) = dec.next_frame() {
+                loop {
+                    let (kind, conn, payload) = match dec.next_frame() {
+                        Ok(Some(f)) => f,
+                        Ok(None) => break,
+                        Err(FrameTooLarge(n)) => {
+                            logs(
+                                1,
+                                &format!("the container bridge sent a frame of {n} bytes\n"),
+                            );
+                            break 'bridge;
+                        }
+                    };
                     match kind {
                         OPEN => {
                             let (tx, rx) = mpsc::unbounded_channel();
@@ -261,7 +288,7 @@ mod tests {
             let mut got = Vec::new();
             for chunk in all.chunks(step) {
                 d.push(chunk);
-                while let Some(f) = d.next_frame() {
+                while let Some(f) = d.next_frame().unwrap() {
                     got.push(f);
                 }
             }
@@ -269,6 +296,35 @@ mod tests {
             assert_eq!(got[1], (DATA, 1, Bytes::from_static(b"hello")));
             assert_eq!(got[3].1, 7);
         }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_frame_ends_the_bridge() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (to_guest, _guest) = mpsc::unbounded_channel();
+        let mut head = vec![DATA, 0, 0, 0, 1];
+        head.extend_from_slice(&u32::MAX.to_be_bytes());
+        tx.send(Out::Stdout(head.into())).unwrap();
+        let logs: LogSink = std::sync::Arc::new(|_, _| {});
+        let end = serve(&mut rx, to_guest, "127.0.0.1:1".into(), logs);
+        let code = tokio::time::timeout(std::time::Duration::from_secs(5), end).await;
+        assert_eq!(code.expect("the bridge ended"), None);
+    }
+
+    #[test]
+    fn a_line_without_end_is_not_held_back() {
+        let got = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let n = got.clone();
+        let logs: LogSink = std::sync::Arc::new(move |_, l| {
+            n.fetch_add(l.len(), std::sync::atomic::Ordering::SeqCst);
+        });
+        let mut buf = String::new();
+        for _ in 0..100 {
+            feed(&mut buf, &[b'.'; 4096], 0, &logs);
+        }
+        assert!(buf.len() < crate::modal::image::MAX_LINE);
+        let logged = got.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(logged + buf.len(), 100 * 4096);
     }
 
     /// The real guest script, run as a local process, against `serve`: a

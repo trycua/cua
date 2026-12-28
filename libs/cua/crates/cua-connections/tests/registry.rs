@@ -627,3 +627,29 @@ fn model_ids_are_unique_and_names_are_plain_words() {
         }
     }
 }
+
+/// A key saved under another name the provider takes is the key: the plan
+/// names the variable it is saved as, not one that is empty.
+#[test]
+fn an_endpoint_takes_its_key_from_the_name_it_is_saved_under() {
+    let mut seen = 0;
+    for p in PROVIDERS {
+        let conn = [Connected {
+            provider: p.id.into(),
+            ..Default::default()
+        }];
+        let Some(m) = p.key_method() else { continue };
+        for alias in m.aliases {
+            for h in HARNESS_IDS {
+                if let Some(plan) = endpoint_for(h, &conn, &|n| n == *alias) {
+                    assert_eq!(plan.key_src, Some(*alias), "{} for {h}", p.id);
+                    seen += 1;
+                }
+                if let Some(plan) = endpoint_for(h, &conn, &|n| n == *alias || n == m.env) {
+                    assert_eq!(plan.key_src, Some(m.env), "{} for {h}", p.id);
+                }
+            }
+        }
+    }
+    assert!(seen > 0, "no provider has an alias and an endpoint");
+}

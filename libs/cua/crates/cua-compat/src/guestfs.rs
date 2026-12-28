@@ -125,8 +125,9 @@ pub struct Writer<'a> {
 enum Sink {
     /// `WriteFile` client stream (native gRPC).
     Stream {
-        tx: tokio::sync::mpsc::Sender<pb::WriteFileRequest>,
-        call: tokio::task::JoinHandle<Result<pb::WriteFileResponse, tonic::Status>>,
+        /// `None` ends the upload.
+        tx: tokio::sync::mpsc::Sender<Option<pb::WriteFileRequest>>,
+        call: Call,
     },
     /// Resumable `BeginUpload` / `UploadChunk` / `CommitUpload` (gRPC-Web).
     Chunks {
@@ -138,6 +139,30 @@ enum Sink {
 }
 
 const CHUNK: usize = 1 << 20;
+
+/// The running `WriteFile` call, cancelled on drop. cua-spacesd puts a file
+/// in place when its stream ends and discards it when the call is cancelled,
+/// so an upload its client abandoned must never look like one that ended.
+struct Call(tokio::task::JoinHandle<Result<pb::WriteFileResponse, tonic::Status>>);
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The messages from `rx` up to the `None` that ends the upload; without
+/// one (the writer was dropped) the stream does not end.
+fn until_finished(
+    rx: tokio::sync::mpsc::Receiver<Option<pb::WriteFileRequest>>,
+) -> impl Stream<Item = pb::WriteFileRequest> + Send + 'static {
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        match rx.recv().await {
+            Some(message) => message.map(|m| (m, rx)),
+            None => std::future::pending().await,
+        }
+    })
+}
 
 impl<'a> Writer<'a> {
     /// A file at `path` written for `user`, through a cua-spacesd running as
@@ -175,19 +200,19 @@ impl<'a> Writer<'a> {
             ..Default::default()
         };
         let sink = if c.transport() == Transport::Native {
-            let (tx, rx) = tokio::sync::mpsc::channel::<pb::WriteFileRequest>(4);
-            tx.send(pb::WriteFileRequest {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(Some(pb::WriteFileRequest {
                 message: Some(pb::write_file_request::Message::Header(header)),
-            })
+            }))
             .await
             .map_err(|_| FsError(StatusCode::INTERNAL_SERVER_ERROR, "upload closed".into()))?;
             let fs = c.filesystem();
-            let call = tokio::spawn(async move {
+            let call = Call(tokio::spawn(async move {
                 let mut fs = fs;
-                fs.write_file(tokio_stream::wrappers::ReceiverStream::new(rx))
+                fs.write_file(until_finished(rx))
                     .await
                     .map(|r| r.into_inner())
-            });
+            }));
             Sink::Stream { tx, call }
         } else {
             let started = c
@@ -227,9 +252,9 @@ impl<'a> Writer<'a> {
             Sink::Stream { tx, .. } => {
                 for piece in data.chunks(CHUNK) {
                     if tx
-                        .send(pb::WriteFileRequest {
+                        .send(Some(pb::WriteFileRequest {
                             message: Some(pb::write_file_request::Message::Data(piece.to_vec())),
-                        })
+                        }))
                         .await
                         .is_err()
                     {
@@ -267,9 +292,10 @@ impl<'a> Writer<'a> {
 
     pub async fn finish(self) -> Result<Written, FsError> {
         let entry = match self.sink {
-            Sink::Stream { tx, call } => {
-                drop(tx);
-                let resp = call
+            Sink::Stream { tx, mut call } => {
+                // Fails when the call ended early, which says why below.
+                let _ = tx.send(None).await;
+                let resp = (&mut call.0)
                     .await
                     .map_err(|e| FsError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
                     .map_err(|s| FsError::from(&s))?;

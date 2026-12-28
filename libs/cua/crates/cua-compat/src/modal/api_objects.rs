@@ -35,6 +35,14 @@ fn creation(t: f64) -> pb::CreationInfo {
     }
 }
 
+/// A Volume name as Modal's client and server take it.
+fn valid_name(n: &str) -> bool {
+    (1..=64).contains(&n.len())
+        && !n.starts_with('.')
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
+}
+
 fn vol_meta(v: &crate::modal::db::VolumeRec) -> pb::VolumeMetadata {
     pb::VolumeMetadata {
         version: pb::VolumeFsVersion::V1 as i32,
@@ -112,8 +120,47 @@ impl Api {
             &env,
             1,
         );
-        m.init_volume(&c, &v).await?;
-        m.db.write(|d| d.volumes.insert(v.id.clone(), v.clone()));
+        if !v.name.as_deref().is_none_or(valid_name) {
+            return Err(errors::invalid(format!(
+                "Invalid Volume name '{}': names are up to 64 letters, digits, dashes, periods and underscores",
+                q.deployment_name
+            )));
+        }
+        // The record takes its folder in one step with the checks, so two
+        // volumes never share (and purge) one folder.
+        let unique = !matches!(kind, T::Ephemeral | T::AnonymousOwnedByApp);
+        let (v, new) = m.db.write(|d| {
+            if unique
+                && v.name.is_some()
+                && let Some(x) = d.volumes.values().find(|x| {
+                    x.key_id == v.key_id && x.name == v.name && x.environment == v.environment
+                })
+            {
+                return (x.clone(), false);
+            }
+            let mut v = v;
+            if d.volumes
+                .values()
+                .any(|x| x.store.eq_ignore_ascii_case(&v.store))
+            {
+                v.store = format!("{}-{}", v.store, v.id.to_ascii_lowercase());
+            }
+            d.volumes.insert(v.id.clone(), v.clone());
+            (v, true)
+        });
+        // Not new: made by another request a moment ago.
+        if !new && kind == T::CreateFailIfExists {
+            return Err(errors::exists(format!(
+                "Volume '{}' already exists",
+                q.deployment_name
+            )));
+        }
+        if let Err(e) = m.init_volume(&c, &v).await {
+            if new {
+                m.db.write(|d| d.volumes.remove(&v.id));
+            }
+            return Err(e);
+        }
         Ok(Response::new(pb::VolumeGetOrCreateResponse {
             volume_id: v.id.clone(),
             version: pb::VolumeFsVersion::V1 as i32,
@@ -871,15 +918,24 @@ impl Api {
         let deadline = tokio::time::Instant::now() + secs(q.timeout);
         let n = q.n_values.max(1) as usize;
         loop {
-            let got = self.0.db.write(|d| {
-                let x = d.queues.get_mut(&q.queue_id)?;
-                let p = x.partitions.get_mut(&part)?;
-                if p.is_empty() {
-                    return None;
-                }
-                let take = n.min(p.len());
-                Some(p.drain(..take).map(|(_, v)| v).collect::<Vec<_>>())
+            // Looked at first: a write saves the whole state.
+            let some = self.0.db.read(|d| {
+                d.queues
+                    .get(&q.queue_id)
+                    .and_then(|x| x.partitions.get(&part))
+                    .is_some_and(|p| !p.is_empty())
             });
+            let got = some
+                .then(|| {
+                    self.0.db.write(|d| {
+                        let x = d.queues.get_mut(&q.queue_id)?;
+                        let p = x.partitions.get_mut(&part)?;
+                        let take = n.min(p.len());
+                        Some(p.drain(..take).map(|(_, v)| v).collect::<Vec<_>>())
+                    })
+                })
+                .flatten()
+                .filter(|v| !v.is_empty());
             if let Some(vals) = got {
                 return Ok(Response::new(pb::QueueGetResponse {
                     values: vals

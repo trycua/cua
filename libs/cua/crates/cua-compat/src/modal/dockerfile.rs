@@ -293,7 +293,11 @@ pub fn parse(text: &str) -> Result<Vec<Instr>, ParseError> {
                 if body.is_empty() {
                     return err(n, "RUN needs a command");
                 }
-                Instr::Run(exec(body))
+                let command = exec(body);
+                if matches!(&command, Exec::Argv(v) if v.is_empty()) {
+                    return err(n, "RUN needs a command");
+                }
+                Instr::Run(command)
             }
             "ENV" => Instr::Env(key_values(n, rest, "ENV")?),
             "LABEL" => Instr::Label(key_values(n, rest, "LABEL")?),
@@ -533,6 +537,7 @@ mod tests {
                 .contains("BuildKit")
         );
         assert!(parse("ONBUILD RUN x").is_err());
+        assert!(parse("RUN []").is_err());
         assert!(
             parse("RUN cat <<EOF\nhi\nEOF")
                 .unwrap_err()

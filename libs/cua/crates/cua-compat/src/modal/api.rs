@@ -22,7 +22,12 @@ fn caller<T>(r: &Request<T>) -> Result<Caller, Status> {
 }
 
 pub fn secs(d: f32) -> Duration {
-    Duration::from_secs_f32(d.clamp(0.0, 600.0))
+    // Not a number is not a time to wait either.
+    if d > 0.0 {
+        Duration::from_secs_f32(d.min(600.0))
+    } else {
+        Duration::ZERO
+    }
 }
 
 const BUILDER_VERSION: &str = "2025.06";
@@ -642,42 +647,63 @@ impl ModalClient for Api {
                 return Err(errors::not_found(format!("Base image {id} not found")));
             }
         }
+        for sid in &img.secret_ids {
+            if m.secret_of_key(&c.key_id(), sid).is_none() {
+                return Err(errors::not_found(format!("Secret {sid} not found")));
+            }
+        }
+        if !img.context_mount_id.is_empty()
+            && m.mount_of_key(&c.key_id(), &img.context_mount_id).is_none()
+        {
+            return Err(errors::not_found(format!(
+                "Mount {} not found",
+                img.context_mount_id
+            )));
+        }
         let spec = m
             .spec_of(&img, &q.builder_version, &q.build_function_id)
             .map_err(errors::invalid)?;
         let hash = m.hash_of(&c.key_id(), &spec);
         let force = q.force_build || q.ignore_cache;
-        let existing = m.db.read(|d| {
-            d.images
+        // Found or made in one step: two requests for one layer get one image.
+        let (rec, fresh) = m.db.write(|d| {
+            let existing = d
+                .images
                 .values()
-                .find(|i| i.key_id == c.key_id() && i.hash == hash)
-                .cloned()
-        });
-        let rec = match existing {
-            Some(rec) if !force && !matches!(rec.status, ImgStatus::Failed(_)) => rec,
-            other => {
-                let id = other.map(|o| o.id).unwrap_or_else(|| ids::new_id("im"));
-                let rec = ImageRec {
-                    id: id.clone(),
-                    key_id: c.key_id(),
-                    created_at: now_s(),
-                    spec,
-                    hash,
-                    status: ImgStatus::Pending,
-                    built: None,
-                    tags: Default::default(),
-                    expires_at: None,
-                };
-                m.db.write(|d| d.images.insert(id.clone(), rec.clone()));
-                // A fresh log for a fresh build.
-                m.live.build_logs.lock().await.remove(&id);
-                let me = m.clone();
-                tokio::spawn(async move {
-                    let _ = me.ensure_image(id).await;
-                });
-                rec
+                .find(|i| i.key_id == c.key_id() && i.hash == hash);
+            match existing {
+                Some(rec) if matches!(rec.status, ImgStatus::Pending | ImgStatus::Building) => {
+                    return (rec.clone(), false);
+                }
+                Some(rec) if rec.status == ImgStatus::Built && !force => {
+                    return (rec.clone(), false);
+                }
+                _ => {}
             }
-        };
+            let rec = ImageRec {
+                id: existing.map_or_else(|| ids::new_id("im"), |o| o.id.clone()),
+                key_id: c.key_id(),
+                created_at: now_s(),
+                spec,
+                hash,
+                status: ImgStatus::Pending,
+                built: None,
+                tags: Default::default(),
+                expires_at: None,
+            };
+            d.images.insert(rec.id.clone(), rec.clone());
+            (rec, true)
+        });
+        if fresh {
+            m.renew_build_log(&rec.id).await;
+        }
+        if rec.status != ImgStatus::Built {
+            // Joins the build in flight; one a restart interrupted begins again.
+            let (me, id) = (m.clone(), rec.id.clone());
+            tokio::spawn(async move {
+                let _ = me.ensure_image(id).await;
+            });
+        }
         let (result, metadata) = match (&rec.status, &rec.built) {
             (ImgStatus::Built, Some(b)) => (
                 Some(pb::GenericResult {
@@ -1478,22 +1504,13 @@ impl ModalClient for Api {
             Some(_) => return Err(errors::conflict("the sandbox already has a different name")),
             None => {}
         }
-        let taken = self.0.db.read(|d| {
-            d.sandboxes.values().any(|s| {
-                s.key_id == c.key_id()
-                    && s.app_id == rec.app_id
-                    && s.running()
-                    && s.name.as_deref() == Some(&q.name)
-            })
-        });
-        if taken {
-            return Err(errors::exists(format!(
-                "Sandbox with name '{}' already exists in this app",
-                q.name
-            )));
-        }
-        self.0
-            .update_sandbox(&rec.id, |s| s.name = Some(q.name.clone()));
+        self.0.db.write(|d| {
+            crate::modal::sandbox::name_is_free(d, &rec, &q.name)?;
+            if let Some(s) = d.sandboxes.get_mut(&rec.id) {
+                s.name = Some(q.name.clone());
+            }
+            Ok::<_, Status>(())
+        })?;
         Ok(Response::new(pb::SandboxSetNameResponse {}))
     }
 
@@ -2060,7 +2077,9 @@ impl Api {
             _ => false,
         });
         if stop {
-            // An ephemeral app takes its sandboxes with it.
+            // Its Functions' containers end (see `Modal::scale`), and an
+            // app takes its sandboxes with it.
+            self.0.fn_changed();
             let ids: Vec<String> = self.0.db.read(|d| {
                 d.sandboxes
                     .values()

@@ -42,6 +42,9 @@ use tokio::sync::watch;
 /// Bump to invalidate every cached layer when the build logic changes.
 pub const RECIPE_VERSION: u32 = 3;
 
+/// The most of an unfinished line of output that is held back.
+pub const MAX_LINE: usize = 64 * 1024;
+
 pub type BuildFuture = Shared<BoxFuture<'static, Result<Arc<Built>, String>>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -534,13 +537,29 @@ impl Modal {
                 if let Some(f) = builds.get(&rec.hash) {
                     f.clone()
                 } else {
+                    // A task of its own: the build goes on when those who
+                    // wait for it leave, and its entry goes however it ends.
                     let m2 = me.clone();
                     let id2 = id.clone();
                     let hash = rec.hash.clone();
-                    let f: BuildFuture = async move {
-                        let r = m2.build_image(&id2).await.map(Arc::new);
+                    let task = tokio::spawn(async move {
+                        let (m3, id3) = (m2.clone(), id2.clone());
+                        let built = tokio::spawn(async move { m3.build_image(&id3).await }).await;
+                        let r = match built {
+                            Ok(r) => r.map(Arc::new),
+                            Err(_) => {
+                                let e = "the image build stopped unexpectedly".to_string();
+                                m2.set_status(&id2, Status::Failed(e.clone()), None);
+                                m2.build_log(&id2).await.finish(Err(e.clone()));
+                                Err(e)
+                            }
+                        };
                         m2.live.builds.lock().await.remove(&hash);
                         r
+                    });
+                    let f: BuildFuture = async move {
+                        task.await
+                            .unwrap_or_else(|_| Err("the gateway is stopping".into()))
                     }
                     .boxed()
                     .shared();
@@ -620,6 +639,14 @@ impl Modal {
             .entry(id.to_string())
             .or_insert_with(BuildLog::new)
             .clone()
+    }
+
+    /// A log for a build that starts again: one with an outcome is over.
+    pub async fn renew_build_log(&self, id: &str) {
+        let mut logs = self.live.build_logs.lock().await;
+        if logs.get(id).is_some_and(|l| l.outcome().is_some()) {
+            logs.remove(id);
+        }
     }
 
     async fn build_image(self: &Arc<Self>, id: &str) -> Result<Built, String> {
@@ -736,7 +763,7 @@ impl Modal {
         // The build environment: secrets as environment variables.
         let mut secret_env = BTreeMap::new();
         for sid in &spec.secret_ids {
-            if let Some(s) = self.db.read(|d| d.secrets.get(sid).cloned()) {
+            if let Some(s) = self.secret_of_key(&rec.key_id, sid) {
                 secret_env.extend(s.env);
             }
         }
@@ -929,8 +956,9 @@ impl Modal {
         if let Some(sp) = space {
             let cp = format!("modal-{}", &rec.hash[..20]);
             log.push(format!("Saving the layer as checkpoint {cp}"));
-            sp.checkpoint_as(&cp).await?;
+            let saved = sp.checkpoint_as(&cp).await;
             sp.discard().await;
+            saved?;
             state.checkpoint = Some(cp);
             state.image = None;
         } else {
@@ -962,11 +990,13 @@ impl Modal {
             )
             .await
             .map_err(|e| format!("could not start a build Space: {e}"))?;
-        let client = self
-            .backend
-            .spacesd(&who, &created.name)
-            .await
-            .map_err(|e| format!("could not reach the build Space: {e}"))?;
+        let client = match self.backend.spacesd(&who, &created.name).await {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = self.backend.delete(&who, &created.name).await;
+                return Err(format!("could not reach the build Space: {e}"));
+            }
+        };
         let driver = self.live.drivers.of(&created.name, &client).await;
         Ok(BuildSpace {
             dry_run: self.cfg.dry_run_builds,
@@ -1025,11 +1055,14 @@ impl BuildSpace {
             log.push(format!("(dry run) {}", argv.join(" ")));
             return Ok(());
         }
+        let Some((program, args)) = argv.split_first() else {
+            return Err("there is no command to run".into());
+        };
         let (program, args, u, cwd) = crate::guest::as_user_in(
             &self.driver,
             user,
-            argv[0].clone(),
-            argv[1..].to_vec(),
+            program.clone(),
+            args.to_vec(),
             cwd.to_string(),
         );
         let mut cmd = Command::new(program).args(args);
@@ -1055,6 +1088,10 @@ impl BuildSpace {
                     while let Some(i) = pending.find('\n') {
                         let line: String = pending.drain(..=i).collect();
                         log.push(line.trim_end_matches(['\n', '\r']).to_string());
+                    }
+                    // A line without end (a progress bar) goes out in pieces.
+                    if pending.len() >= MAX_LINE {
+                        log.push(std::mem::take(&mut pending));
                     }
                 }
                 Some(ProcessEvent::Exit(st)) => {

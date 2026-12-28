@@ -208,6 +208,7 @@ class FakeSDK:
                 cls,
                 image=None,
                 *,
+                name=None,
                 on=None,
                 local=None,
                 runtime=None,
@@ -221,6 +222,7 @@ class FakeSDK:
                 kwargs = {
                     k: v
                     for k, v in dict(
+                        name=name,
                         on=on,
                         local=local,
                         runtime=runtime,

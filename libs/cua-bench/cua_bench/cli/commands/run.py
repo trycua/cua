@@ -386,7 +386,7 @@ def cmd_run_dataset(args) -> int:
 
 
 def _cmd_execute(args, kind: str) -> int:
-    from cua_bench.sessions import manager
+    from cua_bench.sessions import manager, process
     from cua_bench.targets import TargetError
 
     _load_dotenv()
@@ -414,6 +414,8 @@ def _cmd_execute(args, kind: str) -> int:
 
     agent_display = opts.label
     output_dir.mkdir(parents=True, exist_ok=True)
+    # Before the run is listed anywhere, so `cb prune` never sees it unowned.
+    process.record(output_dir)
     for job in jobs:
         manager.add_session(
             {
@@ -440,7 +442,6 @@ def _cmd_execute(args, kind: str) -> int:
     if getattr(args, "detach", False):
         return _spawn_detached(args, run_id, output_dir, jobs)
 
-    (output_dir / "run.pid").write_text(str(os.getpid()))
     reporter = ConsoleReporter(log_file=output_dir / "run.log")
     taskset = _telemetry_taskset(args, kind)
     try:
@@ -460,7 +461,7 @@ def _cmd_execute(args, kind: str) -> int:
         raise
     finally:
         try:
-            (output_dir / "run.pid").unlink()
+            process.clear(output_dir)
         except OSError:
             pass
     code = _summarize(results, output_dir, kind, args)
@@ -505,6 +506,7 @@ def _results_housekeeping(args, output_dir: Path) -> None:
     CUA_BENCH_KEEP_RUNS / CUA_BENCH_MAX_AGE_DAYS / CUA_BENCH_MAX_RESULTS_SIZE
     environment); the run that just finished is never deleted."""
     from cua_bench import retention
+    from cua_bench.sessions import list_sessions
 
     # Retention applies to the runs directory; with --output-dir, to its
     # parent only when it holds nothing but runs (the default layout).
@@ -532,7 +534,8 @@ def _results_housekeeping(args, output_dir: Path) -> None:
                 f"(--output-dir) are left alone.{RESET}"
             )
         else:
-            removed = retention.apply(runs_dir, policy, protect=[output_dir])
+            protect = [output_dir, *retention.active_runs(list_sessions())]
+            removed = retention.apply(runs_dir, policy, protect=protect)
             if removed:
                 print(f"{GREY}Removed {len(removed)} old run(s) (retention).{RESET}")
     warning = retention.size_warning(Path(custom) if custom else runs_dir)
@@ -672,6 +675,8 @@ def _print_dry_run(target, jobs) -> int:
 
 
 def _spawn_detached(args, run_id: str, output_dir: Path, jobs) -> int:
+    from cua_bench.sessions import process
+
     argv = [a for a in getattr(args, "_argv", sys.argv[1:]) if a not in ("--detach", "-d")]
     cmd = [sys.executable, "-m", "cua_bench.cli.main", *argv, "--run-id", run_id]
     if not any(a == "--output-dir" or a.startswith("--output-dir=") for a in argv):
@@ -681,7 +686,7 @@ def _spawn_detached(args, run_id: str, output_dir: Path, jobs) -> int:
         proc = subprocess.Popen(
             cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, env=env
         )
-    (output_dir / "run.pid").write_text(str(proc.pid))
+    process.record(output_dir, proc.pid)
     print(f"\n{GREEN}✓ Started {len(jobs)} variant(s) in the background (pid {proc.pid}){RESET}")
     print(f"\n  cb run watch {run_id}   {GREY}# live status{RESET}")
     print(f"  cb run logs {run_id}    {GREY}# logs{RESET}")
@@ -843,28 +848,47 @@ def cmd_watch(args) -> int:
 
 
 def cmd_stop(args) -> int:
-    from cua_bench.sessions import manager
+    from cua_bench.sessions import manager, process
+    from cua_bench.sessions.process import State
 
     run_id = args.run_id
-    pid_file = _get_run_output_dir(run_id) / "run.pid"
+    run_dir = _get_run_output_dir(run_id)
     sessions = _run_sessions(run_id)
-    if not pid_file.exists() and sessions and sessions[0].get("output_dir"):
-        pid_file = Path(sessions[0]["output_dir"]).parent / "run.pid"
-    if pid_file.exists():
+    if not (run_dir / process.PID_FILE).exists() and sessions and sessions[0].get("output_dir"):
+        run_dir = Path(sessions[0]["output_dir"]).parent
+    state, recorded = process.check(run_dir)
+    if recorded is None and (run_dir / process.PID_FILE).exists():
+        print(
+            f"{RED}Error: not stopping run {run_id}: {run_dir / process.PID_FILE} does not hold "
+            f"a process id.{RESET}\n  If the run is over, delete that file and stop it again."
+        )
+        return 1
+    if recorded is not None and state is not State.GONE:
+        pid = recorded.pid
+        if pid <= 1 or state is not State.RUNNING:
+            print(
+                f"{RED}Error: not stopping run {run_id}: process {pid} cannot be verified as "
+                f"this run, so it was not signalled.{RESET}\n"
+                f"  If the run is over, delete {run_dir / process.PID_FILE} and stop it again."
+            )
+            return 1
         try:
-            pid = int(pid_file.read_text().strip())
             os.kill(pid, signal.SIGTERM)
-            print(f"{CYAN}Stopping run {run_id} (pid {pid}); it releases its sandboxes...{RESET}")
-            for _ in range(120):  # up to 60 s for a clean release
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    break
-                time.sleep(0.5)
-            else:
-                print(f"{YELLOW}Still running after 60s.{RESET}")
-        except (ValueError, ProcessLookupError):
+        except ProcessLookupError:
             pass
+        except OSError as error:
+            print(f"{RED}Error: could not stop run {run_id} (pid {pid}): {error}{RESET}")
+            return 1
+        print(f"{CYAN}Stopping run {run_id} (pid {pid}); it releases its sandboxes...{RESET}")
+        for _ in range(120):  # up to 60 s for a clean release
+            if process.compare(recorded) is State.GONE:
+                break
+            time.sleep(0.5)
+        else:
+            print(f"{YELLOW}Still running after 60s.{RESET}")
+            return 1
+    elif state is State.GONE:
+        print(f"{GREY}The process of run {run_id} is already gone; nothing to signal.{RESET}")
     for session in sessions:
         if session.get("status") not in FINAL:
             manager.update_session(session["session_id"], {"status": "cancelled"})

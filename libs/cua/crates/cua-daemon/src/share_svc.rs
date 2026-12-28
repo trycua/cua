@@ -261,7 +261,10 @@ pub(crate) mod real {
         ) -> R<pb::SetShareSettingsResponse> {
             let hub = hub(self.rt()).map_err(st)?;
             let s = req.into_inner().settings.unwrap_or_default();
-            let saved = hub.set_settings(settings_from_pb(&s)).map_err(st)?;
+            let saved = hub
+                .change_settings(self.rt(), settings_from_pb(&s))
+                .await
+                .map_err(st)?;
             ok(pb::SetShareSettingsResponse {
                 settings: Some(settings_to_pb(&saved)),
             })

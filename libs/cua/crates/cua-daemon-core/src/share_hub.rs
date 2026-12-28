@@ -28,6 +28,7 @@ pub const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(3 * 60);
 use crate::runtime::Runtime;
 use crate::{Error, Result};
 
+mod confirm;
 mod routes;
 pub use routes::{EDGE_JOIN_WAIT, PENDING_TTL, budget, utc_day, waiting_for};
 
@@ -388,7 +389,9 @@ impl ShareHub {
         }
     }
 
-    /// Shares the target and returns the share with its link.
+    /// Shares the target and returns the share with its link. A team or
+    /// public share goes live only once the user confirmed it here
+    /// ([`confirm::ask`]), whoever called.
     pub async fn create(&self, rt: &Runtime, req: CreateShare) -> Result<Share> {
         if req.tcp.is_some() {
             return self.create_tcp(rt, req, false, None).await;
@@ -408,6 +411,17 @@ impl ShareHub {
         } else {
             Vec::new()
         };
+        if req.access != Access::Private {
+            confirm::ask(rt, confirm::web_reason(&target, req.access, ttl)).await?;
+            // The prompt can stay open for minutes: what goes live is what
+            // it named.
+            if self.validate_target(rt, target.clone()).await? != target {
+                return Err(Error::PermissionDenied(format!(
+                    "not shared: {} changed while you were asked; share it again",
+                    target.describe()
+                )));
+            }
+        }
         let key = if req.access == Access::Public {
             random_hex(cua_share::TOKEN_LEN / 2)
         } else {

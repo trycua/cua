@@ -207,16 +207,19 @@ async fn cua_share_makes_lists_checks_and_stops_links() {
     r.h.run(&["share", "stop", "dash"]).await.ok();
     assert_eq!(get(&purl, Some("owner")).0, 404);
 
-    // Public: a folder, with a TTL; the TTL is bounded.
+    // Public and team links need the user's confirmation. This build of the
+    // daemon has no presence prompt, so they are refused; confirmed ones
+    // are in cua-daemon-core's tests/share_presence.rs.
     let o =
         r.h.run(&["share", "site", "--public", "--ttl", "10m", "--json"])
             .await;
+    assert_ne!(o.code, 0, "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
+    assert!(o.stderr.contains("need your confirmation"), "{o:?}");
+    let o = r.h.run(&["share", "ls", "--json"]).await;
     o.ok();
-    let p = o.json();
-    assert!(p["url"].as_str().unwrap().contains("/share/pub/"));
-    assert!(p["expires_at"].is_number());
-    let (code, body) = get(p["url"].as_str().unwrap(), None);
-    assert!(code == 200 && body.contains("report.html"), "{body}");
+    assert_eq!(o.json().as_array().unwrap().len(), 1);
+    // The TTL is bounded.
     let o = r.h.run(&["share", "site", "--public", "--ttl", "5s"]).await;
     assert_eq!(o.code, 2, "{o:?}");
 
@@ -230,21 +233,10 @@ async fn cua_share_makes_lists_checks_and_stops_links() {
 
     let o = r.h.run(&["share", "stop", "all", "--json"]).await;
     o.ok();
-    assert_eq!(o.json()["stopped"].as_array().unwrap().len(), 2);
-    assert_eq!(get(p["url"].as_str().unwrap(), None).0, 404);
+    assert_eq!(o.json()["stopped"].as_array().unwrap().len(), 1);
+    assert_eq!(get(&url, Some("owner")).0, 404);
 
-    // A public token is 160 random bits, and every create, open and stop is
-    // in the audit log, which never holds the token itself.
-    let token = p["url"]
-        .as_str()
-        .unwrap()
-        .rsplit("/share/pub/")
-        .next()
-        .unwrap()
-        .trim_end_matches('/')
-        .to_string();
-    assert_eq!(token.len(), 40, "{token}");
-    assert!(token.bytes().all(|b| b.is_ascii_hexdigit()), "{token}");
+    // Every create, open and stop is in the audit log.
     let audit = std::fs::read_to_string(r.h.cua_home().join("share/audit.jsonl")).unwrap();
     for action in ["create", "open", "stop"] {
         assert!(
@@ -252,10 +244,6 @@ async fn cua_share_makes_lists_checks_and_stops_links() {
             "no {action} line in the audit log:\n{audit}"
         );
     }
-    assert!(
-        !audit.contains(&token),
-        "the audit log holds a public token"
-    );
     r.h.run(&["daemon", "stop"]).await.ok();
 }
 
@@ -372,18 +360,32 @@ async fn mcp_share_checks_the_link_before_returning_it() {
         "{bad}"
     );
 
-    // A file with a TTL, public.
+    // An agent cannot make a public or team link on its own, and saying it
+    // is a person changes nothing.
     let f = r.h.dir.path().join("note.txt");
     std::fs::write(&f, "hello").unwrap();
-    let p = m
+    let target = f.display().to_string();
+    let e = m
         .tool(
             "share",
-            json!({"target": f.display().to_string(), "access": "public", "ttl": "10m"}),
+            json!({"target": target, "access": "public", "ttl": "10m", "yes": true, "consent": true}),
         )
+        .await;
+    assert_eq!(e["isError"], true, "{e}");
+    assert!(e.to_string().contains("need your confirmation"), "{e}");
+    let l = m.tool("share_list", json!({})).await;
+    assert_eq!(l["shares"].as_array().unwrap().len(), 2);
+
+    // A file with a TTL, private.
+    let p = m
+        .tool("share", json!({"target": target, "ttl": "10m"}))
         .await;
     assert_eq!(p["check"]["ok"], true, "{p}");
     assert!(p["expires_at"].is_number());
-    assert_eq!(get(p["url"].as_str().unwrap(), None), (200, "hello".into()));
+    assert_eq!(
+        get(p["url"].as_str().unwrap(), Some("owner")),
+        (200, "hello".into())
+    );
 
     let l = m.tool("share_list", json!({})).await;
     assert_eq!(l["shares"].as_array().unwrap().len(), 3);
@@ -399,7 +401,7 @@ async fn mcp_share_checks_the_link_before_returning_it() {
         m.tool("share_stop", json!({"id": id})).await["stopped"],
         json!([id])
     );
-    assert_eq!(get(p["url"].as_str().unwrap(), None).0, 404);
+    assert_eq!(get(p["url"].as_str().unwrap(), Some("owner")).0, 404);
     assert_eq!(
         m.tool("share_stop", json!({"id": "all"})).await["stopped"]
             .as_array()

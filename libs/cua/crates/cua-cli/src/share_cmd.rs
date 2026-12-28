@@ -303,6 +303,18 @@ fn ends(s: &ShareInfo) -> String {
 
 /// `cua share ...`.
 pub async fn run(args: ShareArgs, json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
+    run_cmd(args, json, out)
+        .await
+        .map_err(crate::host::explain_share_presence_failure)
+}
+
+/// Says to look for the prompt the daemon shows before a share reaches
+/// other people (stderr: stdout stays only the link).
+fn say_confirm() {
+    eprintln!("{}", crate::host::share_confirm_prompt());
+}
+
+async fn run_cmd(args: ShareArgs, json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
     match args.cmd {
         Some(ShareCmd::Ls) => ls(json, out).await,
         Some(ShareCmd::Stop { id }) => stop(&id, json, out).await,
@@ -388,6 +400,9 @@ async fn create(
     let cwd = std::env::current_dir().map_err(|e| CuaError::InvalidArgument(e.to_string()))?;
     let target = ShareTarget::parse(input, &cwd)?;
     let d = cua_daemon::client::ensure_daemon().await?;
+    if access != ShareAccess::Private {
+        say_confirm();
+    }
     let s = d.create_share(&target, access, ttl, name).await?;
     if json {
         line(out, share_json(&s).to_string());
@@ -445,6 +460,9 @@ async fn create_tcp(
         ));
     }
     let d = daemon().await?;
+    if !in_space {
+        say_confirm();
+    }
     let mut s = d.create_tcp_share(&target, ttl, name, opts).await?;
     if let Some(w) = s.waiting.clone() {
         // The first share edge in a cloud: the owner, at a terminal, can
@@ -514,6 +532,7 @@ async fn create_tcp(
 
 async fn approve(id: &str, always: bool, json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
     let d = cua_daemon::client::ensure_daemon().await?;
+    say_confirm();
     let s = d.approve_share(id, always).await?;
     if json {
         line(out, share_json(&s).to_string());
@@ -591,6 +610,9 @@ async fn settings(c: SettingsChange, json: bool, out: &mut dyn Write) -> Result<
         }
         if let Some(a) = &c.approve_agents {
             s.approve_agent_shares = a == "on";
+        }
+        if info.settings.approve_agent_shares && !s.approve_agent_shares {
+            say_confirm();
         }
         info.settings = d.set_share_settings(&s).await?;
     }

@@ -134,7 +134,14 @@ async fn serve_inner(
             if !ok {
                 return text(StatusCode::NOT_FOUND, "not found");
             }
-            serve_file(path, headers, head).await
+            // The path was canonical when it was shared: if it leads
+            // elsewhere now (a symlink took its place), it is not the file
+            // the owner shared.
+            match tokio::fs::canonicalize(path).await {
+                Ok(real) if real == *path => serve_file(path, headers, head).await,
+                Ok(_) => text(StatusCode::FORBIDDEN, "not available"),
+                Err(_) => text(StatusCode::NOT_FOUND, "not found"),
+            }
         }
         Root::Dir(dir) => {
             let mut joined = dir.clone();
@@ -501,6 +508,27 @@ mod tests {
         std::fs::write(root.join(".git/config"), "x").unwrap();
         std::fs::write(root.parent().unwrap().join("outside.txt"), "OUTSIDE").unwrap();
         (d, Root::Dir(root))
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_shared_file_replaced_by_a_symlink_is_refused() {
+        let (_d, root) = tree();
+        let Root::Dir(dir) = &root else {
+            unreachable!()
+        };
+        let path = dir.join("a.txt");
+        let one = Root::File(path.clone());
+        assert_eq!(get(&one, "/").await.0, StatusCode::OK);
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(dir.parent().unwrap().join("outside.txt"), &path).unwrap();
+        let (s, _, b) = get(&one, "/").await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
+        assert!(!b.contains("OUTSIDE"), "{b}");
+        // An ordinary new version of the file is still served.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, "v2").unwrap();
+        assert_eq!(get(&one, "/").await.2, "v2");
     }
 
     #[tokio::test]

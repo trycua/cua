@@ -27,6 +27,7 @@ unsafe extern "C" fn displays_changed(
     _user_info: *const libc::c_void,
 ) {
     CHANGES.fetch_add(1, Ordering::AcqRel);
+    crate::capture::invalidate_active_display_cache();
     crate::input::skylight::invalidate_space_cache();
     crate::windows::invalidate_window_description_cache();
     crate::events::note_displays();
@@ -35,18 +36,22 @@ unsafe extern "C" fn displays_changed(
 /// Have CoreGraphics report display changes; `false` when it does not.
 pub(crate) fn watch_displays() -> bool {
     static REGISTERED: OnceLock<bool> = OnceLock::new();
-    crate::session::has_graphic_access()
-        && *REGISTERED.get_or_init(|| {
-            // SAFETY: the callback lives as long as the process, makes no
-            // CoreGraphics call and never reads `user_info`.
-            let status = unsafe {
-                CGDisplayRegisterReconfigurationCallback(displays_changed, std::ptr::null())
-            };
-            if status != 0 {
-                tracing::debug!(status, "display changes will not be reported");
-            }
-            status == 0
-        })
+    if let Some(&registered) = REGISTERED.get() {
+        return registered;
+    }
+    if !crate::session::has_graphic_access() {
+        return false;
+    }
+    *REGISTERED.get_or_init(|| {
+        // SAFETY: the callback lives as long as the process, makes no
+        // CoreGraphics call and never reads `user_info`.
+        let status =
+            unsafe { CGDisplayRegisterReconfigurationCallback(displays_changed, std::ptr::null()) };
+        if status != 0 {
+            tracing::debug!(status, "display changes will not be reported");
+        }
+        status == 0
+    })
 }
 
 /// Convert uncapped native pixels from `get_desktop_state` into logical points.

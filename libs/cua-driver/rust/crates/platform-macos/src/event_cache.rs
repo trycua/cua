@@ -61,13 +61,29 @@ impl<T: Clone> EventCache<T> {
             .map(|(value, _)| value)
     }
 
+    /// The kept value when changes are observed and it is younger than `ttl`,
+    /// without issuing a new read.
+    ///
+    /// Samples `Instant::now` while holding the cache mutex so a preempted
+    /// reader racing a writer cannot compare against an earlier timestamp, and
+    /// fails closed (`None`) if the clock moved backwards past the entry.
+    pub(crate) fn cached(&self, ttl: Duration) -> Option<T> {
+        self.cached_with(ttl, Instant::now)
+    }
+
+    pub(crate) fn cached_with(&self, ttl: Duration, now: impl FnOnce() -> Instant) -> Option<T> {
+        let held = self.held();
+        if !held.observed {
+            return None;
+        }
+        let (value, read) = held.value.as_ref()?;
+        let age = now().checked_duration_since(*read)?;
+        (age < ttl).then(|| value.clone())
+    }
+
     /// The kept value, unless it is `ttl` old, else a new read.
     pub(crate) fn get(&self, ttl: Duration, probe: impl FnOnce() -> Option<T>) -> Option<T> {
-        let kept = self.held().value.clone();
-        match kept.filter(|(_, read)| read.elapsed() < ttl) {
-            Some((value, _)) => Some(value),
-            None => self.refresh(probe),
-        }
+        self.cached(ttl).or_else(|| self.refresh(probe))
     }
 
     /// A new read, which later calls of [`Self::get`] may use.
@@ -81,9 +97,19 @@ impl<T: Clone> EventCache<T> {
         keep: impl FnOnce() -> bool,
         probe: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
+        self.refresh_if_with(Instant::now, keep, probe)
+    }
+
+    /// [`Self::refresh_if`] stamped with `now` when the read begins.
+    pub(crate) fn refresh_if_with(
+        &self,
+        now: impl FnOnce() -> Instant,
+        keep: impl FnOnce() -> bool,
+        probe: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
         let (generation, observed, started) = {
             let held = self.held();
-            (held.generation, held.observed, Instant::now())
+            (held.generation, held.observed, now())
         };
         let value = probe();
         if !observed {
@@ -100,6 +126,18 @@ impl<T: Clone> EventCache<T> {
             }
         }
         value
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> Option<(T, Instant)> {
+        self.held().value.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_for_test(&self, observed: bool, value: Option<(T, Instant)>) {
+        let mut held = self.held();
+        held.observed = observed;
+        held.value = value;
     }
 }
 
@@ -154,5 +192,80 @@ mod tests {
         assert_eq!(kept(&cache), Some(2), "an expired read keeps nothing");
         assert_eq!(cache.refresh_if(|| false, || None), None);
         assert_eq!(kept(&cache), None);
+    }
+
+    #[test]
+    fn cached_with_enforces_observation_ttl_clock_regression_and_lock_sampling() {
+        let cache = EventCache::new();
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(60);
+
+        assert_eq!(cache.cached_with(ttl, || t0), None);
+        cache.observe();
+        assert_eq!(cache.cached_with(ttl, || t0), None);
+
+        cache.seed_for_test(false, Some((7u8, t0)));
+        assert_eq!(
+            cache.cached_with(ttl, || t0 + Duration::from_secs(10)),
+            None
+        );
+
+        cache.seed_for_test(true, Some((7u8, t0)));
+        assert_eq!(cache.cached_with(ttl, || t0), Some(7));
+        assert_eq!(
+            cache.cached_with(ttl, || t0 + Duration::from_secs(59)),
+            Some(7)
+        );
+        assert_eq!(cache.cached_with(ttl, || t0 + ttl), None);
+        assert_eq!(
+            cache.cached_with(ttl, || t0 + ttl + Duration::from_secs(1)),
+            None
+        );
+
+        let future = t0 + Duration::from_secs(600);
+        cache.seed_for_test(true, Some((7u8, future)));
+        assert_eq!(cache.cached_with(ttl, || t0), None);
+        assert_eq!(cache.get(HOUR, || Some(8u8)), Some(8));
+
+        cache.seed_for_test(true, Some((9u8, t0)));
+        assert_eq!(
+            cache.cached_with(ttl, || {
+                assert!(matches!(
+                    cache.0.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                t0
+            }),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn slow_probe_uses_pre_probe_timestamp() {
+        use std::cell::Cell;
+
+        let cache = EventCache::new();
+        cache.observe();
+        let slow_start = Instant::now();
+        let clock = Cell::new(slow_start);
+        let ttl = Duration::from_secs(60);
+
+        assert_eq!(
+            cache.refresh_if_with(
+                || clock.get(),
+                || true,
+                || {
+                    clock.set(slow_start + Duration::from_secs(10));
+                    Some(1u8)
+                },
+            ),
+            Some(1)
+        );
+        assert_eq!(cache.kept(), Some((1, slow_start)));
+        assert_eq!(
+            cache.cached_with(ttl, || slow_start + Duration::from_secs(59)),
+            Some(1)
+        );
+        assert_eq!(cache.cached_with(ttl, || slow_start + ttl), None);
     }
 }

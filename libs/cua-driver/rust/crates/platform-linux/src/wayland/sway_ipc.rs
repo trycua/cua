@@ -102,35 +102,52 @@ fn tree(deadline: Instant) -> Result<Vec<Window>> {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct Rect {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     x: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     y: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     width: i32,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     height: i32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct WindowProperties {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    class: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    instance: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct Node {
     id: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     app_id: String,
+    #[serde(default)]
+    window_properties: Option<WindowProperties>,
     pid: Option<u32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     rect: Rect,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     window_rect: Rect,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     deco_rect: Rect,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     focused: bool,
-    #[serde(default = "default_visible")]
+    #[serde(
+        default = "default_visible",
+        deserialize_with = "deserialize_null_visible"
+    )]
     visible: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     fullscreen_mode: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     nodes: Vec<Node>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     floating_nodes: Vec<Node>,
 }
 
@@ -138,11 +155,40 @@ fn default_visible() -> bool {
     true
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_null_visible<'de, D>(deserializer: D) -> std::result::Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<bool>::deserialize(deserializer)?.unwrap_or_else(default_visible))
+}
+
 use super::window_tree::{self, Surface, Window};
 
 fn collect(node: &Node, windows: &mut Vec<Window>) {
     if let Some(pid) = node.pid {
-        if !node.name.is_empty() || !node.app_id.is_empty() {
+        let app_id = if !node.app_id.is_empty() {
+            node.app_id.as_str()
+        } else {
+            node.window_properties
+                .as_ref()
+                .map(|props| {
+                    if !props.class.is_empty() {
+                        props.class.as_str()
+                    } else {
+                        props.instance.as_str()
+                    }
+                })
+                .unwrap_or("")
+        };
+        if !node.name.is_empty() || !app_id.is_empty() {
             // Sway normally reports the client surface origin in
             // `window_rect`. Some server-decorated Wayland clients instead
             // leave that origin at zero and expose the title-bar inset only
@@ -167,7 +213,7 @@ fn collect(node: &Node, windows: &mut Vec<Window>) {
                 id: node.id,
                 pid,
                 title: node.name.clone(),
-                app_id: node.app_id.clone(),
+                app_id: app_id.to_owned(),
                 x: node.rect.x,
                 y: node.rect.y,
                 width: node.rect.width.max(0) as u32,
@@ -392,5 +438,88 @@ mod tests {
         }"#;
         let windows = parse_tree(tree).expect("parse Sway tree with implicit decoration");
         assert_eq!(windows[0].surface, Surface::Sway { content: (0, 47) });
+    }
+
+    #[test]
+    fn parses_tree_with_null_app_id_name_and_xwayland_window_properties() {
+        let tree = br#"{
+          "id": 1,
+          "name": "root",
+          "nodes": [{
+            "id": 2,
+            "name": null,
+            "app_id": null,
+            "nodes": [
+              {
+                "id": 10,
+                "name": "Terminal",
+                "app_id": "foot",
+                "pid": 100,
+                "rect": {"x": 0, "y": 0, "width": 800, "height": 600},
+                "window_rect": {"x": 0, "y": 0, "width": 800, "height": 600},
+                "focused": true,
+                "visible": true
+              },
+              {
+                "id": 11,
+                "name": "XTerm",
+                "app_id": null,
+                "window_properties": {
+                  "class": "XTerm",
+                  "instance": "xterm",
+                  "title": "XTerm"
+                },
+                "pid": 200,
+                "rect": {"x": 800, "y": 0, "width": 640, "height": 480},
+                "window_rect": {"x": 0, "y": 24, "width": 640, "height": 456},
+                "focused": false,
+                "visible": true
+              }
+            ],
+            "floating_nodes": []
+          }]
+        }"#;
+        let windows = parse_tree(tree).expect("parse Sway tree containing null fields");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].app_id, "foot");
+        assert_eq!(windows[0].pid, 100);
+        assert_eq!(windows[1].id, 11);
+        assert_eq!(windows[1].pid, 200);
+        assert_eq!(windows[1].title, "XTerm");
+        assert_eq!(windows[1].app_id, "XTerm");
+    }
+
+    #[test]
+    fn parses_tree_with_explicit_null_optional_fields() {
+        let tree = br#"{
+          "id": 1,
+          "name": null,
+          "app_id": null,
+          "window_properties": null,
+          "pid": null,
+          "rect": null,
+          "window_rect": null,
+          "deco_rect": null,
+          "focused": null,
+          "visible": null,
+          "fullscreen_mode": null,
+          "nodes": [{
+            "id": 12,
+            "name": "Wayland App",
+            "app_id": null,
+            "window_properties": {"class": null, "instance": "legacy-x11"},
+            "pid": 300,
+            "rect": {"x": 10, "y": 20, "width": 400, "height": 300},
+            "visible": null,
+            "nodes": null,
+            "floating_nodes": null
+          }],
+          "floating_nodes": null
+        }"#;
+        let windows = parse_tree(tree).expect("parse Sway tree with explicit null fields");
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0].id, 12);
+        assert_eq!(windows[0].app_id, "legacy-x11");
+        assert!(windows[0].visible);
     }
 }

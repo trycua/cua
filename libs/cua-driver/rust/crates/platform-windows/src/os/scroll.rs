@@ -4,7 +4,7 @@
 //! `scroll`: a UIA scroll of the element, a wheel at the point, or scrollbar
 //! messages to the window.
 
-use super::{backend::Native, blocking, in_front, on_desktop, posted, target::Target};
+use super::{blocking, in_front, on_desktop, posted, target::Target, Native};
 use crate::focus::{self, Front, Fronted, Purpose};
 use crate::input::{
     delivery::{self, Event},
@@ -299,7 +299,7 @@ fn post_scrollbar(
 
 #[cfg(test)]
 mod element_refusal_tests {
-    use super::super::backend::{live_uia_root_snapshot, Native};
+    use super::super::{live_uia_root_snapshot, Native};
     use cua_driver_core::wire::Operation;
 
     #[tokio::test]

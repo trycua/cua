@@ -24,11 +24,10 @@ use crate::{
     input::mouse::{click_desktop, click_pid, Aim, PidClick},
     key_focus_guard::{stacked, KEY_FOCUS},
     os::{
+        event_transport,
         foreground::Guard,
         gate::{self, Asked},
-        menu,
-        native::event_transport,
-        px_frame,
+        menu, px_frame,
         refuse::input_failed,
         text,
     },

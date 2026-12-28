@@ -7,12 +7,12 @@ use super::{
     cover,
     cursor::resolve_cursor_key,
     foreground::{Front, Guard},
-    native::Native,
     px_frame,
     refuse::bad_argument,
     screen::desktop_screenshot_point,
     text::{is_chromium_identity, BROWSER_PAGE},
     window_target::native_window_id,
+    Native,
 };
 use crate::{apps, input, windows};
 use cua_driver_core::os::Sent;
@@ -260,7 +260,7 @@ fn no_tooltip(x: f64, y: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{os::native::State, windows::Cover};
+    use crate::{os::State, windows::Cover};
     use cua_driver_core::desktop_state::DesktopMode;
     use std::sync::Arc;
 

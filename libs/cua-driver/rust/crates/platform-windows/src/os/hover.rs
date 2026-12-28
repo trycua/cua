@@ -4,7 +4,7 @@
 //! `hover`: a pointer move without a button press. Only a desktop hover moves
 //! the real pointer; an app sees nothing of the others.
 
-use super::{backend::Native, target::cursor_key};
+use super::{target::cursor_key, Native};
 use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::ActionTransport,

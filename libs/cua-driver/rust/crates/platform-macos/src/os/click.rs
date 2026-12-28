@@ -13,15 +13,16 @@ mod tests;
 use super::{
     cover,
     cursor::resolve_cursor_key,
+    event_transport,
     foreground::{Front, Guard},
     gate::{Asked, SpeculativeClickOutcome},
     guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
-    native::{event_transport, Native},
     pixel_route::{self, PixelClickRoute},
     px_frame,
     refuse::{bad_argument, input_failed},
     screen,
     timing::Steps,
+    Native,
 };
 use crate::{
     apps,

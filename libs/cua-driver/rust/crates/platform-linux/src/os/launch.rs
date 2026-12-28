@@ -460,7 +460,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_that_does_not_exist_leaves_the_error_plain() {
         use cua_driver_core::wire::Operation;
-        let result = crate::registry::ToolState::new()
+        let result = crate::registry::State::new()
             .tool(Operation::Launch)
             .invoke(serde_json::json!({ "name": "cua-driver-nonexistent-binary-9950" }))
             .await;

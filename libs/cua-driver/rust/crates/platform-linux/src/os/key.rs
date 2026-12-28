@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     cursor,
     element::{
@@ -12,6 +11,7 @@ use super::{
     refuse::{element_refusal, worked},
     sent::{background_key, held, in_front, on_focused, terminal, Keystrokes},
     wm_chord::{close_window, closes_window, split_key_combo},
+    Native,
 };
 use crate::{
     atspi::TokenElement,

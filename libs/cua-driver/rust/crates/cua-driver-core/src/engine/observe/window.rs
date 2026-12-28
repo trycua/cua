@@ -90,7 +90,7 @@ impl WindowRead {
 
     fn image_cap<B: Os>(&self, os: &B) -> u32 {
         self.max_image_dimension
-            .unwrap_or_else(|| os.window_image_cap(self.call.session()))
+            .unwrap_or_else(|| os.image_limits(self.call.session()).window)
     }
 }
 
@@ -180,8 +180,10 @@ async fn verify<B: Os>(os: &B, read: &WindowRead) -> Result<Seen<B>, Refusal> {
     let window = match read.window_id {
         Some(window) => window,
         None => {
-            let os = os.clone();
-            let found = spawn_blocking(move || os.window_of(pid)).await;
+            let resolve = B::TARGETS.and_then(|targets| targets.read).ok_or_else(|| {
+                Refusal::new(RefusalCode::InvalidArguments, "window_id is required")
+            })?;
+            let found = spawn_blocking(move || resolve(pid)).await;
             chosen(pid, found.map_err(Refusal::task)?)?
         }
     };

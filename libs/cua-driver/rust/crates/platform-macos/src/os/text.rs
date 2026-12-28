@@ -7,6 +7,7 @@
 
 use super::{
     cursor::{position_desktop_keyboard_cursor, position_element_cursor, position_keyboard_cursor},
+    event_transport,
     foreground::{Front, Guard},
     gate::Asked,
     guarded::{run_guarded, run_input},
@@ -14,11 +15,11 @@ use super::{
         key_scope_or_refusal, locked_keys_may_send, locked_pixel_refusal, window_keyboard_action,
         LOCKED_KEYS_STOPPED,
     },
-    native::{event_transport, Native},
     pixel_focus::focus_by_pixel,
     popup::app_counts_itself_active,
     refuse::{input_failed, needs_window, refuse_if_disabled},
     value::is_binding_target_role,
+    Native,
 };
 use crate::{
     apps,

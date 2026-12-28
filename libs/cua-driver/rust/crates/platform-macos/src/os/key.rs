@@ -6,6 +6,7 @@
 
 use super::{
     cursor::{position_desktop_keyboard_cursor, position_keyboard_cursor_with_bounds},
+    event_transport,
     foreground::{Front, Guard},
     gate::Asked,
     guarded::{run_guarded_with_snapshot, run_input},
@@ -17,7 +18,6 @@ use super::{
         equivalent::{self, Combo, Equivalent, Ran, Subject},
         raise,
     },
-    native::{event_transport, Native},
     pixel_focus::focus_by_pixel,
     popup::{is_page_drawn_dropdown, popup_menu_is_open},
     refuse::needs_window,
@@ -26,6 +26,7 @@ use super::{
         window_focus_is_browser_chrome_field, WebAreaClassification,
     },
     timing::Steps,
+    Native,
 };
 use crate::{
     apps,

@@ -16,7 +16,7 @@ use super::status::{
     screen_recording_granted,
 };
 use crate::{
-    health_report::application_bundle_identifier_for_pid, os::native::State,
+    health_report::application_bundle_identifier_for_pid, os::State,
     permission_observation::DirectCaptureEvidenceStore,
 };
 

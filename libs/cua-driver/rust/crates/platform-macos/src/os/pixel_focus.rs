@@ -7,8 +7,7 @@ use super::{
     click::link::holds,
     gate::admit_background,
     guarded::{hold_focus, run_input},
-    native::Native,
-    px_frame, text,
+    px_frame, text, Native,
 };
 use crate::{
     ax::{
@@ -294,7 +293,7 @@ mod tests {
     use super::*;
     use crate::{
         ax::snapshot::AxSnapshot,
-        os::{native::State, testing::published},
+        os::{testing::published, State},
     };
     use cua_driver_core::{
         command::{Call, Pixels},

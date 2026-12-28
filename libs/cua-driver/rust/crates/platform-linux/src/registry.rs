@@ -10,7 +10,7 @@ use cua_driver_core::wire::Wire;
 use {
     crate::{
         atspi::Snapshots,
-        os::{backend::Native, observe::WALK_LIMITS},
+        os::{observe::WALK_LIMITS, Native},
     },
     cua_driver_core::{capture_runtime::CaptureService, config_tools::DriverConfig},
     cursor_overlay::{CursorRegistry, OVERLAY},
@@ -38,7 +38,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
 /// What one registry's tools share.
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
-pub struct ToolState {
+pub struct State {
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
     pub capture_service: Arc<CaptureService>,
@@ -48,7 +48,7 @@ pub struct ToolState {
 }
 
 #[cfg(target_os = "linux")]
-impl ToolState {
+impl State {
     fn with_captures(
         capture_service: Arc<CaptureService>,
         cursor_overlay_enabled: bool,
@@ -96,7 +96,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         }
     });
     let mut r = Wire::new_with_protected_consent_provider(provider);
-    let state = ToolState::with_captures(Arc::default(), cursor_overlay_enabled);
+    let state = State::with_captures(Arc::default(), cursor_overlay_enabled);
     r.install_desktop(
         Native {
             state: state.clone(),

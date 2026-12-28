@@ -4,9 +4,9 @@
 //! `drag`: hold a button from one point to another.
 
 use super::{
-    backend::Native,
     blocking, in_front, on_desktop,
     target::{bitmap_to_screen, cursor_key, Target},
+    Native,
 };
 use crate::focus::{Front, Fronted, Purpose};
 use crate::input::{

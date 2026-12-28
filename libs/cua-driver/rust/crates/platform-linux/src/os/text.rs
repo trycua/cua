@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::{
-    backend::Native,
     budget::{paced, text_typing_budget},
     cursor,
     element::{grab_focus, keyboard_window, prove_token_element, refuse_if_disabled},
@@ -10,6 +9,7 @@ use super::{
     reach,
     refuse::{atspi_write, cautioned, element_refusal, may_have_landed, stale_element, worked},
     sent::{behind, in_front, on_focused, terminal, typed, Keystrokes},
+    Native,
 };
 use crate::{
     atspi::{input_may_have_landed, native::ObjectRef, TokenElement, WrittenEditable},

@@ -7,15 +7,16 @@
 use super::{
     cover,
     cursor::resolve_cursor_key,
+    event_transport,
     foreground::{Front, Guard},
     gate::admit_background,
     guarded::{run_guarded, run_input},
     key_scope::{acquire_key_scope, window_keyboard_action, KeyScopeHints},
-    native::{event_transport, Native},
     px_frame,
     refuse::{bad_argument, needs_window},
     screen,
     text::is_chromium_identity,
+    Native,
 };
 use crate::{
     apps,

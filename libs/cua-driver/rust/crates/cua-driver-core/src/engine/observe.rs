@@ -143,7 +143,7 @@ fn capture_desktop<B: Os>(
     encoding: ScreenshotEncoding,
     crop: Option<crate::region::Crop>,
 ) -> Result<DesktopImage, Refusal> {
-    let cap = cap.unwrap_or_else(|| os.desktop_image_cap(session));
+    let cap = cap.unwrap_or_else(|| os.image_limits(session).desktop);
     let raw = os.capture_display(if crop.is_some() { 0 } else { cap })?;
     DesktopImage::encode(
         raw,

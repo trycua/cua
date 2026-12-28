@@ -19,8 +19,8 @@ pub(crate) mod raise;
 use super::{
     foreground::{Front, Guard},
     key_scope,
-    native::Native,
     refuse::windowserver_connection_refusal,
+    Native,
 };
 use crate::ax::bindings::{
     ax_get_window_id, copy_action_names, copy_bool_attr, copy_children, copy_element_attr,

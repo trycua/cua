@@ -62,11 +62,11 @@ impl Os for Headless {
         &self.rows
     }
     fn capabilities(&self) -> OsCapabilities {
-        OsCapabilities::NONE
-    }
-    #[cfg(test)]
-    fn has_independent_input_lane(&self, _: &str) -> bool {
-        self.batch_probe
+        OsCapabilities {
+            #[cfg(test)]
+            batch_probe: self.batch_probe,
+            ..OsCapabilities::NONE
+        }
     }
     fn applications(&self) -> AppList {
         Vec::new()
@@ -85,9 +85,6 @@ impl Os for Headless {
     }
     fn acquire_foreground(&self, f: Self::Front) -> Result<Self::ForegroundGuard, Refusal> {
         match f {}
-    }
-    fn window_image_cap(&self, _: Option<&str>) -> u32 {
-        0
     }
     fn action_size(&self, _: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
         unavailable()

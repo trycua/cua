@@ -15,6 +15,7 @@ pub use input::{
 #[cfg(test)]
 mod boundary_guard;
 mod effect;
+mod extra;
 mod native;
 mod outcome;
 
@@ -37,12 +38,11 @@ pub use crate::engine::{
     },
     windows::{ActivateWindow, Menu},
 };
-mod extra;
 pub(crate) use effect::with_foreground;
 pub use effect::{wait_for_effect, AfterRelease, FeedSignal, Signal};
 pub use extra::*;
 pub use native::{
-    AppList, AppNames, DesktopDetail, Display, Distorted, LaunchBy, Monitor, Monitors,
+    AppList, AppNames, DesktopDetail, Display, Distorted, ImageLimits, LaunchBy, Monitor, Monitors,
     OsCapabilities, Pointer, PointerSource, RawCapture, RawDesktop, Terminated, WindowDetail,
     WindowInventory, WindowRecord, WindowScope,
 };
@@ -98,9 +98,6 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     async fn processes(&self, _pid: i64) -> Option<crate::browser::ProcessFingerprint> {
         None
     }
-    fn has_independent_input_lane(&self, name: &str) -> bool {
-        name == "drag" && self.capabilities().independent_drag
-    }
     fn process_instance(&self, _window: &Self::Window) -> Option<u64> {
         None
     }
@@ -116,10 +113,6 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     /// What else `pid` is called.
     fn app_bundle(&self, _pid: u32) -> AppNames {
         AppNames::default()
-    }
-    /// The app that has the foreground.
-    fn front_app(&self) -> Option<(Pid, String)> {
-        None
     }
     /// Put the window, or the app, a call names in front, and leave it there.
     /// Returns once the OS says who is, which need not be the target.
@@ -159,15 +152,10 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
         let done = crate::desktop_state::spawn_blocking(move || job(front));
         done.await.map_err(Refusal::task)
     }
-    /// The window a menu call means when it names only the app.
-    fn default_window(&self, _pid: u32) -> Option<u64> {
-        None
-    }
     const WALK_LIMITS: crate::walk_defaults::WalkLimits;
-    /// The long edge a desktop image is held to when the call names none; 0
-    /// for no limit.
-    fn desktop_image_cap(&self, _session: Option<&str>) -> u32 {
-        0
+    /// Default long-edge limits for window and desktop captures.
+    fn image_limits(&self, _session: Option<&str>) -> ImageLimits {
+        ImageLimits::default()
     }
     /// Capture the primary display. `cap` lets the OS scale the image down as
     /// it takes it.
@@ -177,13 +165,6 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     fn pointer(&self) -> Result<Option<Pointer>, Refusal>;
 
     type Window: Send + Sync + 'static;
-    /// The window of `pid` that a read without a window id is about.
-    fn window_of(&self, _pid: u32) -> PidWindow {
-        PidWindow::Listed {
-            windows: Vec::new(),
-            note: None,
-        }
-    }
     /// Prove that the window exists and belongs to the process.
     fn verify_window(&self, target: WindowTarget) -> Result<Self::Window, Refusal>;
     /// Walk the window's accessibility tree within the budget. Runs beside
@@ -219,9 +200,6 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
     ) -> Option<(BackgroundTargetFacts, BackgroundAction)> {
         None
     }
-    /// The long edge a window image is held to when the call names none; 0
-    /// for no limit.
-    fn window_image_cap(&self, session: Option<&str>) -> u32;
     /// Where images that actions may name are kept, if this session has it.
     fn captures(&self) -> Option<&CaptureService>;
     /// The live action frame in window pixels or primary desktop units.

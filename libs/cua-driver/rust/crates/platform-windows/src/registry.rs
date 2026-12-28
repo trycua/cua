@@ -30,11 +30,7 @@ pub(crate) fn build_registry(
 #[cfg(target_os = "windows")]
 pub(crate) mod native {
     use super::*;
-    use crate::os::{
-        backend::{Native, ToolState},
-        permissions::Host,
-        target::cursor_key,
-    };
+    use crate::os::{permissions::Host, target::cursor_key, Native, State};
     use cua_driver_core::window_target::WindowTargetCandidate;
 
     fn window_target_candidates_for_pid(
@@ -69,7 +65,7 @@ pub(crate) mod native {
         cua_driver_core::desktop_state::desktop().install(crate::events::watch);
         crate::pin_mta_or_warn();
         let mut r = Wire::new_with_protected_consent_provider(provider);
-        let state = ToolState::new(None, cursor_overlay_enabled);
+        let state = State::new(None, cursor_overlay_enabled);
         r.install_desktop(
             Native {
                 state: state.clone(),

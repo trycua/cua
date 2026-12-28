@@ -8,7 +8,6 @@ mod element;
 mod wayland;
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     cursor,
     element::{
@@ -22,6 +21,7 @@ use super::{
         note_action_still_running, unmodified_only, worked,
     },
     sent::{background_click, behind, held, hit_outcome, in_front},
+    Native,
 };
 use crate::{
     atspi::{
@@ -36,7 +36,7 @@ use crate::{
         real_pointer_input_available, ForegroundOptions, Request,
     },
     interaction::{session_policy, ForegroundGuard, Front},
-    registry::ToolState,
+    registry::State,
     toolkit::synthetic_pointer_is_dropped,
     wayland::{
         agent_seat::{Action, DeliveryRoute},
@@ -144,7 +144,7 @@ enum Target {
 }
 
 impl Aim {
-    fn show(&self, state: &ToolState, cursor_id: &str) {
+    fn show(&self, state: &State, cursor_id: &str) {
         if let Some((x, y)) = self.screen {
             OVERLAY.send(cursor_id, OverlayCommand::PinAbove(self.xid));
             cursor::reveal(state, cursor_id, x, y, true);

@@ -94,9 +94,28 @@ pub struct TargetResolver {
     pub not_found_note: Option<fn(i64) -> Option<String>>,
     pub token_owner: bool,
     pub snapshot_window: bool,
+    /// The default window when a menu or observation names only a process.
+    pub menu: Option<fn(u32) -> Option<u64>>,
+    pub read: Option<fn(u32) -> crate::os::PidWindow>,
+    /// Optional diagnostic when no window matches the requested process.
+    pub front_app: Option<fn() -> (crate::os::Pid, String)>,
 }
 
 impl TargetResolver {
+    pub const fn new(candidates: fn(i64) -> Vec<WindowTargetCandidate>) -> Self {
+        Self {
+            candidates,
+            point: None,
+            fallback: None,
+            window_owner: None,
+            not_found_note: None,
+            token_owner: false,
+            snapshot_window: false,
+            menu: None,
+            read: None,
+            front_app: None,
+        }
+    }
     pub(crate) async fn resolve<S: crate::observations::SnapshotPayload>(
         &self,
         args: &mut Value,

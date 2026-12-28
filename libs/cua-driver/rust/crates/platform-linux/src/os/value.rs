@@ -5,7 +5,6 @@
 //! a combo box, and the keys of a field that takes nothing else.
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     cursor,
     element::{
@@ -15,6 +14,7 @@ use super::{
     reach::admit_keys,
     refuse::{atspi_write, cautioned, element_refusal, input_refusal, invalid, worked},
     sent::{background_click, typed, Keystrokes},
+    Native,
 };
 use crate::{
     atspi::{

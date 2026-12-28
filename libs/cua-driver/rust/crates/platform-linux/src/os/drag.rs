@@ -5,7 +5,6 @@
 //! of the agent's own, or a toolkit that takes synthetic events.
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     cursor,
     element::{
@@ -15,6 +14,7 @@ use super::{
     reach,
     refuse::{input_refusal, invalid, unmodified_only, worked},
     sent::{behind, held, in_front, on_desktop, pointer_outcome},
+    Native,
 };
 use crate::{
     input::{
@@ -507,7 +507,7 @@ async fn a_foreground_gesture_with_modifiers_is_refused_while_an_action_runs() {
     crate::atspi::native::hold_app(pid, async move {
         let _ = ended.await;
     });
-    let state = crate::registry::ToolState::new();
+    let state = crate::registry::State::new();
     let click = json!({
         "pid": pid, "window_id": 1, "x": 1, "y": 1,
         "modifier": ["shift"], "delivery_mode": "foreground",

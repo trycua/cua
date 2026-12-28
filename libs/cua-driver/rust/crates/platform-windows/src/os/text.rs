@@ -5,9 +5,9 @@
 //! through the system input queue.
 
 use super::{
-    backend::Native,
     blocking, in_front, on_desktop, posted,
     target::{Target, UNCONFIRMED},
+    Native,
 };
 use crate::focus::{Front, Fronted, Purpose};
 use crate::input::{

@@ -4,9 +4,9 @@
 //! `click`: a button press on an element or at a pixel.
 
 use super::{
-    backend::Native,
     blocking, dialog, on_desktop,
     target::{bitmap_to_screen, PixelTarget, Target},
+    Native,
 };
 use crate::focus::{Front, Fronted, Purpose};
 use crate::input::{

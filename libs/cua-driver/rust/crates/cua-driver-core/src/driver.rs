@@ -680,7 +680,7 @@ impl<O: Os> Session<O> {
                 && requires_desktop_coordination(
                     name,
                     target,
-                    self.os.has_independent_input_lane(name),
+                    self.os.capabilities().independent_input(name),
                 )
             {
                 lanes.admit(Lane::Desktop).await?

@@ -9,12 +9,12 @@ use super::{
     cursor::{pointer_location, resolve_cursor_key},
     foreground::{self, Front, Guard},
     guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
-    native::Native,
     pixel_route::{self, PointerGesture},
     px_frame,
     refuse::{bad_argument, needs_window},
     screen::desktop_screenshot_point,
     window_target::native_window_id,
+    Native,
 };
 use crate::{
     apps,

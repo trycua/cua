@@ -4,7 +4,7 @@
 //! What trajectory recording photographs and walks on macOS.
 
 use crate::ax::bindings::{element_screen_center, AXUIElementRef};
-use crate::os::native::Native;
+use crate::os::Native;
 use cua_driver_core::image_utils::CapturedImage;
 use cua_driver_core::recording::{
     app_state_json, recorded_element, EvidenceSource, StateCaptureBudget, CAPTURE_FAILED,

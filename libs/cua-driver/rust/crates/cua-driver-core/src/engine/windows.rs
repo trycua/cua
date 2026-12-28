@@ -62,8 +62,8 @@ fn inventory<B: Os>(os: &B, filter: &WindowFilter) -> Result<WindowInventory, Re
     });
     dense_z(&mut found.windows);
     if let Some(pid) = filter.pid.filter(|_| found.windows.is_empty()) {
-        if can.explains_no_window {
-            found.notes.push(wire::no_window_of(pid, os.front_app()));
+        if let Some(front) = B::TARGETS.and_then(|t| t.front_app) {
+            found.notes.push(wire::no_window_of(pid, Some(front())));
         }
     }
     Ok(found)

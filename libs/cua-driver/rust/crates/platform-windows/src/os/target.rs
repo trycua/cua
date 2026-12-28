@@ -5,8 +5,8 @@
 //! pixel a call names, whether they can take input, and where the agent cursor
 //! is drawn.
 
-use super::backend::{Native, ToolState};
 use super::blocking;
+use super::{Native, State};
 use crate::{
     focus::{foreground_refused, Front, Fronted, Purpose},
     input::{
@@ -524,7 +524,7 @@ pub(crate) fn cursor_key(call: &Call) -> String {
     call.cursor_key(cua_driver_contract::Platform::Windows)
 }
 
-pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
+pub(super) fn cursor_controls(state: &State) -> cursor_overlay::tools::SessionCursors {
     cursor_overlay::tools::SessionCursors {
         disabled: (!state.cursor_overlay_enabled)
             .then_some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost),
@@ -617,7 +617,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs a live UIA root (interactive desktop); drives the per-process gate"]
     async fn a_busy_is_enabled_read_refuses_before_any_input() {
-        let element = super::super::backend::live_uia_root_snapshot().retain(0);
+        let element = super::super::live_uia_root_snapshot().retain(0);
         let target = Target {
             pid: u32::MAX - 4,
             hwnd: 1,

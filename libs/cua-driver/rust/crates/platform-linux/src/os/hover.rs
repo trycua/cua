@@ -4,11 +4,11 @@
 //! A pointer move without a button press.
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     cursor,
     element::{rounded, screen_point, screenshot_scale},
     refuse::worked,
+    Native,
 };
 use crate::{
     input::{

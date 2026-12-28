@@ -6,10 +6,7 @@
 use crate::{
     clipboard::MacosClipboard,
     health_report::MacosHealthProvider,
-    os::{
-        cursor::resolve_cursor_key,
-        native::{Native, State},
-    },
+    os::{cursor::resolve_cursor_key, Native, State},
 };
 use cua_driver_core::{agent_cursor::OverlayUnavailableReason, wire::Wire};
 use std::sync::Arc;

@@ -5,9 +5,9 @@
 //! front on X11. A foreground call takes it there first, as every other tool.
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     refuse::{input_refusal, may_have_landed, note_action_still_running},
+    Native,
 };
 use crate::{
     atspi::native::{invoke_menu_path_in, MenuMustOpen, MenuOpening},

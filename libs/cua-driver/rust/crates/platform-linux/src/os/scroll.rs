@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     cursor,
     element::{
@@ -12,6 +11,7 @@ use super::{
     reach,
     refuse::{input_refusal, stale_element, worked},
     sent::{behind, in_front, on_desktop},
+    Native,
 };
 use crate::{
     atspi::{ScrollProgress, TokenElement},

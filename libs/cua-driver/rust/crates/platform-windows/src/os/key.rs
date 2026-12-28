@@ -5,9 +5,9 @@
 //! for, or sent through the system input queue.
 
 use super::{
-    backend::Native,
     blocking, in_front, on_desktop, posted,
     target::{bitmap_to_screen, Target, UNCONFIRMED},
+    Native,
 };
 use crate::focus::{Front, Fronted, Purpose};
 use crate::input::{

@@ -215,8 +215,11 @@ impl<const OS: char> Os for Fake<OS> {
             },
         })
     }
-    fn window_image_cap(&self, _: Option<&str>) -> u32 {
-        4
+    fn image_limits(&self, _: Option<&str>) -> ImageLimits {
+        ImageLimits {
+            window: 4,
+            desktop: 0,
+        }
     }
     fn action_size(&self, _: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
         Ok((8, 4))

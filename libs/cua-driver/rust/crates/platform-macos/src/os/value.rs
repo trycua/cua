@@ -12,10 +12,10 @@ use super::{
     guarded::run_guarded,
     key_scope::{key_scope_or_refusal, window_keyboard_action},
     menu::raise,
-    native::Native,
     popup::select_popup_option,
     refuse::{bad_argument, refuse_if_disabled, script_refused},
     text::{self, post_unicode_keys, WebAreaClassification},
+    Native,
 };
 use crate::{
     ax::{

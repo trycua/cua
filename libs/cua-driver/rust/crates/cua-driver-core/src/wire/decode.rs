@@ -58,7 +58,7 @@ pub(crate) fn decode<B: Os>(
         TypeText => N::Text(Input::text(os, &args, call)?),
         SetValue => N::Value(Input::value(os, &args, call)?),
         Menu => {
-            let mut m = windows::Menu::parse(args, |pid| os.default_window(pid))?;
+            let mut m = windows::Menu::parse(args, |pid| B::TARGETS?.menu?(pid))?;
             m.prompt = call.prompt;
             N::Menu(m)
         }

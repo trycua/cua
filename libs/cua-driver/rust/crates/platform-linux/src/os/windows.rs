@@ -54,7 +54,7 @@ mod tests {
     async fn an_unreachable_display_is_an_error_that_names_it() {
         const SAID: &str = "CUA_TEST_LIST_WINDOWS_SAID";
         if let Ok(said) = std::env::var(SAID) {
-            let tool = crate::registry::ToolState::new().tool(Operation::ListWindows);
+            let tool = crate::registry::State::new().tool(Operation::ListWindows);
             let result = tool.invoke(json!({})).await;
             assert_eq!(result.is_error, Some(true), "{result:?}");
             let result = serde_json::to_value(result).unwrap();

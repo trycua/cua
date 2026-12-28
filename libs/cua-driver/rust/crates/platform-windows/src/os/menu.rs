@@ -4,7 +4,7 @@
 //! `invoke_menu` through UI Automation, with the window in front for as long as
 //! its menu is open.
 
-use super::{backend::Native, observe};
+use super::{observe, Native};
 use crate::focus::{Front, Fronted, Purpose};
 use cua_driver_core::os::{act, Sent};
 use cua_driver_core::{

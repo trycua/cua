@@ -4,7 +4,7 @@
 //! `set_value`: give a control a whole new value, through its native messages
 //! or UI Automation, or typed over the old one in front.
 
-use super::{backend::Native, blocking, posted, target::Target};
+use super::{blocking, posted, target::Target, Native};
 use crate::{
     focus::{Front, Fronted, Purpose},
     input::{delivery, keyboard, NoActivateGuard},

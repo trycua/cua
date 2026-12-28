@@ -11,7 +11,7 @@ use cua_driver_core::{
     os::{is_protected_host, Launch, Launched, Refusal, RefusalCode, WindowRecord},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -26,6 +26,12 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
 
     // Guards activations before LaunchServices reports the pid; Finder needs one to open a folder.
     let prior = KEY_FOCUS.prior();
+    check_background_urls(
+        &request,
+        bundle_id.as_deref(),
+        prior,
+        apps::nsworkspace::running_pids_for_bundle,
+    )?;
     let finder = bundle_id
         .as_deref()
         .is_some_and(|id| request.opens_folders_in_finder(id));
@@ -62,6 +68,31 @@ pub(crate) async fn launch(launch: Launch) -> Result<Launched, Refusal> {
             .into_iter()
             .collect(),
     })
+}
+
+fn check_background_urls(
+    request: &OpenRequest,
+    bundle_id: Option<&str>,
+    prior: Option<i32>,
+    running_pids: impl FnOnce(&str) -> HashSet<i32>,
+) -> Result<(), Refusal> {
+    let (Some(id), Some(front)) = (bundle_id, prior) else {
+        return Ok(());
+    };
+    if request.urls.is_empty()
+        || request.new_instance
+        || !(super::text::is_chromium_identity(id)
+            || id.eq_ignore_ascii_case("company.thebrowser.Browser"))
+    {
+        return Ok(());
+    }
+    let running = running_pids(id);
+    if !running.is_empty() && !running.contains(&front) {
+        return Err(Refusal::background(
+            "The browser is already running behind another app and activates itself when LaunchServices opens URLs. Navigate in its existing window, use foreground delivery, or request a new instance.",
+        ).reason("open_url_would_activate_running_browser"));
+    }
+    Ok(())
 }
 
 fn locate(launch: &Launch) -> Result<(AppLocator, Option<String>), Refusal> {
@@ -233,6 +264,65 @@ fn failed(error: &anyhow::Error) -> Refusal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn url_request() -> OpenRequest {
+        OpenRequest {
+            urls: vec!["https://example.com".into()],
+            arguments: Vec::new(),
+            env: HashMap::new(),
+            new_instance: false,
+        }
+    }
+
+    #[test]
+    fn opening_urls_refuses_only_running_background_chromium_browsers() {
+        let request = url_request();
+        for id in [
+            "com.google.Chrome",
+            "org.chromium.Chromium",
+            "com.microsoft.edgemac",
+            "com.brave.Browser",
+            "company.thebrowser.Browser",
+            "com.vivaldi.Vivaldi",
+        ] {
+            let check =
+                |prior, running| check_background_urls(&request, Some(id), prior, |_| running);
+            let refused = check(Some(1), HashSet::from([2])).unwrap_err();
+            let fault = refused.fault().unwrap();
+            assert_eq!(fault.code, RefusalCode::BackgroundUnavailable);
+            assert_eq!(
+                fault.reason,
+                Some("open_url_would_activate_running_browser")
+            );
+            assert!(check(Some(1), HashSet::new()).is_ok());
+            assert!(check(Some(1), HashSet::from([1])).is_ok());
+            assert!(check(None, HashSet::from([2])).is_ok());
+        }
+    }
+
+    #[test]
+    fn other_launches_do_not_probe_running_browsers() {
+        let mut request = url_request();
+        let check = |request: &OpenRequest, id| {
+            check_background_urls(request, Some(id), Some(1), |_| {
+                panic!("unexpected running app lookup")
+            })
+        };
+        for id in [
+            "com.apple.finder",
+            "com.apple.TextEdit",
+            "com.apple.Preview",
+            "com.github.Electron",
+            "com.microsoft.VSCode",
+        ] {
+            assert!(check(&request, id).is_ok());
+        }
+        request.new_instance = true;
+        assert!(check(&request, "com.google.Chrome").is_ok());
+        request.new_instance = false;
+        request.urls.clear();
+        assert!(check(&request, "com.google.Chrome").is_ok());
+    }
 
     #[test]
     fn an_app_that_does_not_say_its_name_goes_by_the_one_it_was_launched_by() {

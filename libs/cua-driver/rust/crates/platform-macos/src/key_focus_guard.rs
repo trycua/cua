@@ -128,11 +128,10 @@ impl KeyFocusNative for WindowServer {
     /// Under cooperative activation the system may ignore the daemon's
     /// request.
     fn activate(&self, pid: i32, all_windows: bool) -> bool {
-        let options = if all_windows {
-            NSApplicationActivationOptions::NSApplicationActivateAllWindows
-        } else {
-            NSApplicationActivationOptions(0)
-        };
+        if !all_windows {
+            return crate::apps::reactivate_app(pid);
+        }
+        let options = NSApplicationActivationOptions::NSApplicationActivateAllWindows;
         skylight::invalidate_primed_key_windows();
         let activated =
             unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }

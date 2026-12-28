@@ -17,18 +17,21 @@ use std::sync::Once;
 pub(crate) fn observe() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        // A private queue runs the block on a background thread whatever run
-        // loop the binary has up. A nil queue delivers on the posting thread,
-        // and the main queue needs a running main run loop. Serial, so two
-        // restores keep the order of their activations.
-        let queue = unsafe { NSOperationQueue::new() };
-        unsafe { queue.setMaxConcurrentOperationCount(1) };
-        let block = block2::RcBlock::new(|note: NonNull<NSNotification>| {
+        let serial_queue = || unsafe {
+            let queue = NSOperationQueue::new();
+            queue.setMaxConcurrentOperationCount(1);
+            queue
+        };
+        let queue = serial_queue();
+        let restores = serial_queue();
+        let block = block2::RcBlock::new(move |note: NonNull<NSNotification>| {
             crate::apps::invalidate_frontmost_pid_cache();
             crate::input::skylight::invalidate_primed_key_windows();
             // SAFETY: AppKit lends the notification for the block's duration.
-            if let Some(pid) = activated_pid(unsafe { note.as_ref() }) {
-                KEY_FOCUS.activated(pid);
+            if let Some(restore) =
+                activated_pid(unsafe { note.as_ref() }).and_then(|pid| KEY_FOCUS.activated(pid))
+            {
+                unsafe { restores.addOperationWithBlock(&block2::RcBlock::new(restore)) };
             }
         });
         std::mem::forget(unsafe {

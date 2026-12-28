@@ -326,23 +326,24 @@ async fn a_process_surface_dispatches_in_the_process_scope_and_leaves_it_running
 }
 
 #[tokio::test]
-async fn shutdown_runs_runtime_cleanups_once_before_drop() {
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+async fn runtime_cleanups_run_at_shutdown_and_again_at_the_last_drop() {
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let runtime = surface_with_registry(|| {
         let mut registry = registry();
-        let calls = Arc::clone(&calls);
-        registry.retain_runtime_cleanup(move || {
-            calls.fetch_add(1, Ordering::Relaxed);
-        });
+        let held = Arc::clone(&held);
+        registry.retain_runtime_cleanup(move || held.store(false, Ordering::Relaxed));
         registry
     });
     let retained_registry = Arc::clone(runtime.registry());
 
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert!(held.load(Ordering::Relaxed));
     runtime.shutdown().await;
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    runtime.shutdown().await;
+    assert!(!held.load(Ordering::Relaxed));
+
+    // Input that outlived its cancelled call brings the resource back.
+    held.store(true, Ordering::Relaxed);
     drop(runtime);
+    assert!(held.load(Ordering::Relaxed));
     drop(retained_registry);
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(!held.load(Ordering::Relaxed));
 }

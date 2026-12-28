@@ -1190,13 +1190,11 @@ pub trait Tool: Send + Sync {
     }
 }
 
-struct RuntimeCleanup(Option<Box<dyn FnOnce() + Send + Sync>>);
+struct RuntimeCleanup(Box<dyn Fn() + Send + Sync>);
 
 impl Drop for RuntimeCleanup {
     fn drop(&mut self) {
-        if let Some(cleanup) = self.0.take() {
-            cleanup();
-        }
+        (self.0)();
     }
 }
 
@@ -1320,7 +1318,7 @@ pub struct ToolRegistry {
     pub(crate) registry_slot: RegistrySlot,
     /// Session callbacks this runtime registered with the process.
     hooks: Vec<crate::session::HookRegistration>,
-    runtime_cleanups: Mutex<Vec<RuntimeCleanup>>,
+    runtime_cleanups: Vec<RuntimeCleanup>,
     capture_service: Arc<crate::capture_runtime::CaptureService>,
     /// Runtime-owned protected-consent broker shared by every resource
     /// adapter. Keeping it at the canonical dispatch boundary prevents
@@ -1502,7 +1500,7 @@ impl ToolRegistry {
             recording,
             registry_slot: Arc::new(std::sync::Mutex::new(std::sync::Weak::new())),
             hooks: vec![session_end_hook, recording_state_reader],
-            runtime_cleanups: Mutex::new(Vec::new()),
+            runtime_cleanups: Vec::new(),
             capture_service,
             approval_broker,
             protected_resource_grants,
@@ -1704,17 +1702,19 @@ impl ToolRegistry {
         self.hooks.push(registration);
     }
 
-    pub fn retain_runtime_cleanup(&mut self, cleanup: impl FnOnce() + Send + Sync + 'static) {
+    /// Release what this runtime holds in the process, at shutdown and again
+    /// when the registry drops.
+    pub fn retain_runtime_cleanup(&mut self, cleanup: impl Fn() + Send + Sync + 'static) {
         self.runtime_cleanups
-            .get_mut()
-            .unwrap()
-            .push(RuntimeCleanup(Some(Box::new(cleanup))));
+            .push(RuntimeCleanup(Box::new(cleanup)));
     }
 
     pub(crate) fn run_runtime_cleanups(&self) {
-        // Drop the callbacks after releasing the lock.
-        let cleanups = std::mem::take(&mut *self.runtime_cleanups.lock().unwrap());
-        drop(cleanups);
+        // They stay registered: input still running when its call was cancelled
+        // can bring a resource back, and the registry's drop releases it.
+        for cleanup in &self.runtime_cleanups {
+            (cleanup.0)();
+        }
     }
 
     /// Register the platform-independent recording tools.

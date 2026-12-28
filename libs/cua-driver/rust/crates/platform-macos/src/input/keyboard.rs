@@ -8,7 +8,7 @@ use core_graphics::{
     event::{CGEvent, CGEventFlags},
     event_source::CGEventSource,
 };
-use cua_driver_core::{desktop_state::Dispatch, os_backend::Refusal, security_prompt::PromptInput};
+use cua_driver_core::{desktop_state::Dispatch, os::Refusal, security_prompt::PromptInput};
 use foreign_types::ForeignType;
 use std::sync::{Arc, Mutex};
 
@@ -1384,7 +1384,7 @@ mod tests {
     #[test]
     fn hid_key_primitives_send_nothing_to_a_security_prompt() {
         use crate::security_prompt::fixture::PromptShown;
-        use cua_driver_core::os_backend::{Refusal, RefusalCode};
+        use cua_driver_core::os::{Refusal, RefusalCode};
         type Primitive = fn(PromptInput) -> anyhow::Result<()>;
         let primitives: [(&str, Primitive); 4] = [
             ("press_key_global", |prompt| {

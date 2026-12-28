@@ -1,54 +1,59 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Resolve a command once, before the adapter can move the pointer or send
-//! keys. The retained element stays in its native snapshot representation.
-
-use super::{Clicks, OsBackend, OsCapabilities, Refusal};
+#[cfg(test)]
+use crate::wire::Operation;
 use crate::{
-    command::DeliveryMode,
-    command::{Call, Pixels},
+    command::Call,
     element_token::ResolvedElement,
-    observations::SnapshotPayload,
+    observations::{ElementAddress, ObservationRefusal, Observations, SnapshotPayload},
+    os::*,
     protocol::ToolResult,
-    security_prompt::PromptInput,
     text_sanitize::strip_unless_literal,
     tool_args::{parse_typed_projection, ArgsExt},
 };
 use cua_driver_contract::{
-    ClickButton, DragInput, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput, TypeTextInput,
+    ClickButton, DragInput, PressKeyInput, ScrollBy, ScrollInput, TypeTextInput,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
 
-pub struct Key {
-    pub key: String,
-    pub modifiers: Vec<String>,
-    /// Hold the background lock across the check, the keys and the readback.
-    pub locked: bool,
+impl<'a> ElementAddress<'a> {
+    pub(crate) fn decode(pid: i32, args: &'a Value) -> Option<Self> {
+        Some(Self {
+            pid,
+            token: args.get("element_token")?.as_str()?,
+            window_id: args["window_id"].as_u64(),
+            session: args["session"].as_str(),
+        })
+    }
 }
 
-pub struct Text {
-    pub text: String,
-    /// The pause between characters, if the caller asked for one.
-    pub delay_ms: Option<u64>,
-    pub locked: bool,
-}
+impl<S: SnapshotPayload> Observations<S> {
+    pub fn resolve(
+        &self,
+        pid: i32,
+        args: &Value,
+    ) -> Result<ResolvedElement<S::Element>, ToolResult> {
+        Ok(self.locate(pid, args)?)
+    }
 
-/// One action on one resolved target. A token's window takes precedence over
-/// an inferred one.
-pub struct Input<B: OsBackend, T> {
-    pub call: Call,
-    pub action: T,
-    pub desktop: bool,
-    pub pid: u32,
-    pub window_id: Option<u64>,
-    pub element: ResolvedElement<<B::Snapshot as SnapshotPayload>::Element>,
-    pub point: Option<(f64, f64)>,
+    /// The element a call's token names.
+    pub(crate) fn locate(
+        &self,
+        pid: i32,
+        args: &Value,
+    ) -> Result<ResolvedElement<S::Element>, ObservationRefusal> {
+        match ElementAddress::decode(pid, args) {
+            Some(address) => self.locate_token(address),
+            None if args["element_token"].is_null() => Ok(ResolvedElement::None),
+            // A malformed token must never fall back to unaddressed keyboard input.
+            None => Err(self.invalid_token(pid, args["session"].as_str(), &args["element_token"])),
+        }
+    }
 }
 
 /// The process a call names, by pid or by the token of an element in it.
-fn target_pid<B: OsBackend>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResult> {
+fn target_pid<B: Os>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResult> {
     let pid = if os.capabilities().token_names_pid {
         os.snapshots().target_pid(args)? as u32
     } else {
@@ -58,14 +63,7 @@ fn target_pid<B: OsBackend>(os: &B, args: &Value, call: &Call) -> Result<u32, To
     Ok(pid)
 }
 
-impl<B: OsBackend, T> Input<B, T> {
-    pub fn index(&self) -> Option<usize> {
-        match &self.element {
-            ResolvedElement::None => None,
-            ResolvedElement::Element { element_index, .. } => Some(*element_index),
-        }
-    }
-
+impl<B: Os, T> Input<B, T> {
     fn keyboard(
         os: &B,
         args: &Value,
@@ -136,7 +134,7 @@ impl<B: OsBackend, T> Input<B, T> {
     }
 }
 
-impl<B: OsBackend> Input<B, Key> {
+impl<B: Os> Input<B, Key> {
     pub(crate) fn key(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         Self::keyboard(os, args, "press_key", call, |desktop| {
             let (key, modifiers) = if desktop {
@@ -154,7 +152,7 @@ impl<B: OsBackend> Input<B, Key> {
     }
 }
 
-impl<B: OsBackend> Input<B, Text> {
+impl<B: Os> Input<B, Text> {
     pub(crate) fn text(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         Self::keyboard(os, args, "type_text", call, |desktop| {
             let text = if desktop {
@@ -171,7 +169,7 @@ impl<B: OsBackend> Input<B, Text> {
     }
 }
 
-impl<B: OsBackend> Input<B, String> {
+impl<B: Os> Input<B, String> {
     pub(crate) fn value(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let pid = target_pid(os, args, &call)?;
         let value = match &args["value"] {
@@ -211,38 +209,6 @@ pub fn invalid_pointer_arguments(tool: &str, detail: &str) -> ToolResult {
         "detail": detail,
         "accepted_forms": accepted,
     }))
-}
-
-/// Maximum number of waypoints accepted by `drag.path`.
-pub const MAX_DRAG_WAYPOINTS: usize = 400;
-
-/// A press at the first waypoint, held continuously through every waypoint to
-/// the last. `waypoints` always holds at least two finite points.
-#[derive(Clone)]
-pub struct Drag {
-    pub waypoints: Vec<(f64, f64)>,
-    pub button: String,
-    pub modifiers: Vec<String>,
-    pub duration_ms: u64,
-    pub steps: usize,
-}
-
-impl Drag {
-    pub fn start(&self) -> (f64, f64) {
-        self.waypoints.first().copied().unwrap_or_default()
-    }
-
-    pub fn end(&self) -> (f64, f64) {
-        self.waypoints.last().copied().unwrap_or_default()
-    }
-
-    /// Motion count actually dispatched along the path (at least one step per
-    /// segment so multi-point paths visit every waypoint).
-    pub fn effective_steps(&self) -> usize {
-        self.steps
-            .max(self.waypoints.len().saturating_sub(1))
-            .max(1)
-    }
 }
 
 /// The button a window-target press uses. Backends treat an unknown name as
@@ -328,21 +294,7 @@ fn parse_drag_path(args: &Value) -> Result<Option<Vec<(f64, f64)>>, ToolResult> 
     Ok(Some(points))
 }
 
-impl<B: OsBackend> Input<B, Drag> {
-    /// Both ends, scaled from the caller's pixels.
-    pub fn ends(&self, ratio: f64) -> [(f64, f64); 2] {
-        scale_points([self.action.start(), self.action.end()], ratio)
-    }
-
-    /// All ordered waypoints, scaled from the caller's pixels.
-    pub fn waypoints(&self, ratio: f64) -> Vec<(f64, f64)> {
-        self.action
-            .waypoints
-            .iter()
-            .map(|&(x, y)| (x * ratio, y * ratio))
-            .collect()
-    }
-
+impl<B: Os> Input<B, Drag> {
     pub(crate) fn drag(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let desktop =
             call.desktop_scope && args.get("pid").is_none() && args.get("window_id").is_none();
@@ -412,11 +364,10 @@ impl<B: OsBackend> Input<B, Drag> {
         };
         let from = waypoints[0];
         let action = Drag {
-            waypoints,
+            path: crate::drag_path::DragPath::through(waypoints, steps),
             button,
             modifiers,
             duration_ms,
-            steps,
         };
         Ok(Self {
             call,
@@ -428,10 +379,6 @@ impl<B: OsBackend> Input<B, Drag> {
             point: Some(from),
         })
     }
-}
-
-pub fn scale_points<const N: usize>(points: [(f64, f64); N], ratio: f64) -> [(f64, f64); N] {
-    points.map(|(x, y)| (x * ratio, y * ratio))
 }
 
 #[test]
@@ -452,27 +399,9 @@ fn clamp_amount(requested: u64) -> usize {
     requested.clamp(AMOUNT_MIN, AMOUNT_MAX) as usize
 }
 
-pub struct Scroll {
-    pub direction: ScrollDirection,
-    pub by: ScrollBy,
-    pub amount: usize,
-}
-
-impl Scroll {
-    /// Content coordinates in screen order. Right and down are positive.
-    pub fn delta(&self, step: i32) -> (i32, i32) {
-        match self.direction {
-            ScrollDirection::Up => (0, -step),
-            ScrollDirection::Down => (0, step),
-            ScrollDirection::Right => (step, 0),
-            ScrollDirection::Left => (-step, 0),
-        }
-    }
-}
-
 #[test]
 fn wheel_offsets_use_screen_axes_before_native_sign_conversion() {
-    use ScrollDirection::{Down, Left, Right, Up};
+    use cua_driver_contract::ScrollDirection::{Down, Left, Right, Up};
     let offset = |direction| {
         Scroll {
             direction,
@@ -514,7 +443,7 @@ fn require_point(args: &Value, tool: &str, target: bool) -> Result<(), ToolResul
     }
 }
 
-impl<B: OsBackend> Input<B, Scroll> {
+impl<B: Os> Input<B, Scroll> {
     pub(crate) fn scroll(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let desktop =
             call.desktop_scope && args.get("pid").is_none() && args.get("window_id").is_none();
@@ -563,7 +492,7 @@ impl<B: OsBackend> Input<B, Scroll> {
 
 #[test]
 fn amount_is_clamped_to_the_advertised_range() {
-    let amount = &super::Operation::Scroll
+    let amount = &Operation::Scroll
         .definition(cua_driver_contract::Platform::Macos)
         .input_schema["properties"]["amount"];
     assert_eq!(amount["minimum"], serde_json::json!(AMOUNT_MIN));
@@ -572,76 +501,7 @@ fn amount_is_clamped_to_the_advertised_range() {
     assert_eq!(clamp_amount(0), AMOUNT_MIN as usize);
     assert_eq!(clamp_amount(3), 3);
 }
-
-/// The longest wait for a focus click to take effect before keys follow it.
-pub const FOCUS_CLICK_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
-
-/// A keyboard tool's preliminary click uses the same snapshot, session,
-/// coordinate transform and structured refusals as a standalone click.
-pub struct FocusClick<'a> {
-    pub pid: u32,
-    pub window_id: Option<u64>,
-    pub point: (f64, f64),
-    /// `point` is in native window pixels, not screenshot pixels.
-    pub native: bool,
-    pub parent: &'a Call,
-}
-
-impl FocusClick<'_> {
-    pub fn call(&self, foreground: bool) -> Call {
-        let mut call = self.parent.clone();
-        call.delivery = if foreground {
-            DeliveryMode::Foreground
-        } else {
-            DeliveryMode::BackgroundStrict
-        };
-        call.pixels = if self.native {
-            Pixels::Native
-        } else {
-            Pixels::Screenshot
-        };
-        // Placing the focus never answers a security prompt.
-        call.prompt = PromptInput::Refuse;
-        call.capture_id = None;
-        call.desktop_read = None;
-        call
-    }
-
-    pub async fn send<B: Clicks>(&self, os: &B, foreground: bool) -> Result<(), Refusal> {
-        let call = self.call(foreground);
-        os.admit_pid(self.pid, call.prompt)?;
-        let focus_only = os.capabilities().focus_without_press && !foreground;
-        let click = Input {
-            call,
-            action: Click {
-                button: "left".into(),
-                count: 1,
-                modifiers: Vec::new(),
-                action: if focus_only { "focus" } else { "press" }.into(),
-                debug_image_out: None,
-                recorded: None,
-            },
-            desktop: false,
-            pid: self.pid,
-            window_id: self.window_id,
-            element: ResolvedElement::None,
-            point: Some(self.point),
-        };
-        crate::engine::act::click(os, click).await?;
-        if !crate::desktop_state::DesktopMode::foreground() {
-            os.settle_focus_click(self.window_id, foreground).await;
-        }
-        Ok(())
-    }
-}
-
-/// A pointer move without a button press. Without a window it moves only the
-/// drawn cursor.
-pub struct Hover {
-    pub dwell_ms: Option<u64>,
-}
-
-impl<B: OsBackend> Input<B, Hover> {
+impl<B: Os> Input<B, Hover> {
     pub(crate) fn hover(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let capabilities = os.capabilities();
         let (_, point, window) = hover_target(args, &capabilities)?;
@@ -716,51 +576,7 @@ async fn a_foreground_hover_needs_no_agent_cursor_where_the_os_moves_the_pointer
         .await;
 }
 
-pub struct Click {
-    pub button: String,
-    pub count: usize,
-    pub modifiers: Vec<String>,
-    pub action: String,
-    /// Where to write an image of the clicked point, for diagnostics.
-    pub debug_image_out: Option<String>,
-    /// Set when the call's turn is being recorded. A backend that moves the
-    /// aim while it prepares the target captures the final one here.
-    pub recorded: Option<Arc<crate::recording::DispatchClick>>,
-}
-
-impl<B: OsBackend> Input<B, Click> {
-    /// Recording precedes admission. Use the named image's own transform even
-    /// if a newer screenshot has since replaced the window's default scale.
-    pub(super) fn recording_point(&self, os: &B) -> Option<(f64, f64)> {
-        use crate::capture_runtime::CaptureTarget;
-        let (x, y) = self.point?;
-        if let Some(id) = &self.call.capture_id {
-            let captures = os.captures()?;
-            let binding = captures.session_binding(self.call.session()).ok()?;
-            let capture = captures
-                .read_for_perception(id.parse().ok()?, &binding)
-                .ok()?;
-            let target = if self.desktop {
-                CaptureTarget::PrimaryDesktop
-            } else {
-                CaptureTarget::Window {
-                    pid: self.pid,
-                    window_id: self.window_id?,
-                }
-            };
-            return (capture.target() == &target)
-                .then(|| capture.screenshot_to_action().apply(x, y));
-        }
-        if self.desktop || self.call.desktop_frame {
-            return Some((x, y));
-        }
-        let scale = os
-            .snapshots()
-            .screenshot_scale(self.pid as i32, self.window_id, &self.call)
-            .ok()?;
-        Some((x * scale, y * scale))
-    }
-
+impl<B: Os> Input<B, Click> {
     pub(crate) fn click(os: &B, args: &Value, call: Call) -> Result<Self, ToolResult> {
         let invalid = |msg: &str| {
             ToolResult::error(msg.to_owned()).with_structured(json!({"code":"invalid_arguments"}))
@@ -807,7 +623,23 @@ impl<B: OsBackend> Input<B, Click> {
                 "click.count must be 1–3. Multiple clicks require a left press.",
             ));
         }
+        let hold = match args.get("hold") {
+            None => None,
+            Some(v) if v == "down" => Some(Hold::Down),
+            Some(v) if v == "up" => Some(Hold::Up),
+            _ => return Err(invalid("click.hold must be down or up.")),
+        };
+        if hold.is_some()
+            && (args.get("count").is_some_and(|v| v.as_u64() != Some(1))
+                || args.get("action").is_some_and(|v| v != "press")
+                || args
+                    .get("modifier")
+                    .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())))
+        {
+            return Err(invalid("click.hold requires one unmodified press."));
+        }
         let click = Click {
+            hold,
             button,
             count: click_train(count),
             modifiers: args.str_array("modifier"),
@@ -849,7 +681,7 @@ fn a_click_needs_an_element_or_a_whole_point() {
 
 #[test]
 fn click_trains_stop_at_the_advertised_triple_click() {
-    let count = &super::Operation::Click
+    let count = &Operation::Click
         .definition(cua_driver_contract::Platform::Linux)
         .input_schema["properties"]["count"];
     assert_eq!(

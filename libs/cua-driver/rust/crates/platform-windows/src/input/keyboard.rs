@@ -24,7 +24,7 @@ use crate::focus::{
 };
 use anyhow::{bail, Result};
 use cua_driver_core::desktop_state::{desktop, DesktopMode, Dispatch};
-use cua_driver_core::os_backend::{Effect, Refusal, RefusalCode};
+use cua_driver_core::os::{Effect, Refusal, RefusalCode};
 use std::collections::HashSet;
 use std::thread::sleep;
 use std::time::{Duration, Instant};

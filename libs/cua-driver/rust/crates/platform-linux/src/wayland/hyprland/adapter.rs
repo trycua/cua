@@ -96,7 +96,7 @@ impl WaylandCompositor for Adapter {
         desktop_capture_plan(&query::<Vec<_>>("j/monitors")?)
     }
 
-    fn screen_report(&self) -> Result<(DesktopFrame, Vec<os_backend::Monitor>)> {
+    fn screen_report(&self) -> Result<(DesktopFrame, Vec<os::Monitor>)> {
         screen_report()
     }
 

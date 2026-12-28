@@ -27,7 +27,7 @@ use cua_driver_core::{
         BackgroundTargetFacts, ElementAncestry, ExactWindowTarget, RetryPolicy,
     },
     desktop_state::{desktop, DesktopSnapshot},
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 use facts::LiveFacts;
 pub(super) use facts::Probe;

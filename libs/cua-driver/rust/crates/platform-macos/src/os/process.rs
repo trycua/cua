@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::os_backend::{Refusal, Terminated};
+use cua_driver_core::os::{Refusal, Terminated};
 
 pub(crate) fn terminate(pid: u32) -> Result<Terminated, Refusal> {
     // SAFETY: thin syscall wrapper.

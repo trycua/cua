@@ -14,10 +14,10 @@ use crate::{
     win32::{self, PidWindowLookup, WindowInfo},
 };
 use cua_driver_core::{
-    accessibility::{Frame, Node},
-    os_backend::{
-        windows_target::is_chromium, Extent, NativeFacts, NativeTree, RawCapture, RawTree, Refusal,
-        RefusalCode, Renderer, TreeSource, TreeWalk, Verified, WindowFacts, WindowId, WindowShot,
+    accessibility::Frame,
+    os::{
+        windows_target::is_chromium, Extent, NativeFacts, RawCapture, RawTree, Refusal,
+        RefusalCode, Renderer, TreeRows, TreeSource, TreeWalk, WindowFacts, WindowId, WindowShot,
         WindowTarget,
     },
     walk_defaults::WalkLimits,
@@ -36,8 +36,8 @@ pub(crate) struct Window {
     info: WindowInfo,
 }
 
-impl Verified for Window {
-    fn target(&self) -> WindowTarget {
+impl Window {
+    pub(super) fn target(&self) -> WindowTarget {
         self.target
     }
 }
@@ -72,14 +72,6 @@ pub(super) fn not_of(pid: u32, window: u64, owner: Option<u32>) -> Refusal {
     Refusal::new(code, detail).target(pid, window)
 }
 
-struct Rows(Vec<UiaNode>);
-
-impl NativeTree for Rows {
-    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_> {
-        Box::new(self.0.iter().map(UiaNode::row))
-    }
-}
-
 pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<UiaSnapshot> {
     let (pid, hwnd) = (window.target.pid.0, window.target.window.0);
     let mut budget = walk.budget();
@@ -108,7 +100,7 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<UiaSnapshot> {
             legacy: msaa,
             occluded,
         },
-        nodes: Box::new(Rows(tree.nodes)),
+        nodes: TreeRows::new(tree.nodes, UiaNode::row, |_| None),
     }
 }
 

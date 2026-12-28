@@ -5,7 +5,7 @@
 
 use crate::ax::bindings::*;
 use crate::events::{AxSignal, AxWait};
-use cua_driver_core::os_backend::{Refusal, RefusalCode};
+use cua_driver_core::os::{Refusal, RefusalCode};
 
 const MAX_SELECTION_ANCESTORS: usize = 8;
 

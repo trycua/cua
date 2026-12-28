@@ -4591,6 +4591,35 @@ class VisualCaptureSource:
                 return False
             return True
 
+    @dataclass
+    class BROWSER_TAB:
+
+        def __init__(self, target_id:str, tab_id:str):
+            self.target_id = target_id
+
+
+            self.tab_id = tab_id
+
+
+            pass
+
+
+
+
+
+        def __str__(self):
+            return "VisualCaptureSource.BROWSER_TAB(target_id={}, tab_id={})".format(self.target_id, self.tab_id)
+        def __eq__(self, other):
+            if not isinstance(other, VisualCaptureSource):
+                return NotImplemented
+            if not other.is_BROWSER_TAB():
+                return False
+            if self.target_id != other.target_id:
+                return False
+            if self.tab_id != other.tab_id:
+                return False
+            return True
+
 
 
     # For each variant, we have `is_NAME` and `is_name` methods for easily checking
@@ -4603,6 +4632,10 @@ class VisualCaptureSource:
         return isinstance(self, VisualCaptureSource.PRIMARY_DESKTOP)
     def is_primary_desktop(self) -> bool:
         return isinstance(self, VisualCaptureSource.PRIMARY_DESKTOP)
+    def is_BROWSER_TAB(self) -> bool:
+        return isinstance(self, VisualCaptureSource.BROWSER_TAB)
+    def is_browser_tab(self) -> bool:
+        return isinstance(self, VisualCaptureSource.BROWSER_TAB)
 
 
 # Now, a little trick - we make each nested variant class be a subclass of the main
@@ -4610,6 +4643,7 @@ class VisualCaptureSource:
 # We might be able to do this a little more neatly with a metaclass, but this'll do.
 VisualCaptureSource.WINDOW = type("VisualCaptureSource.WINDOW", (VisualCaptureSource.WINDOW, VisualCaptureSource,), {})  # type: ignore
 VisualCaptureSource.PRIMARY_DESKTOP = type("VisualCaptureSource.PRIMARY_DESKTOP", (VisualCaptureSource.PRIMARY_DESKTOP, VisualCaptureSource,), {})  # type: ignore
+VisualCaptureSource.BROWSER_TAB = type("VisualCaptureSource.BROWSER_TAB", (VisualCaptureSource.BROWSER_TAB, VisualCaptureSource,), {})  # type: ignore
 
 
 
@@ -4627,6 +4661,11 @@ class _UniffiFfiConverterTypeVisualCaptureSource(_UniffiConverterRustBuffer):
             return VisualCaptureSource.PRIMARY_DESKTOP(
                 _UniffiFfiConverterString.read(buf),
             )
+        if variant == 3:
+            return VisualCaptureSource.BROWSER_TAB(
+                _UniffiFfiConverterString.read(buf),
+                _UniffiFfiConverterString.read(buf),
+            )
         raise InternalError("Raw enum value doesn't match any cases")
 
     @staticmethod
@@ -4637,6 +4676,10 @@ class _UniffiFfiConverterTypeVisualCaptureSource(_UniffiConverterRustBuffer):
             return
         if value.is_PRIMARY_DESKTOP():
             _UniffiFfiConverterString.check_lower(value.display_id)
+            return
+        if value.is_BROWSER_TAB():
+            _UniffiFfiConverterString.check_lower(value.target_id)
+            _UniffiFfiConverterString.check_lower(value.tab_id)
             return
         raise ValueError(value)
 
@@ -4649,6 +4692,10 @@ class _UniffiFfiConverterTypeVisualCaptureSource(_UniffiConverterRustBuffer):
         if value.is_PRIMARY_DESKTOP():
             buf.write_i32(2)
             _UniffiFfiConverterString.write(value.display_id, buf)
+        if value.is_BROWSER_TAB():
+            buf.write_i32(3)
+            _UniffiFfiConverterString.write(value.target_id, buf)
+            _UniffiFfiConverterString.write(value.tab_id, buf)
 
 
 

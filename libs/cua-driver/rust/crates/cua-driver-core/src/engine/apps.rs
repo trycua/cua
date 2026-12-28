@@ -2,12 +2,10 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::{
-    os_backend::{OsBackend, Refusal},
+    os::{Os, Refusal},
     protocol::ToolResult,
-    tool_args::ArgsExt,
 };
 use cua_driver_contract::AppInfo;
-use serde_json::Value;
 use std::collections::HashMap;
 
 pub struct WindowFilter {
@@ -16,27 +14,13 @@ pub struct WindowFilter {
     pub on_screen_only: bool,
 }
 
-impl WindowFilter {
-    pub(crate) fn parse(args: &Value) -> Result<Self, ToolResult> {
-        Ok(Self {
-            pid: args
-                .get("pid")
-                .filter(|v| !v.is_null())
-                .map(|_| args.require_u32("pid"))
-                .transpose()?,
-            app: args.opt_str("app"),
-            on_screen_only: args.bool_or("on_screen_only", false),
-        })
-    }
-}
-
-pub(crate) async fn kill<B: OsBackend>(
+pub(crate) async fn kill<B: Os>(
     os: &B,
     pid: u32,
     expected: Option<crate::browser::ProcessFingerprint>,
-) -> Result<crate::os_backend::Terminated, ToolResult> {
+) -> Result<crate::os::Terminated, ToolResult> {
     if let Some(expected) = expected {
-        let current = os.processes().process_fingerprint(pid.into()).await;
+        let current = os.processes(pid.into()).await;
         if expected.start_time.is_none() || !current.is_some_and(|p| expected.matches(&p)) {
             return Err(crate::wire::protected_refusal(
                 "protected_resource_scope_stale",
@@ -129,7 +113,7 @@ impl Applications {
     }
 }
 
-pub(crate) async fn list<B: OsBackend>(os: &B) -> Result<crate::os_backend::AppList, ToolResult> {
+pub(crate) async fn list<B: Os>(os: &B) -> Result<crate::os::AppList, ToolResult> {
     let os = os.clone();
     let apps = crate::desktop_state::spawn_blocking(move || os.applications())
         .await
@@ -165,7 +149,7 @@ mod tests {
         ];
         let facts = wire::app_list(apps).structured_content.unwrap();
         assert!(facts["apps"][0].get("windows").is_none());
-        assert_eq!(facts["apps"][0]["launch_path"], Value::Null);
+        assert_eq!(facts["apps"][0]["launch_path"], serde_json::Value::Null);
         assert_eq!(facts["apps"][1]["windows"], json!([]));
         let typed: cua_driver_contract::ListAppsOutput = serde_json::from_value(facts).unwrap();
         assert_eq!(typed.apps[1].bundle_id.as_deref(), Some("org.example.App"));

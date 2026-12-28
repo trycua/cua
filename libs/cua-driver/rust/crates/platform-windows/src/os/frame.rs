@@ -6,7 +6,7 @@
 use super::observe::Window;
 use cua_driver_core::{
     desktop_state::desktop,
-    os_backend::{whole_pixels, FrameReadback, Rect, Refusal, RefusalCode, Verified},
+    os::{whole_pixels, FrameReadback, Rect, Refusal, RefusalCode},
 };
 use std::time::{Duration, Instant};
 use windows::Win32::{

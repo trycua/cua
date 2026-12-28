@@ -1,51 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use crate::os::WindowReport;
 use crate::{protocol::ToolResult, wire::ToolDef};
-use serde::Serialize;
 use serde_json::{json, Value};
-
-/// What the driver sees of one process's windows, in the terms its input
-/// routing decides by.
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct WindowReport {
-    pub pid: u32,
-    pub session_id: u32,
-    pub daemon_pid: u32,
-    pub daemon_session_id: u32,
-    pub exe_path: Option<String>,
-    pub exe_basename: Option<String>,
-    pub exe_xaml_match: bool,
-    pub exe_xaml_evidence: ToolkitEvidence,
-    pub windows: Vec<ReportedWindow>,
-    pub focused_element: Option<ReportedFocus>,
-    /// The exe verdict also covers a process with no visible window.
-    pub xaml_routing_recommended: bool,
-}
-
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct ToolkitEvidence {
-    pub packaged_path: bool,
-    pub xaml_descendant_class: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ReportedWindow {
-    pub hwnd: i64,
-    pub class_name: Option<String>,
-    pub title: Option<String>,
-    pub xaml_class_match: bool,
-    pub xaml_descendant_match: bool,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct ReportedFocus {
-    pub name: String,
-    pub class_name: String,
-    pub control_type_id: i32,
-    pub supported_patterns: Vec<&'static str>,
-    pub value_pattern_is_read_only: Option<bool>,
-}
 
 pub(super) fn definition() -> ToolDef {
     ToolDef {

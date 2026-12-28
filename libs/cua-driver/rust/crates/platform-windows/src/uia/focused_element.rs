@@ -3,7 +3,7 @@
 
 //! The focused element with the patterns that input routing cares about.
 
-use cua_driver_core::os_backend::ReportedFocus;
+use cua_driver_core::os::ReportedFocus;
 use windows::core::Interface as _;
 use windows::Win32::UI::Accessibility::{
     IUIAutomationValuePattern, UIA_ExpandCollapsePatternId, UIA_InvokePatternId,

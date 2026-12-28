@@ -2,24 +2,23 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Immutable driver services and one revocable, independently drained session.
-use crate::window_target::TargetResolver;
 use crate::{
     action_record::RequestedDelivery,
     browser::ProcessFingerprint,
     capture_runtime::CaptureService,
     command::{Call, Target},
     observations::{Observations, SnapshotPayload},
-    os_backend::{
-        CursorAnswer, DeliveryOutcome, Did, Launched, Operation, PermissionReport, Pid, Place,
-        Terminated,
-    },
+    os::{CursorAnswer, DeliveryOutcome, Did, Launched, PermissionReport, Pid, Place, Terminated},
     protocol::ToolResult,
     recording::{DispatchClick, StopBy},
     restrictions::{Arguments, Decision, Evidence, PermissionMode, Restrictions},
     session::{self, SessionEndReason},
-    wire::{self, protected_refusal, ConsentRequest, Services},
+    wire::{self, protected_refusal, ConsentRequest, Operation, Services},
 };
-use async_trait::async_trait;
+use crate::{
+    engine::NativeCommand,
+    os::{Button, Click, Hold, Input, Os, Sent},
+};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -27,70 +26,29 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[async_trait]
-pub trait Backend: Clone + Send + Sync + 'static {
-    type Rows: SnapshotPayload;
-    type Action: Send + Sync;
-    fn bind(&self, rows: Arc<Observations<Self::Rows>>, captures: Arc<CaptureService>) -> Self;
-    /// Share this session's backend with the recorder's bounded state worker.
-    fn evidence_source(&self) -> Option<Arc<dyn crate::recording::EvidenceSource>> {
-        None
-    }
-    /// Map a recorded pixel click to native pixels without spending its capture.
-    fn recording_point(&self, _action: &Self::Action) -> Option<(f64, f64)> {
-        None
-    }
-    fn resolver_for(&self, _op: Operation) -> Option<TargetResolver> {
-        None
-    }
-    fn independent_drag(&self) -> bool {
-        false
-    }
-    /// Only exact-window background calls can use an independent input lane.
-    fn has_independent_input_lane(&self, tool: &str) -> bool {
-        tool == "drag" && self.independent_drag()
-    }
-    fn prompts(&self) -> bool {
-        false
-    }
-    fn app_bundle(&self, _pid: u32) -> Option<String> {
-        None
-    }
-    fn pids(&self) -> Option<Vec<i64>> {
-        None
-    }
-    async fn fingerprint(&self, _pid: i64) -> Option<ProcessFingerprint> {
-        None
-    }
-    fn decode(&self, op: Operation, args: Value, call: Call) -> Result<Self::Action, ToolResult>;
-    async fn execute(
-        &self,
-        action: Self::Action,
-        click: Option<Arc<DispatchClick>>,
-        expected: Option<ProcessFingerprint>,
-    ) -> Result<Outcome, ToolResult>;
-}
-pub struct Driver<Os> {
-    pub(crate) os: Os,
+pub struct Driver<O: Os> {
+    pub(crate) os: O,
     pub(crate) services: Services,
     pub(crate) restrictions: Restrictions,
     ui_tree_revision: Arc<AtomicU64>,
+    buttons: [Arc<tokio::sync::Mutex<()>>; 3],
 }
 pub struct SnapshotRing<S: SnapshotPayload> {
     pub rows: Arc<Observations<S>>,
     pub captures: Arc<CaptureService>,
     pub(crate) frames: crate::coordinate_space::Frames,
 }
-impl<Os: Backend> Driver<Os> {
-    pub fn new(os: Os, restrictions: Restrictions) -> Self {
+impl<O: Os> Driver<O> {
+    pub fn new(os: O, restrictions: Restrictions) -> Self {
         Self {
             os,
             restrictions,
             services: Services::new(),
             ui_tree_revision: Arc::default(),
+            buttons: Default::default(),
         }
     }
-    pub fn session(self: &Arc<Self>, restrictions: Restrictions) -> Arc<Session<Os>> {
+    pub fn session(self: &Arc<Self>, restrictions: Restrictions) -> Arc<Session<O>> {
         let id = format!(
             "__cua_runtime_{}:{}",
             self.services.instance,
@@ -109,7 +67,7 @@ impl<Os: Backend> Driver<Os> {
         life: Life,
         restrictions: Restrictions,
         mode: PermissionMode,
-    ) -> Arc<Session<Os>> {
+    ) -> Arc<Session<O>> {
         let rows = Observations::scoped(&life.id, self.ui_tree_revision.clone());
         let captures = Arc::new(CaptureService::default());
         let os = self.os.bind(rows.clone(), captures.clone());
@@ -150,6 +108,7 @@ struct SessionState {
     in_flight: usize,
     last: Instant,
     grants: GrantSet,
+    held: Vec<(Button, tokio::sync::OwnedMutexGuard<()>)>,
     reason: SessionEndReason,
     failures: Vec<session::SessionCleanupFailure>,
 }
@@ -187,6 +146,7 @@ impl Life {
                 in_flight: 0,
                 last: now,
                 grants: Default::default(),
+                held: Vec::new(),
                 reason: SessionEndReason::Unknown,
                 failures: vec![],
             }),
@@ -244,21 +204,21 @@ impl Life {
         })
     }
 }
-pub struct Session<Os: Backend> {
-    pub(crate) driver: Arc<Driver<Os>>,
-    pub(crate) os: Os,
+pub struct Session<O: Os> {
+    pub(crate) driver: Arc<Driver<O>>,
+    pub(crate) os: O,
     pub(crate) life: Life,
     pub(crate) mode: PermissionMode,
     pub(crate) restrictions: Restrictions,
-    pub(crate) snapshots: SnapshotRing<Os::Rows>,
+    pub(crate) snapshots: SnapshotRing<O::Snapshot>,
 }
-struct CallGuard<'a, Os: Backend>(&'a Session<Os>);
-impl<Os: Backend> Drop for CallGuard<'_, Os> {
+struct CallGuard<'a, O: Os>(&'a Session<O>);
+impl<O: Os> Drop for CallGuard<'_, O> {
     fn drop(&mut self) {
         self.0.transition(None, None)
     }
 }
-impl<Os: Backend> Drop for Session<Os> {
+impl<O: Os> Drop for Session<O> {
     fn drop(&mut self) {
         self.end()
     }
@@ -278,18 +238,18 @@ impl From<ToolResult> for Refusal {
 pub enum Outcome {
     Batch(crate::batch_tools::Batch),
     Desktop(Box<crate::engine::observe::DesktopObservation>),
-    Display(crate::os_backend::Display),
-    Pointer(Option<crate::os_backend::Pointer>),
+    Display(crate::os::Display),
+    Pointer(Option<crate::os::Pointer>),
     Window(Box<crate::engine::observe::window::WindowObservation>),
-    Windows(crate::os_backend::WindowInventory),
-    Activated(crate::os_backend::Activation),
+    Windows(crate::os::WindowInventory),
+    Activated(crate::os::Activation),
     Frame(
         &'static str,
         Box<crate::action_record::ActionExecutionRecord>,
     ),
-    Extra(usize, crate::os_backend::ExtraAnswer),
+    Extra(usize, crate::os::ExtraAnswer),
     Health(Box<crate::health_report::Report>),
-    Apps(crate::os_backend::AppList),
+    Apps(crate::os::AppList),
     Delivered(Did, Place, Box<DeliveryOutcome>, RequestedDelivery),
     Launched(Launched),
     Terminated(u32, Terminated),
@@ -298,20 +258,20 @@ pub enum Outcome {
     Reply(ToolResult),
 }
 /// Convert a native request to its operation and project the matching result.
-pub trait Request<Os: Backend>: Send {
+pub trait Request<O: Os>: Send {
     type Output;
-    fn command(self) -> Command<Os>;
-    fn output(outcome: Outcome, session: &Session<Os>) -> Result<Self::Output, Refusal>;
+    fn command(self) -> Command<O>;
+    fn output(outcome: Outcome, session: &Session<O>) -> Result<Self::Output, Refusal>;
 }
-pub struct Command<Os: Backend> {
+pub struct Command<O: Os> {
     pub(crate) name: String,
-    pub(crate) body: Body<Os>,
+    pub(crate) body: Body<O>,
     pub(crate) target: Target,
     pub(crate) prompts_os_permission: bool,
     // Decode at the boundary, but report a malformed revision only after
     // authorization, the protection probes and input lane admission.
     pub(crate) expected_ui_tree_revision: Option<Result<u64, Box<ToolResult>>>,
-    pub(crate) source: Source<Os::Action>,
+    pub(crate) source: Source<NativeCommand<O>>,
     pub(crate) cursor: crate::cursor_events::Activity,
     pub(crate) read_only: bool,
     pub(crate) internal_view: bool,
@@ -322,8 +282,8 @@ pub(crate) enum Source<A> {
     Wire(Value),
     Native(fn(&A) -> Arguments<'_>),
 }
-pub(crate) enum Body<Os: Backend> {
-    Native(Os::Action),
+pub(crate) enum Body<O: Os> {
+    Native(NativeCommand<O>),
     Read(cua_driver_contract::ClipboardReadInput),
     Write(cua_driver_contract::ClipboardWriteInput),
     Perceive(
@@ -339,16 +299,16 @@ pub(crate) enum Body<Os: Backend> {
     Steps(crate::batch_tools::Plan),
     Host(Call, wire::HostBrowser),
 }
-impl<Os: Backend> Request<Os> for Command<Os> {
+impl<O: Os> Request<O> for Command<O> {
     type Output = Outcome;
     fn command(self) -> Self {
         self
     }
-    fn output(o: Outcome, _: &Session<Os>) -> Result<Outcome, Refusal> {
+    fn output(o: Outcome, _: &Session<O>) -> Result<Outcome, Refusal> {
         Ok(o)
     }
 }
-impl<Os: Backend> Session<Os> {
+impl<O: Os> Session<O> {
     pub fn id(&self) -> &str {
         &self.life.id
     }
@@ -374,13 +334,34 @@ impl<Os: Backend> Session<Os> {
         }
         state.phase = Phase::Cleaning;
         state.grants = GrantSet::default();
+        let held = std::mem::take(&mut state.held);
         drop(state);
+        let mut failures = Vec::new();
+        for (button, _lease) in held {
+            let release = || self.os.pointer_up(&button);
+            // A transient failure can occur during cleanup itself. Keep the
+            // lease through one retry, only if the platform knows it failed.
+            let released = crate::blocking::run_blocking_section(|| match release() {
+                Err(e)
+                    if e.fault()
+                        .is_some_and(|f| f.effect == crate::os::Effect::Failed) =>
+                {
+                    release()
+                }
+                result => result,
+            });
+            if let Err(err) = released {
+                failures.push(session::SessionCleanupFailure {
+                    hook: "pointer_up".into(),
+                    error: err.to_string(),
+                });
+            }
+        }
         let id = self.id();
         self.snapshots.rows.clear();
         self.snapshots.captures.retire_runtime();
         self.snapshots.frames.clear();
         crate::agent_cursor::forget_input_origin(id);
-        let mut failures = Vec::new();
         if self.driver.services.recording.is_armed() {
             if let Err(e) = self.driver.services.recording.stop(StopBy::Owner(id)) {
                 failures.push(session::SessionCleanupFailure {
@@ -402,6 +383,78 @@ impl<Os: Backend> Session<Os> {
         state.failures = failures;
         state.phase = Phase::Ended;
         self.life.drained.notify_waiters();
+    }
+    /// Native focus and hardware-pointer loans last for one call only.
+    /// A persistent hold must address a specific receiver without such a loan.
+    pub(crate) async fn button(&self, input: Input<O, Click>, hold: Hold) -> Sent {
+        use crate::os::{Refusal, RefusalCode};
+        let invalid = |message| Refusal::new(RefusalCode::InvalidArguments, message);
+        if input.desktop || input.call.delivery.is_foreground() {
+            return Err(Refusal::new(
+                RefusalCode::ForegroundUnavailable,
+                "A pointer hold requires a background window. Foreground input is restored after each call.",
+            ));
+        }
+        let key = match input.action.button.as_str() {
+            "right" => 1,
+            "middle" => 2,
+            _ => 0,
+        };
+        let lease = if hold == Hold::Down {
+            Some(
+                self.driver.buttons[key]
+                    .clone()
+                    .try_lock_owned()
+                    .map_err(|_| invalid("This pointer button is already held."))?,
+            )
+        } else {
+            None
+        };
+        let mut button = self.os.aim_button(input).await?;
+        // No cancellation point between sending and registering a press. A
+        // concurrent end waits for our CallGuard before draining held buttons.
+        crate::blocking::run_blocking_section(|| {
+            if let Some(lease) = lease {
+                let sent = self.os.pointer_down(&button);
+                // Losing the acknowledgement after dispatch is not proof
+                // that the target saw no press. Undo it or retain the lease.
+                let retain = match &sent {
+                    Ok(_) => true,
+                    Err(e)
+                        if e.fault()
+                            .is_some_and(|f| f.effect == crate::os::Effect::Uncertain) =>
+                    {
+                        self.os.pointer_up(&button).is_err()
+                    }
+                    Err(_) => false,
+                };
+                if retain {
+                    self.life.state.lock().unwrap().held.push((button, lease));
+                }
+                sent
+            } else {
+                let mut state = self.life.state.lock().unwrap();
+                let index = state
+                    .held
+                    .iter()
+                    .position(|(b, _)| {
+                        b.name == button.name
+                            && b.target == button.target
+                            && b.receiver == button.receiver
+                    })
+                    .ok_or_else(|| {
+                        invalid("No matching button is held on this target in this session.")
+                    })?;
+                let held = state.held.swap_remove(index);
+                button.gesture = held.0.gesture;
+                drop(state);
+                let result = self.os.pointer_up(&button);
+                if result.is_err() {
+                    self.life.state.lock().unwrap().held.push(held)
+                }
+                result
+            }
+        })
     }
     pub fn grant(&self, g: Grant) -> Result<(), Refusal> {
         let mut state = self.life.state.lock().unwrap();
@@ -426,7 +479,7 @@ impl<Os: Backend> Session<Os> {
         state.in_flight += 1;
         true
     }
-    fn admit(&self) -> Result<CallGuard<'_, Os>, Refusal> {
+    fn admit(&self) -> Result<CallGuard<'_, O>, Refusal> {
         let mut state = self.life.state.lock().unwrap();
         if state.phase != Phase::Open {
             return Err(Refusal::SessionEnded);
@@ -445,10 +498,7 @@ impl<Os: Backend> Session<Os> {
         state.in_flight += 1;
         Ok(CallGuard(self))
     }
-    async fn authorize(
-        &self,
-        cmd: &mut Command<Os>,
-    ) -> Result<Option<ProcessFingerprint>, Refusal> {
+    async fn authorize(&self, cmd: &mut Command<O>) -> Result<Option<ProcessFingerprint>, Refusal> {
         let name = cmd.name.as_str();
         let pid = cmd.target.pid;
         let attach = cmd.existing_profile();
@@ -458,7 +508,7 @@ impl<Os: Backend> Session<Os> {
                 "cannot target the authorization process".into(),
             ));
         }
-        if cmd.prompts_os_permission && self.os.prompts() {
+        if cmd.prompts_os_permission && self.os.capabilities().prompts_for_permissions {
             return Err(protected_refusal(
                 "os_permission_prompt_requires_trusted_host",
                 "operating-system permission prompts must be initiated by a trusted host",
@@ -468,7 +518,7 @@ impl<Os: Backend> Session<Os> {
         let kill = name == "kill_app";
         let process = match pid {
             Some(pid) if kill || self.restrictions.bounded() || attach => {
-                self.os.fingerprint(pid).await
+                self.os.processes(pid).await
             }
             _ => None,
         };
@@ -498,7 +548,7 @@ impl<Os: Backend> Session<Os> {
             return Err(Refusal::Denied("cannot identify process instance".into()));
         }
         let bundle = if self.restrictions.bounded() {
-            pid.and_then(|p| self.os.app_bundle(p as u32))
+            pid.and_then(|p| self.os.app_bundle(p as u32).bundle_id)
         } else {
             None
         };
@@ -577,7 +627,7 @@ impl<Os: Backend> Session<Os> {
 
     /// Admission and end linearize on the same lock. No lock is held while
     /// awaiting an OS call, the input lane, or the host's decision.
-    pub async fn run<R: Request<Os>>(&self, req: R) -> Result<R::Output, Refusal> {
+    pub async fn run<R: Request<O>>(&self, req: R) -> Result<R::Output, Refusal> {
         let _call = self.admit()?;
         let mut command = req.command();
         let process = self.authorize(&mut command).await?;
@@ -658,7 +708,7 @@ impl<Os: Backend> Session<Os> {
                 && requires_desktop_coordination(
                     name,
                     target,
-                    self.os.has_independent_input_lane(name),
+                    self.os.capabilities().independent_input(name),
                 )
             {
                 lanes.admit(Lane::Desktop).await?
@@ -668,7 +718,7 @@ impl<Os: Backend> Session<Os> {
     }
     async fn dispatch(
         &self,
-        cmd: Command<Os>,
+        cmd: Command<O>,
         click: Option<Arc<DispatchClick>>,
         process: Option<ProcessFingerprint>,
     ) -> Result<Outcome, Refusal> {
@@ -693,7 +743,16 @@ impl<Os: Backend> Session<Os> {
                         let resolver = d.running_pids.clone();
                         tokio::task::spawn_blocking(move || match resolver {
                             Some(f) => f(),
-                            None => os.pids(),
+                            None => {
+                                let pids: Vec<_> = os
+                                    .applications()
+                                    .into_iter()
+                                    .map(|(a, _)| a)
+                                    .filter(|a| a.running && a.pid > 0)
+                                    .map(|a| i64::from(a.pid))
+                                    .collect();
+                                (!pids.is_empty()).then_some(pids)
+                            }
                         })
                         .await
                         .ok()
@@ -701,7 +760,9 @@ impl<Os: Backend> Session<Os> {
                     } else {
                         None
                     };
-                    let result = self.os.execute(action, click, process).await?;
+                    let result =
+                        crate::engine::execute(&self.os, Some(self), action, click, process)
+                            .await?;
                     let launched = match &result {
                         Outcome::Launched(app) => app.pid,
                         _ => None,
@@ -710,7 +771,7 @@ impl<Os: Backend> Session<Os> {
                         if !before.contains(&i64::from(pid)) {
                             if let Some(p) = self
                                 .os
-                                .fingerprint(pid.into())
+                                .processes(pid.into())
                                 .await
                                 .filter(|p| p.start_time.is_some())
                             {
@@ -756,7 +817,9 @@ impl<Os: Backend> Session<Os> {
                 }
                 Body::Stop => crate::recording::tools::stop_recording(&d.recording),
                 Body::Recording => crate::recording::tools::get_recording_state(&d.recording),
-                Body::Browser(c) => Box::pin(d.browser.as_ref().unwrap().run(c)).await,
+                Body::Browser(c) => {
+                    Box::pin(d.browser.as_ref().unwrap().run(c, &self.snapshots.captures)).await
+                }
                 Body::Steps(plan) => return Ok(Outcome::Batch(Box::pin(plan.run(self)).await)),
                 Body::Host(call, _) => {
                     let result = d.host_call(name, call, cmd.source.wire(), click).await;
@@ -787,7 +850,7 @@ impl<A> Source<A> {
         }
     }
 }
-impl<Os: Backend> Command<Os> {
+impl<O: Os> Command<O> {
     pub(crate) fn arguments(&self) -> Arguments<'_> {
         match (&self.source, &self.body) {
             (Source::Wire(args), _) => Arguments::Wire(args, self.target.delivery),
@@ -814,10 +877,8 @@ impl<Os: Backend> Command<Os> {
 /// A typed inventory query. The caller receives native application records.
 pub struct ListApps;
 
-fn native<B: crate::os_backend::Desktop>(
-    action: crate::os_backend::NativeCommand<B>,
-) -> Command<B> {
-    use crate::os_backend::NativeCommand as N;
+fn native<B: crate::os::Os>(action: crate::engine::NativeCommand<B>) -> Command<B> {
+    use crate::engine::NativeCommand as N;
     let (op, read_only, pid, prompts_os_permission) = match &action {
         N::Apps => (Operation::ListApps, true, None, false),
         N::Permissions(p) => (Operation::Permissions, true, None, p.prompt),
@@ -846,10 +907,10 @@ fn native<B: crate::os_backend::Desktop>(
         internal_view: false,
     }
 }
-impl<B: crate::os_backend::Desktop> Request<B> for ListApps {
-    type Output = crate::os_backend::AppList;
+impl<B: crate::os::Os> Request<B> for ListApps {
+    type Output = crate::os::AppList;
     fn command(self) -> Command<B> {
-        native(crate::os_backend::NativeCommand::Apps)
+        native(crate::engine::NativeCommand::Apps)
     }
     fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Apps(apps) = outcome else {
@@ -858,10 +919,10 @@ impl<B: crate::os_backend::Desktop> Request<B> for ListApps {
         Ok(apps)
     }
 }
-impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::PermissionRequest {
+impl<B: crate::os::Os> Request<B> for crate::os::PermissionRequest {
     type Output = PermissionReport;
     fn command(self) -> Command<B> {
-        native(crate::os_backend::NativeCommand::Permissions(self))
+        native(crate::engine::NativeCommand::Permissions(self))
     }
     fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Permissions(report) = outcome else {
@@ -870,10 +931,10 @@ impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::Permission
         Ok(report)
     }
 }
-impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::Launch {
+impl<B: crate::os::Os> Request<B> for crate::os::Launch {
     type Output = Launched;
     fn command(self) -> Command<B> {
-        native(crate::os_backend::NativeCommand::Launch(self))
+        native(crate::engine::NativeCommand::Launch(self))
     }
     fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Launched(app) = outcome else {
@@ -883,10 +944,10 @@ impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::Launch {
     }
 }
 pub struct KillApp(pub std::num::NonZeroU32);
-impl<B: crate::os_backend::Desktop> Request<B> for KillApp {
+impl<B: crate::os::Os> Request<B> for KillApp {
     type Output = Terminated;
     fn command(self) -> Command<B> {
-        native(crate::os_backend::NativeCommand::Kill(self.0.get()))
+        native(crate::engine::NativeCommand::Kill(self.0.get()))
     }
     fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Terminated(_, status) = outcome else {
@@ -901,42 +962,48 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::Ordering;
-    #[derive(Clone, Default)]
-    struct Fake(Arc<AtomicU64>);
-    #[async_trait]
-    impl Backend for Fake {
-        type Rows = ();
-        type Action = ();
-        fn bind(&self, _: Arc<Observations<()>>, _: Arc<CaptureService>) -> Self {
-            self.clone()
+    type Fake = crate::engine::observe::window::tests::Fake<'l'>;
+    #[tokio::test]
+    async fn session_cleanup_drains_every_held_button_once_after_the_last_call() {
+        use crate::engine::act::tests::{button, steps, with_tools};
+        let desk = Fake::default();
+        let session = with_tools(&desk, &[Operation::Click]).session(Default::default());
+        for name in ["left", "middle", "right"] {
+            assert!(button(&session, 2, name, "down").await)
         }
-        fn decode(&self, _: Operation, _: Value, _: Call) -> Result<(), ToolResult> {
-            unreachable!()
-        }
-        async fn execute(
-            &self,
-            _: (),
-            _: Option<Arc<DispatchClick>>,
-            _: Option<ProcessFingerprint>,
-        ) -> Result<Outcome, ToolResult> {
-            Ok(Outcome::Launched(Launched {
-                pid: Some(42),
-                running: Some(true),
-                ..Default::default()
-            }))
-        }
-        fn pids(&self) -> Option<Vec<i64>> {
-            Some(vec![])
-        }
-        async fn fingerprint(&self, pid: i64) -> Option<ProcessFingerprint> {
-            Some(ProcessFingerprint {
-                pid,
-                start_time: Some(self.0.load(Ordering::Acquire)),
-                executable: None,
-            })
-        }
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let pending = session.clone();
+        let call = tokio::spawn(async move {
+            let _guard = pending.admit().unwrap();
+            entered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
+        session.end();
+        assert_eq!(steps(&desk), ["down left", "down middle", "down right"]);
+        assert!(!session.life.finished());
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        assert!(session.life.finished());
+        session.end();
+        drop(session);
+        assert_eq!(steps(&desk), ["up left", "up middle", "up right"]);
     }
     fn command(name: &str, args: Value) -> Command<Fake> {
+        let os = Fake::default();
+        let op = if name == "launch_app" {
+            Operation::Launch
+        } else {
+            Operation::Kill
+        };
+        let action = wire::decode(
+            &os,
+            op,
+            args.clone(),
+            Call::parse(&args),
+            &Default::default(),
+        )
+        .unwrap();
         Command {
             name: name.into(),
             target: Target::from_args(&args),
@@ -944,7 +1011,7 @@ mod tests {
             source: Source::Wire(args),
             prompts_os_permission: false,
             expected_ui_tree_revision: None,
-            body: Body::Native(()),
+            body: Body::Native(action),
             read_only: false,
             internal_view: false,
         }
@@ -961,7 +1028,7 @@ mod tests {
             matches!(session.run(kill).await, Err(Refusal::Denied(reason))
             if reason.contains("authorization process"))
         );
-        let permissions = crate::os_backend::PermissionRequest {
+        let permissions = crate::os::PermissionRequest {
             prompt: true,
             probe_capture: false,
         };
@@ -977,7 +1044,7 @@ mod tests {
         );
         assert!(matches!(
             session
-                .run(crate::os_backend::PermissionRequest {
+                .run(crate::os::PermissionRequest {
                     probe_capture: true,
                     ..permissions
                 })
@@ -1001,7 +1068,7 @@ resources:
         .unwrap();
         let policy = Restrictions::from_manifest_file(file.path()).unwrap();
         let session = Arc::new(Driver::new(Native::default(), policy)).session(Default::default());
-        let launch = |minimized| crate::os_backend::Launch {
+        let launch = |minimized| crate::os::Launch {
             bundle_id: Some("example.editor".into()),
             launch_path: None,
             path: None,
@@ -1063,9 +1130,14 @@ resources:
     }
     #[tokio::test]
     async fn process_reuse_revokes_launch_authority() {
-        let driver = Arc::new(Driver::new(Fake::default(), Default::default()));
+        let mut driver = Driver::new(Fake::default(), Default::default());
+        driver.services.running_pids = Some(Arc::new(|| Some(vec![])));
+        let driver = Arc::new(driver);
         let session = driver.session(Default::default());
-        session.run(command("launch_app", json!({}))).await.unwrap();
+        session
+            .run(command("launch_app", json!({"name":"editor"})))
+            .await
+            .unwrap();
         let kill = || command("kill_app", json!({"pid":42}));
         assert!(session.authorize(&mut kill()).await.is_ok());
         assert!(driver
@@ -1073,7 +1145,7 @@ resources:
             .authorize(&mut kill())
             .await
             .is_err());
-        driver.os.0.fetch_add(1, Ordering::Release);
+        driver.os.0.generation.fetch_add(1, Ordering::Release);
         assert!(session.authorize(&mut kill()).await.is_err());
     }
     #[test]
@@ -1097,8 +1169,16 @@ resources:
         let driver = Arc::new(Driver::new(Fake::default(), Default::default()));
         let first = driver.session(Default::default());
         let second = driver.session(Default::default());
-        let token = first.snapshots.rows.publish(1, 2, ());
-        let other = second.snapshots.rows.publish(1, 2, ());
+        let token =
+            first
+                .snapshots
+                .rows
+                .publish(1, 2, crate::snapshot_test_support::Payload(vec![]));
+        let other =
+            second
+                .snapshots
+                .rows
+                .publish(1, 2, crate::snapshot_test_support::Payload(vec![]));
         assert_ne!(token, other);
         use crate::{observations::ReadLog, window_state_view::ViewKey};
         let view = ViewKey {

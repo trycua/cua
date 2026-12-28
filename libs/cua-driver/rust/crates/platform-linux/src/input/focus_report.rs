@@ -7,7 +7,7 @@
 use super::{FocusAfter, ForegroundReport};
 use cua_driver_core::{
     action_record::{ActionEffect, EvidenceKind},
-    os_backend::{notes, DeliveryOutcome},
+    os::{notes, DeliveryOutcome},
 };
 
 /// A window of the target application that appeared or took the focus.

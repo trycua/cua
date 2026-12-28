@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::proc_fs::{process_exit_observation, read_process_stat};
-use cua_driver_core::os_backend::{wait_for_effect, Refusal, SignalToken, Terminated};
+use cua_driver_core::os::{wait_for_effect, Refusal, Terminated};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::Duration;
 
@@ -14,8 +14,9 @@ pub(crate) fn terminate(pid: u32) -> Result<Terminated, Refusal> {
         .ok_or_else(|| Refusal::failed("no such process").reason("process_not_found"))?;
     // An accepted signal is not an exit: a sandbox (gVisor) can accept
     // SIGKILL for a process that keeps running.
+    let mut exit = ExitSignal(crate::tty::pidfd_open(pid));
     wait_for_effect(
-        ExitSignal(crate::tty::pidfd_open(pid)),
+        |limit| exit.wait(limit),
         // SAFETY: thin syscall wrapper.
         |_| match unsafe { libc::kill(pid as i32, libc::SIGKILL) } {
             0 => Ok(()),
@@ -46,7 +47,7 @@ impl ExitSignal {
     const UNTOLD: Duration = Duration::from_millis(10);
 }
 
-impl SignalToken for ExitSignal {
+impl ExitSignal {
     fn wait(&mut self, limit: Duration) {
         let Some(process) = &self.0 else {
             return std::thread::sleep(limit.min(Self::UNTOLD));

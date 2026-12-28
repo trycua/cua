@@ -94,7 +94,7 @@ fn owner_among(target: &Target, windows: anyhow::Result<Vec<WindowInfo>>) -> Opt
     on_screen.chain(targeted).find_map(prompt_owner_for_window)
 }
 
-pub(crate) fn check(target: &Target) -> Result<(), cua_driver_core::os_backend::Refusal> {
+pub(crate) fn check(target: &Target) -> Result<(), cua_driver_core::os::Refusal> {
     let owner = target
         .pid
         .and_then(|p| u32::try_from(p).ok())

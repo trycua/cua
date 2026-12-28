@@ -6,10 +6,7 @@
 use crate::{
     clipboard::MacosClipboard,
     health_report::MacosHealthProvider,
-    os::{
-        cursor::resolve_cursor_key,
-        native::{Native, State},
-    },
+    os::{cursor::resolve_cursor_key, Native, State},
 };
 use cua_driver_core::{agent_cursor::OverlayUnavailableReason, wire::Wire};
 use std::sync::Arc;
@@ -63,7 +60,7 @@ pub(crate) fn register_all_with_overlay_reason(
         use cua_driver_core::screen_lock::{admit, LockState};
         if crate::session::screen_locked() {
             admit(*scope, &LockState::Locked("screen locked".into()), None)
-                .map_err(cua_driver_core::os_backend::Refusal::from)?;
+                .map_err(cua_driver_core::os::Refusal::from)?;
         }
         Ok(())
     }));
@@ -108,12 +105,12 @@ pub(crate) fn register_all_with_overlay_reason(
 mod security_prompt_target_tests {
     use super::*;
     use crate::security_prompt::fixture::{PromptShown, PROMPT_PID};
-    use cua_driver_core::os_backend::Operation;
     use cua_driver_core::security_prompt::{PromptInput, SECURITY_PROMPT_PROTECTED};
+    use cua_driver_core::wire::Operation;
 
     fn tools() -> Vec<(
         &'static str,
-        Box<cua_driver_core::os_backend::TestOperation<Native>>,
+        Box<cua_driver_core::wire::TestOperation<Native>>,
         serde_json::Value,
     )> {
         let state = Arc::new(State::new(false, false, None));
@@ -212,7 +209,7 @@ mod security_prompt_target_tests {
 mod cursor_overlay_facility_tests {
     use super::*;
     use cua_driver_core::agent_cursor::OverlayUnavailableReason;
-    use cua_driver_core::os_backend::Operation;
+    use cua_driver_core::wire::Operation;
     use serde_json::json;
 
     #[tokio::test]

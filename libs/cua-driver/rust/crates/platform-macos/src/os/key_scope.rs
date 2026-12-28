@@ -17,7 +17,7 @@ use crate::{
 use cua_driver_core::{
     background_input::{refusal_codes, BackgroundAction, BackgroundRefusal},
     desktop_state::{desktop, spawn_blocking},
-    os_backend::Refusal,
+    os::Refusal,
 };
 
 /// The app did not confirm the window as its key window: no key was sent,

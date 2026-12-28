@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     cursor,
     element::{
@@ -12,6 +11,7 @@ use super::{
     refuse::{element_refusal, worked},
     sent::{background_key, held, in_front, on_focused, terminal, Keystrokes},
     wm_chord::{close_window, closes_window, split_key_combo},
+    Native,
 };
 use crate::{
     atspi::TokenElement,
@@ -26,12 +26,12 @@ use crate::{
         is_inject_mode, is_wayland, keyboard_route, seat_input,
     },
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::ActionTransport,
     command::Call,
     desktop_state::{spawn_blocking, Window},
-    os_backend::{Aimed, Attempt, DeliveryOutcome, Input, Key, Keys, Perform, Refusal},
+    os::{Aimed, Attempt, DeliveryOutcome, Input, Key, Refusal},
 };
 
 /// True when `key` names the Enter key in the shared X keysym vocabulary
@@ -171,11 +171,25 @@ pub(crate) struct Aim {
     closes_window: bool,
 }
 
-#[async_trait]
-impl Perform<Key> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Key, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_key(&self, input: Input<Self, Key>) -> Sent {
+        if input.desktop {
+            return self.key_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::key_aim, Self::key_show).await?;
+        if act.input.point.is_some() && !self.key_focus_at(&mut act).await? {
+            act.focus(self).await?;
+        }
+        if let Attempt::Done(sent) = self.control_key(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::key_front, Self::bg_key, Self::fg_key)
+            .await
+    }
+
+    async fn key_screen(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
         let Key { key, modifiers, .. } = input.action;
         reach::admit_desktop_keys().await?;
         cursor::reveal_keyboard(&self.state, &input.call, 0, 0, None, None, false).await;
@@ -190,7 +204,7 @@ impl Perform<Key> for Native {
         Ok(on_focused())
     }
 
-    async fn aim(&self, input: &Input<Self, Key>) -> Result<Aim, Refusal> {
+    async fn key_aim(&self, input: &Input<Self, Key>) -> Result<Aim, Refusal> {
         let delivery = input.call.delivery;
         let (combo, key) = split_key_combo(&input.action.key);
         let mut modifiers = input.action.modifiers.clone();
@@ -237,7 +251,7 @@ impl Perform<Key> for Native {
         })
     }
 
-    async fn show(&self, act: &Aimed<Self, Key>) {
+    async fn key_show(&self, act: &Act) {
         let (point, keyboard) = (act.input.point, &act.aim.keyboard);
         if act.aim.closes_window {
             return;
@@ -245,7 +259,7 @@ impl Perform<Key> for Native {
         keyboard.reveal(self, &act.input.call, point, false).await;
     }
 
-    async fn focus_at(&self, act: &mut Aimed<Self, Key>) -> Result<bool, Refusal> {
+    async fn key_focus_at(&self, act: &mut Act) -> Result<bool, Refusal> {
         if act.aim.closes_window {
             return Ok(true);
         }
@@ -253,7 +267,7 @@ impl Perform<Key> for Native {
         act.aim.keyboard.focus_at(self, call, point).await
     }
 
-    fn front(&self, act: &Aimed<Self, Key>) -> Option<Front> {
+    fn key_front(&self, act: &Act) -> Option<Front> {
         let budget = foreground_budget(1);
         act.aim.keyboard.front(session_policy().key, budget)
     }
@@ -274,9 +288,8 @@ fn press_focused(
     }
 }
 
-#[async_trait]
-impl Keys for Native {
-    async fn control_key(&self, act: &mut Aimed<Self, Key>) -> Result<Attempt, Refusal> {
+impl Native {
+    async fn control_key(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let aim = &act.aim;
         if aim.closes_window {
             return Ok(Attempt::Fallback);
@@ -303,7 +316,7 @@ impl Keys for Native {
         Ok(Attempt::Fallback)
     }
 
-    async fn bg_key(&self, act: Aimed<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_key(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let (call, aim) = (&act.input.call, act.aim);
         let (window, seat) = (aim.keyboard.window, aim.keyboard.seat);
         let Window { pid, id: xid } = window;
@@ -340,11 +353,7 @@ impl Keys for Native {
     /// Synthetic XSendEvent keys are dropped by GTK/Qt/Chromium/Firefox, so
     /// X11 uses XTest. The toolkit keeps the widget focus an earlier click or
     /// GrabFocus set.
-    fn fg_key(
-        &self,
-        front: &ForegroundGuard,
-        act: &Aimed<Self, Key>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_key(&self, front: &ForegroundGuard, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let aim = &act.aim;
         let sent = front.run(|req| {
             if !is_wayland() {

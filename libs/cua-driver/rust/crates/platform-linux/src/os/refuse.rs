@@ -17,7 +17,7 @@ use crate::{
 use anyhow::{Error, Result};
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery, EscalationKind},
-    os_backend::{notes, DeliveryOutcome, Effect, PixelPoint, Refusal, RefusalCode},
+    os::{notes, DeliveryOutcome, Effect, PixelPoint, Refusal, RefusalCode},
 };
 use std::time::Duration;
 

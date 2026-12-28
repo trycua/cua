@@ -157,7 +157,32 @@ fn tools_list_schema_shape() {
         browser_state["annotations"]["readOnlyHint"], true,
         "get_browser_state must remain side-effect free"
     );
-    let fields = ["pid", "window_id", "refresh_target_id", "session"];
+    let fields = [
+        "pid",
+        "window_id",
+        "refresh_target_id",
+        "session",
+        "tab_id",
+        "include_snapshot",
+        "query",
+        "include_screenshot",
+        "region",
+    ];
+    for opt_in in ["include_snapshot", "include_screenshot"] {
+        assert_eq!(properties("get_browser_state")[opt_in]["default"], false);
+    }
+    for tool in ["get_window_state", "get_desktop_state", "get_browser_state"] {
+        let region = &properties(tool)["region"];
+        assert_eq!(region["additionalProperties"], false);
+        assert_eq!(
+            region["required"],
+            serde_json::json!(["x", "y", "width", "height"])
+        );
+    }
+    assert_eq!(
+        properties("click")["hold"]["enum"],
+        serde_json::json!(["down", "up"])
+    );
     assert_eq!(
         browser_state["inputSchema"]["properties"]
             .as_object()
@@ -242,6 +267,11 @@ fn tools_list_schema_shape() {
         "unexpected delivery_mode schema set"
     );
     for action in ["click", "hover", "type_text", "press_key", "scroll", "drag"] {
+        assert_eq!(
+            properties(action)["capture_id"]["type"],
+            "string",
+            "{action}"
+        );
         let scope = &properties(action)["scope"];
         assert!(
             enum_contains(scope, "window") && enum_contains(scope, "desktop"),

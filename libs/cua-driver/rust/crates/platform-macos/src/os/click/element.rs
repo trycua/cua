@@ -24,11 +24,10 @@ use crate::{
     input::mouse::{click_desktop, click_pid, Aim, PidClick},
     key_focus_guard::{stacked, KEY_FOCUS},
     os::{
+        event_transport,
         foreground::Guard,
         gate::{self, Asked},
-        menu,
-        native::event_transport,
-        px_frame,
+        menu, px_frame,
         refuse::input_failed,
         text,
     },
@@ -42,7 +41,7 @@ use cua_driver_core::{
     desktop_state::{desktop, Dispatch},
     element_token::STALE_TOKEN_ERROR,
     interactive_input::PointerButton,
-    os_backend::{notes, DeliveryOutcome, Refusal, RefusalCode},
+    os::{notes, DeliveryOutcome, Refusal, RefusalCode},
     security_prompt::PromptInput,
 };
 use cursor_overlay::{CursorRegistry, OverlayCommand, OVERLAY};
@@ -536,7 +535,7 @@ impl ElementClick {
 
     /// A pixel route needs fresh capture geometry and stricter admission.
     /// Never run either on the advertised AXPress path.
-    fn pixel_target(&self, center: (f64, f64)) -> Option<Aim> {
+    pub(super) fn pixel_target(&self, center: (f64, f64)) -> Option<Aim> {
         let frame = px_frame::resolve_window_px_frame(self.wid).ok()?;
         if !self.mode.is_foreground() {
             let action = BackgroundAction::WindowPointer;

@@ -26,7 +26,7 @@ use anyhow::{Context, Result};
 use cua_driver_core::desktop_state::foreground::{identity, operation_deadline};
 use cua_driver_core::desktop_state::Window;
 use cua_driver_core::image_utils::CapturedImage;
-use cua_driver_core::os_backend::Monitor;
+use cua_driver_core::os::Monitor;
 use std::time::{Duration, Instant};
 
 /// `(x, y, width, height)` in layout coordinates.

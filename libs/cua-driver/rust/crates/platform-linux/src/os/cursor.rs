@@ -4,7 +4,7 @@
 //! The drawn cursor of a session, moved to where its input goes.
 
 use super::element::{element_screen_center, window_center, window_local_to_screen};
-use crate::{atspi::TokenElement, registry::ToolState};
+use crate::{atspi::TokenElement, registry::State};
 use cua_driver_contract::Platform;
 use cua_driver_core::{
     command::Call,
@@ -12,7 +12,7 @@ use cua_driver_core::{
 };
 use cursor_overlay::{tools::SessionCursors, CursorRegistry, OverlayCommand, OVERLAY};
 
-pub(crate) fn sessions(state: &ToolState) -> SessionCursors {
+pub(crate) fn sessions(state: &State) -> SessionCursors {
     use cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost;
     SessionCursors {
         disabled: (!state.cursor_overlay_enabled).then_some(NotEnabledByHost),
@@ -27,7 +27,7 @@ pub(crate) fn key(call: &Call) -> String {
 
 /// Show the session's cursor going to the point of a pointer action, and its
 /// click. The action itself never waits for the overlay.
-pub(crate) fn reveal(state: &ToolState, cursor_id: &str, sx: f64, sy: f64, click_pulse: bool) {
+pub(crate) fn reveal(state: &State, cursor_id: &str, sx: f64, sy: f64, click_pulse: bool) {
     state.cursor_registry.show(cursor_id);
     state.cursor_registry.aim(cursor_id, sx, sy);
     if click_pulse {
@@ -73,7 +73,7 @@ pub(crate) fn keyboard_target(
 /// embedder publishes it as presence, so a viewer sees the agent's cursor go
 /// to the field it is about to type into.
 pub(crate) async fn reveal_keyboard(
-    state: &ToolState,
+    state: &State,
     call: &Call,
     pid: u32,
     xid: u64,

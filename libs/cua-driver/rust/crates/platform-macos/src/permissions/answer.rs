@@ -3,7 +3,7 @@
 
 //! What `check_permissions` says of the grants macOS reports.
 
-use cua_driver_core::os_backend::PermissionReport;
+use cua_driver_core::os::PermissionReport;
 use serde::{Deserialize, Serialize};
 
 const PER_APP: &str = "\nℹ️  Accessibility is scoped to selected apps only \

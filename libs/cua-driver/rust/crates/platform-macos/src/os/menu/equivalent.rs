@@ -11,16 +11,16 @@ use super::{
 use crate::os::{
     gate::admit_background,
     key_scope::{acquire_key_scope, window_keyboard_action, KeyScopeHints},
-    native::Native,
     pixel_focus::focus_by_pixel,
     px_frame::resolve_window_px_frame,
     text::{is_browser_pid, target_in_web_area},
+    Native,
 };
 use cua_driver_core::{
     background_input::BackgroundAction,
     command::Call,
     desktop_state::spawn_blocking,
-    os_backend::{DeliveryOutcome, FocusClick, Refusal},
+    os::{DeliveryOutcome, FocusClick, Refusal},
 };
 
 use crate::apps;

@@ -4,7 +4,7 @@
 use crate::win32::{self, WindowInfo};
 use cua_driver_core::{
     accessibility::Frame,
-    os_backend::{Pid, WindowDetail, WindowId, WindowInventory, WindowRecord, WindowScope},
+    os::{Pid, WindowDetail, WindowId, WindowInventory, WindowRecord, WindowScope},
     window_target::z_index_from_front_to_back,
 };
 use std::collections::HashMap;

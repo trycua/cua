@@ -78,7 +78,7 @@ fn an_element_click_moves_the_cursor_and_skips_empty_bounds() {
         .push(event)));
     OVERLAY.init(Default::default());
     OVERLAY.start(cursor_overlay::Blank::open);
-    let state = crate::registry::ToolState::new_with_overlay(true);
+    let state = crate::registry::State::new_with_overlay(true);
     let session = "probe1";
     let show = |bounds| {
         let token = token(bounds);

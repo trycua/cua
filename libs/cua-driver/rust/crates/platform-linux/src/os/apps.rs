@@ -3,7 +3,7 @@
 
 use super::launch::exec_basename;
 use cua_driver_contract::AppInfo;
-use cua_driver_core::os_backend::{AppList, Applications};
+use cua_driver_core::os::{AppList, Applications};
 
 pub(crate) fn applications() -> AppList {
     let processes = crate::proc_fs::list_processes();

@@ -899,7 +899,7 @@ mod tests {
             (ActionTransport::AgentCursorOverlay, "synthetic_events"),
         ];
         for (transport, route) in cases {
-            let record = crate::os_backend::DeliveryOutcome::untargeted(transport).record;
+            let record = crate::os::DeliveryOutcome::untargeted(transport).record;
             assert_eq!(
                 serde_json::to_value(record.public_result().unwrap()).unwrap(),
                 projection(route),

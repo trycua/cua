@@ -4,9 +4,7 @@
 use crate::{wayland, x11::WindowInfo};
 use cua_driver_core::{
     accessibility::Frame,
-    os_backend::{
-        Pid, Refusal, WindowDetail, WindowId, WindowInventory, WindowRecord, WindowScope,
-    },
+    os::{Pid, Refusal, WindowDetail, WindowId, WindowInventory, WindowRecord, WindowScope},
 };
 
 impl From<&WindowInfo> for WindowRecord {
@@ -49,14 +47,14 @@ pub(crate) fn list(scope: WindowScope<'_>) -> Result<WindowInventory, Refusal> {
 #[cfg(test)]
 mod tests {
     use crate::{test_env, wayland::ENABLE_WAYLAND_ENV};
-    use cua_driver_core::os_backend::Operation;
+    use cua_driver_core::wire::Operation;
     use serde_json::json;
 
     #[tokio::test]
     async fn an_unreachable_display_is_an_error_that_names_it() {
         const SAID: &str = "CUA_TEST_LIST_WINDOWS_SAID";
         if let Ok(said) = std::env::var(SAID) {
-            let tool = crate::registry::ToolState::new().tool(Operation::ListWindows);
+            let tool = crate::registry::State::new().tool(Operation::ListWindows);
             let result = tool.invoke(json!({})).await;
             assert_eq!(result.is_error, Some(true), "{result:?}");
             let result = serde_json::to_value(result).unwrap();

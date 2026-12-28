@@ -471,11 +471,20 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="get_window_state--capture_id"></span>`capture_id` | `string` |  | Read region in this previous screenshot of the same target, without consuming it. |
+| <span id="get_window_state--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
+| <span id="get_window_state--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
+| <span id="get_window_state--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
 | <span id="get_window_state--display_only"></span>`display_only` | `boolean` |  | Default false. With include_accessibility_tree:false, returns pixels for display without registering an action capture or replacing the agent snapshot. The image cannot ground input actions. |
 | <span id="get_window_state--full_output"></span>`full_output` | `boolean` |  | Both trees, all metadata, uncut text and platform walk limits unless overridden. Incompatible with since. Default false. |
 | <span id="get_window_state--include_accessibility_tree"></span>`include_accessibility_tree` | `boolean` |  | Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required. |
 | <span id="get_window_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Override the screenshot long-edge limit in pixels. 0 gives native resolution. Minimum: 0. |
 | <span id="get_window_state--query"></span>`query` | `string` |  | Case-insensitive substring (a\|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count. |
+| <span id="get_window_state--region"></span>`region` | `object` |  | Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space. |
+| <span id="get_window_state--region-height"></span>`region.height` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_window_state--region-width"></span>`region.width` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_window_state--region-x"></span>`region.x` | `number` |  | Minimum: 0. |
+| <span id="get_window_state--region-y"></span>`region.y` | `number` |  | Minimum: 0. |
 | <span id="get_window_state--screenshot_format"></span>`screenshot_format` | `"png" \| "jpeg"` |  | Encoding of the returned screenshot. Default "png". "jpeg" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged. |
 | <span id="get_window_state--screenshot_quality"></span>`screenshot_quality` | `integer` |  | JPEG quality, 1-95, with screenshot_format:"jpeg" only. Default 85. Range: 1 to 95. |
 | <span id="get_window_state--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
@@ -547,9 +556,18 @@ For only the screen size or the pointer position, with no screenshot, pass metad
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="get_desktop_state--capture_id"></span>`capture_id` | `string` |  | Read region in this previous screenshot of the same target, without consuming it. |
+| <span id="get_desktop_state--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
+| <span id="get_desktop_state--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
+| <span id="get_desktop_state--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
 | <span id="get_desktop_state--display_only"></span>`display_only` | `boolean` |  | Default false. Returns pixels for display without registering an action capture or changing the frame of desktop-scope x/y. The image cannot ground input actions. |
 | <span id="get_desktop_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Optional long-edge cap for the returned image, in pixels (aspect ratio preserved). Pass 0 for full-size native capture. When omitted, macOS uses the configured default (1366 unless changed via config), while Linux and Windows return the full-size capture. When the cap downsizes the image, the response reports `screenshot_original_width/height`, and x/y read off it for this session's later scope:"desktop" actions (or passed with its `capture_id`) are mapped back to the full-size frame automatically. Minimum: 0. |
 | <span id="get_desktop_state--metadata_only"></span>`metadata_only` | `"display" \| "pointer"` |  | Read only display dimensions and scale, or OS pointer position. No screenshot is taken. Omit screenshot options. |
+| <span id="get_desktop_state--region"></span>`region` | `object` |  | Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space. |
+| <span id="get_desktop_state--region-height"></span>`region.height` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_desktop_state--region-width"></span>`region.width` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_desktop_state--region-x"></span>`region.x` | `number` |  | Minimum: 0. |
+| <span id="get_desktop_state--region-y"></span>`region.y` | `number` |  | Minimum: 0. |
 | <span id="get_desktop_state--screenshot_format"></span>`screenshot_format` | `"png" \| "jpeg"` |  | Encoding of the returned screenshot. Default "png". "jpeg" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged. |
 | <span id="get_desktop_state--screenshot_out_file"></span>`screenshot_out_file` | `string` |  | Write the screenshot (PNG, or JPEG with screenshot_format:"jpeg") here instead of base64. |
 | <span id="get_desktop_state--screenshot_quality"></span>`screenshot_quality` | `integer` |  | JPEG quality, 1-95, with screenshot_format:"jpeg" only. Default 85. Range: 1 to 95. |

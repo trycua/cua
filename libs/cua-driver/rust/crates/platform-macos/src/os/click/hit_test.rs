@@ -22,7 +22,7 @@ use crate::{
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
     desktop_state::spawn_blocking,
-    os_backend::{DeliveryOutcome, Refusal},
+    os::{DeliveryOutcome, Refusal},
 };
 use std::time::Instant;
 

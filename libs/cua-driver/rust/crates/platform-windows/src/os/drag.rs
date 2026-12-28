@@ -1,54 +1,69 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! `drag`: hold a button from one point to another.
+//! One press, an ordered path in screen pixels and one release.
 
 use super::{
-    backend::Native,
     blocking, in_front, on_desktop,
     target::{bitmap_to_screen, cursor_key, Target},
+    Native,
 };
 use crate::focus::{Front, Fronted, Purpose};
 use crate::input::{
     delivery::{self, Event},
     inject, mouse,
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
     desktop_state::spawn_blocking,
     drag_path::DragPath,
-    os_backend::{Aimed, DeliveryOutcome, Drag, Drags, Input, Perform, Refusal},
+    os::{Aimed, DeliveryOutcome, Drag, Input, Refusal},
 };
 use std::future::Future;
 
 pub(crate) struct Aim {
     target: Target,
     /// Ordered waypoints on the screen (always at least 2).
-    waypoints: Vec<(i32, i32)>,
+    path: DragPath,
     /// Whether the window reads a posted stroke.
     posted: bool,
 }
 
-#[async_trait]
-impl Perform<Drag> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Drag, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
-        let waypoints: Vec<(i32, i32)> = input
-            .waypoints(1.0)
-            .into_iter()
-            .map(|(x, y)| (x as i32, y as i32))
-            .collect();
-        let from = waypoints[0];
-        let hwnd = mouse::window_root_at_point(from.0, from.1)?;
-        let path = DragPath::through(
-            waypoints
-                .iter()
-                .map(|&(x, y)| (f64::from(x), f64::from(y)))
-                .collect(),
-            input.action.steps,
-        );
+fn pixels((x, y): (f64, f64)) -> (i32, i32) {
+    (x as i32, y as i32)
+}
+
+fn screen_path(path: &DragPath, scale: f64, project: impl Fn(i32, i32) -> (i32, i32)) -> DragPath {
+    path.map_points(|(x, y)| {
+        let (px, py) = pixels((x * scale, y * scale));
+        let (sx, sy) = project(px, py);
+        (sx.into(), sy.into())
+    })
+}
+
+impl Native {
+    pub(super) async fn send_drag(&self, input: Input<Self, Drag>) -> Sent {
+        if input.desktop {
+            return self.drag_screen(input).await;
+        }
+        let act = Aimed::prepare(self, input, Self::drag_aim, Self::drag_show).await?;
+        act.deliver_with(
+            self,
+            Self::drag_front,
+            Self::bg_drag,
+            Self::fg_drag,
+            |os, act| os.trail(&act.input, &act.aim.path),
+        )
+        .await
+    }
+
+    async fn drag_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
+        let path = screen_path(&input.action.path, 1., |x, y| (x, y));
+        let (x, y) = pixels(path.start());
+        let hwnd = mouse::window_root_at_point(x, y)?;
         let follow = self.trail(&input, &path);
         let drag = input.action;
         let stroke = blocking(move || mouse::drag_desktop(hwnd, &path, &drag));
@@ -56,7 +71,7 @@ impl Perform<Drag> for Native {
         Ok(on_desktop())
     }
 
-    async fn aim(&self, input: &Input<Self, Drag>) -> Result<Aim, Refusal> {
+    async fn drag_aim(&self, input: &Input<Self, Drag>) -> Result<Aim, Refusal> {
         let background = input.call.delivery.is_background();
         if background && !input.action.modifiers.is_empty() {
             return Err(Refusal::background(
@@ -66,14 +81,11 @@ impl Perform<Drag> for Native {
         let ratio = self.screenshot_scale(input, input.window_id)?;
         let target = Target::of(input).await?;
         let hwnd = target.hwnd;
-        let waypoints: Vec<(i32, i32)> = input
-            .waypoints(ratio)
-            .into_iter()
-            .map(|(x, y)| bitmap_to_screen(hwnd, x as i32, y as i32))
-            .collect();
         let mut aim = Aim {
             target,
-            waypoints,
+            path: screen_path(&input.action.path, ratio, |x, y| {
+                bitmap_to_screen(hwnd, x, y)
+            }),
             posted: true,
         };
         if !background {
@@ -93,7 +105,7 @@ impl Perform<Drag> for Native {
         // A caption/border drag is handled by the OS's interactive move/resize
         // modal loop, which only real pointer input can drive: the posted
         // WM_MOUSEMOVE stream would be discarded.
-        let (x, y) = aim.waypoints[0];
+        let (x, y) = pixels(aim.path.start());
         let hit = spawn_blocking(move || mouse::non_client_move_resize_hit(hwnd, x, y));
         if let Some(region) = hit.await.ok().flatten() {
             return Err(Refusal::background(format!(
@@ -104,47 +116,27 @@ impl Perform<Drag> for Native {
         Ok(aim)
     }
 
-    async fn show(&self, act: &Aimed<Self, Drag>) {
+    async fn drag_show(&self, act: &Act) {
         self.pin(&act.input.call, act.aim.target.hwnd);
         if act.input.call.delivery.is_background() {
-            self.glide(&act.input.call, act.aim.waypoints[0]);
+            self.glide(&act.input.call, pixels(act.aim.path.start()));
         }
     }
 
-    fn front(&self, act: &Aimed<Self, Drag>) -> Option<Front> {
+    fn drag_front(&self, act: &Act) -> Option<Front> {
         act.aim.target.front(Purpose::Pointer)
     }
 }
 
-#[async_trait]
-impl Drags for Native {
-    fn drag_waypoints(&self, act: &Aimed<Self, Drag>) -> Vec<(f64, f64)> {
-        act.aim
-            .waypoints
-            .iter()
-            .map(|&(x, y)| (x.into(), y.into()))
-            .collect()
-    }
-
-    fn follow(
-        &self,
-        act: &Aimed<Self, Drag>,
-        path: DragPath,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        self.trail(&act.input, &path)
-    }
-
-    async fn bg_drag(
-        &self,
-        act: Aimed<Self, Drag>,
-        path: &DragPath,
-    ) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    async fn bg_drag(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
         aim.target.refuse_blocked()?;
-        self.pulse(&input.call, aim.waypoints[0]);
-        let follow = self.trail(&input, path);
+        self.pulse(&input.call, pixels(aim.path.start()));
+        let follow = self.trail(&input, &aim.path);
         let (hwnd, posted) = (aim.target.hwnd, aim.posted);
-        let (drag, path) = (input.action, path.clone());
+        let (drag, path) = (input.action, aim.path);
+        let (x, y) = path.start();
         let stroke = blocking(move || {
             if posted {
                 return mouse::post_drag(hwnd, &path, &drag);
@@ -160,21 +152,15 @@ impl Drags for Native {
             sent.map_err(delivery::undelivered)?;
         }
         let route = ActionTransport::WindowsTargetedInjection;
-        let (x, y) = aim.waypoints[0];
-        Ok(DeliveryOutcome::sent(route, ActualDelivery::Unknown).at(x.into(), y.into()))
+        Ok(DeliveryOutcome::sent(route, ActualDelivery::Unknown).at(x, y))
     }
 
     /// Required for WPF Slider thumbs and any framework that polls GetKeyState
     /// during its drag handler: posted messages don't update it.
-    fn fg_drag(
-        &self,
-        front: &Fronted,
-        act: &Aimed<Self, Drag>,
-        path: &DragPath,
-    ) -> Result<DeliveryOutcome, Refusal> {
-        mouse::drag(front, path, &act.input.action)?;
-        let (x, y) = act.aim.waypoints[0];
-        Ok(in_front().at(x.into(), y.into()))
+    fn fg_drag(&self, front: &Fronted, act: &Act) -> Result<DeliveryOutcome, Refusal> {
+        mouse::drag(front, &act.aim.path, &act.input.action)?;
+        let (x, y) = act.aim.path.start();
+        Ok(in_front().at(x, y))
     }
 }
 
@@ -194,9 +180,18 @@ impl Native {
 }
 
 #[cfg(test)]
-mod drag_modifier_tests {
-    use cua_driver_core::os_backend::Operation;
+mod tests {
+    use cua_driver_core::wire::Operation;
     use serde_json::json;
+
+    #[test]
+    fn projection_keeps_the_entire_stroke_and_step_budget() {
+        let path = super::DragPath::through(vec![(1., 2.), (5.5, 11.), (8., 2.)], 9);
+        let screen = super::screen_path(&path, 2., |x, y| (x - 90, y + 10));
+        assert_eq!(screen.waypoints(), &[(-88., 14.), (-79., 32.), (-74., 14.)]);
+        assert_eq!(screen.step_count(), 9);
+        assert!(screen.points().any(|p| p == (-79., 32.)));
+    }
 
     // A background drag posts mouse messages or injects pen input, neither of
     // which carries live modifier-key state. The refusal comes before any window

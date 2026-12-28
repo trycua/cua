@@ -12,7 +12,7 @@
 //! point belongs to the requested target (or an owned popup, an active menu, or
 //! the desktop shell's companion `WorkerW` host) and refuses otherwise.
 
-use cua_driver_core::os_backend::{Refusal, RefusalCode};
+use cua_driver_core::os::{Refusal, RefusalCode};
 
 /// Class name of standard Win32 pop-up and drop-down menu windows.
 ///
@@ -229,7 +229,7 @@ pub(crate) fn occluded_click_refusal(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::os_backend::Effect;
+    use cua_driver_core::os::Effect;
     use std::cell::Cell;
 
     const EXPLORER_PID: u32 = 1000;

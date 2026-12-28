@@ -5,7 +5,7 @@
 
 use std::{future::Future, path::Path, time::Duration};
 
-use cua_driver_core::os_backend::{PermissionReport, PermissionRequest};
+use cua_driver_core::os::{PermissionReport, PermissionRequest};
 
 use super::answer::{
     self, DirectCapture, DirectCaptureVerification, EvidenceFault, MacPermissions, TccIdentity,
@@ -16,7 +16,7 @@ use super::status::{
     screen_recording_granted,
 };
 use crate::{
-    health_report::application_bundle_identifier_for_pid, os::native::State,
+    health_report::application_bundle_identifier_for_pid, os::State,
     permission_observation::DirectCaptureEvidenceStore,
 };
 

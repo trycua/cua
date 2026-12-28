@@ -4,13 +4,11 @@
 //! Fail-closed resolution for actions addressed only by process id.
 
 use std::collections::HashSet;
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::element_token::TokenOwner;
-use crate::os_backend::{Refusal, RefusalCode};
+use crate::os::{Refusal, RefusalCode};
 use crate::protocol::ToolResult;
 
 /// Caller-recoverable metadata for an eligible top-level window.
@@ -53,33 +51,6 @@ pub fn resolve_pid_window_target(
     }
 }
 
-pub type WindowTargetCandidates =
-    Arc<dyn Fn(i64) -> Vec<WindowTargetCandidate> + Send + Sync + 'static>;
-
-/// `(pid, x, y)` in the desktop action frame -> the pid's topmost on-screen
-/// window covering that point. Lets a desktop-grounded pixel action name a
-/// multi-window app by pid alone. Pixels from a capped `get_desktop_state`
-/// image were already mapped back by `desktop_capture_scale` at dispatch.
-pub type DesktopPointWindowResolver =
-    Arc<dyn Fn(i64, f64, f64) -> Option<u64> + Send + Sync + 'static>;
-
-/// `pid` -> the window a pid-only action without a point should mean: the
-/// pid's currently active (focused) window, else its topmost on-screen one.
-/// Keyboard actions (`type_text`, `press_key`) name no point, and a
-/// multi-window app (GIMP + docks) otherwise refused every one of them.
-pub type PidFallbackWindowResolver = Arc<dyn Fn(i64) -> Option<u64> + Send + Sync + 'static>;
-
-/// `(pid, snapshot handle)` -> the window that snapshot was taken of.
-pub type SnapshotWindowResolver = Arc<dyn Fn(i64, &str) -> Option<u64> + Send + Sync + 'static>;
-
-/// Call arguments -> who their `element_token` belonged to, and that process's
-/// current snapshots (see `Observations::token_owner`), so a stale refusal can
-/// name what is current instead of only saying the token is stale.
-pub type TokenPidResolver = Arc<dyn Fn(&Value) -> TokenOwner + Send + Sync + 'static>;
-/// What the platform knows about why a pid has no window, for the
-/// `window_target_not_found` message. Runs on a blocking thread.
-pub type PidNotFoundNote = Arc<dyn Fn(i64) -> Option<String> + Send + Sync + 'static>;
-
 /// Desktop-frame `x`/`y` of an action, when the call carries them.
 fn desktop_frame_point(args: &Value) -> Option<(f64, f64)> {
     let frame_is_desktop = args.get("coordinate_frame").and_then(Value::as_str) == Some("desktop")
@@ -92,10 +63,6 @@ fn desktop_frame_point(args: &Value) -> Option<(f64, f64)> {
         args.get("y").and_then(Value::as_f64)?,
     ))
 }
-
-/// A window's owning pid, `None` when the window is gone. Runs on a blocking
-/// thread.
-pub type WindowOwner = Arc<dyn Fn(u64) -> Option<u32> + Send + Sync + 'static>;
 
 fn owned_window(pid: u64, window: u64, owner: Option<u32>) -> Result<(), Refusal> {
     if owner.map(u64::from) == Some(pid) {
@@ -114,81 +81,49 @@ fn owned_window(pid: u64, window: u64, owner: Option<u32>) -> Result<(), Refusal
     Err(Refusal::new(code, detail).target(u32::try_from(pid).ok(), window))
 }
 
-/// OS-specific ways to disambiguate a PID before decoding an action.
-#[derive(Clone)]
+pub type WindowAtPoint = fn(i64, f64, f64) -> Option<u64>;
+
+/// Synchronous native lookups used by the wire's pid-only disambiguation.
+/// The session owns all token and snapshot lookups.
+#[derive(Clone, Copy)]
 pub struct TargetResolver {
-    candidates: WindowTargetCandidates,
-    point_resolver: Option<DesktopPointWindowResolver>,
-    fallback_resolver: Option<PidFallbackWindowResolver>,
-    snapshot_resolver: Option<SnapshotWindowResolver>,
-    token_pid_resolver: Option<TokenPidResolver>,
-    not_found_note: Option<PidNotFoundNote>,
-    window_owner: Option<WindowOwner>,
+    pub candidates: fn(i64) -> Vec<WindowTargetCandidate>,
+    pub point: Option<WindowAtPoint>,
+    pub fallback: Option<fn(i64, bool) -> Option<u64>>,
+    pub window_owner: Option<fn(u64) -> Option<u32>>,
+    pub not_found_note: Option<fn(i64) -> Option<String>>,
+    pub token_owner: bool,
+    pub snapshot_window: bool,
+    /// The default window when a menu or observation names only a process.
+    pub menu: Option<fn(u32) -> Option<u64>>,
+    pub read: Option<fn(u32) -> crate::os::PidWindow>,
+    /// Optional diagnostic when no window matches the requested process.
+    pub front_app: Option<fn() -> (crate::os::Pid, String)>,
 }
 
 impl TargetResolver {
-    pub fn new(candidates: WindowTargetCandidates) -> Self {
+    pub const fn new(candidates: fn(i64) -> Vec<WindowTargetCandidate>) -> Self {
         Self {
             candidates,
-            point_resolver: None,
-            fallback_resolver: None,
-            snapshot_resolver: None,
-            token_pid_resolver: None,
-            not_found_note: None,
+            point: None,
+            fallback: None,
             window_owner: None,
+            not_found_note: None,
+            token_owner: false,
+            snapshot_window: false,
+            menu: None,
+            read: None,
+            front_app: None,
         }
     }
-
-    /// Add what the platform knows about why a pid has no window to the
-    /// `window_target_not_found` message.
-    pub fn with_not_found_note(mut self, note: PidNotFoundNote) -> Self {
-        self.not_found_note = Some(note);
-        self
-    }
-
-    /// Refuse a window-scoped `window_id` that another pid owns or that is gone.
-    pub fn with_owner_check(mut self, owner: WindowOwner) -> Self {
-        self.window_owner = Some(owner);
-        self
-    }
-
-    /// Take a missing `pid` from the call's `element_token`, so a token-only
-    /// call reaches the tool with the pid its snapshot was taken of. A stale
-    /// or unknown token is refused as `stale_element_token`.
-    pub fn with_token_pid_resolver(mut self, resolver: TokenPidResolver) -> Self {
-        self.token_pid_resolver = Some(resolver);
-        self
-    }
-
-    /// Resolve an otherwise ambiguous pid-only call that carries no point
-    /// (keyboard actions) to the pid's active / topmost window.
-    pub fn with_fallback_resolver(mut self, resolver: PidFallbackWindowResolver) -> Self {
-        self.fallback_resolver = Some(resolver);
-        self
-    }
-
-    /// Resolve an otherwise ambiguous pid by the desktop-frame point the
-    /// action targets (only for calls that carry desktop-frame `x`/`y`).
-    pub fn with_snapshot_resolver(mut self, resolver: SnapshotWindowResolver) -> Self {
-        self.snapshot_resolver = Some(resolver);
-        self
-    }
-
-    pub fn with_point_resolver(mut self, resolver: DesktopPointWindowResolver) -> Self {
-        self.point_resolver = Some(resolver);
-        self
-    }
-}
-
-impl TargetResolver {
-    pub(crate) async fn resolve(
+    pub(crate) async fn resolve<S: crate::observations::SnapshotPayload>(
         &self,
         args: &mut Value,
+        rows: &crate::observations::Observations<S>,
+        keyboard: bool,
     ) -> Result<Option<WindowTargetCandidate>, ToolResult> {
         if let (Some(owner), Some(pid), Some(window_id)) = (
-            self.window_owner
-                .clone()
-                .filter(|_| args["scope"] != "desktop"),
+            self.window_owner.filter(|_| args["scope"] != "desktop"),
             args["pid"].as_u64(),
             args["window_id"].as_u64(),
         ) {
@@ -197,8 +132,8 @@ impl TargetResolver {
                 return Err(refusal.into());
             }
         }
-        if let Some(resolver) = &self.token_pid_resolver {
-            crate::element_token::fill_pid_from_token(args, |args| resolver(args))?;
+        if self.token_owner {
+            crate::element_token::fill_pid_from_token(args, |args| rows.token_owner(args))?;
         }
         // A windowless desktop-scope action needs no pid window. A desktop-
         // scope action that names a pid still resolves that pid's window (the
@@ -220,20 +155,15 @@ impl TargetResolver {
         // snapshot was taken of (a popup menu, a dialog): route there rather
         // than to the pid's default window, which would only refuse with
         // "snapshot belongs to window_id X".
-        if let (Some(resolver), Some(handle)) = (
-            self.snapshot_resolver.clone(),
-            args.get("snapshot_id")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-        ) {
-            if let Some(window_id) = resolver(pid, &handle) {
+        if let (true, Some(handle)) = (self.snapshot_window, args["snapshot_id"].as_str()) {
+            if let Some(window_id) = rows.snapshot_window(pid, handle) {
                 if let Some(object) = args.as_object_mut() {
                     object.insert("window_id".to_owned(), window_id.into());
                 }
                 return Ok(None);
             }
         }
-        let candidates = self.candidates.clone();
+        let candidates = self.candidates;
         let candidates = match tokio::task::spawn_blocking(move || candidates(pid)).await {
             Ok(candidates) => candidates,
             Err(error) => {
@@ -253,7 +183,7 @@ impl TargetResolver {
                     "No eligible top-level windows found for pid {pid}. Call list_windows for a \
                      current pid and window_id, or launch or restore the app."
                 );
-                if let Some(note) = self.not_found_note.clone() {
+                if let Some(note) = self.not_found_note {
                     let note = tokio::task::spawn_blocking(move || note(pid))
                         .await
                         .ok()
@@ -279,48 +209,26 @@ impl TargetResolver {
                 Ok(None)
             }
             PidWindowTargetResolution::Ambiguous(candidates) => {
-                if let (Some(resolver), Some((x, y))) =
-                    (self.point_resolver.clone(), desktop_frame_point(args))
-                {
-                    let hit = tokio::task::spawn_blocking(move || resolver(pid, x, y))
-                        .await
-                        .ok()
-                        .flatten();
-                    if let Some(window_id) = hit {
-                        if let Some(candidate) =
-                            candidates.iter().find(|c| c.window_id == window_id)
-                        {
-                            if let Some(object) = args.as_object_mut() {
-                                object.insert("window_id".to_owned(), window_id.into());
-                            }
-                            return Ok(Some(candidate.clone()));
-                        }
+                // A desktop point that the compositor could not place must
+                // stay ambiguous. Only a local or absent point may fall back.
+                let hit = match (desktop_frame_point(args), self.point, self.fallback) {
+                    (Some((x, y)), Some(resolve), _) => {
+                        tokio::task::spawn_blocking(move || resolve(pid, x, y))
+                            .await
+                            .ok()
+                            .flatten()
                     }
-                }
-                // A desktop-frame point that the point resolver could not place
-                // stays ambiguous: it names a screen location, not a window.
-                // A window-local point (or no point at all) is relative to
-                // whichever window the call resolves to, and a pid-only call
-                // means the pid's focused toplevel — the open dialog when
-                // there is one, exactly as a pid-only key resolves.
-                let carries_desktop_point = desktop_frame_point(args).is_some();
-                if let (Some(resolver), false) =
-                    (self.fallback_resolver.clone(), carries_desktop_point)
-                {
-                    let hit = tokio::task::spawn_blocking(move || resolver(pid))
-                        .await
-                        .ok()
-                        .flatten();
-                    if let Some(window_id) = hit {
-                        if let Some(candidate) =
-                            candidates.iter().find(|c| c.window_id == window_id)
-                        {
-                            if let Some(object) = args.as_object_mut() {
-                                object.insert("window_id".to_owned(), window_id.into());
-                            }
-                            return Ok(Some(candidate.clone()));
-                        }
+                    (None, _, Some(resolve)) => {
+                        tokio::task::spawn_blocking(move || resolve(pid, keyboard))
+                            .await
+                            .ok()
+                            .flatten()
                     }
+                    _ => None,
+                };
+                if let Some(found) = candidates.iter().find(|c| Some(c.window_id) == hit) {
+                    args["window_id"] = found.window_id.into();
+                    return Ok(Some(found.clone()));
                 }
                 Err(ToolResult::error(format!(
                     "pid {pid} owns more than one eligible top-level window: {}. Provide \

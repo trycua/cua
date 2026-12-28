@@ -9,7 +9,7 @@ use crate::{
 };
 use cua_driver_core::{
     action_record::EscalationKind,
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 
 /// A call whose own arguments can't be used.

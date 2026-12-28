@@ -41,6 +41,7 @@ use crate::action_record::ActionExecutionRecord;
 use crate::cursor_sampler::CursorSampler;
 use crate::element_token::ResolvedElement;
 use crate::image_utils::CapturedImage;
+pub use crate::observations::ElementAddress;
 use crate::observations::{Observations, SnapshotPayload};
 use state::StatePlan;
 use turn::{
@@ -55,7 +56,7 @@ pub const CAPTURE_FAILED: &str = "capture_failed";
 pub const TARGET_UNAVAILABLE: &str = "target_unavailable";
 
 /// What a platform shows the recorder about a turn's target. Each session's
-/// [`OsBackend`](crate::os_backend::OsBackend) resolves its own tokens and
+/// [`Os`](crate::os::Os) resolves its own tokens and
 /// captures. The recorder calls it only from a blocking context.
 pub trait EvidenceSource: Send + Sync {
     /// Photograph the window, the pid's main window, or the whole display when
@@ -81,15 +82,15 @@ pub trait EvidenceSource: Send + Sync {
     /// [`Self::screenshot`]. See [`recorded_element`].
     fn element(
         &self,
-        pid: i64,
-        args: &Value,
-        capture_point: bool,
-    ) -> Option<(u64, Option<(f64, f64)>)>;
+        _address: ElementAddress<'_>,
+        _capture_point: bool,
+    ) -> Option<(u64, Option<(f64, f64)>)> {
+        None
+    }
 
     /// Translate native action pixels into the pixels of [`Self::screenshot`].
     fn pixel_point(
         &self,
-        _args: &Value,
         _window_id: Option<u64>,
         _pid: Option<i64>,
         x: f64,
@@ -121,8 +122,7 @@ pub fn app_state_json(
 /// never queries geometry, and a missing point still identifies the window.
 pub fn recorded_element<S: SnapshotPayload>(
     store: &Observations<S>,
-    pid: i32,
-    args: &Value,
+    address: ElementAddress<'_>,
     capture_point: bool,
     point: impl FnOnce(u64, usize, S::Element) -> Option<(f64, f64)>,
 ) -> Option<(u64, Option<(f64, f64)>)> {
@@ -131,7 +131,7 @@ pub fn recorded_element<S: SnapshotPayload>(
         element_index,
         element,
         ..
-    } = store.resolve(pid, args).ok()?
+    } = store.locate_token(address).ok()?
     else {
         return None;
     };
@@ -188,6 +188,7 @@ pub struct RecordingSession {
     inner: Mutex<RecordingInner>,
     /// See [`Self::is_armed`]. Written only while `inner` is held.
     armed: AtomicBool,
+    last_activity: Mutex<tokio::time::Instant>,
     source: OnceLock<Arc<dyn EvidenceSource>>,
 }
 
@@ -390,6 +391,7 @@ impl RecordingSession {
     pub fn new() -> Self {
         Self {
             armed: AtomicBool::new(false),
+            last_activity: Mutex::new(tokio::time::Instant::now()),
             source: OnceLock::new(),
             inner: Mutex::new(RecordingInner {
                 generation: 0,
@@ -476,8 +478,17 @@ impl RecordingSession {
         let mut inner = self.inner.lock().unwrap();
         self.armed.store(true, Ordering::Release);
         let started = inner.start(output_dir, record_video, owner, state_budget, redactions);
+        self.note_activity();
         self.disarm_if_idle(&inner);
         started
+    }
+
+    fn note_activity(&self) {
+        *self.last_activity.lock().unwrap() = tokio::time::Instant::now();
+    }
+
+    pub(crate) fn idle_for(&self) -> std::time::Duration {
+        self.last_activity.lock().unwrap().elapsed()
     }
 
     fn disarm_if_idle(&self, inner: &RecordingInner) {
@@ -627,7 +638,10 @@ impl RecordingSession {
         let capture_visual_state = !options.private;
         let predicted_refusal = options.predicted_refusal;
         let source = options.source.or_else(|| self.source.get().cloned());
-        let element = pid.and_then(|pid| source.as_ref()?.element(pid, &args, click));
+        let element = pid.and_then(|pid| {
+            let address = ElementAddress::decode(i32::try_from(pid).ok()?, &args)?;
+            source.as_ref()?.element(address, click)
+        });
         let window_id = element
             .map(|(window, _)| window)
             .or_else(|| args.opt_u64("window_id"));
@@ -879,8 +893,8 @@ impl RecordingSession {
             Ok(Outcome::Frame(message, record)) => {
                 self.finish_turn_with_outcome(turn, message, Some(record), false)
             }
-            Ok(Outcome::Extra(_, crate::os_backend::ExtraAnswer::ParallelDrag(route))) => {
-                let record = crate::os_backend::DeliveryOutcome::sent(
+            Ok(Outcome::Extra(_, crate::os::ExtraAnswer::ParallelDrag(route))) => {
+                let record = crate::os::DeliveryOutcome::sent(
                     *route,
                     crate::action_record::ActualDelivery::Unknown,
                 )
@@ -940,13 +954,16 @@ impl RecordingSession {
         );
     }
 
-    pub(crate) fn begin_turn_if_armed<B: crate::driver::Backend>(
+    pub(crate) fn begin_turn_if_armed<B: crate::os::Os>(
         &self,
         session: &crate::driver::Session<B>,
         cmd: &crate::driver::Command<B>,
     ) -> Option<PendingTurn> {
-        if !self.is_armed()
-            || cmd.read_only
+        if !self.is_armed() {
+            return None;
+        }
+        self.note_activity();
+        if cmd.read_only
             || matches!(
                 cmd.name.as_str(),
                 "start_recording" | "stop_recording" | "run_steps"
@@ -962,7 +979,8 @@ impl RecordingSession {
         };
         crate::blocking::run_blocking_section(|| {
             let mut options = TurnOptions {
-                source: session.os.evidence_source(),
+                source: (!session.driver.services.operations.is_empty())
+                    .then(|| Arc::new(session.os.clone()) as Arc<dyn EvidenceSource>),
                 private: name == "browser_cdp" || cmd.existing_profile(),
                 ..Default::default()
             };
@@ -971,8 +989,10 @@ impl RecordingSession {
                     .snapshots
                     .captures
                     .predict_for_session(&args, caller.session);
-                if let crate::driver::Body::Native(action) = &cmd.body {
-                    options.native_point = session.os.recording_point(action);
+                if let crate::driver::Body::Native(crate::engine::NativeCommand::Click(input)) =
+                    &cmd.body
+                {
+                    options.native_point = input.recording_point(&session.os);
                 }
             }
             self.begin_turn_with_capture(name, &args, now_ms(), caller, options)

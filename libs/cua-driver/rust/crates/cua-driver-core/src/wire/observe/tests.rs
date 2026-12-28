@@ -4,25 +4,21 @@
 use super::*;
 use crate::{
     accessibility::{Frame, TreeText},
-    os_backend::{IntegrityBar, NativeTree, ProcessTree},
+    os::{IntegrityBar, ProcessTree, TreeRows},
 };
-
-/// A tree of this many rows that can be acted on.
-struct Buttons(usize);
-
-impl NativeTree for Buttons {
-    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_> {
-        Box::new((0..self.0).map(|index| Node {
-            index: Some(index),
-            role: "button",
-            ..Default::default()
-        }))
-    }
-}
 
 fn read(buttons: usize, stop: Option<WalkStop>, source: TreeSource) -> RawTree<()> {
     RawTree {
-        nodes: Box::new(Buttons(buttons)),
+        nodes: TreeRows::fixed(
+            (0..buttons)
+                .map(|index| Node {
+                    index: Some(index),
+                    role: "button",
+                    ..Default::default()
+                })
+                .collect(),
+            None,
+        ),
         snapshot: None,
         text: TreeText::default(),
         walk: WalkOutcome {

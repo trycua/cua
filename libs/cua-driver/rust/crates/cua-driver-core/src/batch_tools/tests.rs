@@ -42,7 +42,7 @@ impl Probe {
             }))
         } else if self.def.name == "hover" {
             // Its producers attach their own record; nothing guesses one.
-            let record = crate::os_backend::DeliveryOutcome::untargeted(
+            let record = crate::os::DeliveryOutcome::untargeted(
                 crate::action_record::ActionTransport::AgentCursorOverlay,
             )
             .record;

@@ -3,13 +3,12 @@
 
 //! What trajectory recording photographs and walks on Linux.
 
-use crate::os::backend::Native;
+use crate::os::Native;
 use cua_driver_core::image_utils::CapturedImage;
 use cua_driver_core::recording::{
-    app_state_json, recorded_element, EvidenceSource, StateCaptureBudget, CAPTURE_FAILED,
-    TARGET_UNAVAILABLE,
+    app_state_json, recorded_element, ElementAddress, EvidenceSource, StateCaptureBudget,
+    CAPTURE_FAILED, TARGET_UNAVAILABLE,
 };
-use serde_json::Value;
 
 impl EvidenceSource for Native {
     fn screenshot(
@@ -106,17 +105,15 @@ impl EvidenceSource for Native {
 
     fn element(
         &self,
-        pid: i64,
-        args: &Value,
+        address: ElementAddress<'_>,
         capture_point: bool,
     ) -> Option<(u64, Option<(f64, f64)>)> {
         recorded_element(
             &self.state.snapshots,
-            i32::try_from(pid).ok()?,
-            args,
+            address,
             capture_point,
             |window_id, _, element| {
-                let point = move || element_window_local_xy(window_id, pid, element);
+                let point = move || element_window_local_xy(window_id, address.pid.into(), element);
                 if tokio::runtime::Handle::try_current().is_ok() {
                     std::thread::spawn(point).join().ok().flatten()
                 } else {
@@ -128,7 +125,6 @@ impl EvidenceSource for Native {
 
     fn pixel_point(
         &self,
-        _args: &Value,
         window_id: Option<u64>,
         pid: Option<i64>,
         x: f64,

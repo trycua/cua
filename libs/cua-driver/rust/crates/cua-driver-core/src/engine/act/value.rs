@@ -4,13 +4,10 @@
 //! `set_value`: write the value through accessibility, and type it over the
 //! old one where the control takes keys alone.
 
-use super::{aimed, front, held, Sent};
+use super::{held, Aimed, Committed, Sent, Written};
 use crate::{
-    action_record::{ActionEffect, ActualDelivery, EvidenceKind},
-    os_backend::{
-        notes, wait_for_effect, Aimed, DeliveryOutcome, Effect, Held, Input, Refusal, RefusalCode,
-        SignalToken, Values, Written,
-    },
+    action_record::{ActionEffect, ActionTransport, ActualDelivery, EvidenceKind},
+    os::{notes, wait_for_effect, DeliveryOutcome, Effect, Os, Refusal, RefusalCode, Signal},
     typed_text::{probe_and_burst, values_agree, ProbeBurstError, DELIVERY_DRAIN_TIMEOUT},
 };
 use cua_driver_contract::ActionCommit;
@@ -21,36 +18,31 @@ const WRITE_SETTLE: Duration = Duration::from_millis(150);
 /// How long one key may take to show in the field.
 const KEY_SETTLE: Duration = Duration::from_millis(500);
 
-pub(crate) async fn set_value<B: Values>(os: &B, input: Input<B, String>) -> Sent {
-    let mut act = aimed(os, input).await?;
-    let sent = match os.control_set_value(&mut act).await? {
-        Written::Done(sent) => sent,
-        Written::Accepted(sent) => {
-            let os = os.clone();
-            let read = move || {
-                let field = Field { os: &os, act: &act };
-                field.shows(&mut os.watch_value(&act), &act.input.action, WRITE_SETTLE);
-                let sent = judged(sent, &act.input.action, field.read());
-                (sent, act)
-            };
-            let read = crate::desktop_state::spawn_blocking(read).await;
-            let (sent, returned) = read.map_err(Refusal::task)?;
-            act = returned;
-            sent
-        }
-        Written::NeedsTyping => {
-            if let Some(front) = front(os, &act) {
-                let send =
-                    move |os: &B, guard: &_| Field { os, act: &act }.retype(&Held::Front(guard));
-                return held(os, front, send).await;
-            }
-            let native = os.clone();
-            let send =
-                move |hold: &_, act: &_| Field { os: &native, act }.retype(&Held::Behind(hold));
-            return os.hold_keys(act, send).await;
-        }
-    };
-    Ok(focus_after_write(os, act, sent).await)
+impl<O: Os, A: Send + 'static> Aimed<O, String, A> {
+    /// Read an accepted accessibility write back on a worker. Only a
+    /// control that accepted nothing may fall back to typing.
+    pub async fn confirm(
+        self,
+        os: &O,
+        written: Written,
+        read: fn(&O, &Self) -> Option<String>,
+        watch: fn(&O, &Self) -> Signal,
+    ) -> Result<(Self, Option<DeliveryOutcome>), Refusal> {
+        let sent = match written {
+            Written::Done(sent) => return Ok((self, Some(sent))),
+            Written::NeedsTyping => return Ok((self, None)),
+            Written::Accepted(sent) => sent,
+        };
+        let os = os.clone();
+        crate::desktop_state::spawn_blocking(move || {
+            let value = &self.input.action;
+            shows(&|| read(&os, &self), watch(&os, &self), value, WRITE_SETTLE);
+            let sent = judged(sent, value, read(&os, &self));
+            (self, Some(sent))
+        })
+        .await
+        .map_err(Refusal::task)
+    }
 }
 
 /// After a direct foreground write on an OS where that leaves the keyboard
@@ -58,20 +50,18 @@ pub(crate) async fn set_value<B: Values>(os: &B, input: Input<B, String>) -> Sen
 /// foreground. Because the write has already succeeded, an unconfirmed focus
 /// preserves the delivery outcome and marks `committed` as `unproven` so a
 /// caller or batch stops before sending a follow-up key elsewhere.
-async fn focus_after_write<B: Values>(
+pub async fn focus_after_write<B: Os>(
     os: &B,
-    act: Aimed<B, String>,
+    front: Option<B::Front>,
     sent: DeliveryOutcome,
+    focus: impl FnOnce(&B, &B::ForegroundGuard) -> Result<(), Refusal> + Send + 'static,
 ) -> DeliveryOutcome {
-    if sent.record.effect == ActionEffect::SuspectedNoop || !os.focus_written(&act) {
-        return sent;
-    }
-    let Some(front) = front(os, &act) else {
+    let Some(front) = front.filter(|_| sent.record.effect != ActionEffect::SuspectedNoop) else {
         return sent;
     };
     let fallback = sent.clone();
     let focused = held(os, front, move |os, guard| {
-        Ok(match os.control_focus(&Held::Front(guard), &act) {
+        Ok(match focus(os, guard) {
             Ok(()) => sent,
             Err(refusal) => focus_unconfirmed(sent, refusal),
         })
@@ -131,40 +121,49 @@ fn interrupted(why: impl std::fmt::Display) -> Refusal {
     Refusal::uncertain(format!("{why}. Read the field before setting it again"))
 }
 
-struct Field<'a, B: Values> {
-    os: &'a B,
-    act: &'a Aimed<B, String>,
+/// Operations on one focused field. Borrowing the native guard prevents
+/// selection and typing from escaping its lifetime.
+pub struct Edit<'a> {
+    pub read: &'a dyn Fn() -> Option<String>,
+    pub watch: &'a dyn Fn() -> Signal,
+    pub select: &'a dyn Fn() -> Result<(), Refusal>,
+    pub ready: &'a dyn Fn() -> bool,
+    pub send: &'a dyn Fn(&str) -> Result<(), Refusal>,
+    pub delete: &'a dyn Fn() -> Result<(), Refusal>,
+    pub commit: &'a dyn Fn() -> Result<Committed, Refusal>,
 }
 
-impl<B: Values> Field<'_, B> {
-    fn read(&self) -> Option<String> {
-        self.os.control_read_value(self.act)
-    }
+fn shows(
+    read: &dyn Fn() -> Option<String>,
+    wait: impl FnMut(Duration),
+    text: &str,
+    cap: Duration,
+) -> bool {
+    let seen = wait_for_effect(
+        wait,
+        |_| Ok::<_, Refusal>(()),
+        |_| read().filter(|v| values_agree(text, v)),
+        cap,
+    );
+    matches!(seen, Ok(Some(_)))
+}
 
-    fn shows(&self, wait: &mut impl SignalToken, text: &str, cap: Duration) -> bool {
-        let shown = |shown: String| values_agree(text, &shown).then_some(());
-        let seen = wait_for_effect(
-            wait,
-            |_| Ok::<_, Refusal>(()),
-            |_| self.read().and_then(shown),
-            cap,
-        );
-        matches!(seen, Ok(Some(())))
-    }
-
-    /// Type the value over the old text, then end the edit.
-    fn retype(&self, held: &Held<'_, B>) -> Sent {
-        let &Self { os, act } = self;
-        let value = act.input.action.as_str();
-        os.control_focus(held, act)?;
-        let before = self.read();
+impl Edit<'_> {
+    pub fn retype(
+        &self,
+        value: &str,
+        transport: ActionTransport,
+        mode: ActualDelivery,
+        without_keys: impl FnOnce() -> Option<Sent>,
+    ) -> Sent {
+        let before = (self.read)();
         if before.as_deref() != Some("") {
-            os.select_value(held, act)?;
+            (self.select)()?;
         }
-        match (before, self.read()) {
+        match (before, (self.read)()) {
             (Some(_), Some(current)) => {
-                if !self.type_over(held, current, value)? {
-                    let other = os.without_keys(act);
+                if !self.type_over(current, value)? {
+                    let other = without_keys();
                     return other.unwrap_or_else(|| {
                         let why = "The typed keys never showed in the field";
                         Err(Refusal::failed(why).reason("keys_not_received"))
@@ -177,38 +176,28 @@ impl<B: Values> Field<'_, B> {
                 ))
             }
             // A field that never says what it holds takes the value unseen.
-            (None, _) if !os.keys_reach(act) => return Err(no_route(LOST_BEFORE)),
-            (None, _) if value.is_empty() => os.delete_selection(held, act)?,
-            (None, _) => os.send_text_chunk(held, act, value)?,
+            (None, _) if !(self.ready)() => return Err(no_route(LOST_BEFORE)),
+            (None, _) if value.is_empty() => (self.delete)()?,
+            (None, _) => (self.send)(value)?,
         }
-        let committed = os.commit_value(held, act)?;
-        let mode = match held {
-            Held::Front(_) => ActualDelivery::Foreground,
-            Held::Behind(_) => ActualDelivery::Background,
-        };
-        let mut sent = DeliveryOutcome::sent(os.typed_by(held), mode)
+        let committed = (self.commit)()?;
+        let mut sent = DeliveryOutcome::sent(transport, mode)
             .counted(value.chars().count() as u32)
             .noted(committed.why.as_deref().map(notes::not_committed));
         sent.record.committed = committed.state;
-        Ok(judged(sent, value, self.read()))
+        Ok(judged(sent, value, (self.read)()))
     }
 
     /// Type over the selected `current` text. `false` when the first key never
     /// showed and the field still reads as it did.
-    fn type_over(
-        &self,
-        held: &Held<'_, B>,
-        mut current: String,
-        value: &str,
-    ) -> Result<bool, Refusal> {
-        let &Self { os, act } = self;
+    fn type_over(&self, mut current: String, value: &str) -> Result<bool, Refusal> {
         if needs_clear_first(&current, value) {
-            if !os.keys_reach(act) {
+            if !(self.ready)() {
                 return Err(no_route(LOST_BEFORE));
             }
-            let mut wait = os.watch_value(act);
-            os.delete_selection(held, act).map_err(interrupted)?;
-            if !self.shows(&mut wait, "", KEY_SETTLE) {
+            let mut wait = (self.watch)();
+            (self.delete)().map_err(interrupted)?;
+            if !shows(self.read, &mut wait, "", KEY_SETTLE) {
                 return Err(interrupted(
                     "Its old text did not clear after Delete, so nothing was typed",
                 ));
@@ -219,10 +208,10 @@ impl<B: Values> Field<'_, B> {
         let wait = RefCell::new(None);
         let typed = probe_and_burst(
             value,
-            || os.keys_reach(act),
+            self.ready,
             |keys| {
-                wait.replace(Some(os.watch_value(act)));
-                os.send_text_chunk(held, act, keys)
+                wait.replace(Some((self.watch)()));
+                (self.send)(keys)
             },
             |shown| {
                 let first = shown.chars().nth(1).is_none();
@@ -233,7 +222,7 @@ impl<B: Values> Field<'_, B> {
                 };
                 let mut wait = wait.borrow_mut();
                 wait.as_mut()
-                    .is_some_and(|wait| self.shows(wait, shown, cap))
+                    .is_some_and(|wait| shows(self.read, wait, shown, cap))
             },
         );
         Err(match typed {
@@ -263,13 +252,13 @@ impl<B: Values> Field<'_, B> {
     }
 
     /// Whether the field still reads `current` when [`KEY_SETTLE`] is over.
-    fn stays(&self, wait: impl SignalToken, current: &str) -> bool {
+    fn stays(&self, wait: Signal, current: &str) -> bool {
         let mut last = None;
         let changed = wait_for_effect(
             wait,
             |_| Ok::<_, Refusal>(()),
             |_| {
-                last = self.read();
+                last = (self.read)();
                 last.as_deref()
                     .is_some_and(|now| now != current)
                     .then_some(())

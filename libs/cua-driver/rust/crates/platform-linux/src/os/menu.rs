@@ -5,9 +5,9 @@
 //! front on X11. A foreground call takes it there first, as every other tool.
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     refuse::{input_refusal, may_have_landed, note_action_still_running},
+    Native,
 };
 use crate::{
     atspi::native::{invoke_menu_path_in, MenuMustOpen, MenuOpening},
@@ -19,11 +19,11 @@ use crate::{
     },
     interaction::{session_policy, ForegroundGuard, Front, RestoreMode},
 };
-use async_trait::async_trait;
+use cua_driver_core::os::{act, Sent};
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EvidenceKind},
     desktop_state::{spawn_blocking, Window},
-    os_backend::{Attempt, DeliveryOutcome, Menu, Menus, Refusal, RefusalCode},
+    os::{Attempt, DeliveryOutcome, Menu, Refusal, RefusalCode},
 };
 use std::time::Duration;
 
@@ -57,8 +57,12 @@ fn accepted(mode: ActualDelivery) -> DeliveryOutcome {
         .evidence(EvidenceKind::NativeApiResult, seen)
 }
 
-#[async_trait]
-impl Menus for Native {
+impl Native {
+    pub(super) async fn send_menu(&self, menu: Menu) -> Sent {
+        let attempt = self.control_menu(&menu).await?;
+        act::menu(self, menu, attempt, Self::menu_front, Self::fg_menu).await
+    }
+
     /// A background call that would have to open a menu is refused: an open
     /// menu grabs the user's keyboard (trycua/cua#7371).
     async fn control_menu(&self, menu: &Menu) -> Result<Attempt, Refusal> {

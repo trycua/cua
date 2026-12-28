@@ -6,7 +6,7 @@
 
 use crate::{
     action_record::{ActionEffect, ActualDelivery, EvidenceKind, RequestedDelivery},
-    os_backend::{DeliveryOutcome, Did, ElementName, Place},
+    os::{DeliveryOutcome, Did, ElementName, Place},
     protocol::{Content, ToolResult},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -52,6 +52,8 @@ fn verb(did: &Did, action: Option<&str>) -> String {
             };
             format!("{press}{}", held(modifiers))
         }
+        Did::Button(crate::os::Hold::Down, name) => format!("held the {name} button down"),
+        Did::Button(crate::os::Hold::Up, name) => format!("released the {name} button"),
         Did::Hover => "moved the pointer".into(),
         Did::Drag {
             to: (x, y),
@@ -160,7 +162,7 @@ mod tests {
     use super::*;
     use crate::{
         action_record::{ActionTransport, EscalationKind},
-        os_backend::{notes, Changes},
+        os::{notes, Changes},
     };
 
     fn said(did: Did, aimed: Place, outcome: DeliveryOutcome) -> String {

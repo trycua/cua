@@ -6,7 +6,7 @@
 use crate::{
     accessibility::Projection,
     element_frame::with_screenshot_frames,
-    os_backend::{NativeFacts, TreeSource, WindowFacts},
+    os::{NativeFacts, TreeSource, WindowFacts},
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;

@@ -20,7 +20,7 @@ use crate::input::Request;
 use crate::routes::{Backend, Outcome};
 use cua_driver_core::desktop_state::foreground::operation_deadline;
 use cua_driver_core::image_utils::CapturedImage;
-use cua_driver_core::os_backend::Monitor;
+use cua_driver_core::os::Monitor;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;

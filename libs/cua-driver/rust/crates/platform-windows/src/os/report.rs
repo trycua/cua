@@ -11,9 +11,7 @@
 
 use super::blocking;
 use crate::input::{self, keyboard};
-use cua_driver_core::os_backend::{
-    ExtraAnswer, Refusal, ReportedWindow, ToolkitEvidence, WindowReport,
-};
+use cua_driver_core::os::{ExtraAnswer, Refusal, ReportedWindow, ToolkitEvidence, WindowReport};
 use windows::{
     core::BOOL,
     Win32::{

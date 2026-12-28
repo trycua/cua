@@ -99,6 +99,31 @@ fn answer(browser: &Mutex<Browser>, method: &str, session: Option<&str>, p: &Val
             MockReply::ok(json!({}))
                 .with_events(vec![event("Page.javascriptDialogClosed", json!({}))])
         }
+        "Runtime.evaluate" if super::is_internal_view_params(p) => {
+            MockReply::ok(json!({"result":{"value":{"bounds":[
+                {"role":"button","name":"Save","rect":[1,2,30,14],"ref":"#save"}
+            ]}}}))
+        }
+        "Page.getLayoutMetrics" => MockReply::ok(
+            json!({"cssVisualViewport":{"clientWidth":80,"clientHeight":50,"pageX":3,"pageY":70}}),
+        ),
+        "Page.captureScreenshot" => {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            let side = |key: &str, full| p["clip"][key].as_f64().unwrap_or(full) as u32 * 2;
+            let (w, h) = (side("width", 80.), side("height", 50.));
+            let png =
+                crate::image_utils::encode_rgba_to_png(&vec![127; (w * h * 4) as usize], w, h)
+                    .unwrap();
+            let reply = MockReply::ok(json!({"data":STANDARD.encode(png)}));
+            if b.url.ends_with("/navigating") {
+                reply.with_events(vec![event(
+                    "Page.frameNavigated",
+                    json!({"frame":{"id":"next"}}),
+                )])
+            } else {
+                reply
+            }
+        }
         "Runtime.evaluate" => match p["expression"].as_str().unwrap() {
             "document.visibilityState === 'visible'" => {
                 let target = session.and_then(|s| s.strip_prefix("s-"));
@@ -127,9 +152,15 @@ fn answer(browser: &Mutex<Browser>, method: &str, session: Option<&str>, p: &Val
         "Accessibility.getFullAXTree" if session == Some("viewer") => {
             MockReply::ok(json!({"nodes":[{"name":{"value":"Page 1"}}]}))
         }
-        "Accessibility.getFullAXTree" => {
+        "Accessibility.getFullAXTree" if b.pdf => {
             MockReply::ok(json!({"nodes":[{"role":{"value":"Iframe"}}]}))
         }
+        "Accessibility.getFullAXTree" => MockReply::ok(json!({"nodes":[
+            {"role":{"value":"Iframe"},"nodeId":"1","childIds":["2","3"]},
+            {"role":{"value":"button"},"name":{"value":"Ignore"},"ignored":true,"nodeId":"2","childIds":["4"]},
+            {"role":{"value":"link"},"name":{"value":"Help"},"nodeId":"3","parentId":"1"},
+            {"role":{"value":"button"},"name":{"value":"Save"},"nodeId":"4","parentId":"2","backendDOMNodeId":42}
+        ]})),
         "Target.setAutoAttach" if p["autoAttach"] == true => {
             let frame = |url: &str| json!({"sessionId":"viewer", "targetInfo":{"type":"iframe", "url":url}});
             let page = event(
@@ -835,9 +866,13 @@ async fn binding_needs_a_session_and_a_whole_window_anchor() {
         json!({"pid":PID, "session":"s"}),
         json!({"window_id":7, "session":"s"}),
         json!({"pid":PID, "window_id":7, "session":"s", "refresh_target_id":""}),
-        json!({"pid":PID, "window_id":7, "session":"s", "include_screenshot":true}),
+        json!({"pid":PID, "window_id":7, "session":"s", "include_screenshot":"maybe"}),
+        json!({"pid":PID, "window_id":7, "session":"s", "region":{"x":1,"y":2,"width":1,"height":1}}),
+        json!({"pid":PID, "window_id":7, "session":"s", "query":"a".repeat(257)}),
+        json!({"pid":PID, "window_id":7, "session":"s", "expression":"document.cookie"}),
     ] {
-        assert_eq!(data(&tool.invoke(args).await)["code"], "invalid_arguments");
+        let reply = data(&tool.invoke(args.clone()).await);
+        assert_eq!(reply["code"], "invalid_arguments", "{args}: {reply}");
     }
     for args in [
         json!({"pid":PID, "window_id":7}),
@@ -2560,4 +2595,151 @@ allow:
         7
     );
     assert_eq!(f.server.accepted_connections(), 0);
+}
+
+#[tokio::test]
+async fn browser_observation_is_opt_in_and_binds_the_exact_tab_and_clip() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    let run = session("observe");
+    f.attach(&run).await;
+    let binding = f.state(&run).await;
+    for field in ["snapshot", "capture_id", "coordinate_space", "tab_id"] {
+        assert!(binding.get(field).is_none());
+    }
+    assert_eq!(f.calls("Accessibility.getFullAXTree"), 0);
+    assert_eq!(f.calls("Page.captureScreenshot"), 0);
+    let tool = Probe::new(Kind::State, f.engine.clone());
+    let mut args = json!({"session":run,"pid":PID,"window_id":7,"include_snapshot":true,"include_screenshot":true,
+        "region":{"x":10,"y":15,"width":20,"height":12}});
+    let result = tool.invoke(args.clone()).await;
+    let state = data(&result);
+    assert_eq!(state["tab_id"], binding["tabs"][1]["tab_id"], "{result:?}");
+    let snapshot = state["snapshot"].as_str().unwrap();
+    assert_eq!(
+        snapshot,
+        r##"[0] Iframe ""
+  [1] button "Save" backendDOMNodeId=42 bounds=[1,2,30,14] ref="#save"
+  [2] link "Help""##
+    );
+    assert!(matches!(
+        result.content.last(),
+        Some(crate::protocol::Content::Image { .. })
+    ));
+    assert!(state["capture_id"].as_str().is_some());
+    assert_eq!(state["coordinate_space"], json!({"width":40,"height":24}));
+    let calls = f.browser.lock().unwrap().calls.clone();
+    let (_, page, params) = calls
+        .iter()
+        .find(|c| c.0 == "Page.captureScreenshot")
+        .unwrap();
+    assert_eq!(page.as_deref(), Some("s-b"));
+    assert_eq!(
+        params["clip"],
+        json!({"x":13.0,"y":85.0,"width":20.0,"height":12.0,"scale":1})
+    );
+    assert_eq!(params["captureBeyondViewport"], false);
+    args["region"]["height"] = json!(36);
+    assert_eq!(
+        data(&tool.invoke(args.clone()).await)["code"],
+        "invalid_arguments"
+    );
+    assert_eq!(f.calls("Page.captureScreenshot"), 1);
+    let mut query = json!({"session":run,"pid":PID,"window_id":7,"tab_id":binding["tabs"][0]["tab_id"],"query":"saVe|Missing"});
+    let filtered = data(&tool.invoke(query.clone()).await);
+    let tree = filtered["snapshot"].as_str().unwrap();
+    assert!(tree.starts_with("[0] button") && !tree.contains("Help"));
+    assert!(filtered["capture_id"].is_null());
+    assert!(f
+        .browser
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|(method, page, params)| method == "Runtime.evaluate"
+            && page.as_deref() == Some("s-a")
+            && params == &super::view_params(Some("saVe|Missing"))));
+    query["tab_id"] = json!("another-window");
+    let wrong = data(&tool.invoke(query).await);
+    assert_eq!(wrong["refusal"]["code"], "browser_tab_not_found");
+}
+
+#[tokio::test]
+async fn manifest_checks_the_live_origin_before_reading_and_rejects_interrupted_images() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    let bounded = Bounded::new(&f);
+    let tab = bounded.read().await;
+    let args = json!({"pid":PID,"window_id":7,"tab_id":tab["tab_id"],"query":"\");document.cookie;//","include_screenshot":true});
+    let read = || bounded.call("get_browser_state", args.clone());
+    let image = read().await;
+    assert_eq!(
+        image["coordinate_space"],
+        json!({"width":160,"height":100}),
+        "{image}"
+    );
+    assert!(f
+        .browser
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|c| c.0 == "Runtime.evaluate")
+        .all(|c| super::is_internal_view_params(&c.2)));
+    f.browser.lock().unwrap().url = "https://other.test/".into();
+    let denied = read().await;
+    assert_eq!(
+        denied["refusal"]["code"], "browser_origin_outside_scope",
+        "{denied}"
+    );
+    for method in [
+        "Runtime.evaluate",
+        "Accessibility.getFullAXTree",
+        "Page.captureScreenshot",
+    ] {
+        assert_eq!(f.calls(method), 1);
+    }
+    f.browser.lock().unwrap().url = "https://a.test/navigating".into();
+    let changed = read().await;
+    assert_eq!(
+        changed["refusal"]["code"], "browser_binding_stale",
+        "{changed}"
+    );
+    assert!(changed["capture_id"].is_null());
+}
+
+#[tokio::test]
+async fn a_tab_image_maps_to_the_viewport_and_never_to_native_input() {
+    use crate::capture_runtime::{CaptureService, CaptureTarget};
+    let f = fixture(CHROME, |_, _| {}).await;
+    let run = session("tab-image");
+    f.attach(&run).await;
+    let captures = CaptureService::new(Default::default()).unwrap();
+    let request = json!({"pid":PID,"window_id":7,"include_screenshot":true,"region":{"x":10,"y":5,"width":40,"height":20}});
+    let command = super::BrowserCommand::decode(
+        "get_browser_state",
+        &request,
+        &run,
+        &run,
+        crate::restrictions::PermissionMode::Standard,
+        Default::default(),
+        true,
+    )
+    .unwrap();
+    let result = data(&f.engine.inner.run(command, &captures).await);
+    let id = result["capture_id"].as_str().unwrap().parse().unwrap();
+    let read = |session: &str| {
+        captures.read_for_perception(id, &captures.current_binding(session).unwrap())
+    };
+    let shot = read(&run).unwrap();
+    assert_eq!(
+        shot.target(),
+        &CaptureTarget::BrowserTab {
+            target_id: result["target_id"].as_str().unwrap().into(),
+            tab_id: result["tab_id"].as_str().unwrap().into()
+        }
+    );
+    assert_eq!(shot.screenshot_to_action().apply(20., 10.), (20., 10.));
+    assert_eq!(shot.screenshot_to_action().apply(0., 0.), (10., 5.));
+    assert!(read("unrelated").is_err());
+    assert_eq!(captures.retire_session_id(&run), 1);
+    assert!(read(&run).is_err());
 }

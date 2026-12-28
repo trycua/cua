@@ -10,7 +10,7 @@ use crate::{
     action_record::RequestedDelivery,
     browser::ProcessFingerprint,
     command::Target,
-    os_backend::{Launch, PermissionRequest},
+    os::{Launch, PermissionRequest},
 };
 use serde::Deserialize;
 use serde_json::Value;

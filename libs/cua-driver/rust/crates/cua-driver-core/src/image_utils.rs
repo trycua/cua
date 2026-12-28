@@ -244,10 +244,9 @@ impl CapturedImage {
         }
     }
 
-    /// Resize a capture to the `frame` its pixels are acted on in, and say how
-    /// much denser it was. A capture that `frame` would distort is refused: a
-    /// point read off it would not be that point on the screen.
-    pub fn fit(self, frame: (u32, u32)) -> Result<(Self, f64)> {
+    /// Refuse a capture that the desktop action frame would distort, even
+    /// when retaining its full resolution for a crop.
+    pub(crate) fn density(&self, frame: (u32, u32)) -> Result<f64> {
         let (to_w, to_h) = frame;
         if to_w == 0 || to_h == 0 {
             bail!("desktop action frame is empty: {to_w}x{to_h}");
@@ -263,6 +262,14 @@ impl CapturedImage {
                  (scale {scale:.4}x{scale_y:.4})"
             );
         }
+        Ok(scale)
+    }
+
+    /// Resize to the desktop action frame and report the original density.
+    pub fn fit(self, frame: (u32, u32)) -> Result<(Self, f64)> {
+        let scale = self.density(frame)?;
+        let (w, h) = self.dimensions()?;
+        let (to_w, to_h) = frame;
         if (w, h) == frame {
             return Ok((self, scale));
         }

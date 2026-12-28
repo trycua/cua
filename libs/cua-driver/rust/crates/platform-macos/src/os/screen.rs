@@ -6,7 +6,7 @@ use core_graphics::display::{
     CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGDisplayRegisterReconfigurationCallback,
     CGMainDisplayID,
 };
-use cua_driver_core::os_backend::{
+use cua_driver_core::os::{
     DesktopDetail, Display, Pointer, PointerSource, RawDesktop, Refusal, RefusalCode,
 };
 use std::sync::{
@@ -55,8 +55,15 @@ pub(crate) fn watch_displays() -> bool {
 }
 
 /// Convert uncapped native pixels from `get_desktop_state` into logical points.
-/// Capped coordinates are scaled back by `desktop_capture_scale` at dispatch.
-pub(crate) fn desktop_screenshot_point(x: f64, y: f64) -> (f64, f64) {
+/// Session frames have already been mapped to points at dispatch.
+pub(crate) fn desktop_screenshot_point(
+    call: &cua_driver_core::command::Call,
+    x: f64,
+    y: f64,
+) -> (f64, f64) {
+    if call.pixels == cua_driver_core::command::Pixels::Native {
+        return (x, y);
+    }
     let scale = main_screen_size().map_or(1.0, |(_, _, scale)| scale);
     desktop_screenshot_point_for_scale(x, y, scale)
 }

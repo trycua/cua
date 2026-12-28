@@ -4,7 +4,8 @@
 use super::*;
 use crate::{
     command::{Call, Pixels, Target},
-    driver::{Backend, Body, Command, Life, Outcome, Refusal, Session, Source},
+    driver::{Body, Command, Life, Outcome, Refusal, Session, Source},
+    os::Os,
     protocol::ToolResult,
     security_prompt::PromptInput,
     session::SessionEndReason,
@@ -21,7 +22,7 @@ pub(crate) enum HostBrowser {
 }
 
 #[async_trait::async_trait]
-impl<B: Backend> Bound for Session<B> {
+impl<B: Os> Bound for Session<B> {
     fn retain_call(&self) -> bool {
         self.retain_call()
     }
@@ -55,7 +56,7 @@ impl<B: Backend> Bound for Session<B> {
         self.dispatch_call(name, args, pixels, view, false).await
     }
 }
-impl<B: Backend> Session<B> {
+impl<B: Os> Session<B> {
     async fn dispatch_call(
         &self,
         name: &str,
@@ -101,8 +102,8 @@ impl<B: Backend> Session<B> {
 }
 /// Project a transport result before dropping the call guard. Shaping a
 /// window view publishes its revision, so it must finish before teardown.
-struct WireRequest<B: Backend>(Command<B>);
-impl<B: Backend> crate::driver::Request<B> for WireRequest<B> {
+struct WireRequest<B: Os>(Command<B>);
+impl<B: Os> crate::driver::Request<B> for WireRequest<B> {
     type Output = ToolResult;
     fn command(self) -> Command<B> {
         self.0
@@ -124,7 +125,7 @@ impl<B: Backend> crate::driver::Request<B> for WireRequest<B> {
         Ok(result)
     }
 }
-impl<B: Backend> Session<B> {
+impl<B: Os> Session<B> {
     pub(crate) fn get_def(&self, name: &str) -> Option<&ToolDef> {
         self.driver.services.get_def(name)
     }
@@ -180,10 +181,6 @@ impl<B: Backend> Session<B> {
                 "cannot target the authorization process",
             ));
         }
-        let candidate = match operation.and_then(|op| self.os.resolver_for(op)) {
-            Some(resolve) => resolve.resolve(&mut args).await?,
-            None => None,
-        };
         let mut call = Call::decode(
             &args,
             Some(self.id()),
@@ -191,16 +188,47 @@ impl<B: Backend> Session<B> {
             PromptInput::for_mode(self.mode),
             pixels,
         );
-        self.snapshots.frames.map(
-            name,
-            &mut args,
-            self.id(),
-            &self.snapshots.captures,
-            &mut call,
-        )?;
+        // A desktop point can disambiguate the target window. Map it before
+        // hit-testing. Window points need the resolved id to select a frame.
+        let map = |args: &mut Value, call: &mut Call| {
+            self.snapshots
+                .frames
+                .map(name, args, self.id(), &self.snapshots.captures, call)
+        };
+        if call.desktop_frame {
+            map(&mut args, &mut call)?;
+        }
+        use crate::wire::Operation::*;
+        let candidate = match (operation, B::TARGETS) {
+            (
+                Some(
+                    op
+                    @ (Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll),
+                ),
+                Some(lookups),
+            ) => {
+                lookups
+                    .resolve(
+                        &mut args,
+                        &self.snapshots.rows,
+                        matches!(op, TypeText | PressKey),
+                    )
+                    .await?
+            }
+            _ => None,
+        };
+        if !call.desktop_frame {
+            map(&mut args, &mut call)?;
+        }
         let decode = || {
             let body = if let Some(op) = operation {
-                Body::Native(self.os.decode(op, args.clone(), call.clone())?)
+                Body::Native(super::decode(
+                    &self.os,
+                    op,
+                    args.clone(),
+                    call.clone(),
+                    &self.snapshots.frames,
+                )?)
             } else if d.host.contains_key(name) {
                 let browser = match name {
                     "browser_prepare"
@@ -331,7 +359,7 @@ pub(crate) fn encode<S: crate::observations::SnapshotPayload>(
         Outcome::Batch(batch) => batch.render(),
         Outcome::Activated(done) => activation(done),
         Outcome::Windows(windows) => window_list(windows),
-        Outcome::Extra(count, answer) => crate::engine::extra::answer(count, answer),
+        Outcome::Extra(count, answer) => crate::wire::extra::answer(count, answer),
         Outcome::Frame(message, record) => ToolResult::text(message).with_action_record(*record),
         Outcome::Display(d) => display(d),
         Outcome::Pointer(p) => pointer(p),
@@ -353,9 +381,7 @@ pub(crate) fn encode<S: crate::observations::SnapshotPayload>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        action_record::RequestedDelivery, lanes, os_backend::Operation, screen_lock::LockScope,
-    };
+    use crate::{action_record::RequestedDelivery, lanes, screen_lock::LockScope, wire::Operation};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 

@@ -9,7 +9,7 @@ use crate::{
         ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
         EvidenceKind, RequestedDelivery,
     },
-    os_backend::{OsBackend, Pid, Refusal, RefusalCode, WindowId, WindowTarget},
+    os::{Os, Pid, Refusal, RefusalCode, WindowId, WindowTarget},
 };
 use cua_driver_contract::SetWindowFrameInput;
 
@@ -90,7 +90,7 @@ pub fn whole_pixels([x, y, width, height]: Rect) -> Result<[i32; 4], Refusal> {
     ])
 }
 
-pub(crate) async fn set_frame<B: OsBackend>(
+pub(crate) async fn set_frame<B: Os>(
     os: &B,
     input: SetWindowFrameInput,
 ) -> Result<(&'static str, ActionExecutionRecord), Refusal> {

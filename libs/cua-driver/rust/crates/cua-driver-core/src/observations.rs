@@ -50,6 +50,15 @@ const VIEWS_PER_WINDOW: usize = 4;
 /// snapshot's window (dialog over dialog over main window).
 const MAX_OWNER_DEPTH: usize = 8;
 
+/// Identity of a retained row. Dispatch and recording resolve the same address.
+#[derive(Clone, Copy, Debug)]
+pub struct ElementAddress<'a> {
+    pub pid: i32,
+    pub token: &'a str,
+    pub window_id: Option<u64>,
+    pub session: Option<&'a str>,
+}
+
 pub trait SnapshotPayload: Send + Sync + 'static {
     type Element;
     fn len(&self) -> usize;
@@ -324,6 +333,14 @@ impl<S> State<S> {
             .filter(|(_, read)| read.session.as_deref() == session)
             .map(|(current, _)| current)
             .collect()
+    }
+
+    // Suggest the caller's own snapshots first, falling back to any live read.
+    fn suggested(&self, pid: i32, session: Option<&str>) -> Vec<Current> {
+        match self.current_of(pid, session) {
+            own if own.is_empty() => self.current(pid).map(|(read, _)| read).collect(),
+            own => own,
+        }
     }
 
     /// The snapshots `session` holds for `pid`, in the shape every stale
@@ -798,11 +815,7 @@ impl<S: SnapshotPayload> Observations<S> {
         else {
             return TokenOwner::default();
         };
-        let session = if self.runtime_scope == "legacy" {
-            args.get("session").and_then(Value::as_str)
-        } else {
-            Some(self.runtime_scope.as_str())
-        };
+        let session = self.session_for(args.get("session").and_then(Value::as_str));
         TokenOwner {
             pid: Some(read.pid),
             current: state.named_current(read.pid, session),
@@ -821,57 +834,42 @@ impl<S: SnapshotPayload> Observations<S> {
             .ok_or_else(|| ToolResult::error("Missing required integer field: pid. Pass pid, or pass an element_token from the current get_window_state (a token names its own pid)."))
     }
 
-    pub fn token_pid_resolver(self: &Arc<Self>) -> crate::window_target::TokenPidResolver {
-        let store = self.clone();
-        Arc::new(move |args| store.token_owner(args))
+    pub(crate) fn snapshot_window(&self, pid: i64, handle: &str) -> Option<u64> {
+        self.window_for_snapshot(i32::try_from(pid).ok()?, parse_snapshot_handle(handle)?)
     }
 
-    pub fn snapshot_window_resolver(
-        self: &Arc<Self>,
-    ) -> crate::window_target::SnapshotWindowResolver {
-        let store = self.clone();
-        Arc::new(move |pid, handle| {
-            let id = parse_snapshot_handle(handle)?;
-            store.window_for_snapshot(i32::try_from(pid).ok()?, id)
-        })
-    }
-
-    pub fn resolve(
-        &self,
-        pid: i32,
-        args: &Value,
-    ) -> Result<ResolvedElement<S::Element>, ToolResult> {
-        Ok(self.locate(pid, args)?)
-    }
-
-    /// The element a call's token names.
-    pub(crate) fn locate(
-        &self,
-        pid: i32,
-        args: &Value,
-    ) -> Result<ResolvedElement<S::Element>, ObservationRefusal> {
-        let token_value = match args.get("element_token") {
-            None | Some(Value::Null) => return Ok(ResolvedElement::None),
-            Some(value) => value,
-        };
-        let window_arg = args["window_id"].as_u64();
-        let session = if self.runtime_scope == "legacy" {
-            args.get("session").and_then(Value::as_str)
+    fn session_for<'a>(&'a self, requested: Option<&'a str>) -> Option<&'a str> {
+        if self.runtime_scope == "legacy" {
+            requested
         } else {
-            Some(self.runtime_scope.as_str())
-        };
+            Some(&self.runtime_scope)
+        }
+    }
+
+    pub(crate) fn invalid_token(
+        &self,
+        pid: i32,
+        session: Option<&str>,
+        value: &Value,
+    ) -> ObservationRefusal {
+        refusal::malformed_token(
+            value,
+            &self.state().suggested(pid, self.session_for(session)),
+        )
+    }
+
+    pub(crate) fn locate_token(
+        &self,
+        address: ElementAddress<'_>,
+    ) -> Result<ResolvedElement<S::Element>, ObservationRefusal> {
+        let ElementAddress {
+            pid,
+            token,
+            window_id: window_arg,
+            session,
+        } = address;
+        let session = self.session_for(session);
         let state = self.state();
-        // The snapshots a refusal suggests: the caller's own, else any.
-        let suggested = || match state.current_of(pid, session) {
-            own if own.is_empty() => state.current(pid).map(|(current, _)| current).collect(),
-            own => own,
-        };
-        // A token that is not a string (the row sent as the number `39`, an
-        // object) is refused, not read as "no token": an untargeted fallback
-        // would then act on whatever holds focus and report success.
-        let Some(token) = token_value.as_str() else {
-            return Err(refusal::malformed_token(token_value, &suggested()));
-        };
         let (id, row) = match parse_token(token) {
             // A full token names its snapshot by id, whichever session read it.
             Some(named) => named,
@@ -883,9 +881,21 @@ impl<S: SnapshotPayload> Observations<S> {
             None => match token.trim().parse::<usize>() {
                 Ok(row) => match row_snapshot(&state, pid, session, window_arg) {
                     Ok(id) => (id, row),
-                    Err(miss) => return Err(refusal::bare_row(pid, row, &suggested(), miss)),
+                    Err(miss) => {
+                        return Err(refusal::bare_row(
+                            pid,
+                            row,
+                            &state.suggested(pid, session),
+                            miss,
+                        ))
+                    }
                 },
-                Err(_) => return Err(refusal::malformed_token(token_value, &suggested())),
+                Err(_) => {
+                    return Err(refusal::malformed_token(
+                        &Value::from(token),
+                        &state.suggested(pid, session),
+                    ))
+                }
             },
         };
         let Some((read, rows)) = state.live(id).filter(|(read, _)| read.pid == pid) else {

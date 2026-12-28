@@ -21,7 +21,7 @@ use cua_driver_core::desktop_state::{desktop, Dispatch, Worker};
 use cua_driver_core::drag_path::DragPath;
 use cua_driver_core::{
     action_record::EscalationKind,
-    os_backend::{Drag, Refusal, RefusalCode},
+    os::{Drag, Refusal, RefusalCode},
 };
 use std::sync::Mutex;
 use std::thread::sleep;
@@ -748,13 +748,18 @@ pub(crate) fn inject_drag(target: u64, path: &DragPath, drag: &Drag) -> Result<(
     let (x, y) = path.at(0.0);
     let behind = Behind::hold(target, (x.round() as i32, y.round() as i32), &drag.button)?;
     if !behind.barrel {
-        return touch_stroke(path, drag.steps);
+        return touch_stroke(path, drag.path.step_count());
     }
     let pen = Pen(device(PT_PEN)?);
     let send = |flags, at| unsafe {
         InjectSyntheticPointerInput(pen.0, &[packet(PT_PEN, true, flags, at)])
     };
-    stroke(send, path, drag.steps.max(8), Duration::from_millis(8))
+    stroke(
+        send,
+        path,
+        drag.path.step_count().max(8),
+        Duration::from_millis(8),
+    )
 }
 
 #[cfg(test)]

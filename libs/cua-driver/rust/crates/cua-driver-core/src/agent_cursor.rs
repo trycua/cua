@@ -250,7 +250,7 @@ pub enum OverlayUnavailableReason {
 }
 
 impl OverlayUnavailableReason {
-    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::os_backend::Refusal {
+    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::os::Refusal {
         use cua_driver_contract::Platform::{Linux, Macos, Windows};
         use OverlayUnavailableReason::*;
         let (facility, system) = match platform {
@@ -288,8 +288,8 @@ impl OverlayUnavailableReason {
             (InitializationFailed,Windows)=>"the Windows overlay thread could not initialize its layered window or render timer",
             (InitializationFailed | UnsupportedCompositor,Macos)=>"the macOS overlay renderer failed to initialize",
         };
-        crate::os_backend::Refusal::new(
-            crate::os_backend::RefusalCode::FacilityUnavailable,
+        crate::os::Refusal::new(
+            crate::os::RefusalCode::FacilityUnavailable,
             format!("{system} agent cursor overlay is unavailable ({facility}): {detail}"),
         )
         .reason(self.as_str())

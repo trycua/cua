@@ -3054,7 +3054,8 @@ const FfiConverterTypeParseVisualRegionsInput = (() => {
 // Enum: VisualCaptureSource
 export enum VisualCaptureSource_Tags {
     Window = "Window",
-    PrimaryDesktop = "PrimaryDesktop"
+    PrimaryDesktop = "PrimaryDesktop",
+    BrowserTab = "BrowserTab"
 }
 /**
  * Exact screen content that produced the immutable capture.
@@ -3123,6 +3124,37 @@ inner: {displayId: string }): PrimaryDesktop_ {
 
     }
 
+    type BrowserTab__interface = {
+        tag: VisualCaptureSource_Tags.BrowserTab;
+        inner:
+Readonly<{targetId: string; tabId: string}>
+    };
+    class BrowserTab_ extends UniffiEnum implements BrowserTab__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "VisualCaptureSource";
+        readonly tag = VisualCaptureSource_Tags.BrowserTab;
+        readonly inner:
+Readonly<{targetId: string; tabId: string}>;
+        constructor(
+inner: {targetId: string; tabId: string }) {
+            super("VisualCaptureSource", "BrowserTab");
+
+            this.inner = Object.freeze(inner);
+        }
+        static new(
+inner: {targetId: string; tabId: string }): BrowserTab_ {
+            return new BrowserTab_(inner);
+        }
+
+        static instanceOf(obj: any): obj is BrowserTab_ {
+            return obj.tag === VisualCaptureSource_Tags.BrowserTab;
+        }
+
+    }
+
     function instanceOf(obj: any): obj is VisualCaptureSource {
         return obj[uniffiTypeNameSymbol] === "VisualCaptureSource";
     }
@@ -3130,7 +3162,8 @@ inner: {displayId: string }): PrimaryDesktop_ {
     return Object.freeze({
         instanceOf,
   Window: Window_,
-  PrimaryDesktop: PrimaryDesktop_
+  PrimaryDesktop: PrimaryDesktop_,
+  BrowserTab: BrowserTab_
     });
 
 })();
@@ -3138,7 +3171,7 @@ inner: {displayId: string }): PrimaryDesktop_ {
  * Exact screen content that produced the immutable capture.
  */
 export type VisualCaptureSource = InstanceType<
-    typeof VisualCaptureSource['Window' | 'PrimaryDesktop']
+    typeof VisualCaptureSource['Window' | 'PrimaryDesktop' | 'BrowserTab']
 >;
 
 // FfiConverter for enum VisualCaptureSource
@@ -3150,6 +3183,7 @@ const FfiConverterTypeVisualCaptureSource = (() => {
             switch (ordinalConverter.read(from)) {
                 case 1: return new VisualCaptureSource.Window({pid: FfiConverterUInt32.read(from), windowId: FfiConverterUInt64.read(from) });
                 case 2: return new VisualCaptureSource.PrimaryDesktop({displayId: FfiConverterString.read(from) });
+                case 3: return new VisualCaptureSource.BrowserTab({targetId: FfiConverterString.read(from), tabId: FfiConverterString.read(from) });
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
@@ -3166,6 +3200,13 @@ const FfiConverterTypeVisualCaptureSource = (() => {
                     ordinalConverter.write(2, into);
                     const inner = value.inner;
                     FfiConverterString.write(inner.displayId, into);
+                    return;
+                }
+                case VisualCaptureSource_Tags.BrowserTab: {
+                    ordinalConverter.write(3, into);
+                    const inner = value.inner;
+                    FfiConverterString.write(inner.targetId, into);
+                    FfiConverterString.write(inner.tabId, into);
                     return;
                 }
                 default:
@@ -3186,6 +3227,13 @@ const FfiConverterTypeVisualCaptureSource = (() => {
                     const inner = value.inner;
                     let size = ordinalConverter.allocationSize(2);
                     size += FfiConverterString.allocationSize(inner.displayId);
+                    return size;
+                }
+                case VisualCaptureSource_Tags.BrowserTab: {
+                    const inner = value.inner;
+                    let size = ordinalConverter.allocationSize(3);
+                    size += FfiConverterString.allocationSize(inner.targetId);
+                    size += FfiConverterString.allocationSize(inner.tabId);
                     return size;
                 }
                 default: throw new UniffiInternalError.UnexpectedEnumCase();

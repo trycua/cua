@@ -3485,6 +3485,64 @@ pub fn send_click_with_modifiers(
     posted.confirmed();
     Ok(())
 }
+pub(crate) fn button_target(
+    target: cua_driver_core::os::WindowTarget,
+    x: i32,
+    y: i32,
+    name: String,
+) -> Result<cua_driver_core::os::Button> {
+    let (conn, _) = connect_x11_for_input(Request::default())?;
+    let hit = resolve_click_event_target(&conn, target.window.0, x, y)?;
+    Ok(cua_driver_core::os::Button::new(
+        target,
+        hit.window.into(),
+        name,
+        (hit.root_x.into(), hit.root_y.into()),
+        (hit.local_x.into(), hit.local_y.into()),
+    ))
+}
+
+pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> Result<()> {
+    let req = Request::default();
+    let (conn, _) = connect_x11_for_input(req)?;
+    let root = button.target.window.0 as u32;
+    let window = button.receiver as u32;
+    if targeted::window_pid(&conn, root) != Some(button.target.pid.0)
+        || window != root && !targeted::is_ancestor(&conn, root, window)
+    {
+        bail!("The pointer target changed owners")
+    }
+    let receiver = EventTarget {
+        window,
+        root_x: button.screen.0 as i16,
+        root_y: button.screen.1 as i16,
+        local_x: button.local.0 as i16,
+        local_y: button.local.1 as i16,
+    };
+    let name = crate::os::element::parse_mouse_button(&button.name);
+    let event = receiver.button(
+        conn.setup().roots[0].root,
+        name,
+        KeyButMask::default(),
+        down,
+    );
+    if down {
+        cua_driver_core::desktop_state::Dispatch::current().admit()?;
+    }
+    // As in send_click_with_modifiers, even the release payload must go
+    // to the client that selected ButtonPress on this exact window.
+    let request = conn.send_event(false, receiver.window, EventMask::BUTTON_PRESS, event)?;
+    match request.check() {
+        // The server might have delivered the event before the connection
+        // closed. Only an X11 error confirms that the request failed.
+        Err(x11rb::errors::ReplyError::ConnectionError(e)) => {
+            Err(cua_driver_core::os::Refusal::uncertain(e.to_string()).into())
+        }
+        Err(e) => Err(e.into()),
+        Ok(()) => Ok(()),
+    }
+}
+
 pub fn send_button_down(req: Request<'_>, xid: u64, x: i32, y: i32, button: u8) -> Result<()> {
     let (conn, _) = connect_x11_for_input(req)?;
     let root = conn.setup().roots[0].root;

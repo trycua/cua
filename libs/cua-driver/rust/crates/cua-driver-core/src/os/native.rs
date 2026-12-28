@@ -4,7 +4,7 @@
 //! What native code reports, as values. No type here can hold a tool result,
 //! a JSON value or the wording of an answer: [`crate::wire`] writes those.
 
-use super::{Pid, WindowId, WindowTarget};
+use super::{Pid, WindowId};
 use crate::{accessibility::Frame, image_utils::CapturedImage};
 use cua_driver_contract::{AgentOverlayCapture, AppInfo, WindowKind};
 use std::time::Duration;
@@ -16,6 +16,8 @@ pub struct OsCapabilities {
     pub prompts_for_permissions: bool,
     /// A background window drag can run beside other input.
     pub independent_drag: bool,
+    #[cfg(test)]
+    pub(crate) batch_probe: bool,
     /// Pixel input goes to whichever window has the focus, so it reaches no
     /// other one in the background.
     pub pixels_need_focus: bool,
@@ -52,14 +54,19 @@ pub struct OsCapabilities {
     pub finds_window: bool,
     /// The driver's own windows are targets like any other.
     pub lists_own_windows: bool,
-    /// An empty window list says which app is in front instead.
-    pub explains_no_window: bool,
     /// Windows are measured in points, which their images have to match.
     pub points: bool,
     /// A window image can be a smaller preview the compositor made.
     pub previews: bool,
     /// Desktop actions take pixels of the capture, not of the screen.
     pub desktop_pixels_of_capture: bool,
+}
+
+/// A zero long edge preserves the native dimensions.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ImageLimits {
+    pub window: u32,
+    pub desktop: u32,
 }
 
 /// What a launch goes by.
@@ -76,9 +83,11 @@ pub enum LaunchBy {
 /// What each OS is like. An adapter starts from its own and adds what depends
 /// on the session.
 impl OsCapabilities {
-    const NONE: Self = Self {
+    pub(crate) const NONE: Self = Self {
         prompts_for_permissions: false,
         independent_drag: false,
+        #[cfg(test)]
+        batch_probe: false,
         pixels_need_focus: false,
         token_names_pid: false,
         windows_without_pid: false,
@@ -97,7 +106,6 @@ impl OsCapabilities {
         hides_scrolled_rows: false,
         finds_window: false,
         lists_own_windows: false,
-        explains_no_window: false,
         points: false,
         previews: false,
         desktop_pixels_of_capture: false,
@@ -133,7 +141,6 @@ impl OsCapabilities {
     pub const WINDOWS: Self = Self {
         capture_timeout: Some(Duration::from_secs(4)),
         hides_scrolled_rows: true,
-        explains_no_window: true,
         desktop_pixels_of_capture: true,
         ..Self::NONE
     };
@@ -146,6 +153,14 @@ impl OsCapabilities {
             Macos => Self::MACOS,
             Windows => Self::WINDOWS,
         }
+    }
+
+    pub(crate) fn independent_input(self, name: &str) -> bool {
+        #[cfg(test)]
+        if self.batch_probe {
+            return true;
+        }
+        name == "drag" && self.independent_drag
     }
 
     /// Whether the OS could have such a process and window.
@@ -317,17 +332,4 @@ pub struct RawCapture {
     /// Its size in capture pixels. The image is smaller when the OS already
     /// scaled it.
     pub native: (u32, u32),
-}
-
-/// Proof that a window existed and belonged to the process a call named when
-/// the OS was last asked. Only [`super::OsBackend::verify_window`] makes one,
-/// so a step that takes one cannot run on a window nobody checked.
-pub trait Verified: Send + Sync + 'static {
-    fn target(&self) -> WindowTarget;
-
-    /// Which run of the process this is, where apps build their tree only
-    /// once it is asked for. Their first walk gets longer.
-    fn process_instance(&self) -> Option<u64> {
-        None
-    }
 }

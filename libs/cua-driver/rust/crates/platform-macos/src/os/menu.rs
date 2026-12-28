@@ -4,10 +4,10 @@
 use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery, EscalationKind, EvidenceKind},
     desktop_state::{desktop, spawn_blocking, DesktopMode, Dispatch},
-    os_backend::{Attempt, DeliveryOutcome, Effect, Menu, Menus, Refusal, RefusalCode},
+    os::{Attempt, DeliveryOutcome, Effect, Menu, Refusal, RefusalCode},
 };
 
-use async_trait::async_trait;
+use cua_driver_core::os::{act, Sent};
 use std::{
     cell::Cell,
     time::{Duration, Instant},
@@ -19,8 +19,8 @@ pub(crate) mod raise;
 use super::{
     foreground::{Front, Guard},
     key_scope,
-    native::Native,
     refuse::windowserver_connection_refusal,
+    Native,
 };
 use crate::ax::bindings::{
     ax_get_window_id, copy_action_names, copy_bool_attr, copy_children, copy_element_attr,
@@ -1153,8 +1153,12 @@ fn open_menu_warning(top: &str) -> String {
     )
 }
 
-#[async_trait]
-impl Menus for Native {
+impl Native {
+    pub(super) async fn send_menu(&self, menu: Menu) -> Sent {
+        let attempt = self.control_menu(&menu).await?;
+        act::menu(self, menu, attempt, Self::menu_front, Self::fg_menu).await
+    }
+
     /// Without activating the app, unless it is in front anyway.
     async fn control_menu(&self, menu: &Menu) -> Result<Attempt, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();

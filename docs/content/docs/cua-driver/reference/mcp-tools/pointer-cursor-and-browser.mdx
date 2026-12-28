@@ -87,6 +87,7 @@ With a window target, x,y are that window's get_window_state screenshot pixels, 
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="hover--capture_id"></span>`capture_id` | `string` |  | Use the exact screenshot's pixels. A successful admission consumes this capture once, including for an entire drag path. |
 | <span id="hover--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
 | <span id="hover--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
 | <span id="hover--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
@@ -190,6 +191,7 @@ Drag between window screenshot points (straight from_x/from_y to to_x/to_y, or a
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="drag--capture_id"></span>`capture_id` | `string` |  | Use the exact screenshot's pixels. A successful admission consumes this capture once, including for an entire drag path. |
 | <span id="drag--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
 | <span id="drag--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
 | <span id="drag--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
@@ -279,6 +281,7 @@ Mapping: `by: "page"` → SB_PAGEDOWN/UP/LEFT/RIGHT × amount; `by: "line"` → 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | <span id="scroll--by"></span>`by` | `"line" \| "page"` |  | Scroll granularity. Default: line. |
+| <span id="scroll--capture_id"></span>`capture_id` | `string` |  | Use the exact screenshot's pixels. A successful admission consumes this capture once, including for an entire drag path. |
 | <span id="scroll--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
 | <span id="scroll--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
 | <span id="scroll--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
@@ -366,9 +369,18 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="get_browser_state--include_screenshot"></span>`include_screenshot` | `boolean` | `false` | Capture the visible page via CDP and return a session capture_id and coordinate_space. |
+| <span id="get_browser_state--include_snapshot"></span>`include_snapshot` | `boolean` | `false` | Read the indexed Chrome accessibility tree, with viewport CSS bounds and DOM references when available. |
 | <span id="get_browser_state--pid"></span>`pid` | `integer` | required | Native browser process id. |
+| <span id="get_browser_state--query"></span>`query` | `string` |  | Filter accessible roles and names by case-insensitive text. Separate alternatives with \|. Implies include_snapshot. |
 | <span id="get_browser_state--refresh_target_id"></span>`refresh_target_id` | `string` |  | Refresh this exact binding and retain ids for tabs still in the same window. |
+| <span id="get_browser_state--region"></span>`region` | `object` |  | Clip the screenshot to a rectangle in viewport CSS pixels. Requires include_screenshot. |
+| <span id="get_browser_state--region-height"></span>`region.height` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_browser_state--region-width"></span>`region.width` | `number` |  | Must be greater than zero. Minimum: 0. |
+| <span id="get_browser_state--region-x"></span>`region.x` | `number` |  | Minimum: 0. |
+| <span id="get_browser_state--region-y"></span>`region.y` | `number` |  | Minimum: 0. |
 | <span id="get_browser_state--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets and tabs belong to the resolved lifecycle session. |
+| <span id="get_browser_state--tab_id"></span>`tab_id` | `string` |  | Inspect this tab of the bound window. Defaults to the active tab. |
 | <span id="get_browser_state--window_id"></span>`window_id` | `integer` | required | Native window id owned by pid. |
 
 **Example arguments**

@@ -50,7 +50,7 @@ impl Frame {
 
 /// A row in native DFS order. An unindexed row is display-only. An indexed
 /// row without proven snapshot membership is discoverable, but has no token.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Node<'a> {
     pub index: Option<usize>,
     pub discovery_only: bool,

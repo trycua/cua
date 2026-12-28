@@ -24,7 +24,7 @@ use crate::{
     window_change_detector::{Snapshot, WindowChangeDetector},
     windows::OnScreenWindows,
 };
-use cua_driver_core::os_backend::{AfterRelease, Foreground, Refusal, RefusalCode};
+use cua_driver_core::os::{AfterRelease, Refusal, RefusalCode};
 use std::{cell::Cell, thread::sleep, time::Duration};
 
 /// What an action takes to the front.
@@ -166,8 +166,8 @@ impl Guard {
     }
 }
 
-impl Foreground for Guard {
-    fn after(&self) -> AfterRelease {
+impl Guard {
+    pub(crate) fn after(&self) -> AfterRelease {
         let before = self.before.take();
         Box::new(|sent| {
             let Some(before) = before else {

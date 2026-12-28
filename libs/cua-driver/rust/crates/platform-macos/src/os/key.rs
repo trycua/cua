@@ -6,6 +6,7 @@
 
 use super::{
     cursor::{position_desktop_keyboard_cursor, position_keyboard_cursor_with_bounds},
+    event_transport,
     foreground::{Front, Guard},
     gate::{self, Asked, SnapshotGateOutcome, Stalled},
     guarded::{run_guarded_with_snapshot, run_input},
@@ -17,7 +18,6 @@ use super::{
         equivalent::{self, Combo, Equivalent, Ran, Subject},
         raise,
     },
-    native::{event_transport, Native},
     pixel_focus::focus_by_pixel,
     popup::{is_page_drawn_dropdown_within, popup_menu_is_open_within},
     refuse::needs_window,
@@ -26,6 +26,7 @@ use super::{
         window_focus_is_browser_chrome_field, WebAreaClassification,
     },
     timing::Steps,
+    Native,
 };
 use crate::{
     apps,
@@ -56,15 +57,13 @@ use crate::{
         PanelRoute,
     },
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionTransport, EscalationKind, EvidenceKind},
     background_input::{refusal_codes, BackgroundAction, BackgroundRefusal},
     command::DeliveryMode,
     desktop_state::{desktop, spawn_blocking},
-    os_backend::{
-        notes, Aimed, Attempt, DeliveryOutcome, FocusClick, Input, Key, Keys, Perform, Refusal,
-    },
+    os::{notes, Aimed, Attempt, DeliveryOutcome, Input, Key, Refusal},
 };
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -724,11 +723,26 @@ pub(crate) struct KeyAim {
     _cache_guard: InvalidateWindowCacheGuard,
 }
 
-#[async_trait]
-impl Perform<Key> for Native {
-    type Aim = KeyAim;
+type Act = Aimed<Native, Key, KeyAim>;
 
-    async fn on_screen(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_key(&self, input: Input<Self, Key>) -> Sent {
+        if input.desktop {
+            return self.key_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::key_aim, Self::key_show).await?;
+        // The menu route places focus after it makes the window key.
+        if act.aim.menu.is_none() {
+            act.aim.focus_point(self, &act.input).await?;
+        }
+        if let Attempt::Done(sent) = self.control_key(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::key_front, Self::bg_key, Self::fg_key)
+            .await
+    }
+
+    async fn key_screen(&self, input: Input<Self, Key>) -> Result<DeliveryOutcome, Refusal> {
         let _cache_guard = InvalidateWindowCacheGuard::new();
         let mut steps = started_steps(&input);
         position_desktop_keyboard_cursor(&self.state, &input.call).await;
@@ -749,7 +763,7 @@ impl Perform<Key> for Native {
         ))
     }
 
-    async fn aim(&self, input: &Input<Self, Key>) -> Result<KeyAim, Refusal> {
+    async fn key_aim(&self, input: &Input<Self, Key>) -> Result<KeyAim, Refusal> {
         let pid = input.pid as i32;
         let foreground = input.call.delivery.is_foreground();
         let _cache_guard =
@@ -806,23 +820,15 @@ impl Perform<Key> for Native {
 
     /// The focus click of a pixel target shows the cursor itself, and a menu
     /// command has no place of its own.
-    async fn show(&self, Aimed { input, aim }: &Aimed<Self, Key>) {
+    async fn key_show(&self, Aimed { input, aim }: &Act) {
         if input.point.is_none() && aim.menu.is_none() {
             aim.place_cursor(self, input).await;
         }
     }
 
-    async fn focus_at(&self, Aimed { input, aim }: &mut Aimed<Self, Key>) -> Result<bool, Refusal> {
-        // The menu route focuses the point after it made the window key.
-        if aim.menu.is_none() {
-            aim.focus_point(self, input).await?;
-        }
-        Ok(true)
-    }
-
     /// The focus click already brought the window forward for its keys, and a
     /// panel takes them in its own process.
-    fn front(&self, Aimed { input, aim }: &Aimed<Self, Key>) -> Option<Front> {
+    fn key_front(&self, Aimed { input, aim }: &Act) -> Option<Front> {
         let window = aim
             .window
             .filter(|_| input.point.is_none() && aim.panel.is_none())?;
@@ -837,12 +843,8 @@ impl Perform<Key> for Native {
     }
 }
 
-#[async_trait]
-impl Keys for Native {
-    async fn control_key(
-        &self,
-        Aimed { input, aim }: &mut Aimed<Self, Key>,
-    ) -> Result<Attempt, Refusal> {
+impl Native {
+    async fn control_key(&self, Aimed { input, aim }: &mut Act) -> Result<Attempt, Refusal> {
         let Some((item, window_id)) = aim.menu.take().zip(aim.window) else {
             return Ok(Attempt::Fallback);
         };
@@ -873,10 +875,7 @@ impl Keys for Native {
         Ok(Attempt::Fallback)
     }
 
-    async fn bg_key(
-        &self,
-        Aimed { input, mut aim }: Aimed<Self, Key>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_key(&self, Aimed { input, mut aim }: Act) -> Result<DeliveryOutcome, Refusal> {
         let sent = aim.press_in_scope(&input).await;
         aim.release_scope().await;
         sent
@@ -887,7 +886,7 @@ impl Keys for Native {
     fn fg_key(
         &self,
         front: &Guard,
-        Aimed { input, aim }: &Aimed<Self, Key>,
+        Aimed { input, aim }: &Act,
     ) -> Result<DeliveryOutcome, Refusal> {
         let (pid, prompt) = (input.pid as i32, input.call.prompt);
         let element = aim.element.as_ref().map(RetainedElement::as_ptr);
@@ -1110,17 +1109,10 @@ impl KeyAim {
         os: &Native,
         input: &Input<Native, Key>,
     ) -> Result<(), Refusal> {
-        let Some(point) = input.point else {
+        let Some(click) = input.focus_click(self.window.map(u64::from)) else {
             return Ok(());
         };
         self.snapshot.invalidate_after_mutation();
-        let click = FocusClick {
-            pid: input.pid,
-            window_id: self.window.map(u64::from),
-            point,
-            native: false,
-            parent: &input.call,
-        };
         let focused = focus_by_pixel(os, click, input.call.delivery.is_foreground(), None).await;
         if focused.is_err() {
             self.release_scope().await;

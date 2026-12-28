@@ -13,7 +13,7 @@ use crate::{
         action::spawn_blocking_bounded, focus_guard::guarded, sample_function,
         send_parallel_virtual_pointer_drags, Request, VirtualPointerDrag,
     },
-    registry::ToolState,
+    registry::State,
     wayland::{
         inject_parallel_drags, inject_target_for_window, is_inject_mode, is_wayland, InjectDrag,
     },
@@ -21,7 +21,7 @@ use crate::{
 use anyhow::{Context, Result};
 use cua_driver_core::{
     action_record::ActionTransport,
-    os_backend::{DragShape, ParallelDrag, PointerDrag, Refusal},
+    os::{DragShape, ParallelDrag, PointerDrag, Refusal},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 use std::{sync::Arc, time::Duration};
@@ -83,7 +83,7 @@ fn on_screen(drag: PointerDrag) -> Result<(String, VirtualPointerDrag)> {
     Ok((session, gesture))
 }
 
-fn with_own_pointers(req: Request<'_>, state: &ToolState, drags: Vec<PointerDrag>) -> Result<()> {
+fn with_own_pointers(req: Request<'_>, state: &State, drags: Vec<PointerDrag>) -> Result<()> {
     // Resolve the entire batch before showing or pressing any cursor.
     let drags = drags.into_iter().map(on_screen);
     let drags = drags.collect::<Result<Vec<_>>>()?;
@@ -109,7 +109,7 @@ fn with_own_pointers(req: Request<'_>, state: &ToolState, drags: Vec<PointerDrag
 }
 
 pub(super) async fn drag_all(
-    state: Arc<ToolState>,
+    state: Arc<State>,
     ParallelDrag { drags }: ParallelDrag,
 ) -> Result<ActionTransport, Refusal> {
     let inject = is_inject_mode();

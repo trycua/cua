@@ -22,7 +22,7 @@
 use super::{sck, CapturedImage, Miss, SCREENCAPTUREKIT};
 use crate::windows::WindowDescription;
 use cua_driver_core::{
-    os_backend::AttemptOutcome,
+    os::AttemptOutcome,
     single_flight::{BusyWait, SingleFlight, SingleFlightDeadline, SingleFlightPermit, Unanswered},
 };
 use objc2::rc::autoreleasepool;

@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::{
-    backend::Native,
     budget::{paced, text_typing_budget},
     cursor,
     element::{grab_focus, keyboard_window, prove_token_element, refuse_if_disabled},
@@ -10,6 +9,7 @@ use super::{
     reach,
     refuse::{atspi_write, cautioned, element_refusal, may_have_landed, stale_element, worked},
     sent::{behind, in_front, on_focused, terminal, typed, Keystrokes},
+    Native,
 };
 use crate::{
     atspi::{input_may_have_landed, native::ObjectRef, TokenElement, WrittenEditable},
@@ -37,11 +37,11 @@ use crate::{
         seat_input,
     },
 };
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::ActionTransport,
     desktop_state::{spawn_blocking, Window},
-    os_backend::{Aimed, Attempt, DeliveryOutcome, Input, Perform, Refusal, Text, Types},
+    os::{Aimed, Attempt, DeliveryOutcome, Input, Refusal, Text},
     typed_text::ReadbackVerdict,
 };
 use std::{
@@ -102,11 +102,25 @@ fn seat_text(text: &str, route: DeliveryRoute) -> Result<SeatInput, Refusal> {
     SeatInput::text(text, route).map_err(|error| seat_input::refusal(route, error.to_string()))
 }
 
-#[async_trait]
-impl Perform<Text> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Text, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_text(&self, input: Input<Self, Text>) -> Sent {
+        if input.desktop {
+            return self.text_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::text_aim, Self::text_show).await?;
+        if act.input.point.is_some() && !self.text_focus_at(&mut act).await? {
+            act.focus(self).await?;
+        }
+        if let Attempt::Done(sent) = self.control_insert_text(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::text_front, Self::bg_text, Self::fg_text)
+            .await
+    }
+
+    async fn text_screen(&self, input: Input<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
         let Text { text, delay_ms, .. } = input.action;
         let pacing = TypePacing::requested(delay_ms);
         reach::admit_desktop_keys().await?;
@@ -122,7 +136,7 @@ impl Perform<Text> for Native {
         Ok(on_focused())
     }
 
-    async fn aim(&self, input: &Input<Self, Text>) -> Result<Aim, Refusal> {
+    async fn text_aim(&self, input: &Input<Self, Text>) -> Result<Aim, Refusal> {
         let delivery = input.call.delivery;
         let text = input.action.text.as_str();
         let window = keyboard_window(input.pid, input.window_id).await?;
@@ -160,27 +174,26 @@ impl Perform<Text> for Native {
         })
     }
 
-    async fn show(&self, act: &Aimed<Self, Text>) {
+    async fn text_show(&self, act: &Act) {
         let (call, point) = (&act.input.call, act.input.point);
         act.aim.keyboard.reveal(self, call, point, true).await;
     }
 
-    async fn focus_at(&self, act: &mut Aimed<Self, Text>) -> Result<bool, Refusal> {
+    async fn text_focus_at(&self, act: &mut Act) -> Result<bool, Refusal> {
         let (call, point) = (&act.input.call, act.input.point);
         act.aim.keyboard.focus_at(self, call, point).await
     }
 
-    fn front(&self, act: &Aimed<Self, Text>) -> Option<Front> {
+    fn text_front(&self, act: &Act) -> Option<Front> {
         let (aim, mode) = (&act.aim, session_policy().typing);
         aim.keyboard.front(mode, aim.budget())
     }
 }
 
-#[async_trait]
-impl Types for Native {
+impl Native {
     /// AX addressing names one exact editable, and this route is focus-free.
     /// It comes before keys, which only reach whatever has the focus.
-    async fn control_insert_text(&self, act: &mut Aimed<Self, Text>) -> Result<Attempt, Refusal> {
+    async fn control_insert_text(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let (aim, delivery) = (&mut act.aim, act.input.call.delivery);
         if aim.isolated() {
             return Ok(Attempt::Fallback);
@@ -228,7 +241,7 @@ impl Types for Native {
         Ok(Attempt::Fallback)
     }
 
-    async fn bg_text(&self, act: Aimed<Self, Text>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_text(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let (call, aim) = (&act.input.call, act.aim);
         let Window { pid, id: xid } = aim.keyboard.window;
         if let Some(route) = aim.keyboard.seat {
@@ -278,11 +291,7 @@ impl Types for Native {
     /// full bus timeout, Chromium/WebKitGTK echo them without the renderer
     /// seeing the input, and for a spreadsheet cell / canvas they would target
     /// the wrong widget anyway.
-    fn fg_text(
-        &self,
-        front: &ForegroundGuard,
-        act: &Aimed<Self, Text>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_text(&self, front: &ForegroundGuard, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let (aim, xid) = (&act.aim, act.aim.keyboard.window.id);
         let sent = if is_wayland() {
             let gated = gate::required(xid);

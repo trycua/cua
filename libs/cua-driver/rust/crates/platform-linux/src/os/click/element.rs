@@ -30,7 +30,7 @@ use anyhow::Error;
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport},
     desktop_state::spawn_blocking,
-    os_backend::{DeliveryOutcome, Effect, Refusal, RefusalCode},
+    os::{DeliveryOutcome, Effect, Refusal, RefusalCode},
 };
 use std::time::Duration;
 

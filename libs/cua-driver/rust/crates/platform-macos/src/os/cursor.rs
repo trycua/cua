@@ -3,7 +3,7 @@
 
 //! Session-owned agent cursor controls.
 
-use super::native::State;
+use super::State;
 use crate::ax::{
     bindings::{element_screen_rect, finite_screen_center, AXUIElementRef},
     snapshot::RetainedElement,
@@ -147,9 +147,9 @@ mod tests {
 
     #[tokio::test]
     async fn get_agent_cursor_state_refuses_human_origin_sessions() {
-        use crate::os::native::State;
+        use crate::os::State;
         use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
-        use cua_driver_core::os_backend::Operation;
+        use cua_driver_core::wire::Operation;
 
         let state = std::sync::Arc::new(State::new(true, true, None));
         let session = "macos-cursor-state-human-origin";

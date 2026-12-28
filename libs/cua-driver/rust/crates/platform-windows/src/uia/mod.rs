@@ -20,7 +20,7 @@
 use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, Walk};
 use cua_driver_core::accessibility::{Frame, Node, TreeText, Unread};
 use cua_driver_core::desktop_state::{desktop, DesktopState};
-use cua_driver_core::os_backend::IntegrityBar;
+use cua_driver_core::os::IntegrityBar;
 use cua_driver_core::walk_budget::WalkBudget;
 use std::time::{Duration, Instant};
 use windows::core::Interface;

@@ -14,7 +14,7 @@ use super::text_keys::{key_to_keysym, partition_modifiers, Modifier};
 use super::{text_keys, virtual_keyboard};
 use crate::input::Request;
 use crate::routes::{first_route, keyboard_routes, KeyboardRoute, Outcome};
-use cua_driver_core::os_backend::DeliveryOutcome;
+use cua_driver_core::os::DeliveryOutcome;
 
 /// A route Wayland keyboard input can go out on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

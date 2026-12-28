@@ -10,13 +10,9 @@ use cua_driver_core::wire::Wire;
 use {
     crate::{
         atspi::Snapshots,
-        os::{backend::Native, observe::WALK_LIMITS},
-        window_target,
+        os::{observe::WALK_LIMITS, Native},
     },
-    cua_driver_core::{
-        capture_runtime::CaptureService, config_tools::DriverConfig, os_backend::Operation,
-        window_target::TargetResolver,
-    },
+    cua_driver_core::{capture_runtime::CaptureService, config_tools::DriverConfig},
     cursor_overlay::{CursorRegistry, OVERLAY},
     std::sync::{Arc, RwLock},
 };
@@ -42,7 +38,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
 /// What one registry's tools share.
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
-pub struct ToolState {
+pub struct State {
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
     pub capture_service: Arc<CaptureService>,
@@ -52,7 +48,7 @@ pub struct ToolState {
 }
 
 #[cfg(target_os = "linux")]
-impl ToolState {
+impl State {
     fn with_captures(
         capture_service: Arc<CaptureService>,
         cursor_overlay_enabled: bool,
@@ -82,33 +78,13 @@ impl ToolState {
     #[cfg(test)]
     pub(crate) fn tool(
         self: &Arc<Self>,
-        operation: Operation,
-    ) -> cua_driver_core::os_backend::TestOperation<Native> {
+        operation: cua_driver_core::wire::Operation,
+    ) -> cua_driver_core::wire::TestOperation<Native> {
         let state = self.clone();
-        cua_driver_core::os_backend::TestOperation::new(Native { state }, operation)
+        cua_driver_core::wire::TestOperation::new(Native { state }, operation)
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn resolver(snapshots: &Arc<Snapshots>, op: Operation) -> Option<TargetResolver> {
-    use Operation::*;
-    if !matches!(
-        op,
-        Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll
-    ) {
-        return None;
-    }
-    Some(
-        TargetResolver::new(Arc::new(window_target::pid_window_target_candidates))
-            .with_point_resolver(window_target::desktop_point_window_resolver())
-            .with_fallback_resolver(window_target::pid_fallback_window_resolver())
-            .with_snapshot_resolver(snapshots.snapshot_window_resolver())
-            .with_token_pid_resolver(snapshots.token_pid_resolver())
-            .with_not_found_note(Arc::new(|pid| {
-                crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
-            })),
-    )
-}
 #[cfg(target_os = "linux")]
 pub(crate) fn build_registry_with_provider_and_overlay(
     provider: ConsentProvider,
@@ -120,7 +96,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         }
     });
     let mut r = Wire::new_with_protected_consent_provider(provider);
-    let state = ToolState::with_captures(Arc::default(), cursor_overlay_enabled);
+    let state = State::with_captures(Arc::default(), cursor_overlay_enabled);
     r.install_desktop(
         Native {
             state: state.clone(),
@@ -131,7 +107,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         use cua_driver_core::screen_lock::admit;
         if scope.needs_probe() {
             admit(scope, &crate::interaction::lock_probe::locked(), None)
-                .map_err(cua_driver_core::os_backend::Refusal::from)?;
+                .map_err(cua_driver_core::os::Refusal::from)?;
         }
         Ok(())
     }));

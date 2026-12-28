@@ -346,6 +346,10 @@ fn capture_provenance(
             pid: *pid,
             window_id: *window_id,
         },
+        CaptureTarget::BrowserTab { target_id, tab_id } => VisualCaptureSource::BrowserTab {
+            target_id: target_id.clone(),
+            tab_id: tab_id.clone(),
+        },
         CaptureTarget::PrimaryDesktop => VisualCaptureSource::PrimaryDesktop {
             display_id: "primary".into(),
         },

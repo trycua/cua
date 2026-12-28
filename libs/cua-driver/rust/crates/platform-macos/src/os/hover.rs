@@ -7,22 +7,19 @@ use super::{
     cover,
     cursor::resolve_cursor_key,
     foreground::{Front, Guard},
-    native::Native,
     px_frame,
     refuse::bad_argument,
     screen::desktop_screenshot_point,
     text::{is_chromium_identity, BROWSER_PAGE},
     window_target::native_window_id,
+    Native,
 };
 use crate::{apps, input, windows};
-use async_trait::async_trait;
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::ActionTransport,
     desktop_state::{spawn_blocking, Window},
-    os_backend::{
-        notes, Aimed, DeliveryOutcome, Hover, Hovers, Input, Perform, PixelPoint, Refusal,
-        RefusalCode,
-    },
+    os::{notes, Aimed, DeliveryOutcome, Hover, Input, PixelPoint, Refusal, RefusalCode},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 
@@ -41,14 +38,22 @@ fn drawn() -> DeliveryOutcome {
     DeliveryOutcome::untargeted(ActionTransport::AgentCursorOverlay)
 }
 
-#[async_trait]
-impl Perform<Hover> for Native {
-    type Aim = HoverAim;
+type Act = Aimed<Native, Hover, HoverAim>;
 
-    async fn on_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_hover(&self, input: Input<Self, Hover>) -> Sent {
+        if input.desktop {
+            return self.hover_screen(input).await;
+        }
+        let act = Aimed::prepare(self, input, Self::hover_aim, Self::hover_show).await?;
+        act.deliver(self, Self::hover_front, Self::bg_hover, Self::fg_hover)
+            .await
+    }
+
+    async fn hover_screen(&self, input: Input<Self, Hover>) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (x, y) = input.point.ok_or_else(no_point)?;
-        let (x, y) = desktop_screenshot_point(x, y);
+        let (x, y) = desktop_screenshot_point(&input.call, x, y);
         cover::check("hover", &input.call, vec![(x, y)]).await?;
         let moved = spawn_blocking(move || {
             input::mouse::move_cursor_desktop(x, y).map_err(failed)?;
@@ -58,7 +63,7 @@ impl Perform<Hover> for Native {
         Ok(sent.at(x, y).noted(moved.await.map_err(Refusal::task)??))
     }
 
-    async fn aim(&self, input: &Input<Self, Hover>) -> Result<HoverAim, Refusal> {
+    async fn hover_aim(&self, input: &Input<Self, Hover>) -> Result<HoverAim, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (x, y) = input.point.ok_or_else(no_point)?;
         let Some(id) = native_window_id(input.window_id)? else {
@@ -80,7 +85,7 @@ impl Perform<Hover> for Native {
         })
     }
 
-    async fn show(&self, Aimed { input, aim }: &Aimed<Self, Hover>) {
+    async fn hover_show(&self, Aimed { input, aim }: &Act) {
         let key = resolve_cursor_key(&input.call);
         match aim {
             HoverAim::Drawn { to } => self.draw_cursor(&key, None, *to),
@@ -92,20 +97,16 @@ impl Perform<Hover> for Native {
 
     /// The window is not brought forward for the pointer, which lands on
     /// whatever is there.
-    fn front(&self, act: &Aimed<Self, Hover>) -> Option<Front> {
+    fn hover_front(&self, act: &Act) -> Option<Front> {
         matches!(act.aim, HoverAim::Window { .. }).then_some(Front::Pointer)
     }
 }
 
-#[async_trait]
-impl Hovers for Native {
+impl Native {
     /// It sends no pointer input: AppKit derives hover from the real pointer, and moves posted to a
     /// background app do not reach its tracking areas. An AX action and an Electron page's own
     /// input do work.
-    async fn bg_hover(
-        &self,
-        Aimed { input, aim }: Aimed<Self, Hover>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_hover(&self, Aimed { input, aim }: Act) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let HoverAim::Window {
             id, screen, local, ..
@@ -163,7 +164,7 @@ impl Hovers for Native {
     fn fg_hover(
         &self,
         _front: &Guard,
-        Aimed { input, aim }: &Aimed<Self, Hover>,
+        Aimed { input, aim }: &Act,
     ) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let HoverAim::Window {
@@ -259,7 +260,7 @@ fn no_tooltip(x: f64, y: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{os::native::State, windows::Cover};
+    use crate::{os::State, windows::Cover};
     use cua_driver_core::desktop_state::DesktopMode;
     use std::sync::Arc;
 

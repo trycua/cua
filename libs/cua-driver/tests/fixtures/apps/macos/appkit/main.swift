@@ -217,6 +217,17 @@ final class UnlabeledActionGroupView: NSView {
 
 // MARK: - Controller
 
+// A separate mouseDown for each leg of a path must not look like one stroke.
+private final class StrokeSlider: NSSlider {
+    private(set) var starts = 0
+    var peak = 0
+
+    override func mouseDown(with event: NSEvent) {
+        starts += 1
+        super.mouseDown(with: event)
+    }
+}
+
 final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuItemValidation {
     let window: NSWindow
     let counterLabel = NSTextField(labelWithString: "counter=0")
@@ -393,7 +404,7 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
 
         // slider — NSSlider drives the `drag` / `set_value` tools (AXValue).
         content.addArrangedSubview(sectionLabel("slider"))
-        let slider = NSSlider(value: 0, minValue: 0, maxValue: 100,
+        let slider = StrokeSlider(value: 0, minValue: 0, maxValue: 100,
                               target: self, action: #selector(onSlider))
         slider.setAccessibilityIdentifier(kSliderAID)
         slider.isContinuous = true
@@ -932,7 +943,10 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
     }
 
     @objc private func onSlider(_ sender: NSSlider) {
-        sliderValueLabel.stringValue = "slider_value=\(Int(sender.doubleValue.rounded()))"
+        guard let slider = sender as? StrokeSlider else { return }
+        let value = Int(slider.doubleValue.rounded())
+        slider.peak = max(slider.peak, value)
+        sliderValueLabel.stringValue = "slider_value=\(value) peak=\(slider.peak) starts=\(slider.starts)"
     }
 
     @objc private func onCheckbox(_ sender: NSButton) {

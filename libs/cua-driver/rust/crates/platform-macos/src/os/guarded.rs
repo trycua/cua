@@ -4,7 +4,7 @@
 //! One background action, and the user's focus around it.
 
 use cua_driver_core::desktop_state::{spawn_blocking, Dispatch, UndoWatch};
-use cua_driver_core::os_backend::Refusal;
+use cua_driver_core::os::Refusal;
 
 use super::refuse::windowserver_connection_refusal;
 use crate::apps;

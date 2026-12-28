@@ -38,7 +38,7 @@ use super::compositor_peer::peer_pid;
 use cua_driver_core::desktop_state::foreground::{
     confirm, newer_choice, operation_deadline, reach, settled, Miss, Point, SETTLE_CAP,
 };
-use cua_driver_core::os_backend::Monitor;
+use cua_driver_core::os::Monitor;
 
 use super::frame::{valid_dimensions, DesktopFrame, DesktopSnapshot, FrameOutput};
 use super::gate::{AimedPoint, InputGate, PointerTarget};

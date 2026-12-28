@@ -7,8 +7,7 @@ use super::{
     click::link::holds,
     gate::admit_background,
     guarded::{hold_focus, run_input},
-    native::Native,
-    px_frame, text,
+    px_frame, text, Native,
 };
 use crate::{
     ax::{
@@ -20,7 +19,7 @@ use crate::{
 use cua_driver_core::{
     background_input::BackgroundAction,
     desktop_state::{spawn_blocking, DesktopMode},
-    os_backend::{FocusClick, Refusal},
+    os::{FocusClick, Refusal},
 };
 use std::time::Duration;
 
@@ -294,12 +293,12 @@ mod tests {
     use super::*;
     use crate::{
         ax::snapshot::AxSnapshot,
-        os::{native::State, testing::published},
+        os::{testing::published, State},
     };
     use cua_driver_core::{
         command::{Call, Pixels},
-        os_backend::Operation,
         protocol::ToolResult,
+        wire::Operation,
     };
     use serde_json::json;
     use std::sync::Arc;

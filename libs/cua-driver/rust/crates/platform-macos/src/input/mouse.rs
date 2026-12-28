@@ -776,6 +776,45 @@ impl Gesture {
     }
 }
 
+/// Both edges use the same WindowServer gesture and target. A release
+/// never takes a new input loan, including during session teardown.
+pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> anyhow::Result<()> {
+    let pid = button.target.pid.0 as i32;
+    let wid = button.receiver as u32;
+    anyhow::ensure!(
+        matches!(
+            crate::windows::resolve_window_owner(pid, wid),
+            crate::windows::WindowOwner::SamePid
+        ),
+        "Pointer target no longer belongs to the app"
+    );
+    let gesture = Gesture {
+        source: agent_event_source()?,
+        route: background_route(),
+        pid,
+        wid: Some(wid),
+        button: button_named(&button.name).ok_or_else(|| anyhow::anyhow!("Invalid button"))?,
+        flags: CGEventFlags::CGEventFlagNull,
+        id: button.gesture,
+    };
+    if down {
+        Dispatch::current().admit()?;
+    }
+    gesture.post(&PointerStep {
+        kind: if down {
+            PointerKind::Down
+        } else {
+            PointerKind::Up
+        },
+        point: button.screen,
+        local: button.local,
+        click_state: 1,
+        phase: 0,
+        subtype: 3,
+        delay_after_ms: 0,
+    })
+}
+
 /// How a click posted to a pid must be delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PidClick {
@@ -2364,7 +2403,7 @@ mod tests {
     #[test]
     fn hid_pointer_primitives_send_nothing_onto_a_security_prompt() {
         use crate::security_prompt::fixture::PromptShown;
-        use cua_driver_core::os_backend::{Refusal, RefusalCode};
+        use cua_driver_core::os::{Refusal, RefusalCode};
         type Primitive = fn(PromptInput) -> anyhow::Result<()>;
         let primitives: [(&str, Primitive); 5] = [
             ("click_desktop", |prompt| {
@@ -2418,7 +2457,7 @@ mod tests {
     #[test]
     fn a_hid_drag_is_refused_when_either_end_is_on_a_prompt() {
         use crate::security_prompt::fixture::PromptShown;
-        use cua_driver_core::os_backend::{Refusal, RefusalCode};
+        use cua_driver_core::os::{Refusal, RefusalCode};
         // The prompt covers (100..200, 100..200); the other end is off it.
         let _prompt = PromptShown::over((100.0, 100.0, 100.0, 100.0));
         for (from, to) in [

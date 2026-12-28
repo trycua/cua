@@ -20,7 +20,7 @@
 //! (`unrestricted` mode lifts the refusal).
 
 use cua_driver_core::{
-    os_backend::Refusal,
+    os::Refusal,
     security_prompt::{self, AlertContent, PromptInput, PromptOwner},
 };
 

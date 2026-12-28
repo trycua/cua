@@ -20,7 +20,7 @@
 
 use std::time::{Duration, Instant};
 
-use crate::os_backend::{Refusal, RefusalCode};
+use crate::os::{Refusal, RefusalCode};
 
 /// How long the user must have been without a button, key, modifier or
 /// scroll event before a flash may happen. Three seconds, not one: the repo's

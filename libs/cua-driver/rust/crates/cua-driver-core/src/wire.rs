@@ -2,12 +2,12 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! The wording and the JSON of every answer. Native code and the workflows
-//! speak in the types of [`crate::os_backend`]; only this module turns them
+//! speak in the types of [`crate::os`]; only this module turns them
 //! into what a client reads.
 
 use crate::{
     accessibility::Frame,
-    os_backend::{
+    os::{
         AppList, CursorAnswer, Display, Monitor, Pid, Pointer, PointerSource, Terminated,
         WindowDetail, WindowInventory, WindowRecord,
     },
@@ -17,6 +17,16 @@ use cua_driver_contract::{AgentOverlayCapture, WindowKind};
 use serde_json::{json, Value};
 
 mod activate;
+pub(crate) mod decode;
+mod desktop;
+pub use desktop::Operation;
+pub(crate) mod extra;
+mod headless;
+mod input;
+mod refusal;
+pub(crate) use decode::decode;
+pub use decode::TestOperation;
+pub use input::invalid_pointer_arguments;
 mod delivered;
 mod launch;
 pub(crate) mod observe;
@@ -219,15 +229,21 @@ pub(crate) fn window_list(inventory: WindowInventory) -> ToolResult {
 
 /// The windows a desktop screenshot shows, in its own pixels: the pid and
 /// window id every other tool takes, so that no first action guesses them.
-pub(crate) fn desktop_windows(windows: &[WindowRecord], frame_scale: f64) -> String {
+pub(crate) fn desktop_windows(
+    windows: &[WindowRecord],
+    frame: crate::region::Region,
+    size: (u32, u32),
+) -> String {
     if windows.is_empty() {
         return "\nVisible windows: none (use list_windows / launch_app).".to_owned();
     }
     let mut text =
         String::from("\nVisible windows (use these pid + window_id values in every tool call):");
     for window in windows {
+        let [x, y, w, h] = whole(&window.frame).map(|n| n as f64);
+        let (sx, sy) = (size.0 as f64 / frame.width, size.1 as f64 / frame.height);
         let [x, y, w, h] =
-            whole(&window.frame).map(|side| (side as f64 / frame_scale).round() as i64);
+            [(x - frame.x) * sx, (y - frame.y) * sy, w * sx, h * sy].map(|n| n.round() as i64);
         text.push_str(&format!(
             "\n- pid={} window_id={} {} {w}x{h} at ({x},{y}){}",
             pid_text(window.pid),
@@ -389,7 +405,7 @@ pub fn append_overlay_note(summary: &mut String, report: &AgentOverlayCapture) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::os_backend::{Monitors, WindowId};
+    use crate::os::{Monitors, WindowId};
 
     fn listed(native: WindowDetail) -> WindowRecord {
         WindowRecord {
@@ -452,9 +468,20 @@ mod tests {
     #[test]
     fn a_desktop_screenshot_names_its_windows_in_its_own_pixels() {
         let windows = [listed(WindowDetail::Linux)];
-        let text = desktop_windows(&windows, 1.5);
+        let text = desktop_windows(
+            &windows,
+            crate::region::Region::full((1920, 1080)),
+            (1280, 720),
+        );
         assert!(text.contains("pid=4321 window_id=48234499 \"Untitled 1\" 1280x702 at (0,18)"));
         assert!(text.contains("app=libreoffice"));
+        let crop = crate::region::Region {
+            x: 12.,
+            y: 7.,
+            width: 400.,
+            height: 200.,
+        };
+        assert!(desktop_windows(&windows, crop, (200, 100)).contains("at (-6,10)"));
     }
 
     #[test]

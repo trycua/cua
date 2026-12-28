@@ -5,18 +5,18 @@
 //! them and words the answer.
 
 use crate::{
-    atspi::{self, snapshot::AtspiSnapshot, AtspiTreeResult},
+    atspi::{self, snapshot::AtspiSnapshot},
     desktop::desktop,
     input::{focus_guard::X, PopupWindow},
     proc_fs, wayland,
     x11::{self, WindowInfo},
 };
 use cua_driver_core::{
-    accessibility::{Frame, Node},
-    os_backend::{
-        Extent, NativeFacts, NativeTree, OpenKind, OpenWindow, PidWindow, ProcessTree, RawCapture,
-        RawTree, Refusal, RefusalCode, Renderer, ShotRead, ShotRequest, TreeSource, TreeWalk,
-        Verified, WindowFacts, WindowId, WindowShot, WindowTarget,
+    accessibility::Frame,
+    os::{
+        Extent, NativeFacts, OpenKind, OpenWindow, PidWindow, ProcessTree, RawCapture, RawTree,
+        Refusal, RefusalCode, Renderer, ShotRead, ShotRequest, TreeRows, TreeSource, TreeWalk,
+        WindowFacts, WindowId, WindowShot, WindowTarget,
     },
     screen_lock::capture_with_lock_preserving_fallback,
     walk_defaults::WalkLimits,
@@ -37,7 +37,7 @@ type Rect = (i32, i32, u32, u32);
 /// and are named to the caller, so both use one list.
 pub(crate) struct Window {
     target: WindowTarget,
-    instance: Option<u64>,
+    pub(super) instance: Option<u64>,
     info: Option<WindowInfo>,
     /// `None` in a Wayland session.
     x11: Option<X11Window>,
@@ -49,12 +49,9 @@ struct X11Window {
     covered: bool,
 }
 
-impl Verified for Window {
-    fn target(&self) -> WindowTarget {
+impl Window {
+    pub(super) fn target(&self) -> WindowTarget {
         self.target
-    }
-    fn process_instance(&self) -> Option<u64> {
-        self.instance
     }
 }
 
@@ -62,7 +59,7 @@ impl Verified for Window {
 /// context menu the caller wants to read), else its focused, dialog, active
 /// or largest window.
 pub(crate) fn window_of(pid: u32) -> PidWindow {
-    let in_use = || crate::window_target::pid_fallback_window_resolver()(i64::from(pid));
+    let in_use = || crate::window_target::fallback(i64::from(pid), false);
     // A KWin handle first: X11's popup and focus reads can't choose among
     // them. Other compositors, and one that doesn't let this executable
     // enumerate, keep the existing choice.
@@ -219,23 +216,6 @@ fn intersect(frame: &Frame, (x, y, w, h): Rect) -> bool {
     fx < x + w && fx + fw > x && fy < y + h && fy + fh > y
 }
 
-struct Rows(AtspiTreeResult);
-
-impl NativeTree for Rows {
-    fn rows(&self) -> Box<dyn Iterator<Item = Node<'_>> + '_> {
-        let Self(tree) = self;
-        let bounds: std::collections::HashMap<_, _> = tree
-            .bounds
-            .iter()
-            .map(|&(index, x, y, w, h)| (index, (x, y, w, h)))
-            .collect();
-        Box::new(tree.nodes.iter().map(move |node| {
-            let frame = node.element_index.and_then(|index| bounds.get(&index));
-            node.row(frame.copied())
-        }))
-    }
-}
-
 pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AtspiSnapshot> {
     let (pid, id) = (window.target.pid.0, window.target.window.0);
     let mut tree = atspi::walk_tree_bounded_within(
@@ -266,7 +246,21 @@ pub(crate) fn walk(window: &Window, walk: &TreeWalk) -> RawTree<AtspiSnapshot> {
             frames_suppressed: tree.frame_suppressed.take(),
             observations: std::mem::take(&mut tree.observations),
         }),
-        nodes: Box::new(Rows(tree)),
+        nodes: {
+            let bounds: std::collections::HashMap<_, _> = tree
+                .bounds
+                .into_iter()
+                .map(|(index, x, y, w, h)| (index, (x, y, w, h)))
+                .collect();
+            TreeRows::new(
+                tree.nodes,
+                move |node| {
+                    let frame = node.element_index.and_then(|index| bounds.get(&index));
+                    node.row(frame.copied())
+                },
+                |_| None,
+            )
+        },
     }
 }
 

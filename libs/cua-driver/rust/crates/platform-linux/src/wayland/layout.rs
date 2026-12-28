@@ -7,7 +7,7 @@
 use super::compositor::{owner, owner_route};
 use super::frame::{DesktopFrame, DesktopSnapshot};
 use super::{is_wayland, logical_layout};
-use cua_driver_core::os_backend::Monitor;
+use cua_driver_core::os::Monitor;
 
 /// How one desktop-scope action is addressed: desktop-frame points (from
 /// `get_desktop_state`) convert to layout coordinates, and the virtual pointer

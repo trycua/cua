@@ -4,7 +4,7 @@
 use super::blocking;
 use cua_driver_core::{
     desktop_state::desktop,
-    os_backend::{ActivateWindow, Activation, Effect, Refusal, RefusalCode},
+    os::{ActivateWindow, Activation, Effect, Refusal, RefusalCode},
 };
 use std::time::{Duration, Instant};
 use windows::Win32::{

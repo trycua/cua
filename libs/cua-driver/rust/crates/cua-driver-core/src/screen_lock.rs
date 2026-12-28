@@ -7,7 +7,7 @@
 
 use crate::{
     background_input::refusal_codes,
-    os_backend::{Refusal, RefusalCode},
+    os::{Refusal, RefusalCode},
 };
 use serde_json::Value;
 

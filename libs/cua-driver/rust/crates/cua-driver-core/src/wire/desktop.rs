@@ -4,10 +4,37 @@
 //! One registry for the desktop. Only platform features and their help text
 //! vary. Delivery, session state and operator grants never select a schema.
 
-use super::Operation::{self, *};
 use crate::{image_utils::MAX_JPEG_QUALITY, tool_schema as schema, wire::ToolDef};
 use cua_driver_contract::Platform::{self, *};
 use serde_json::{json, Value};
+use Operation::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Click,
+    Hover,
+    PressKey,
+    TypeText,
+    Scroll,
+    Drag,
+    SetValue,
+    Window,
+    Desktop,
+    ListWindows,
+    Activate,
+    ListApps,
+    Launch,
+    Kill,
+    SetFrame,
+    Menu,
+    SetCursor,
+    CursorState,
+    Permissions,
+    /// The tools of one OS.
+    AgentDisplay,
+    ParallelDrag,
+    WindowReport,
+}
 
 impl Operation {
     pub fn name(self) -> &'static str {
@@ -38,7 +65,7 @@ impl Operation {
     }
 
     pub fn definition(self, platform: Platform) -> ToolDef {
-        if let Some(definition) = crate::engine::extra::definition(self) {
+        if let Some(definition) = crate::wire::extra::definition(self) {
             return definition;
         }
         let name = self.name();
@@ -530,6 +557,7 @@ impl Operation {
                         are refused."}),
                 }),
                 "button": schema::button_schema(),
+                "hold": {"type":"string","enum":["down","up"],"description":"Press or release one unmodified button on a background window across calls. Match the window and button on release. Session cleanup releases remaining holds."},
                 "count": (match platform {
                     Linux => json!({"type": "integer", "minimum": 1, "maximum": 3,
                         "description": "Number of clicks in one press train: 1 (default), 2 = double-click, 3 = \
@@ -819,7 +847,7 @@ impl Operation {
                 "path": {
                     "type": "array",
                     "minItems": 2,
-                    "maxItems": crate::os_backend::MAX_DRAG_WAYPOINTS,
+                    "maxItems": crate::os::MAX_DRAG_WAYPOINTS,
                     "items": {
                         "type": "array",
                         "minItems": 2,

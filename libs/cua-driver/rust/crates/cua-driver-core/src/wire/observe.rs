@@ -13,7 +13,7 @@ use super::{append_overlay_note, frame};
 use crate::{
     accessibility::Node,
     engine::observe::Walked,
-    os_backend::{
+    os::{
         AttemptOutcome, NativeFacts, OpenKind, OpenWindow, OsCapabilities, RawTree, Refusal,
         RefusalCode, Renderer, ShotAttempt, TreeScope, TreeSource, WindowFacts, WindowId,
         WindowTarget,
@@ -83,7 +83,7 @@ impl Shortfall {
         capabilities: OsCapabilities,
     ) -> Option<Self> {
         let stop = tree.walk.stop;
-        let empty = !tree.nodes.rows().any(|row| row.index.is_some());
+        let empty = !tree.nodes.actionable;
         let stopped = || {
             let note = tree.walk.note().unwrap_or_default();
             Some(Self::new(note, None))
@@ -167,7 +167,7 @@ impl Shortfall {
             )),
             TreeSource::Window { .. } => nothing("ax_tree_empty"),
             TreeSource::Process(source) => {
-                let unread = tree.nodes.rows().next().is_none() && !source.trusted;
+                let unread = tree.nodes.empty && !source.trusted;
                 let said = |why: &String| Some(Self::new(why.clone(), None));
                 match &source.degraded {
                     Some(why) if source.withheld || unread => said(why),

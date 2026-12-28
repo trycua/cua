@@ -2,7 +2,6 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::{
-    backend::Native,
     budget::foreground_budget,
     cursor,
     element::{
@@ -12,6 +11,7 @@ use super::{
     reach,
     refuse::{input_refusal, stale_element, worked},
     sent::{behind, in_front, on_desktop},
+    Native,
 };
 use crate::{
     atspi::{ScrollProgress, TokenElement},
@@ -30,12 +30,12 @@ use crate::{
         is_inject_mode, is_wayland, seat_input, window_local_to_output,
     },
 };
-use async_trait::async_trait;
 use cua_driver_contract::{ScrollBy, ScrollDirection};
+use cua_driver_core::os::Sent;
 use cua_driver_core::{
     action_record::{ActionEffect, ActionTransport, ActualDelivery},
     desktop_state::{spawn_blocking, Window},
-    os_backend::{Aimed, Attempt, DeliveryOutcome, Input, Perform, Refusal, Scroll, Scrolls},
+    os::{Aimed, Attempt, DeliveryOutcome, Input, Refusal, Scroll},
 };
 use cursor_overlay::{OverlayCommand, OVERLAY};
 
@@ -138,11 +138,22 @@ pub(crate) struct Aim {
     seat: Option<DeliveryRoute>,
 }
 
-#[async_trait]
-impl Perform<Scroll> for Native {
-    type Aim = Aim;
+type Act = Aimed<Native, Scroll, Aim>;
 
-    async fn on_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
+impl Native {
+    pub(super) async fn send_scroll(&self, input: Input<Self, Scroll>) -> Sent {
+        if input.desktop {
+            return self.scroll_screen(input).await;
+        }
+        let mut act = Aimed::prepare(self, input, Self::scroll_aim, Self::scroll_show).await?;
+        if let Attempt::Done(sent) = self.control_scroll(&mut act).await? {
+            return Ok(sent);
+        }
+        act.deliver(self, Self::scroll_front, Self::bg_scroll, Self::fg_scroll)
+            .await
+    }
+
+    async fn scroll_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
         let (x, y) = input.point.unwrap_or_default();
         let at = (x.round() as i32, y.round() as i32);
         let Scroll {
@@ -166,7 +177,7 @@ impl Perform<Scroll> for Native {
         Ok(on_desktop())
     }
 
-    async fn aim(&self, input: &Input<Self, Scroll>) -> Result<Aim, Refusal> {
+    async fn scroll_aim(&self, input: &Input<Self, Scroll>) -> Result<Aim, Refusal> {
         let element = prove_token_element(input.pid, &input.element).await?;
         let (pid, xid) = (input.pid, input.window_id.unwrap_or_default());
         let seat = seat_input::route(input.call.delivery);
@@ -194,7 +205,7 @@ impl Perform<Scroll> for Native {
         })
     }
 
-    async fn show(&self, act: &Aimed<Self, Scroll>) {
+    async fn scroll_show(&self, act: &Act) {
         let aim = &act.aim;
         if act.input.call.named_cursor().is_none() {
             return;
@@ -212,7 +223,7 @@ impl Perform<Scroll> for Native {
         }
     }
 
-    fn front(&self, act: &Aimed<Self, Scroll>) -> Option<Front> {
+    fn scroll_front(&self, act: &Act) -> Option<Front> {
         if act.aim.seat.is_some() || is_inject_mode() {
             return None;
         }
@@ -228,11 +239,10 @@ impl Perform<Scroll> for Native {
     }
 }
 
-#[async_trait]
-impl Scrolls for Native {
+impl Native {
     /// The element's own scroll actions. The raw pointer and wheel need the
     /// element's place and a toolkit that takes them.
-    async fn control_scroll(&self, act: &mut Aimed<Self, Scroll>) -> Result<Attempt, Refusal> {
+    async fn control_scroll(&self, act: &mut Act) -> Result<Attempt, Refusal> {
         let (pid, xid, delivery) = (
             act.aim.window.pid,
             act.aim.window.id,
@@ -282,7 +292,7 @@ impl Scrolls for Native {
         Ok(Attempt::Fallback)
     }
 
-    async fn bg_scroll(&self, act: Aimed<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_scroll(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let (window, point, call) = (act.aim.window, act.aim.point, act.input.call);
         let Window { pid, id: xid } = window;
         let Scroll {
@@ -323,11 +333,7 @@ impl Scrolls for Native {
         Ok(with_focus_guard(behind(transport), guard.as_ref()))
     }
 
-    fn fg_scroll(
-        &self,
-        front: &ForegroundGuard,
-        act: &Aimed<Self, Scroll>,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_scroll(&self, front: &ForegroundGuard, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let (xid, point) = (act.aim.window.id, act.aim.point);
         let Scroll {
             direction,

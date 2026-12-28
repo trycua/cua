@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 pub use cua_driver_contract::{CAPABILITY_VERSION, TOOLS_LIST_SCHEMA_VERSION};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// Metadata for a single tool.
 #[derive(Debug, Clone)]
@@ -75,6 +75,15 @@ impl ToolDef {
         }
         entry
     }
+}
+
+pub(crate) fn region_schema(description: &str) -> Value {
+    let start = json!({"type":"number","minimum":0});
+    // Vertex accepts only inclusive bounds. Region::check rejects zero
+    // while allowing fractional pixels and CSS coordinates.
+    let side = json!({"type":"number","minimum":0,"description":"Must be greater than zero."});
+    json!({"type":"object","description":description,"additionalProperties":false,
+        "required":["x","y","width","height"],"properties":{"x":start,"y":start,"width":side,"height":side}})
 }
 
 /// The argument names absent from the tool's advertised closed schema, as one
@@ -455,7 +464,20 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
     }
     // Dispatch maps host-rescaled coordinates back into the driver's returned
     // screenshot space before delivery (see `crate::coordinate_space`).
-    if crate::coordinate_space::accepts(tool_name) {
+    let observation = matches!(tool_name, "get_window_state" | "get_desktop_state");
+    if observation {
+        let description = "Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space.";
+        properties.insert("region".into(), region_schema(description));
+    }
+    if observation || crate::coordinate_space::accepts(tool_name) {
+        let description = if observation {
+            "Read region in this previous screenshot of the same target, without consuming it."
+        } else {
+            "Use the exact screenshot's pixels. A successful admission consumes this capture once, including for an entire drag path."
+        };
+        properties
+            .entry("capture_id")
+            .or_insert_with(|| json!({"type":"string","minLength":1,"description":description}));
         properties
             .entry(crate::coordinate_space::COORDINATE_SPACE_ARG)
             .or_insert_with(crate::coordinate_space::schema);

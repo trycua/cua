@@ -5,8 +5,10 @@
 //! that parses the arguments, asks the engine and formats its answer.
 
 use super::cdp::{CdpConnection, CdpMethodPolicy, Dialog};
+use super::observe::Observation;
 use super::session::{refuse, BrowserEngine, BrowserRefusalCode as Code};
 use super::session::{Caller, IsolatedProfile, Preparation, Prepared};
+use crate::capture_runtime::CaptureService;
 use crate::protocol::ToolResult;
 use crate::tool_args::ArgsExt;
 use crate::wire::ToolDef;
@@ -61,6 +63,11 @@ impl Kind {
                     json!({
                         "pid": integer("Native browser process id."),
                         "window_id": integer("Native window id owned by pid."),
+                        "tab_id": string("Inspect this tab of the bound window. Defaults to the active tab."),
+                        "include_snapshot":{"type":"boolean","default":false,"description":"Read the indexed Chrome accessibility tree, with viewport CSS bounds and DOM references when available."},
+                        "query":{"type":"string","maxLength":super::MAX_VIEW_QUERY_CHARS,"description":"Filter accessible roles and names by case-insensitive text. Separate alternatives with |. Implies include_snapshot."},
+                        "include_screenshot":{"type":"boolean","default":false,"description":"Capture the visible page via CDP and return a session capture_id and coordinate_space."},
+                        "region":crate::wire::region_schema("Clip the screenshot to a rectangle in viewport CSS pixels. Requires include_screenshot."),
                         "refresh_target_id": string("Refresh this exact binding and retain ids for tabs still in the same window."),
                         "session": session_schema(),
                     }),
@@ -159,7 +166,7 @@ const CDP_TEXT: &str = "Send one policy-filtered Chrome DevTools Protocol comman
 
 // ── Shared arguments ────────────────────────────────────────────────────
 
-fn invalid_arguments(tool: &str, detail: &str) -> ToolResult {
+pub(super) fn invalid_arguments(tool: &str, detail: &str) -> ToolResult {
     let code = json!({"code":"invalid_arguments", "tool":tool, "detail":detail});
     ToolResult::error(format!("{tool}: {detail}")).with_structured(code)
 }
@@ -177,7 +184,7 @@ fn foreground(args: &Value) -> Result<bool, ToolResult> {
 
 pub(crate) struct BrowserCommand(Caller, Action);
 enum Action {
-    State(i64, u64, Option<String>),
+    State(i64, u64, Observation),
     Prepare(Preparation, bool),
     Cdp(TabTarget, String, Value, bool),
 }
@@ -202,26 +209,11 @@ impl BrowserCommand {
         let action = match name {
             "get_browser_state" => {
                 let invalid = |detail: &str| invalid_arguments("get_browser_state", detail);
-                let known = ["pid", "window_id", "session", "refresh_target_id"];
-                let mut fields = args.as_object().into_iter().flat_map(|args| args.keys());
-                if let Some(field) =
-                    fields.find(|k| !k.starts_with('_') && !known.contains(&k.as_str()))
-                {
-                    return Err(invalid(&format!(
-                        "unexpected field {field}. Use browser_cdp to inspect a bound tab"
-                    )));
-                }
-                let refresh = args
-                    .get("refresh_target_id")
-                    .map(|id| id.as_str().unwrap_or_default());
-                if refresh.is_some_and(|id| id.trim().is_empty()) {
-                    return Err(invalid("refresh_target_id must be a non-empty target id"));
-                }
                 let (Some(pid), Some(window_id)) = (args.opt_i64("pid"), args.opt_u64("window_id"))
                 else {
                     return Err(invalid("pass pid and window_id of a native browser window"));
                 };
-                Action::State(pid, window_id, refresh.map(str::to_owned))
+                Action::State(pid, window_id, Observation::decode(args)?)
             }
             "browser_prepare" => {
                 let invalid = |detail: &str| invalid_arguments("browser_prepare", detail);
@@ -298,10 +290,14 @@ impl BrowserCommand {
     }
 }
 impl BrowserEngine {
-    pub(crate) async fn run(&self, BrowserCommand(caller, action): BrowserCommand) -> ToolResult {
+    pub(crate) async fn run(
+        &self,
+        BrowserCommand(caller, action): BrowserCommand,
+        captures: &CaptureService,
+    ) -> ToolResult {
         match action {
-            Action::State(pid, window, refresh) => {
-                self.state(caller, pid, window, refresh.as_deref()).await
+            Action::State(pid, window, observation) => {
+                self.state(caller, pid, window, observation, captures).await
             }
             Action::Prepare(ask, persists) => self.prepare_browser(caller, ask, persists).await,
             Action::Cdp(target, method, params, foreground) => {
@@ -323,9 +319,17 @@ impl BrowserEngine {
         caller: Caller,
         pid: i64,
         window_id: u64,
-        refresh: Option<&str>,
+        observation: Observation,
+        captures: &CaptureService,
     ) -> Result<ToolResult, ToolResult> {
-        let window = self.bind(&caller, pid, window_id, refresh).await?;
+        let window = self
+            .bind(
+                &caller,
+                pid,
+                window_id,
+                observation.refresh_target_id.as_deref(),
+            )
+            .await?;
         let (id, tabs) = (&window.id, &window.tabs);
         let mut text = format!("bound target {id} (exact) with {} tab(s)", tabs.len());
         for tab in tabs {
@@ -335,7 +339,7 @@ impl BrowserEngine {
                 tab.tab_id, tab.title
             );
         }
-        Ok(ToolResult::text(text).with_structured(json!({
+        let mut binding = json!({
             "status": "ok",
             "mode": "bind",
             "target_id": id,
@@ -345,7 +349,23 @@ impl BrowserEngine {
             "mutation_allowed": true,
             "native_title": window.title,
             "tabs": tabs,
-        })))
+        });
+        let image = observation
+            .read(self, &caller, &window, captures, &mut binding)
+            .await?;
+        if let Some(tab) = binding["tab_id"].as_str() {
+            text.push_str(&format!("\nSelected tab_id={tab}"));
+        }
+        if let Some(snapshot) = binding["snapshot"].as_str() {
+            text.push('\n');
+            text.push_str(snapshot);
+        }
+        if let Some(id) = binding["capture_id"].as_str() {
+            crate::window_state_view::append_capture_id(&mut text, id);
+        }
+        let mut result = ToolResult::text(text).with_structured(binding);
+        result.content.extend(image);
+        Ok(result)
     }
 
     async fn prepare_browser(
@@ -574,7 +594,7 @@ fn parse_error(method: &str, details: &Value) -> Option<&'static str> {
 }
 
 /// A failure Chromium reports inside a successful reply.
-fn failure(method: &str, result: &Value) -> Option<String> {
+pub(super) fn failure(method: &str, result: &Value) -> Option<String> {
     if method == "Page.navigate" {
         if result["isDownload"] == true {
             return Some("Page.navigate returned a download instead of a page".into());
@@ -604,7 +624,7 @@ fn failure(method: &str, result: &Value) -> Option<String> {
     ))
 }
 
-fn blocked(dialog: &Dialog) -> ToolResult {
+pub(super) fn blocked(dialog: &Dialog) -> ToolResult {
     let kind = &dialog.kind;
     let message = format!(
         "A {kind} dialog is blocking this tab. Use Page.handleJavaScriptDialog with accept:true or \

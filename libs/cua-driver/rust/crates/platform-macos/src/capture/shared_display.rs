@@ -24,7 +24,7 @@ use crate::{
 };
 use cua_driver_core::{
     image_utils::{CapturedImage, RgbaFrame},
-    os_backend::{backing_scale, AttemptOutcome, RawCapture, ShotAttempt},
+    os::{backing_scale, AttemptOutcome, RawCapture, ShotAttempt},
 };
 use image::ImageFormat;
 use std::{

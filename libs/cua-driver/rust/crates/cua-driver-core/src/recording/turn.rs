@@ -241,7 +241,7 @@ pub(super) fn resolve_click_point(
     use crate::tool_args::ArgsExt;
     let point = native_point.or_else(|| args.opt_f64("x").zip(args.opt_f64("y")));
     match (point, source) {
-        (Some((x, y)), Some(source)) => source.pixel_point(args, window_id, pid, x, y),
+        (Some((x, y)), Some(source)) => source.pixel_point(window_id, pid, x, y),
         (Some(point), None) => Some(point),
         (None, _) => element_point,
     }

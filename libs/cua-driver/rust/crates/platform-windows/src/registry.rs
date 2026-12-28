@@ -30,12 +30,8 @@ pub(crate) fn build_registry(
 #[cfg(target_os = "windows")]
 pub(crate) mod native {
     use super::*;
-    use crate::os::{
-        backend::{Native, ToolState},
-        permissions::Host,
-        target::cursor_key,
-    };
-    use cua_driver_core::window_target::{TargetResolver, TokenPidResolver, WindowTargetCandidate};
+    use crate::os::{permissions::Host, target::cursor_key, Native, State};
+    use cua_driver_core::window_target::WindowTargetCandidate;
 
     fn window_target_candidates_for_pid(
         windows: impl IntoIterator<Item = crate::win32::WindowInfo>,
@@ -54,28 +50,13 @@ pub(crate) mod native {
             .collect()
     }
 
-    fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
+    pub(crate) fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
         let Ok(pid) = u32::try_from(pid) else {
             return Vec::new();
         };
         window_target_candidates_for_pid(crate::win32::list_windows_via_win32(Some(pid)), pid)
     }
 
-    pub(crate) fn resolver(
-        op: cua_driver_core::os_backend::Operation,
-        token: TokenPidResolver,
-    ) -> Option<TargetResolver> {
-        use cua_driver_core::os_backend::Operation::*;
-        matches!(
-            op,
-            Activate | Click | Hover | Drag | TypeText | PressKey | SetValue | Scroll
-        )
-        .then(|| {
-            TargetResolver::new(Arc::new(pid_window_target_candidates))
-                .with_owner_check(Arc::new(crate::win32::window_owner_pid))
-                .with_token_pid_resolver(token)
-        })
-    }
     pub(super) fn build(
         provider: Option<Arc<dyn ProtectedConsentProvider>>,
         host: Host,
@@ -84,7 +65,7 @@ pub(crate) mod native {
         cua_driver_core::desktop_state::desktop().install(crate::events::watch);
         crate::pin_mta_or_warn();
         let mut r = Wire::new_with_protected_consent_provider(provider);
-        let state = ToolState::new(None, cursor_overlay_enabled);
+        let state = State::new(None, cursor_overlay_enabled);
         r.install_desktop(
             Native {
                 state: state.clone(),

@@ -15,7 +15,6 @@
 //! app that sends no notice (no AX observer, a toolkit that posts none) costs
 //! the caller its bounded cap.
 
-use cua_driver_core::os_backend::SignalToken;
 use std::{
     sync::{Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -315,8 +314,8 @@ impl AxNotices {
     }
 }
 
-impl SignalToken for AxNotices {
-    fn wait(&mut self, limit: Duration) {
+impl AxNotices {
+    pub(crate) fn wait(&mut self, limit: Duration) {
         self.wait.park(self.seen, limit.min(self.reread));
         self.reread = (self.reread * 2).min(LAST_REREAD);
         self.seen = self.wait.noticed_in(&self.wait.hub.lock());

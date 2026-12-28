@@ -54238,7 +54238,12 @@ export type TeleportPlanOptions = {
     /**
      * Launch the app when done (default true).
      */
-    launch?: boolean
+    launch?: boolean,
+    /**
+     * Browser profile to read (a name such as `Profile 1`, or a path);
+     * `None` reads `Default`. Listed items and the run's capture use it.
+     */
+    profile?: string
 }
 
 /**
@@ -54250,7 +54255,8 @@ export const TeleportPlanOptions = (() => {
         stateItems: undefined,
         sensitiveGroups: [],
         scope: undefined,
-        launch: undefined
+        launch: undefined,
+        profile: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<TeleportPlanOptions, ReturnType<typeof defaults>>(defaults);
@@ -54272,7 +54278,8 @@ const FfiConverterTypeTeleportPlanOptions = (() => {
                 stateItems: FfiConverterOptionalSequenceString.read(from),
                 sensitiveGroups: FfiConverterSequenceTypeTeleportSensitiveGroup.read(from),
                 scope: FfiConverterOptionalString.read(from),
-                launch: FfiConverterOptionalBoolean.read(from)
+                launch: FfiConverterOptionalBoolean.read(from),
+                profile: FfiConverterOptionalString.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
@@ -54282,6 +54289,7 @@ const FfiConverterTypeTeleportPlanOptions = (() => {
             FfiConverterSequenceTypeTeleportSensitiveGroup.write(value.sensitiveGroups, into);
             FfiConverterOptionalString.write(value.scope, into);
             FfiConverterOptionalBoolean.write(value.launch, into);
+            FfiConverterOptionalString.write(value.profile, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterTypeTeleportMove.allocationSize(value.moves) +
@@ -54289,7 +54297,8 @@ const FfiConverterTypeTeleportPlanOptions = (() => {
              FfiConverterOptionalSequenceString.allocationSize(value.stateItems) +
              FfiConverterSequenceTypeTeleportSensitiveGroup.allocationSize(value.sensitiveGroups) +
              FfiConverterOptionalString.allocationSize(value.scope) +
-             FfiConverterOptionalBoolean.allocationSize(value.launch);
+             FfiConverterOptionalBoolean.allocationSize(value.launch) +
+             FfiConverterOptionalString.allocationSize(value.profile);
 
         }
     };

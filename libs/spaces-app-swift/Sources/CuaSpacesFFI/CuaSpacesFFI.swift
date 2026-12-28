@@ -53045,6 +53045,11 @@ public struct TeleportPlanOptions: Equatable, Hashable {
      * Launch the app when done (default true).
      */
     public var launch: Bool?
+    /**
+     * Browser profile to read (a name such as `Profile 1`, or a path);
+     * `None` reads `Default`. Listed items and the run's capture use it.
+     */
+    public var profile: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -53070,13 +53075,18 @@ public struct TeleportPlanOptions: Equatable, Hashable {
          */scope: String? = nil,
         /**
          * Launch the app when done (default true).
-         */launch: Bool? = nil) {
+         */launch: Bool? = nil,
+        /**
+         * Browser profile to read (a name such as `Profile 1`, or a path);
+         * `None` reads `Default`. Listed items and the run's capture use it.
+         */profile: String? = nil) {
         self.moves = moves
         self.files = files
         self.stateItems = stateItems
         self.sensitiveGroups = sensitiveGroups
         self.scope = scope
         self.launch = launch
+        self.profile = profile
     }
 
 
@@ -53100,7 +53110,8 @@ public struct FfiConverterTypeTeleportPlanOptions: FfiConverterRustBuffer {
                 stateItems: FfiConverterOptionSequenceString.read(from: &buf),
                 sensitiveGroups: FfiConverterSequenceTypeTeleportSensitiveGroup.read(from: &buf),
                 scope: FfiConverterOptionString.read(from: &buf),
-                launch: FfiConverterOptionBool.read(from: &buf)
+                launch: FfiConverterOptionBool.read(from: &buf),
+                profile: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -53111,6 +53122,7 @@ public struct FfiConverterTypeTeleportPlanOptions: FfiConverterRustBuffer {
         FfiConverterSequenceTypeTeleportSensitiveGroup.write(value.sensitiveGroups, into: &buf)
         FfiConverterOptionString.write(value.scope, into: &buf)
         FfiConverterOptionBool.write(value.launch, into: &buf)
+        FfiConverterOptionString.write(value.profile, into: &buf)
     }
 }
 

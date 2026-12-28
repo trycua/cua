@@ -1089,7 +1089,7 @@ extension WebUIBridge {
             }
             let plan = try await teleport.plan(app: sdk, space: space, options: TeleportPlanOptions(
                 moves: move, files: args["files"] as? [String] ?? [], stateItems: nil,
-                sensitiveGroups: groups, scope: nil, launch: true))
+                sensitiveGroups: groups, scope: nil, launch: true, profile: Self.profile(args)))
             let view = appTeleportPlan(plan: plan)
             teleportPlans[try spaceId(args)] = (view.json, plan, view.app.providerId)
             return BridgeValue.encode(view)

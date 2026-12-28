@@ -99,6 +99,7 @@ export function teleportMethods(ctx: BridgeContext): Handlers {
         sensitiveGroups: groupsOf(native, args.sensitiveGroups),
         scope: undefined,
         launch: true,
+        profile: optionalString(args, "profile") ?? undefined,
       });
       const view = native.appTeleportPlan(plan);
       cache.keepPlan(spaceId(args), { json: view.json, plan, providerId: view.app.providerId });

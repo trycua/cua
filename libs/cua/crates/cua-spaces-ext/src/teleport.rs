@@ -389,6 +389,9 @@ pub struct ProviderInfo {
 /// The host-side providers (teleport sender).
 pub struct AppSessions {
     registry: ExportRegistry,
+    /// The host the built-in providers act on, when built over one. A named
+    /// browser profile gets a registry of its own over the same host.
+    host: Option<Arc<dyn HostEffects>>,
 }
 
 impl std::fmt::Debug for AppSessions {
@@ -402,18 +405,24 @@ impl std::fmt::Debug for AppSessions {
 impl AppSessions {
     /// Every built-in provider on the real host (the daemon's choice).
     pub fn builtin() -> Self {
-        Self::from_registry(ExportRegistry::with_builtin())
+        Self::with_host(cua_teleport::default_host())
     }
 
     /// Every built-in provider acting on `host` (tests pass a `FakeHost`).
     pub fn with_host(host: Arc<dyn HostEffects>) -> Self {
-        Self::from_registry(ExportRegistry::with_builtin_host(host))
+        Self {
+            registry: ExportRegistry::with_builtin_host(host.clone()),
+            host: Some(host),
+        }
     }
 
     /// An explicit registry (for example one provider with a fixed profile
     /// directory).
     pub fn from_registry(registry: ExportRegistry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            host: None,
+        }
     }
 
     /// The export registry (for the UX catalog, `cua_teleport::ux`).
@@ -520,6 +529,33 @@ impl AppSessions {
             tm.app = app.to_ascii_lowercase();
         }
         Ok(tm)
+    }
+
+    /// The manifest for `app` on this host, reading `profile` (a browser
+    /// profile name or path) when named instead of the registry's default.
+    /// `None` or a blank selector is [`Self::manifest`] unchanged.
+    pub fn manifest_for_profile(
+        &self,
+        app: &str,
+        scope: TeleportScope,
+        profile: Option<&str>,
+    ) -> Result<TeleportManifest> {
+        let Some(profile) = profile.map(str::trim).filter(|p| !p.is_empty()) else {
+            return self.manifest(app, scope);
+        };
+        let Some(host) = &self.host else {
+            return Err(Error::TeleportRefused(format!(
+                "{app}: choosing the Chrome profile {profile:?} needs a session built on a host"
+            )));
+        };
+        let selected = Self {
+            registry: ExportRegistry::with_builtin_host_and_chrome_profile(
+                host.clone(),
+                Some(profile.to_string()),
+            ),
+            host: Some(host.clone()),
+        };
+        selected.manifest(app, scope)
     }
 
     /// Writes the approved items as a session bundle (through the provider's
@@ -1241,6 +1277,78 @@ mod tests {
         let firefox = catalog.iter().find(|p| p.id == "firefox").expect("firefox");
         assert!(!firefox.display_name.is_empty());
         assert!(catalog.iter().all(|p| !p.display_name.is_empty()));
+    }
+
+    /// The profile a plan names is the profile whose manifest (and items) it
+    /// reads; the default reads `Default`. This is what keeps a plan built for
+    /// Profile 2 from approving paths only found in Default.
+    #[test]
+    fn a_named_profile_reads_that_profiles_manifest() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home
+            .path()
+            .join(cua_teleport::layout::chrome::user_data_dir_for(
+                Platform::current(),
+            ));
+        for name in ["Default", "Profile 2"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("Preferences"), b"{}").unwrap();
+        }
+        let sessions =
+            AppSessions::with_host(Arc::new(providers::FakeHost::new().with_home(home.path())));
+        let paths = |profile: Option<&str>| -> Vec<String> {
+            sessions
+                .transfer_manifest("chrome", TransferScope::FullProfile, profile)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.rel_path)
+                .collect()
+        };
+        let default_paths = paths(None);
+        assert!(
+            default_paths
+                .iter()
+                .any(|p| p.ends_with("Default/Preferences")),
+            "{default_paths:?}"
+        );
+        assert!(
+            !default_paths.iter().any(|p| p.contains("Profile 2")),
+            "{default_paths:?}"
+        );
+        let named_paths = paths(Some("Profile 2"));
+        assert!(
+            named_paths
+                .iter()
+                .any(|p| p.ends_with("Profile 2/Preferences")),
+            "{named_paths:?}"
+        );
+        assert!(
+            !named_paths.iter().any(|p| p.contains("/Default/")),
+            "{named_paths:?}"
+        );
+        // Blank is the default, not a profile called " ".
+        assert_eq!(paths(Some("  ")), default_paths);
+        assert_eq!(
+            sessions
+                .manifest_for_profile("chrome", TeleportScope::Full, Some("Profile 2"))
+                .unwrap()
+                .items
+                .iter()
+                .map(|i| i.relative_path.clone())
+                .collect::<Vec<_>>(),
+            named_paths
+        );
+        // A session over a fixed registry has no host to build another
+        // profile from and says so rather than silently reading Default.
+        let fixed = AppSessions::from_registry(ExportRegistry::with_builtin_host(Arc::new(
+            providers::FakeHost::new().with_home(home.path()),
+        )));
+        let err = fixed
+            .manifest_for_profile("chrome", TeleportScope::Full, Some("Profile 2"))
+            .unwrap_err();
+        assert!(err.to_string().contains("Profile 2"), "{err}");
     }
 
     /// The real Claude Code manifest shape, to the byte counts it publishes.

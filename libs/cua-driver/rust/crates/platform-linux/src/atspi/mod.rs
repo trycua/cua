@@ -539,15 +539,7 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
     native::perform_action(pid, idx)
 }
 
-/// [`perform_action`] on the exact object a snapshot observed. Never re-walks
-/// or retargets by index: when the object is gone the error downcasts to
-/// [`native::CachedElementGone`] so the caller can refuse as stale.
-pub fn perform_action_observed(
-    req: crate::input::Request<'_>,
-    element: &cache::CachedElement,
-) -> Result<(String, bool, bool)> {
-    native::perform_action_ref(req, element.object()?)
-}
+pub use native::perform_action_observed;
 
 /// Whether the exact object a snapshot observed is on screen right now
 /// (its own state set carries `Showing`). Never re-walks.
@@ -606,14 +598,7 @@ pub fn list_windows_checked(
 /// `Ok(Some(action))` when an element was actuated, `Ok(None)` when no
 /// actionable element covers the point (caller falls back to the X11 path).
 pub fn perform_action_at_point(pid: u32, win_x: i32, win_y: i32) -> Result<Option<AtPointHit>> {
-    perform_action_at_point_in(
-        crate::input::Request::default(),
-        pid,
-        0,
-        win_x,
-        win_y,
-        false,
-    )
+    perform_action_at_point_in(crate::input::Request::default(), pid, 0, win_x, win_y)
 }
 
 pub use native::is_focus_taking_role;
@@ -625,17 +610,14 @@ pub use native::AtPointHit;
 /// 2. the toolkit's own `Component.GetAccessibleAtPoint` descent (O(depth));
 /// 3. the historical bounded full-walk hit-test (last resort, short budget).
 ///
-/// `skip_focus_roles`: the caller has a real pointer route to fall back to, so
-/// an entry / spin button / table cell under the point (whose `doAction` does
-/// not give it the keyboard focus a following `type_text` needs) is left
-/// alone and `Ok(None)` is returned; see [`is_focus_taking_role`].
+/// Like an element click, a hit on a [focus-taking role](is_focus_taking_role)
+/// needs a pointer press. Leave it to the caller to press or refuse.
 pub fn perform_action_at_point_in(
     req: crate::input::Request<'_>,
     pid: u32,
     xid: u64,
     win_x: i32,
     win_y: i32,
-    skip_focus_roles: bool,
 ) -> Result<Option<AtPointHit>> {
     if xid != 0 {
         if let Some((ox, oy)) = native::x11_window_origin(xid) {
@@ -656,7 +638,7 @@ pub fn perform_action_at_point_in(
                 }
             }
             if let Some((idx, element)) = cache::hit_test(pid, xid, win_x + ox, win_y + oy) {
-                if skip_focus_roles && is_focus_taking_role(&element.role) {
+                if is_focus_taking_role(&element.role) {
                     return Ok(None);
                 }
                 if native::is_container_role(&element.role)
@@ -670,12 +652,12 @@ pub fn perform_action_at_point_in(
                         "cached hit-test element {idx} (pid {pid}) is a {} container; skipping",
                         element.role
                     );
-                } else if let Some(object_ref) = element.object_ref {
-                    match native::perform_action_ref(req, &object_ref) {
+                } else if let Some(object_ref) = &element.object_ref {
+                    match perform_action_observed(req, &element) {
                         Ok((action, _, _)) => {
                             return Ok(Some(AtPointHit::fired(
                                 action,
-                                element.role.clone(),
+                                element.role,
                                 String::new(),
                                 object_ref.path.clone(),
                             )))
@@ -690,8 +672,8 @@ pub fn perform_action_at_point_in(
         }
     }
     walk_unless_fired(
-        native::perform_action_at_point_in(req, pid, xid, win_x, win_y, skip_focus_roles),
-        || native::perform_action_at_point(req, pid, win_x, win_y, skip_focus_roles),
+        native::perform_action_at_point_in(req, pid, xid, win_x, win_y),
+        || native::perform_action_at_point(req, pid, win_x, win_y),
     )
 }
 

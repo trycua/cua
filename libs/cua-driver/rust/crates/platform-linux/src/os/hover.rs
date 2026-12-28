@@ -13,7 +13,8 @@ use super::{
 use crate::{
     input::{
         action::spawn_blocking_bounded, clamp_hover_dwell, focus_guard::guarded,
-        send_real_pointer_hover, send_virtual_pointer_hover, HoverObservation, VirtualPointerHover,
+        focus_report::with_focus_guard, send_real_pointer_hover, send_virtual_pointer_hover,
+        HoverObservation, VirtualPointerHover,
     },
     wayland::{
         agent_seat::{self, Action, DeliveryRoute::Background},
@@ -183,9 +184,8 @@ async fn hover_x11(
         guarded(req, Some(pid), || {
             send_virtual_pointer_hover(req, &cursor_id, &hover)
         })
-        .map(|(seen, _)| seen)
     });
-    let seen = worked(sent.await)?;
+    let (seen, guard) = worked(sent.await)?;
     // Tooltip text from the accessibility tree, when a popup appeared.
     let texts = if seen.popups.is_empty() {
         Vec::new()
@@ -194,7 +194,7 @@ async fn hover_x11(
             .await
             .unwrap_or_default()
     };
-    Ok(observed(seen, &texts))
+    Ok(with_focus_guard(observed(seen, &texts), guard.as_ref()))
 }
 
 /// GTK 3 shows a tooltip only to the core pointer.

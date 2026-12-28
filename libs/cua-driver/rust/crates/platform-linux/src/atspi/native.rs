@@ -6867,13 +6867,6 @@ pub(crate) fn is_container_role(role: &str) -> bool {
     )
 }
 
-/// Item roles a click selects rather than activates when they expose no
-/// Action of their own (Nautilus file `canvas` items, GTK list rows / cells).
-/// A spreadsheet / grid cell. Selecting one through its table's `Selection`
-/// interface marks it (LibreOffice Calc highlights the cell) but does not
-/// move the cell cursor, so text typed afterwards still lands in the
-/// previously active cell (A1 on a fresh sheet). With a real pointer
-/// available, a click on a cell must be a real press.
 fn is_cell_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
@@ -6881,6 +6874,8 @@ fn is_cell_role(role: &str) -> bool {
     )
 }
 
+/// Item roles a click selects rather than activates when they expose no
+/// Action of their own (Nautilus file `canvas` items, GTK list rows / cells).
 fn is_selectable_item_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
@@ -8078,6 +8073,13 @@ pub(crate) mod input_dispatch_tests {
     struct Button(Arc<Mutex<Vec<String>>>);
     #[zbus::interface(name = "org.a11y.atspi.Action")]
     impl Button {
+        #[zbus(property, name = "NActions")]
+        fn n_actions(&self) -> i32 {
+            1
+        }
+        fn get_name(&self, _index: i32) -> String {
+            "press".into()
+        }
         fn do_action(&self, index: i32) -> zbus::fdo::Result<bool> {
             self.0.lock().unwrap().push(format!("action:{index}"));
             match index {
@@ -8092,13 +8094,11 @@ pub(crate) mod input_dispatch_tests {
     const LABELS: &str = "/org/a11y/atspi/accessible/label";
     const LABEL_REPLIES: [&str; 4] = ["acts", "declines", "raises", "stalls"];
 
-    /// A `label` with an Action: a passive node the at-point hit-test fires
-    /// only as its last resort.
-    struct Label;
+    struct ClickTarget(&'static str);
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
-    impl Label {
+    impl ClickTarget {
         fn get_role_name(&self) -> String {
-            "label".into()
+            self.0.into()
         }
         fn get_interfaces(&self) -> Vec<String> {
             vec![
@@ -8108,7 +8108,7 @@ pub(crate) mod input_dispatch_tests {
         }
         #[zbus(property)]
         fn name(&self) -> String {
-            "Label".into()
+            self.0.into()
         }
     }
 
@@ -8218,7 +8218,7 @@ pub(crate) mod input_dispatch_tests {
             for reply in LABEL_REPLIES {
                 let path = format!("{LABELS}/{reply}");
                 service = service
-                    .serve_at(path.clone(), Label)
+                    .serve_at(path.clone(), ClickTarget("label"))
                     .unwrap()
                     .serve_at(
                         path,
@@ -8629,6 +8629,63 @@ pub(crate) mod input_dispatch_tests {
         );
     }
 
+    async fn hit_node(client: &zbus::Connection, path: String) -> super::HitNode<'_> {
+        let acc = super::AccessibleProxy::builder(client)
+            .destination(SERVICE)
+            .unwrap()
+            .path(path.clone())
+            .unwrap()
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+        super::HitNode {
+            acc,
+            oref: super::RawObjectRef {
+                name: SERVICE.into(),
+                path,
+            },
+        }
+    }
+
+    #[test]
+    fn at_point_never_presses_focus_taking_controls() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let Some((_bus, service, client)) = fake_accessible(log.clone()) else {
+            return;
+        };
+        runtime().block_on(async {
+            for (i, role) in [
+                "combo box",
+                "entry",
+                "text",
+                "spin button",
+                "table cell",
+                "push button",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let path = format!("{PATH}/target{i}");
+                let server = service.object_server();
+                server.at(path.as_str(), ClickTarget(role)).await.unwrap();
+                server.at(path.as_str(), Button(log.clone())).await.unwrap();
+                let chain = [hit_node(&client, path).await];
+                let hit = super::actuate_chain(crate::input::Request::default(), &chain, 380, 72)
+                    .await
+                    .unwrap();
+                let sent = std::mem::take(&mut *log.lock().unwrap());
+                if role == "push button" {
+                    assert_eq!(hit.unwrap().action, "press");
+                    assert_eq!(sent, ["action:0"]);
+                } else {
+                    assert!(hit.is_none(), "{role}");
+                    assert!(sent.is_empty(), "{role}: {sent:?}");
+                }
+            }
+        });
+    }
+
     #[test]
     fn a_passive_hit_that_was_sent_never_reaches_the_full_walk() {
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -8639,27 +8696,10 @@ pub(crate) mod input_dispatch_tests {
         // it, then the tier decision says whether the full walk runs.
         let click = |reply: &str| {
             let path = format!("{LABELS}/{reply}");
-            let chain = runtime().block_on(async {
-                let acc = super::AccessibleProxy::builder(&client)
-                    .destination(SERVICE)
-                    .unwrap()
-                    .path(path.clone())
-                    .unwrap()
-                    .cache_properties(zbus::proxy::CacheProperties::No)
-                    .build()
-                    .await
-                    .unwrap();
-                vec![super::HitNode {
-                    acc,
-                    oref: super::RawObjectRef {
-                        name: SERVICE.into(),
-                        path,
-                    },
-                }]
-            });
+            let chain = [runtime().block_on(hit_node(&client, path))];
             let live = bounded_for(
                 Duration::from_millis(600),
-                super::actuate_chain(crate::input::Request::default(), &chain, 1, 1, false),
+                super::actuate_chain(crate::input::Request::default(), &chain, 1, 1),
                 || Ok(None),
             );
             let mut walked = false;
@@ -8724,19 +8764,24 @@ async fn live_accessible<'a>(
     Ok((acc, role))
 }
 
-/// [`perform_action`] on a snapshot-cached element identity. Same contract:
-/// `Ok((action_name, suspected_noop))`. Errors when the object no longer
-/// exists, so that the caller can refuse the token as stale.
+/// [`perform_action`] on the exact object a snapshot observed. A stale
+/// target yields [`CachedElementGone`], never a retry by live index.
 /// [`InputMayHaveLanded`]: the action was sent and must not be repeated.
-pub fn perform_action_ref(
+pub fn perform_action_observed(
     req: crate::input::Request<'_>,
-    object_ref: &ObjectRef,
+    element: &super::snapshot::CachedElement,
 ) -> Result<(String, bool, bool)> {
+    let object_ref = element.object()?;
     bounded_for(
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
             let (acc, role) = live_accessible(conn, object_ref).await?;
+            // Both token and pixel clicks chose this route using the snapshot.
+            // A reused object path must not turn a safe press into a focus grab.
+            if is_focus_taking_role(&role) && !is_focus_taking_role(&element.role) {
+                return Err(CachedElementGone(format!("element changed role to {role}")).into());
+            }
             let proxies = acc
                 .proxies()
                 .await
@@ -9259,7 +9304,6 @@ pub fn perform_action_at_point_in(
     xid: u64,
     win_x: i32,
     win_y: i32,
-    skip_focus_roles: bool,
 ) -> Result<Option<AtPointHit>> {
     bounded_for(
         INPUT_QUERY_BUDGET,
@@ -9314,7 +9358,7 @@ pub fn perform_action_at_point_in(
                     // cover the point (or cannot hit-test). Try the next one.
                     continue;
                 }
-                return actuate_chain(req, &chain, hit_x, hit_y, skip_focus_roles).await;
+                return actuate_chain(req, &chain, hit_x, hit_y).await;
             }
             Ok(None)
         },
@@ -9458,35 +9502,31 @@ async fn actuate_chain(
     chain: &[HitNode<'_>],
     win_x: i32,
     win_y: i32,
-    skip_focus_roles: bool,
 ) -> Result<Option<AtPointHit>> {
     let deepest = chain.len() - 1;
     let mut deepest_role = String::new();
-    let mut deepest_name = String::new();
     let mut deepest_has_action = false;
     let mut passive_fallback: Option<(usize, String, String, Vec<String>)> = None;
     for (depth, node) in chain.iter().enumerate().rev() {
         let Some(Ok(role)) = accessible_role_name(&node.acc).await else {
             continue;
         };
+        if is_focus_taking_role(&role) {
+            // Neither selecting a cell nor firing an ancestor replaces a press.
+            return Ok(None);
+        }
         let Some(Ok(ifaces)) = call(node.acc.get_interfaces()).await else {
             continue;
         };
         let has_action = ifaces.contains(Interface::Action);
         if depth == deepest {
             deepest_role = role.clone();
-            deepest_name = call(node.acc.name())
-                .await
-                .and_then(|r| r.ok())
-                .unwrap_or_default();
             deepest_has_action = has_action;
         }
         if depth != deepest && !deepest_has_action && is_selectable_item_role(&role) {
             // The point is on a label / icon inside a file or list item: a
             // plain click selects that item.
-            if let Some(hit) =
-                select_item_in_chain(chain, depth, &role, &deepest_name, skip_focus_roles).await
-            {
+            if let Some(hit) = select_item_in_chain(chain, depth).await {
                 return Ok(Some(hit));
             }
             dlog!(
@@ -9510,14 +9550,12 @@ async fn actuate_chain(
             // advertise `open`, which launched the file). Select it through
             // the container; only fall back to the item's action when the
             // container cannot select.
-            if let Some(hit) =
-                select_item_in_chain(chain, deepest, &role, &deepest_name, skip_focus_roles).await
-            {
+            if let Some(hit) = select_item_in_chain(chain, deepest).await {
                 return Ok(Some(hit));
             }
             if actions.iter().any(|a| normalized_action_verb(a) == "open") {
                 dlog!(
-                    "hit-test ({win_x},{win_y}) -> {role:?} {deepest_name:?} only offers `open`; leaving the selection to a real click"
+                    "hit-test ({win_x},{win_y}) -> {role:?} only offers `open`; leaving the selection to a real click"
                 );
                 return Ok(None);
             }
@@ -9535,14 +9573,7 @@ async fn actuate_chain(
                     "hit-test ({win_x},{win_y}) -> depth {depth} role={role:?} is a container over {deepest_role:?}: not firing {:?}",
                     activation_index(&role, &actions).and_then(|i| actions.get(i))
                 );
-                return Ok(select_item_in_chain(
-                    chain,
-                    deepest,
-                    &deepest_role,
-                    &deepest_name,
-                    skip_focus_roles,
-                )
-                .await);
+                return Ok(select_item_in_chain(chain, deepest).await);
             }
             continue;
         };
@@ -9555,15 +9586,6 @@ async fn actuate_chain(
                 passive_fallback = Some((depth, role.clone(), name, actions.clone()));
             }
             continue;
-        }
-        if skip_focus_roles && is_focus_taking_role(&role) {
-            // The caller has a real pointer: an entry / spin button /
-            // cell gets the focus from a real press, not from
-            // `doAction`. Fall through to that route.
-            dlog!(
-                "hit-test ({win_x},{win_y}) -> depth {depth} role={role:?}: focus-taking, leaving it to a real click"
-            );
-            return Ok(None);
         }
         dlog!(
             "hit-test ({win_x},{win_y}) -> depth {depth} role={role:?} name={name:?} path={} action={:?}",
@@ -9593,15 +9615,7 @@ async fn actuate_chain(
         }
     }
     if !deepest_has_action && is_selectable_item_role(&deepest_role) {
-        if let Some(hit) = select_item_in_chain(
-            chain,
-            deepest,
-            &deepest_role,
-            &deepest_name,
-            skip_focus_roles,
-        )
-        .await
-        {
+        if let Some(hit) = select_item_in_chain(chain, deepest).await {
             return Ok(Some(hit));
         }
     }
@@ -9636,16 +9650,8 @@ async fn actuate_chain(
 /// label -> `canvas` item -> `layered pane` with Selection) is cleared-and-
 /// selected (`ClearSelection` + `SelectChild(index_in_parent)`) and read back
 /// with `IsChildSelected`. `None` when nothing on the chain selects, the
-/// toolkit refused, or the item is a grid cell and a real pointer is
-/// available (`real_pointer_available`) — the caller then falls back to a
-/// real pointer press.
-async fn select_item_in_chain(
-    chain: &[HitNode<'_>],
-    from_depth: usize,
-    _role_hint: &str,
-    _name_hint: &str,
-    real_pointer_available: bool,
-) -> Option<AtPointHit> {
+/// toolkit refused, or the item needs a real press to move the cell cursor.
+async fn select_item_in_chain(chain: &[HitNode<'_>], from_depth: usize) -> Option<AtPointHit> {
     for item_depth in (1..=from_depth.min(chain.len() - 1)).rev() {
         let item = &chain[item_depth];
         let parent = &chain[item_depth - 1];
@@ -9655,7 +9661,7 @@ async fn select_item_in_chain(
         if !is_selectable_item_role(&item_role) {
             continue;
         }
-        if real_pointer_available && is_cell_role(&item_role) {
+        if is_cell_role(&item_role) {
             // `Selection.SelectChild` marks a Calc cell without moving the
             // cell cursor: a following type_text would land in the old
             // active cell. The caller's real press both selects and
@@ -10338,7 +10344,6 @@ pub fn perform_action_at_point(
     pid: u32,
     win_x: i32,
     win_y: i32,
-    skip_focus_roles: bool,
 ) -> Result<Option<AtPointHit>> {
     bounded_for(
         INPUT_QUERY_BUDGET,
@@ -10400,7 +10405,7 @@ pub fn perform_action_at_point(
                 return Ok(None);
             };
             let target = &visited[idx];
-            if skip_focus_roles && is_focus_taking_role(&target.role) {
+            if is_focus_taking_role(&target.role) {
                 return Ok(None);
             }
             if is_selectable_item_role(&target.role) {
@@ -10539,15 +10544,9 @@ pub fn perform_action_at_screen_point(
     )
 }
 
-/// Roles that draw text/graphics but don't *do* anything when actuated. GTK4
-/// nests a `label` inside every `button` with a near-identical (slightly
-/// smaller) frame, so an area-only hit-test lands on the inert label —
-/// `do_action` is a silent no-op (the "false success"). Treat these as
-/// last-resort click targets.
-/// AT-SPI roles whose `activate`/`press` action does not move the widget
-/// focus into them (Chromium and GTK entries, spin buttons, sliders, table
-/// cells), so a following keystroke would land elsewhere; a real pointer
-/// click at the point is what a user does.
+/// An X11 background click on these controls needs a pointer press.
+/// An AT-SPI action can leave the caret elsewhere or open a combo box
+/// popup that grabs the user's keyboard, even when no pointer is available.
 pub fn is_focus_taking_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
@@ -10573,6 +10572,11 @@ pub(crate) fn is_tooltip_role(role: &str) -> bool {
     )
 }
 
+/// Roles that draw text/graphics but don't *do* anything when actuated. GTK4
+/// nests a `label` inside every `button` with a near-identical (slightly
+/// smaller) frame, so an area-only hit-test lands on the inert label —
+/// `do_action` is a silent no-op (the "false success"). Treat these as
+/// last-resort click targets.
 pub(crate) fn is_passive_role(role: &str) -> bool {
     matches!(
         role,

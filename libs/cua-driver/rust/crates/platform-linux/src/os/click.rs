@@ -535,10 +535,7 @@ impl Native {
         // Whatever the action opens may take the focus: guard and restore.
         let sent = spawn_blocking_bounded("click", foreground_budget(0), move |req| {
             guarded(req, Some(pid), || {
-                // An entry, spin button or cell needs a press to take the
-                // focus for a following type_text, so its action is no click.
-                let skip_focus_roles = accessible_only || real_pointer_input_available();
-                match perform_action_at_point_in(req, pid, xid, x, y, skip_focus_roles) {
+                match perform_action_at_point_in(req, pid, xid, x, y) {
                     Err(error) if !input_may_have_landed(&error) => Ok(None),
                     hit => hit,
                 }

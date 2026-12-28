@@ -305,8 +305,13 @@ struct LumeChannelTests {
         #expect(tail["error"] == nil)
 
         // lume-local logs info|error|all
-        #expect(Logs.readLogFile(path: info) == "one\ntwo\nthree")
-        #expect(Logs.readLogFile(path: error) == "boom")
+        var output = Data()
+        try Logs.write(
+            [.init(name: "Info", path: info), .init(name: "Error", path: error)], lines: nil
+        ) { output.append($0) }
+        #expect(
+            String(decoding: output, as: UTF8.self)
+                == "=== Info Logs ===\none\ntwo\nthree\n\n=== Error Logs ===\nboom\n")
 
         // Without the variable the same readers look in ~/Library/Logs/lume-local, not in the custom directory.
         let fallback = LumeChannel.local.lumeDaemonLogPath(environment: [:], userHome: fakeHome)

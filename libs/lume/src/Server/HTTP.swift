@@ -19,6 +19,8 @@ struct HTTPRequest {
         self.body = body
     }
 
+    var pathWithoutQuery: String { String(path.prefix { $0 != "?" }) }
+
     /// The value of header `name`, matched without case. Repeated headers are
     /// joined with ", ", so a second value is never silently dropped.
     func header(_ name: String) -> String? {
@@ -81,6 +83,7 @@ struct HTTPResponse {
         case forbidden = 403
         case conflict = 409
         case notFound = 404
+        case payloadTooLarge = 413
         case unsupportedMediaType = 415
         case internalServerError = 500
         
@@ -93,6 +96,7 @@ struct HTTPResponse {
             case .forbidden: return "Forbidden"
             case .conflict: return "Conflict"
             case .notFound: return "Not Found"
+            case .payloadTooLarge: return "Payload Too Large"
             case .unsupportedMediaType: return "Unsupported Media Type"
             case .internalServerError: return "Internal Server Error"
             }

@@ -372,6 +372,25 @@ async fn files_are_read_only_and_cannot_escape() {
 }
 
 #[tokio::test]
+async fn callers_with_non_ascii_names_open_private_and_team_shares() {
+    let r = rig(GatewayConfig::default()).await;
+    let private = mk(Access::Private, Target::Port { port: r.up }, None);
+    let team = mk(Access::Team, Target::Port { port: r.up }, None);
+    r.store.add(private.clone()).unwrap();
+    r.store.add(team.clone()).unwrap();
+    for name in [r"Zo\u00eb", r"\u7530\u4e2d", r"\ud83e\udd80", r"\u007f"] {
+        let owner = format!(r#"{{"account":"alice","name":"{name}","role":"owner","teams":[]}}"#);
+        let member =
+            format!(r#"{{"account":"bob","name":"{name}","role":"shared","teams":["t1"]}}"#);
+        for (share, caller) in [(&private, &owner), (&team, &member)] {
+            let path = format!("/share/{}/", share.key);
+            let (code, _, body) = req(&r.sock, "GET", &path, &[(CALLER_HEADER, caller)]).await;
+            assert_eq!(code, 200, "{caller}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_malformed_caller_header_fails_closed() {
     let r = rig(GatewayConfig::default()).await;
     let s = mk(Access::Private, Target::Port { port: r.up }, None);

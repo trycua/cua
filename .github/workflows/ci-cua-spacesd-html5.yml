@@ -11,12 +11,16 @@ on:
     paths:
       - "libs/cua/crates/cua-spacesd-html5/**"
       - "libs/cua/proto/**"
+      - "apps/cua-spaces-mobile/src/data/live/gen/**"
+      - "apps/cua-spaces-mobile/scripts/sync-proto.mjs"
       - ".github/workflows/ci-cua-spacesd-html5.yml"
   push:
     branches: [main]
     paths:
       - "libs/cua/crates/cua-spacesd-html5/**"
       - "libs/cua/proto/**"
+      - "apps/cua-spaces-mobile/src/data/live/gen/**"
+      - "apps/cua-spaces-mobile/scripts/sync-proto.mjs"
       - ".github/workflows/ci-cua-spacesd-html5.yml"
   workflow_dispatch:
 
@@ -58,6 +62,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - run: pnpm check
+      # The phone app commits a copy of src/gen, which `pnpm check` just proved current.
+      - name: Phone app's copy of the generated client
+        run: node "$GITHUB_WORKSPACE/apps/cua-spaces-mobile/scripts/sync-proto.mjs" --check
 
   rust:
     if: ${{ !startsWith(github.head_ref, 'release-please--branches--') }}

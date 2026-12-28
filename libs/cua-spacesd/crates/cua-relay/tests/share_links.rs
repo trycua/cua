@@ -297,7 +297,7 @@ impl Env {
     }
 
     fn private_host(&self, sid: &str) -> String {
-        format!("s{sid}-{}.{DOMAIN}", &self.machine[..12])
+        format!("s{sid}-{}.{DOMAIN}", &self.machine[..16])
     }
 
     fn public_host(&self, token: &str) -> String {
@@ -974,14 +974,17 @@ async fn share_origins_belong_to_the_app_and_resolve_one_machine() {
     assert_eq!(r.status(), StatusCode::OK);
     let seen: Value = r.json().await.unwrap();
     assert_eq!(seen["uri"], format!("/share/{SID}/healthz"));
-    // An unknown machine prefix is not a share.
-    let r = env
-        .get(&format!("s{SID}-ffffffffffff.{DOMAIN}"), "/")
-        .bearer_auth(env.token("ada"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    // Only the machine's exact label resolves: not another one, a shorter
+    // prefix of the id, or the whole id.
+    for label in ["ffffffffffffffff", &env.machine[..12], &env.machine] {
+        let r = env
+            .get(&format!("s{SID}-{label}.{DOMAIN}"), "/")
+            .bearer_auth(env.token("ada"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "{label}");
+    }
     // The machine's own origin keeps HTML blocked and cookies stripped.
     let r = env
         .get(
@@ -996,31 +999,68 @@ async fn share_origins_belong_to_the_app_and_resolve_one_machine() {
         "application/octet-stream"
     );
     assert!(!r.headers().contains_key(header::SET_COOKIE));
-    // A machine id prefix that two machines share resolves to neither.
-    let two = format!("{}0000", &env.machine[..28]);
-    let reg = env
+}
+
+#[tokio::test]
+async fn a_similar_machine_id_leaves_existing_share_links_alone() {
+    let env = Env::start(Opts::default()).await;
+    let register = |user: &str, id: &str| {
+        env.http
+            .post(format!("{}/v1/machines", env.base))
+            .bearer_auth(env.token(user))
+            .json(&json!({"id": id, "name": "other"}))
+            .send()
+    };
+    let label = &env.machine[..16];
+    // Neither another account nor the same one can register an id that
+    // would get the same share label.
+    for (user, id) in [
+        ("bob", format!("{label}extra")),
+        ("bob", label.to_owned()),
+        ("ada", format!("{}0000", &env.machine[..28])),
+    ] {
+        let r = register(user, &id).await.unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT, "{user} {id}");
+    }
+    // An id of another form gets a label of its own, returned to the client.
+    let r = register("bob", &format!("space-{label}")).await.unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED);
+    let reg: Value = r.json().await.unwrap();
+    let issued = reg["machine"]["share_label"].as_str().unwrap().to_owned();
+    assert_eq!(issued.len(), 16);
+    assert_ne!(issued, label);
+    // The machine's private and public links serve as before.
+    let r = env
+        .get(&env.private_host(SID), "/x")
+        .bearer_auth(env.token("ada"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let seen: Value = r.json().await.unwrap();
+    assert_eq!(seen["uri"], format!("/share/{SID}/x"));
+    let r = env.get(&env.public_host(TOKEN), "/x").send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    // The other machine's label leads to the other machine only.
+    let r = env
+        .get(&format!("s{SID}-{issued}.{DOMAIN}"), "/x")
+        .bearer_auth(env.token("ada"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    // The directory lists the label.
+    let r: Value = env
         .http
-        .post(format!("{}/v1/machines", env.base))
-        .bearer_auth(env.token("ada"))
-        .json(&json!({"id": two, "name": "twin"}))
-        .send()
-        .await
-        .unwrap();
-    assert!(reg.status().is_success(), "{}", reg.status());
-    let r = env
-        .get(&env.private_host(SID), "/")
+        .get(format!("{}/v1/machines/{}", env.base, env.machine))
         .bearer_auth(env.token("ada"))
         .send()
         .await
-        .unwrap();
-    assert_eq!(r.status(), StatusCode::NOT_FOUND, "ambiguous prefix");
-    let r = env
-        .get(&format!("s{SID}-{}.{DOMAIN}", env.machine), "/")
-        .bearer_auth(env.token("ada"))
-        .send()
+        .unwrap()
+        .json()
         .await
         .unwrap();
-    assert_eq!(r.status(), StatusCode::OK, "the full id names one machine");
+    assert_eq!(r["share_label"], label);
 }
 
 #[tokio::test]

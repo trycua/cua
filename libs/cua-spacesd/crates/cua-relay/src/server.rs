@@ -1340,6 +1340,15 @@ impl Relay {
                     "computer id is connected with a relay token".into(),
                 ));
             }
+            // A machine on a static token has no record, so the directory
+            // cannot see that it uses the label this id would get.
+            if self.directory.get(id).is_none() {
+                if let Some(label) = crate::share_web::derived_label(id) {
+                    if !static_ids_with_label(&machines, &label).is_empty() {
+                        return Err(crate::directory::share_label_conflict());
+                    }
+                }
+            }
             self.directory
                 .begin_register(who, id, name, allow, confirmed)?
         };
@@ -1399,6 +1408,16 @@ impl Relay {
         self.mesh.drop_devices(account, |id| {
             self.devices.get(id).is_none_or(|d| d.revoked_at.is_some())
         });
+    }
+
+    /// The machine connected with a static relay token whose id derives
+    /// share label `label`, when exactly one does.
+    pub(crate) fn static_id_for_share_label(&self, label: &str) -> Option<String> {
+        let machines = self.machines.lock().expect("machines");
+        match static_ids_with_label(&machines, label)[..] {
+            [id] => Some(id.to_owned()),
+            _ => None,
+        }
     }
 
     /// Connected machine ids.
@@ -2494,7 +2513,7 @@ fn route_ex(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Option<Routed> {
 /// Where a browser that opened a path-mode share link
 /// (`<relay>/m/<id>/share/<key>/…`, `…/share/pub/<token>/…`) on a relay that
 /// now has a host domain and keeps path mode should go instead: the same
-/// path on the share's own origin, `<s|p><key>-<id prefix>.<domain>`.
+/// path on the share's own origin, `<s|p><key>-<share label>.<domain>`.
 ///
 /// Only requests without an account credential header are redirected (a
 /// browser never sends one; a tool that does keeps getting path mode), and
@@ -2515,8 +2534,12 @@ fn legacy_share_redirect(relay: &Relay, uri: &Uri, headers: &HeaderMap) -> Optio
         crate::share_web::ShareKind::Public => ('p', format!("/share/pub/{sid}")),
         crate::share_web::ShareKind::Private => ('s', format!("/share/{sid}")),
     };
-    let id_prefix: String = id.chars().take(16).collect();
-    let label = format!("{letter}{sid}-{id_prefix}");
+    let derived = crate::share_web::derived_label(id)?;
+    let machine = relay
+        .directory
+        .get(id)
+        .map_or(derived, |record| record.share_label);
+    let label = format!("{letter}{sid}-{machine}");
     crate::share_web::parse_label(&label)?;
     let path = tail.strip_prefix(&base)?;
     let path = if path.is_empty() { "/" } else { path };
@@ -3102,6 +3125,22 @@ pub(crate) struct Authorized {
     pub(crate) ticket_user: Option<String>,
     /// When the request was authorized.
     pub(crate) at: crate::grants::Stamp,
+}
+
+/// Ids of the `machines` connected with a static relay token that derive
+/// share label `label`.
+fn static_ids_with_label<'a>(
+    machines: &'a HashMap<String, Arc<Machine>>,
+    label: &str,
+) -> Vec<&'a str> {
+    machines
+        .iter()
+        .filter(|(id, m)| {
+            matches!(m.registrant, Registrant::Static(_))
+                && crate::share_web::derived_label(id).as_deref() == Some(label)
+        })
+        .map(|(id, _)| id.as_str())
+        .collect()
 }
 
 /// A machine nobody owns or shares, standing in for an id that does not exist
@@ -5458,6 +5497,76 @@ mod tests {
         assert_eq!(join(), Err(refused));
         drop(erasing);
         assert_eq!(join(), Ok(()));
+    }
+
+    /// A machine on a static token has no directory record, yet its share
+    /// links keep naming it.
+    #[tokio::test]
+    async fn a_static_machine_keeps_the_share_label_it_uses() {
+        use tokio_util::compat::TokioAsyncReadCompatExt as _;
+        const LABEL: &str = "0123456789abcdef";
+        let relay = relay(Some("m.share.example"));
+        let id = format!("{LABEL}0000");
+        let (a, _b) = tokio::io::duplex(64);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let (handle, driver) = mux::spawn(
+            a.compat(),
+            yamux::Mode::Client,
+            tx,
+            mux::MAX_STREAMS,
+            mux::DEFAULT_WINDOW_BYTES,
+        );
+        relay.machines.lock().unwrap().insert(
+            id.clone(),
+            Arc::new(Machine {
+                id: id.clone(),
+                registrant: Registrant::Static(0),
+                token_sha256: None,
+                version: "0.0.0".into(),
+                phone_support: false,
+                connected_at: SystemTime::now(),
+                generation: 1,
+                handle,
+                counters: Arc::default(),
+                active: AtomicU32::new(0),
+                last_heartbeat: Mutex::new(Instant::now()),
+                abort: driver.abort_handle(),
+                clients_cut: Mutex::default(),
+                user_cuts: Mutex::default(),
+                clients: Mutex::default(),
+            }),
+        );
+        let ada = Identity {
+            user: "ada".into(),
+            account: "ada".into(),
+            email: None,
+            name: None,
+            auth_time: None,
+            issued_at: None,
+            mfa: false,
+            azp: None,
+            orgs: Vec::new(),
+        };
+        let other = format!("{LABEL}ffff");
+        let host = format!("saaaa1111bbbb2222-{LABEL}.m.share.example");
+        let serves = || relay.share_origin(&host).map(|(_, id)| id);
+        assert_eq!(serves().as_ref(), Some(&id));
+        assert!(matches!(
+            relay.register_machine(&ada, &other, None, None, true).await,
+            Err(DirectoryError::Conflict(_))
+        ));
+        assert_eq!(serves().as_ref(), Some(&id));
+
+        // Once it is gone the label can be registered, and the record wins
+        // over a static machine that derives the same one.
+        let machine = relay.machines.lock().unwrap().remove(&id).unwrap();
+        assert_eq!(serves(), None);
+        relay
+            .register_machine(&ada, &other, None, None, true)
+            .await
+            .unwrap();
+        relay.machines.lock().unwrap().insert(id, machine);
+        assert_eq!(serves(), Some(other));
     }
 
     /// A static join that lands after the registration route's early check:

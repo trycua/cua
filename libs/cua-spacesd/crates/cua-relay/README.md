@@ -331,7 +331,7 @@ cookies, no rendered HTML outside the viewer). The one exception is an old
 path-mode share link opened by a browser: a request for
 `/m/<id>/share/<key>/…` or `/m/<id>/share/pub/<token>/…` that carries no
 account credential header gets a `308` to the same path on the share's own
-origin (`<s|p><key>-<id prefix>.<host_domain>/…`). A tool that sends a
+origin (`<s|p><key>-<share label>.<host_domain>/...`). A tool that sends a
 bearer token keeps getting path mode. The hosted relay runs with this on
 while older clients are in use; turning it off is the full S6 setting.
 
@@ -406,9 +406,14 @@ the machine's own origin:
 | `s<16 hex>-<machine hex>.<domain>` | private or team (needs the account) | `/share/<id>/<path>` |
 | `p<40 hex>-<machine hex>.<domain>` | public (the 160-bit token is the credential) | `/share/pub/<token>/<path>` |
 
-`<machine hex>` is a prefix of at least 12 hex characters of the machine id
-(the whole id up to the 63-character label limit); it must name exactly one
-machine, else 404. On a share origin the relay serves none of its own routes
+`<machine hex>` is the machine's share label, which the relay assigns at
+registration and returns as `share_label` with the machine. Only the exact
+label resolves; any other is a 404. A label belongs to one machine: for an id
+that starts with 16 hex characters it is those characters (what older clients
+put in their links), and registering a second id that starts the same way is
+refused with 409. Any other id gets a label the relay issues.
+
+On a share origin the relay serves none of its own routes
 (`/healthz`, `/v1/...`): every path belongs to the app, except
 `/_cua/session`. The relay sets `x-forwarded-host` and `x-forwarded-proto`
 (replacing any client value) and removes `x-cua-share-caller`, the account

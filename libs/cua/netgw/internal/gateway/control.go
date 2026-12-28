@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"strings"
@@ -12,6 +13,15 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+
+	"github.com/trycua/cua/libs/cua/netgw/internal/serve"
+)
+
+const (
+	// maxControl is the most requests answered at once.
+	maxControl = 64
+	// maxRequest is the longest request line, in bytes.
+	maxRequest = 256
 )
 
 // ServeControl answers on ln until it closes, one request line per
@@ -24,21 +34,21 @@ import (
 //     address to that MAC address (how a host finds its guest's address),
 //     "no <why>" otherwise.
 func (g *Gateway) ServeControl(ln net.Listener) {
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			return
-		}
+	// Past the limit the next connection waits to be accepted.
+	slots := make(chan struct{}, maxControl)
+	serve.Accept(ln, func(c net.Conn) {
+		slots <- struct{}{}
 		go func() {
+			defer func() { <-slots }()
 			defer c.Close()
 			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-			line, err := bufio.NewReader(c).ReadString('\n')
+			line, err := bufio.NewReader(io.LimitReader(c, maxRequest)).ReadString('\n')
 			if err != nil {
 				return
 			}
 			fmt.Fprintln(c, g.probe(strings.TrimSpace(line)))
 		}()
-	}
+	})
 }
 
 func (g *Gateway) probe(line string) string {

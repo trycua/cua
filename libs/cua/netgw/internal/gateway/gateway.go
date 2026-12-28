@@ -14,11 +14,12 @@
 // pkg/virtualnetwork/virtualnetwork.go and pkg/virtualnetwork/services.go.
 // Changes by Cua: the stack's TCP and UDP handlers are the policy-checked
 // forwarders of this package (no NAT table, no ICMP forwarder, no HTTP
-// API; port forwards come from the configuration only), its DNS service is this package's filtering
-// resolver, and DHCP is optional.
+// API; port forwards come from the configuration only), its DNS service is
+// this package's filtering resolver, DHCP is optional, and one VM's port
+// (port.go) takes the place of the switch.
 
 // Package gateway is the Cua network gateway: a user-mode network (gVisor's
-// netstack, through gvisor-tap-vsock's switch, link and DHCP) for one VM,
+// netstack, through gvisor-tap-vsock's link and DHCP) for one VM,
 // where every connection the guest opens is checked against the rules
 // (policy package) before the gateway dials it from the host.
 package gateway
@@ -34,7 +35,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/containers/gvisor-tap-vsock/pkg/services/forwarder"
 	"github.com/containers/gvisor-tap-vsock/pkg/tap"
 	"github.com/containers/gvisor-tap-vsock/pkg/types"
 	log "github.com/sirupsen/logrus"
@@ -56,7 +56,7 @@ import (
 type Gateway struct {
 	cfg     *config.Config
 	stack   *stack.Stack
-	sw      *tap.Switch
+	port    *port
 	rules   *policy.Store
 	events  *events.Sink
 	network policy.Network
@@ -64,8 +64,9 @@ type Gateway struct {
 	dns     *resolver
 	// The names the resolver answered for each address ([bindings]).
 	bound *bindings
-	ports *forwarder.PortsForwarder
-	pool  *tap.IPPool
+	// The listeners of the published ports.
+	forwards []net.Listener
+	pool     *tap.IPPool
 	// The VM's tree (nil: none): its running members, by tree address.
 	tree *tree.Peers
 	// closed is closed by Close.
@@ -123,9 +124,8 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 	if err != nil {
 		return nil, fmt.Errorf("link: %w", err)
 	}
-	sw := tap.NewSwitch(false)
-	link.Connect(sw)
-	sw.Connect(link)
+	device := &port{link: link}
+	link.Connect(device)
 
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, arp.NewProtocol},
@@ -158,7 +158,7 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 	g := &Gateway{
 		cfg:    cfg,
 		stack:  s,
-		sw:     sw,
+		port:   device,
 		rules:  rules,
 		events: sink,
 		network: policy.Network{
@@ -176,6 +176,8 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 	}
 	if cfg.Tree != nil {
 		g.tree = tree.Open(cfg.Tree.Peers)
+		// A member that left the tree is no longer reachable.
+		g.tree.OnChange(func() { g.recheck(rules.Current()) })
 	}
 	s.SetTransportProtocolHandler(tcp.ProtocolNumber, g.tcpForwarder().HandlePacket)
 	s.SetTransportProtocolHandler(udp.ProtocolNumber, g.udpForwarder().HandlePacket)
@@ -184,12 +186,10 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 	if g.dns, err = newResolver(g); err != nil {
 		return nil, fmt.Errorf("dns: %w", err)
 	}
-	if len(cfg.Forwards) > 0 {
-		g.ports = forwarder.NewPortsForwarder(s)
-		for _, f := range cfg.Forwards {
-			if err := g.ports.Expose(types.TCP, f.Host, f.Guest); err != nil {
-				return nil, fmt.Errorf("forward %s: %w", f.Host, err)
-			}
+	for _, f := range cfg.Forwards {
+		if err := g.publish(f.Host, netip.MustParseAddrPort(f.Guest)); err != nil {
+			g.Close()
+			return nil, fmt.Errorf("forward %s: %w", f.Host, err)
 		}
 	}
 	if cfg.DHCP {
@@ -205,7 +205,7 @@ func New(cfg *config.Config, rules *policy.Store, sink *events.Sink) (*Gateway, 
 			return nil, fmt.Errorf("dhcp: %w", err)
 		}
 		go func() {
-			if err := srv.Serve(); err != nil {
+			if err := srv.Serve(); err != nil && !g.isClosed() {
 				log.Errorf("dhcp: %v", err)
 			}
 		}()
@@ -250,30 +250,59 @@ func (g *Gateway) treeSocket(dst netip.Addr) (string, bool) {
 	return g.tree.Socket(dst)
 }
 
-// Close stops the published ports and following the host's name servers.
+// Close stops the published ports, the open connections and flows, and the
+// network itself.
 func (g *Gateway) Close() error {
 	g.closeOnce.Do(func() { close(g.closed) })
-	if g.ports != nil {
-		return g.ports.Close()
+	var errs []error
+	for _, ln := range g.forwards {
+		if err := ln.Close(); !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
 	}
-	return nil
+	for _, fl := range g.conns.snapshot() {
+		fl.end()
+	}
+	g.stack.Close()
+	return errors.Join(errs...)
+}
+
+// isClosed reports whether Close was called.
+func (g *Gateway) isClosed() bool {
+	select {
+	case <-g.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 // AcceptVfkit serves a Virtualization.framework file-handle device.
 func (g *Gateway) AcceptVfkit(ctx context.Context, conn net.Conn) error {
-	return g.sw.Accept(ctx, conn, types.VfkitProtocol)
+	return g.port.serve(ctx, conn, false)
 }
 
 // AcceptQemu serves a QEMU -netdev stream connection.
 func (g *Gateway) AcceptQemu(ctx context.Context, conn net.Conn) error {
-	return g.sw.Accept(ctx, conn, types.QemuProtocol)
+	return g.port.serve(ctx, conn, true)
 }
 
 // judge is the answer of rules f for fl: for the names its address was
-// bound to when it opened, and for those it is bound to now.
+// bound to when it opened, and for those it is bound to now. What the rules
+// allow in the tree's range goes to a running member of this VM's tree
+// only, over TCP, never to the host's network.
 func (g *Gateway) judge(f *policy.File, fl *flow) policy.Verdict {
 	names := append(slices.Clone(fl.names), g.bound.names(fl.dst)...)
-	return f.DecideNamed(&g.network, fl.proto, fl.dst, fl.port, names)
+	v := f.DecideNamed(&g.network, fl.proto, fl.dst, fl.port, names)
+	if v.Accept && tree.Range.Contains(fl.dst) {
+		if fl.proto != policy.TCP {
+			return policy.Verdict{Reason: tree.ReasonTCPOnly}
+		}
+		if _, ok := g.treeSocket(fl.dst); !ok {
+			return policy.Verdict{Reason: tree.ReasonOtherTree}
+		}
+	}
+	return v
 }
 
 // decide is the answer of the rules in force, with an event when they

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.16](https://github.com/trycua/cua/compare/lume-v0.11.15...lume-v0.11.16) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** change registry settings under the settings lock ([#10979](https://github.com/trycua/cua/issues/10979)) ([49e3382](https://github.com/trycua/cua/commit/49e338265f7c86a26aff5890117efd4dbe3ab74d))
+
 ## [0.11.15](https://github.com/trycua/cua/compare/lume-v0.11.14...lume-v0.11.15) (2026-12-28)
 
 

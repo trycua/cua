@@ -20,12 +20,15 @@ import json
 import logging
 import re
 import shlex
+import time
 import uuid
 from pathlib import Path
 from typing import Optional
 
+from cua_sandbox._atomic import atomic_file, publish, staging_dir
 from cua_sandbox.builder.overlay import (
     base_image_path,
+    check_overlay,
     create_overlay,
     layers_hash,
     session_overlay_path,
@@ -204,7 +207,6 @@ async def ensure_base_image(
             f"Cached base image {base_path} is too small "
             f"({base_path.stat().st_size} bytes < {min_size}), rebuilding."
         )
-        base_path.unlink()
 
     logger.info(f"Building base image for {os_type} {version}...")
 
@@ -238,18 +240,9 @@ async def _build_windows_base(
 
     # Phase 2: cua-spacesd is installed by the Autounattend FirstLogonCommand
     # (SETUP_SPACESD_PS1 on the unattend ISO) during the install above.
-    logger.info("Finalizing base image with cua-spacesd...")
-    import shutil
-
-    temp_disk = work_dir / "temp-boot.qcow2"
-    shutil.copy2(raw_disk, temp_disk)
-
-    logger.info("Base image built at %s (cua-spacesd via FirstLogonCommand).", raw_disk)
-
-    # Move the built disk to the base path
-    base_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(raw_disk), str(base_path))
-
+    # The build directory is inside the base's own, so this is one atomic rename.
+    publish(raw_disk, base_path)
+    logger.info("Base image built at %s (cua-spacesd via FirstLogonCommand).", base_path)
     return base_path
 
 
@@ -331,6 +324,11 @@ async def _apply_env(executor, image: Image) -> None:
         )
 
 
+def _is_built(user_path: Path) -> bool:
+    """Whether ``user_path`` is a finished user image: its metadata is written last."""
+    return user_path.exists() and user_path.with_suffix(".json").exists()
+
+
 async def build_user_image(
     image: Image,
     base_path: Path,
@@ -340,7 +338,9 @@ async def build_user_image(
     """Build a user image by applying Image layers on top of the base.
 
     Creates a qcow2 overlay backed by base_path, boots it, runs all layers
-    through cua-spacesd, then shuts down. The overlay is the user image.
+    through cua-spacesd, then shuts down. The overlay is the user image. It is
+    built in a directory of its own and only then moved into the cache, so a
+    failed or interrupted build leaves the cache as it was.
 
     Returns the path to the user image qcow2.
     """
@@ -351,25 +351,89 @@ async def build_user_image(
     lhash = build_hash(image)
     user_path = user_image_path(image.os_type, image.version, lhash)
 
-    if user_path.exists() and not force:
+    if _is_built(user_path) and not force:
         logger.info(f"Using cached user image: {user_path} (hash={lhash})")
         return user_path
 
     logger.info(f"Building user image (hash={lhash}, {len(image._layers)} layers)...")
 
-    # Create overlay on top of base
-    create_overlay(base_path, user_path)
+    # A sibling of the image's directory: overlays are only allowed at that depth.
+    with staging_dir(user_path.parent.parent, f"{user_path.parent.name}-") as staging:
+        disk = staging / user_path.name
+        await _apply_user_layers(image, base_path, disk, lhash)
+        await asyncio.to_thread(check_overlay, disk)
+        user_path.parent.mkdir(parents=True, exist_ok=True)
+        publish(disk, user_path)
+
+    with atomic_file(user_path.with_suffix(".json")) as meta:
+        meta.write_text(
+            json.dumps(
+                {
+                    "os_type": image.os_type,
+                    "version": image.version,
+                    "layers": list(image._layers),
+                    "env": [list(e) for e in image._env],
+                    "files": [list(f) for f in image._files],
+                    "base": str(base_path),
+                    "hash": lhash,
+                },
+                indent=2,
+            )
+        )
+    logger.info(f"User image built: {user_path}")
+    return user_path
+
+
+_BUILD_SHUTDOWN_TIMEOUT = 120.0
+_BUILD_SHUTDOWN_POLL = 2.0
+
+
+def _vm_is_alive(runtime, name: str) -> bool:
+    """Whether the legacy QEMU process for ``name`` is still running."""
+    proc = runtime._processes.get(name)
+    if proc is not None:
+        if proc.poll() is None:
+            return True
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Build VM '{name}' exited with code {proc.returncode} during shutdown"
+            )
+    return runtime._qemu_processes().alive(name)
+
+
+async def _wait_for_shutdown(
+    runtime,
+    name: str,
+    *,
+    timeout: float = _BUILD_SHUTDOWN_TIMEOUT,
+    poll_interval: float = _BUILD_SHUTDOWN_POLL,
+) -> None:
+    """Wait until the build VM exits on its own; raise if it stays running."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if not await asyncio.to_thread(_vm_is_alive, runtime, name):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"Build VM '{name}' did not shut down cleanly within {timeout}s")
+        await asyncio.sleep(min(poll_interval, remaining))
+
+
+async def _apply_user_layers(image: Image, base_path: Path, disk: Path, lhash: str) -> None:
+    """Create ``disk`` as an overlay on the base, and boot it to bake the image in."""
+    create_overlay(base_path, disk)
 
     # Boot the overlay and execute layers
     from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime
 
-    # The legacy launcher boots user_path in place, so the layers land in it
+    # The legacy launcher boots the disk in place, so the layers land in it
     # (the SDK backend would put a throwaway instance overlay on top).
     runtime = QEMUBaremetalRuntime(api_port=18098, memory_mb=8192, cpu_count=4, use_sdk=False)
 
-    build_image = Image.from_file(str(user_path), os_type=image.os_type)
+    build_image = Image.from_file(str(disk), os_type=image.os_type)
+    vm_name = f"cua-build-{lhash}"
     try:
-        info = await runtime.start(build_image, f"cua-build-{lhash}")
+        info = await runtime.start(build_image, vm_name)
 
         # Execute layers through cua-spacesd (baked into the base image).
         # os_type matters: the executor wraps `run` commands per-OS (sudo bash
@@ -389,38 +453,17 @@ async def build_user_image(
         if image._layers:
             await executor.execute_layers(list(image._layers))
 
-        # Shut down cleanly
+        # Shut down cleanly and confirm the VM exited before publishing the overlay.
         logger.info("Layers applied, shutting down build VM...")
         try:
             await executor.run_command(
                 "shutdown /s /t 5" if image.os_type == "windows" else "sudo shutdown -h now"
             )
-        except Exception:
-            pass
-        await asyncio.sleep(10)
+        except Exception as exc:
+            logger.debug(f"Shutdown command ended with error (guest may be halting): {exc}")
+        await _wait_for_shutdown(runtime, vm_name, timeout=_BUILD_SHUTDOWN_TIMEOUT)
     finally:
-        await runtime.stop(f"cua-build-{lhash}")
-
-    logger.info(f"User image built: {user_path}")
-
-    # Save layer metadata
-    meta_path = user_path.with_suffix(".json")
-    meta_path.write_text(
-        json.dumps(
-            {
-                "os_type": image.os_type,
-                "version": image.version,
-                "layers": list(image._layers),
-                "env": [list(e) for e in image._env],
-                "files": [list(f) for f in image._files],
-                "base": str(base_path),
-                "hash": lhash,
-            },
-            indent=2,
-        )
-    )
-
-    return user_path
+        await runtime.stop(vm_name)
 
 
 async def resolve_backing_disk(image: Image) -> Path:
@@ -485,7 +528,7 @@ async def create_session_disk(
     if has_build_work(image):
         lhash = build_hash(image)
         user_disk = user_image_path(image.os_type, image.version, lhash)
-        if user_disk.exists():
+        if _is_built(user_disk):
             backing = user_disk
         else:
             # Need to build the user image first

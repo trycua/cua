@@ -42,7 +42,7 @@ Run shell commands and move files in and out of a Space.
 | [`space_write`](/spaces/reference/spaces#space_write) | Write literal text to a path inside the Space. | destructive |
 | [`upload`](/spaces/reference/spaces#upload) | Send a local file or folder into the Space. | destructive |
 | [`send_file`](/spaces/reference/spaces#send_file) | Send a host file or folder into the Space's Downloads, verified by sha256 on arrival. | destructive |
-| [`download`](/spaces/reference/spaces#download) | Fetch a file or folder out of the Space. | read-only, idempotent |
+| [`download`](/spaces/reference/spaces#download) | Fetch a file or folder out of the Space. | destructive |
 
 ### [Streams and display](/spaces/reference/spaces#streams-and-display)
 
@@ -81,7 +81,7 @@ Run coding agents inside a Space.
 | [`agent_stop`](/spaces/reference/agents#agent_stop) | Stop an agent run. | destructive |
 | [`agent_list`](/spaces/reference/agents#agent_list) | List agent runs in the Space. | read-only, idempotent |
 | [`agent_capabilities`](/spaces/reference/agents#agent_capabilities) | Report what the agent harnesses support. | read-only, idempotent |
-| [`agent_sign_in`](/spaces/reference/agents#agent_sign_in) | Sign a coding agent in on the Space's computer, the agent's own way. | read-only, idempotent |
+| [`agent_sign_in`](/spaces/reference/agents#agent_sign_in) | Sign a coding agent in on the Space's computer, the agent's own way. | destructive |
 | [`agent_threads`](/spaces/reference/agents#agent_threads) | List the recent Claude Code, Codex and Hermes chats on this computer. For a person only. | read-only, idempotent |
 | [`agent_thread_read`](/spaces/reference/agents#agent_thread_read) | Read one of the recent Claude Code, Codex or Hermes chats on this computer. For a person only. | read-only, idempotent |
 
@@ -270,7 +270,7 @@ Branch on `kind`; the message is for people. Every tool can return `invalid_argu
 | [`host_capability_missing`](#host_capability_missing) | A prerequisite on this computer is missing: a local runtime, an operator display or app-session providers. |
 | [`wrong_provider`](#wrong_provider) | The operation does not apply to this kind of Space. |
 | [`unauthenticated`](#unauthenticated) | The Space's spacesd or the cua.ai relay rejected the token. |
-| [`permission_denied`](#permission_denied) | The signed-in account may not reach that relay computer. |
+| [`permission_denied`](#permission_denied) | The signed-in account may not reach that relay computer, or the call needs a permission the agent was not given. |
 | [`ambiguous_host`](#ambiguous_host) | The computer name given to on="host:&lt;name&gt;" fits several of your computers equally well; the message lists them. |
 | [`limit_exceeded`](#limit_exceeded) | The host is at a capacity limit: two macOS VMs per Mac (Apple's macOS license, enforced by Apple Virtualization) or the host's own Space limit. |
 | [`host_capacity`](#host_capacity) | The machine has no room for another Space now: its VMs are at their memory limit (shared snapshot memory counted once) or CPU limit, or it is low on memory. Nothing was started; the message says which limit and by how much. |
@@ -355,9 +355,9 @@ Listed by [`add_space`](/spaces/reference/spaces#add_space), [`list_spaces`](/sp
 
 #### permission_denied
 
-The signed-in account may not reach that relay computer.
+The signed-in account may not reach that relay computer, or the call needs a permission the agent was not given.
 
-Fix: Sign in with the account that owns the computer.
+Fix: Sign in with the account that owns the computer, or grant the permission the message names.
 
 Listed by [`stop_space`](/spaces/reference/spaces#stop_space), [`start_space`](/spaces/reference/spaces#start_space), [`agent_threads`](/spaces/reference/agents#agent_threads), [`agent_thread_read`](/spaces/reference/agents#agent_thread_read), [`thread_import`](/spaces/reference/threads#thread_import), [`agent_set_rights`](/spaces/reference/threads#agent_set_rights), [`thread_join`](/spaces/reference/threads#thread_join), [`thread_join_code_create`](/spaces/reference/threads#thread_join_code_create), [`thread_join_code_cancel`](/spaces/reference/threads#thread_join_code_cancel), [`thread_join_redeem`](/spaces/reference/threads#thread_join_redeem), [`thread_settings`](/spaces/reference/threads#thread_settings), [`thread_device_revoke`](/spaces/reference/threads#thread_device_revoke), [`share_space`](/spaces/reference/sharing-and-clouds#share_space), [`unshare_space`](/spaces/reference/sharing-and-clouds#unshare_space), [`relay_unregister_space`](/spaces/reference/sharing-and-clouds#relay_unregister_space).
 

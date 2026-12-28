@@ -12,7 +12,9 @@
 //!    [`crate::detect::classify`] into a [`Variant`].
 //! 3. When the backend cannot run that variant, the sibling that it can is
 //!    found through the `ai.cua.image.variants` annotation on the primary
-//!    index or manifest (a JSON map `variant -> ref`), else the tag
+//!    index or manifest (a JSON map `variant -> ref`, followed only within
+//!    the image's own registry: whoever published the image wrote it, so it
+//!    must not choose another host to read, with whose credentials), else the tag
 //!    convention: `<tag>-disk` for the KubeVirt containerDisk, `<tag>-lume`
 //!    for Lume, and the tag without the suffix for the rootfs. A missing primary tag also falls through to
 //!    its siblings (`windows:2022` has only `windows:2022-disk`).
@@ -34,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::auth::normalize_registry;
 use crate::detect::{FullInspection, ImageKind, inspect_full};
 use crate::error::{ImageError, Result};
 use crate::manifest::oci_arch;
@@ -320,6 +323,22 @@ impl Probe {
             .unwrap_or_default()
     }
 
+    /// [`Self::variants_annotation`], keeping only the links that stay on
+    /// `input`'s registry.
+    fn variant_links(&self, input: &NormalizedRef) -> BTreeMap<String, String> {
+        let home = normalize_registry(&input.registry);
+        let mut links = self.variants_annotation();
+        links.retain(|variant, link| {
+            let stays = NormalizedRef::parse(link)
+                .is_ok_and(|r| normalize_registry(&r.registry) == home);
+            if !stays {
+                tracing::warn!(image = %input.full(), variant, link, "ignoring a variant link to another registry");
+            }
+            stays
+        });
+        links
+    }
+
     fn os(&self, variant: Variant, reference: &NormalizedRef) -> String {
         if variant == Variant::Lume {
             return "macos".into();
@@ -588,7 +607,7 @@ async fn resolve_listed(
                 macos |= p.full.inspection.kind == ImageKind::Macos;
             }
         }
-        links = p.variants_annotation();
+        links = p.variant_links(&input);
     }
     let mut first_err: Option<ImageError> = None;
     for &want in accepts {
@@ -738,7 +757,7 @@ pub async fn resolve_with_credentials(
             resolve_with(&public, reference, backend, arch).await
         }
         None => {
-            let client = RegistryClient::with_credentials(creds.clone());
+            let client = RegistryClient::with_credentials(creds, reference);
             resolve_with(&client, reference, backend, arch).await
         }
     }

@@ -711,8 +711,8 @@ impl ContainerRuntime {
     }
 
     /// [`Self::ensure_image`] with explicit registry credentials (used when
-    /// they apply to the reference's registry; otherwise the
-    /// `CUA_REGISTRY_*` environment, then anonymous).
+    /// they apply to the reference's registry; otherwise the `CUA_REGISTRY_*`
+    /// environment when it is for that registry, then anonymous).
     pub async fn ensure_image_with(
         &self,
         reference: &str,
@@ -863,7 +863,16 @@ impl ContainerRuntime {
             cfg.min_free,
             cfg.warn_free,
         )?;
-        let creds = pull_credentials(reference, creds);
+        // The engine sends what it is given to the reference's registry
+        // (it reads no docker config for API pulls).
+        let creds =
+            crate::registry_auth::pull_credentials(reference, creds, |k| std::env::var(k).ok())
+                .map(|c| bollard::auth::DockerCredentials {
+                    username: Some(c.username),
+                    password: Some(c.password),
+                    serveraddress: c.registry,
+                    ..Default::default()
+                });
         let (from_image, tag) = split_tag(reference);
         let opts = CreateImageOptions {
             from_image: Some(from_image),
@@ -1637,40 +1646,6 @@ fn split_tag(reference: &str) -> (String, String) {
     }
 }
 
-/// The login for one pull of `reference`: `creds` where they apply, else the
-/// host's [`registry_credentials`]. An anonymous pull
-/// ([`RegistryCredentials::anonymous`]) sends none and never asks the host's.
-fn pull_credentials(
-    reference: &str,
-    creds: Option<&RegistryCredentials>,
-) -> Option<bollard::auth::DockerCredentials> {
-    if creds.is_some_and(RegistryCredentials::is_anonymous) {
-        return None;
-    }
-    creds
-        .filter(|c| c.applies_to(registry_of(reference)))
-        .map(|c| bollard::auth::DockerCredentials {
-            username: Some(c.username.clone()),
-            password: Some(c.password.clone()),
-            serveraddress: Some(registry_of(reference).to_string()),
-            ..Default::default()
-        })
-        .or_else(|| registry_credentials(reference))
-}
-
-/// Credentials for private registries from `CUA_REGISTRY_USERNAME`/`PASSWORD`
-/// (the engine falls back to anonymous; docker-config credentials are applied
-/// by the engine's own credential helpers only for the CLI, not the API).
-fn registry_credentials(_reference: &str) -> Option<bollard::auth::DockerCredentials> {
-    let user = std::env::var("CUA_REGISTRY_USERNAME").ok()?;
-    let pass = std::env::var("CUA_REGISTRY_PASSWORD").ok()?;
-    Some(bollard::auth::DockerCredentials {
-        username: Some(user),
-        password: Some(pass),
-        ..Default::default()
-    })
-}
-
 /// The last `tail` lines of container `id`'s console (its stdout and
 /// stderr) on the engine at `endpoint`. `Ok(None)` when that engine has no
 /// such container, so the caller can ask the next engine.
@@ -1962,22 +1937,19 @@ impl Runtime for ContainerRuntime {
                     };
                 };
                 let platform = Self::platform_for(spec);
+                let creds = spec.bound_registry_auth();
                 self.ensure_image_sized(
                     reference,
                     platform.as_deref(),
-                    spec.registry_auth.as_ref(),
+                    creds.as_ref(),
                     &spec.pull_layers,
                 )
                 .await?;
                 // Pull sidecar images before anything is created, so a bad
                 // sidecar ref leaves nothing behind.
                 for sc in &spec.sidecars {
-                    self.ensure_image_with(
-                        &sc.image,
-                        platform.as_deref(),
-                        spec.registry_auth.as_ref(),
-                    )
-                    .await?;
+                    self.ensure_image_with(&sc.image, platform.as_deref(), creds.as_ref())
+                        .await?;
                 }
                 crate::progress::report(crate::progress::Progress::phase(
                     crate::progress::Phase::Creating,
@@ -2925,7 +2897,8 @@ impl ContainerRuntime {
                 // recreate it.
                 self.remove_force(id).await;
             }
-            self.ensure_image_with(&sc.image, platform.as_deref(), spec.registry_auth.as_ref())
+            let creds = spec.bound_registry_auth();
+            self.ensure_image_with(&sc.image, platform.as_deref(), creds.as_ref())
                 .await?;
             let mut body = sidecar_body(&spec.name, sc, runtime.clone());
             if let Some(cid) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty()) {
@@ -4411,11 +4384,12 @@ mod tests {
 
     #[test]
     fn credentials_scope_to_their_registry() {
+        use crate::registry_auth::registry_of;
         let c = RegistryCredentials::new("u", "p").for_registry("localhost:5000");
-        assert!(c.applies_to(registry_of("localhost:5000/app:1")));
-        assert!(!c.applies_to(registry_of("python:3.12-slim")));
+        assert!(c.applies_to(&registry_of("localhost:5000/app:1")));
+        assert!(!c.applies_to(&registry_of("python:3.12-slim")));
         let hub = RegistryCredentials::new("u", "p").for_registry("index.docker.io");
-        assert!(hub.applies_to(registry_of("library/python")));
+        assert!(hub.applies_to(&registry_of("library/python")));
         let dbg = format!("{:?}", RegistryCredentials::new("u", "s3cret"));
         assert!(
             dbg.contains("<redacted>") && !dbg.contains("s3cret"),

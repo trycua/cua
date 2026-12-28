@@ -454,7 +454,7 @@ impl cua_vmm::DiskResolver for ContainerDiskResolver {
         match creds {
             None => self.resolve(reference, arch).await,
             Some(c) => {
-                let client = RegistryClient::with_credentials(c.clone());
+                let client = RegistryClient::with_credentials(c, reference);
                 Ok(pull(&client, &self.cache, reference, arch.oci()).await?)
             }
         }

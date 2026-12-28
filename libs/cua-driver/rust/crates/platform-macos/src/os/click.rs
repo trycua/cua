@@ -14,7 +14,7 @@ use super::{
     cover,
     cursor::resolve_cursor_key,
     foreground::{Front, Guard},
-    gate::Asked,
+    gate::{Asked, SpeculativeClickOutcome},
     guarded::{changes_since, run_input, BackgroundPixelFocus, KnownTarget},
     native::{event_transport, Native},
     pixel_route::{self, PixelClickRoute},
@@ -33,14 +33,15 @@ use crate::{
     },
     key_focus_guard::{protect_with_front_windows, stacked, KEY_FOCUS},
     window_change_detector::{Snapshot, WindowChangeDetector},
-    windows::{ActionWindowSnapshot, OnScreenWindows},
+    windows::{ActionWindowSnapshot, InvalidateWindowCacheGuard, OnScreenWindows},
 };
 use async_trait::async_trait;
 use cua_driver_core::{
     action_record::ActionTransport,
     background_input::BackgroundAction,
     call::Call,
-    desktop_state::{spawn_blocking, Dispatch, UndoWatch},
+    desktop_state::{desktop, spawn_blocking, Dispatch, UndoWatch},
+    element_token::ResolvedElement,
     interactive_input::PointerButton,
     os_backend::{Aimed, Attempt, Click, Clicks, DeliveryOutcome, Input, Perform, Refusal},
 };
@@ -105,10 +106,19 @@ struct PixelFacts {
     failed_press: Option<Option<i32>>,
 }
 
+pub(super) fn click_defers_window_cache_invalidation(
+    desktop: bool,
+    has_element: bool,
+    foreground: bool,
+) -> bool {
+    !desktop && !has_element && !foreground
+}
+
 /// What a click is aimed at.
 pub(crate) struct ClickAim {
     steps: Steps,
     to: ClickTarget,
+    _cache_guard: InvalidateWindowCacheGuard,
 }
 
 enum ClickTarget {
@@ -130,15 +140,27 @@ impl Perform<Click> for Native {
     type Aim = ClickAim;
 
     async fn on_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
+        let _cache_guard = InvalidateWindowCacheGuard::new();
         self.desktop_click(input).await
     }
 
     async fn aim(&self, input: &Input<Self, Click>) -> Result<ClickAim, Refusal> {
         let foreground = input.call.delivery.is_foreground();
+        let has_element = !matches!(input.element, ResolvedElement::None);
+        let _cache_guard =
+            if click_defers_window_cache_invalidation(input.desktop, has_element, foreground) {
+                InvalidateWindowCacheGuard::on_drop()
+            } else {
+                InvalidateWindowCacheGuard::new()
+            };
         let mut steps = Steps::start("click", (input.pid, input.window_id), foreground);
         let to = self.aim_click(input, &mut steps).await?;
         steps.add("aim_ms", steps.started());
-        Ok(ClickAim { steps, to })
+        Ok(ClickAim {
+            steps,
+            to,
+            _cache_guard,
+        })
     }
 
     /// The overlay goes above the target window before the cursor glides in.
@@ -474,6 +496,69 @@ impl Native {
             return Ok((Aim::desktop(x, y), snapshot));
         };
         let asked = Asked::new(pid, wid, BackgroundAction::WindowPointer);
+        if !call.delivery.is_foreground() && pid > 0 {
+            let snap_before = desktop().snapshot();
+            let candidate = snap_before
+                .connected
+                .then(|| crate::events::active_geometry_observer_generation(pid as u32))
+                .flatten()
+                .and_then(|obs_gen| {
+                    let (desc, token) = crate::windows::observer_backed_cached_window_description(
+                        wid, pid as u32, obs_gen,
+                    )?;
+                    (desc.window_id == wid
+                        && px_frame::cached_dimensions_eligible(&desc, false)
+                        && px_frame::framed(&desc, Some(pid)))
+                    .then_some((desc, obs_gen, token))
+                });
+            if let Some((desc, obs_gen, token)) = candidate {
+                match asked
+                    .admit_speculative_pixel_click(desc, snap_before, obs_gen, token)
+                    .await
+                {
+                    SpeculativeClickOutcome::Accepted(hit) => {
+                        for (step, value) in [
+                            ("aim_px_frame_ms", hit.px_ms),
+                            ("aim_gate_ms", hit.gate_ms),
+                            ("aim_gate_ax_ms", hit.ax_ms),
+                            ("aim_gate_lock_ms", hit.lock_ms),
+                            ("aim_gate_gathers", 1),
+                        ] {
+                            steps.put(step, value);
+                        }
+                        tracing::debug!(
+                            window_id = wid,
+                            px_frame_source = hit.source,
+                            px_desc_source = "observer_cache",
+                            "pixel frame"
+                        );
+                        snapshot.seed_window_description(hit.window);
+                        snapshot.seed_focused_window(hit.focused_window, snap_before.epoch);
+                        if let Some(id) = capture_id {
+                            let bindings = &self.state.capture_bindings;
+                            (x, y) = bindings.admit_window_click(
+                                id,
+                                call,
+                                pid,
+                                wid,
+                                hit.frame.native_size,
+                                (x, y),
+                            )?;
+                        }
+                        let (screen, local) = hit.frame.to_screen(x, y);
+                        px_frame::refuse_outside(wid, local, &hit.frame.bounds)?;
+                        return Ok((Aim::in_window(wid, screen, local), snapshot));
+                    }
+                    SpeculativeClickOutcome::Fallback => {
+                        crate::windows::invalidate_window_description(wid);
+                    }
+                    SpeculativeClickOutcome::TimedOut(refusal) => {
+                        crate::windows::invalidate_window_description(wid);
+                        return Err(refusal);
+                    }
+                }
+            }
+        }
         let lookup = async {
             let started = Instant::now();
             let resolved = px_frame::resolve_or_refuse(pid, wid).await;

@@ -398,6 +398,21 @@ impl std::fmt::Debug for CreateOptions {
     }
 }
 
+/// Strips a leading local backend selector (`container:`, `docker:`, `vm:`, or
+/// `lume:`) from `image`, leaving URL schemes (`://`) and plain references
+/// unchanged.
+pub fn strip_backend_prefix(image: &str) -> &str {
+    let image = image.trim();
+    match image.split_once(':') {
+        Some((p, r))
+            if ["container", "docker", "vm", "lume"].contains(&p) && !r.starts_with("//") =>
+        {
+            r
+        }
+        _ => image,
+    }
+}
+
 impl CreateOptions {
     /// Defaults for `provider` + `image`.
     pub fn new(provider: ProviderKind, image: impl Into<String>) -> Self {
@@ -463,25 +478,9 @@ impl CreateOptions {
 
     /// The credentials, scoped to `image`'s registry when unscoped.
     fn scoped_credentials(&self) -> Option<RegistryCredentials> {
-        self.registry_credentials.clone().map(|c| match c.registry {
-            Some(_) => c,
-            None if c.is_anonymous() => c,
-            None => {
-                // `container:` / `vm:` / `docker:` / `lume:` pick a local
-                // backend; the registry is the reference's.
-                let image = self.image.trim();
-                let reference = match image.split_once(':') {
-                    Some((p, r))
-                        if ["container", "docker", "vm", "lume"].contains(&p)
-                            && !r.starts_with("//") =>
-                    {
-                        r
-                    }
-                    _ => image,
-                };
-                c.for_registry(cua_image::registry_of(reference))
-            }
-        })
+        self.registry_credentials
+            .as_ref()
+            .map(|c| c.bound_to(strip_backend_prefix(&self.image)))
     }
 
     /// The location this create runs on (`None` for direct).
@@ -4636,6 +4635,25 @@ mod placement_tests {
 
     fn opts(provider: ProviderKind, image: &str) -> CreateOptions {
         CreateOptions::new(provider, image)
+    }
+
+    #[test]
+    fn strip_backend_prefix_removes_local_selectors_only() {
+        assert_eq!(
+            strip_backend_prefix(" vm:123456789012.dkr.ecr.us-east-1.amazonaws.com/app:1 "),
+            "123456789012.dkr.ecr.us-east-1.amazonaws.com/app:1"
+        );
+        assert_eq!(strip_backend_prefix("container:ghcr.io/a/b"), "ghcr.io/a/b");
+        assert_eq!(strip_backend_prefix("docker:python:3.12"), "python:3.12");
+        assert_eq!(
+            strip_backend_prefix("lume:ghcr.io/trycua/macos:26"),
+            "ghcr.io/trycua/macos:26"
+        );
+        assert_eq!(strip_backend_prefix("vm://example"), "vm://example");
+        assert_eq!(
+            strip_backend_prefix("localhost:5000/a/b"),
+            "localhost:5000/a/b"
+        );
     }
 
     #[test]

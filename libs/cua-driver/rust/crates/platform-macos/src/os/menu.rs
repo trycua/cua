@@ -1157,6 +1157,7 @@ fn open_menu_warning(top: &str) -> String {
 impl Menus for Native {
     /// Without activating the app, unless it is in front anyway.
     async fn control_menu(&self, menu: &Menu) -> Result<Attempt, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (pid, window_id) = native_target(menu)?;
         crate::security_prompt::refuse_pid(menu.prompt, pid)?;
         if crate::windows::describe_window(window_id).is_none_or(|w| w.pid != pid) {
@@ -1187,6 +1188,7 @@ impl Menus for Native {
 
     /// Opens each menu level and presses the final item.
     fn fg_menu(&self, front: &Guard, menu: &Menu) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (pid, _) = native_target(menu)?;
         unsafe { invoke_path(pid, &menu.path) }?;
         front.menu_dispatched();

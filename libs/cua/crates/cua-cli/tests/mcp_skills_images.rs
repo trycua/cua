@@ -242,6 +242,38 @@ async fn mcp_serves_sandbox_computer_and_skills_tools() {
     assert_eq!(denied["error"]["code"], -32601);
     m.close().await;
 
+    // Read-only grants never write to this computer or end a run.
+    let mut m = Mcp::start(
+        &h,
+        &[
+            "--embedded",
+            "mcp",
+            "--permissions",
+            "spaces:readonly,runs:readonly",
+        ],
+    );
+    let tools = m.call("tools/list", json!({})).await["result"]["tools"].to_string();
+    assert!(tools.contains("\"list_spaces\"") && tools.contains("\"space_runs\""));
+    assert!(!tools.contains("\"name\":\"download\""), "{tools}");
+    let dest = tempfile::tempdir().unwrap();
+    let denied = m
+        .call(
+            "tools/call",
+            json!({"name": "download", "arguments":
+                {"space": "dev", "path": "/etc/hosts", "dest": dest.path()}}),
+        )
+        .await;
+    assert_eq!(denied["error"]["code"], -32601, "{denied}");
+    assert_eq!(std::fs::read_dir(dest.path()).unwrap().count(), 0);
+    let denied = m
+        .tool("space_runs", json!({"run": "l-1", "cancel": true}))
+        .await;
+    assert_eq!(
+        denied["structuredContent"]["error"]["kind"], "permission_denied",
+        "{denied}"
+    );
+    m.close().await;
+
     // `cua daemon mcp` serves the same tools.
     let mut m = Mcp::start(&h, &["--embedded", "daemon", "mcp"]);
     let tools = m.call("tools/list", json!({})).await;

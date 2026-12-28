@@ -124,7 +124,7 @@ pub struct PublicRegistry {
 impl Default for PublicRegistry {
     fn default() -> Self {
         Self {
-            client: RegistryClient::with_credentials(crate::RegistryCredentials::anonymous()),
+            client: RegistryClient::anonymous(),
         }
     }
 }

@@ -28,6 +28,7 @@ unsafe extern "C" fn displays_changed(
 ) {
     CHANGES.fetch_add(1, Ordering::AcqRel);
     crate::input::skylight::invalidate_space_cache();
+    crate::windows::invalidate_window_description_cache();
     crate::events::note_displays();
 }
 

@@ -65,6 +65,7 @@ pub mod probe;
 pub mod progress;
 #[cfg(feature = "qemu")]
 pub mod qemu;
+pub mod registry_auth;
 pub mod resolver;
 pub mod runtime;
 pub mod screen;
@@ -79,6 +80,7 @@ pub mod vnc;
 
 pub use error::{Result, VmmError};
 pub use exec::{ExecChunk, ExecOutput, ExecRequest, GuestExec, PrefixExec, SshExec};
+pub use registry_auth::{normalize_registry, registry_of};
 pub use runtime::{
     CheckpointExport, DiskResolver, ExportFile, GuestIdentity, OciRunConfig, RootfsLayers,
     RootfsResolver, Runtime,

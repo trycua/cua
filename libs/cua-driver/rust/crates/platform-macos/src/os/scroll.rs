@@ -126,6 +126,7 @@ impl Perform<Scroll> for Native {
     type Aim = ScrollAim;
 
     async fn on_screen(&self, input: Input<Self, Scroll>) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let point = input
             .point
             .ok_or_else(|| bad_argument("a desktop scroll needs x and y"))?;
@@ -141,6 +142,7 @@ impl Perform<Scroll> for Native {
     }
 
     async fn aim(&self, input: &Input<Self, Scroll>) -> Result<ScrollAim, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let pid = input.pid as i32;
         let background = !input.call.delivery.is_foreground();
         let (_, window, element) = self.target(input)?;
@@ -198,6 +200,7 @@ impl Perform<Scroll> for Native {
 #[async_trait]
 impl Scrolls for Native {
     async fn control_scroll(&self, act: &mut Aimed<Self, Scroll>) -> Result<Attempt, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let Aimed { input, aim } = act;
         let (pid, amount) = (input.pid as i32, input.action.amount);
         let button = match &aim.route {
@@ -220,6 +223,7 @@ impl Scrolls for Native {
         &self,
         Aimed { input, mut aim }: Aimed<Self, Scroll>,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         // Whatever was read of the window order is from before the cursor moved.
         aim.windows.clear();
         match aim.route {
@@ -233,6 +237,7 @@ impl Scrolls for Native {
         front: &Guard,
         Aimed { input, aim }: &Aimed<Self, Scroll>,
     ) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (pid, mode, amount) = (input.pid as i32, input.call.delivery, input.action.amount);
         let sent = front.send(|| {
             let at = match &aim.route {

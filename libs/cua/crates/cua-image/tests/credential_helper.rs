@@ -318,9 +318,10 @@ async fn an_anonymous_client_never_uses_what_the_host_is_signed_in_to() {
         std::env::set_var("CUA_INSECURE_REGISTRIES", &reg.host);
         std::env::set_var("CUA_REGISTRY_USERNAME", "bot");
         std::env::set_var("CUA_REGISTRY_PASSWORD", "s3cret");
+        std::env::set_var("CUA_REGISTRY_HOST", &reg.host);
         std::env::set_var("CUA_REGISTRY_MIRRORS", "*=http://127.0.0.1:1");
     }
-    let client = RegistryClient::with_credentials(cua_image::RegistryCredentials::anonymous());
+    let client = RegistryClient::anonymous();
     let public = client.manifest(&reg.reference(PUBLIC)).await;
     let private = client.manifest(&reg.reference(PRIVATE)).await;
     unsafe {
@@ -328,6 +329,7 @@ async fn an_anonymous_client_never_uses_what_the_host_is_signed_in_to() {
             "CUA_INSECURE_REGISTRIES",
             "CUA_REGISTRY_USERNAME",
             "CUA_REGISTRY_PASSWORD",
+            "CUA_REGISTRY_HOST",
             "CUA_REGISTRY_MIRRORS",
         ] {
             std::env::remove_var(k);

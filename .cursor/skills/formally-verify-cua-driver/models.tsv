@@ -159,3 +159,10 @@ cua-driver-live/daemon_lanes.tla	daemon_lanes_wait_reader.cfg	WriterReady
 cua-driver-live/daemon_lanes.tla	daemon_lanes_wrong_slot.cfg	DropOldest
 cua-driver-live/daemon_lanes.tla	daemon_lanes_no_recheck.cfg	Coherent
 cua-driver-live/daemon_lanes.tla	daemon_lanes_stuck.cfg	Progress
+driver_session_policy.tla	driver_session_policy_none.cfg	pass
+driver_session_policy.tla	driver_session_policy_bypass_base.cfg	CeilingHolds
+driver_session_policy.tla	driver_session_policy_run_disabled.cfg	DisabledNeverRuns
+driver_session_policy.tla	driver_session_policy_skip_consent.cfg	ConsentRequired
+driver_session_policy.tla	driver_session_policy_pid_reuse.cfg	GrantMatchesProcess
+driver_session_policy.tla	driver_session_policy_early_cleanup.cfg	CleanupAfterDrain
+driver_session_policy.tla	driver_session_policy_cross_session_tok.cfg	SessionTokenIsolation

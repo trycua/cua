@@ -1,9 +1,153 @@
 //! File helpers: atomic writes that keep permissions and symlinks,
-//! timestamped backups, and content hashes.
+//! compare-and-swap replacement, cross-process locks, timestamped backups,
+//! and content hashes.
 
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// How long a run waits for another one to finish with a file. Generous: the
+/// other run may be starting several agents' CLIs. Bounded: a stuck one must
+/// not hang every later run.
+const LOCK_WAIT: Duration = Duration::from_secs(120);
+
+/// An exclusive lock between processes (and threads), held until dropped. The
+/// OS releases it when its holder dies, so a crash never leaves it taken.
+#[derive(Debug)]
+pub struct FileLock {
+    _file: std::fs::File,
+}
+
+impl FileLock {
+    /// Locks `path` for a whole read-modify-write. The lock is on
+    /// `<path>.lock`, not on `path`, because every save replaces that file.
+    /// The lock file is never deleted: another run may be waiting on it.
+    pub fn acquire(path: &Path) -> Result<Self> {
+        Self::acquire_within(path, LOCK_WAIT)
+    }
+
+    fn acquire_within(path: &Path, wait: Duration) -> Result<Self> {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".lock");
+        let lock = PathBuf::from(name);
+        if let Some(dir) = lock.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(&lock).map_err(|e| Error::io(&lock, e))?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(FileLock { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(Error::io(
+                        path,
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "another cua agent setup is still running; try again when it is done",
+                        ),
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(Error::io(&lock, e)),
+            }
+        }
+    }
+}
+
+/// The cause of an [`Error::Io`] for a file or folder somebody else changed
+/// after cua read it. Nothing was written over their change.
+#[derive(Debug, thiserror::Error)]
+#[error("it changed while cua was working on it and was left as it is; try again")]
+struct Changed;
+
+/// `path` changed since cua read it.
+pub fn changed(path: &Path) -> Error {
+    Error::io(path, std::io::Error::other(Changed))
+}
+
+/// Whether `e` is [`changed`].
+pub fn is_changed(e: &Error) -> bool {
+    matches!(e, Error::Io { source, .. } if source.get_ref().is_some_and(|s| s.is::<Changed>()))
+}
+
+/// How often an edit is worked out again when its file keeps changing.
+const EDIT_ATTEMPTS: usize = 8;
+
+/// Runs `edit`, which reads a file, works out its new text and
+/// [`replace`]s it, again from the start each time the file [`changed`] in
+/// between. Gives up with that error when it never holds still.
+pub fn retry_changed<T>(mut edit: impl FnMut() -> Result<T>) -> Result<T> {
+    for _ in 1..EDIT_ATTEMPTS {
+        match edit() {
+            Err(e) if is_changed(&e) => std::thread::sleep(Duration::from_millis(20)),
+            r => return r,
+        }
+    }
+    edit()
+}
+
+/// The bytes of `path`, `None` when it does not exist.
+pub fn read_existing(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io(path, e)),
+    }
+}
+
+/// Fails with [`changed`] unless `path` still holds `seen` (`None`: does not
+/// exist).
+pub fn ensure_unchanged(path: &Path, seen: Option<&[u8]>) -> Result<()> {
+    step("check").map_err(|e| Error::io(path, e))?;
+    if read_existing(path)?.as_deref() == seen {
+        Ok(())
+    } else {
+        Err(changed(path))
+    }
+}
+
+/// A point where tests change files or fail, as another program or a full
+/// disk would.
+#[cfg(not(test))]
+pub fn step(_name: &str) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(test)]
+pub use steps::step;
+
+#[cfg(test)]
+pub mod steps {
+    use std::cell::RefCell;
+
+    type Hook = Box<dyn FnMut(&str) -> std::io::Result<()>>;
+    thread_local!(static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) });
+
+    pub fn step(name: &str) -> std::io::Result<()> {
+        HOOK.with_borrow_mut(|h| h.as_mut().map_or(Ok(()), |h| h(name)))
+    }
+
+    /// Runs `f` with `hook` called at every step on this thread.
+    pub fn with<T>(
+        hook: impl FnMut(&str) -> std::io::Result<()> + 'static,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        HOOK.set(Some(Box::new(hook)));
+        let out = f();
+        HOOK.set(None);
+        out
+    }
+}
 
 /// The file a write to `path` must land in: a symlinked config (dotfile
 /// managers) is updated through the link instead of being replaced by a
@@ -58,6 +202,25 @@ fn create_private(base: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
 /// same directory, given the old file's permissions (a new file stays 0600 on
 /// Unix), flushed, then renamed over the target.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_checked(path, bytes, |_| Ok(()))
+}
+
+/// [`atomic_write`] over the version of `path` whose contents were `seen`
+/// (`None`: it did not exist). Fails with [`changed`], writing nothing, when
+/// the file is not that one any more. The check is the last thing before the
+/// rename, after the new contents are on disk.
+pub fn replace(path: &Path, seen: Option<&[u8]>, bytes: &[u8]) -> Result<()> {
+    write_checked(path, bytes, |target| {
+        ensure_unchanged(path, seen)?;
+        // A symlink pointed elsewhere meanwhile, at a file with equal contents.
+        if write_target(path) != target {
+            return Err(changed(path));
+        }
+        Ok(())
+    })
+}
+
+fn write_checked(path: &Path, bytes: &[u8], check: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     use std::io::Write;
     let target = write_target(path);
     let dir = target
@@ -79,13 +242,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         }
         f.sync_all()?;
         drop(f);
-        std::fs::rename(&tmp, &target)
-    })();
-    if let Err(e) = res {
+        Ok(())
+    })()
+    .map_err(|e| Error::io(&target, e))
+    .and_then(|()| check(&target))
+    .and_then(|()| std::fs::rename(&tmp, &target).map_err(|e| Error::io(&target, e)));
+    if res.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(Error::io(&target, e));
     }
-    Ok(())
+    res
 }
 
 /// The start of the file name of every backup of `target`.
@@ -227,6 +392,54 @@ mod tests {
             .map(|e| e.file_name())
             .collect();
         assert_eq!(names.len(), 1);
+    }
+
+    #[test]
+    fn replace_writes_only_over_what_was_read() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("c.json");
+        // Expected missing, and it is.
+        replace(&f, None, b"1").unwrap();
+        // Expected missing or older, and it is not: theirs stays.
+        for seen in [None, Some(b"0".as_slice())] {
+            let e = replace(&f, seen, b"2").unwrap_err();
+            assert!(is_changed(&e), "{e}");
+            assert_eq!(std::fs::read(&f).unwrap(), b"1");
+        }
+        replace(&f, Some(b"1"), b"2").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"2");
+        // Deleted meanwhile: not brought back.
+        std::fs::remove_file(&f).unwrap();
+        assert!(is_changed(&replace(&f, Some(b"2"), b"3").unwrap_err()));
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+        // Other failures are not mistaken for it.
+        assert!(!is_changed(&Error::io(
+            &f,
+            std::io::Error::other("something else")
+        )));
+    }
+
+    #[test]
+    fn retrying_stops_when_a_file_never_holds_still() {
+        let mut runs = 0;
+        let r: Result<()> = retry_changed(|| {
+            runs += 1;
+            Err(changed(Path::new("c.json")))
+        });
+        assert!(is_changed(&r.unwrap_err()));
+        assert_eq!(runs, EDIT_ATTEMPTS);
+    }
+
+    #[test]
+    fn a_lock_is_exclusive_until_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("sub/state.json");
+        let held = FileLock::acquire(&f).unwrap();
+        let e = FileLock::acquire_within(&f, Duration::from_millis(60)).unwrap_err();
+        assert!(e.to_string().contains("still running"), "{e}");
+        drop(held);
+        FileLock::acquire_within(&f, Duration::from_millis(60)).unwrap();
+        assert!(!f.exists());
     }
 
     #[test]

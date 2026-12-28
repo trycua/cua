@@ -46,6 +46,18 @@ pub struct SkillRecord {
     pub agents: BTreeSet<String>,
     /// RFC 3339.
     pub installed_at: String,
+    /// Tree hash of cua's copy that `hash` is replacing. Saved before the
+    /// folder is touched and cleared after, so a run that dies in between
+    /// leaves a folder still known as cua's, whichever copy it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacing: Option<String>,
+}
+
+impl SkillRecord {
+    /// Whether a folder with tree hash `hash` is a copy cua wrote, unedited.
+    pub fn wrote(&self, hash: &str) -> bool {
+        self.hash == hash || self.replacing.as_deref() == Some(hash)
+    }
 }
 
 /// An agent Cua connected (what the connection status compares against).
@@ -189,13 +201,66 @@ impl State {
         out
     }
 
-    /// Saves atomically.
-    pub fn save(&mut self, path: &Path) -> Result<()> {
+    /// Saves atomically. Only through [`StateTx`], which holds the lock.
+    fn save(&mut self, path: &Path) -> Result<()> {
         self.version = STATE_VERSION;
         let mut s =
             serde_json::to_string_pretty(self).map_err(|e| Error::Internal(e.to_string()))?;
         s.push('\n');
         fsutil::atomic_write(path, s.as_bytes())
+    }
+}
+
+/// The state, loaded to be changed: locked from before it is read until this
+/// is dropped, so runs at the same time each see what the others saved.
+#[derive(Debug)]
+pub struct StateTx {
+    state: State,
+    path: PathBuf,
+    /// `None` for a preview.
+    lock: Option<fsutil::FileLock>,
+}
+
+impl StateTx {
+    /// Waits for other runs to finish with the state file, then loads it.
+    pub fn begin(path: &Path) -> Result<Self> {
+        let lock = Some(fsutil::FileLock::acquire(path)?);
+        Ok(StateTx {
+            state: State::load(path)?,
+            path: path.to_path_buf(),
+            lock,
+        })
+    }
+
+    /// The state to try changes on: nothing is locked and [`Self::save`]
+    /// writes nothing.
+    pub fn preview(path: &Path) -> Result<Self> {
+        Ok(StateTx {
+            state: State::load(path)?,
+            path: path.to_path_buf(),
+            lock: None,
+        })
+    }
+
+    /// Saves what changed so far; the lock stays.
+    pub fn save(&mut self) -> Result<()> {
+        if self.lock.is_none() {
+            return Ok(());
+        }
+        self.state.save(&self.path)
+    }
+}
+
+impl std::ops::Deref for StateTx {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for StateTx {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
     }
 }
 

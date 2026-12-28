@@ -59,7 +59,7 @@ pub fn edit_value(fields: &[(String, Value)]) -> Value {
 use registry::McpSpec;
 use serde::Serialize;
 use serde_json::Value;
-use state::{McpRecord, SkillRecord, State};
+use state::{McpRecord, SkillRecord, State, StateTx};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -950,7 +950,7 @@ impl AgentSetup {
                     // theirs, and setup skips it without `--force`, so it
                     // can never become current and must not hold the agent
                     // in "not set up".
-                    let owned = state.skills.get(&p).is_some_and(|r| r.hash == h);
+                    let owned = state.skills.get(&p).is_some_and(|r| r.wrote(&h));
                     if h != s.hash && owned {
                         skills_outdated.push(s.name.clone());
                     }
@@ -1013,6 +1013,19 @@ impl AgentSetup {
         skill_names: &[String],
         force: bool,
     ) -> Result<Vec<Outcome>> {
+        // Bad arguments are refused before anything is locked or created.
+        self.specs(agents)?;
+        let mut state = StateTx::begin(&self.state_path)?;
+        self.install_skills_in(&mut state, agents, skill_names, force)
+    }
+
+    fn install_skills_in(
+        &self,
+        state: &mut StateTx,
+        agents: &[String],
+        skill_names: &[String],
+        force: bool,
+    ) -> Result<Vec<Outcome>> {
         let specs = self.specs(agents)?;
         let bundled = self.bundled_skills();
         let wanted: Vec<&Skill> = if skill_names.is_empty() {
@@ -1030,7 +1043,6 @@ impl AgentSetup {
                 })
                 .collect::<Result<_>>()?
         };
-        let mut state = State::load(&self.state_path)?;
         // Skills dir → agents. An agent that also loads another agent's
         // skills directory (Cursor, OpenCode and VS Code read
         // ~/.claude/skills) is served from there when that directory gets,
@@ -1074,16 +1086,16 @@ impl AgentSetup {
         for (dir, ids) in dirs {
             for s in &wanted {
                 let dest = dir.join(&s.name);
-                out.push(self.install_one(&mut state, s, &dest, &ids, force));
+                out.push(self.install_one(state, s, &dest, &ids, force));
             }
         }
-        state.save(&self.state_path)?;
+        state.save()?;
         Ok(out)
     }
 
     fn install_one(
         &self,
-        state: &mut State,
+        state: &mut StateTx,
         s: &Skill,
         dest: &Path,
         ids: &[String],
@@ -1098,11 +1110,29 @@ impl AgentSetup {
             detail: format!("{} {}", s.name, s.version),
             backup: None,
         };
+        if let Err(e) = skills::recover(dest) {
+            o.change = Change::Failed;
+            o.detail = e.to_string();
+            return o;
+        }
         let current = fsutil::hash_dir(dest);
         let record = state.skills.get(dest).cloned();
         let owned_unmodified = match (&record, &current) {
-            (Some(r), Some(h)) => &r.hash == h,
+            (Some(r), Some(h)) => r.wrote(h),
             _ => false,
+        };
+        let mut agents: BTreeSet<String> = record
+            .as_ref()
+            .map(|r| r.agents.clone())
+            .unwrap_or_default();
+        agents.extend(ids.iter().cloned());
+        let mut written = SkillRecord {
+            skill: s.name.clone(),
+            version: s.version.clone(),
+            hash: s.hash.clone(),
+            agents,
+            installed_at: state::now(),
+            replacing: None,
         };
         if current.as_deref() == Some(s.hash.as_str()) {
             o.change = Change::Unchanged;
@@ -1121,46 +1151,47 @@ impl AgentSetup {
             };
             return o;
         } else {
-            if current.is_some() && !owned_unmodified {
-                // Forced over foreign or edited content: keep it.
+            // Forced over foreign or edited content: keep it.
+            let bak = (current.is_some() && !owned_unmodified).then(|| {
                 let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
-                let bak = dest.with_file_name(format!("{}.cua-backup-{stamp}", s.name));
-                if let Err(e) = std::fs::rename(dest, &bak) {
-                    o.change = Change::Failed;
-                    o.detail = format!("could not back up {}: {e}", dest.display());
-                    return o;
-                }
-                o.backup = Some(bak);
-            }
-            if let Err(e) = skills::write_for(self.env.channel, &s.source, dest) {
+                dest.with_file_name(format!("{}.cua-backup-{stamp}", s.name))
+            });
+            let existing = match (&bak, &current) {
+                (Some(bak), _) => skills::Existing::KeepAs(bak),
+                (None, Some(h)) => skills::Existing::Unedited(h),
+                (None, None) => skills::Existing::Nothing,
+            };
+            // Recorded before the folder changes: if this run is killed after
+            // that, the next one still knows the copy as cua's.
+            written.replacing = current.clone().filter(|_| owned_unmodified);
+            state.skills.insert(dest.to_path_buf(), written.clone());
+            let result = state
+                .save()
+                .and_then(|()| skills::replace(self.env.channel, &s.source, dest, existing));
+            if let Err(e) = result {
+                match record {
+                    Some(r) => state.skills.insert(dest.to_path_buf(), r),
+                    None => state.skills.remove(dest),
+                };
                 o.change = Change::Failed;
                 o.detail = e.to_string();
                 return o;
             }
+            written.replacing = None;
+            o.backup = bak;
             o.change = if current.is_some() {
                 Change::Updated
             } else {
                 Change::Created
             };
         }
-        let mut agents: BTreeSet<String> = record.map(|r| r.agents).unwrap_or_default();
-        agents.extend(ids.iter().cloned());
-        state.skills.insert(
-            dest.to_path_buf(),
-            SkillRecord {
-                skill: s.name.clone(),
-                version: s.version.clone(),
-                hash: s.hash.clone(),
-                agents,
-                installed_at: state::now(),
-            },
-        );
+        state.skills.insert(dest.to_path_buf(), written);
         o
     }
 
     /// Configures `server` in the MCP config of each of `agents`.
     pub fn configure_mcp(&self, agents: &[String], server: &McpServer) -> Result<Vec<Outcome>> {
-        self.write_mcp(agents, server, true)
+        self.write_mcp(&mut StateTx::begin(&self.state_path)?, agents, server, true)
     }
 
     /// [`Self::configure_mcp`] without its removal of the retired
@@ -1170,11 +1201,17 @@ impl AgentSetup {
         agents: &[String],
         server: &McpServer,
     ) -> Result<Vec<Outcome>> {
-        self.write_mcp(agents, server, false)
+        self.write_mcp(
+            &mut StateTx::begin(&self.state_path)?,
+            agents,
+            server,
+            false,
+        )
     }
 
     fn write_mcp(
         &self,
+        state: &mut StateTx,
         agents: &[String],
         server: &McpServer,
         drop_legacy: bool,
@@ -1185,7 +1222,6 @@ impl AgentSetup {
             ));
         }
         let specs = self.specs(agents)?;
-        let mut state = State::load(&self.state_path)?;
         let mut out = Vec::new();
         for a in specs {
             let Some(m) = &a.mcp else {
@@ -1210,11 +1246,11 @@ impl AgentSetup {
                 detail: String::new(),
                 backup: None,
             };
-            if let Err(e) = self.configure_one(&mut state, a, m, &file, server, &mut o) {
+            if let Err(e) = self.configure_one(state, a, m, &file, server, &mut o) {
                 o.change = Change::Failed;
                 o.detail = e.to_string();
             } else if server.name == self.env.channel.mcp_server_name() {
-                self.record_connected(&mut state, a.id);
+                self.record_connected(state, a.id);
             }
             out.push(o);
             // The old entry is the released app's to clean up. Local never
@@ -1224,10 +1260,10 @@ impl AgentSetup {
                 && server.name != LEGACY_SPACES_MCP_NAME
                 && self.env.channel == CuaChannel::Stable
             {
-                out.extend(self.drop_legacy_spaces_mcp(&mut state, a, m, &file));
+                out.extend(self.drop_legacy_spaces_mcp(state, a, m, &file));
             }
         }
-        state.save(&self.state_path)?;
+        state.save()?;
         connection::invalidate();
         Ok(out)
     }
@@ -1242,13 +1278,6 @@ impl AgentSetup {
         m: &McpSpec,
         file: &Path,
     ) -> Option<Outcome> {
-        let text = read_text(file).ok()?;
-        let entry = edit::get(m.format, file, &text, m.key_path, LEGACY_SPACES_MCP_NAME)
-            .ok()
-            .flatten()?;
-        if !entry.to_string().contains("spaces_mcp.py") {
-            return None;
-        }
         let mut o = Outcome {
             agents: vec![a.id.into()],
             target: Target::Mcp,
@@ -1258,7 +1287,19 @@ impl AgentSetup {
             detail: "retired Spaces Python MCP (spaces_mcp.py)".into(),
             backup: None,
         };
-        let result = (|| -> Result<()> {
+        // Whether there was such an entry.
+        let result = on_fresh_config(state, file, &mut o, |state, o| {
+            let Ok(seen) = read_config(file) else {
+                return Ok(false);
+            };
+            let text = seen.as_deref().unwrap_or_default();
+            let retired = edit::get(m.format, file, text, m.key_path, LEGACY_SPACES_MCP_NAME)
+                .ok()
+                .flatten()
+                .is_some_and(|e| e.to_string().contains("spaces_mcp.py"));
+            if !retired {
+                return Ok(false);
+            }
             o.backup = state.ensure_backup(file)?;
             let via_cli = m
                 .owner_cli
@@ -1266,18 +1307,22 @@ impl AgentSetup {
                 .and_then(|c| self.env.which(c.bin()).map(|bin| (c, bin)))
                 .map(|(c, bin)| (c, cmd_shim_target(&bin).unwrap_or(bin)));
             if let Some((cli, bin)) = via_cli {
-                return run_cli(&bin, &cli.remove_args(LEGACY_SPACES_MCP_NAME));
-            }
-            if let Some(new) =
-                edit::remove(m.format, file, &text, m.key_path, LEGACY_SPACES_MCP_NAME)?
+                fsutil::ensure_unchanged(file, seen.as_deref().map(str::as_bytes))?;
+                run_cli(&bin, &cli.remove_args(LEGACY_SPACES_MCP_NAME))?;
+            } else if let Some(new) =
+                edit::remove(m.format, file, text, m.key_path, LEGACY_SPACES_MCP_NAME)?
             {
-                fsutil::atomic_write(file, new.as_bytes())?;
+                fsutil::replace(file, seen.as_deref().map(str::as_bytes), new.as_bytes())?;
             }
-            Ok(())
-        })();
-        if let Err(e) = result {
-            o.change = Change::Failed;
-            o.detail = e.to_string();
+            Ok(true)
+        });
+        match result {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                o.change = Change::Failed;
+                o.detail = e.to_string();
+            }
         }
         Some(o)
     }
@@ -1291,11 +1336,26 @@ impl AgentSetup {
         server: &McpServer,
         o: &mut Outcome,
     ) -> Result<()> {
-        let text = read_text(file)?;
-        edit::validate(m.format, file, &text)?;
+        on_fresh_config(state, file, o, |state, o| {
+            self.try_configure_one(state, a, m, file, server, o)
+        })
+    }
+
+    fn try_configure_one(
+        &self,
+        state: &mut State,
+        a: &AgentSpec,
+        m: &McpSpec,
+        file: &Path,
+        server: &McpServer,
+        o: &mut Outcome,
+    ) -> Result<()> {
+        let seen = read_config(file)?;
+        let text = seen.as_deref().unwrap_or_default();
+        edit::validate(m.format, file, text)?;
         let fields = m.shape.fields(server);
         let want = edit::to_value(&fields);
-        let existing = edit::get(m.format, file, &text, m.key_path, &server.name)?;
+        let existing = edit::get(m.format, file, text, m.key_path, &server.name)?;
         let record = state.record(&server.name, file).cloned();
         let remember = |state: &mut State, previous: Option<Value>| {
             let mut agents = record
@@ -1342,7 +1402,7 @@ impl AgentSetup {
             None => Some(edit::upsert(
                 m.format,
                 file,
-                &text,
+                text,
                 m.key_path,
                 &server.name,
                 &fields,
@@ -1350,6 +1410,7 @@ impl AgentSetup {
         };
         o.backup = state.ensure_backup(file)?;
         if let Some((cli, bin)) = via_cli {
+            fsutil::ensure_unchanged(file, seen.as_deref().map(str::as_bytes))?;
             if existing.is_some() {
                 run_cli(&bin, &cli.remove_args(&server.name))?;
             }
@@ -1367,7 +1428,7 @@ impl AgentSetup {
             }
             o.detail = format!("via `{} mcp add-json`", cli.bin());
         } else if let Some(new) = edited {
-            fsutil::atomic_write(file, new.as_bytes())?;
+            fsutil::replace(file, seen.as_deref().map(str::as_bytes), new.as_bytes())?;
         }
         o.change = if existing.is_some() {
             Change::Updated
@@ -1403,7 +1464,11 @@ impl AgentSetup {
         opts: RemoveOptions,
     ) -> Result<Vec<Outcome>> {
         let specs = self.specs(agents)?;
-        let mut state = State::load(&self.state_path)?;
+        let mut state = if opts.dry_run {
+            StateTx::preview(&self.state_path)?
+        } else {
+            StateTx::begin(&self.state_path)?
+        };
         let mut out = Vec::new();
         if parts.mcp {
             for a in &specs {
@@ -1490,30 +1555,36 @@ impl AgentSetup {
                     );
                     state.skills.insert(dest.clone(), r);
                 } else {
-                    match fsutil::hash_dir(&dest) {
+                    let recovered = if opts.dry_run {
+                        Ok(())
+                    } else {
+                        skills::recover(&dest)
+                    };
+                    if let Err(e) = recovered {
+                        o.change = Change::Failed;
+                        o.detail = e.to_string();
+                        out.push(o);
+                        continue;
+                    }
+                    let gone = match fsutil::hash_dir(&dest) {
                         None => {
-                            o.change = Change::Removed;
                             o.detail = "already gone".into();
+                            Ok(())
+                        }
+                        Some(h) if !r.wrote(&h) => Err(fsutil::changed(&dest)),
+                        Some(_) if opts.dry_run => Ok(()),
+                        Some(h) => skills::remove(&dest, &h),
+                    };
+                    match gone {
+                        Ok(()) => {
+                            o.change = Change::Removed;
                             state.skills.remove(&dest);
                         }
-                        Some(h) if h == r.hash => {
-                            let gone = if opts.dry_run {
-                                Ok(())
-                            } else {
-                                std::fs::remove_dir_all(&dest)
-                            };
-                            match gone {
-                                Ok(()) => {
-                                    o.change = Change::Removed;
-                                    state.skills.remove(&dest);
-                                }
-                                Err(e) => {
-                                    o.change = Change::Failed;
-                                    o.detail = e.to_string();
-                                }
-                            }
+                        Err(e) if !fsutil::is_changed(&e) => {
+                            o.change = Change::Failed;
+                            o.detail = e.to_string();
                         }
-                        Some(_) => {
+                        Err(_) => {
                             o.detail = "edited since cua installed it; left in place".into();
                             state.skills.remove(&dest);
                         }
@@ -1522,9 +1593,7 @@ impl AgentSetup {
                 out.push(o);
             }
         }
-        if !opts.dry_run {
-            state.save(&self.state_path)?;
-        }
+        state.save()?;
         Ok(out)
     }
 
@@ -1538,7 +1607,22 @@ impl AgentSetup {
         o: &mut Outcome,
     ) -> Result<()> {
         let file = self.mcp_file(m);
-        let file = file.as_path();
+        on_fresh_config(state, &file, o, |state, o| {
+            self.try_remove_mcp(state, a, m, &file, name, dry_run, o)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_remove_mcp(
+        &self,
+        state: &mut State,
+        a: &AgentSpec,
+        m: &McpSpec,
+        file: &Path,
+        name: &str,
+        dry_run: bool,
+        o: &mut Outcome,
+    ) -> Result<()> {
         // `cua`'s record may carry another name (older states).
         let key = if state.mcp.get(file).is_some_and(|r| r.name == name) {
             MCP_SERVER_NAME
@@ -1549,8 +1633,9 @@ impl AgentSetup {
             o.detail = "not configured by cua".into();
             return Ok(());
         };
-        let text = read_text(file)?;
-        let current = edit::get(m.format, file, &text, m.key_path, &r.name)?;
+        let seen = read_config(file)?;
+        let text = seen.as_deref().unwrap_or_default();
+        let current = edit::get(m.format, file, text, m.key_path, &r.name)?;
         o.item = r.name.clone();
         if current.as_ref() != Some(&r.value) {
             o.detail = if current.is_none() {
@@ -1572,6 +1657,7 @@ impl AgentSetup {
                 if had_backup {
                     o.backup = state.ensure_backup(file)?;
                 }
+                fsutil::ensure_unchanged(file, seen.as_deref().map(str::as_bytes))?;
                 run_cli(&bin, &cli.remove_args(&r.name))?;
             }
         } else {
@@ -1584,16 +1670,16 @@ impl AgentSetup {
                         .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
                         .unwrap_or_default();
                     Some(edit::upsert(
-                        m.format, file, &text, m.key_path, &r.name, &fields,
+                        m.format, file, text, m.key_path, &r.name, &fields,
                     )?)
                 }
-                None => edit::remove(m.format, file, &text, m.key_path, &r.name)?,
+                None => edit::remove(m.format, file, text, m.key_path, &r.name)?,
             };
             if let (Some(new), false) = (new, dry_run) {
                 if had_backup {
                     o.backup = state.ensure_backup(file)?;
                 }
-                fsutil::atomic_write(file, new.as_bytes())?;
+                fsutil::replace(file, seen.as_deref().map(str::as_bytes), new.as_bytes())?;
             }
         }
         o.change = Change::Removed;
@@ -1681,7 +1767,9 @@ impl AgentSetup {
     /// (edited folders are skipped), and re-points every MCP entry cua
     /// manages that still holds its recorded value to `server`.
     pub fn update(&self, server: Option<&McpServer>) -> Result<Vec<Outcome>> {
-        let state = State::load(&self.state_path)?;
+        // One lock from the plan to the last write: what another run removes
+        // meanwhile must not come back.
+        let mut state = StateTx::begin(&self.state_path)?;
         let mut out = Vec::new();
         let mut by_dir: BTreeMap<PathBuf, (Vec<String>, Vec<String>)> = BTreeMap::new();
         for (dest, r) in &state.skills {
@@ -1707,7 +1795,7 @@ impl AgentSetup {
             if known.is_empty() || names.is_empty() {
                 continue;
             }
-            out.extend(self.install_skills(&known, &names, false)?);
+            out.extend(self.install_skills_in(&mut state, &known, &names, false)?);
         }
         if let Some(server) = server {
             let agents: Vec<String> = state
@@ -1729,7 +1817,7 @@ impl AgentSetup {
                     .flatten();
                 let recorded = state.record(&server.name, &file).map(|r| r.value.clone());
                 if current.is_some() && current == recorded {
-                    out.extend(self.configure_mcp(&[a], server)?);
+                    out.extend(self.write_mcp(&mut state, &[a], server, true)?);
                 }
             }
         }
@@ -1737,15 +1825,47 @@ impl AgentSetup {
     }
 }
 
+/// The text of config `file`, `None` when it does not exist.
+fn read_config(file: &Path) -> Result<Option<String>> {
+    fsutil::read_existing(file)?
+        .map(|b| {
+            String::from_utf8(b).map_err(|_| Error::Malformed {
+                path: file.to_path_buf(),
+                detail: "not UTF-8 text".into(),
+            })
+        })
+        .transpose()
+}
+
+/// [`read_config`], with a missing file as an empty one.
 fn read_text(file: &Path) -> Result<String> {
-    match std::fs::read(file) {
-        Ok(b) => String::from_utf8(b).map_err(|_| Error::Malformed {
-            path: file.to_path_buf(),
-            detail: "not UTF-8 text".into(),
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(Error::io(file, e)),
-    }
+    Ok(read_config(file)?.unwrap_or_default())
+}
+
+/// Runs `edit`, which reads config `file`, backs it up and replaces it, again
+/// from the start when the user or the agent saved the file in between
+/// ([`fsutil::retry_changed`]). The backup that attempt took goes with it: it
+/// is not of the version cua ends up replacing.
+fn on_fresh_config<T>(
+    state: &mut State,
+    file: &Path,
+    o: &mut Outcome,
+    mut edit: impl FnMut(&mut State, &mut Outcome) -> Result<T>,
+) -> Result<T> {
+    let recorded = state.backups.get(file).cloned();
+    fsutil::retry_changed(|| {
+        let r = edit(state, o);
+        if r.as_ref().is_err_and(fsutil::is_changed) {
+            if let Some(b) = o.backup.take() {
+                let _ = std::fs::remove_file(b);
+            }
+            match &recorded {
+                Some(b) => state.backups.insert(file.to_path_buf(), b.clone()),
+                None => state.backups.remove(file),
+            };
+        }
+        r
+    })
 }
 
 /// The program an npm `.cmd` shim runs, when it is a native executable
@@ -1861,5 +1981,139 @@ mod cmd_shim_tests {
         let d = npm_dir(NATIVE_SHIM, true);
         std::fs::write(d.path().join("claude.exe"), b"MZ").unwrap();
         assert_eq!(cmd_shim_target(&d.path().join("claude.exe")), None);
+    }
+}
+
+#[cfg(test)]
+mod concurrent_edit_tests {
+    use super::*;
+    use fsutil::steps;
+
+    fn setup() -> (tempfile::TempDir, AgentSetup, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let setup = AgentSetup::new(HostEnv::isolated(d.path()));
+        let file = join_rel(d.path(), ".cursor/mcp.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{\"mcpServers\": {}}").unwrap();
+        (d, setup, file)
+    }
+
+    /// Saves `texts` to `file`, one each time cua is about to replace it.
+    fn user_saves(
+        file: &Path,
+        texts: Vec<String>,
+    ) -> impl FnMut(&str) -> std::io::Result<()> + 'static {
+        let (file, mut texts) = (file.to_path_buf(), texts.into_iter());
+        move |step| match (step == "check").then(|| texts.next()).flatten() {
+            Some(t) => std::fs::write(&file, t),
+            None => Ok(()),
+        }
+    }
+
+    fn backups(file: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(file.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p != file)
+            .collect()
+    }
+
+    #[test]
+    fn a_config_saved_during_an_edit_keeps_both_changes() {
+        let (_d, setup, file) = setup();
+        let agents = ["cursor".to_string()];
+        let server = McpServer::new("/x/cua");
+        let theirs = r#"{"mcpServers": {"mine": {"command": "m"}}}"#;
+        let out = steps::with(user_saves(&file, vec![theirs.into()]), || {
+            setup.configure_mcp(&agents, &server).unwrap()
+        });
+        assert_eq!(out[0].change, Change::Created, "{out:?}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("\"mine\"") && text.contains("\"cua\""),
+            "{text}"
+        );
+        // One backup, of the version cua replaced.
+        let b = backups(&file);
+        assert_eq!(b, [out[0].backup.clone().unwrap()]);
+        assert_eq!(std::fs::read_to_string(&b[0]).unwrap(), theirs);
+
+        let later = text.replace("\"mine\"", "\"renamed\"");
+        let out = steps::with(user_saves(&file, vec![later]), || {
+            setup.remove(&agents, Parts::ALL).unwrap()
+        });
+        assert_eq!(out[0].change, Change::Removed, "{out:?}");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            text.contains("\"renamed\"") && !text.contains("\"cua\""),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_config_that_never_holds_still_is_left_to_its_writer() {
+        let (_d, setup, file) = setup();
+        let texts = (0..100).map(|n| format!("{{\"n\": {n}}}")).collect();
+        let out = steps::with(user_saves(&file, texts), || {
+            setup
+                .configure_mcp(&["cursor".to_string()], &McpServer::new("/x/cua"))
+                .unwrap()
+        });
+        assert_eq!(out[0].change, Change::Failed);
+        assert!(out[0].detail.contains("changed while cua"), "{out:?}");
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .starts_with("{\"n\":")
+        );
+        assert!(backups(&file).is_empty());
+        let state = State::load(setup.state_path()).unwrap();
+        assert!(state.mcp.is_empty() && state.backups.is_empty());
+    }
+
+    #[test]
+    fn a_failed_or_killed_skill_update_does_not_stop_the_next_one() {
+        let (_d, setup, _) = setup();
+        let agents = ["claude-code".to_string()];
+        let names = ["cua-spaces".to_string()];
+        let install = || setup.install_skills(&agents, &names, false).unwrap();
+        let first = install();
+        let dest = first[0].path.clone();
+        // As if an older cua had installed it.
+        let md = dest.join("SKILL.md");
+        let older = |hash_of: &dyn Fn(String) -> (String, Option<String>)| {
+            std::fs::write(&md, "older").unwrap();
+            let (hash, replacing) = hash_of(fsutil::hash_dir(&dest).unwrap());
+            let mut tx = StateTx::begin(setup.state_path()).unwrap();
+            let r = tx.skills.get_mut(&dest).unwrap();
+            r.hash = hash;
+            r.replacing = replacing;
+            tx.save().unwrap();
+        };
+        older(&|h| (h, None));
+        let out = steps::with(
+            |s| match s {
+                "skill place" => Err(std::io::Error::other("disk full")),
+                _ => Ok(()),
+            },
+            || setup.update(None).unwrap(),
+        );
+        assert_eq!(out[0].change, Change::Failed, "{out:?}");
+        assert_eq!(std::fs::read_to_string(&md).unwrap(), "older");
+        assert_eq!(setup.update(None).unwrap()[0].change, Change::Updated);
+
+        // Killed after recording the update, with the folder still the older
+        // copy, and then a newer cua runs.
+        older(&|h| ("a version between".into(), Some(h)));
+        assert_eq!(install()[0].change, Change::Updated);
+        // Killed right after the swap.
+        older(&|h| (h, Some("the one before".into())));
+        assert_eq!(install()[0].change, Change::Updated);
+        let state = State::load(setup.state_path()).unwrap();
+        assert_eq!(state.skills[&dest].replacing, None);
+        // An edit is still an edit.
+        std::fs::write(&md, "mine").unwrap();
+        assert_eq!(install()[0].change, Change::Skipped);
     }
 }

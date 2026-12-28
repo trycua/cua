@@ -17,7 +17,7 @@
 //! (see [`crate::rollback`]) advances: a counter that outlived the index it
 //! counts would make an honest vault look rolled back after a power cut.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,12 @@ use crate::{Error, Result};
 pub const FORMAT: u32 = 2;
 /// Largest item payload accepted (bundles above this are refused).
 pub const MAX_ITEM_BYTES: usize = 256 * 1024 * 1024;
+
+/// Largest sealed file read back: [`MAX_ITEM_BYTES`] in base64, plus the
+/// envelope around it.
+const MAX_SEALED_BYTES: u64 = MAX_ITEM_BYTES as u64 / 3 * 4 + 1024 * 1024;
+/// Largest unsealed file read back (`vault.json`, the rollback counter).
+pub(crate) const MAX_PLAIN_FILE_BYTES: u64 = 1024 * 1024;
 
 /// `vault.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -163,8 +169,11 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            drop(f);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
         #[cfg(test)]
         io_trace::push("flush", path);
     }
@@ -175,6 +184,48 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     #[cfg(test)]
     io_trace::push("rename", path);
     Ok(())
+}
+
+/// Reads a file of the vault. The directory is not trusted, so a link or
+/// anything else that is not a file, and a file over `max` bytes, is refused.
+pub(crate) fn read_private(path: &Path, max: u64) -> std::io::Result<Vec<u8>> {
+    let refuse = |why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} {why}", path.display()),
+        )
+    };
+    let f = cua_home::open_no_follow(path, std::fs::OpenOptions::new().read(true))?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(refuse("is not a regular file"));
+    }
+    let mut out = Vec::with_capacity(meta.len().min(max) as usize);
+    f.take(max + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > max {
+        return Err(refuse("is too large"));
+    }
+    Ok(out)
+}
+
+/// Overwrites a sealed file, then unlinks it (best effort on copy-on-write
+/// file systems; destroying the wrapped key is what makes this a shred). A
+/// link is unlinked and what it points at is left alone.
+fn shred(path: &Path) -> std::io::Result<()> {
+    let zero = || -> std::io::Result<()> {
+        let mut f = cua_home::open_no_follow(path, std::fs::OpenOptions::new().write(true))?;
+        let meta = f.metadata()?;
+        if meta.is_file() {
+            std::io::copy(&mut std::io::repeat(0).take(meta.len()), &mut f)?;
+            f.sync_data()?;
+        }
+        Ok(())
+    };
+    let _ = zero();
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// The directory holding `path` (`.` for a bare file name).
@@ -201,9 +252,10 @@ pub(crate) fn sync_replaced(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Creates `dir` (and parents) and forces it to 0700.
+/// Creates `dir` (and parents), 0700 from the start, and forces a `dir`
+/// already there to 0700.
 pub fn private_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
+    cua_home::create_private_dirs(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -275,10 +327,6 @@ impl Vault {
             created_ms: crate::now_ms(),
             protectors: records,
         };
-        write_private(
-            &dir.join("vault.json"),
-            &serde_json::to_vec_pretty(&header)?,
-        )?;
         let audit = AuditLog::open(dir.join("audit.log"))?;
         let mut v = Vault {
             dir: dir.to_path_buf(),
@@ -291,12 +339,25 @@ impl Vault {
             anchor: None,
         };
         v.save_meta()?;
+        // `vault.json` is what makes a vault exist, so it comes last: a crash
+        // before it leaves nothing, not a vault that can never be opened.
+        v.commit_header(v.header.clone())?;
         Ok(v)
+    }
+
+    /// Writes `vault.json` durably, and adopts `header` once it is in place.
+    /// A removed protector must not come back after a power cut, nor a new
+    /// recovery key be lost.
+    fn commit_header(&mut self, header: Header) -> Result<()> {
+        let path = self.dir.join("vault.json");
+        write_private(&path, &serde_json::to_vec_pretty(&header)?)?;
+        self.header = header;
+        sync_replaced(&path)
     }
 
     /// Opens a vault, locked.
     pub fn open(dir: &Path) -> Result<Vault> {
-        let raw = std::fs::read(dir.join("vault.json")).map_err(|e| {
+        let raw = read_private(&dir.join("vault.json"), MAX_PLAIN_FILE_BYTES).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 Error::NoVault(format!("no Keyvault at {}", dir.display()))
             } else {
@@ -445,7 +506,7 @@ impl Vault {
     }
 
     fn load_meta(&self, keys: &Keys) -> Result<StoredMeta<Meta, Vec<AuditEntry>>> {
-        let raw = std::fs::read(self.meta_path())?;
+        let raw = read_private(&self.meta_path(), MAX_SEALED_BYTES)?;
         let sealed: Sealed = serde_json::from_slice(&raw)
             .map_err(|e| Error::Corrupt(format!("meta.sealed: {e}")))?;
         let plain = crypto::open(&keys.meta, &meta_aad(&self.header.vault_id), &sealed)
@@ -514,6 +575,13 @@ impl Vault {
                 pending_delivery,
             })?
         });
+        // What could not be read back must not replace what can.
+        if plain.len() > MAX_ITEM_BYTES {
+            return Err(Error::Invalid(format!(
+                "the Keyvault's index is {} bytes; the limit is {MAX_ITEM_BYTES}",
+                plain.len()
+            )));
+        }
         let keys = self.keys.as_ref().ok_or(Error::Locked)?;
         let sealed = crypto::seal(&keys.meta, &meta_aad(&self.header.vault_id), &plain)?;
         write_private(&self.meta_path(), &serde_json::to_vec(&sealed)?)?;
@@ -574,11 +642,9 @@ impl Vault {
     /// Adds a protector (unlocked only).
     pub fn add_protector(&mut self, protector: &dyn Protector) -> Result<ProtectorRecord> {
         let rec = protector.enroll(&self.header.vault_id, &self.keys()?.vmk)?;
-        self.header.protectors.push(rec.clone());
-        write_private(
-            &self.dir.join("vault.json"),
-            &serde_json::to_vec_pretty(&self.header)?,
-        )?;
+        let mut header = self.header.clone();
+        header.protectors.push(rec.clone());
+        self.commit_header(header)?;
         Ok(rec)
     }
 
@@ -594,11 +660,9 @@ impl Vault {
             .iter()
             .position(|r| r.id == id)
             .ok_or_else(|| Error::NotFound(format!("protector {id}")))?;
-        let rec = self.header.protectors.remove(idx);
-        write_private(
-            &self.dir.join("vault.json"),
-            &serde_json::to_vec_pretty(&self.header)?,
-        )?;
+        let mut header = self.header.clone();
+        let rec = header.protectors.remove(idx);
+        self.commit_header(header)?;
         Ok(rec)
     }
 
@@ -642,7 +706,7 @@ impl Vault {
     /// Reads a blob, checking it against its own name.
     pub fn read_blob(&self, hash: &str) -> Result<Zeroizing<Vec<u8>>> {
         let keys = self.keys()?;
-        let raw = std::fs::read(self.blob_path(hash)?)?;
+        let raw = read_private(&self.blob_path(hash)?, MAX_SEALED_BYTES)?;
         let sealed: Sealed = serde_json::from_slice(&raw)
             .map_err(|e| Error::Corrupt(format!("blob {hash}: {e}")))?;
         let plain = crypto::open(&keys.blob, &blob_aad(&self.header.vault_id, hash), &sealed)
@@ -683,13 +747,13 @@ impl Vault {
         }
         let mut f: crate::record::FileRecord = serde_json::from_str(&payload.record)
             .map_err(|_| Error::Invalid("a file record is not valid".into()))?;
-        let Some(content) = f.content.clone() else {
+        let Some(content) = f.content.clone().map(Zeroizing::new) else {
             meta.blob = f.blob.clone();
             return Ok(payload);
         };
         let bytes = Zeroizing::new(
             base64::engine::general_purpose::STANDARD
-                .decode(content)
+                .decode(content.as_bytes())
                 .map_err(|_| Error::Invalid("a file record is not base64".into()))?,
         );
         if bytes.len() <= crate::record::INLINE_FILE_LIMIT {
@@ -720,9 +784,7 @@ impl Vault {
                 continue;
             };
             if !live.contains(hash) {
-                let len = e.metadata().map(|m| m.len()).unwrap_or(0) as usize;
-                let _ = std::fs::write(e.path(), vec![0u8; len]);
-                let _ = std::fs::remove_file(e.path());
+                let _ = shred(&e.path());
             }
         }
         Ok(())
@@ -982,9 +1044,10 @@ impl Vault {
             // obsolete. Otherwise the staged record must be read before it can
             // be discarded, and restored when it is the committed one.
             if let Some((path, item)) = indexed
-                && !std::fs::read(&path).is_ok_and(|bytes| holds(&bytes, &item.record_digest))
+                && !read_private(&path, MAX_SEALED_BYTES)
+                    .is_ok_and(|bytes| holds(&bytes, &item.record_digest))
                 && holds(
-                    &std::fs::read(&staged).map_err(|e| {
+                    &read_private(&staged, MAX_SEALED_BYTES).map_err(|e| {
                         Error::Corrupt(format!(
                             "could not read the staged record {}: {e}",
                             staged.display()
@@ -1025,7 +1088,7 @@ impl Vault {
             .items
             .get(id)
             .ok_or_else(|| Error::NotFound(format!("item {id}")))?;
-        let bytes = std::fs::read(self.item_path(id)?)?;
+        let bytes = read_private(&self.item_path(id)?, MAX_SEALED_BYTES)?;
         if !crypto::ct_eq(
             hex::encode(crypto::sha256(&bytes)).as_bytes(),
             meta.record_digest.as_bytes(),
@@ -1123,18 +1186,20 @@ impl Vault {
             m.favicons.retain(|site, _| live.contains(site));
             Ok(removed)
         })?;
-        for path in paths {
-            if path.exists() {
-                // Overwrite before unlinking (best effort on copy-on-write
-                // file systems; the wrapped key is what makes this a shred).
-                let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) as usize;
-                let _ = std::fs::write(&path, vec![0u8; len]);
-                std::fs::remove_file(&path)?;
+        // The index no longer names any of them, so nothing would come back
+        // for the rest: one that fails must not keep the others.
+        let mut failed = None;
+        for path in &paths {
+            if let Err(e) = shred(path) {
+                failed = Some(e);
             }
         }
         // An interrupted upsert's staged record would outlive the delete.
         self.settle_staged_records()?;
         self.gc_blobs()?;
+        if let Some(e) = failed {
+            return Err(e.into());
+        }
         Ok(removed)
     }
 
@@ -2857,5 +2922,103 @@ mod tests {
             .upsert_items(vec![rec("Default/Bookmarks", b"{}")])
             .unwrap();
         assert_eq!(again[0].outcome, UpsertOutcome::Unchanged);
+    }
+
+    fn two_items(v: &mut Vault) -> Vec<String> {
+        v.upsert_items(vec![
+            (
+                item(ItemKind::Cookie, Some("a.example"), "s"),
+                sample_payload("1"),
+            ),
+            (
+                item(ItemKind::Cookie, Some("b.example"), "s"),
+                sample_payload("2"),
+            ),
+        ])
+        .unwrap()
+        .into_iter()
+        .map(|u| u.id)
+        .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_never_writes_through_a_link() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let ids = two_items(&mut v);
+        let victim = d.path().join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let record = v.item_path(&ids[0]).unwrap();
+        std::fs::remove_file(&record).unwrap();
+        std::os::unix::fs::symlink(&victim, &record).unwrap();
+        v.delete_items(&ids[..1]).unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
+        assert!(std::fs::symlink_metadata(&record).is_err());
+    }
+
+    #[test]
+    fn one_record_that_cannot_be_removed_does_not_keep_the_others() {
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let ids = two_items(&mut v);
+        // A directory in its place cannot be unlinked as a file.
+        let stuck = v.item_path(&ids[0]).unwrap();
+        std::fs::remove_file(&stuck).unwrap();
+        std::fs::create_dir(&stuck).unwrap();
+        assert!(v.delete_items(&ids).is_err());
+        assert!(!v.item_path(&ids[1]).unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_and_oversized_files_are_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        drop(vault(&d));
+        let dir = d.path().join("kv");
+        let path = dir.join("vault.json");
+        let mut header = std::fs::read(&path).unwrap();
+        let moved = d.path().join("moved.json");
+        std::fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(Vault::open(&dir).is_err());
+        std::fs::remove_file(&path).unwrap();
+        header.resize(MAX_PLAIN_FILE_BYTES as usize + 1, b' ');
+        std::fs::write(&path, &header).unwrap();
+        assert!(Vault::open(&dir).is_err());
+    }
+
+    #[test]
+    fn a_new_vault_exists_only_once_its_index_does() {
+        let d = tempfile::tempdir().unwrap();
+        io_trace::take();
+        drop(vault(&d));
+        let steps = io_trace::take();
+        let at = |s: &str| steps.iter().position(|x| x == s);
+        let header = at("rename vault.json").unwrap();
+        assert!(at("sync meta.sealed").unwrap() < header, "{steps:?}");
+        assert!(header < at("sync vault.json").unwrap(), "{steps:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_protector_change_that_was_not_written_did_not_happen() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let mut v = vault(&d);
+        let rk = || RecoveryProtector(RecoveryKey::generate().unwrap());
+        let first = v.header().protectors[0].id.clone();
+        v.add_protector(&rk()).unwrap();
+        let mode = |m| {
+            let p = std::fs::Permissions::from_mode(m);
+            std::fs::set_permissions(d.path().join("kv"), p).unwrap();
+        };
+        mode(0o500);
+        let added = v.add_protector(&rk());
+        let removed = v.remove_protector(&first);
+        mode(0o700);
+        assert!(added.is_err() && removed.is_err());
+        assert_eq!(v.header().protectors.len(), 2);
+        assert_eq!(v.header().protectors[0].id, first);
     }
 }

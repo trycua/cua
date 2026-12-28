@@ -92,7 +92,7 @@ pub fn unique_key(kind: ItemKind, domain: Option<&str>, key: &str, path: Option<
 
 /// Domains whose session unlocks other apps (red-team F7): such an item
 /// can never be unlocked for unattended use and gets a short delivery
-/// lifetime.
+/// lifetime. Takes a cookie domain, a host or an origin.
 pub fn is_identity_provider(domain: &str) -> bool {
     const IDPS: [&str; 12] = [
         "google.com",
@@ -108,7 +108,7 @@ pub fn is_identity_provider(domain: &str) -> bool {
         "onelogin.com",
         "duosecurity.com",
     ];
-    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let d = crate::record::host_of(domain);
     IDPS.iter()
         .any(|i| d == *i || d.ends_with(&format!(".{i}")))
 }
@@ -920,6 +920,10 @@ mod tests {
         assert!(is_identity_provider("accounts.google.com"));
         assert!(is_identity_provider(".login.microsoftonline.com"));
         assert!(is_identity_provider("okta.com"));
+        assert!(is_identity_provider("https://okta.com"));
+        assert!(is_identity_provider("https://accounts.google.com:8443"));
+        assert!(is_identity_provider("accounts.google.com."));
+        assert!(!is_identity_provider("https://notokta.com"));
         assert!(!is_identity_provider("notgoogle.com"));
         assert!(!is_identity_provider("github.com"));
     }

@@ -29,6 +29,7 @@ use zeroize::Zeroize;
 use crate::audit::{AuditEntry, AuditEvent, Verification};
 use crate::caller::CallerIdentity;
 use crate::capability::{Action, Capability, Caveat, VerifyContext};
+use crate::confusable::{display_safe, display_site};
 use crate::crypto::{self, SecretKey};
 use crate::model::{
     DEFAULT_GRANT_SECS, DEFAULT_RULE_SECS, Delivery, Grant, ItemKind, ItemMeta, ItemPayload,
@@ -691,16 +692,19 @@ pub struct LoginOutcome {
 }
 
 /// `scheme://host[:port]` of an http(s) URL, lowercased, default port
-/// dropped; `None` otherwise.
+/// dropped; `None` otherwise, and for a URL with whitespace or control
+/// characters in its origin, which browsers do not agree on.
 pub fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.trim().split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
         return None;
     }
-    let authority = rest.split(['/', '?', '#']).next()?;
+    // A browser ends the host at a backslash too: in
+    // `https://evil.example\@github.com` it is `evil.example`.
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
     let authority = authority.rsplit('@').next()?.to_ascii_lowercase();
-    if authority.is_empty() {
+    if authority.is_empty() || authority.contains(|c: char| c.is_whitespace() || c.is_control()) {
         return None;
     }
     let default_port = if scheme == "https" { ":443" } else { ":80" };
@@ -720,13 +724,16 @@ pub fn origin_host(origin: &str) -> String {
     authority.split(':').next().unwrap_or_default().to_string()
 }
 
-/// Whether `host` (or a site name) is `site` or a subdomain of it.
+/// Whether `host` (or a site name) is `site` or a subdomain of it. A suffix
+/// many owners share (`com`, `github.io`) is only itself: a request for it
+/// must not cover everyone under it.
 fn host_in_site(host: &str, site: &str) -> bool {
     let (h, s) = (
         host.trim().to_ascii_lowercase(),
         site.trim().to_ascii_lowercase(),
     );
-    !s.is_empty() && (h == s || h.ends_with(&format!(".{s}")))
+    !s.is_empty()
+        && (h == s || !cua_home::site::is_public_suffix(&s) && h.ends_with(&format!(".{s}")))
 }
 
 /// A request for access, from any caller.
@@ -797,6 +804,29 @@ fn validate_request_paths(req: &AccessRequest) -> Result<()> {
         {
             return Err(Error::Invalid("a selected path is not valid".into()));
         }
+    }
+    Ok(())
+}
+
+/// Longest name a request may carry (its claimed name, its agent, an app, a
+/// site or an item id), in bytes. A host name is at most 253.
+const MAX_REQUEST_NAME_LEN: usize = 256;
+
+/// Bounds the names a request carries: they reach the consent prompt and the
+/// audit log.
+fn validate_request_names(req: &AccessRequest) -> Result<()> {
+    let selected = req.selectors.iter().flat_map(|s| match s {
+        Selector::Item { id } => [Some(id), None],
+        Selector::Site { app, site } => [Some(app), Some(site)],
+        Selector::App { app } => [Some(app), None],
+        Selector::Login { site } => [Some(site), None],
+    });
+    let mut names = selected
+        .flatten()
+        .chain(&req.claimed_name)
+        .chain(&req.agent);
+    if names.any(|n| n.len() > MAX_REQUEST_NAME_LEN) || req.actions.len() > 8 {
+        return Err(Error::Invalid("request too large".into()));
     }
     Ok(())
 }
@@ -1301,11 +1331,21 @@ struct Pending {
     budget: String,
 }
 
+/// An answer waiting for its requester.
+struct Decided {
+    /// Fingerprint of the requester, the only one who may collect it.
+    owner: String,
+    decision: Decision,
+    /// Forgotten after this time, Unix ms.
+    until_ms: u64,
+}
+
 #[derive(Default)]
 struct State {
     vault: Option<Vault>,
     pending: BTreeMap<String, Pending>,
-    decided: HashMap<String, (String, Decision)>,
+    /// Answers nobody has collected yet.
+    decided: HashMap<String, Decided>,
     nonces: HashMap<String, u64>,
     requests: HashMap<String, VecDeque<u64>>,
     /// Consent-request timestamps across every caller (global rate limit).
@@ -1320,6 +1360,9 @@ struct State {
     /// Spaces that ended while the vault was locked
     /// ([`Broker::retire_target`]): closed at the next unlock.
     retired: Vec<(Target, TargetEnd)>,
+    /// Copies that arrived in a Space after the vault was locked and could
+    /// not be wiped again: recorded at the next unlock.
+    unrecorded: Vec<Delivery>,
 }
 
 /// The broker.
@@ -1786,9 +1829,14 @@ impl Broker {
             None
         };
         let refs: Vec<&dyn Protector> = boxes.iter().map(|b| b.as_ref()).collect();
-        let dir = self.cfg.dir.clone();
-        let vault = Vault::create(&dir, &refs)?.with_anchor(generation_anchor(&self.cfg))?;
+        // Looked at again under the lock that also creates it: two setups may
+        // both have been confirmed.
         let mut st = self.state.lock().await;
+        if st.vault.is_some() {
+            return Err(Error::Invalid("the Keyvault already exists".into()));
+        }
+        let vault =
+            Vault::create(&self.cfg.dir, &refs)?.with_anchor(generation_anchor(&self.cfg))?;
         st.vault = Some(vault);
         let mut e = ev("vault.create", caller, "ok");
         e.detail = format!("protectors={}", refs.len());
@@ -1852,6 +1900,7 @@ impl Broker {
                 let mut e = ev("vault.unlock", caller, "ok");
                 e.detail = format!("{:?}", protector.kind());
                 Self::audit(&mut st, e);
+                Self::record_late(&mut st);
                 Self::close_retired(&mut st);
                 Ok(())
             }
@@ -1911,6 +1960,7 @@ impl Broker {
         }
         let p = self.os_protector()?;
         v.unlock(p.as_ref())?;
+        Self::record_late(&mut st);
         Self::close_retired(&mut st);
         Ok(true)
     }
@@ -2785,6 +2835,14 @@ impl Broker {
                 .items
                 .get_mut(id)
                 .ok_or_else(|| Error::NotFound(format!("item {id}")))?;
+            // What the user confirmed (or did not have to) was measured
+            // against the policy as it was then.
+            let changed = it.policy != old || it.target_ids != old_pins;
+            if changed && it.policy.widened_by(&new) {
+                return Err(Error::Forbidden(
+                    "the item's policy changed meanwhile; look at it and try again".into(),
+                ));
+            }
             it.policy = new.clone();
             it.target_ids = pins.clone();
             if !new.unattended {
@@ -2835,6 +2893,7 @@ impl Broker {
         if req.selectors.len() > 32 || req.targets.len() > 8 || req.reason.len() > 500 {
             return Err(Error::Invalid("request too large".into()));
         }
+        validate_request_names(&req)?;
         validate_request_paths(&req)?;
         for t in &req.targets {
             validate_target(t)?;
@@ -2872,6 +2931,9 @@ impl Broker {
                 "too many consent requests right now; try again in a minute".into(),
             ));
         }
+        // Budgets nobody drew on for a minute are full again.
+        st.requests
+            .retain(|_, w| w.back().is_some_and(|t| now.saturating_sub(*t) <= 60_000));
         // Per-budget rate limit. Every unverified caller shares one budget
         // bucket, so relaunching at new paths cannot mint fresh allowances.
         let window = st.requests.entry(budget.clone()).or_default();
@@ -3035,18 +3097,16 @@ impl Broker {
             Ok(m.epoch)
         })?;
         let token = self.mint(&grant, epoch)?;
-        st.decided.insert(
-            view.id.clone(),
-            (
-                view.caller_fp.clone(),
-                Decision::Granted {
-                    token: token.encode(),
-                    grant_id: grant.id.clone(),
-                    items: item_ids,
-                    targets,
-                    not_after_ms: grant.not_after_ms,
-                },
-            ),
+        st.decide(
+            &view.id,
+            &view.caller_fp,
+            Decision::Granted {
+                token: token.encode(),
+                grant_id: grant.id.clone(),
+                items: item_ids,
+                targets,
+                not_after_ms: grant.not_after_ms,
+            },
         );
         let mut e = ev("consent.allow", &view.caller, "allow");
         e.target = view.request.targets.first().cloned();
@@ -3082,14 +3142,17 @@ impl Broker {
         // Bounded: each pass either returns or waits for a notification or
         // the deadline.
         for _ in 0..10_000 {
+            // Registered before looking, or an answer that lands between the
+            // look and the wait would go unnoticed until the deadline.
+            let notified = self.decided.notified();
             {
                 let mut st = self.state.lock().await;
-                if let Some((owner, _)) = st.decided.get(request_id) {
-                    if owner != &fp {
+                if let Some(d) = st.decided.get(request_id) {
+                    if d.owner != fp {
                         return Err(Error::Forbidden("not your request".into()));
                     }
-                    let (_, d) = st.decided.remove(request_id).expect("present");
-                    return Ok(d);
+                    let d = st.decided.remove(request_id).expect("present");
+                    return Ok(d.decision);
                 }
                 match st.pending.get(request_id) {
                     Some(p) if p.view.caller_fp != fp => {
@@ -3107,7 +3170,6 @@ impl Broker {
                     None => return Err(Error::NotFound(format!("request {request_id}"))),
                 }
             }
-            let notified = self.decided.notified();
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return Ok(Decision::Pending);
             }
@@ -3146,14 +3208,12 @@ impl Broker {
             .pending
             .remove(request_id)
             .ok_or_else(|| Error::NotFound(format!("request {request_id}")))?;
-        st.decided.insert(
-            request_id.into(),
-            (
-                p.view.caller_fp.clone(),
-                Decision::Denied {
-                    reason: "the user declined".into(),
-                },
-            ),
+        st.decide(
+            request_id,
+            &p.view.caller_fp,
+            Decision::Denied {
+                reason: "the user declined".into(),
+            },
         );
         let login = p.view.request.actions.contains(&Action::Login);
         let mut e = ev(
@@ -3237,7 +3297,7 @@ impl Broker {
         let what = describe_selection(&view);
         let reason = if view.request.actions.contains(&Action::Login) {
             let who = match &view.request.agent {
-                Some(a) => format!("agent {a} ({})", view.caller_display),
+                Some(a) => format!("agent {} ({})", display_safe(a), view.caller_display),
                 None => view.caller_display.clone(),
             };
             let mut sites: Vec<String> = view
@@ -3388,18 +3448,16 @@ impl Broker {
             m.grants.push(grant.clone());
             Ok(())
         })?;
-        st.decided.insert(
-            request_id.into(),
-            (
-                view.caller_fp.clone(),
-                Decision::Granted {
-                    token: token.encode(),
-                    grant_id: grant.id.clone(),
-                    items: item_ids,
-                    targets,
-                    not_after_ms: grant.not_after_ms,
-                },
-            ),
+        st.decide(
+            request_id,
+            &view.caller_fp,
+            Decision::Granted {
+                token: token.encode(),
+                grant_id: grant.id.clone(),
+                items: item_ids,
+                targets,
+                not_after_ms: grant.not_after_ms,
+            },
         );
         let mut e = ev("consent.allow", caller, "allow");
         e.detail = format!(
@@ -3541,7 +3599,11 @@ impl Broker {
             target_ids,
             callers: spec.callers.clone(),
             created_ms: now,
-            not_after_ms: now + spec.duration_secs.unwrap_or(DEFAULT_RULE_SECS) * 1000,
+            not_after_ms: now.saturating_add(
+                spec.duration_secs
+                    .unwrap_or(DEFAULT_RULE_SECS)
+                    .saturating_mul(1000),
+            ),
             enabled: true,
             note: spec.note.clone(),
         };
@@ -4075,29 +4137,38 @@ impl Broker {
         let events = requested
             .map(|i| event(i, ""))
             .chain(carried.map(|i| event(i, " carried (already in this Space)")));
+        let arrived: Vec<Delivery> = delivered
+            .iter()
+            .map(|(s, o)| Delivery {
+                import_id: o.import_id.clone(),
+                target: req.target.clone(),
+                target_id: Some(target.id.clone()),
+                provider_id: s.provider.clone(),
+                items: s.requested.iter().chain(&s.carried).cloned().collect(),
+                revs: s.revs.clone(),
+                caller_fp: fp.clone(),
+                delivered_ms: now,
+                expires_ms,
+                wiped: false,
+            })
+            .collect();
         let mut st = self.state.lock().await;
+        if st.vault.as_ref().is_some_and(|v| !v.is_unlocked()) {
+            drop(st);
+            self.take_back(caller, arrived).await;
+            return Err(Error::Locked);
+        }
         let disabled_now = Self::settings(&st).map(|s| s.disabled).unwrap_or(true);
         let v = Self::vault_mut(&mut st)?;
         let recorded = v.record_delivery(events, |m| {
-            for (s, o) in &delivered {
+            for (s, _) in &delivered {
                 for d in &mut m.deliveries {
                     if s.superseded.iter().any(|x| x.import_id == d.import_id) {
                         d.wiped = true;
                     }
                 }
-                m.deliveries.push(Delivery {
-                    import_id: o.import_id.clone(),
-                    target: req.target.clone(),
-                    target_id: Some(target.id.clone()),
-                    provider_id: s.provider.clone(),
-                    items: s.requested.iter().chain(&s.carried).cloned().collect(),
-                    revs: s.revs.clone(),
-                    caller_fp: fp.clone(),
-                    delivered_ms: now,
-                    expires_ms,
-                    wiped: false,
-                });
             }
+            m.deliveries.extend(arrived);
         });
         drop(st);
         if disabled_now {
@@ -4110,6 +4181,48 @@ impl Broker {
         match failed {
             Some(err) => Err(err),
             None => Ok(outcome),
+        }
+    }
+
+    /// The vault was locked while these copies were on their way, so its index
+    /// cannot record them: they are wiped again. One that cannot be wiped is
+    /// kept for the next unlock to record, so the user can still see it.
+    async fn take_back(&self, caller: &CallerIdentity, arrived: Vec<Delivery>) {
+        for d in arrived {
+            let wipe = self
+                .backend
+                .wipe(&d.target, d.target_id.as_deref(), &d.import_id);
+            let wiped = matches!(wipe.await, Ok(_) | Err(Error::NotFound(_)));
+            let mut st = self.state.lock().await;
+            let mut e = ev("target.wipe", caller, if wiped { "ok" } else { "error" });
+            e.target = Some(d.target.clone());
+            e.detail = format!("import={} locked during the delivery", d.import_id);
+            Self::audit(&mut st, e);
+            if !wiped {
+                st.unrecorded.push(d);
+                // Unlocked again already: there is no next unlock to wait for.
+                Self::record_late(&mut st);
+            }
+        }
+    }
+
+    /// Records the copies [`Self::take_back`] had to leave in a Space.
+    fn record_late(st: &mut State) {
+        let late = std::mem::take(&mut st.unrecorded);
+        if late.is_empty() {
+            return;
+        }
+        let recorded = Self::vault_mut(st).and_then(|v| {
+            v.update_meta(|m| {
+                m.deliveries.extend(late.iter().cloned());
+                Ok(())
+            })
+        });
+        if let Err(e) = recorded {
+            if !matches!(e, Error::Locked) {
+                tracing::warn!(error = %e, "keyvault: a delivery was not recorded yet");
+            }
+            st.unrecorded = late;
         }
     }
 
@@ -4167,6 +4280,9 @@ impl Broker {
             e.detail = detail;
             Self::audit(st, e);
         };
+        let ask_first = || {
+            Error::Forbidden("request access first (the user approves each sign-in in Cua)".into())
+        };
         // Phase 1 (locked): find the item, authorize, pick the login.
         let (authority, item_id, site, login, approved_agent) = {
             let mut st = self.state.lock().await;
@@ -4201,6 +4317,19 @@ impl Broker {
             candidates.sort_by(|a, b| a.key.cmp(&b.key));
             if candidates.is_empty() {
                 denied(&mut st, format!("origin={origin} no saved password"));
+                // Which sites the user has passwords for is not for an app
+                // the user never let sign in anywhere.
+                let trusted = caller.first_party
+                    || meta.grants.iter().any(|g| {
+                        g.caller_fp == fp && g.is_live(now) && g.actions.contains(&Action::Login)
+                    })
+                    || meta
+                        .rules
+                        .iter()
+                        .any(|r| r.callers.iter().any(|c| c.fp == fp));
+                if !trusted {
+                    return Err(ask_first());
+                }
                 return Err(Error::NotFound(format!(
                     "no saved password for {host} may be used in {} (import it in Cua first)",
                     req.target
@@ -4255,11 +4384,7 @@ impl Broker {
                 }
             }
             let Some((authority, item_id)) = chosen else {
-                let err = last_err.unwrap_or_else(|| {
-                    Error::Forbidden(
-                        "request access first (the user approves each sign-in in Cua)".into(),
-                    )
-                });
+                let err = last_err.unwrap_or_else(ask_first);
                 denied(&mut st, format!("origin={origin} {err}"));
                 return Err(err);
             };
@@ -4333,6 +4458,27 @@ impl Broker {
             .unwrap_or_default();
         {
             let mut st = self.state.lock().await;
+            // The kill switch, the lock or the item's policy may have changed
+            // while the user was asked.
+            let withdrawn = if Self::settings(&st)?.disabled {
+                Some(Error::Disabled)
+            } else {
+                match Self::vault_mut(&mut st)?.meta()?.items.get(&item_id) {
+                    Some(it) if it.policy.allows_target(&req.target) => None,
+                    Some(_) => Some(Error::Forbidden(format!(
+                        "item {item_id} may not go to {} (its policy)",
+                        req.target
+                    ))),
+                    None => Some(Error::NotFound(format!("item {item_id}"))),
+                }
+            };
+            if let Some(err) = withdrawn {
+                denied(
+                    &mut st,
+                    format!("origin={origin} withdrawn before the sign-in: {err}"),
+                );
+                return Err(err);
+            }
             let mut e = ev("login.authorize", caller, "allow");
             e.item = Some(item_id.clone());
             e.target = Some(req.target.clone());
@@ -4670,6 +4816,26 @@ impl Broker {
 }
 
 impl State {
+    /// Keeps the answer to `request_id` for `owner`, and forgets the ones
+    /// nobody collected in time: a token once its grant is over, a refusal
+    /// after as long as a request may wait.
+    fn decide(&mut self, request_id: &str, owner: &str, decision: Decision) {
+        let now = crate::now_ms();
+        self.decided.retain(|_, d| now < d.until_ms);
+        let until_ms = match &decision {
+            Decision::Granted { not_after_ms, .. } => *not_after_ms,
+            Decision::Pending | Decision::Denied { .. } => now + PENDING_TTL_MS,
+        };
+        self.decided.insert(
+            request_id.into(),
+            Decided {
+                owner: owner.into(),
+                decision,
+                until_ms,
+            },
+        );
+    }
+
     fn remember(&mut self, caller: &CallerIdentity) {
         if self.seen.len() > 256 {
             self.seen.clear();
@@ -4729,19 +4895,26 @@ fn human_secs(secs: u64) -> String {
     }
 }
 
+/// What a request selects, for the system prompt. Whatever the requester
+/// wrote is escaped, so it cannot add lines to the prompt or reorder it.
 fn describe_selection(view: &PendingView) -> String {
     let mut parts: Vec<String> = view.items.iter().map(|i| i.label()).collect();
     for s in &view.needs_import {
         match s {
-            Selector::Site { app, site } => parts.push(format!("{site} ({app}, import)")),
+            Selector::Site { app, site } => parts.push(format!(
+                "{} ({}, import)",
+                display_site(site),
+                display_safe(app)
+            )),
             // A path selection says which parts (the prompt is the only
             // place some platforms can show them).
             Selector::App { app } if view.request.paths.is_some() => {
                 let paths = view.request.paths.as_deref().unwrap_or_default();
-                let shown: Vec<&str> = paths.iter().take(3).map(String::as_str).collect();
+                let shown: Vec<String> = paths.iter().take(3).map(|p| display_safe(p)).collect();
                 let more = paths.len().saturating_sub(shown.len());
                 parts.push(format!(
-                    "only {app}: {}{} (import)",
+                    "only {}: {}{} (import)",
+                    display_safe(app),
                     shown.join(", "),
                     if more > 0 {
                         format!(" and {more} more")
@@ -4750,9 +4923,13 @@ fn describe_selection(view: &PendingView) -> String {
                     }
                 ));
             }
-            Selector::App { app } => parts.push(format!("the whole {app} session (import)")),
-            Selector::Item { id } => parts.push(id.clone()),
-            Selector::Login { site } => parts.push(format!("the saved password for {site}")),
+            Selector::App { app } => {
+                parts.push(format!("the whole {} session (import)", display_safe(app)))
+            }
+            Selector::Item { id } => parts.push(display_safe(id)),
+            Selector::Login { site } => {
+                parts.push(format!("the saved password for {}", display_site(site)))
+            }
         }
     }
     if parts.len() > 4 {

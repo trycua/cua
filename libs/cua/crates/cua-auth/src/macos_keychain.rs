@@ -170,24 +170,36 @@ unsafe extern "C" {
 }
 
 /// Keychain prompts off (process-wide) while it lives: a call that would
-/// prompt fails with `errSecInteractionNotAllowed` instead. Restores the
-/// previous setting on drop, so it nests.
-pub(crate) struct Quiet(u8);
+/// prompt fails with `errSecInteractionNotAllowed` instead. The setting from
+/// before the first one comes back when the last one is dropped, so they nest
+/// and overlap between threads in any order.
+pub(crate) struct Quiet(());
+
+/// How many [`Quiet`] live, and the setting from before the first.
+static QUIET: std::sync::Mutex<(usize, u8)> = std::sync::Mutex::new((0, 1));
 
 impl Quiet {
     pub(crate) fn new() -> Self {
-        let mut before = 1u8;
-        unsafe {
-            SecKeychainGetUserInteractionAllowed(&mut before);
-            SecKeychainSetUserInteractionAllowed(0);
+        let mut quiet = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+        if quiet.0 == 0 {
+            quiet.1 = 1;
+            unsafe {
+                SecKeychainGetUserInteractionAllowed(&mut quiet.1);
+                SecKeychainSetUserInteractionAllowed(0);
+            }
         }
-        Quiet(before)
+        quiet.0 += 1;
+        Quiet(())
     }
 }
 
 impl Drop for Quiet {
     fn drop(&mut self) {
-        unsafe { SecKeychainSetUserInteractionAllowed(self.0) };
+        let mut quiet = QUIET.lock().unwrap_or_else(|e| e.into_inner());
+        quiet.0 -= 1;
+        if quiet.0 == 0 {
+            unsafe { SecKeychainSetUserInteractionAllowed(quiet.1) };
+        }
     }
 }
 
@@ -1092,6 +1104,13 @@ mod tests {
             assert!(!interaction_allowed());
         }
         assert_eq!(interaction_allowed(), before);
+        // Two threads' overlap: the first to start is the first to end.
+        let first = Quiet::new();
+        let second = Quiet::new();
+        drop(first);
+        assert!(!interaction_allowed(), "the second still runs");
+        drop(second);
+        assert_eq!(interaction_allowed(), before, "prompts stay off for good");
     }
 
     #[test]

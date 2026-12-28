@@ -278,6 +278,7 @@ impl MachineKeypair {
     /// ([`Self::generate_mixed`] over `extra`), saved 0600. The old key no
     /// longer opens anything sealed to this machine afterwards.
     pub fn regenerate(path: &Path, extra: &[u8]) -> Result<Self, Error> {
+        let _lock = lock_beside(path)?;
         let keypair = Self::generate_mixed(extra);
         keypair.save(path)?;
         Ok(keypair)
@@ -289,24 +290,52 @@ impl MachineKeypair {
     }
 
     /// Loads the keypair at `path`, generating and saving one (0600) on
-    /// first use, so a restart keeps the same key senders have pinned.
+    /// first use, so a restart keeps the same key senders have pinned. Of
+    /// several first uses at once, one makes the key and the others load it.
     pub fn load_or_create(path: &Path) -> Result<Self, Error> {
-        match std::fs::read(path) {
-            Ok(raw) => {
-                let arr: [u8; 32] = raw
-                    .try_into()
-                    .map_err(|_| Error::Storage(format!("{}: not 32 bytes", path.display())))?;
-                let secret = StaticSecret::from(arr);
-                let public = MachinePublicKey(PublicKey::from(&secret).to_bytes());
-                Ok(Self { secret, public })
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let keypair = Self::generate();
-                keypair.save(path)?;
-                Ok(keypair)
-            }
-            Err(e) => Err(Error::Storage(format!("{}: {e}", path.display()))),
+        if let Some(keypair) = Self::load(path)? {
+            return Ok(keypair);
         }
+        let _lock = lock_beside(path)?;
+        if let Some(keypair) = Self::load(path)? {
+            return Ok(keypair);
+        }
+        let keypair = Self::generate();
+        keypair.save(path)?;
+        Ok(keypair)
+    }
+
+    /// The keypair at `path`; `None` when there is no such file. A symlink or
+    /// anything but a regular file is refused, and a key other users could
+    /// read is made private again.
+    fn load(path: &Path) -> Result<Option<Self>, Error> {
+        use std::io::Read as _;
+        let Some(file) = open_regular(path)? else {
+            return Ok(None);
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = file.metadata().map_err(|e| storage(path, e))?.permissions();
+            if mode.mode() & 0o077 != 0 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| storage(path, e))?;
+            }
+        }
+        // Room for one byte too many, and never reallocated: no copy of the
+        // key is left behind.
+        let mut raw = Zeroizing::new(Vec::with_capacity(64));
+        file.take(33)
+            .read_to_end(&mut raw)
+            .map_err(|e| storage(path, e))?;
+        let bytes: Zeroizing<[u8; 32]> = Zeroizing::new(
+            raw.as_slice()
+                .try_into()
+                .map_err(|_| storage(path, "not 32 bytes"))?,
+        );
+        let secret = StaticSecret::from(*bytes);
+        let public = MachinePublicKey(PublicKey::from(&secret).to_bytes());
+        Ok(Some(Self { secret, public }))
     }
 
     fn save(&self, path: &Path) -> Result<(), Error> {
@@ -379,7 +408,7 @@ impl PinStore {
             change(&mut pins)?;
             return Ok(());
         };
-        let _lock = lock_pins(path)?;
+        let _lock = lock_beside(path)?;
         let saved = load_pins(path)?;
         if saved.is_empty() && !pins.is_empty() {
             return Err(storage(path, "it was removed while in use"));
@@ -459,11 +488,11 @@ impl PinStore {
     }
 }
 
-/// An exclusive advisory lock on the pin store at `path`, held across a
-/// read-modify-write. It is a file of its own beside the store, which each
+/// An exclusive advisory lock on the key or pin store at `path`, held across
+/// a read-modify-write. It is a file of its own beside the store, which each
 /// save replaces, and is never removed: a waiter could then hold a lock on a
 /// file nobody else sees.
-fn lock_pins(path: &Path) -> Result<std::fs::File, Error> {
+fn lock_beside(path: &Path) -> Result<std::fs::File, Error> {
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(".lock");
     let lock = path.with_file_name(name);
@@ -489,13 +518,13 @@ fn lock_pins(path: &Path) -> Result<std::fs::File, Error> {
     open().map_err(|e: std::io::Error| storage(&lock, e))
 }
 
-/// Reads the pins at `path`; none when there is no such file. The checks are
-/// on the opened file, so it cannot be swapped between check and read.
-fn load_pins(path: &Path) -> Result<HashMap<String, Pin>, Error> {
-    use std::io::Read as _;
-    let mut file = match cua_home::open_no_follow(path, std::fs::OpenOptions::new().read(true)) {
+/// Opens the regular file at `path` for reading; `None` when there is no such
+/// file. The checks are on the opened file, so it cannot be swapped between
+/// check and read.
+fn open_regular(path: &Path) -> Result<Option<std::fs::File>, Error> {
+    let file = match cua_home::open_no_follow(path, std::fs::OpenOptions::new().read(true)) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             // Only to say why: the open already refused it.
             let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
@@ -513,6 +542,15 @@ fn load_pins(path: &Path) -> Result<HashMap<String, Pin>, Error> {
     if !meta.is_file() {
         return Err(storage(path, "it is not a regular file"));
     }
+    Ok(Some(file))
+}
+
+/// Reads the pins at `path`; none when there is no such file.
+fn load_pins(path: &Path) -> Result<HashMap<String, Pin>, Error> {
+    use std::io::Read as _;
+    let Some(mut file) = open_regular(path)? else {
+        return Ok(HashMap::new());
+    };
     let mut raw = Vec::new();
     file.read_to_end(&mut raw).map_err(|e| storage(path, e))?;
     let pins = parse_pins(&raw).map_err(|e| match e {
@@ -676,6 +714,10 @@ impl ReplyKey {
         let (nonce, ciphertext) = sealed
             .split_first_chunk::<24>()
             .ok_or(Error::Malformed("truncated"))?;
+        // The plaintext and its 16-byte tag.
+        if ciphertext.len() > MAX_PLAINTEXT_LEN + 16 {
+            return Err(Error::TooLarge("ciphertext"));
+        }
         let payload = Payload {
             msg: ciphertext,
             aad: &self.aad,
@@ -988,6 +1030,10 @@ pub struct ReplayGuard {
     capacity: usize,
     /// Each envelope's [`replay_id`] and the last second it can still open.
     seen: std::sync::Mutex<HashMap<[u8; 32], u64>>,
+    /// The latest such second of any envelope that was dropped from `seen`
+    /// (written with `seen` locked). One that could open no longer than that
+    /// may be one of them, whatever the clock says now.
+    forgotten: std::sync::atomic::AtomicU64,
 }
 
 /// Most envelopes a [`ReplayGuard`] remembers at once.
@@ -1019,6 +1065,7 @@ impl ReplayGuard {
         Self {
             capacity,
             seen: std::sync::Mutex::default(),
+            forgotten: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1028,18 +1075,31 @@ impl ReplayGuard {
     }
 
     /// Remembers an envelope that opened. An error when it already had (two
-    /// copies opened at once) or when there is no room to.
+    /// copies opened at once), when it may be one already forgotten (the
+    /// clock was set back, or it expired while it was being opened) or when
+    /// there is no room to.
     fn record(&self, id: [u8; 32], created_at: u64) -> Result<(), Error> {
+        use std::sync::atomic::Ordering::Relaxed;
         let now = now_secs();
+        let until = created_at.saturating_add(MAX_AGE_SECS);
         let mut seen = self.seen.lock().expect("replay guard");
-        seen.retain(|_, until| now <= *until);
+        seen.retain(|_, until| {
+            let live = now <= *until;
+            if !live {
+                self.forgotten.fetch_max(*until, Relaxed);
+            }
+            live
+        });
         if seen.contains_key(&id) {
             return Err(Error::Replay);
+        }
+        if until <= self.forgotten.load(Relaxed) {
+            return Err(Error::Stale);
         }
         if seen.len() >= self.capacity {
             return Err(Error::ReplayGuardFull);
         }
-        seen.insert(id, created_at.saturating_add(MAX_AGE_SECS));
+        seen.insert(id, until);
         Ok(())
     }
 }
@@ -1439,6 +1499,66 @@ mod tests {
         assert_eq!(pins.get("m1"), None);
     }
 
+    /// Senders pin the key a guest reports, so two first uses at once must
+    /// not end up with a key each.
+    #[test]
+    fn concurrent_first_uses_get_the_key_that_was_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..20 {
+            let path = dir.path().join(format!("{round}/machine-seal.key"));
+            let start = std::sync::Barrier::new(16);
+            let keys: Vec<_> = std::thread::scope(|s| {
+                let uses: Vec<_> = (0..16)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            MachineKeypair::load_or_create(&path).unwrap().public()
+                        })
+                    })
+                    .collect();
+                uses.into_iter().map(|u| u.join().unwrap()).collect()
+            });
+            let saved = MachineKeypair::load_or_create(&path).unwrap().public();
+            assert!(keys.iter().all(|k| *k == saved), "round {round}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_file_others_can_read_is_made_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-seal.key");
+        let key = MachineKeypair::load_or_create(&path).unwrap().public();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(MachineKeypair::load_or_create(&path).unwrap().public(), key);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_key_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let theirs = dir.path().join("theirs");
+        std::fs::write(&theirs, [7; 32]).unwrap();
+        let path = dir.path().join("machine-seal.key");
+        std::os::unix::fs::symlink(&theirs, &path).unwrap();
+        let e = MachineKeypair::load_or_create(&path).err().unwrap();
+        assert!(e.to_string().contains("symlink"), "{e}");
+    }
+
+    #[test]
+    fn a_key_file_of_another_length_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("machine-seal.key");
+        for len in [0, 31, 33, 4096] {
+            std::fs::write(&path, vec![7; len]).unwrap();
+            assert!(MachineKeypair::load_or_create(&path).is_err(), "{len}");
+            assert_eq!(std::fs::read(&path).unwrap().len(), len);
+        }
+    }
+
     #[test]
     fn regenerate_replaces_the_key_and_the_old_one_no_longer_opens() {
         let dir = tempfile::tempdir().unwrap();
@@ -1629,6 +1749,29 @@ mod tests {
             seen.values().copied().collect::<Vec<_>>(),
             [ahead + MAX_AGE_SECS]
         );
+    }
+
+    /// The clock went on and was set back (a resumed or resynced VM), or the
+    /// envelope expired between its age check and its being remembered.
+    #[test]
+    fn a_forgotten_envelope_is_never_taken_for_a_new_one() {
+        let replay = ReplayGuard::new();
+        let now = now_secs();
+        let old = now - MAX_AGE_SECS - 5;
+        assert_eq!(replay.record([1; 32], old), Ok(()));
+        // Drops the first, which is past its time.
+        assert_eq!(replay.record([2; 32], now), Ok(()));
+        assert_eq!(replay.record([1; 32], old), Err(Error::Stale));
+        // A new envelope is not held up by it.
+        assert_eq!(replay.record([3; 32], now - 60), Ok(()));
+    }
+
+    #[test]
+    fn an_answer_over_the_size_limit_is_refused_before_decrypting() {
+        let machine = MachineKeypair::generate();
+        let (_, key) = seal_for_reply(machine.public(), "space-1", "p", b"x").unwrap();
+        let huge = vec![0; 24 + MAX_PLAINTEXT_LEN + 17];
+        assert_eq!(key.open(&huge), Err(Error::TooLarge("ciphertext")));
     }
 
     #[test]

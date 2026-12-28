@@ -80,8 +80,18 @@ impl<'a> Der<'a> {
     }
 }
 
-fn der_int(c: &[u8]) -> u32 {
-    c.iter().fold(0u32, |a, &x| (a << 8) | x as u32)
+/// The most key-derivation rounds run. NSS writes 10,000 to 600,000; the count
+/// comes from the file, and an unbounded one would keep a core busy for hours.
+const MAX_ITERATIONS: u32 = 10_000_000;
+
+fn iterations(c: &[u8]) -> Result<u32, TeleportError> {
+    let n = c
+        .iter()
+        .fold(0u64, |a, &x| a.saturating_mul(256).saturating_add(x as u64));
+    match u32::try_from(n) {
+        Ok(n) if n <= MAX_ITERATIONS => Ok(n.max(1)),
+        _ => Err(err("too many key derivation iterations")),
+    }
 }
 
 fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -90,8 +100,11 @@ fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
         out.push(content.len() as u8);
     } else if content.len() < 0x100 {
         out.extend([0x81, content.len() as u8]);
-    } else {
+    } else if content.len() < 0x1_0000 {
         out.extend([0x82, (content.len() >> 8) as u8, content.len() as u8]);
+    } else {
+        out.push(0x84);
+        out.extend((content.len() as u32).to_be_bytes());
     }
     out.extend_from_slice(content);
     out
@@ -103,10 +116,11 @@ type HmacSha1 = Hmac<Sha1>;
 
 /// Legacy NSS PBE: PBKDF1 (SHA-1, `iter` rounds) then the HMAC-SHA1 extension
 /// until `need` bytes exist.
-fn legacy_derive(password: &[u8], salt: &[u8], iter: u32, need: usize) -> Vec<u8> {
-    let mut h = Sha1::digest([password, salt].concat()).to_vec();
+fn legacy_derive(password: &[u8], salt: &[u8], iter: u32, need: usize) -> Zeroizing<Vec<u8>> {
+    let mut h =
+        Zeroizing::new(Sha1::digest(Zeroizing::new([password, salt].concat()).as_slice()).to_vec());
     for _ in 1..iter {
-        h = Sha1::digest(&h).to_vec();
+        h = Zeroizing::new(Sha1::digest(h.as_slice()).to_vec());
     }
     if need <= 20 {
         return h;
@@ -114,7 +128,8 @@ fn legacy_derive(password: &[u8], salt: &[u8], iter: u32, need: usize) -> Vec<u8
     let state_len = salt.len().max(20);
     let mut state = salt.to_vec();
     state.resize(state_len, 0);
-    let mut out = Vec::new();
+    // Room for the whole last block, so no key bytes are left in a reallocation.
+    let mut out = Zeroizing::new(Vec::with_capacity(need + 20));
     while out.len() < need {
         let mut m = <HmacSha1 as Mac>::new_from_slice(&h).expect("HMAC takes any key length");
         m.update(&state);
@@ -139,12 +154,14 @@ fn decrypt_pbe_blob(
     let ct = top.expect(0x04)?;
     let oid = alg.expect(0x06)?;
     let params = alg.expect(0x30)?;
-    let hp = Sha1::digest([global_salt, password].concat()).to_vec();
+    let hp = Zeroizing::new(
+        Sha1::digest(Zeroizing::new([global_salt, password].concat()).as_slice()).to_vec(),
+    );
     if oid == OID_PBE_3DES {
         let mut p = Der(params);
         let salt = p.expect(0x04)?;
-        let iter = der_int(p.expect(0x02)?);
-        let k = legacy_derive(&hp, salt, iter.max(1), 32);
+        let iter = iterations(p.expect(0x02)?)?;
+        let k = legacy_derive(&hp, salt, iter, 32);
         decrypt_3des(&k[..24], &k[k.len().min(40) - 8..], ct)
     } else if oid == OID_PBES2 {
         let mut p = Der(params);
@@ -152,13 +169,13 @@ fn decrypt_pbe_blob(
         kdf.expect(0x06)?;
         let mut kp = Der(kdf.expect(0x30)?);
         let salt = kp.expect(0x04)?;
-        let iter = der_int(kp.expect(0x02)?);
+        let iter = iterations(kp.expect(0x02)?)?;
         let mut enc = Der(p.expect(0x30)?);
         enc.expect(0x06)?;
         let iv = enc.expect(0x04)?;
-        let mut key = [0u8; 32];
-        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(&hp, salt, iter.max(1), &mut key);
-        decrypt_aes256(&key, &sdr_iv(iv), ct)
+        let mut key = Zeroizing::new([0u8; 32]);
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(&hp, salt, iter, key.as_mut_slice());
+        decrypt_aes256(key.as_slice(), &sdr_iv(iv), ct)
     } else {
         Err(err("an unknown password-based encryption scheme"))
     }
@@ -178,7 +195,7 @@ fn sdr_iv(iv: &[u8]) -> Vec<u8> {
 
 fn decrypt_3des(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
     type D = cbc::Decryptor<des::TdesEde3>;
-    let mut buf = ct.to_vec();
+    let mut buf = Zeroizing::new(ct.to_vec());
     let pt = D::new_from_slices(key, iv)
         .map_err(|_| err("a bad 3DES key or IV"))?
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
@@ -188,7 +205,7 @@ fn decrypt_3des(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>, 
 
 fn decrypt_aes256(key: &[u8], iv: &[u8], ct: &[u8]) -> Result<Zeroizing<Vec<u8>>, TeleportError> {
     type D = cbc::Decryptor<aes::Aes256>;
-    let mut buf = ct.to_vec();
+    let mut buf = Zeroizing::new(ct.to_vec());
     let pt = D::new_from_slices(key, iv)
         .map_err(|_| err("a bad AES key or IV"))?
         .decrypt_padded_mut::<Pkcs7>(&mut buf)
@@ -347,6 +364,27 @@ mod tests {
             assert!(master_key(&salt, &item2, &a11, b"").is_err());
             assert!(master_key(&salt, &item2, &a11, b"hunter2").is_ok());
         }
+    }
+
+    #[test]
+    fn a_key_database_cannot_ask_for_endless_rounds() {
+        let blob = |count: &[u8]| {
+            let params = [tlv(0x04, &[1; 20]), tlv(0x02, count)].concat();
+            let alg = [tlv(0x06, OID_PBE_3DES), tlv(0x30, &params)].concat();
+            tlv(0x30, &[tlv(0x30, &alg), tlv(0x04, &[0; 8])].concat())
+        };
+        // 2^24, and a count that would wrap a 32-bit integer to 1.
+        for count in [&[1u8, 0, 0, 0][..], &[1, 0, 0, 0, 1]] {
+            let e = decrypt_pbe_blob(b"salt", b"", &blob(count)).unwrap_err();
+            assert!(e.to_string().contains("iterations"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_long_field_round_trips() {
+        let long = vec![b'x'; 0x1_0000];
+        let sealed = testing::sealed_field(&MASTER, &[1; 16], &long);
+        assert_eq!(&*decrypt_sdr(&MASTER, &sealed).unwrap(), &long);
     }
 
     #[test]

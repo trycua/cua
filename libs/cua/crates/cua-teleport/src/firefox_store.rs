@@ -21,6 +21,7 @@ use cua_teleport_bundle::local_storage::LocalStorageItem;
 use cua_teleport_bundle::logins::{LoginItem, signon_realm};
 
 use crate::TeleportError;
+use crate::plain_copy::PrivateCopy;
 
 const CHROME_EPOCH_OFFSET_MICROS: i64 = 11_644_473_600_000_000;
 
@@ -119,36 +120,9 @@ pub fn default_profile(app_data: &Path) -> Option<FirefoxProfile> {
         .or_else(|| (all.len() == 1).then(|| all[0].clone()))
 }
 
-// ---- a private copy of a SQLite file ----------------------------------------
-
-struct Copy {
-    _dir: tempfile::TempDir,
-    db: PathBuf,
-}
-
-fn private_copy(src: &Path) -> Result<Copy, TeleportError> {
-    let dir = tempfile::Builder::new()
-        .prefix("cua-ff-")
-        .tempdir()
-        .map_err(perr)?;
-    let name = src.file_name().ok_or_else(|| perr("a database path"))?;
-    let db = dir.path().join(name);
-    crate::plain_copy::copy_named("a Firefox database", src, &db)?;
-    for suffix in ["-wal", "-shm"] {
-        let mut side = src.as_os_str().to_owned();
-        side.push(suffix);
-        let side = PathBuf::from(side);
-        if side.is_file() {
-            let mut to = db.as_os_str().to_owned();
-            to.push(suffix);
-            let _ = crate::plain_copy::copy_data_only(&side, Path::new(&to));
-        }
-    }
-    Ok(Copy { _dir: dir, db })
-}
-
-fn open(c: &Copy) -> Result<rusqlite::Connection, TeleportError> {
-    rusqlite::Connection::open(&c.db).map_err(|e| perr(format!("opening {}: {e}", c.db.display())))
+fn open(c: &PrivateCopy) -> Result<rusqlite::Connection, TeleportError> {
+    rusqlite::Connection::open(c.path())
+        .map_err(|e| perr(format!("opening {}: {e}", c.path().display())))
 }
 
 // ---- cookies ----------------------------------------------------------------
@@ -175,8 +149,8 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%'
-            && i + 2 < b.len()
-            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+            && let Some(hex) = s.get(i + 1..i + 3)
+            && let Ok(v) = u8::from_str_radix(hex, 16)
         {
             out.push(v);
             i += 3;
@@ -196,7 +170,7 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
     if !src.is_file() {
         return Ok(Vec::new());
     }
-    let copy = private_copy(&src)?;
+    let copy = PrivateCopy::of("a Firefox database", &src)?;
     let conn = open(&copy)?;
     let have: std::collections::HashSet<String> = {
         let mut st = conn
@@ -228,7 +202,7 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
             let last: i64 = r.get(5)?;
             let created: i64 = r.get(6)?;
             let attrs: String = r.get::<_, Option<String>>(10)?.unwrap_or_default();
-            let micros = |us: i64| (us > 0).then(|| us + CHROME_EPOCH_OFFSET_MICROS);
+            let micros = |us: i64| (us > 0).then(|| us.saturating_add(CHROME_EPOCH_OFFSET_MICROS));
             Ok(CookieItem {
                 host_key: r.get(2)?,
                 name: r.get::<_, Option<String>>(0)?.unwrap_or_default(),
@@ -239,7 +213,9 @@ pub fn read_cookies(profile: &Path) -> Result<Vec<CookieItem>, TeleportError> {
                 path: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                 // 0 is a session cookie; Firefox's expiry is milliseconds.
                 expires_utc: if expiry_ms > 0 {
-                    expiry_ms * 1000 + CHROME_EPOCH_OFFSET_MICROS
+                    expiry_ms
+                        .saturating_mul(1000)
+                        .saturating_add(CHROME_EPOCH_OFFSET_MICROS)
                 } else {
                     0
                 },
@@ -272,8 +248,21 @@ pub fn origin_of_dir(dir_name: &str) -> String {
     }
 }
 
+/// Largest localStorage value decoded. Firefox's own quota is 5 MiB of UTF-16
+/// per origin group, so a real value is far below it.
+const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
+
 fn decode_value(conversion: i64, compression: i64, blob: &[u8]) -> Result<String, TeleportError> {
     let bytes = if compression == 1 {
+        // The length is the block's own claim (up to 4 GiB) and is allocated
+        // before anything is decoded.
+        let claimed = snap::raw::decompress_len(blob)
+            .map_err(|e| perr(format!("a localStorage value is not valid Snappy: {e}")))?;
+        if claimed > MAX_VALUE_BYTES {
+            return Err(perr(format!(
+                "a localStorage value claims {claimed} bytes, at most {MAX_VALUE_BYTES} are read"
+            )));
+        }
         snap::raw::Decoder::new()
             .decompress_vec(blob)
             .map_err(|e| perr(format!("a localStorage value is not valid Snappy: {e}")))?
@@ -304,7 +293,7 @@ pub fn read_local_storage(profile: &Path) -> Result<Vec<LocalStorageItem>, Telep
             continue;
         }
         let name = d.file_name().to_string_lossy().into_owned();
-        let copy = private_copy(&db)?;
+        let copy = PrivateCopy::of("a Firefox database", &db)?;
         let conn = open(&copy)?;
         // The exact origin is in the database; the directory name is the
         // escaped form of it.
@@ -380,7 +369,7 @@ pub fn login_master_key(profile: &Path) -> Result<zeroize::Zeroizing<Vec<u8>>, T
             "this profile has no key4.db, so its logins cannot be decrypted",
         ));
     }
-    let copy = private_copy(&src)?;
+    let copy = PrivateCopy::of("a Firefox database", &src)?;
     let conn = open(&copy)?;
     let (salt, item2): (Vec<u8>, Vec<u8>) = conn
         .query_row(
@@ -634,6 +623,24 @@ mod tests {
         );
         assert!(gh.is_secure && gh.is_httponly && gh.samesite == 1);
         assert_eq!(partition_of("^userContextId=1"), None);
+    }
+
+    #[test]
+    fn odd_escapes_and_extreme_times_never_panic() {
+        // A percent sign in front of a multi-byte character.
+        assert_eq!(percent_decode("%a\u{e9}%28"), "%a\u{e9}(");
+        assert_eq!(percent_decode("%28"), "(");
+        assert_eq!(percent_decode("%2"), "%2");
+        let p = tempfile::tempdir().unwrap();
+        write_cookies(p.path(), &[("a.test", "sid", "v", "/", i64::MAX, "")]);
+        assert_eq!(read_cookies(p.path()).unwrap()[0].expires_utc, i64::MAX);
+    }
+
+    #[test]
+    fn a_snappy_value_cannot_claim_gigabytes() {
+        // A five-byte block whose header claims 4 GiB - 1.
+        let e = decode_value(1, 1, &[0xff, 0xff, 0xff, 0xff, 0x0f]).unwrap_err();
+        assert!(e.to_string().contains("claims 4294967295 bytes"), "{e}");
     }
 
     #[test]

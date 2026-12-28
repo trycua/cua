@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.17](https://github.com/trycua/cua/compare/lume-v0.11.16...lume-v0.11.17) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** bound registry downloads and act on the VM that was named ([#11013](https://github.com/trycua/cua/issues/11013)) ([cb987f0](https://github.com/trycua/cua/commit/cb987f0a0efdbb91e28d926fcdef029374d4bc95))
+
 ## [0.11.16](https://github.com/trycua/cua/compare/lume-v0.11.15...lume-v0.11.16) (2026-12-28)
 
 

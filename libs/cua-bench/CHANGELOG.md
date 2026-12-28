@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.57](https://github.com/trycua/cua/compare/bench-v0.4.56...bench-v0.4.57) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-bench:** isolate WinArena runs, grade infeasible tasks and verify downloads ([#10938](https://github.com/trycua/cua/issues/10938)) ([3ffe33b](https://github.com/trycua/cua/commit/3ffe33b70842af1851754f58ef90c4a224393693))
+
 ## [0.4.56](https://github.com/trycua/cua/compare/bench-v0.4.55...bench-v0.4.56) (2026-12-28)
 
 

@@ -330,6 +330,41 @@ fn posted_wheel_preserves_signed_screen_coordinates_and_delta() {
     assert!(wheel_params(0, 0, 274).is_err());
 }
 
+pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> Result<()> {
+    let hwnd = HWND(button.receiver as *mut _);
+    let root = HWND(button.target.window.0 as *mut _);
+    if root_of(hwnd) != root
+        || crate::win32::window_owner_pid(button.receiver) != Some(button.target.pid.0)
+    {
+        bail!("The pointer target changed owners")
+    }
+    let (x, y) = whole(button.screen);
+    let mut pt = POINT { x, y };
+    if !unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+        bail!("The pointer target disappeared")
+    }
+    let at = make_lparam(pt.x, pt.y);
+    let (press, release, flag) = button_messages(&button.name);
+    if down {
+        refuse_uipi(button.receiver)?;
+        let _worker = focus::behind(root)?;
+        let _guard = NoActivateGuard::arm(hwnd);
+        Dispatch::current().admit()?;
+        unsafe { PostMessageW(Some(hwnd), press, WPARAM(flag as usize), at)? }
+    } else {
+        unsafe { PostMessageW(Some(hwnd), release, WPARAM(0), at)? }
+    }
+    Ok(())
+}
+
+fn button_messages(name: &str) -> (u32, u32, u32) {
+    match name {
+        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
+        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
+        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
+    }
+}
+
 /// Internal: post click messages to `hwnd` using its own client coordinates.
 fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Result<()> {
     refuse_uipi(hwnd.0 as u64)?;
@@ -411,11 +446,7 @@ pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
     );
     refuse_uipi(target.0 as u64)?;
     let _worker = focus::behind(root)?;
-    let (down, up, flag) = match drag.button.as_str() {
-        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
-        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
-        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
-    };
+    let (down, up, flag) = button_messages(&drag.button);
     let dispatch = Dispatch::current();
     let post = |msg, flags, pos| unsafe { PostMessageW(Some(target), msg, WPARAM(flags), pos) };
     let mut last = make_lparam(from.x, from.y);

@@ -11,7 +11,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use cua_driver_contract::Platform;
-use cua_driver_core::os::{Click, Drag, Hover, Key, Menu, Scroll, Sent, Text};
+use cua_driver_core::os::{Button, Click, Drag, Hover, Key, Menu, Scroll, Sent, Text};
 use cua_driver_core::{
     action_record::ActionTransport,
     agent_cursor::OverlayUnavailableReason,
@@ -306,6 +306,17 @@ impl Os for Native {
     }
     async fn click(&self, input: Input<Self, Click>) -> Sent {
         self.send_click(input).await
+    }
+    async fn aim_button(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
+        self.button_target(input).await
+    }
+    fn pointer_down(&self, button: &Button) -> Sent {
+        crate::input::mouse::post_button(button, true)?;
+        Ok(button.sent(ActionTransport::MacosCgEventPid))
+    }
+    fn pointer_up(&self, button: &Button) -> Sent {
+        crate::input::mouse::post_button(button, false)?;
+        Ok(button.sent(ActionTransport::MacosCgEventPid))
     }
     async fn hover(&self, input: Input<Self, Hover>) -> Sent {
         self.send_hover(input).await

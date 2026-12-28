@@ -3485,6 +3485,55 @@ pub fn send_click_with_modifiers(
     posted.confirmed();
     Ok(())
 }
+pub(crate) fn button_target(
+    target: cua_driver_core::os::WindowTarget,
+    x: i32,
+    y: i32,
+    name: String,
+) -> Result<cua_driver_core::os::Button> {
+    let (conn, _) = connect_x11_for_input(Request::default())?;
+    let hit = resolve_click_event_target(&conn, target.window.0, x, y)?;
+    Ok(cua_driver_core::os::Button::new(
+        target,
+        hit.window.into(),
+        name,
+        (hit.root_x.into(), hit.root_y.into()),
+        (hit.local_x.into(), hit.local_y.into()),
+    ))
+}
+
+pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> Result<()> {
+    let req = Request::default();
+    let (conn, _) = connect_x11_for_input(req)?;
+    if targeted::window_pid(&conn, button.target.window.0 as u32) != Some(button.target.pid.0) {
+        bail!("The pointer target changed owners")
+    }
+    let receiver = EventTarget {
+        window: button.receiver as u32,
+        root_x: button.screen.0 as i16,
+        root_y: button.screen.1 as i16,
+        local_x: button.local.0 as i16,
+        local_y: button.local.1 as i16,
+    };
+    let name = match button.name.as_str() {
+        "right" => 3,
+        "middle" => 2,
+        _ => 1,
+    };
+    let event = receiver.button(
+        conn.setup().roots[0].root,
+        name,
+        KeyButMask::default(),
+        down,
+    );
+    if down {
+        cua_driver_core::desktop_state::Dispatch::current().admit()?;
+    }
+    conn.send_event(false, receiver.window, EventMask::BUTTON_PRESS, event)?
+        .check()?;
+    Ok(())
+}
+
 pub fn send_button_down(req: Request<'_>, xid: u64, x: i32, y: i32, button: u8) -> Result<()> {
     let (conn, _) = connect_x11_for_input(req)?;
     let root = conn.setup().roots[0].root;

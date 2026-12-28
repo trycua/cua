@@ -9,8 +9,8 @@ mod cursor;
 pub use cursor::{CursorAnswer, CursorCommand};
 mod input;
 pub use input::{
-    scale_points, Click, Drag, FocusClick, Hover, Input, Key, Scroll, Text, FOCUS_CLICK_SETTLE,
-    MAX_DRAG_WAYPOINTS,
+    scale_points, Button, Click, Drag, FocusClick, Hold, Hover, Input, Key, Scroll, Text,
+    FOCUS_CLICK_SETTLE, MAX_DRAG_WAYPOINTS,
 };
 #[cfg(test)]
 mod boundary_guard;
@@ -168,6 +168,12 @@ pub trait Os: EvidenceSource + Clone + Send + Sync + 'static {
         Box::new(|sent| sent)
     }
     async fn click(&self, input: Input<Self, Click>) -> Sent;
+    /// Resolve a persistent press with the same checks as a one-shot click.
+    async fn aim_button(&self, input: Input<Self, Click>) -> Result<Button, Refusal>;
+    /// A press and its bookkeeping must happen in one poll. The matching
+    /// release also works from Drop, outside a runtime and after revocation.
+    fn pointer_down(&self, button: &Button) -> Sent;
+    fn pointer_up(&self, button: &Button) -> Sent;
     async fn hover(&self, input: Input<Self, Hover>) -> Sent;
     async fn drag(&self, input: Input<Self, Drag>) -> Sent;
     async fn scroll(&self, input: Input<Self, Scroll>) -> Sent;

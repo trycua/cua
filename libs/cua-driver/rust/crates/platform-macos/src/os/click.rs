@@ -35,7 +35,7 @@ use crate::{
     window_change_detector::{Snapshot, WindowChangeDetector},
     windows::{ActionWindowSnapshot, InvalidateWindowCacheGuard, OnScreenWindows},
 };
-use cua_driver_core::os::Sent;
+use cua_driver_core::os::{Button, Sent, WindowTarget};
 use cua_driver_core::{
     action_record::ActionTransport,
     background_input::BackgroundAction,
@@ -153,6 +153,43 @@ impl Native {
     async fn click_screen(&self, input: Input<Self, Click>) -> Result<DeliveryOutcome, Refusal> {
         let _cache_guard = InvalidateWindowCacheGuard::new();
         self.desktop_click(input).await
+    }
+
+    pub(super) async fn button_target(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
+        let pid = input.pid as i32;
+        let aimed = self.click_aim(&input).await?;
+        let (aim, windows) = match aimed.to {
+            ClickTarget::Element(click) => {
+                let target = spawn_blocking(move || {
+                    click
+                        .center()
+                        .and_then(|center| click.click.pixel_target(center))
+                })
+                .await
+                .map_err(Refusal::task)?;
+                (
+                    target.ok_or_else(|| {
+                        Refusal::background("The control has no verified pointer target.")
+                    })?,
+                    OnScreenWindows::default(),
+                )
+            }
+            ClickTarget::Pixel(click, mut facts) => {
+                (click.aim, std::mem::take(facts.snapshot.on_screen_mut()))
+            }
+        };
+        let (wid, local) = aim
+            .window
+            .ok_or_else(|| bad_argument("A pointer hold needs a window."))?;
+        pixel_route::resolve(pid, Some(wid), pixel_route::PointerGesture::Other).await?;
+        cover::refuse_point_under_own_popup(pid, wid, aim.screen.0, aim.screen.1, windows).await?;
+        Ok(Button::new(
+            WindowTarget::new(input.pid, wid.into()),
+            wid.into(),
+            input.action.button,
+            aim.screen,
+            local,
+        ))
     }
 
     async fn click_aim(&self, input: &Input<Self, Click>) -> Result<ClickAim, Refusal> {

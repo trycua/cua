@@ -125,6 +125,15 @@ impl Os for Headless {
     async fn click(&self, _: Input<Self, Click>) -> Sent {
         unavailable()
     }
+    async fn aim_button(&self, _: Input<Self, Click>) -> Result<Button, Refusal> {
+        unavailable()
+    }
+    fn pointer_down(&self, _: &Button) -> Sent {
+        unavailable()
+    }
+    fn pointer_up(&self, _: &Button) -> Sent {
+        unavailable()
+    }
     async fn hover(&self, _: Input<Self, Hover>) -> Sent {
         unavailable()
     }

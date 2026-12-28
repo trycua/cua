@@ -24,7 +24,7 @@ use crate::uia::{
     snapshot::SnapshotKind,
     windows_enum::{self, PointInvokeOutcome},
 };
-use cua_driver_core::os::Sent;
+use cua_driver_core::os::{Button, Sent, WindowTarget};
 use cua_driver_core::{
     action_record::{ActionAttempt, ActionFallback, ActionTransport, ActualDelivery},
     desktop_state::spawn_blocking,
@@ -81,6 +81,22 @@ impl Native {
         Ok(sent
             .at(at.0.into(), at.1.into())
             .noted(closed.then_some("The window at the point closed.")))
+    }
+
+    pub(super) async fn button_target(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
+        let aim = self.click_aim(&input).await?;
+        aim.recheck()?;
+        let (x, y) = aim.at;
+        let target = WindowTarget::new(aim.target.pid, aim.target.hwnd);
+        let receiver = mouse::wheel_receiver(target.window.0, target.pid.0, x, y)?;
+        let screen = (x.into(), y.into());
+        Ok(Button::new(
+            target,
+            receiver,
+            input.action.button,
+            screen,
+            screen,
+        ))
     }
 
     async fn click_aim(&self, input: &Input<Self, Click>) -> Result<Aim, Refusal> {

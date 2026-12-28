@@ -536,7 +536,7 @@ impl ElementClick {
 
     /// A pixel route needs fresh capture geometry and stricter admission.
     /// Never run either on the advertised AXPress path.
-    fn pixel_target(&self, center: (f64, f64)) -> Option<Aim> {
+    pub(super) fn pixel_target(&self, center: (f64, f64)) -> Option<Aim> {
         let frame = px_frame::resolve_window_px_frame(self.wid).ok()?;
         if !self.mode.is_foreground() {
             let action = BackgroundAction::WindowPointer;

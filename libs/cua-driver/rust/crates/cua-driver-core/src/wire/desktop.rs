@@ -530,6 +530,7 @@ impl Operation {
                         are refused."}),
                 }),
                 "button": schema::button_schema(),
+                "hold": {"type":"string","enum":["down","up"],"description":"Press or release one unmodified button on a background window across calls. Match the window and button on release. Session cleanup releases remaining holds."},
                 "count": (match platform {
                     Linux => json!({"type": "integer", "minimum": 1, "maximum": 3,
                         "description": "Number of clicks in one press train: 1 (default), 2 = double-click, 3 = \

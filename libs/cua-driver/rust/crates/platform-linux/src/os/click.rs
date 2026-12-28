@@ -46,7 +46,7 @@ use crate::{
     },
 };
 use anyhow::Result;
-use cua_driver_core::os::Sent;
+use cua_driver_core::os::{Button, Sent, WindowTarget};
 use cua_driver_core::{
     action_record::{ActionTransport, EvidenceKind},
     desktop_state::{spawn_blocking, Dispatch, Window},
@@ -218,6 +218,24 @@ impl Native {
         worked(sent.await)?;
         self.state.cursor_registry.click(&id, x, y);
         Ok(super::sent::on_desktop())
+    }
+
+    pub(super) async fn button_target(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
+        if is_wayland() || is_inject_mode() {
+            return Err(Refusal::background(
+                "This compositor accepts only complete button gestures.",
+            ));
+        }
+        if synthetic_pointer_is_dropped(input.pid) {
+            return Err(BackgroundUnavailable::SyntheticPointerDropped.refusal());
+        }
+        let aim = self.click_aim(&input).await?;
+        let target = WindowTarget::new(input.pid, aim.xid);
+        let at = spawn_blocking(move || {
+            let (x, y) = rounded(aim.local(input.pid, true)?);
+            crate::input::button_target(target, x, y, input.action.button)
+        });
+        worked(at.await)
     }
 
     async fn click_aim(&self, input: &Input<Self, Click>) -> Result<Aim, Refusal> {

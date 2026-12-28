@@ -120,7 +120,7 @@ impl Acts {
         })
     }
 
-    fn send(&self, step: impl Into<String>, mode: ActualDelivery) -> Sent {
+    pub(crate) fn send(&self, step: impl Into<String>, mode: ActualDelivery) -> Sent {
         self.say(step);
         let sent = DeliveryOutcome::sent(ActionTransport::LinuxXTest, mode);
         (!self.fails)
@@ -483,6 +483,7 @@ fn press() -> Click {
         action: "press".into(),
         debug_image_out: None,
         recorded: None,
+        hold: None,
     }
 }
 
@@ -544,9 +545,10 @@ async fn native_delivery_keeps_the_request_even_when_the_actual_mode_differs() {
         ..Acts::default()
     });
     let command = NativeCommand::Click(input(press(), FRONT));
-    let Outcome::Delivered(_, _, sent, _) = crate::engine::execute(&desk, command, None, None)
-        .await
-        .unwrap()
+    let Outcome::Delivered(_, _, sent, _) =
+        crate::engine::execute(&desk, None, command, None, None)
+            .await
+            .unwrap()
     else {
         panic!("expected a delivered click");
     };
@@ -1012,4 +1014,77 @@ async fn foreground_after_runs_inside_in_turn_not_on_a_tokio_worker() {
     })
     .await
     .unwrap();
+}
+
+pub(crate) fn with_tools(desk: &TestOs, tools: &[Operation]) -> Arc<crate::Driver<TestOs>> {
+    let mut driver = crate::Driver::new(desk.clone(), Default::default());
+    for op in tools {
+        driver.services.operations.insert(op.name().into(), *op);
+        driver.services.describe(op.definition(TestOs::PLATFORM));
+    }
+    Arc::new(driver)
+}
+async fn call(
+    session: &crate::Session<TestOs>,
+    name: &str,
+    args: serde_json::Value,
+) -> crate::protocol::ToolResult {
+    use crate::wire::Bound;
+    session
+        .invoke(name, args, crate::command::Pixels::Screenshot, false)
+        .await
+}
+pub(crate) async fn button(
+    session: &crate::Session<TestOs>,
+    window: u64,
+    name: &str,
+    hold: &str,
+) -> bool {
+    let reply = call(
+        session,
+        "click",
+        json!({"pid":1,"window_id":window,"x":2,"y":3,"hold":hold,"button":name}),
+    )
+    .await;
+    reply.is_error != Some(true)
+}
+#[tokio::test]
+async fn a_hold_is_owned_until_matching_up_or_session_drop() {
+    let desk = os(Acts::default());
+    let driver = with_tools(&desk, &[Operation::Click]);
+    let first = driver.session(Default::default());
+    let second = driver.session(Default::default());
+    assert!(button(&first, 2, "left", "down").await);
+    assert!(!button(&second, 2, "left", "up").await);
+    assert!(!button(&second, 2, "left", "down").await);
+    assert!(!button(&first, 3, "left", "up").await);
+    assert!(!button(&first, 2, "left", "down").await);
+    assert!(button(&first, 2, "left", "up").await);
+    assert!(!button(&first, 2, "left", "up").await);
+    assert!(button(&second, 2, "left", "down").await);
+    drop(first);
+    assert_eq!(steps(&desk), ["down left", "up left", "down left"]);
+    drop(second);
+    assert_eq!(steps(&desk), ["up left"]);
+}
+#[tokio::test]
+async fn invalid_holds_send_no_input_and_an_idle_end_releases() {
+    let desk = os(Acts::default());
+    let session = with_tools(&desk, &[Operation::Click]).session(Default::default());
+    for (field, value) in [
+        ("hold", json!("other")),
+        ("count", json!(2)),
+        ("modifier", json!(["ctrl"])),
+        ("delivery_mode", json!("foreground")),
+    ] {
+        let mut args = json!({"pid":1,"window_id":2,"x":1,"y":1,"hold":"down"});
+        args[field] = value;
+        assert_eq!(call(&session, "click", args).await.is_error, Some(true));
+    }
+    assert!(button(&session, 2, "right", "down").await);
+    session.transition(
+        Some(crate::session::SessionEndReason::IdleTimeout),
+        Some(std::time::Duration::ZERO),
+    );
+    assert_eq!(steps(&desk), ["down right", "up right"]);
 }

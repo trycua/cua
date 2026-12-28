@@ -105,7 +105,7 @@ impl<B: Os> TestOperation<B> {
             Ok(action) => action,
             Err(e) => return e,
         };
-        crate::engine::execute(&self.0, action, None, None)
+        crate::engine::execute(&self.0, None, action, None, None)
             .await
             .map(|out| crate::wire::encode(out, self.0.snapshots()))
             .unwrap_or_else(|e| e)

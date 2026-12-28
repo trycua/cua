@@ -43,6 +43,7 @@ pub struct ElementName {
 /// What was asked, in the terms of the call.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Did {
+    Button(super::Hold, String),
     Click {
         button: String,
         count: usize,
@@ -78,6 +79,9 @@ pub struct Place {
 
 impl From<&Click> for Did {
     fn from(action: &Click) -> Self {
+        if let Some(hold) = action.hold {
+            return Did::Button(hold, action.button.clone());
+        }
         Did::Click {
             button: action.button.clone(),
             count: action.count,

@@ -18,7 +18,10 @@ use crate::{
     session::{self, SessionEndReason},
     wire::{self, protected_refusal, ConsentRequest, Services},
 };
-use crate::{engine::NativeCommand, os::Os};
+use crate::{
+    engine::NativeCommand,
+    os::{Button, Click, Hold, Input, Os, Sent},
+};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -31,6 +34,7 @@ pub struct Driver<O: Os> {
     pub(crate) services: Services,
     pub(crate) restrictions: Restrictions,
     ui_tree_revision: Arc<AtomicU64>,
+    buttons: [Arc<tokio::sync::Mutex<()>>; 3],
 }
 pub struct SnapshotRing<S: SnapshotPayload> {
     pub rows: Arc<Observations<S>>,
@@ -44,6 +48,7 @@ impl<O: Os> Driver<O> {
             restrictions,
             services: Services::new(),
             ui_tree_revision: Arc::default(),
+            buttons: Default::default(),
         }
     }
     pub fn session(self: &Arc<Self>, restrictions: Restrictions) -> Arc<Session<O>> {
@@ -106,6 +111,7 @@ struct SessionState {
     in_flight: usize,
     last: Instant,
     grants: GrantSet,
+    held: Vec<(Button, tokio::sync::OwnedMutexGuard<()>)>,
     reason: SessionEndReason,
     failures: Vec<session::SessionCleanupFailure>,
 }
@@ -143,6 +149,7 @@ impl Life {
                 in_flight: 0,
                 last: now,
                 grants: Default::default(),
+                held: Vec::new(),
                 reason: SessionEndReason::Unknown,
                 failures: vec![],
             }),
@@ -330,13 +337,23 @@ impl<O: Os> Session<O> {
         }
         state.phase = Phase::Cleaning;
         state.grants = GrantSet::default();
+        let held = std::mem::take(&mut state.held);
         drop(state);
+        let mut failures = Vec::new();
+        for (button, _lease) in held {
+            if let Err(err) = crate::blocking::run_blocking_section(|| self.os.pointer_up(&button))
+            {
+                failures.push(session::SessionCleanupFailure {
+                    hook: "pointer_up".into(),
+                    error: err.to_string(),
+                });
+            }
+        }
         let id = self.id();
         self.snapshots.rows.clear();
         self.snapshots.captures.retire_runtime();
         self.snapshots.frames.clear();
         crate::agent_cursor::forget_input_origin(id);
-        let mut failures = Vec::new();
         if self.driver.services.recording.is_armed() {
             if let Err(e) = self.driver.services.recording.stop(StopBy::Owner(id)) {
                 failures.push(session::SessionCleanupFailure {
@@ -358,6 +375,61 @@ impl<O: Os> Session<O> {
         state.failures = failures;
         state.phase = Phase::Ended;
         self.life.drained.notify_waiters();
+    }
+    /// Native focus and hardware-pointer loans last for one call only.
+    /// A persistent hold must address a specific receiver without such a loan.
+    pub(crate) async fn button(&self, input: Input<O, Click>, hold: Hold) -> Sent {
+        use crate::os::{Refusal, RefusalCode};
+        let invalid = |message| Refusal::new(RefusalCode::InvalidArguments, message);
+        if input.desktop || input.call.delivery.is_foreground() {
+            return Err(Refusal::new(RefusalCode::ForegroundUnavailable,"A pointer hold requires a background window. Foreground input is restored after each call."));
+        }
+        let key = match input.action.button.as_str() {
+            "right" => 1,
+            "middle" => 2,
+            _ => 0,
+        };
+        let lease = if hold == Hold::Down {
+            Some(
+                self.driver.buttons[key]
+                    .clone()
+                    .try_lock_owned()
+                    .map_err(|_| invalid("This pointer button is already held."))?,
+            )
+        } else {
+            None
+        };
+        let mut button = self.os.aim_button(input).await?;
+        // No cancellation point between sending and registering a press. A
+        // concurrent end waits for our CallGuard before draining held buttons.
+        crate::blocking::run_blocking_section(|| {
+            if let Some(lease) = lease {
+                let sent = self.os.pointer_down(&button)?;
+                self.life.state.lock().unwrap().held.push((button, lease));
+                Ok(sent)
+            } else {
+                let mut state = self.life.state.lock().unwrap();
+                let index = state
+                    .held
+                    .iter()
+                    .position(|(b, _)| {
+                        b.name == button.name
+                            && b.target == button.target
+                            && b.receiver == button.receiver
+                    })
+                    .ok_or_else(|| {
+                        invalid("No matching button is held on this target in this session.")
+                    })?;
+                let held = state.held.swap_remove(index);
+                button.gesture = held.0.gesture;
+                drop(state);
+                let result = self.os.pointer_up(&button);
+                if result.is_err() {
+                    self.life.state.lock().unwrap().held.push(held)
+                }
+                result
+            }
+        })
     }
     pub fn grant(&self, g: Grant) -> Result<(), Refusal> {
         let mut state = self.life.state.lock().unwrap();
@@ -663,7 +735,9 @@ impl<O: Os> Session<O> {
                     } else {
                         None
                     };
-                    let result = crate::engine::execute(&self.os, action, click, process).await?;
+                    let result =
+                        crate::engine::execute(&self.os, Some(self), action, click, process)
+                            .await?;
                     let launched = match &result {
                         Outcome::Launched(app) => app.pid,
                         _ => None,
@@ -862,6 +936,23 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::Ordering;
     type Fake = crate::engine::observe::window::tests::Fake<'l'>;
+    #[tokio::test]
+    async fn session_cleanup_drains_every_held_button_once_after_the_last_call() {
+        use crate::engine::act::tests::{button, steps, with_tools};
+        let desk = Fake::default();
+        let session = with_tools(&desk, &[Operation::Click]).session(Default::default());
+        for name in ["left", "middle", "right"] {
+            assert!(button(&session, 2, name, "down").await)
+        }
+        let call = session.admit().unwrap();
+        session.end();
+        assert_eq!(steps(&desk), ["down left", "down middle", "down right"]);
+        drop(call);
+        assert!(session.life.finished());
+        session.end();
+        drop(session);
+        assert_eq!(steps(&desk), ["up left", "up middle", "up right"]);
+    }
     fn command(name: &str, args: Value) -> Command<Fake> {
         let os = Fake::default();
         let op = if name == "launch_app" {

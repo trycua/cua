@@ -52,6 +52,8 @@ fn verb(did: &Did, action: Option<&str>) -> String {
             };
             format!("{press}{}", held(modifiers))
         }
+        Did::Button(crate::os::Hold::Down, name) => format!("held the {name} button down"),
+        Did::Button(crate::os::Hold::Up, name) => format!("released the {name} button"),
         Did::Hover => "moved the pointer".into(),
         Did::Drag {
             to: (x, y),

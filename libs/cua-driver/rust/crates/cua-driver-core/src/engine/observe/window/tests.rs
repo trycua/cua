@@ -257,6 +257,29 @@ impl<const OS: char> Os for Fake<OS> {
     async fn click(&self, input: Input<Self, Click>) -> Sent {
         self.send_click(input).await
     }
+    async fn aim_button(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
+        let receiver = input.window_id.unwrap();
+        let at = input.point.unwrap_or_default();
+        Ok(Button::new(
+            WindowTarget::new(input.pid, receiver),
+            receiver,
+            input.action.button,
+            at,
+            at,
+        ))
+    }
+    fn pointer_down(&self, b: &Button) -> Sent {
+        self.0.acts.send(
+            format!("down {}", b.name),
+            crate::action_record::ActualDelivery::Background,
+        )
+    }
+    fn pointer_up(&self, b: &Button) -> Sent {
+        self.0.acts.send(
+            format!("up {}", b.name),
+            crate::action_record::ActualDelivery::Background,
+        )
+    }
     async fn hover(&self, input: Input<Self, Hover>) -> Sent {
         self.send_hover(input).await
     }

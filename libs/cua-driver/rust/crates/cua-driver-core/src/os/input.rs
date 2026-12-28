@@ -141,6 +141,7 @@ impl FocusClick<'_> {
                 action: if focus_only { "focus" } else { "press" }.into(),
                 debug_image_out: None,
                 recorded: None,
+                hold: None,
             },
             desktop: false,
             pid: self.pid,
@@ -162,7 +163,49 @@ pub struct Hover {
     pub dwell_ms: Option<u64>,
 }
 
+/// The native receiver is pinned at press time. Cleanup never re-resolves a
+/// token, reads a screenshot or needs to acquire foreground authority.
+pub struct Button {
+    pub gesture: i64,
+    pub target: super::WindowTarget,
+    pub receiver: u64,
+    pub name: String,
+    pub screen: (f64, f64),
+    pub local: (f64, f64),
+}
+
+impl Button {
+    pub fn sent(&self, route: crate::action_record::ActionTransport) -> super::DeliveryOutcome {
+        super::DeliveryOutcome::sent(route, crate::action_record::ActualDelivery::Background)
+            .at(self.screen.0, self.screen.1)
+    }
+    pub fn new(
+        target: super::WindowTarget,
+        receiver: u64,
+        name: String,
+        screen: (f64, f64),
+        local: (f64, f64),
+    ) -> Self {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static NEXT: AtomicI64 = AtomicI64::new(1);
+        Self {
+            target,
+            receiver,
+            name,
+            screen,
+            local,
+            gesture: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    Down,
+    Up,
+}
+
 pub struct Click {
+    pub hold: Option<Hold>,
     pub button: String,
     pub count: usize,
     pub modifiers: Vec<String>,

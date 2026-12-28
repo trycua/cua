@@ -585,7 +585,23 @@ impl<B: Os> Input<B, Click> {
                 "click.count must be 1–3. Multiple clicks require a left press.",
             ));
         }
+        let hold = match args.get("hold") {
+            None => None,
+            Some(v) if v == "down" => Some(Hold::Down),
+            Some(v) if v == "up" => Some(Hold::Up),
+            _ => return Err(invalid("click.hold must be down or up.")),
+        };
+        if hold.is_some()
+            && (count != 1
+                || action != "press"
+                || args
+                    .get("modifier")
+                    .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty())))
+        {
+            return Err(invalid("click.hold requires one unmodified press."));
+        }
         let click = Click {
+            hold,
             button,
             count: click_train(count),
             modifiers: args.str_array("modifier"),

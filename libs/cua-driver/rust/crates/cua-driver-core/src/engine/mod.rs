@@ -51,6 +51,7 @@ pub(crate) enum NativeCommand<B: Os> {
 
 pub(crate) async fn execute<B: Os>(
     os: &B,
+    session: Option<&crate::Session<B>>,
     action: NativeCommand<B>,
     click: Option<Arc<DispatchClick>>,
     expected: Option<ProcessFingerprint>,
@@ -64,7 +65,13 @@ pub(crate) async fn execute<B: Os>(
     Ok(match action {
         N::Click(mut input) => {
             input.action.recorded = click;
-            act!(click, input)
+            if let Some(hold) = input.action.hold {
+                let session = session
+                    .ok_or_else(|| ToolResult::error("A pointer hold requires a session."))?;
+                said(&input).of(session.button(input, hold).await)?
+            } else {
+                act!(click, input)
+            }
         }
         N::Hover(input) => act!(hover, input),
         N::Drag(input) => act!(drag, input),

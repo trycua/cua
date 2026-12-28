@@ -459,6 +459,7 @@ impl BrowserTool {
                 return Err(ToolResult::error(message));
             }
             (Some(open), true) => {
+                self.engine.indicate(&window);
                 let result = cdp.call(Some(&page.session), method, params).await;
                 if result.is_ok() {
                     page.dialog_handled(open.id);
@@ -466,8 +467,6 @@ impl BrowserTool {
                 result
             }
             (None, false) => {
-                // Show activity on the bound window only after the command
-                // passed the delivery, origin and dialog checks.
                 self.engine.indicate(&window);
                 cdp.call_until_dialog(&page, method, params)
                     .await

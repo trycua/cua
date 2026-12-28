@@ -910,9 +910,12 @@ async fn a_tab_that_just_opened_is_read_once_its_first_document_commits() {
 #[tokio::test]
 async fn an_open_dialog_blocks_every_command_but_its_answer() {
     let f = fixture(CHROME, |_, _| {}).await;
-    let tab = f.tab(&session("dialog")).await;
+    let run = session("dialog");
+    let tab = f.tab(&run).await;
+    let points = record_window_cursor(&f);
     let no_dialog = f.cdp(&tab, "Page.handleJavaScriptDialog", json!({"accept":true}));
     assert!(!no_dialog.await.0);
+    assert!(points.lock().unwrap().is_empty());
     // The command that opens the dialog returns instead of waiting for it.
     for expression in ["confirm('?')", "1"] {
         let (_, reply) = f.eval(&tab, expression).await;
@@ -921,8 +924,12 @@ async fn an_open_dialog_blocks_every_command_but_its_answer() {
         assert_eq!(refusal["detail"]["dialog"]["kind"], "confirm");
     }
     assert_eq!(f.calls("Runtime.evaluate"), 1);
+    // Only the command that opened the dialog was sent.
+    assert_eq!(points.lock().unwrap().len(), 1);
+    points.lock().unwrap().clear();
     let answer = f.cdp(&tab, "Page.handleJavaScriptDialog", json!({"accept":false}));
     assert!(answer.await.0);
+    assert_eq!(*points.lock().unwrap(), [(run, PID, 7)]);
     assert!(f.eval(&tab, "1").await.0);
 }
 
@@ -940,10 +947,14 @@ async fn browser_feedback_follows_the_bound_window_without_probing_the_page() {
     let f = fixture(CHROME, |_, _| {}).await;
     let run = session("cursor");
     let points = record_window_cursor(&f);
-    let tab = f.tab(&run).await;
     let point = (run.clone(), PID, 7);
-    assert_eq!(points.lock().unwrap().last(), Some(&point));
-    points.lock().unwrap().clear();
+    assert_eq!(f.attach(&run).await["status"], "ok");
+    assert!(points.lock().unwrap().is_empty(), "no window is bound yet");
+    let tab = f.state(&run).await;
+    let bound = std::mem::take(&mut *points.lock().unwrap());
+    assert_eq!(bound, [(run.clone(), PID, 7)], "get_browser_state");
+    let tab = json!({"session":run, "target_id":tab["target_id"],
+        "tab_id":tab["tabs"][0]["tab_id"]});
     let probes = f.calls("Runtime.evaluate");
     let mut other = tab.clone();
     other["session"] = json!(session("other"));
@@ -1449,7 +1460,10 @@ async fn browser_prepare_returns_additive_target_and_tabs_when_ready() {
     //    (existing_profiles covers window 7), target_id/tabs are emitted even
     //    when a consent broker is installed.
     let bounded = Bounded::new(&f);
+    let points = record_window_cursor(&f);
     let manifest_attached = bounded.prepare(7).await;
+    let key = bounded.context.runtime_session_key(&bounded.session);
+    assert_eq!(*points.lock().unwrap(), [(key, PID, 7)]);
     assert_eq!(manifest_attached["status"], "ok", "{manifest_attached}");
     assert_eq!(manifest_attached["window_id"], 7, "{manifest_attached}");
     assert!(

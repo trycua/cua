@@ -268,14 +268,15 @@ impl AppFront for App {
         let key = skylight::make_exact_window_key(self.pid, window as u32);
         self.activate(NSApplicationActivationOptions::empty()) || key
     }
-    fn request_window(&mut self, window: u64) -> Requested {
+    fn request_window(&mut self, window: u64) -> Option<Requested> {
         // The first activates the process without ordering all its windows,
         // the second makes only this one key.
-        Requested {
-            process: skylight::set_front_process_persistently(self.pid, window as u32),
-            key: skylight::make_exact_window_key(self.pid, window as u32),
+        let (process, key) = skylight::front_with_key(self.pid, window as u32)?;
+        Some(Requested {
+            process,
+            key,
             app: self.activate(NSApplicationActivationOptions::NSApplicationActivateAllWindows),
-        }
+        })
     }
     fn path(requested: Requested, raised: bool) -> &'static str {
         match (requested.process, requested.key, requested.app, raised) {

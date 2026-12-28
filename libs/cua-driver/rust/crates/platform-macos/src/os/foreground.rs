@@ -24,7 +24,10 @@ use crate::{
     window_change_detector::{Snapshot, WindowChangeDetector},
     windows::OnScreenWindows,
 };
-use cua_driver_core::os_backend::{AfterRelease, Foreground, Refusal, RefusalCode};
+use cua_driver_core::{
+    desktop_state::DesktopMode,
+    os_backend::{AfterRelease, Foreground, Refusal, RefusalCode},
+};
 use std::{cell::Cell, thread::sleep, time::Duration};
 
 /// What an action takes to the front.
@@ -62,6 +65,22 @@ pub(crate) struct Guard {
 }
 
 pub(crate) fn acquire(front: Front) -> Result<Guard, Refusal> {
+    acquire_with(
+        front,
+        skylight::check_assist_owner,
+        is_browser_pid,
+        BrowserActivation::enter,
+        ForegroundHold::acquire,
+    )
+}
+
+fn acquire_with(
+    front: Front,
+    check_owner: impl FnOnce(i32, u32) -> Result<bool, Refusal>,
+    is_browser: impl FnOnce(i32) -> bool,
+    enter_browser: impl FnOnce(i32, u32, bool, Option<bool>) -> BrowserActivation,
+    acquire_hold: impl FnOnce(ForegroundTarget) -> anyhow::Result<ForegroundHold>,
+) -> Result<Guard, Refusal> {
     let (target, undo_others, mut windows, typing) = match front {
         Front::Pointer => return Ok(Guard::default()),
         Front::Menu { pid, window } => {
@@ -87,10 +106,18 @@ pub(crate) fn acquire(front: Front) -> Result<Guard, Refusal> {
         WindowChangeDetector::snapshot_without_suppression_with_windows(prior, &mut windows)
     };
     let fronting = typing.map(|_| await_typing(pid, apps::frontmost_pid()));
-    let browser = typing
-        .filter(|_| !target.hid && is_browser_pid(pid))
-        .map(|keep_field| BrowserActivation::enter(pid, window, keep_field));
-    let hold = ForegroundHold::acquire(target)
+    let browser = match typing.filter(|_| !target.hid && is_browser(pid)) {
+        Some(keep_field) => {
+            // The browser comes forward before the hold proves the owner,
+            // unless the desktop is the agent's.
+            let in_front = (!DesktopMode::foreground())
+                .then(|| check_owner(pid, window))
+                .transpose()?;
+            Some(enter_browser(pid, window, keep_field, in_front))
+        }
+        None => None,
+    };
+    let hold = acquire_hold(target)
         .map_err(|error| unavailable(error).target(pid as u32, u64::from(window)))?;
     Ok(Guard {
         hold: Some(hold),
@@ -190,7 +217,9 @@ struct BrowserActivation {
 }
 
 impl BrowserActivation {
-    fn enter(pid: i32, window_id: u32, keep_focused_field: bool) -> Self {
+    /// `in_front`: whether the browser is in front already; `None` leaves the
+    /// front to the hold.
+    fn enter(pid: i32, window_id: u32, keep_focused_field: bool, in_front: Option<bool>) -> Self {
         let field = keep_focused_field
             .then(|| focused_element_in_window(pid, window_id))
             .flatten();
@@ -202,8 +231,8 @@ impl BrowserActivation {
             field,
             selection,
         };
-        if !cua_driver_core::desktop_state::DesktopMode::foreground() {
-            let already_front = skylight::front_process_matches(pid, window_id) == Some(true)
+        if let Some(in_front) = in_front {
+            let already_front = in_front
                 && crate::ax::bindings::focused_window_id_of_pid(pid)
                     .is_some_and(|window| window.own == window_id);
             let confirmed = front::borrow(pid, window_id);
@@ -280,15 +309,61 @@ mod tests {
     #[test]
     fn nothing_is_fronted_for_a_closed_window() {
         let pid = std::process::id() as i32;
-        let started = std::time::Instant::now();
-        let front = Front::Window {
-            target: ForegroundTarget::hid(pid, 0),
-            undo_others: false,
-            windows: OnScreenWindows::default(),
-        };
-        let refused = acquire(front).err().expect("window 0 does not exist");
-        assert!(started.elapsed() < Duration::from_millis(200));
-        assert!(refused.is(RefusalCode::WindowNotFound), "{refused}");
-        assert_eq!(refused.fault().unwrap().target, (Some(pid as u32), Some(0)));
+        for front in [
+            Front::Window {
+                target: ForegroundTarget::hid(pid, 0),
+                undo_others: false,
+                windows: OnScreenWindows::default(),
+            },
+            Front::Window {
+                target: ForegroundTarget::assist(pid, 0),
+                undo_others: false,
+                windows: OnScreenWindows::default(),
+            },
+            Front::Typing {
+                target: ForegroundTarget::assist(pid, 0),
+                keep_field: true,
+            },
+        ] {
+            let started = std::time::Instant::now();
+            let refused = acquire(front).err().expect("window 0 does not exist");
+            assert!(started.elapsed() < Duration::from_millis(200));
+            assert!(refused.is(RefusalCode::WindowNotFound), "{refused}");
+            assert_eq!(refused.fault().unwrap().target, (Some(pid as u32), Some(0)));
+        }
+    }
+
+    #[test]
+    fn browser_activation_is_skipped_for_closed_or_foreign_window() {
+        use crate::windows::WindowOwner;
+
+        for (owner, expected) in [
+            (WindowOwner::Unknown, RefusalCode::WindowNotFound),
+            (
+                WindowOwner::ForeignPid {
+                    owner_pid: 99,
+                    owner_app_name: "OtherApp".into(),
+                },
+                RefusalCode::WindowPidMismatch,
+            ),
+        ] {
+            let front = Front::Typing {
+                target: ForegroundTarget::assist(42, 122),
+                keep_field: true,
+            };
+            let refused = acquire_with(
+                front,
+                |pid, wid| {
+                    skylight::check_window_owner_from(pid, wid, owner.clone()).map(|()| false)
+                },
+                |_| true,
+                |_, _, _, _| panic!("browser must not be activated for an unowned window"),
+                |_| panic!("foreground hold must not run after owner refusal"),
+            )
+            .err()
+            .expect("unowned browser window must be refused");
+            assert!(refused.is(expected), "{refused}");
+            assert_eq!(refused.fault().unwrap().target, (Some(42), Some(122)));
+        }
     }
 }

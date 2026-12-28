@@ -42,6 +42,10 @@ struct Fake {
     ignores: usize,
     /// The app does not say what is minimized.
     silent: bool,
+    /// The window belongs to another app by now.
+    reassigned: bool,
+    /// The app and the window server accept no request.
+    declines: bool,
     did: Vec<String>,
 }
 
@@ -78,15 +82,19 @@ impl AppFront for Fake {
     fn make_key(&mut self, _: u64) -> bool {
         self.did("make_key")
     }
-    fn request_window(&mut self, _: u64) -> Requested {
+    fn request_window(&mut self, _: u64) -> Option<Requested> {
         self.did("request");
+        if self.reassigned {
+            return None;
+        }
         self.seen = self.then.unwrap_or(self.seen);
         self.active = true;
-        Requested {
-            process: true,
-            key: true,
-            app: true,
-        }
+        let accepted = !self.declines;
+        Some(Requested {
+            process: accepted,
+            key: accepted,
+            app: accepted,
+        })
     }
     fn path(_: Requested, _: bool) -> &'static str {
         "requested"
@@ -148,6 +156,27 @@ fn a_window_that_is_in_front_is_made_key_and_not_activated_again() {
         restored: false,
     };
     assert!(!FRONT.already_front(APP, sliding_into_the_dock));
+}
+
+#[test]
+fn a_window_that_changed_hands_is_not_raised_for_one_action() {
+    let mut app = Fake {
+        seen: BEHIND,
+        reassigned: true,
+        ..Default::default()
+    };
+    assert!(!borrow_window(&mut app, APP));
+    assert_eq!(app.did, ["request"]);
+
+    // A window that still is the app's is raised even when nothing accepts.
+    let mut app = Fake {
+        seen: BEHIND,
+        then: Some(FRONT),
+        declines: true,
+        ..Default::default()
+    };
+    assert!(borrow_window(&mut app, APP));
+    assert_eq!(app.did, ["request", "raise"]);
 }
 
 #[test]

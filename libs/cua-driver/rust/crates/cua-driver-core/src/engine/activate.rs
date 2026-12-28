@@ -61,8 +61,9 @@ pub trait AppFront {
     fn unminimize(&mut self, window: u64);
     /// Ask a window that already is in front to be the key window too.
     fn make_key(&mut self, window: u64) -> bool;
-    /// Ask for the app and exactly this window in front.
-    fn request_window(&mut self, window: u64) -> Requested;
+    /// Ask for the app and exactly this window in front. `None` when the
+    /// window is not the app's (any more), and nothing was asked for.
+    fn request_window(&mut self, window: u64) -> Option<Requested>;
     /// The published name of the way the window came to the front.
     fn path(requested: Requested, raised: bool) -> &'static str;
     /// Raise the window among those of its app.
@@ -131,7 +132,7 @@ pub fn bring_window<A: AppFront>(app: &mut A, target: WindowTarget) -> Activatio
     // Activation leaves a minimized window in the Dock.
     let minimized = restore(app, window);
     let before = desktop().snapshot();
-    let requested = app.request_window(window);
+    let requested = app.request_window(window).unwrap_or_default();
     // An app that ignored the restore while it was hidden or inactive gets it
     // once more when it is active.
     let minimized = minimized.unless_stuck(|| {
@@ -156,7 +157,9 @@ pub fn bring_window<A: AppFront>(app: &mut A, target: WindowTarget) -> Activatio
 /// seen there. A minimized window stays in the Dock.
 pub fn borrow_window(app: &mut impl AppFront, target: WindowTarget) -> bool {
     let before = desktop().snapshot();
-    app.request_window(target.window.0);
+    if app.request_window(target.window.0).is_none() {
+        return false;
+    }
     app.raise(target.window.0);
     let (seen, timed_out) = await_window(app, target, before);
     !timed_out && seen.front(target, Minimized::default()).exact()

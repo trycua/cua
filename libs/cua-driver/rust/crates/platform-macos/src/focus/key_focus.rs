@@ -75,6 +75,37 @@ impl WindowStack {
         matches!((top(target), top(front)), (Some(t), Some(f)) if t < f)
     }
 
+    /// Ordinary windows in front of the bottommost ordinary window of
+    /// `target`, front to back. Includes other ordinary windows of `target`
+    /// above it, so raising the prefix back to front restores that order.
+    /// Empty when `target` has no ordinary window.
+    pub fn covering(&self, target: i32) -> Vec<StackedWindow> {
+        let Some(bottom) = self.0.iter().rposition(|w| w.pid == target && w.ordinary) else {
+            return Vec::new();
+        };
+        self.0[..bottom]
+            .iter()
+            .copied()
+            .filter(|w| w.ordinary)
+            .collect()
+    }
+
+    /// Whether the topmost ordinary window of `target` still sits above any
+    /// ordinary window of another app in `covering` that is on screen.
+    pub fn has_covering_behind(&self, target: i32, covering: &[StackedWindow]) -> bool {
+        let Some(top) = self.0.iter().position(|w| w.pid == target && w.ordinary) else {
+            return false;
+        };
+        covering.iter().any(|covered| {
+            covered.pid != target
+                && self
+                    .0
+                    .iter()
+                    .position(|w| w.pid == covered.pid && w.id == covered.id && w.ordinary)
+                    .is_some_and(|position| position > top)
+        })
+    }
+
     /// Whether another app's ordinary window sits above `window` of `pid`.
     pub fn covered(&self, pid: i32, window: u32) -> bool {
         let target = |w: &StackedWindow| w.id == window && w.pid == pid;
@@ -119,6 +150,9 @@ pub trait KeyFocusNative: Sync {
     /// Let `pid` raise its own focused window, without an activation or a key
     /// change.
     fn raise(&self, pid: i32) -> bool;
+    /// Raise one window of `pid` in the window order without activating the
+    /// app or changing its key or main window.
+    fn raise_window(&self, pid: i32, window: u32) -> bool;
     /// The user's window went back over the target's.
     fn reordered(&self) {}
 
@@ -187,8 +221,14 @@ impl KeyFocus {
 
     /// Whether an ordinary window of `target` sits above the topmost one of
     /// `front`.
+    #[cfg(test)]
     pub(super) fn raised(self, target: i32, front: i32) -> bool {
-        self.native.stack().raised(target, front)
+        self.current_stack().raised(target, front)
+    }
+
+    /// The on-screen window order now, as the guard reads it.
+    pub(super) fn current_stack(self) -> WindowStack {
+        self.native.stack()
     }
 
     /// Whether opening a menu in `window` of the background app `pid` would
@@ -228,9 +268,9 @@ impl KeyFocus {
         known_front: Option<Option<i32>>,
         stack: Option<&WindowStack>,
     ) -> Option<OrderWatch> {
-        self.protect_with_front_inner(target, known_front, |front| match stack {
-            Some(stack) => stack.raised(target, front),
-            None => self.raised(target, front),
+        self.protect_with_front_inner(target, known_front, |_| match stack {
+            Some(stack) => stack.clone(),
+            None => self.native.stack(),
         })
     }
 
@@ -243,14 +283,14 @@ impl KeyFocus {
         known_front: Option<Option<i32>>,
         stack: impl FnOnce() -> WindowStack,
     ) -> Option<OrderWatch> {
-        self.protect_with_front_inner(target, known_front, |front| stack().raised(target, front))
+        self.protect_with_front_inner(target, known_front, |_| stack())
     }
 
     fn protect_with_front_inner(
         self,
         target: i32,
         known_front: Option<Option<i32>>,
-        is_raised: impl FnOnce(i32) -> bool,
+        stack: impl FnOnce(i32) -> WindowStack,
     ) -> Option<OrderWatch> {
         if DesktopMode::foreground() || !self.native.available() {
             return None;
@@ -276,7 +316,7 @@ impl KeyFocus {
         // epoch, its ordering is preserved, so a transient raise from an
         // earlier step is not mistaken for the user's resting window order.
         let undo = UndoWatch::arm_on(|| self.desktop());
-        let watch = self.guard_order_with_raised(target, front, undo, || is_raised(front));
+        let watch = self.guard_order_with_stack(target, front, undo, || stack(front));
         if !self.listen(front) {
             return None;
         }
@@ -391,12 +431,41 @@ impl KeyFocus {
         front: i32,
         known_front: Option<i32>,
     ) -> bool {
+        let _restoring = self.state().restore_lock();
         let current = known_front.or_else(|| self.native.frontmost());
-        if current != Some(front) || !self.raised(target, front) {
+        if current != Some(front) {
             return false;
         }
-        let restored = self.native.raise(front) || self.native.activate(front, true);
-        if restored {
+        let covering = self.state().lock().rights.covering(target, front);
+        let stack = self.current_stack();
+        let needed = if covering.is_empty() {
+            stack.raised(target, front)
+        } else {
+            stack.has_covering_behind(target, &covering) || stack.raised(target, front)
+        };
+        if !needed {
+            return false;
+        }
+        let mut reordered = false;
+        let restored = if covering.is_empty() {
+            let ok = self.native.raise(front) || self.native.activate(front, true);
+            reordered = ok;
+            ok
+        } else {
+            // AXRaise puts one window at the front, so raise the covering
+            // windows back to front to rebuild their original order.
+            let mut all = true;
+            for window in covering.iter().rev() {
+                let ok = self.native.raise_window(window.pid, window.id);
+                all &= ok;
+                reordered |= ok;
+            }
+            if !all {
+                reordered |= self.native.raise(front) || self.native.activate(front, true);
+            }
+            all
+        };
+        if reordered {
             self.native.reordered();
         }
         self.with_keys(|keys| keys.undone.raises += 1);
@@ -404,7 +473,7 @@ impl KeyFocus {
             target,
             front,
             restored,
-            "restored the user's window above a background target"
+            "restored the user's window order above a background target"
         );
         true
     }
@@ -646,6 +715,8 @@ pub(super) mod tests {
         pub(in crate::focus) user_switched: bool,
         /// Whether fronting an exact window works.
         pub(in crate::focus) obeys: bool,
+        /// One window whose AXRaise fails, if any.
+        pub(in crate::focus) deny_window: Option<(i32, u32)>,
         menu: bool,
         thefts: Vec<i32>,
         next_theft: i32,
@@ -659,6 +730,15 @@ pub(super) mod tests {
         /// Put the windows of `pid` in front of all others.
         pub(in crate::focus) fn lift(&mut self, pid: i32) {
             self.stack.0.sort_by_key(|w| w.pid != pid);
+        }
+
+        /// Put one window in front, leaving the others in their order.
+        pub(in crate::focus) fn lift_window(&mut self, pid: i32, id: u32) {
+            let Some(index) = self.stack.0.iter().position(|w| w.pid == pid && w.id == id) else {
+                return;
+            };
+            let window = self.stack.0.remove(index);
+            self.stack.0.insert(0, window);
         }
     }
 
@@ -700,6 +780,7 @@ pub(super) mod tests {
                 stack: stack(&[win(USER, true, 5), win(TARGET, true, 3)]),
                 user_switched: false,
                 obeys: true,
+                deny_window: None,
                 menu: false,
                 thefts: Vec::new(),
                 next_theft: 40,
@@ -776,6 +857,15 @@ pub(super) mod tests {
             desk.lift(pid);
             true
         }
+        fn raise_window(&self, pid: i32, window: u32) -> bool {
+            self.call(format!("raise_window {pid} {window}"));
+            let mut desk = self.desk();
+            if !desk.obeys || desk.deny_window == Some((pid, window)) {
+                return false;
+            }
+            desk.lift_window(pid, window);
+            true
+        }
         fn steal(&self) -> Option<i32> {
             self.call("steal".into());
             let mut desk = self.desk();
@@ -845,6 +935,40 @@ pub(super) mod tests {
         assert!(!menu_only.raised(42, 7));
         // Without a window of either app there is nothing to restore.
         assert!(!stack(&[win(42, true, 9)]).raised(42, 7));
+    }
+
+    #[test]
+    fn windows_above_the_target_are_taken_in_order() {
+        let ordered = stack(&[
+            win(USER, true, 5),
+            win(OTHER, false, 8),
+            win(USER, true, 6),
+            win(OTHER, true, 4),
+            win(TARGET, true, 7),
+            win(TARGET, true, 3),
+            win(OTHER, true, 2),
+        ]);
+        let covering = ordered.covering(TARGET);
+        assert_eq!(
+            covering,
+            vec![
+                win(USER, true, 5),
+                win(USER, true, 6),
+                win(OTHER, true, 4),
+                win(TARGET, true, 7)
+            ]
+        );
+        assert!(stack(&[win(OTHER, true, 2)]).covering(TARGET).is_empty());
+        assert!(!ordered.has_covering_behind(TARGET, &covering));
+
+        let raised = stack(&[
+            win(TARGET, true, 3),
+            win(USER, true, 5),
+            win(USER, true, 6),
+            win(OTHER, true, 4),
+            win(TARGET, true, 7),
+        ]);
+        assert!(raised.has_covering_behind(TARGET, &covering));
     }
 
     #[test]
@@ -927,6 +1051,29 @@ pub(super) mod tests {
         fake.desk().obeys = false;
         assert!(guard.restore_raise(TARGET, USER));
         assert_eq!(fake.called(&format!("activate {USER} true")), 1);
+    }
+
+    #[test]
+    fn a_guarded_action_restores_every_window_above_its_target() {
+        let (fake, guard) = desk();
+        let original = stack(&[
+            win(USER, true, 5),
+            win(USER, true, 6),
+            win(OTHER, true, 4),
+            win(TARGET, true, 3),
+        ]);
+        fake.desk().stack = original.clone();
+        let watch = guard.protect(TARGET, None).expect("guarded");
+        fake.desk().stack = stack(&[
+            win(TARGET, true, 3),
+            win(USER, true, 5),
+            win(USER, true, 6),
+            win(OTHER, true, 4),
+        ]);
+        eventually("every covering window is restored above the target", || {
+            fake.desk().stack == original
+        });
+        drop(watch);
     }
 
     /// Arming the guard runs before every background action, while the user may
@@ -1137,6 +1284,6 @@ pub(super) mod tests {
             Some(&stack(&[win(USER, true, 5), win(TARGET, true, 3)])),
         );
         focus_guard.finish_async().await;
-        assert!(fake.called(&format!("raise {USER}")) >= 1);
+        assert!(fake.called(&format!("raise_window {USER} 5")) >= 1);
     }
 }

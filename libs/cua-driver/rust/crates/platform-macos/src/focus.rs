@@ -31,6 +31,8 @@ pub fn focus_state() -> &'static FocusState {
 #[derive(Default)]
 pub struct FocusState {
     state: Mutex<State>,
+    /// Serializes native window-order restores across watcher threads.
+    restore: Mutex<()>,
     /// The turn or the held app changed.
     changed: Condvar,
 }
@@ -51,5 +53,9 @@ fn unpoisoned<T>(locked: Result<T, PoisonError<T>>) -> T {
 impl FocusState {
     fn lock(&self) -> MutexGuard<'_, State> {
         unpoisoned(self.state.lock())
+    }
+
+    fn restore_lock(&self) -> MutexGuard<'_, ()> {
+        unpoisoned(self.restore.lock())
     }
 }

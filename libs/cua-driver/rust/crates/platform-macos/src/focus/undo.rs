@@ -5,9 +5,7 @@
 //! app, and raises over the user's window. One action's [`UndoWatch`] covers
 //! all of it.
 
-use super::key_focus::KeyFocus;
-#[cfg(test)]
-use super::key_focus::WindowStack;
+use super::key_focus::{KeyFocus, StackedWindow, WindowStack};
 use super::FocusState;
 use cua_driver_core::desktop_state::UndoWatch;
 use std::time::{Duration, Instant};
@@ -192,6 +190,8 @@ struct Order {
     /// Also restore the window order (off when the user had put the target
     /// above their window before the action).
     raises: bool,
+    /// Ordinary windows above `target` when the order began, front to back.
+    covering: Vec<StackedWindow>,
     /// The latest action's right to undo the target's changes.
     undo: UndoWatch,
     /// The end of the tail after the last action.
@@ -220,8 +220,25 @@ impl Rights {
             .is_some_and(|o| o.front == front && o.raises && o.is_live(now) && o.undo.is_armed())
     }
 
+    /// The covering windows recorded for an order of `target` below `front`.
+    pub(super) fn covering(&self, target: i32, front: i32) -> Vec<StackedWindow> {
+        let now = Instant::now();
+        self.orders
+            .iter()
+            .find(|o| {
+                o.target == target
+                    && o.front == front
+                    && o.raises
+                    && o.is_live(now)
+                    && o.undo.is_armed()
+            })
+            .map(|o| o.covering.clone())
+            .unwrap_or_default()
+    }
+
     /// An action on `target` begins. Whether the order is restored, and
     /// whether the caller must start the thread that does so.
+    #[cfg(test)]
     fn begin(
         &mut self,
         target: i32,
@@ -230,11 +247,39 @@ impl Rights {
         undo: UndoWatch,
         now: Instant,
     ) -> (bool, bool) {
-        let raises = raises || self.restores(target, front, now);
+        self.begin_with_covering(target, front, raises, undo, now, Vec::new())
+    }
+
+    /// Begin an action on `target`, keeping `covering`, the ordinary windows
+    /// above `target` before the action, so a raise can put the same stack
+    /// back.
+    pub(super) fn begin_with_covering(
+        &mut self,
+        target: i32,
+        front: i32,
+        raises: bool,
+        undo: UndoWatch,
+        now: Instant,
+        covering: Vec<StackedWindow>,
+    ) -> (bool, bool) {
+        let restoring = self.restores(target, front, now);
+        let raises = raises || restoring;
+        let covering = if !raises {
+            Vec::new()
+        } else if restoring {
+            self.orders
+                .iter()
+                .find(|o| o.target == target && o.front == front)
+                .map(|o| o.covering.clone())
+                .unwrap_or(covering)
+        } else {
+            covering
+        };
         let mut order = Order {
             target,
             front,
             raises,
+            covering,
             undo,
             until: now + ORDER_TAIL,
             actions: 1,
@@ -386,25 +431,41 @@ impl KeyFocus {
         undo: UndoWatch,
         stack: Option<&WindowStack>,
     ) -> OrderWatch {
-        self.guard_order_with_raised(target, front, undo, || match stack {
-            Some(stack) => stack.raised(target, front),
-            None => self.raised(target, front),
+        self.guard_order_with_stack(target, front, undo, || match stack {
+            Some(stack) => stack.clone(),
+            None => self.current_stack(),
         })
     }
 
-    pub(super) fn guard_order_with_raised(
+    pub(super) fn guard_order_with_stack(
         self,
         target: i32,
         front: i32,
         undo: UndoWatch,
-        is_raised: impl FnOnce() -> bool,
+        stack: impl FnOnce() -> WindowStack,
     ) -> OrderWatch {
         let now = Instant::now();
         let restores = self.state().lock().rights.restores(target, front, now);
-        let raises = restores || !is_raised();
+        let (raises, covering) = if restores {
+            (true, Vec::new())
+        } else {
+            let stack = stack();
+            let raised = stack.raised(target, front);
+            (
+                !raised,
+                if raised {
+                    Vec::new()
+                } else {
+                    stack.covering(target)
+                },
+            )
+        };
         let now = Instant::now();
         let mut state = self.state().lock();
-        let (raises, start) = state.rights.begin(target, front, raises, undo.clone(), now);
+        let (raises, start) =
+            state
+                .rights
+                .begin_with_covering(target, front, raises, undo.clone(), now, covering);
         drop(state);
         if start {
             self.watch_order(target);
@@ -665,6 +726,125 @@ mod tests {
         rights.finish(42, 9, t0);
         rights.finish(42, 7, t0);
         assert!(rights.begin(42, 7, true, undo(), t0).0);
+    }
+
+    #[test]
+    fn a_raise_restores_all_windows_that_were_above_the_target() {
+        const OTHER: i32 = -73;
+        let (fake, guard) = desk();
+        let original = stack(&[
+            win(USER, true, 5),
+            win(USER, true, 6),
+            win(OTHER, true, 4),
+            win(TARGET, true, 3),
+        ]);
+        fake.desk().stack = original.clone();
+        let mut rights = Rights::default();
+        let covering = original.covering(TARGET);
+        rights.begin_with_covering(
+            TARGET,
+            USER,
+            true,
+            armed(guard.desktop()),
+            Instant::now(),
+            covering,
+        );
+        guard.state().lock().rights = rights;
+        fake.desk().stack = stack(&[
+            win(TARGET, true, 3),
+            win(USER, true, 5),
+            win(USER, true, 6),
+            win(OTHER, true, 4),
+        ]);
+
+        assert!(guard.restore_raise(TARGET, USER));
+        assert_eq!(fake.desk().stack, original);
+    }
+
+    #[test]
+    fn a_partial_raise_failure_is_retried_until_every_window_is_restored() {
+        const OTHER: i32 = -73;
+        let (fake, guard) = desk();
+        let original = stack(&[
+            win(USER, true, 5),
+            win(USER, true, 6),
+            win(OTHER, true, 4),
+            win(TARGET, true, 3),
+        ]);
+        let mut rights = Rights::default();
+        rights.begin_with_covering(
+            TARGET,
+            USER,
+            true,
+            armed(guard.desktop()),
+            Instant::now(),
+            original.covering(TARGET),
+        );
+        guard.state().lock().rights = rights;
+        fake.desk().stack = stack(&[
+            win(TARGET, true, 3),
+            win(USER, true, 5),
+            win(USER, true, 6),
+            win(OTHER, true, 4),
+        ]);
+        fake.desk().deny_window = Some((OTHER, 4));
+
+        assert!(guard.restore_raise(TARGET, USER));
+        assert_ne!(fake.desk().stack, original);
+        fake.desk().deny_window = None;
+        assert!(guard.restore_raise(TARGET, USER));
+        assert_eq!(fake.desk().stack, original);
+    }
+
+    #[test]
+    fn a_raise_restores_the_prefix_above_a_multi_window_target() {
+        let (fake, guard) = desk();
+        let original = stack(&[
+            win(USER, true, 5),
+            win(TARGET, true, 7),
+            win(USER, true, 6),
+            win(TARGET, true, 3),
+        ]);
+        fake.desk().stack = original.clone();
+        let mut rights = Rights::default();
+        rights.begin_with_covering(
+            TARGET,
+            USER,
+            true,
+            armed(guard.desktop()),
+            Instant::now(),
+            original.covering(TARGET),
+        );
+        guard.state().lock().rights = rights;
+        fake.desk().stack = stack(&[
+            win(TARGET, true, 3),
+            win(USER, true, 5),
+            win(TARGET, true, 7),
+            win(USER, true, 6),
+        ]);
+
+        assert!(guard.restore_raise(TARGET, USER));
+        assert_eq!(fake.desk().stack, original);
+    }
+
+    #[test]
+    fn a_follow_up_action_keeps_the_covering_windows_of_an_active_order() {
+        let desktop = machine();
+        let mut rights = Rights::default();
+        let now = Instant::now();
+        let covering = vec![win(USER, true, 5), win(USER, true, 6)];
+        assert_eq!(
+            rights.begin_with_covering(42, USER, true, armed(desktop), now, covering.clone()),
+            (true, true)
+        );
+        assert_eq!(rights.covering(42, USER), covering);
+        assert!(rights.covering(42, 9).is_empty());
+
+        assert_eq!(
+            rights.begin_with_covering(42, USER, false, armed(desktop), now, Vec::new()),
+            (true, false)
+        );
+        assert_eq!(rights.covering(42, USER), covering);
     }
 
     #[test]

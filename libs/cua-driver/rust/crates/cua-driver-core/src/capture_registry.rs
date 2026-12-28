@@ -10,7 +10,7 @@
 
 use image::{ImageDecoder, Limits};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::Cursor;
 use std::str::FromStr;
@@ -28,7 +28,7 @@ pub(crate) const DEFAULT_MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 /// more than `max_captures` ids between two calls of an agent.
 const EXPIRED_ID_MEMORY: usize = 1024;
 
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct CaptureId {
     namespace: [u8; 16],
     sequence: u64,
@@ -161,9 +161,8 @@ impl EncodedScreenshotDimensions {
 
 /// Dimensions of the full-resolution native frame used by action coordinates.
 ///
-/// These may differ from [`EncodedScreenshotDimensions`] when a screenshot is
-/// downscaled. They are metadata for later integration; this inert registry
-/// does not claim that the action frame matches the target's current bounds.
+/// Admission checks this extent against the live target, even when a
+/// cropped or downscaled image has different [`EncodedScreenshotDimensions`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeActionDimensions {
     width: u32,
@@ -441,15 +440,6 @@ pub struct PruneOutcome {
     pub encoded_bytes_released: usize,
 }
 
-struct CaptureRegistration {
-    png_bytes: Vec<u8>,
-    target: CaptureTarget,
-    encoded_dimensions: EncodedScreenshotDimensions,
-    native_action_dimensions: NativeActionDimensions,
-    screenshot_to_action: ScreenshotToActionTransform,
-    binding: CaptureBinding,
-}
-
 pub struct CapturePublication {
     pub png_bytes: Vec<u8>,
     pub target: CaptureTarget,
@@ -689,44 +679,64 @@ enum EvictionMetric {
     TotalBytes,
 }
 
+#[derive(Default)]
 struct RegistryInner {
-    captures: HashMap<CaptureId, StoredCapture>,
-    insertion_order: VecDeque<CaptureId>,
+    // One namespace per service. Increasing sequence numbers give the map
+    // a stable oldest-first order even when a capture is consumed mid-queue.
+    captures: BTreeMap<CaptureId, StoredCapture>,
+    session_generations: HashMap<Arc<str>, u64>,
     expired_ids: HashSet<CaptureId>,
     expired_order: VecDeque<CaptureId>,
     total_bytes: usize,
     next_sequence: u64,
 }
 
-struct CaptureRegistry {
+static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Session generations and their immutable images share one retirement lock.
+pub struct CaptureService {
+    runtime_generation: u64,
     config: CaptureRegistryConfig,
     clock: Arc<dyn MonotonicClock>,
     namespace: [u8; 16],
     inner: Mutex<RegistryInner>,
 }
 
-impl CaptureRegistry {
-    fn with_clock(
+impl CaptureService {
+    pub fn new(config: CaptureRegistryConfig) -> Result<Self, CaptureStoreError> {
+        Self::with_clock(config, Arc::new(SystemMonotonicClock::new()))
+    }
+
+    pub(crate) fn with_clock(
         config: CaptureRegistryConfig,
         clock: Arc<dyn MonotonicClock>,
     ) -> Result<Self, CaptureStoreError> {
-        let config = config.validate()?;
+        let runtime_generation = NEXT_RUNTIME_GENERATION
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                (current != 0 && current != u64::MAX).then_some(current + 1)
+            })
+            .map_err(|_| CaptureStoreError::IdExhausted)?;
         Ok(Self {
-            config,
+            config: config.validate()?,
             clock,
+            runtime_generation,
             namespace: *Uuid::new_v4().as_bytes(),
-            inner: Mutex::new(RegistryInner {
-                captures: HashMap::new(),
-                insertion_order: VecDeque::new(),
-                expired_ids: HashSet::new(),
-                expired_order: VecDeque::new(),
-                total_bytes: 0,
-                next_sequence: 0,
-            }),
+            inner: Mutex::default(),
         })
     }
-
-    fn store(&self, registration: CaptureRegistration) -> Result<CaptureId, CaptureStoreError> {
+    pub fn publish(&self, image: CapturePublication) -> Result<CaptureId, CaptureStoreError> {
+        self.store(image, self.runtime_generation)
+    }
+    fn store(
+        &self,
+        registration: CapturePublication,
+        runtime: u64,
+    ) -> Result<CaptureId, CaptureStoreError> {
+        let binding = CaptureBinding::new(
+            runtime,
+            registration.session_id,
+            registration.session_generation,
+        )?;
         registration.target.validate()?;
         if registration.png_bytes.len() > self.config.max_total_bytes {
             return Err(CaptureStoreError::CaptureTooLarge);
@@ -748,10 +758,7 @@ impl CaptureRegistry {
             .checked_add(self.config.ttl)
             .ok_or(CaptureStoreError::ExpiryOverflow)?;
 
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut inner = self.lock_inner();
         self.prune_expired_locked(&mut inner, created_at);
         if inner.next_sequence == u64::MAX {
             return Err(CaptureStoreError::IdExhausted);
@@ -772,7 +779,6 @@ impl CaptureRegistry {
         }
         if inner.captures.is_empty() {
             inner.total_bytes = 0;
-            inner.insertion_order.clear();
         }
         let sequence = inner.next_sequence;
         inner.next_sequence += 1;
@@ -787,12 +793,11 @@ impl CaptureRegistry {
             encoded_dimensions: registration.encoded_dimensions,
             native_action_dimensions: registration.native_action_dimensions,
             screenshot_to_action: registration.screenshot_to_action,
-            binding: registration.binding,
+            binding,
             created_at,
             expires_at,
         };
         inner.total_bytes += byte_len;
-        inner.insertion_order.push_back(id);
         inner.captures.insert(id, capture);
         Ok(id)
     }
@@ -821,7 +826,7 @@ impl CaptureRegistry {
     }
 
     /// Read immutable screenshot material without making it action-capable.
-    fn read_for_perception(
+    pub fn read_for_perception(
         &self,
         id: CaptureId,
         binding: &CaptureBinding,
@@ -832,7 +837,7 @@ impl CaptureRegistry {
             .map(|capture| PerceptionCapture(capture.clone()))
     }
 
-    fn admit_action(
+    pub fn admit_action(
         &self,
         request: CaptureActionRequest,
     ) -> Result<CaptureActionAdmission, CaptureActionError> {
@@ -841,7 +846,7 @@ impl CaptureRegistry {
 
     /// Admission without spending the capture: the same checks and mapping,
     /// but the capture stays usable if the action is then refused.
-    fn preview_action(
+    pub fn preview_action(
         &self,
         request: CaptureActionRequest,
     ) -> Result<CaptureActionAdmission, CaptureActionError> {
@@ -889,16 +894,21 @@ impl CaptureRegistry {
             png: Arc::clone(&capture.png),
         };
         if consume {
-            self.remove_capture(&mut inner, request.capture_id);
+            inner.remove(request.capture_id);
         }
         Ok(admission)
     }
 
-    fn retire(&self, id: CaptureId, binding: &CaptureBinding) -> Result<(), CaptureLookupError> {
+    /// Retire one capture when its owning snapshot is superseded.
+    pub fn retire_capture(
+        &self,
+        id: CaptureId,
+        binding: &CaptureBinding,
+    ) -> Result<(), CaptureLookupError> {
         let now = self.clock.now();
         let mut inner = self.lock_inner();
         self.resolve_locked(&mut inner, id, binding, now)?;
-        self.remove_capture(&mut inner, id);
+        inner.remove(id);
         Ok(())
     }
 
@@ -918,7 +928,7 @@ impl CaptureRegistry {
             .get(&id)
             .is_some_and(|capture| capture.expires_at <= now)
         {
-            self.remove_capture(inner, id);
+            inner.remove(id);
             self.remember_expired(inner, id);
             return Err(CaptureLookupError::Expired);
         }
@@ -941,57 +951,27 @@ impl CaptureRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn retire_session(&self, binding: &CaptureBinding) -> usize {
-        self.retire_matching(|capture| capture.binding == *binding)
-    }
-
-    fn retire_runtime(&self, runtime_generation: u64) -> usize {
-        self.retire_matching(|capture| capture.binding.runtime_generation == runtime_generation)
-    }
-
     /// Drop all registry-owned references whose TTL has elapsed.
     ///
     /// Work is bounded by `max_captures`. The returned byte count is the sum of
     /// encoded PNG lengths removed from the registry; independently cloned
     /// perception results may keep their own immutable references alive.
-    fn prune_expired(&self) -> PruneOutcome {
+    pub fn prune_expired(&self) -> PruneOutcome {
         let now = self.clock.now();
         let mut inner = self.lock_inner();
         self.prune_expired_locked(&mut inner, now)
     }
 
-    fn retire_matching(&self, matches: impl Fn(&StoredCapture) -> bool) -> usize {
-        let mut inner = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let ids = inner
-            .insertion_order
-            .iter()
-            .copied()
-            .filter(|id| inner.captures.get(id).is_some_and(&matches))
-            .collect::<Vec<_>>();
-        for id in &ids {
-            self.remove_capture(&mut inner, *id);
-        }
-        ids.len()
-    }
-
     fn prune_expired_locked(&self, inner: &mut RegistryInner, now: Duration) -> PruneOutcome {
-        let expired = inner
-            .insertion_order
-            .iter()
-            .copied()
-            .filter(|id| {
-                inner
-                    .captures
-                    .get(id)
-                    .is_some_and(|capture| capture.expires_at <= now)
-            })
-            .collect::<Vec<_>>();
+        let expired: Vec<_> = inner
+            .captures
+            .values()
+            .filter(|capture| capture.expires_at <= now)
+            .map(|capture| capture.id)
+            .collect();
         let mut outcome = PruneOutcome::default();
         for id in expired {
-            outcome.encoded_bytes_released += self.remove_capture(inner, id);
+            outcome.encoded_bytes_released += inner.remove(id);
             outcome.captures_removed += 1;
             self.remember_expired(inner, id);
         }
@@ -1020,49 +1000,14 @@ impl CaptureRegistry {
         }
         let heaviest = per_session.values().copied().max().unwrap_or(0);
         let victim = inner
-            .insertion_order
-            .iter()
-            .copied()
-            .find(|id| {
-                inner
-                    .captures
-                    .get(id)
-                    .is_some_and(|capture| per_session[&capture.binding.session_id] == heaviest)
-            })
-            .or_else(|| {
-                inner
-                    .captures
-                    .values()
-                    .min_by_key(|capture| {
-                        (
-                            std::cmp::Reverse(per_session[&capture.binding.session_id]),
-                            capture.created_at,
-                            capture.id.sequence,
-                            capture.id.namespace,
-                        )
-                    })
-                    .map(|capture| capture.id)
-            });
+            .captures
+            .values()
+            .find(|capture| per_session[&capture.binding.session_id] == heaviest)
+            .map(|capture| capture.id);
         if let Some(id) = victim {
-            self.remove_capture(inner, id);
+            inner.remove(id);
             self.remember_expired(inner, id);
         }
-    }
-
-    fn remove_capture(&self, inner: &mut RegistryInner, id: CaptureId) -> usize {
-        let mut removed_bytes = 0;
-        if let Some(capture) = inner.captures.remove(&id) {
-            removed_bytes = capture.png.bytes.len();
-            inner.total_bytes = inner.total_bytes.saturating_sub(removed_bytes);
-        }
-        if let Some(index) = inner
-            .insertion_order
-            .iter()
-            .position(|candidate| *candidate == id)
-        {
-            inner.insertion_order.remove(index);
-        }
-        removed_bytes
     }
 
     fn remember_expired(&self, inner: &mut RegistryInner, id: CaptureId) {
@@ -1074,38 +1019,6 @@ impl CaptureRegistry {
                 inner.expired_ids.remove(&oldest);
             }
         }
-    }
-}
-
-static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// Runtime-owned facade for immutable capture publication, perception reads,
-/// and one-shot action admission.
-pub struct CaptureService {
-    runtime_generation: u64,
-    registry: CaptureRegistry,
-    session_generations: Mutex<HashMap<Arc<str>, u64>>,
-}
-
-impl CaptureService {
-    pub fn new(config: CaptureRegistryConfig) -> Result<Self, CaptureStoreError> {
-        Self::with_clock(config, Arc::new(SystemMonotonicClock::new()))
-    }
-
-    pub(crate) fn with_clock(
-        config: CaptureRegistryConfig,
-        clock: Arc<dyn MonotonicClock>,
-    ) -> Result<Self, CaptureStoreError> {
-        let runtime_generation = NEXT_RUNTIME_GENERATION
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                (current != 0 && current != u64::MAX).then_some(current + 1)
-            })
-            .map_err(|_| CaptureStoreError::IdExhausted)?;
-        Ok(Self {
-            runtime_generation,
-            registry: CaptureRegistry::with_clock(config, clock)?,
-            session_generations: Mutex::new(HashMap::new()),
-        })
     }
 
     pub fn runtime_generation(&self) -> u64 {
@@ -1130,9 +1043,8 @@ impl CaptureService {
             return Err(CaptureStoreError::InvalidBinding);
         }
         let generation = *self
+            .lock_inner()
             .session_generations
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .entry(session_id.clone())
             .or_insert(1);
         self.binding(session_id, generation)
@@ -1145,18 +1057,6 @@ impl CaptureService {
         session: Option<&str>,
     ) -> Result<CaptureBinding, CaptureStoreError> {
         self.current_binding(session.ok_or(CaptureStoreError::InvalidBinding)?)
-    }
-
-    pub fn publish(&self, publication: CapturePublication) -> Result<CaptureId, CaptureStoreError> {
-        let binding = self.binding(publication.session_id, publication.session_generation)?;
-        self.registry.store(CaptureRegistration {
-            png_bytes: publication.png_bytes,
-            target: publication.target,
-            encoded_dimensions: publication.encoded_dimensions,
-            native_action_dimensions: publication.native_action_dimensions,
-            screenshot_to_action: publication.screenshot_to_action,
-            binding,
-        })
     }
 
     /// Register `png`, an image `encoded` pixels large of a `native` action
@@ -1237,39 +1137,13 @@ impl CaptureService {
                 screenshot_x: point.0,
                 screenshot_y: point.1,
             };
-            Ok(self.registry.admit_action_with(request, !preview, path)?)
+            Ok(self.admit_action_with(request, !preview, path)?)
         };
         admit().map_err(|error| crate::os::Refusal::capture(&error))
     }
 
     pub fn parse_capture_id(&self, value: &str) -> Result<CaptureId, CaptureIdParseError> {
         value.parse()
-    }
-
-    pub fn read_for_perception(
-        &self,
-        id: CaptureId,
-        binding: &CaptureBinding,
-    ) -> Result<PerceptionCapture, CaptureLookupError> {
-        self.registry.read_for_perception(id, binding)
-    }
-
-    pub fn admit_action(
-        &self,
-        request: CaptureActionRequest,
-    ) -> Result<CaptureActionAdmission, CaptureActionError> {
-        self.registry.admit_action(request)
-    }
-
-    /// [`Self::admit_action`] that leaves the capture unspent. For an action
-    /// that may still be refused after its point is mapped (a background click
-    /// that finds no accessible control): the caller spends the capture with
-    /// `admit_action` only once the action is dispatched.
-    pub fn preview_action(
-        &self,
-        request: CaptureActionRequest,
-    ) -> Result<CaptureActionAdmission, CaptureActionError> {
-        self.registry.preview_action(request)
     }
 
     /// Predict, without consuming anything, whether a capture-bound action
@@ -1301,20 +1175,17 @@ impl CaptureService {
         let Ok(binding) = self.session_binding(session) else {
             return Some("capture_binding_failed");
         };
-        self.registry
-            .read_for_perception(id, &binding)
+        self.read_for_perception(id, &binding)
             .err()
             .map(|error| error.wire_code())
     }
 
     pub fn retire_session(&self, binding: &CaptureBinding) -> usize {
-        let removed = self.registry.retire_session(binding);
+        let mut inner = self.lock_inner();
+        let removed = inner.retire_matching(|owner| owner == binding);
         if binding.runtime_generation == self.runtime_generation {
-            let mut generations = self
+            let generation = inner
                 .session_generations
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let generation = generations
                 .entry(binding.session_id.clone())
                 .or_insert(binding.session_generation);
             if *generation == binding.session_generation {
@@ -1322,15 +1193,6 @@ impl CaptureService {
             }
         }
         removed
-    }
-
-    /// Retire one capture when its owning snapshot is superseded.
-    pub fn retire_capture(
-        &self,
-        id: CaptureId,
-        binding: &CaptureBinding,
-    ) -> Result<(), CaptureLookupError> {
-        self.registry.retire(id, binding)
     }
 
     pub fn retire_session_id(&self, session_id: &str) -> usize {
@@ -1341,23 +1203,36 @@ impl CaptureService {
     }
 
     pub fn retire_runtime(&self) -> usize {
-        self.registry.retire_runtime(self.runtime_generation)
+        self.retire_generation(self.runtime_generation)
     }
+    fn retire_generation(&self, generation: u64) -> usize {
+        self.lock_inner()
+            .retire_matching(|owner| owner.runtime_generation == generation)
+    }
+}
 
-    pub fn prune_expired(&self) -> PruneOutcome {
-        self.registry.prune_expired()
+impl RegistryInner {
+    fn remove(&mut self, id: CaptureId) -> usize {
+        let size = self.captures.remove(&id).map_or(0, |c| c.png.bytes.len());
+        self.total_bytes = self.total_bytes.saturating_sub(size);
+        size
+    }
+    fn retire_matching(&mut self, matches: impl Fn(&CaptureBinding) -> bool) -> usize {
+        let count = self.captures.len();
+        self.captures.retain(|_, capture| {
+            let retire = matches(&capture.binding);
+            if retire {
+                self.total_bytes = self.total_bytes.saturating_sub(capture.png.bytes.len());
+            }
+            !retire
+        });
+        count - self.captures.len()
     }
 }
 
 impl Default for CaptureService {
     fn default() -> Self {
         Self::new(CaptureRegistryConfig::default()).expect("default capture config is valid")
-    }
-}
-
-impl Drop for CaptureService {
-    fn drop(&mut self) {
-        self.registry.retire_runtime(self.runtime_generation);
     }
 }
 
@@ -1467,21 +1342,16 @@ mod tests {
         }
     }
 
-    /// Registry-level registration, used only where a test needs captures
-    /// owned by a runtime generation other than the service's own.
-    fn registration(
-        png_bytes: Vec<u8>,
+    fn store_as(
+        service: &CaptureService,
+        png: Vec<u8>,
         target: CaptureTarget,
-        binding: CaptureBinding,
-    ) -> CaptureRegistration {
-        CaptureRegistration {
-            png_bytes,
-            target,
-            encoded_dimensions: EncodedScreenshotDimensions::new(2, 2).unwrap(),
-            native_action_dimensions: NativeActionDimensions::new(2, 2).unwrap(),
-            screenshot_to_action: ScreenshotToActionTransform::identity(),
-            binding,
-        }
+        owner: &CaptureBinding,
+    ) -> Result<CaptureId, CaptureStoreError> {
+        service.store(
+            publication(png, target, owner.session_id(), owner.session_generation()),
+            owner.runtime_generation(),
+        )
     }
 
     fn action_request(
@@ -1661,8 +1531,7 @@ mod tests {
     #[test]
     fn store_recovers_from_poisoned_mutex_with_stale_total_bytes_and_empty_captures() {
         let registry =
-            CaptureRegistry::with_clock(config(4, 1_024), Arc::new(ManualClock::default()))
-                .unwrap();
+            CaptureService::with_clock(config(4, 1_024), Arc::new(ManualClock::default())).unwrap();
         let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut inner = registry.inner.lock().unwrap();
             inner.total_bytes = 10_000;
@@ -1674,12 +1543,7 @@ mod tests {
         let owner = binding(1, "session-a", 1);
         let sample = png(2, 2, 1);
         let sample_len = sample.len();
-        let id = registry
-            .store(registration(
-                sample,
-                CaptureTarget::PrimaryDesktop,
-                owner.clone(),
-            ))
+        let id = store_as(&registry, sample, CaptureTarget::PrimaryDesktop, &owner)
             .expect("store must reset stale total_bytes instead of spinning forever");
         assert!(registry.read_for_perception(id, &owner).is_ok());
         assert_eq!(registry.lock_inner().total_bytes, sample_len);
@@ -2377,20 +2241,14 @@ mod tests {
         // One registry holding captures from two runtime generations: the
         // storage seam a single runtime-owned service cannot construct.
         let registry =
-            CaptureRegistry::with_clock(config(4, 10_000), Arc::new(ManualClock::default()))
+            CaptureService::with_clock(config(4, 10_000), Arc::new(ManualClock::default()))
                 .unwrap();
         let target = CaptureTarget::PrimaryDesktop;
         let first = binding(1, "same-label", 1);
         let second = binding(1, "same-label", 2);
         let other_runtime = binding(2, "same-label", 1);
         let store = |value: u8, owner: &CaptureBinding| {
-            registry
-                .store(registration(
-                    png(2, 2, value),
-                    target.clone(),
-                    owner.clone(),
-                ))
-                .unwrap()
+            store_as(&registry, png(2, 2, value), target.clone(), owner).unwrap()
         };
         let first_id = store(1, &first);
         let second_id = store(2, &second);
@@ -2402,13 +2260,13 @@ mod tests {
         assert!(reads(second_id, &second));
         assert!(reads(other_id, &other_runtime));
 
-        assert_eq!(registry.retire_runtime(1), 1);
+        assert_eq!(registry.retire_generation(1), 1);
         assert!(!reads(second_id, &second));
         assert!(reads(other_id, &other_runtime));
 
-        assert_eq!(registry.retire_runtime(2), 1);
+        assert_eq!(registry.retire_generation(2), 1);
         assert!(!reads(other_id, &other_runtime));
-        assert_eq!(registry.retire_runtime(2), 0);
+        assert_eq!(registry.retire_generation(2), 0);
 
         // The service retires only its own runtime generation.
         let service = CaptureService::new(config(4, 10_000)).unwrap();
@@ -2416,10 +2274,7 @@ mod tests {
             .publish(publication(png(2, 2, 4), target.clone(), "same-label", 1))
             .unwrap();
         let foreign = binding(service.runtime_generation() + 1, "same-label", 1);
-        let foreign_id = service
-            .registry
-            .store(registration(png(2, 2, 5), target, foreign.clone()))
-            .unwrap();
+        let foreign_id = store_as(&service, png(2, 2, 5), target, &foreign).unwrap();
         assert_eq!(service.retire_runtime(), 1);
         assert_eq!(
             service
@@ -2427,10 +2282,7 @@ mod tests {
                 .unwrap_err(),
             CaptureLookupError::Unknown
         );
-        assert!(service
-            .registry
-            .read_for_perception(foreign_id, &foreign)
-            .is_ok());
+        assert!(service.read_for_perception(foreign_id, &foreign).is_ok());
     }
 
     #[test]
@@ -2554,7 +2406,7 @@ mod tests {
     }
 
     #[test]
-    fn poisoned_registry_and_session_locks_recover_without_panicking_or_underflowing() {
+    fn poisoned_store_recovers_frames_and_generations_without_panicking_or_underflowing() {
         let service = Arc::new(CaptureService::new(config(2, 10_000)).unwrap());
         let owner = service.binding("poisoned", 1).unwrap();
         let id = service
@@ -2567,19 +2419,19 @@ mod tests {
             .unwrap();
         let poisoned_registry = service.clone();
         assert!(std::thread::spawn(move || {
-            let mut inner = poisoned_registry.registry.inner.lock().unwrap();
+            let mut inner = poisoned_registry.inner.lock().unwrap();
             inner.total_bytes = 0;
             panic!("poison registry lock");
         })
         .join()
         .is_err());
         assert_eq!(service.retire_capture(id, &owner), Ok(()));
-        assert_eq!(service.registry.lock_inner().total_bytes, 0);
+        assert_eq!(service.lock_inner().total_bytes, 0);
 
         let service = Arc::new(CaptureService::new(config(2, 10_000)).unwrap());
         let poisoned_sessions = service.clone();
         assert!(std::thread::spawn(move || {
-            let _guard = poisoned_sessions.session_generations.lock().unwrap();
+            let _guard = poisoned_sessions.inner.lock().unwrap();
             panic!("poison session lock");
         })
         .join()

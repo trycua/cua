@@ -29,9 +29,9 @@ struct VersionCheckTests {
 
         #expect(
             LumeVersionCheck.installScriptArguments(
-                homeDirectory: home,
-                installCommand: "install-lume"
-            ) == ["-c", "install-lume -s -- --no-background-service"]
+                scriptPath: "/tmp/install.sh",
+                homeDirectory: home
+            ) == ["/tmp/install.sh", "--no-background-service"]
         )
 
         let servicePlist = home.appendingPathComponent(
@@ -45,9 +45,9 @@ struct VersionCheckTests {
 
         #expect(
             LumeVersionCheck.installScriptArguments(
-                homeDirectory: home,
-                installCommand: "install-lume"
-            ) == ["-c", "install-lume"]
+                scriptPath: "/tmp/install.sh",
+                homeDirectory: home
+            ) == ["/tmp/install.sh"]
         )
     }
 

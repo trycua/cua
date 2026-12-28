@@ -399,7 +399,8 @@ impl Spaces {
     /// least-loaded of your machines): a machine that lacks the checkpoint
     /// gets a verified copy first. The fork keeps the checkpoint's disk,
     /// memory and processes, so it takes no command, environment, services,
-    /// mounts, GPU or disk size; its kind is the checkpoint's. Host-side
+    /// mounts, GPU, disk size, network settings or parent; its kind is the
+    /// checkpoint's. Host-side
     /// `labels` are kept on the forked Space's metadata. It returns once the
     /// fork answers (`wait` does not apply).
     pub async fn create_from_checkpoint(&self, opts: SpaceCreate) -> Result<SpaceCreated> {
@@ -412,6 +413,7 @@ impl Spaces {
                 "image checkpoint:<name> needs the checkpoint's name",
             ));
         }
+        crate::build::refuse_network_rules(&opts, "a checkpoint")?;
         let mut refused = Vec::new();
         if opts.command.is_some() {
             refused.push("command");
@@ -439,14 +441,6 @@ impl Spaces {
         }
         if opts.forkable {
             refused.push("forkable");
-        }
-        // Never dropped silently: a fork from a checkpoint cannot take a
-        // network or egress setting here, so it refuses one (fail closed).
-        if opts.network != cua_sandbox_core::NetworkMode::Default {
-            refused.push("network setting");
-        }
-        if !opts.egress.is_empty() {
-            refused.push("egress policy");
         }
         if !opts.volumes.is_empty() {
             refused.push("volumes");
@@ -553,11 +547,7 @@ impl Spaces {
         }
         let id = SpaceId::parse(&item.space)?;
         let id_str = id.to_string();
-        let relay_off = opts.relay == Some(false)
-            || opts
-                .labels
-                .get(crate::registry::RELAY_LABEL)
-                .is_some_and(|v| crate::registry::RelaySetting::parse(v).is_ok_and(|s| !s.is_on()));
+        let relay_off = crate::registry::asks_relay_off(&opts);
         if !opts.labels.is_empty() || relay_off {
             if let Err(e) = self.registry().update_meta(&id_str, |m| {
                 if !opts.labels.is_empty() {

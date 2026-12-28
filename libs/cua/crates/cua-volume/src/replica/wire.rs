@@ -45,6 +45,12 @@ pub struct Hello {
     pub facts: Facts,
     /// Protocol version.
     pub v: u32,
+    /// See [`Beat::copy_complete`].
+    #[serde(default)]
+    pub copy_complete: Option<bool>,
+    /// See [`Beat::pending`].
+    #[serde(default)]
+    pub pending: u64,
 }
 
 /// Protocol version.
@@ -72,6 +78,11 @@ pub struct Beat {
     /// Changes waiting in the sender's outbox.
     #[serde(default)]
     pub pending: u64,
+    /// Whether the sender holds a whole copy of the volume (`None`: an older
+    /// build, which does not know). Only `Some(true)` counts as a copy;
+    /// `Some(false)` asks the owner for a full one.
+    #[serde(default)]
+    pub copy_complete: Option<bool>,
 }
 
 /// A precondition on the wire.
@@ -322,6 +333,10 @@ pub enum Msg {
     Prepare {
         epoch: u64,
         base: Pos,
+        /// The candidate holds a whole copy up to `base` (an older build
+        /// does not say, and gets no vote).
+        #[serde(default)]
+        complete: bool,
     },
     Promise {
         ok: bool,

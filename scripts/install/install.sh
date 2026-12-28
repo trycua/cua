@@ -47,8 +47,9 @@
 #   -v, --verbose       print every step (manifest, downloads, signature checks)
 #   --require-signature fail unless a signature (minisign/cosign) verifies.
 #                       With cosign installed, or a minisign key set, that is
-#                       already so. The macOS app must always carry Cua's
-#                       Apple signature, with or without this option.
+#                       already so. The macOS app and command-line tools must
+#                       always carry Cua's Apple signature, with or without
+#                       this option.
 #   --dry-run           print what would happen, change nothing
 #   -y, --yes           accept the selection and every prompt (non-interactive)
 #   -h, --help          show this help
@@ -88,7 +89,8 @@ MINISIGN_PUBKEY="${CUA_INSTALL_MINISIGN_PUBKEY:-}"
 # main (rebuild_tag) is accepted only with a signed claim for its tag
 # (verify_rebuild_claim).
 COSIGN_ISSUER="https://token.actions.githubusercontent.com"
-# The Apple team that signs every Cua app (Cua AI, Inc.). Not configurable.
+# The Apple team that signs the Cua app and the macOS command-line tools (Cua
+# AI, Inc.). Not configurable.
 APPLE_TEAM="YCK386LBJ7"
 # The macOS Cua Spaces bundle identifier. Not configurable.
 APPLE_BUNDLE_ID="com.trycua.spaces.macos"
@@ -1388,6 +1390,43 @@ install_file() {
     file_staging=""
 }
 
+# verify_developer_id PATH IDENTIFIER [CODESIGN_OPTION...]: dies unless PATH is
+# intact and signed as IDENTIFIER by Cua's Apple team with a Developer ID
+# certificate. The options go to the integrity check (--deep for an app).
+verify_developer_id() {
+    signed_path="$1"
+    signed_id="$2"
+    shift 2
+    has codesign || die "codesign not found; cannot check the Apple code signature of ${signed_path##*/}"
+    if ! out="$(codesign --verify "$@" --strict --verbose=2 "$signed_path" 2>&1)"; then
+        printf '%s\n' "$out" >&2
+        die "the Apple code signature of ${signed_path##*/} is missing or not valid; refusing to install it"
+    fi
+    out="$(codesign -dv --verbose=4 "$signed_path" 2>&1)" ||
+        die "could not read the Apple code signature of ${signed_path##*/}; refusing to install it"
+    if ! printf '%s\n' "$out" | grep -Fqx "TeamIdentifier=$APPLE_TEAM"; then
+        printf '%s\n' "$out" | grep -E '^(Authority|TeamIdentifier|Signature)=' >&2 || true
+        die "the code signature of ${signed_path##*/} is not from Cua AI, Inc. (Apple team $APPLE_TEAM); refusing to install it"
+    fi
+    # TeamIdentifier is text inside the signature. The requirement ties it to a
+    # Developer ID certificate that Apple issued to the team.
+    codesign --verify -R "=anchor apple generic and identifier \"$signed_id\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$APPLE_TEAM\"" "$signed_path" >/dev/null 2>&1 ||
+        die "the code signature of ${signed_path##*/} was not made with the Apple Developer ID of Cua AI, Inc. for $signed_id; refusing to install it"
+}
+
+# verify_macos_cli DIR: dies unless every macOS program of the unpacked CLI
+# archive that install_cli copies is signed by Cua's Apple team. A program on
+# its own carries no stapled ticket and is not an app to spctl, so Gatekeeper is
+# not asked. The archive's other files are Linux programs for the guests.
+verify_macos_cli() {
+    for signed in cua:cua cua-vz:ai.cua.vz cua-netgw:ai.cua.netgw; do
+        mac_program="$(find "$1" -type f -name "${signed%%:*}" | head -n 1)"
+        [ -n "$mac_program" ] || continue
+        verify_developer_id "$mac_program" "${signed#*:}"
+    done
+    info "verified the Apple code signature of the command-line tools (Cua AI, Inc., team $APPLE_TEAM)"
+}
+
 install_cli() {
     bindir="$(cli_bin_dir)"
     target="$bindir/cua-spaces"
@@ -1426,6 +1465,11 @@ install_cli() {
             tar -xzf "$artifact" -C "$tmp/cli" || die "could not unpack ${artifact##*/}"
             src="$(find "$tmp/cli" -type f -name cua | head -n 1)"
             [ -n "$src" ] || die "no cua binary inside ${artifact##*/}"
+            # Before anything from the archive runs or replaces a file.
+            if [ "$os" = darwin ]; then
+                verify_macos_cli "$tmp/cli"
+                [ "$cli_sig" = 1 ] || cli_sig=apple
+            fi
             mkdir -p "$bindir" || die "cannot create $bindir (try --prefix or run as root)"
             # A daemon already running keeps serving the old binary after the swap
             # (its exe shows "(deleted)"); note its version now, from the old CLI.
@@ -1486,23 +1530,8 @@ install_cli() {
 # verify_macos_app APP: dies unless APP is intact, signed by Cua's Apple team
 # with a Developer ID certificate, and accepted by Gatekeeper.
 verify_macos_app() {
-    if ! has codesign || ! has spctl; then
-        die "codesign or spctl not found; cannot check the app's signature"
-    fi
-    if ! out="$(codesign --verify --deep --strict --verbose=2 "$1" 2>&1)"; then
-        printf '%s\n' "$out" >&2
-        die "the Apple code signature of ${1##*/} is missing or not valid; refusing to install it"
-    fi
-    out="$(codesign -dv --verbose=4 "$1" 2>&1)" ||
-        die "could not read the Apple code signature of ${1##*/}; refusing to install it"
-    if ! printf '%s\n' "$out" | grep -Fqx "TeamIdentifier=$APPLE_TEAM"; then
-        printf '%s\n' "$out" | grep -E '^(Authority|TeamIdentifier|Signature)=' >&2 || true
-        die "the code signature of ${1##*/} is not from Cua AI, Inc. (Apple team $APPLE_TEAM); refusing to install it"
-    fi
-    # TeamIdentifier is text inside the signature. The requirement ties it to a
-    # Developer ID certificate that Apple issued to the team.
-    codesign --verify -R "=anchor apple generic and identifier \"$APPLE_BUNDLE_ID\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$APPLE_TEAM\"" "$1" >/dev/null 2>&1 ||
-        die "the code signature of ${1##*/} was not made with the Apple Developer ID of Cua AI, Inc. for $APPLE_BUNDLE_ID; refusing to install it"
+    has spctl || die "spctl not found; cannot check the app's signature"
+    verify_developer_id "$1" "$APPLE_BUNDLE_ID" --deep
     # Exit 3 is a denial, which can be transient while macOS looks up the
     # notarization. With Gatekeeper turned off, spctl accepts.
     try=1
@@ -1864,6 +1893,12 @@ app_where() {
 # always was; a signature counts only when one verified.
 checked_note() {
     [ -n "$did_cli$did_app" ] || return 0
+    # On a Mac the app's Apple signature was checked too. The CLI archive's Linux
+    # programs for the guests have only the sha256, so this does not say more.
+    if [ -n "$did_cli" ] && [ "$cli_sig" = apple ]; then
+        printf ' (checksums and Apple signatures verified)'
+        return 0
+    fi
     signed=""
     unsigned=""
     if [ -n "$did_cli" ]; then

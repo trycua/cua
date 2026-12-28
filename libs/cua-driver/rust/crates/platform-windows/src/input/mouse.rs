@@ -792,24 +792,159 @@ fn press_at(at: (i32, i32), press: Press<'_>) -> Result<()> {
     held.release()
 }
 
+fn probe_click_point(
+    front: &Fronted,
+    (x, y): (i32, i32),
+) -> crate::foreground_hit::ClickHitDecision {
+    use crate::foreground_hit::{
+        decide_click_hit, is_desktop_worker_class, ClickTarget, MenuOwner, PointHit,
+        WIN32_MENU_CLASS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, IsWindowVisible};
+
+    let target_hwnd = front.hwnd.0 as u64;
+    let target_live_pid = crate::win32::window_owner_pid(target_hwnd);
+    let target_root_hwnd = root_of(front.hwnd);
+    let target_root = target_root_hwnd.0 as u64;
+    let target_root_pid = if target_root == target_hwnd {
+        target_live_pid
+    } else {
+        crate::win32::window_owner_pid(target_root)
+    };
+    let top = unsafe { WindowFromPoint(POINT { x, y }) };
+    let hit_root_hwnd = if top.0.is_null() {
+        HWND::default()
+    } else {
+        root_of(top)
+    };
+    let hit_root = hit_root_hwnd.0 as u64;
+    let (hit_pid, hit_visible) = if hit_root == 0 {
+        (None, false)
+    } else if hit_root == target_root {
+        (
+            target_root_pid,
+            target_root_pid.is_some() && unsafe { IsWindowVisible(hit_root_hwnd) }.as_bool(),
+        )
+    } else {
+        let pid = crate::win32::window_owner_pid(hit_root);
+        let visible = pid.is_some() && unsafe { IsWindowVisible(hit_root_hwnd) }.as_bool();
+        (pid, visible)
+    };
+
+    let same_pid_other =
+        hit_root != 0 && hit_root != target_root && hit_visible && hit_pid == target_root_pid;
+    let is_shell_window =
+        same_pid_other && target_root != 0 && unsafe { GetShellWindow() } == target_root_hwnd;
+    let class_name = if same_pid_other {
+        crate::input::delivery::read_class_name(hit_root)
+    } else {
+        String::new()
+    };
+    let has_shell_defview = is_shell_window
+        && is_desktop_worker_class(&class_name)
+        && crate::win32::has_shell_defview_child(hit_root);
+    let active_menu_owner = if same_pid_other && class_name == WIN32_MENU_CLASS {
+        crate::win32::active_menu_owner_root(hit_root).and_then(|owner_root| {
+            let owner_pid = crate::win32::window_owner_pid(owner_root)?;
+            let is_desktop_worker_host =
+                is_shell_window && crate::win32::is_desktop_worker_host(owner_root);
+            Some(MenuOwner {
+                root: owner_root,
+                pid: owner_pid,
+                is_desktop_worker_host,
+            })
+        })
+    } else {
+        None
+    };
+
+    decide_click_hit(
+        ClickTarget {
+            root: target_root,
+            pid: front.target.pid,
+            is_shell_window,
+        },
+        target_live_pid,
+        target_root_pid,
+        PointHit {
+            root: hit_root,
+            pid: hit_pid,
+            visible: hit_visible,
+            class_name: &class_name,
+            has_shell_defview,
+            active_menu_owner,
+        },
+        |hwnd| {
+            let owner = crate::win32::window_owner(hwnd)?;
+            let pid = crate::win32::window_owner_pid(owner)?;
+            Some((owner, pid))
+        },
+    )
+}
+
+fn click_hit_result(
+    front: &Fronted,
+    at: (i32, i32),
+    decision: crate::foreground_hit::ClickHitDecision,
+) -> Result<()> {
+    match decision {
+        crate::foreground_hit::ClickHitDecision::Allow => Ok(()),
+        crate::foreground_hit::ClickHitDecision::TargetUnavailable => {
+            Err(foreground_refused(front.hwnd, "the window closed").into())
+        }
+        crate::foreground_hit::ClickHitDecision::Occluded { cover } => {
+            let label = (cover != 0).then(|| window_label(HWND(cover as *mut _)));
+            Err(crate::foreground_hit::occluded_click_refusal(
+                front.target.pid,
+                front.hwnd.0 as u64,
+                at,
+                cover,
+                label.as_deref(),
+            )
+            .into())
+        }
+    }
+}
+
+fn await_click_point_owned(front: &Fronted, at: (i32, i32)) -> Result<()> {
+    let deadline = Dispatch::current().limit(Instant::now() + DRAG_START_HIT_TEST_TIMEOUT);
+    let step = Duration::from_millis(15);
+    let decision = crate::foreground_hit::wait_for_click_hit(
+        || Dispatch::current().check(),
+        || probe_click_point(front, at),
+        |read| desktop().await_fact(deadline, step, step, read),
+    )?;
+    click_hit_result(front, at, decision)
+}
+
 /// A click in the window that is in front, through the system input queue,
 /// which Chromium and retained-mode frameworks such as WPF read (#1623).
 pub(crate) fn click(front: &Fronted, at: (i32, i32), press: Press<'_>) -> Result<()> {
     let refused = |detail: String| foreground_refused(front.hwnd, detail);
-    // What the click opens, as opposed to what was there before it.
-    let visible = crate::win32::visible_windows(front.target.pid);
-    let pointer = BorrowedPointer::take();
     let mut clip = RECT::default();
     let clip = unsafe { GetClipCursor(&mut clip) }.ok().map(|()| clip);
     if cursor_clip_excludes_point(clip, at.0, at.1) {
         return Err(refused(format!("the pointer is clipped away from {at:?}")).into());
     }
+    // SendInput mouse events go to whichever window is on top at `at`, not to
+    // GetForegroundWindow(). The shell desktop (Progman / WorkerW) holds focus
+    // while staying behind ordinary windows, and an ordinary window stays
+    // behind an always-on-top window. Verify point ownership before moving the
+    // cursor or sending any mouse input (#10704).
+    await_click_point_owned(front, at)?;
+    // What the click opens, as opposed to what was there before it.
+    let visible = crate::win32::visible_windows(front.target.pid);
+    let pointer = BorrowedPointer::take();
     // Windows can clamp a successful move if the clip changes. Check before
     // pressing any modifiers. A displaced pointer may now belong to the user,
     // so it stays when the check fails.
     let _ = unsafe { SetCursorPos(at.0, at.1) };
     if pointer_position() != Some(at) {
         return Err(refused(format!("Windows did not place the pointer at {at:?}")).into());
+    }
+    if let Err(err) = click_hit_result(front, at, probe_click_point(front, at)) {
+        pointer.give_back(at, Duration::ZERO);
+        return Err(err);
     }
     let sent = press_at(at, press);
     pointer.give_back(at, Duration::from_millis(120));

@@ -400,6 +400,64 @@ pub(crate) fn visible_windows(pid: u32) -> Vec<u64> {
     search.found
 }
 
+/// When `menu_hwnd`'s GUI thread is actively in menu mode, return the top-level
+/// root HWND of its `hwndMenuOwner`.
+pub(crate) fn active_menu_owner_root(menu_hwnd: u64) -> Option<u64> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT, GUI_SYSTEMMENUMODE};
+    let hwnd = HWND(menu_hwnd as *mut _);
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a writable struct of the declared size.
+    unsafe {
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        if thread == 0 || GetGUIThreadInfo(thread, &mut info).is_err() {
+            return None;
+        }
+        let menu_flags = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE;
+        if (info.flags & menu_flags).0 == 0 || info.hwndMenuOwner.0.is_null() {
+            return None;
+        }
+        let root = GetAncestor(info.hwndMenuOwner, GA_ROOT);
+        let resolved = if root.0.is_null() {
+            info.hwndMenuOwner
+        } else {
+            root
+        };
+        (!resolved.0.is_null()).then_some(resolved.0 as usize as u64)
+    }
+}
+
+/// Whether `hwnd` has a direct `SHELLDLL_DefView` child (Explorer's desktop
+/// icon view container).
+pub(crate) fn has_shell_defview_child(hwnd: u64) -> bool {
+    let parent = HWND(hwnd as *mut _);
+    if parent.0.is_null() {
+        return false;
+    }
+    // SAFETY: `parent` is non-null and the class name is a null-terminated UTF-16 literal.
+    unsafe {
+        FindWindowExW(
+            Some(parent),
+            None,
+            windows::core::w!("SHELLDLL_DefView"),
+            PCWSTR::null(),
+        )
+    }
+    .is_ok_and(|child| !child.0.is_null())
+}
+
+/// Whether `hwnd` is a `WorkerW` window directly hosting `SHELLDLL_DefView`.
+pub(crate) fn is_desktop_worker_host(hwnd: u64) -> bool {
+    hwnd != 0
+        && crate::foreground_hit::is_desktop_worker_class(&window_class_name(HWND(hwnd as *mut _)))
+        && has_shell_defview_child(hwnd)
+}
+
 /// Whether the thread of `hwnd` is showing a menu.
 fn shows_menu(hwnd: HWND) -> bool {
     let mut info = GUITHREADINFO {

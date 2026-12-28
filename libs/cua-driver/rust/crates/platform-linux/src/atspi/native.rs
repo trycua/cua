@@ -1176,9 +1176,11 @@ fn is_web_process_bus(name: &str) -> bool {
 /// `AtSpiAdaptor::handleMessage`). Qt6's bridge handles `GetAll`, which is why
 /// only Qt5 crashed. Forcing `No` makes zbus issue per-property `Get` calls
 /// (two arguments) instead, which Qt5 handles correctly — so the Qt5 window can
-/// be walked and written without killing the app. The walk explicitly
-/// decides when `GetAll` is safe. The sub-interface proxies from `proxies()`
-/// already use `CacheProperties::No`.
+/// be walked and written without killing the app. `read_node` and the
+/// sub-interface proxies read only the properties they need via `Get`.
+/// `Properties.GetAll` can also evaluate `Locale` on a defunct LibreOffice
+/// accessible and terminate the application, even after a successful `GetState`.
+///
 /// Build the proxy on the shared bus connection, never the peer socket.
 async fn accessible_via_bus<'a>(
     conn: &'a AccessibilityConnection,
@@ -1255,57 +1257,6 @@ async fn raw_child_count(conn: &atspi::zbus::Connection, oref: &RawObjectRef) ->
         .get_property::<i32>("ChildCount")
         .await
         .map_err(|e| anyhow!("Accessible.ChildCount failed: {e}"))
-}
-
-/// Whether an application built on `toolkit` may be asked for all of an
-/// accessible's properties at once.
-///
-/// Only toolkits known to answer it correctly and at the price of a single
-/// property are listed. Qt5 must never be: `Properties.GetAll` crashes it (see
-/// [`accessible_via_bus`]), and Qt6 reports the same name. Chromium answers it
-/// more slowly than it does the properties one by one.
-fn batches_properties(toolkit: &str) -> bool {
-    // GTK3 says "gtk", GTK4 "GTK". GTK2's bridge says "GAIL".
-    toolkit.eq_ignore_ascii_case("gtk")
-}
-
-/// The properties of one accessible a walk needs, as far as they are known.
-#[derive(Default)]
-struct NodeProperties {
-    name: Option<String>,
-    child_count: Option<Result<i32>>,
-    description: Option<String>,
-}
-
-/// Name, ChildCount and Description in one round trip. Only for a peer that
-/// [`batches_properties`], or WebKitGTK's web process.
-async fn node_properties(acc: &AccessibleProxy<'_>) -> Result<NodeProperties> {
-    let proxy = acc.inner();
-    let reply = proxy
-        .connection()
-        .call_method(
-            Some(proxy.destination()),
-            proxy.path(),
-            Some("org.freedesktop.DBus.Properties"),
-            "GetAll",
-            &("org.a11y.atspi.Accessible",),
-        )
-        .await?;
-    let body = reply.body();
-    let mut all: HashMap<&str, zbus::zvariant::Value<'_>> = body.deserialize()?;
-    let mut text = |key| {
-        all.remove(key)
-            .and_then(|value| String::try_from(value).ok())
-    };
-    let (name, description) = (text("Name"), text("Description"));
-    let child_count = all
-        .remove("ChildCount")
-        .and_then(|value| i32::try_from(value).ok());
-    Ok(NodeProperties {
-        name,
-        child_count: Some(child_count.ok_or_else(|| anyhow!("no ChildCount"))),
-        description,
-    })
 }
 
 /// [`identity_ref`] when it needs no round-trip; `None` when the owner of a
@@ -3811,30 +3762,12 @@ fn web_view_of(bus: &str, parent: Option<(u64, Option<&str>)>, key: u64) -> Opti
     }
 }
 
-/// How to read one node in the fewest calls its provider answers correctly.
 #[derive(Clone, Copy)]
 struct ReadPlan {
-    /// See [`node_properties`].
-    batch_properties: bool,
     /// WebKitGTK's web process answers for this node.
     web_process: bool,
     child_cap: usize,
 }
-
-impl ReadPlan {
-    /// `batched_bus` is the bus of an application that [`batches_properties`].
-    /// What another process plugged into it may come from any toolkit.
-    fn new(bus: &str, web_process: bool, batched_bus: Option<&str>, child_cap: usize) -> Self {
-        Self {
-            batch_properties: web_process || batched_bus == Some(bus),
-            web_process,
-            child_cap,
-        }
-    }
-}
-
-/// How long a walk waits to learn the toolkit it is about to read.
-const TOOLKIT_WAIT: Duration = Duration::from_millis(250);
 
 /// What the application answered about one node.
 struct NodeFacts<'a> {
@@ -3888,27 +3821,16 @@ async fn read_node<'a>(
         }
         None => return NodeRead::TimedOut,
     };
-    let state = || async { call(acc.get_state()).await.and_then(Result::ok) };
-    let individual_properties = || async {
-        let (name, child_count) =
-            tokio::join!(call(acc.name()), call(raw_child_count(zconn, &oref)));
-        NodeProperties {
-            name: name.and_then(Result::ok),
-            child_count,
-            description: None,
-        }
+    // Pipeline individual property reads with GetState on every toolkit.
+    // Never issue Properties.GetAll (see accessible_via_bus).
+    let state_and_properties = async {
+        tokio::join!(
+            call(acc.get_state()),
+            call(acc.name()),
+            call(raw_child_count(zconn, &oref)),
+        )
     };
-    // GetAll also asks for Locale. On a defunct accessible that can throw
-    // through the GTK bridge and terminate the application. Only overlap
-    // individual property reads with GetState.
-    let prefetch = async {
-        if plan.batch_properties {
-            None
-        } else {
-            Some(individual_properties().await)
-        }
-    };
-    let role = || async {
+    let role = async {
         let role = if plan.web_process {
             web_process_role_name(&acc).await
         } else {
@@ -3924,18 +3846,16 @@ async fn read_node<'a>(
     // a widget (foreground delivery); it carries no actionable element, so
     // skipping it changes nothing else. One extra round-trip per toplevel, not
     // per node.
-    let (ifaces, role, state, properties) = if depth == 0 {
-        let (ifaces, role) = tokio::join!(call(acc.get_interfaces()), role());
+    let (ifaces, role, (state, name, count)) = if depth == 0 {
+        let (ifaces, role) = tokio::join!(call(acc.get_interfaces()), role);
         if matches!(ifaces, Some(Ok(_))) && role.as_deref().is_some_and(is_tooltip_role) {
             return NodeRead::Tooltip;
         }
-        let (state, properties) = tokio::join!(state(), prefetch);
-        (ifaces, role, state, properties)
+        (ifaces, role, state_and_properties.await)
     } else {
-        tokio::join!(call(acc.get_interfaces()), role(), state(), prefetch)
+        tokio::join!(call(acc.get_interfaces()), role, state_and_properties)
     };
-    // Interfaces gate every other query; a node that cannot even answer that
-    // is unreachable.
+    // Unreachable and defunct nodes must not trigger any follow-up queries.
     let ifaces = match ifaces {
         Some(Ok(ifaces)) => ifaces,
         Some(Err(error)) => {
@@ -3944,27 +3864,12 @@ async fn read_node<'a>(
         }
         None => return NodeRead::TimedOut,
     };
+    let state = state.and_then(Result::ok);
     if state.is_some_and(|s| s.contains(State::Defunct)) {
         return NodeRead::Unreadable;
     }
-    let properties = match properties {
-        Some(properties) => properties,
-        None if state.is_none() => individual_properties().await,
-        None => match call(node_properties(&acc)).await {
-            Some(Ok(properties)) => properties,
-            Some(Err(error)) => {
-                dlog!("  GetAll failed: {error:#}");
-                individual_properties().await
-            }
-            None => NodeProperties::default(),
-        },
-    };
-    let NodeProperties {
-        name,
-        child_count: count,
-        description: known_description,
-    } = properties;
-    let (role, name) = (role.unwrap_or_default(), name.unwrap_or_default());
+    let role = role.unwrap_or_default();
+    let name = name.and_then(Result::ok).unwrap_or_default();
     let role_lower = role.to_ascii_lowercase();
     let has_editable = ifaces.contains(Interface::EditableText);
     let editable_state = state.as_ref().is_some_and(|s| s.contains(State::Editable));
@@ -4074,8 +3979,8 @@ async fn read_node<'a>(
         || has_editable
         || (ifaces.contains(Interface::Component) && is_control_role(&role_lower));
     let description = async {
-        if !is_control || known_description.is_some() {
-            return known_description.filter(|_| is_control);
+        if !is_control {
+            return None;
         }
         call(acc.description()).await?.ok()
     };
@@ -4162,10 +4067,24 @@ mod node_read_tests {
         let value = |value: zbus::zvariant::Value<'static>| (value,);
         match asked.as_str() {
             "GetInterfaces" => {
-                let interfaces = ["Accessible", "Component", "Action"]
-                    .map(|interface| format!("org.a11y.atspi.{interface}"));
-                conn.reply(&header, &interfaces.to_vec()).await
+                let interfaces: &[&str] = if is("document") {
+                    &["Accessible", "Document", "Text", "EditableText"]
+                } else if is("value") {
+                    &["Accessible", "Value", "Action"]
+                } else if is("label") {
+                    &["Accessible"]
+                } else {
+                    &["Accessible", "Component", "Action"]
+                };
+                let interfaces: Vec<_> = interfaces
+                    .iter()
+                    .map(|interface| format!("org.a11y.atspi.{interface}"))
+                    .collect();
+                conn.reply(&header, &interfaces).await
             }
+            "GetRoleName" if is("document") => conn.reply(&header, &"document web").await,
+            "GetRoleName" if is("label") => conn.reply(&header, &"label").await,
+            "GetRoleName" if is("tooltip") => conn.reply(&header, &"tool tip").await,
             // WebKit's bridge names only its text nodes.
             "GetRoleName" if is("web") => {
                 conn.reply(&header, &if is("static") { "text" } else { "" })
@@ -4194,19 +4113,6 @@ mod node_read_tests {
                 conn.reply(&header, &vec![bits as u32, (bits >> 32) as u32])
                     .await
             }
-            "GetAll" if is("refuses") => {
-                conn.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no")
-                    .await
-            }
-            "GetAll" => {
-                let all: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::from([
-                    ("Name", "Save".into()),
-                    ("Description", " Writes the file ".into()),
-                    ("ChildCount", 1i32.into()),
-                    ("Locale", "C".into()),
-                ]);
-                conn.reply(&header, &all).await
-            }
             "Get:Name" => conn.reply(&header, &value("Save".into())).await,
             "Get:Description" => {
                 conn.reply(&header, &value(" Writes the file ".into()))
@@ -4228,7 +4134,9 @@ mod node_read_tests {
         }
     }
 
-    fn app() -> Option<App> {
+    /// Withhold the first replies until the whole expected round has arrived.
+    /// A sequential read would time out before issuing the remaining calls.
+    fn app(first_round: usize) -> Option<App> {
         let (bus, address) = private_bus()?;
         let log = Arc::new(Mutex::new(Vec::new()));
         let (conn, name) = runtime().block_on(async {
@@ -4240,13 +4148,21 @@ mod node_read_tests {
                 .await
                 .unwrap();
             let name = service.unique_name().unwrap().to_string();
-            let mut calls = zbus::MessageStream::from(&service);
+            let mut calls = zbus::MessageStream::from(&service).filter_map(|message| {
+                std::future::ready(
+                    message
+                        .ok()
+                        .filter(|call| call.message_type() == zbus::message::Type::MethodCall),
+                )
+            });
             let log = log.clone();
             tokio::spawn(async move {
-                while let Some(Ok(call)) = calls.next().await {
-                    if call.message_type() == zbus::message::Type::MethodCall {
-                        answer(&service, &call, &log).await.unwrap();
-                    }
+                let first = calls.by_ref().take(first_round).collect::<Vec<_>>().await;
+                for call in first {
+                    answer(&service, &call, &log).await.unwrap();
+                }
+                while let Some(call) = calls.next().await {
+                    answer(&service, &call, &log).await.unwrap();
                 }
             });
             let conn = AccessibilityConnection::from_address(address.parse().unwrap())
@@ -4262,161 +4178,134 @@ mod node_read_tests {
         })
     }
 
-    const ONE_BY_ONE: ReadPlan = ReadPlan {
-        batch_properties: false,
+    const NATIVE: ReadPlan = ReadPlan {
         web_process: false,
         child_cap: CHILD_ENUMERATION_CAP,
     };
-    const GTK: ReadPlan = ReadPlan {
-        batch_properties: true,
-        ..ONE_BY_ONE
-    };
     const WEBKIT: ReadPlan = ReadPlan {
-        batch_properties: true,
         web_process: true,
-        ..ONE_BY_ONE
+        ..NATIVE
     };
 
     impl App {
-        /// One node's facts, and the calls they took, sorted.
-        fn read(&self, bus: &str, path: &str, plan: ReadPlan) -> (NodeFacts<'_>, Vec<String>) {
-            self.log.lock().unwrap().clear();
+        fn read_at(&self, path: &str, depth: usize, plan: ReadPlan) -> (NodeRead<'_>, Vec<String>) {
             let oref = RawObjectRef {
-                name: bus.into(),
+                name: if plan.web_process {
+                    WEB_PROCESS.into()
+                } else {
+                    self.name.clone()
+                },
                 path: path.into(),
             };
-            let read = runtime().block_on(read_node(&self.conn, oref, None, 1, plan));
+            let read = runtime().block_on(read_node(&self.conn, oref, None, depth, plan));
+            let mut calls = std::mem::take(&mut *self.log.lock().unwrap());
+            assert!(
+                !calls.iter().any(|call| call == "GetAll"),
+                "{path}: {calls:?}"
+            );
+            calls.sort();
+            (read, calls)
+        }
+
+        fn read(&self, path: &str, plan: ReadPlan) -> (NodeFacts<'_>, Vec<String>) {
+            let (read, calls) = self.read_at(path, 1, plan);
             let NodeRead::Facts(facts) = read else {
                 panic!("{path} was not read");
             };
-            let mut calls = std::mem::take(&mut *self.log.lock().unwrap());
-            calls.sort();
             (*facts, calls)
         }
     }
 
-    /// What a snapshot shows of a node, and so what no plan may change.
-    fn shown(facts: &NodeFacts<'_>) -> impl PartialEq + std::fmt::Debug {
-        let children = facts.children.as_ref().unwrap().as_ref().unwrap();
-        (
-            facts.role.clone(),
-            facts.name.clone(),
-            facts.description.clone(),
-            facts.child_count,
-            children.iter().map(|c| c.path.clone()).collect::<Vec<_>>(),
-            facts.state,
-        )
-    }
-
     #[test]
-    fn only_a_known_gtk_bridge_is_asked_for_all_properties_at_once() {
-        for toolkit in ["gtk", "GTK"] {
-            assert!(batches_properties(toolkit), "{toolkit}");
-        }
-        // `GetAll` crashes Qt5, which reports the same name as Qt6.
-        for toolkit in ["Qt", "GAIL", "Chromium", "Gecko", "AccessKit", "VCL", ""] {
-            assert!(!batches_properties(toolkit), "{toolkit}");
-        }
-        let batches = |bus, web, app| ReadPlan::new(bus, web, app, 1).batch_properties;
-        assert!(batches(":1.4", false, Some(":1.4")));
-        assert!(!batches(":1.5", false, Some(":1.4")));
-        assert!(!batches(":1.4", false, None));
-        assert!(batches(WEB_PROCESS, true, None));
-    }
-
-    #[test]
-    fn a_batched_read_finds_the_same_facts_in_fewer_calls() {
-        let Some(app) = app() else { return };
-        let (slow, asked) = app.read(&app.name, "/button", ONE_BY_ONE);
-        assert_eq!(
-            asked,
-            [
-                "Get:ChildCount",
-                "Get:Description",
-                "Get:NActions",
-                "Get:Name",
-                "GetChildren",
-                "GetInterfaces",
-                "GetName:0",
-                "GetName:1",
-                "GetRoleName",
-                "GetState",
-            ]
-        );
-        assert_eq!(
-            (slow.name.as_str(), slow.description.as_str()),
-            ("Save", "Writes the file")
-        );
-        assert_eq!(
-            slow.actions,
-            ["click", ""],
-            "a blank action keeps its index"
-        );
-
-        let (fast, asked) = app.read(&app.name, "/button", GTK);
-        assert_eq!(
-            asked,
-            [
-                "Get:NActions",
-                "GetAll",
-                "GetChildren",
-                "GetInterfaces",
-                "GetName:0",
-                "GetName:1",
-                "GetRoleName",
-                "GetState",
-            ]
-        );
-        assert_eq!(shown(&fast), shown(&slow));
-        assert_eq!(fast.actions, slow.actions);
-    }
-
-    #[test]
-    fn defunct_nodes_are_skipped_before_get_all_or_child_queries() {
-        let Some(app) = app() else { return };
-        for depth in [0, 1] {
-            let oref = RawObjectRef {
-                name: app.name.clone(),
-                path: "/defunct".into(),
-            };
-            let read = runtime().block_on(read_node(&app.conn, oref, None, depth, GTK));
-            let mut calls = std::mem::take(&mut *app.log.lock().unwrap());
-            calls.sort();
-            assert_eq!(calls, ["GetInterfaces", "GetRoleName", "GetState"]);
-            assert!(matches!(read, NodeRead::Unreadable));
+    fn controls_use_individual_properties_even_when_state_is_unavailable() {
+        let Some(app) = app(5) else { return };
+        for path in ["/button", "/stateless"] {
+            let (facts, asked) = app.read(path, NATIVE);
+            assert_eq!(facts.state.is_none(), path == "/stateless");
+            assert_eq!(facts.name, "Save");
+            assert_eq!(facts.description, "Writes the file");
+            assert_eq!(facts.child_count, 1);
+            assert_eq!(facts.children.unwrap().unwrap()[0].path, "/child");
+            assert_eq!(
+                facts.actions,
+                ["click", ""],
+                "a blank action keeps its index"
+            );
+            assert_eq!(
+                asked,
+                [
+                    "Get:ChildCount",
+                    "Get:Description",
+                    "Get:NActions",
+                    "Get:Name",
+                    "GetChildren",
+                    "GetInterfaces",
+                    "GetName:0",
+                    "GetName:1",
+                    "GetRoleName",
+                    "GetState",
+                ]
+            );
         }
     }
 
     #[test]
-    fn a_missing_state_allows_individual_properties_only() {
-        let Some(app) = app() else { return };
-        let (expected, _) = app.read(&app.name, "/stateless", ONE_BY_ONE);
-        let (facts, asked) = app.read(&app.name, "/stateless", GTK);
-        assert_eq!(shown(&facts), shown(&expected));
-        assert!(!asked.iter().any(|call| call == "GetAll"), "{asked:?}");
+    fn passive_nodes_skip_description() {
+        let Some(app) = app(5) else { return };
+        let (facts, asked) = app.read("/label", NATIVE);
+        assert!(facts.description.is_empty());
+        assert!(!asked.iter().any(|call| call == "Get:Description"));
     }
 
     #[test]
-    fn a_bridge_that_refuses_the_batch_is_read_one_property_at_a_time() {
-        let Some(app) = app() else { return };
-        let (expected, _) = app.read(&app.name, "/button", ONE_BY_ONE);
-        let (facts, asked) = app.read(&app.name, "/refuses", GTK);
-        assert_eq!(shown(&facts), shown(&expected));
-        for property in ["Get:Name", "Get:ChildCount", "Get:Description"] {
-            assert!(asked.iter().any(|call| call == property), "{asked:?}");
+    fn top_level_tooltips_are_skipped_before_reading_the_name() {
+        let Some(app) = app(2) else { return };
+        let (read, asked) = app.read_at("/tooltip", 0, NATIVE);
+        assert!(matches!(read, NodeRead::Tooltip));
+        assert_eq!(asked, ["GetInterfaces", "GetRoleName"]);
+    }
+
+    #[test]
+    fn defunct_nodes_stop_after_the_initial_queries() {
+        let Some(app) = app(2) else { return };
+        for (path, plan, role_call) in [
+            ("/defunct/value", NATIVE, "GetRoleName"),
+            ("/defunct/document", NATIVE, "GetRoleName"),
+            ("/web/defunct", WEBKIT, "GetRole"),
+        ] {
+            for depth in [0, 1] {
+                let (read, asked) = app.read_at(path, depth, plan);
+                assert!(matches!(read, NodeRead::Unreadable));
+                assert_eq!(
+                    asked,
+                    [
+                        "Get:ChildCount",
+                        "Get:Name",
+                        "GetInterfaces",
+                        role_call,
+                        "GetState"
+                    ],
+                    "{path} at depth {depth}"
+                );
+            }
         }
     }
 
     #[test]
     fn a_web_process_node_is_named_by_its_role() {
-        let Some(app) = app() else { return };
-        let (facts, asked) = app.read(WEB_PROCESS, "/web/button", WEBKIT);
+        let Some(app) = app(5) else { return };
+        let (facts, asked) = app.read("/web/button", WEBKIT);
         assert_eq!(facts.role, "button");
+        assert!(facts.state.is_some());
+        assert_eq!(facts.name, "Save");
+        assert_eq!(facts.description, "Writes the file");
         assert_eq!(facts.actions, ["click"]);
         assert_eq!(
             asked,
             [
-                "GetAll",
+                "Get:ChildCount",
+                "Get:Description",
+                "Get:Name",
                 "GetChildren",
                 "GetInterfaces",
                 "GetName:0",
@@ -4425,7 +4314,7 @@ mod node_read_tests {
             ]
         );
         // The one role whose own name is not the one `GetRole` maps to.
-        let (facts, asked) = app.read(WEB_PROCESS, "/web/static", WEBKIT);
+        let (facts, asked) = app.read("/web/static", WEBKIT);
         assert_eq!(facts.role, "text");
         assert!(asked.contains(&"GetRoleName".to_owned()));
     }
@@ -4656,36 +4545,25 @@ async fn collect_visited_bounded_opts<'a>(
     let settled = once_per(pid, root);
     // A walk that gave up waiting on the wake skips the settle: it would
     // poll a tree that is not on yet.
-    let settle = async {
-        if within_half_budget(woken.wait_for(|done| *done))
-            .await
-            .is_some()
+    let web_content_pending = if within_half_budget(woken.wait_for(|done| *done))
+        .await
+        .is_some()
+    {
+        match within_half_budget(settled.done.get_or_try_init(|| {
+            let started = *settled.started.get_or_init(tokio::time::Instant::now);
+            settle_woken_chromium_tree(conn, &app, root, started)
+        }))
+        .await
         {
-            match within_half_budget(settled.done.get_or_try_init(|| {
-                let started = *settled.started.get_or_init(tokio::time::Instant::now);
-                settle_woken_chromium_tree(conn, &app, root, started)
-            }))
-            .await
-            {
-                Some(Ok(_)) => false,
-                Some(Err(SettlePending::Chromium)) => true,
-                Some(Err(SettlePending::ToolkitUnknown)) | None => {
-                    crate::chromium::is_chromium_process(pid, None)
-                }
+            Some(Ok(_)) => false,
+            Some(Err(SettlePending::Chromium)) => true,
+            Some(Err(SettlePending::ToolkitUnknown)) | None => {
+                crate::chromium::is_chromium_process(pid, None)
             }
-        } else {
-            crate::chromium::is_chromium_process(pid, None)
         }
+    } else {
+        crate::chromium::is_chromium_process(pid, None)
     };
-    // An application too busy to name its toolkit is read one property at a
-    // time, which is right for every toolkit.
-    let (web_content_pending, toolkit) =
-        tokio::join!(settle, tokio::time::timeout(TOOLKIT_WAIT, toolkit_of(&app)));
-    let batched_bus = toolkit
-        .ok()
-        .flatten()
-        .filter(|toolkit| batches_properties(toolkit))
-        .map(|_| app_ref.name.as_str());
 
     // Walk the caller's window FIRST when it was resolved: under a short
     // budget an application-wide pre-order (main window, then dialogs) could
@@ -4755,13 +4633,9 @@ async fn collect_visited_bounded_opts<'a>(
     let child_cap = max_elements
         .map(|cap| cap.max(CHILD_ENUMERATION_CAP))
         .unwrap_or(CHILD_ENUMERATION_CAP);
-    let plan = |node: &Unvisited| {
-        ReadPlan::new(
-            &node.oref.name,
-            node.web_view.is_some(),
-            batched_bus,
-            child_cap,
-        )
+    let plan = |node: &Unvisited| ReadPlan {
+        web_process: node.web_view.is_some(),
+        child_cap,
     };
 
     // The nodes at the top of the stack are the ones the walk visits next, so

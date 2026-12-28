@@ -174,16 +174,16 @@ impl Os for Native {
         self.state.captures.as_deref()
     }
     fn action_size(&self, window: Option<WindowTarget>) -> Result<(u32, u32), Refusal> {
-        let png = if let Some(target) = window {
+        let image = if let Some(target) = window {
             let hwnd = target.window.0;
             if crate::win32::window_owner_pid(hwnd) != Some(target.pid.0) {
                 return Err(Refusal::failed("The captured window changed owners."));
             }
-            crate::capture::screenshot_window_bytes(hwnd)?
+            crate::capture::screenshot_window_image_with_source(hwnd)?.0
         } else {
-            crate::capture::screenshot_display_bytes()?
+            crate::capture::screenshot_display_image()?
         };
-        Ok(crate::capture::png_dimensions_pub(&png)?)
+        Ok(image.dimensions()?)
     }
     fn capture_display(&self, _cap: u32) -> Result<RawDesktop, Refusal> {
         Ok(screen::capture_display()?)

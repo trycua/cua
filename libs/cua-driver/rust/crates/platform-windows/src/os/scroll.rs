@@ -213,7 +213,7 @@ impl Native {
         let at = at.ok_or_else(|| Refusal::background("the point is outside the screen"))?;
         target.refuse_if_window_unanswered().await?;
         let still = target.hold_inactive().await?;
-        let receiver = mouse::wheel_receiver(hwnd, target.pid, at.0, at.1);
+        let receiver = mouse::pointer_receiver(hwnd, target.pid, at.0, at.1);
         Ok(Wheel {
             receiver: receiver.map_err(delivery::undelivered)?,
             at,

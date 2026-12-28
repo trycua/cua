@@ -3529,6 +3529,8 @@ pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> R
     if down {
         cua_driver_core::desktop_state::Dispatch::current().admit()?;
     }
+    // As in send_click_with_modifiers, even the release payload must go
+    // to the client that selected ButtonPress on this exact window.
     conn.send_event(false, receiver.window, EventMask::BUTTON_PRESS, event)?
         .check()?;
     Ok(())

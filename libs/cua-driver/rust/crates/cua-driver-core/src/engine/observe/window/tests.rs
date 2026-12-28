@@ -285,6 +285,14 @@ impl<const OS: char> Os for Fake<OS> {
         )
     }
     fn pointer_up(&self, b: &Button) -> Sent {
+        if self
+            .0
+            .acts
+            .refuse_release_once
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(Refusal::failed("receiver not ready"));
+        }
         self.0.acts.send(
             format!("up {}", b.name),
             crate::action_record::ActualDelivery::Background,

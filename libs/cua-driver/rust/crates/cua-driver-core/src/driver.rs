@@ -379,7 +379,10 @@ impl<O: Os> Session<O> {
         use crate::os::{Refusal, RefusalCode};
         let invalid = |message| Refusal::new(RefusalCode::InvalidArguments, message);
         if input.desktop || input.call.delivery.is_foreground() {
-            return Err(Refusal::new(RefusalCode::ForegroundUnavailable,"A pointer hold requires a background window. Foreground input is restored after each call."));
+            return Err(Refusal::new(
+                RefusalCode::ForegroundUnavailable,
+                "A pointer hold requires a background window. Foreground input is restored after each call.",
+            ));
         }
         let key = match input.action.button.as_str() {
             "right" => 1,
@@ -943,10 +946,19 @@ mod tests {
         for name in ["left", "middle", "right"] {
             assert!(button(&session, 2, name, "down").await)
         }
-        let call = session.admit().unwrap();
+        let (entered, ready) = tokio::sync::oneshot::channel();
+        let pending = session.clone();
+        let call = tokio::spawn(async move {
+            let _guard = pending.admit().unwrap();
+            entered.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        ready.await.unwrap();
         session.end();
         assert_eq!(steps(&desk), ["down left", "down middle", "down right"]);
-        drop(call);
+        assert!(!session.life.finished());
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
         assert!(session.life.finished());
         session.end();
         drop(session);

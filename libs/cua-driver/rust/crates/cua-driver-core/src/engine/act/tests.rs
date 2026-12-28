@@ -35,6 +35,7 @@ pub(crate) struct Acts {
     pub(crate) semantic_click: Option<ActualDelivery>,
     /// Even a foreground call reaches the target from behind.
     behind: bool,
+    pub(crate) refuse_release_once: std::sync::atomic::AtomicBool,
     /// The input itself fails.
     fails: bool,
     /// `acquire_foreground` returns this refusal detail.
@@ -1044,6 +1045,27 @@ async fn a_hold_is_owned_until_matching_up_or_session_drop() {
     drop(second);
     assert_eq!(steps(&desk), ["up left"]);
 }
+#[tokio::test]
+async fn a_failed_release_stays_owned_until_cleanup_retries_it() {
+    use std::sync::atomic::Ordering;
+    let desk = os(Acts::default());
+    let driver = with_tools(&desk, &[Operation::Click]);
+    let first = driver.session(Default::default());
+    let second = driver.session(Default::default());
+    assert!(button(&first, 2, "left", "down").await);
+    desk.0
+        .acts
+        .refuse_release_once
+        .store(true, Ordering::Relaxed);
+    assert!(!button(&first, 2, "left", "up").await);
+    assert!(!button(&second, 2, "left", "down").await);
+    first.end();
+    assert_eq!(steps(&desk), ["down left", "up left"]);
+    assert!(button(&second, 2, "left", "down").await);
+    drop(second);
+    assert_eq!(steps(&desk), ["down left", "up left"]);
+}
+
 #[tokio::test]
 async fn invalid_holds_send_no_input_and_an_idle_end_releases() {
     let desk = os(Acts::default());

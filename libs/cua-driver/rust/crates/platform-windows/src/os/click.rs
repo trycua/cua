@@ -89,9 +89,13 @@ impl Native {
     pub(super) async fn button_target(&self, input: Input<Self, Click>) -> Result<Button, Refusal> {
         let aim = self.click_aim(&input).await?;
         aim.recheck()?;
+        // There is no persistent UIA invocation or pen contact to release.
+        if !delivery::posted_input_reaches(aim.target.hwnd, Event::Click) {
+            return Err(delivery::dropped(aim.target.hwnd, Event::Click));
+        }
         let (x, y) = aim.at;
         let target = WindowTarget::new(aim.target.pid, aim.target.hwnd);
-        let receiver = mouse::wheel_receiver(target.window.0, target.pid.0, x, y)?;
+        let receiver = mouse::pointer_receiver(target.window.0, target.pid.0, x, y)?;
         let screen = (x.into(), y.into());
         Ok(Button::new(
             target,

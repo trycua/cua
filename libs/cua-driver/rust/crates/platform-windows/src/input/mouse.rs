@@ -235,9 +235,9 @@ pub fn post_click_screen(root: u64, sx: i32, sy: i32, count: usize, button: &str
     post_click_on(target, client.x, client.y, count, button)
 }
 
-// The click hit test skips disabled children. For a wheel that could silently
-// scroll the parent instead. Check the full chain, including the root.
-pub(crate) fn wheel_receiver(root: u64, pid: u32, x: i32, y: i32) -> Result<u64> {
+// Skipping a disabled child could silently scroll or press its parent.
+// Check the full chain, including the root.
+pub(crate) fn pointer_receiver(root: u64, pid: u32, x: i32, y: i32) -> Result<u64> {
     use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetAncestor, GetClientRect, IsChild, IsIconic, IsWindowVisible, GA_ROOT,
@@ -259,7 +259,7 @@ pub(crate) fn wheel_receiver(root: u64, pid: u32, x: i32, y: i32) -> Result<u64>
                 || !(rect.left..rect.right).contains(&point.x)
                 || !(rect.top..rect.bottom).contains(&point.y)
             {
-                bail!("nothing at the point takes a wheel turn");
+                bail!("nothing at the point takes pointer input");
             }
             let child =
                 ChildWindowFromPointEx(window, point, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
@@ -302,7 +302,7 @@ pub(crate) fn post_wheel(
     let (x, y) = screen;
     let (wparam, lparam) = wheel_params(x, y, ticks)?;
     refuse_uipi(receiver)?;
-    if wheel_receiver(root, pid, x, y)? != receiver {
+    if pointer_receiver(root, pid, x, y)? != receiver {
         bail!("the control at the point changed");
     }
     let message = if horizontal {
@@ -344,7 +344,7 @@ pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> R
         bail!("The pointer target disappeared")
     }
     let at = make_lparam(pt.x, pt.y);
-    let (press, release, flag) = button_messages(&button.name);
+    let (press, _, release, flag) = button_messages(&button.name);
     if down {
         refuse_uipi(button.receiver)?;
         let _worker = focus::behind(root)?;
@@ -357,11 +357,23 @@ pub(crate) fn post_button(button: &cua_driver_core::os::Button, down: bool) -> R
     Ok(())
 }
 
-fn button_messages(name: &str) -> (u32, u32, u32) {
-    match name {
-        "right" => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
-        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
-        _ => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
+fn button_messages(button: &str) -> (u32, u32, u32, u32) {
+    match button {
+        "right" => (WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, WM_RBUTTONUP, MK_RBUTTON),
+        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONUP, MK_MBUTTON),
+        _ => (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, MK_LBUTTON),
+    }
+}
+
+#[test]
+fn a_held_button_releases_the_same_button_as_a_complete_click() {
+    for (name, down, up, held) in [
+        ("left", WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
+        ("middle", WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
+        ("right", WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
+    ] {
+        let (press, _, release, flag) = button_messages(name);
+        assert_eq!((press, release, flag), (down, up, held));
     }
 }
 
@@ -369,11 +381,7 @@ fn button_messages(name: &str) -> (u32, u32, u32) {
 fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Result<()> {
     refuse_uipi(hwnd.0 as u64)?;
 
-    let (down_msg, double_msg, up_msg, mk_flag) = match button {
-        "right" => (WM_RBUTTONDOWN, WM_RBUTTONDBLCLK, WM_RBUTTONUP, MK_RBUTTON),
-        "middle" => (WM_MBUTTONDOWN, WM_MBUTTONDBLCLK, WM_MBUTTONUP, MK_MBUTTON),
-        _ => (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, MK_LBUTTON),
-    };
+    let (down_msg, double_msg, up_msg, mk_flag) = button_messages(button);
     let lparam = make_lparam(x, y);
     let wdown = WPARAM(mk_flag as usize);
     let wup = WPARAM(0);
@@ -446,7 +454,7 @@ pub(crate) fn post_drag(root: u64, path: &DragPath, drag: &Drag) -> Result<()> {
     );
     refuse_uipi(target.0 as u64)?;
     let _worker = focus::behind(root)?;
-    let (down, up, flag) = button_messages(&drag.button);
+    let (down, _, up, flag) = button_messages(&drag.button);
     let dispatch = Dispatch::current();
     let post = |msg, flags, pos| unsafe { PostMessageW(Some(target), msg, WPARAM(flags), pos) };
     let mut last = make_lparam(from.x, from.y);

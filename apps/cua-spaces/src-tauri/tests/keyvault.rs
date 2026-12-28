@@ -635,3 +635,46 @@ async fn a_passphrase_sets_up_and_unlocks_without_the_key_store() {
         .unwrap();
     assert_eq!(page.overview().await.availability, "ready");
 }
+
+/// Approving a device off macOS asks for the Keyvault passphrase. An unlocked
+/// Keyvault must not make any passphrase good enough.
+#[tokio::test]
+async fn the_presence_passphrase_is_checked_while_the_keyvault_is_unlocked() {
+    use cua_spaces_app_core::keyvault::client::Zeroizing;
+    use cua_spaces_lib::devices::confirm_passphrase;
+    let dir = tempfile::tempdir().unwrap();
+    let kv = Keyvault::new(
+        dir.path().join("keyvault"),
+        Arc::new(FakeBackend::default()),
+        Arc::new(FakePresence::new(true)),
+        false,
+    )
+    .unwrap();
+    let page = KeyvaultCommands::new(Arc::new(DirectTransport {
+        broker: kv.broker(),
+        caller: CallerIdentity::for_tests("com.trycua.spaces.prototype", true),
+    }));
+    let pass = "fixture passphrase, not a secret";
+    page.setup_with_passphrase(Zeroizing::new(pass.into()))
+        .await
+        .unwrap();
+    assert_eq!(page.overview().await.availability, "ready");
+
+    let e = confirm_passphrase(&page, Some("wrong passphrase!".into()))
+        .await
+        .unwrap_err();
+    assert!(e.contains("not accepted") && !e.contains("wrong passphrase!"));
+    for blank in [None, Some(String::new())] {
+        assert!(confirm_passphrase(&page, blank).await.is_err());
+    }
+    assert_eq!(page.overview().await.availability, "ready");
+    confirm_passphrase(&page, Some(pass.into())).await.unwrap();
+
+    // A locked Keyvault answers too, and stays locked.
+    page.lock().await.unwrap();
+    assert!(confirm_passphrase(&page, Some("wrong passphrase!".into()))
+        .await
+        .is_err());
+    confirm_passphrase(&page, Some(pass.into())).await.unwrap();
+    assert_eq!(page.overview().await.availability, "locked");
+}

@@ -33,6 +33,7 @@ use crate::broker::{
     AccessRequest, ApproveOptions, Broker, Decision, ImportReport, ImportSpec, InitRequest,
     Inventory, ItemPage, LockOutcome, LoginOutcome, LoginRequest, PasswordImportSpec, PendingView,
     RuleSpec, SiteIcon, Status, TeleportOutcome, TeleportRequest, TeleportStage, UnlockRequest,
+    VerifyPassphraseRequest,
 };
 use crate::caller::{CallerIdentity, TrustPolicy};
 use crate::model::{Delivery, Grant, ItemPolicy, UnattendedRule, UnlockPolicy};
@@ -55,6 +56,8 @@ pub enum Request {
     Init(InitRequest),
     /// Unlock.
     Unlock(UnlockRequest),
+    /// Check the passphrase, locked or unlocked, changing nothing.
+    VerifyPassphrase(VerifyPassphraseRequest),
     /// Lock.
     Lock,
     /// The kill switch.
@@ -360,6 +363,7 @@ pub async fn dispatch(broker: &Broker, caller: &CallerIdentity, req: Request) ->
                 .map(|k| serde_json::json!({ "recovery_key": k }))
         ),
         Request::Unlock(r) => reply!(broker.unlock(caller, r).await),
+        Request::VerifyPassphrase(r) => reply!(broker.verify_passphrase(caller, r).await),
         Request::Lock => reply!(broker.lock(caller).await),
         Request::SetDisabled { disabled } => reply!(broker.set_disabled(caller, disabled).await),
         Request::SetAutoWipe { on } => reply!(broker.set_auto_wipe(caller, on).await),
@@ -1100,8 +1104,8 @@ async fn serve_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             _ => return,
         };
         let parsed = serde_json::from_slice::<Request>(&frame);
-        // An `init` or `unlock` frame carries a passphrase: wipe the raw
-        // bytes as soon as they are parsed.
+        // `init`, `unlock` and `verify_passphrase` frames carry a passphrase:
+        // wipe the raw bytes as soon as they are parsed.
         frame.zeroize();
         let resp = match parsed {
             Ok(Request::ImportAndTeleport {
@@ -1406,7 +1410,7 @@ impl KeyvaultClient {
     ) -> Result<Value> {
         let mut bytes = serde_json::to_vec(req)?;
         let written = write_frame(&mut self.stream, &bytes).await;
-        // `init` and `unlock` frames carry a passphrase.
+        // `init`, `unlock` and `verify_passphrase` frames carry a passphrase.
         bytes.zeroize();
         written?;
         // Bounded: the server sends at most MAX_STAGE_FRAMES before the reply.
@@ -1458,6 +1462,11 @@ impl KeyvaultClient {
     /// recovery key (first party).
     pub async fn unlock(&mut self, req: UnlockRequest) -> Result<()> {
         self.call(&Request::Unlock(req)).await.map(|_| ())
+    }
+    /// Checks the passphrase, locked or unlocked, changing nothing (first
+    /// party).
+    pub async fn verify_passphrase(&mut self, req: VerifyPassphraseRequest) -> Result<()> {
+        self.call(&Request::VerifyPassphrase(req)).await.map(|_| ())
     }
     /// Locks (first party).
     pub async fn lock(&mut self) -> Result<()> {

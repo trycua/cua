@@ -14,7 +14,7 @@
 //! | Operation | Who |
 //! |-----------|-----|
 //! | status, request_access, await_decision, teleport (token or rule), release own | any verified caller |
-//! | list, describe, audit, grants, rules, pending, disable, revoke, deny, lock, delete | first party |
+//! | list, describe, audit, grants, rules, pending, disable, revoke, deny, lock, delete, verify passphrase | first party |
 //! | init, import, approve, add rule, widen policy, enable, unlock (presence policy), interactive teleport | first party + user presence |
 
 use cua_telemetry::events::{KeyvaultAction, KeyvaultMethod};
@@ -1254,6 +1254,26 @@ pub struct LockOutcome {
     pub skipped: Vec<String>,
 }
 
+/// Checking the passphrase ([`Broker::verify_passphrase`]). Its `Debug` is
+/// redacted and the passphrase is zeroized on drop.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct VerifyPassphraseRequest {
+    /// Passphrase.
+    pub passphrase: String,
+}
+
+impl std::fmt::Debug for VerifyPassphraseRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("VerifyPassphraseRequest(<redacted>)")
+    }
+}
+
+impl Drop for VerifyPassphraseRequest {
+    fn drop(&mut self) {
+        self.passphrase.zeroize();
+    }
+}
+
 /// Broker configuration.
 #[derive(Clone, Debug)]
 pub struct BrokerConfig {
@@ -1767,7 +1787,9 @@ impl Broker {
     }
 
     /// Unlocks with the OS protector (no credential) or a passphrase or
-    /// recovery key. First party.
+    /// recovery key. First party. `Ok` on an already unlocked vault without
+    /// looking at the credential, so it does not prove who is asking: use
+    /// [`Self::verify_passphrase`] for that.
     pub async fn unlock(&self, caller: &CallerIdentity, req: UnlockRequest) -> Result<()> {
         let method = match (&req.passphrase, &req.recovery_key) {
             (Some(_), _) => KeyvaultMethod::Passphrase,
@@ -1830,6 +1852,38 @@ impl Broker {
                 Err(err)
             }
         }
+    }
+
+    /// Checks the passphrase against the vault's own key material, whether
+    /// the vault is locked or not, and leaves it as it was. This is how an
+    /// app asks for the owner's passphrase. First party; audited.
+    pub async fn verify_passphrase(
+        &self,
+        caller: &CallerIdentity,
+        req: VerifyPassphraseRequest,
+    ) -> Result<()> {
+        policy::require_first_party(caller, "checking the Keyvault passphrase")?;
+        let protector = PassphraseProtector::new(req.passphrase.clone());
+        drop(req);
+        // Held through the key derivation, as in `unlock`, so guesses run one
+        // at a time.
+        let mut st = self.state.lock().await;
+        let v = st
+            .vault
+            .as_ref()
+            .ok_or_else(|| Error::NoVault("the Keyvault is not set up".into()))?;
+        if !v
+            .header()
+            .protectors
+            .iter()
+            .any(|r| r.kind == ProtectorKind::Passphrase)
+        {
+            return Err(Error::Unsupported("this Keyvault has no passphrase".into()));
+        }
+        let r = v.verify(&protector);
+        let decision = if r.is_ok() { "ok" } else { "deny" };
+        Self::audit(&mut st, ev("vault.verify_passphrase", caller, decision));
+        r
     }
 
     /// Unlocks with the OS protector at daemon start, when there is one.

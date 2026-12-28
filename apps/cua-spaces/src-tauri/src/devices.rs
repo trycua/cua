@@ -343,15 +343,23 @@ impl PresenceGate for OsPresence<'_> {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        match passphrase.filter(|p| !p.is_empty()) {
-            Some(p) => self
-                .keyvault
-                .unlock_with_passphrase(cua_spaces_app_core::keyvault::client::Zeroizing::new(p))
-                .await
-                .map_err(|f| format!("the Keyvault passphrase was not accepted ({})", f.message)),
-            None => Err(
-                "enter your Keyvault passphrase to approve (set one up in Keyvault first)".into(),
-            ),
+        confirm_passphrase(self.keyvault, passphrase).await
+    }
+}
+
+/// Presence off macOS: the broker checks the Keyvault passphrase, even when
+/// the Keyvault is already unlocked.
+pub async fn confirm_passphrase(
+    keyvault: &crate::keyvault::KeyvaultCommands,
+    passphrase: Option<String>,
+) -> Result<(), String> {
+    match passphrase.filter(|p| !p.is_empty()) {
+        Some(p) => keyvault
+            .verify_passphrase(cua_spaces_app_core::keyvault::client::Zeroizing::new(p))
+            .await
+            .map_err(|f| format!("the Keyvault passphrase was not accepted ({})", f.message)),
+        None => {
+            Err("enter your Keyvault passphrase to approve (set one up in Keyvault first)".into())
         }
     }
 }

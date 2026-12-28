@@ -2,11 +2,13 @@
 
 import json
 import os
+import re
 import socket
 import stat
 import subprocess
 import sys
 import threading
+import time
 import types
 from http.client import HTTPConnection
 
@@ -217,3 +219,113 @@ def test_records_of_closed_windows_are_dropped(cua_home):
     _session.save(closed.pid, _session.Session(1, TOKEN))
     _session.save(os.getpid(), _session.Session(2, TOKEN))
     assert [path.name for path in (cua_home / "bench-ui").iterdir()] == [f"{os.getpid()}.json"]
+
+
+def _launch(monkeypatch, code):
+    """``launch_window`` with ``code`` as its child process; returns it and the child."""
+    children = []
+    real_popen = subprocess.Popen
+
+    def popen(argv, **kwargs):
+        children.append(real_popen([sys.executable, "-u", "-c", code], **kwargs))
+        return children[-1]
+
+    monkeypatch.setattr(api.subprocess, "Popen", popen)
+    try:
+        return api.launch_window(html="x"), children[0]
+    except Exception as error:
+        return error, children[0]
+
+
+def test_launch_window_skips_warnings_before_the_startup_line(monkeypatch):
+    code = (
+        "import json, os, sys, time\n"
+        "print('Gtk-WARNING: no theme', file=sys.stderr)\n"
+        "print(json.dumps({'pid': os.getpid(), 'port': 1234}))\n"
+        "time.sleep(60)"
+    )
+    pid, child = _launch(monkeypatch, code)
+    try:
+        assert pid == child.pid
+        assert _session.load(pid).port == 1234
+    finally:
+        child.kill()
+        child.wait()
+
+
+@pytest.mark.parametrize(
+    "code, message",
+    [
+        ("raise SystemExit('no display')", "it ended.*no display"),
+        ("import time; print('[1]'); time.sleep(20)", "not ready after 2 s"),
+        ("import time; print('{\"port\": null}'); time.sleep(20)", ""),
+    ],
+    ids=["ended", "stuck", "bad-port"],
+)
+def test_a_failed_launch_leaves_no_window_behind(monkeypatch, code, message):
+    monkeypatch.setattr(api, "_LAUNCH_TIMEOUT", 2.0, raising=False)
+    error, child = _launch(monkeypatch, code)
+    running = child.poll() is None
+    if running:
+        child.kill()
+        child.wait()
+    assert not running
+    if message:
+        assert isinstance(error, RuntimeError)
+        assert re.search(message, str(error), re.DOTALL)
+
+
+def test_failing_javascript_runs_once(child, monkeypatch):
+    ran = []
+
+    def evaluate_js(js):
+        ran.append(js)
+        raise RuntimeError("ReferenceError: nope")
+
+    ready = threading.Event()
+    ready.set()
+    sock = child._listen()
+    window = types.SimpleNamespace(evaluate_js=evaluate_js)
+    child._serve(child._control_app(window, ready, TOKEN), sock)
+    monkeypatch.setattr(api, "_sessions", {1: _session.Session(sock.getsockname()[1], TOKEN)})
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: None)
+
+    with pytest.raises(RuntimeError, match="ReferenceError: nope"):
+        api.execute_javascript(1, "submitOrder(); nope()")
+    assert ran == ["submitOrder(); nope()"]
+
+
+def test_javascript_is_sent_again_until_the_window_is_ready(monkeypatch):
+    answers = [{"error": "window_not_ready"}, {"error": "window_not_ready"}, {"result": None}]
+    monkeypatch.setattr(api, "_sessions", {1: _session.Session(1, TOKEN)})
+    monkeypatch.setattr(api, "_post_json", lambda *args: answers.pop(0))
+    assert api.execute_javascript(1, "js") is None
+    assert not answers
+
+
+def test_a_page_that_never_answers_does_not_block_other_calls(child):
+    release = threading.Event()
+    started = threading.Event()
+
+    def evaluate_js(js):
+        if js == "1":  # from /eval
+            started.set()
+            release.wait(10)
+        return 42
+
+    ready = threading.Event()
+    ready.set()
+    sock = child._listen()
+    window = types.SimpleNamespace(evaluate_js=evaluate_js)
+    child._serve(child._control_app(window, ready, TOKEN), sock)
+    port = sock.getsockname()[1]
+    stuck = threading.Thread(target=_request, args=(port, "/eval"), daemon=True)
+    stuck.start()
+    try:
+        assert started.wait(5)
+        begin = time.monotonic()
+        assert _request(port, "/rect")[0] == 200
+        assert time.monotonic() - begin < 3
+    finally:
+        release.set()
+        stuck.join(5)

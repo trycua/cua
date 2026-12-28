@@ -1,0 +1,137 @@
+"""Offline tests of the OCR time limit, the image size limit and serialized results."""
+
+import atexit
+import os
+import shutil
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+# Keep ultralytics and huggingface_hub strictly offline before importing som.
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+os.environ.setdefault("YOLO_OFFLINE", "true")
+if "YOLO_CONFIG_DIR" not in os.environ:
+    _yolo_config_dir = tempfile.mkdtemp(prefix="som-test-yolo-")
+    os.environ["YOLO_CONFIG_DIR"] = _yolo_config_dir
+    atexit.register(shutil.rmtree, _yolo_config_dir, True)
+
+import easyocr  # noqa: E402
+from som import detect  # noqa: E402
+from som import ocr as ocr_module  # noqa: E402
+from som.models import (  # noqa: E402
+    BoundingBox,
+    ParseResult,
+    ParserMetadata,
+    TextElement,
+)
+
+RESULTS = [([[10, 5], [30, 5], [30, 15], [10, 15]], "Save", 0.9)]
+IMAGE = Image.new("RGB", (70, 30))
+
+
+class FakeReader:
+    delay = 0.0
+
+    def __init__(self, *_args: object, **_kwargs: object) -> None:
+        pass
+
+    def readtext(self, *_args: object, **_kwargs: object) -> list:
+        time.sleep(self.delay)
+        return RESULTS
+
+
+@pytest.fixture
+def reader(monkeypatch: pytest.MonkeyPatch) -> type[FakeReader]:
+    fake = type("Reader", (FakeReader,), {})
+    monkeypatch.setattr(easyocr, "Reader", fake)
+    monkeypatch.setattr(ocr_module.OCRProcessor, "_shared_reader", None)
+    return fake
+
+
+def _in_thread(func):
+    result = []
+    thread = threading.Thread(target=lambda: result.append(func()))
+    thread.start()
+    thread.join(20)
+    return result[0]
+
+
+def _here(func):
+    return func()
+
+
+@pytest.mark.parametrize("call", [_here, _in_thread])
+def test_ocr_stops_at_its_time_limit_in_every_thread(reader: type[FakeReader], call) -> None:
+    processor = ocr_module.OCRProcessor()
+    reader.delay = 3
+    begin = time.monotonic()
+    assert call(lambda: processor.detect_text(IMAGE, timeout_seconds=1)) == []
+    assert time.monotonic() - begin < 2.5
+    # The next call waits for the one that still runs, and then works.
+    reader.delay = 0
+    (found,) = call(lambda: processor.detect_text(IMAGE, timeout_seconds=10))
+    assert found["content"] == "Save"
+
+
+def test_ocr_works_without_sigalrm(
+    reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import signal
+
+    monkeypatch.delattr(signal, "SIGALRM")  # as on Windows
+    (found,) = ocr_module.OCRProcessor().detect_text(IMAGE)
+    assert found["content"] == "Save"
+
+
+def test_no_time_limit(reader: type[FakeReader]) -> None:
+    assert len(ocr_module.OCRProcessor().detect_text(IMAGE, timeout_seconds=0)) == 1
+
+
+def test_an_error_of_the_reader_gives_no_results(
+    reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*_args: object, **_kwargs: object) -> list:
+        raise RuntimeError("out of memory")
+
+    monkeypatch.setattr(reader, "readtext", fail)
+    assert ocr_module.OCRProcessor().detect_text(IMAGE) == []
+    monkeypatch.undo()
+
+
+def test_the_ocr_helper_works_in_a_worker_thread(reader: type[FakeReader], monkeypatch) -> None:
+    import importlib
+    import sys
+
+    monkeypatch.delitem(sys.modules, "som.util.utils", raising=False)
+    utils = importlib.import_module("som.util.utils")  # loads a reader
+    (texts, boxes), _ = _in_thread(lambda: utils.check_ocr_box(IMAGE, display_img=False))
+    assert texts == ["Save"]
+    assert boxes == [(10, 5, 20, 10)]
+
+
+def test_a_decompression_bomb_is_not_decoded(
+    reader: type[FakeReader], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    path = tmp_path / "bomb.png"
+    IMAGE.save(path)
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
+    decoded = []
+    monkeypatch.setattr(detect.cv2, "imread", lambda *args: decoded.append(args))
+    assert detect.check_ocr_box(path) == ([], [])
+    assert decoded == []
+
+
+def test_a_dumped_result_keeps_the_text() -> None:
+    box = BoundingBox(x1=0, y1=0, x2=1, y2=1)
+    result = ParseResult(
+        elements=[TextElement(id=1, bbox=box, content="Save")],
+        annotated_image_base64="",
+        metadata=ParserMetadata(
+            image_size=(1, 1), num_icons=0, num_text=1, device="cpu", ocr_enabled=True, latency=0
+        ),
+    )
+    assert result.model_dump()["elements"][0]["content"] == "Save"

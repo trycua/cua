@@ -188,3 +188,26 @@ def test_orchestrator_skips_bad_ids_and_runs_the_rest(creator, monkeypatch, tmp_
     monkeypatch.setattr(creator, "create_installer_from_entry", create)
     asyncio.run(orchestrator.run_orchestrator(catalog, tmp_path / "apps", os_filter=["linux"]))
     assert created == ["blender"]
+
+
+def test_orchestrator_deletes_the_sandboxes_that_are_left(creator, monkeypatch, tmp_path):
+    from cua_sandbox_apps.pipeline import orchestrator, sandbox_tools
+
+    class Sandbox:
+        deleted = False
+
+        async def destroy(self):
+            self.deleted = True
+
+    left = Sandbox()
+
+    async def create(*args, **kwargs):
+        sandbox_tools._all_sandboxes["left"] = left
+        return {}
+
+    monkeypatch.setattr(sandbox_tools, "_all_sandboxes", {})
+    monkeypatch.setattr(creator, "create_installer_from_entry", create)
+    catalog = tmp_path / "catalog.jsonl"
+    catalog.write_text('{"id": "app", "name": "App", "os_support": ["linux"]}', encoding="utf-8")
+    asyncio.run(orchestrator.run_orchestrator(catalog, tmp_path / "apps", os_filter=["linux"]))
+    assert left.deleted

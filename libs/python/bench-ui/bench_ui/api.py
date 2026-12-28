@@ -4,8 +4,9 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from urllib import request
 from urllib.error import HTTPError, URLError
 
@@ -17,6 +18,40 @@ _sessions: Dict[int, Session] = {}
 
 # Control calls stay on this host: a proxy from the environment must not see the token.
 _opener = request.build_opener(request.ProxyHandler({}))
+
+# How long a window may take to start, in seconds
+_LAUNCH_TIMEOUT = 60.0
+
+
+def _read_startup_info(proc: subprocess.Popen) -> Dict[str, Any]:
+    """The line with the pid and port that the child prints once its servers run.
+
+    Its output can start with warnings of the GUI toolkit. ``RuntimeError``,
+    with that output, when the child ends or the time is up before the line.
+    """
+    output: List[str] = []
+    found: Dict[str, Any] = {}
+
+    def read() -> None:
+        for line in iter(proc.stdout.readline, ""):
+            try:
+                info = json.loads(line)
+            except ValueError:
+                info = None
+            if isinstance(info, dict) and "port" in info:
+                found.update(info)
+                return
+            output.append(line)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(_LAUNCH_TIMEOUT)
+    if not found:
+        reason = f"not ready after {_LAUNCH_TIMEOUT:g} s" if reader.is_alive() else "it ended"
+        raise RuntimeError(
+            f"The bench-ui window did not start ({reason}): {''.join(output)[-2000:]}"
+        )
+    return found
 
 
 def _post_json(session: Session, path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -111,13 +146,16 @@ def launch_window(
             stderr=subprocess.STDOUT,
             text=True,
         )
-        assert proc.stdout is not None
-        # Read first line with startup info
-        line = proc.stdout.readline().strip()
-        info = json.loads(line)
-        pid = int(info["pid"]) if "pid" in info else proc.pid
-        session = Session(int(info["port"]), token)
-        _session.save(pid, session)
+        try:
+            info = _read_startup_info(proc)
+            pid = int(info["pid"]) if "pid" in info else proc.pid
+            session = Session(int(info["port"]), token)
+            _session.save(pid, session)
+        except BaseException:
+            # Nobody learns the pid of this window, so nobody else can close it.
+            proc.kill()
+            proc.wait()
+            raise
         _sessions[pid] = session
         return pid
     finally:
@@ -155,21 +193,17 @@ def get_element_rect(pid: int, selector: str, *, space: str = "window"):
 def execute_javascript(pid: int, javascript: str):
     """Execute arbitrary JavaScript in the window and return its result.
 
-    Retries briefly while the window is still becoming ready.
+    Retries briefly while the window is still becoming ready. Code that has
+    reached the window is never sent again, also not when it failed.
     """
     session = _session_for_pid(pid)
     last: Dict[str, Any] = {}
     for _ in range(30):  # ~3s total
         resp = _post_json(session, "/eval", {"javascript": javascript})
         last = resp or {}
-        if isinstance(last, dict):
-            if "result" in last:
-                return last["result"]
-            if last.get("error") in ("window_not_ready", "invalid_json"):
-                time.sleep(0.1)
-                continue
-            if last.get("error"):
-                time.sleep(0.1)
-                continue
+        if "result" in last:
+            return last["result"]
+        if last.get("error") != "window_not_ready":
+            break
         time.sleep(0.1)
     raise RuntimeError(f"Failed to execute JavaScript: {last}")

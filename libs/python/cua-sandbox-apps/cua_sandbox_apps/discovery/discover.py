@@ -10,11 +10,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import random
-import time
 from pathlib import Path
 from typing import Any
+
+from ..agent_options import web_agent_options
+from .file_lock import file_lock
 
 logger = logging.getLogger(__name__)
 
@@ -40,32 +41,6 @@ Rules:
 - Do NOT stop after one batch. Keep searching new angles.
 - Aim for 300-500 unique entries across multiple submit_apps calls.
 """
-
-
-def _lock_path(output_path: Path) -> Path:
-    return output_path.with_suffix(".lock")
-
-
-def _acquire_lock(output_path: Path, timeout: float = 30.0) -> bool:
-    lock = _lock_path(output_path)
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        try:
-            lock.open("x").close()
-            return True
-        except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > 300:
-                    lock.unlink(missing_ok=True)
-                    continue
-            except FileNotFoundError:
-                continue
-            time.sleep(0.3)
-    return False
-
-
-def _release_lock(output_path: Path) -> None:
-    _lock_path(output_path).unlink(missing_ok=True)
 
 
 def _count_catalog(catalog_path: Path) -> int:
@@ -133,31 +108,28 @@ def _make_ingress_tool(catalog_path: Path):
         if not apps:
             return {"content": [{"type": "text", "text": "ERROR: No apps provided."}]}
 
-        existing = _existing_names(catalog_path)
         new_entries = []
         dupes = 0
         invalid = 0
 
-        for entry in apps:
-            name = entry.get("name", "").strip()
-            if not name:
-                invalid += 1
-                continue
-            if name.lower() in existing:
-                dupes += 1
-                continue
-            existing.add(name.lower())
-            new_entries.append(entry)
+        # The names are read under the lock, so two processes cannot add the same app.
+        with file_lock(catalog_path):
+            existing = _existing_names(catalog_path)
+            for entry in apps:
+                name = entry.get("name", "").strip()
+                if not name:
+                    invalid += 1
+                    continue
+                if name.lower() in existing:
+                    dupes += 1
+                    continue
+                existing.add(name.lower())
+                new_entries.append(entry)
 
-        if new_entries:
-            _acquire_lock(catalog_path)
-            try:
-                catalog_path.parent.mkdir(parents=True, exist_ok=True)
+            if new_entries:
                 with open(catalog_path, "a", encoding="utf-8") as f:
                     for e in new_entries:
                         f.write(json.dumps(e, default=str) + "\n")
-            finally:
-                _release_lock(catalog_path)
 
         total = _count_catalog(catalog_path)
         msg = (
@@ -227,7 +199,7 @@ async def discover_software_for_group(
     If the agent submits fewer than min_new_entries new items, it is re-prompted
     up to 2 extra times to search from a different sub-angle.
     """
-    from claude_agent_sdk import ClaudeAgentOptions, create_sdk_mcp_server, query
+    from claude_agent_sdk import create_sdk_mcp_server, query
 
     submit_tool = _make_ingress_tool(catalog_path)
     ingress_server = create_sdk_mcp_server(
@@ -263,15 +235,11 @@ async def discover_software_for_group(
     for attempt in range(3):
         attempt_before = _count_catalog(catalog_path)
         try:
-            options = ClaudeAgentOptions(
+            options = web_agent_options(
+                server_name="ingress",
+                server=ingress_server,
+                tools=["submit_apps"],
                 model=model,
-                mcp_servers={"ingress": ingress_server},
-                allowed_tools=[
-                    "WebSearch",
-                    "WebFetch",
-                    "mcp__ingress__submit_apps",
-                ],
-                permission_mode="dontAsk",
                 system_prompt=DISCOVERY_SYSTEM_PROMPT,
             )
             # Resume the same session on retry so the agent remembers what it already searched

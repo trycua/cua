@@ -1,16 +1,33 @@
 import Foundation
 
+/// A post-setup command that did not succeed. Names the command by position only:
+/// its text and output may contain secrets.
+struct PostSetupCommandError: Error, LocalizedError, Equatable {
+    let index: Int
+    let count: Int
+    let reason: String
+
+    var errorDescription: String? {
+        "Post-setup command \(index)/\(count) failed: \(reason)"
+    }
+}
+
 /// Runs health checks to verify unattended setup success
 struct HealthCheckRunner: Sendable {
+    typealias Log = @Sendable (_ message: String, _ metadata: Logger.Metadata) -> Void
+
     private let sshExecutor: FallbackSSHExecutor
     private let commandDelayNanoseconds: UInt64
+    private let logCommand: Log
 
     init(
         sshExecutor: FallbackSSHExecutor = FallbackSSHExecutor(),
-        commandDelayNanoseconds: UInt64 = 500_000_000
+        commandDelayNanoseconds: UInt64 = 500_000_000,
+        logCommand: @escaping Log = { Logger.info($0, metadata: $1) }
     ) {
         self.sshExecutor = sshExecutor
         self.commandDelayNanoseconds = commandDelayNanoseconds
+        self.logCommand = logCommand
     }
 
     /// Run a health check against a VM
@@ -110,23 +127,24 @@ struct HealthCheckRunner: Sendable {
 
     /// Run post-setup commands via SSH
     /// These are more reliable than typing commands via VNC
+    ///
+    /// Stops at the first command that fails and throws `PostSetupCommandError`.
     func runPostSshCommands(commands: [String], vmIP: String, user: String, password: String) async throws {
-        Logger.info("Running post-SSH commands", metadata: [
+        logCommand("Running post-SSH commands", [
             "host": vmIP,
             "user": user,
             "commandCount": "\(commands.count)"
         ])
 
         for (index, command) in commands.enumerated() {
-            Logger.info("Executing SSH command", metadata: [
-                "index": "\(index + 1)/\(commands.count)",
-                "command": command.prefix(50).description
-            ])
+            let position = "\(index + 1)/\(commands.count)"
+            logCommand("Executing post-SSH command", ["index": position])
 
             let (remoteCommand, input) = Self.remoteCommand(command, password: password)
 
+            let result: SSHResult
             do {
-                let result = try await sshExecutor.execute(
+                result = try await sshExecutor.execute(
                     host: vmIP,
                     port: 22,
                     user: user,
@@ -135,21 +153,21 @@ struct HealthCheckRunner: Sendable {
                     standardInput: input,
                     timeout: 60
                 )
-
-                if result.exitCode != 0 {
-                    Logger.info("SSH command returned non-zero exit code", metadata: [
-                        "command": command.prefix(50).description,
-                        "exitCode": "\(result.exitCode)",
-                        "output": result.output.prefix(200).description
-                    ])
-                    // Continue with other commands even if one fails
-                }
+            } catch let error as CancellationError {
+                throw error
             } catch {
-                Logger.info("SSH command failed", metadata: [
-                    "command": command.prefix(50).description,
-                    "error": error.localizedDescription
-                ])
-                // Continue with other commands even if one fails
+                let reason = Self.safeReason(for: error)
+                logCommand("Post-SSH command failed", ["index": position, "reason": reason])
+                throw PostSetupCommandError(index: index + 1, count: commands.count, reason: reason)
+            }
+
+            logCommand("Post-SSH command finished", [
+                "index": position,
+                "exitCode": "\(result.exitCode)"
+            ])
+            guard result.exitCode == 0 else {
+                throw PostSetupCommandError(
+                    index: index + 1, count: commands.count, reason: "exit code \(result.exitCode)")
             }
 
             // Small delay between commands
@@ -158,6 +176,23 @@ struct HealthCheckRunner: Sendable {
             }
         }
 
-        Logger.info("Post-SSH commands completed")
+        logCommand("Post-SSH commands completed", [:])
+    }
+
+    /// Describes an SSH failure without the free text some errors carry, which
+    /// can repeat the command or its output.
+    private static func safeReason(for error: Error) -> String {
+        switch error as? SSHError {
+        case .commandFailed(let exitCode, _):
+            return "exit code \(exitCode)"
+        case .connectionFailed:
+            return "SSH connection failed"
+        case .timeout:
+            return "timed out"
+        case .authenticationFailed:
+            return "SSH authentication failed"
+        default:
+            return "SSH error (\(type(of: error)))"
+        }
     }
 }

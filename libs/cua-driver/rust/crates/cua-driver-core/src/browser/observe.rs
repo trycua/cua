@@ -220,6 +220,40 @@ fn screenshot(metrics: &Value, region: Option<Region>) -> Result<(Value, (u32, u
     Ok((params, (w.ceil() as u32, h.ceil() as u32)))
 }
 
+/// Chrome can return nodes in breadth-first order. Take sibling order from
+/// childIds, falling back to parentId for partial trees. Claim each node
+/// once, so malformed links cannot make a traversal from a root cycle.
+fn hierarchy(nodes: &[Value]) -> (Vec<Vec<usize>>, Vec<usize>) {
+    let ids: HashMap<_, _> = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| Some((n["nodeId"].as_str()?, i)))
+        .collect();
+    let mut children = vec![Vec::new(); nodes.len()];
+    let mut linked = vec![false; nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        for child in n["childIds"].as_array().into_iter().flatten() {
+            if let Some(&j) = child.as_str().and_then(|id| ids.get(id)) {
+                if i != j && !linked[j] {
+                    children[i].push(j);
+                    linked[j] = true;
+                }
+            }
+        }
+    }
+    let mut roots = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if linked[i] {
+            continue;
+        }
+        match n["parentId"].as_str().and_then(|id| ids.get(id)) {
+            Some(&parent) if parent != i => children[parent].push(i),
+            _ => roots.push(i),
+        }
+    }
+    (children, roots)
+}
+
 /// AX owns the order, roles, names and stable backend DOM references.
 /// The pinned renderer supplements unique role/name pairs with clipped
 /// viewport rectangles. Never guess between identically named controls.
@@ -255,33 +289,25 @@ fn format_tree(tree: &Value, view: &Value, query: Option<&str>) -> Result<String
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
-    let mut depth = HashMap::new();
+    let (children, roots) = hierarchy(nodes);
+    let mut stack: Vec<_> = roots.into_iter().rev().map(|i| (i, 0usize)).collect();
     let mut out = String::new();
     let mut index = 0;
-    for node in nodes {
-        if node["ignored"] == true {
-            continue;
-        }
-        let Some(role) = node["role"]["value"].as_str() else {
-            continue;
-        };
+    while let Some((i, level)) = stack.pop() {
+        let node = &nodes[i];
+        let role = node["role"]["value"].as_str().unwrap_or("");
         let name = node["name"]["value"].as_str().unwrap_or("");
-        let level = node["parentId"]
-            .as_str()
-            .and_then(|id| depth.get(id))
-            .copied()
-            .unwrap_or(0usize);
-        if let Some(id) = node["nodeId"].as_str() {
-            depth.insert(id, (level + 1).min(12));
-        }
-        if matches!(role, "none" | "InlineTextBox") || name.is_empty() && role == "generic" {
+        let display = node["ignored"] != true
+            && !matches!(role, "" | "none" | "InlineTextBox")
+            && !(role == "generic" && name.is_empty())
+            && (terms.is_empty() || {
+                let hay = format!("{role} {name}").to_lowercase();
+                terms.iter().any(|term| hay.contains(term))
+            });
+        let depth = (level + usize::from(display)).min(12);
+        stack.extend(children[i].iter().rev().map(|&child| (child, depth)));
+        if !display {
             continue;
-        }
-        if !terms.is_empty() {
-            let hay = format!("{role} {name}").to_lowercase();
-            if !terms.iter().any(|term| hay.contains(term)) {
-                continue;
-            }
         }
         if out.len() >= 32_000 {
             out.push_str("… refine with query\n");

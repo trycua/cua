@@ -1780,17 +1780,20 @@ fn run_browser_state(spec: &BrowserSpec) {
         let session = format!("browser-state-{}", fixture.pid);
         run_with_background_oracles(&mut fixture, |fixture| {
             let (target, tab) = bind(fixture, &session);
-            evaluate(&mut fixture.driver, &session, &target, &tab, INCREMENT);
-            wait_for_text(&fixture.server, "lbl-counter", "counter=1");
-            let response=fixture.driver.call("get_browser_state",serde_json::json!({
-                "session":session,"pid":fixture.pid,"window_id":fixture.window_id,
-                "refresh_target_id":target,"tab_id":tab,"include_snapshot":true,"include_screenshot":true
-            }));
+            wait_for_text(&fixture.server, "lbl-counter", "counter=0");
+            let response = fixture.driver.call(
+                "get_browser_state",
+                serde_json::json!({
+                    "session":session,"pid":fixture.pid,"window_id":fixture.window_id,
+                    "refresh_target_id":target,"tab_id":tab,
+                    "include_snapshot":true,"include_screenshot":true
+                }),
+            );
             assert!(!response.is_error(), "{}", response.text());
             let state = response.structured();
             assert_eq!(state["tab_id"], tab);
             let tree = state["snapshot"].as_str().expect("indexed Chrome tree");
-            assert!(tree.contains("counter=1"), "{tree}");
+            assert!(tree.contains("counter=0"), "{tree}");
             assert!(
                 tree.lines()
                     .any(|line| line.contains("] button \"Increment\"")

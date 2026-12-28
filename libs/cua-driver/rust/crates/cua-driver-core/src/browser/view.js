@@ -146,7 +146,11 @@
       }
       if (el.getAttribute("aria-expanded") === "false") state.push("collapsed");
       if (!onScreen) state.push("offscreen");
-      const hay = [tag, role, label, el.id, el.getAttribute("name"), el.getAttribute("data-testid"),
+      const axRole = ({a:"link", text:"textbox", textarea:"textbox", search:"searchbox",
+        email:"textbox", url:"textbox", tel:"textbox", number:"spinbutton", range:"slider",
+        submit:"button", reset:"button", password:"textbox",
+        select: el.multiple || el.size > 1 ? "listbox" : "combobox"})[role] || role;
+      const hay = [tag, role, axRole, label, el.id, el.getAttribute("name"), el.getAttribute("data-testid"),
         el.getAttribute("data-test"), el.getAttribute("placeholder"), el.getAttribute("title"),
         href, value, ...state, ...options].join(" ");
       if (!matches(hay)) continue;
@@ -175,9 +179,6 @@
       page.controls.push(line);
       if (onScreen && label && label.length <= 256 && css.length <= 512) {
         const x = Math.max(r.left, ctx.left), y = Math.max(r.top, ctx.top);
-        const axRole = ({a:"link", text:"textbox", textarea:"textbox", search:"searchbox",
-          email:"textbox", url:"textbox", tel:"textbox", number:"spinbutton",
-          submit:"button", reset:"button", password:"textbox", select:"combobox"})[role] || role;
         page.bounds.push({role: axRole, name: label, ref: css,
           rect: [x, y, Math.min(r.right, ctx.right) - x, Math.min(r.bottom, ctx.bottom) - y]});
       }

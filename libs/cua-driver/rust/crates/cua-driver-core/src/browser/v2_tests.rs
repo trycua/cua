@@ -156,10 +156,10 @@ fn answer(browser: &Mutex<Browser>, method: &str, session: Option<&str>, p: &Val
             MockReply::ok(json!({"nodes":[{"role":{"value":"Iframe"}}]}))
         }
         "Accessibility.getFullAXTree" => MockReply::ok(json!({"nodes":[
-            {"role":{"value":"Iframe"},"nodeId":"1"},
-            {"role":{"value":"button"},"name":{"value":"Save"},"parentId":"1","backendDOMNodeId":42},
-            {"role":{"value":"link"},"name":{"value":"Help"}},
-            {"role":{"value":"button"},"name":{"value":"Ignore"},"ignored":true}
+            {"role":{"value":"Iframe"},"nodeId":"1","childIds":["2","3"]},
+            {"role":{"value":"button"},"name":{"value":"Ignore"},"ignored":true,"nodeId":"2","childIds":["4"]},
+            {"role":{"value":"link"},"name":{"value":"Help"},"nodeId":"3","parentId":"1"},
+            {"role":{"value":"button"},"name":{"value":"Save"},"nodeId":"4","parentId":"2","backendDOMNodeId":42}
         ]})),
         "Target.setAutoAttach" if p["autoAttach"] == true => {
             let frame = |url: &str| json!({"sessionId":"viewer", "targetInfo":{"type":"iframe", "url":url}});
@@ -2615,9 +2615,12 @@ async fn browser_observation_is_opt_in_and_binds_the_exact_tab_and_clip() {
     let state = data(&result);
     assert_eq!(state["tab_id"], binding["tabs"][1]["tab_id"], "{result:?}");
     let snapshot = state["snapshot"].as_str().unwrap();
-    assert!(snapshot
-        .contains(r##"[1] button "Save" backendDOMNodeId=42 bounds=[1,2,30,14] ref="#save""##));
-    assert!(snapshot.contains("Help") && !snapshot.contains("Ignore"));
+    assert_eq!(
+        snapshot,
+        r##"[0] Iframe ""
+  [1] button "Save" backendDOMNodeId=42 bounds=[1,2,30,14] ref="#save"
+  [2] link "Help""##
+    );
     assert!(matches!(
         result.content.last(),
         Some(crate::protocol::Content::Image { .. })
@@ -2644,7 +2647,7 @@ async fn browser_observation_is_opt_in_and_binds_the_exact_tab_and_clip() {
     let mut query = json!({"session":run,"pid":PID,"window_id":7,"tab_id":binding["tabs"][0]["tab_id"],"query":"saVe|Missing"});
     let filtered = data(&tool.invoke(query.clone()).await);
     let tree = filtered["snapshot"].as_str().unwrap();
-    assert!(tree.contains("[0] button") && !tree.contains("Help"));
+    assert!(tree.starts_with("[0] button") && !tree.contains("Help"));
     assert!(filtered["capture_id"].is_null());
     assert!(f
         .browser

@@ -53,12 +53,38 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_id": {
+      "description": "Read region in this previous screenshot of the same target, without consuming it.",
+      "minLength": 1,
+      "type": "string"
+     },
      "capture_timeout_ms": {
       "default": 5000,
       "description": "Unified screenshot capture deadline in ms covering every capture backend (default 5000, allowed 500-30000). On expiry the accessibility tree is returned without an image (screenshot_error.code \"capture_unavailable\", capture_timed_out: true).",
       "maximum": 30000,
       "minimum": 500,
       "type": "integer"
+     },
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
      },
      "display_only": {
       "description": "Default false. With include_accessibility_tree:false, returns pixels for display without registering an action capture or replacing the agent snapshot. The image cannot ground input actions.",
@@ -98,6 +124,35 @@
      "query": {
       "description": "Case-insensitive substring (a|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count.",
       "type": "string"
+     },
+     "region": {
+      "additionalProperties": false,
+      "description": "Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space.",
+      "properties": {
+       "height": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+       },
+       "x": {
+        "minimum": 0,
+        "type": "number"
+       },
+       "y": {
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "x",
+       "y",
+       "width",
+       "height"
+      ],
+      "type": "object"
      },
      "screenshot_format": {
       "description": "Encoding of the returned screenshot. Default \"png\". \"jpeg\" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged.",
@@ -474,6 +529,14 @@
       "pattern": "^s[0-9a-f]{8}:[0-9]+$",
       "type": "string"
      },
+     "hold": {
+      "description": "Press or release one unmodified button on a background window across calls. Match the window and button on release. Session cleanup releases remaining holds.",
+      "enum": [
+       "down",
+       "up"
+      ],
+      "type": "string"
+     },
      "modifier": {
       "description": "Modifier keys: cmd, shift, option/alt, ctrl.",
       "items": {
@@ -564,6 +627,11 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_id": {
+      "description": "Use the exact screenshot's pixels. A successful admission consumes this capture once, including for an entire drag path.",
+      "minLength": 1,
+      "type": "string"
+     },
      "coordinate_space": {
       "additionalProperties": false,
       "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
@@ -673,6 +741,11 @@
        "right",
        "middle"
       ],
+      "type": "string"
+     },
+     "capture_id": {
+      "description": "Use the exact screenshot's pixels. A successful admission consumes this capture once, including for an entire drag path.",
+      "minLength": 1,
       "type": "string"
      },
      "coordinate_space": {
@@ -829,6 +902,11 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_id": {
+      "description": "Use the exact screenshot's pixels. A successful admission consumes this capture once, including for an entire drag path.",
+      "minLength": 1,
+      "type": "string"
+     },
      "coordinate_space": {
       "additionalProperties": false,
       "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
@@ -967,6 +1045,11 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_id": {
+      "description": "Use the exact screenshot's pixels. A successful admission consumes this capture once, including for an entire drag path.",
+      "minLength": 1,
+      "type": "string"
+     },
      "coordinate_space": {
       "additionalProperties": false,
       "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
@@ -1166,6 +1249,11 @@
       ],
       "type": "string"
      },
+     "capture_id": {
+      "description": "Use the exact screenshot's pixels. A successful admission consumes this capture once, including for an entire drag path.",
+      "minLength": 1,
+      "type": "string"
+     },
      "coordinate_space": {
       "additionalProperties": false,
       "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
@@ -1349,6 +1437,32 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_id": {
+      "description": "Read region in this previous screenshot of the same target, without consuming it.",
+      "minLength": 1,
+      "type": "string"
+     },
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "display_only": {
       "description": "Default false. Returns pixels for display without registering an action capture or changing the frame of desktop-scope x/y. The image cannot ground input actions.",
       "type": "boolean"
@@ -1365,6 +1479,35 @@
        "pointer"
       ],
       "type": "string"
+     },
+     "region": {
+      "additionalProperties": false,
+      "description": "Crop at native resolution before applying the image cap. Coordinates count full capture pixels, or pixels in the supplied capture_id or coordinate_space.",
+      "properties": {
+       "height": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+       },
+       "x": {
+        "minimum": 0,
+        "type": "number"
+       },
+       "y": {
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "x",
+       "y",
+       "width",
+       "height"
+      ],
+      "type": "object"
      },
      "screenshot_format": {
       "description": "Encoding of the returned screenshot. Default \"png\". \"jpeg\" is smaller, drops alpha, and mints no capture_id (capture_id-bound tools need a PNG read); pixel coordinates are unchanged.",
@@ -1597,16 +1740,64 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "include_screenshot": {
+      "default": false,
+      "description": "Capture the visible page via CDP and return a session capture_id and coordinate_space.",
+      "type": "boolean"
+     },
+     "include_snapshot": {
+      "default": false,
+      "description": "Read the indexed Chrome accessibility tree, with viewport CSS bounds and DOM references when available.",
+      "type": "boolean"
+     },
      "pid": {
       "description": "Native browser process id.",
       "type": "integer"
+     },
+     "query": {
+      "description": "Filter accessible roles and names by case-insensitive text. Separate alternatives with |. Implies include_snapshot.",
+      "maxLength": 256,
+      "type": "string"
      },
      "refresh_target_id": {
       "description": "Refresh this exact binding and retain ids for tabs still in the same window.",
       "type": "string"
      },
+     "region": {
+      "additionalProperties": false,
+      "description": "Clip the screenshot to a rectangle in viewport CSS pixels. Requires include_screenshot.",
+      "properties": {
+       "height": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "exclusiveMinimum": 0,
+        "type": "number"
+       },
+       "x": {
+        "minimum": 0,
+        "type": "number"
+       },
+       "y": {
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "x",
+       "y",
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "session": {
       "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets and tabs belong to the resolved lifecycle session.",
+      "type": "string"
+     },
+     "tab_id": {
+      "description": "Inspect this tab of the bound window. Defaults to the active tab.",
       "type": "string"
      },
      "window_id": {

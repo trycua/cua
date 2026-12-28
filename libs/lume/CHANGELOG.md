@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.8](https://github.com/trycua/cua/compare/lume-v0.11.7...lume-v0.11.8) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** bind registry credentials to the host they belong to ([#10783](https://github.com/trycua/cua/issues/10783)) ([01f462e](https://github.com/trycua/cua/commit/01f462e07d19f2547e72699f30237e2bcf58f864))
+
 ## [0.11.7](https://github.com/trycua/cua/compare/lume-v0.11.6...lume-v0.11.7) (2026-12-26)
 
 

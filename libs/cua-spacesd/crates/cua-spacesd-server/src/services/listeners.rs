@@ -47,7 +47,11 @@ impl Listeners {
 /// Counts its listeners as running until it and its clones are dropped and
 /// the ports are free. Drop the listeners first.
 #[derive(Clone)]
-pub(crate) struct Hold(Arc<Held>);
+pub(crate) struct Hold(
+    /// Kept alive for its `Drop`; read directly on Unix to track descriptor copies.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Arc<Held>,
+);
 
 struct Held {
     #[cfg(unix)]

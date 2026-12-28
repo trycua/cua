@@ -44,13 +44,6 @@ pub enum OverlayCommand {
         x: f64,
         y: f64,
     },
-    /// Indicate the browser window handling this session's commands.
-    BrowserAim {
-        pid: i64,
-        window: u64,
-        x: f64,
-        y: f64,
-    },
     /// Follow the pointer to a point without a glide.
     SnapTo {
         x: f64,

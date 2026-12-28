@@ -81,33 +81,39 @@ fn loopback_ports(table: &[u32], pid: u32) -> Vec<u16> {
         .collect()
 }
 
-// Window activity is not a click. Keep the indicator near the top of the
-// browser, using physical coordinates throughout, even on a scaled display
-// whose origin is negative or falls beyond a differently scaled monitor.
-fn indicator(rect: RECT) -> Option<(f64, f64)> {
+/// Where a session's cursor shows browser activity, in physical pixels: where
+/// it already rests inside the window, else near the window's top centre.
+fn indicator(rect: RECT, remembered: Option<(f64, f64)>) -> Option<(f64, f64)> {
     let (left, top) = (f64::from(rect.left), f64::from(rect.top));
-    let (width, height) = (f64::from(rect.right) - left, f64::from(rect.bottom) - top);
-    (width > 0.0 && height > 0.0).then(|| (left + width / 2.0, top + (height / 2.0).min(64.0)))
+    let (right, bottom) = (f64::from(rect.right), f64::from(rect.bottom));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let inside = |&(x, y): &(f64, f64)| (left..right).contains(&x) && (top..bottom).contains(&y);
+    let anchor = (
+        left + (right - left) / 2.0,
+        top + ((bottom - top) / 2.0).min(64.0),
+    );
+    Some(remembered.filter(inside).unwrap_or(anchor))
 }
 
-pub(crate) fn anchor(pid: i64, window: u64) -> Option<(f64, f64)> {
-    let hwnd = HWND(window as *mut _);
+/// The outer rectangle of a window `pid` shows on screen, in physical pixels.
+fn shown_rect(pid: i64, hwnd: HWND) -> Option<RECT> {
     let mut owner = 0;
     let mut rect = RECT::default();
-    // SAFETY: these queries borrow only local output buffers. A closed or
-    // recycled HWND cannot establish a matching visible browser window.
+    // SAFETY: these queries borrow only local output buffers, and fail on a
+    // window that has closed.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return None;
         }
         GetWindowRect(hwnd, &mut rect).ok()?;
-        if GetWindowThreadProcessId(hwnd, Some(&mut owner)) == 0 || i64::from(owner) != pid {
-            return None;
-        }
+        GetWindowThreadProcessId(hwnd, Some(&mut owner));
     }
-    indicator(rect)
+    (i64::from(owner) == pid).then_some(rect)
 }
 
+/// Show `session`'s cursor directly above the browser window it acts on.
 pub(crate) fn indicate(
     cursors: &cursor_overlay::CursorRegistry,
     session: &str,
@@ -118,11 +124,13 @@ pub(crate) fn indicate(
     if !OVERLAY.is_enabled(session) || !cursor_overlay::draws_cursor(session) {
         return;
     }
-    let Some((x, y)) = anchor(pid, window) else {
+    let point = shown_rect(pid, HWND(window as *mut _))
+        .and_then(|rect| indicator(rect, cursors.position(session)));
+    let Some((x, y)) = point else {
         return;
     };
-    if OVERLAY.send(session, OverlayCommand::BrowserAim { pid, window, x, y }) {
-        cursors.update_position(session, x, y);
+    if OVERLAY.send(session, OverlayCommand::PinAbove(window)) {
+        cursors.aim(session, x, y);
     }
 }
 
@@ -278,22 +286,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn browser_indicator_uses_physical_window_coordinates() {
-        let mut rect = RECT {
-            left: 3840,
-            top: -400,
-            right: 5440,
-            bottom: 800,
+    fn a_browser_cursor_stays_in_its_window_or_moves_to_the_top_centre() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
         };
-        assert_eq!(indicator(rect), Some((4640.0, -336.0)));
-        rect = RECT {
-            left: -1600,
-            top: 0,
-            right: 0,
-            bottom: 100,
-        };
-        assert_eq!(indicator(rect), Some((-800.0, 50.0)));
-        assert_eq!(indicator(RECT::default()), None);
+        let offset = rect(3840, -400, 5440, 800);
+        let short = rect(-1600, 0, 0, 100);
+        let anchor = Some((4640.0, -336.0));
+        assert_eq!(indicator(offset, None), anchor);
+        assert_eq!(indicator(short, None), Some((-800.0, 50.0)));
+
+        for inside in [(3840.0, -400.0), (5439.0, 799.0)] {
+            assert_eq!(indicator(offset, Some(inside)), Some(inside));
+        }
+        for outside in [(5440.0, 0.0), (4000.0, 800.0), (100.0, 100.0)] {
+            assert_eq!(indicator(offset, Some(outside)), anchor);
+        }
+        assert_eq!(indicator(RECT::default(), Some((0.0, 0.0))), None);
     }
 
     #[test]

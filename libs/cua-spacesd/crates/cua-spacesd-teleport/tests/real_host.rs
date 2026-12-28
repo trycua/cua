@@ -31,6 +31,7 @@ fn child_copy(name: &str, env: &[(&str, &str)]) -> String {
     let out = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env_remove("CUA_NO_UI")
+        .env_remove("CUA_ENV_TEST_SANDBOX")
         .env("REAL_HOST_HELPER", "1")
         .envs(env.iter().copied())
         .stdin(Stdio::null())
@@ -43,6 +44,16 @@ fn child_copy(name: &str, env: &[(&str, &str)]) -> String {
 
 fn is_helper() -> bool {
     std::env::var_os("REAL_HOST_HELPER").is_some()
+}
+
+/// Runs `body` directly unless CI set `CUA_ENV_TEST_SANDBOX=1`, in which case
+/// it re-invokes this test in an isolated child process with that variable removed.
+fn run_outside_sandbox(name: &str, body: impl FnOnce()) {
+    if std::env::var_os("CUA_ENV_TEST_SANDBOX").is_none() || is_helper() {
+        body();
+    } else {
+        child_copy(name, &[]);
+    }
 }
 
 const SECRETS: [&str; 5] = [
@@ -128,46 +139,61 @@ fn a_launched_app_does_not_write_into_spacesds_log() {
 
 #[test]
 fn a_launched_app_that_exits_is_reaped() {
-    let command = sh(EffectKind::AppLaunch, "exit 0");
-    let pid = RealHost.spawn(&command).unwrap();
-    // SAFETY: signal 0 only asks whether the process, a child of this one
-    // until it is reaped, is there.
-    wait_for("the app stayed a zombie", || unsafe {
-        libc::kill(pid as libc::pid_t, 0) != 0
+    run_outside_sandbox("a_launched_app_that_exits_is_reaped", || {
+        let command = sh(EffectKind::AppLaunch, "exit 0");
+        let pid = RealHost.spawn(&command).unwrap();
+        // SAFETY: signal 0 only asks whether the process, a child of this one
+        // until it is reaped, is there.
+        wait_for("the app stayed a zombie", || unsafe {
+            libc::kill(pid as libc::pid_t, 0) != 0
+        });
     });
 }
 
 /// A process the command leaves behind keeps its pipes open.
 #[test]
 fn a_command_is_done_when_it_exits_not_when_its_pipes_close() {
-    let start = Instant::now();
-    let command = sh(EffectKind::ProcessLookup, "sleep 6 & echo out").stdin(vec![0; 1 << 20]);
-    let out = RealHost.run(&command).unwrap();
-    assert!(out.success);
-    assert_eq!(out.stdout, b"out\n");
-    let took = start.elapsed();
-    assert!(took < Duration::from_secs(5), "{took:?}");
+    run_outside_sandbox(
+        "a_command_is_done_when_it_exits_not_when_its_pipes_close",
+        || {
+            let start = Instant::now();
+            let command =
+                sh(EffectKind::ProcessLookup, "sleep 6 & echo out").stdin(vec![0; 1 << 20]);
+            let out = RealHost.run(&command).unwrap();
+            assert!(out.success);
+            assert_eq!(out.stdout, b"out\n");
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(5), "{took:?}");
+        },
+    );
 }
 
 #[test]
 fn captured_output_is_bounded_and_the_child_never_blocks() {
-    let command = sh(
-        EffectKind::ProcessLookup,
-        "head -c 5000000 /dev/zero; echo end >&2",
+    run_outside_sandbox(
+        "captured_output_is_bounded_and_the_child_never_blocks",
+        || {
+            let command = sh(
+                EffectKind::ProcessLookup,
+                "head -c 5000000 /dev/zero; echo end >&2",
+            );
+            let out = RealHost.run(&command).unwrap();
+            assert!(out.success);
+            assert_eq!(out.stderr, b"end\n");
+            assert_eq!(out.stdout.len(), 1024 * 1024);
+        },
     );
-    let out = RealHost.run(&command).unwrap();
-    assert!(out.success);
-    assert_eq!(out.stderr, b"end\n");
-    assert_eq!(out.stdout.len(), 1024 * 1024);
 }
 
 #[test]
 fn a_command_that_overruns_its_deadline_is_killed() {
-    let command = sh(EffectKind::ProcessLookup, "exec sleep 30");
-    let start = Instant::now();
-    let error = RealHost
-        .run(&command.timeout(Duration::from_millis(200)))
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::TimedOut);
-    assert!(start.elapsed() < Duration::from_secs(10));
+    run_outside_sandbox("a_command_that_overruns_its_deadline_is_killed", || {
+        let command = sh(EffectKind::ProcessLookup, "exec sleep 30");
+        let start = Instant::now();
+        let error = RealHost
+            .run(&command.timeout(Duration::from_millis(200)))
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(10));
+    });
 }

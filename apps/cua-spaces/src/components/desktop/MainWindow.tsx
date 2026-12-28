@@ -153,6 +153,7 @@ export function MainWindow({
   const t = useT("spaces");
   const tc = useT("common");
   const td = useT("devices");
+  const te = useT("errors");
   const bridge = useMemo(() => bridgeProp ?? createSpacesBridge(), [bridgeProp]);
   const host = useMemo(() => hostProp ?? createHostBridge(), [hostProp]);
   const installer = useMemo(() => installerProp ?? createInstallerBridge(), [installerProp]);
@@ -188,6 +189,35 @@ export function MainWindow({
   // posts a notification and opens the approval sheet.
   const devices = useDevices(devicesBridge, Boolean(sync.identity), now);
   const [banner, setBanner] = useState<Banner>(null);
+  // Stable, so Settings and first run keep one subscription to the auth events
+  // (a new object each render would resubscribe and could miss one).
+  const { refreshAccount } = sync;
+  // The sidebar's Sign in started the attempt under way: its failure is ours to show.
+  const sidebarSignIn = useRef(false);
+  const auth = useMemo(
+    () =>
+      bridge.isNative
+        ? {
+            beginSignIn: () => {
+              sidebarSignIn.current = false;
+              return bridge.beginSignIn();
+            },
+            signOut: async () => {
+              try {
+                await bridge.signOut();
+              } catch (error) {
+                // Show who the shell says is signed in now, not a guess.
+                void refreshAccount();
+                throw error;
+              }
+            },
+            onSignedIn: (h: (identity?: string) => void) => bridge.onSignedIn(h),
+            onSignInFailed: (h: (reason: string) => void) => bridge.onSignInFailed(h),
+            onSignedOut: (h: () => void) => bridge.onSignedOut(h),
+          }
+        : undefined,
+    [bridge, refreshAccount],
+  );
   // The row's Deny (no sheet): revokes a still-pending device in one
   // click, or (a device due for re-verification) only dismisses it.
   const denyApproval = useCallback(
@@ -480,13 +510,39 @@ export function MainWindow({
     [byId, sync],
   );
 
+  const signInFailed = useCallback(
+    (reason: string) => {
+      if (!sidebarSignIn.current) return;
+      sidebarSignIn.current = false;
+      setBanner({ tone: "error", text: te("errors.settings.sign_in_failed_reason", { reason }) });
+    },
+    [te],
+  );
+  const signInFailedRef = useRef(signInFailed);
+  signInFailedRef.current = signInFailed;
+  // The browser part can fail long after `beginSignIn` answered.
+  useEffect(() => {
+    let cancelled = false;
+    const offs: Array<() => void> = [];
+    const track = (pending: Promise<() => void>) =>
+      void pending.then((off) => (cancelled ? off() : offs.push(off))).catch(() => {});
+    track(bridge.onSignInFailed((reason) => signInFailedRef.current(reason)));
+    track(
+      bridge.onSignedIn(() => {
+        sidebarSignIn.current = false;
+      }),
+    );
+    return () => {
+      cancelled = true;
+      for (const off of offs) off();
+    };
+  }, [bridge]);
   const signIn = useCallback(() => {
-    bridge.beginSignIn().catch((error: unknown) => {
-      setBanner({
-        tone: "error",
-        text: `Sign-in failed: ${error instanceof Error ? error.message : String(error)}`,
-      });
-    });
+    sidebarSignIn.current = true;
+    setBanner(null);
+    bridge
+      .beginSignIn()
+      .catch((error: unknown) => signInFailedRef.current(error instanceof Error ? error.message : String(error)));
   }, [bridge]);
 
   if (onboarding && !onboarding.completed) {
@@ -499,15 +555,7 @@ export function MainWindow({
             host={host}
             drive={driveBridge}
             loginItem={loginItem}
-            auth={
-              bridge.isNative
-                ? {
-                    beginSignIn: bridge.beginSignIn,
-                    onSignedIn: bridge.onSignedIn,
-                    onSignInFailed: bridge.onSignInFailed,
-                  }
-                : undefined
-            }
+            auth={auth}
             installerMode={onboarding.installerMode}
             identity={sync.identity}
             onOpenExternal={(url) => void bridge.openExternal(url).catch(() => {})}
@@ -872,17 +920,7 @@ export function MainWindow({
                         .catch(() => {});
                     }}
                     signedInIdentity={sync.identity}
-                    auth={
-                      bridge.isNative
-                        ? {
-                            beginSignIn: () => bridge.beginSignIn(),
-                            signOut: () => bridge.signOut(),
-                            onSignedIn: (h) => bridge.onSignedIn(h),
-                            onSignInFailed: (h) => bridge.onSignInFailed(h),
-                            onSignedOut: (h) => bridge.onSignedOut(h),
-                          }
-                        : undefined
-                    }
+                    auth={auth}
                     onOpenExternal={(url) => void bridge.openExternal(url).catch(() => {})}
                     drive={driveBridge}
                     loginItem={loginItem}

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.26.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.9...cua-spacesd-v0.26.0) (2026-12-28)
+
+
+### Features
+
+* **cua-driver:** add session pointer holds, native crops and Chrome snapshots ([#10931](https://github.com/trycua/cua/issues/10931)) ([86e3173](https://github.com/trycua/cua/commit/86e317382b552350f8fb035cb63a5ba7cd05243e))
+
+
+### Bug Fixes
+
+* **cua-teleport:** bound bundles and uploads, and clean up staged sessions ([#10915](https://github.com/trycua/cua/issues/10915)) ([518091e](https://github.com/trycua/cua/commit/518091ec2c45e8c48a0dad23ec66fe3e53d2d568))
+* **cua-vmm:** keep container egress rules, files and secrets apart and safe ([#10927](https://github.com/trycua/cua/issues/10927)) ([9874a1e](https://github.com/trycua/cua/commit/9874a1ee78fb01db26fd6e3f29c28ba499493c8b))
+* **daemon:** scope env credentials, keep encoded paths and bound MCP sessions ([#10891](https://github.com/trycua/cua/issues/10891)) ([7f9460a](https://github.com/trycua/cua/commit/7f9460ae85f4dcef3ddd26571105baed6193a807))
+
 ## [0.25.9](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.8...cua-spacesd-v0.25.9) (2026-12-28)
 
 

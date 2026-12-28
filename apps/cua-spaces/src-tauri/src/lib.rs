@@ -472,6 +472,8 @@ pub fn run() {
             commands::launch_agent_terminal,
             commands::open_space_stream,
             commands::close_space_stream,
+            commands::space_clipboard_setting,
+            commands::set_space_clipboard,
             commands::teleport_manifest,
             commands::teleport_push,
             commands::teleport_catalog,

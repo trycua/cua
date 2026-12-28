@@ -239,6 +239,10 @@ export interface SpacesBackend {
   ackNetworkNotice?(id: string): Promise<void>;
   /** `spaces.setAccess`: a Space's clipboard and/or Volume setting. */
   setAccess?(id: string, clipboard: string | null, volume: string | null): Promise<void>;
+  /** A Space's current clipboard setting (`viewing`, `ask`, or `off`), read from its record. */
+  clipboardSetting?(id: string): Promise<string>;
+  /** Sets a Space's clipboard text (`ComputerService.SetClipboard`). */
+  setClipboard?(id: string, text: string): Promise<void>;
   /** `spaces.tree`: every Space's parent, depth and whether it may make
    * children (the SDK's `Spaces.list`). */
   spaceTree?(): Promise<TreeNodeJson[]>;
@@ -730,6 +734,15 @@ export class LiveSpacesBackend implements SpacesBackend {
   async setAccess(id: string, clipboard: string | null, volume: string | null): Promise<void> {
     if (clipboard) await this.cua.spaces().setClipboard(id, clipboard);
     if (volume) await this.cua.spaces().setVolume(id, volume);
+  }
+
+  async clipboardSetting(id: string): Promise<string> {
+    return (await this.cua.spaces().resolve(id)).clipboard;
+  }
+
+  async setClipboard(id: string, text: string): Promise<void> {
+    const space = await this.cua.spaces().space(id);
+    await space.spacesd().setClipboard(text);
   }
 
   async spaceTree(): Promise<TreeNodeJson[]> {

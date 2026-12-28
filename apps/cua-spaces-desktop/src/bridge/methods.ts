@@ -234,6 +234,13 @@ export const METHODS = [
 /** A live desktop's media ticket for the page's WebCodecs player,
  * presence over the page's video (the SwiftUI app draws it natively), and
  * New Space's runtime fix on Windows ("Set up Linux support"). */
-export const ELECTRON_METHODS = ["spaces.openStream", "presence.join", "presence.publish", "presence.leave", "spaces.fixRuntime"] as const;
+export const ELECTRON_METHODS = [
+  "spaces.openStream",
+  "spaces.pasteClipboard",
+  "presence.join",
+  "presence.publish",
+  "presence.leave",
+  "spaces.fixRuntime",
+] as const;
 
 export type Method = (typeof METHODS)[number] | (typeof ELECTRON_METHODS)[number];

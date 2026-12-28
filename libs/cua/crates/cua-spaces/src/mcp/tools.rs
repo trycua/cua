@@ -494,7 +494,12 @@ async fn dispatch(
             };
             let mut plan = spaces.elastic_plan(std::slice::from_ref(&req)).await?;
             if let Some(cap) = a.max_usd_per_hour {
-                plan.pool.constraints.max_usd_per_hour = Some(cap);
+                if !(cap >= 0.0 && cap.is_finite()) {
+                    return Err(Error::invalid("max_usd_per_hour is 0 or more"));
+                }
+                // The budget's cap is the user's: a plan's own only lowers it.
+                let budget = spaces.elastic_policy().max_usd_per_hour;
+                plan.pool.constraints.max_usd_per_hour = Some(cap.min(budget));
                 plan.plan = cua_cluster::elastic::solve(
                     &plan.groups,
                     &plan.pool.hosts,
@@ -592,7 +597,23 @@ async fn dispatch(
             ))
         }
         "cloud_budget" => {
-            let a: i::CloudBudget = args(tool, a)?;
+            // It once set the caps too. A call that still asks for that is
+            // refused, never answered as if it had been a read.
+            if a.as_object()
+                .is_some_and(|o| o.values().any(|v| !v.is_null()))
+            {
+                return Err(Error::extension(
+                    "permission_denied",
+                    "cloud_budget only reads the budget: ask the user to change it with \
+                     `cua cloud budget` in their own terminal",
+                ));
+            }
+            let _: i::CloudBudget = args(tool, a)?;
+            budget_view(spaces).await
+        }
+        "cloud_budget_set" => {
+            refuse_budget_change_by_caller()?;
+            let a: i::CloudBudgetSet = args(tool, a)?;
             let mut p = spaces.elastic_policy();
             if let Some(v) = a.max_usd_per_hour {
                 if !(v >= 0.0 && v.is_finite()) {
@@ -621,13 +642,7 @@ async fn dispatch(
                 p.allow_metal = v;
             }
             spaces.set_elastic_policy(&p)?;
-            let view = spaces.elastic_view().await?;
-            Ok(ToolOutcome::json(&json!({
-                "policy": p,
-                "month_usd": view.month_usd,
-                "running_usd_per_hour": view.constraints.running_usd_per_hour,
-                "hosts": view.cloud.iter().filter(|h| h.state != "gone").count(),
-            })))
+            budget_view(spaces).await
         }
         "prewarm" => {
             let a: i::Prewarm = args(tool, a)?;
@@ -952,6 +967,33 @@ async fn dispatch(
         | "relay_unregister_space" => Err(unavailable("spaces-agents")),
         other => Err(Error::NotFound(format!("tool {other}"))),
     }
+}
+
+/// The pool's caps and what the clouds cost (`cloud_budget`).
+async fn budget_view(spaces: &Spaces) -> Result<ToolOutcome> {
+    let view = spaces.elastic_view().await?;
+    Ok(ToolOutcome::json(&json!({
+        "policy": spaces.elastic_policy(),
+        "month_usd": view.month_usd,
+        "running_usd_per_hour": view.constraints.running_usd_per_hour,
+        "hosts": view.cloud.iter().filter(|h| h.state != "gone").count(),
+    })))
+}
+
+/// Only this computer's user changes the caps: not another account through
+/// the relay, not an agent through its bridge or member key, and not a Cua
+/// agent this process runs for. A coding agent's marker (`CLAUDECODE`) is
+/// read where the call starts (the SDK), not here: a daemon keeps the
+/// environment of whoever started it first.
+fn refuse_budget_change_by_caller() -> Result<()> {
+    use crate::extension::Caller;
+    let who = match Caller::current() {
+        Caller::Owner => cua_sandbox_core::byoc::cua_agent(),
+        Caller::Relay { account, .. } => Some(format!("account {account}")),
+        Caller::Agent { name, .. } => Some(format!("agent {name}")),
+        Caller::Member { handle, .. } => Some(format!("agent {handle}")),
+    };
+    crate::elastic::refuse_budget_change_by_agent(who.as_deref())
 }
 
 /// `phase`, and for a host added by its direct address or a Space on a

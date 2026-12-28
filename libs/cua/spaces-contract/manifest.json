@@ -9,7 +9,7 @@
     "mcp_stdio",
     "mcp_streamable_http"
   ],
-  "tool_count": 123,
+  "tool_count": 124,
   "categories": [
     {
       "id": "lifecycle",
@@ -7444,7 +7444,7 @@
       "name": "cloud_plan",
       "category": "cloud",
       "description": "Show (or apply) the elastic pool's plan for some Spaces: where they go, which machines it adds, and the cost.",
-      "instructions": "The elastic pool places Spaces with on=\"auto\" (or on a linked cloud) by one solve: the user's devices first (free), then cloud hosts already running, then new cloud hosts (provider x type x region) at the least cost that fits the image's needs (kind, KVM, arch, size learned from earlier Spaces), the start-time goal, the relay's machine limit and the budget (cloud_budget). Idle cloud hosts go at the end of their paid time. cloud_plan shows the decision without doing it; pins (provider, region, instance_type, hosts, no_scale, devices_only, max_usd_per_hour) are constraints of the same solve, so an agent can inspect, adjust and apply.",
+      "instructions": "The elastic pool places Spaces with on=\"auto\" (or on a linked cloud) by one solve: the user's devices first (free), then cloud hosts already running, then new cloud hosts (provider x type x region) at the least cost that fits the image's needs (kind, KVM, arch, size learned from earlier Spaces), the start-time goal, the relay's machine limit and the budget (cloud_budget). Idle cloud hosts go at the end of their paid time. cloud_plan shows the decision without doing it; pins (provider, region, instance_type, hosts, no_scale, devices_only, max_usd_per_hour, which only lowers the budget's cap) are constraints of the same solve, so an agent can inspect, adjust and apply.",
       "platforms": [
         "macos",
         "windows",
@@ -7527,7 +7527,7 @@
             "type": "string"
           },
           "max_usd_per_hour": {
-            "description": "A $/hour cap for this plan (default: the budget's).",
+            "description": "A lower $/hour cap for this plan (default: the budget's, which it\nnever raises).",
             "format": "double",
             "type": "number"
           },
@@ -7722,8 +7722,8 @@
     {
       "name": "cloud_budget",
       "category": "cloud",
-      "description": "Read or set the elastic pool's budget and autoscale switch.",
-      "instructions": "The caps the elastic pool keeps to: it never adds a machine that would take the clouds' cost over max_usd_per_hour or this month's spend over monthly_usd, and with autoscale false it adds none. Fields given are set; the rest stay.",
+      "description": "Read the elastic pool's budget, its autoscale switch and what it spent.",
+      "instructions": "The caps the elastic pool keeps to: it never adds a machine that would take the clouds' cost over max_usd_per_hour or this month's spend over monthly_usd, and with autoscale false it adds none. It only reads: the caps are the user's to change, with `cua cloud budget`.",
       "platforms": [
         "macos",
         "windows",
@@ -7737,7 +7737,47 @@
       ],
       "metering": "free",
       "capabilities": [
-        "cloud.manage"
+        "cloud.read"
+      ],
+      "requires": [],
+      "host_requires": [],
+      "annotations": {
+        "read_only": true,
+        "destructive": false,
+        "idempotent": true,
+        "open_world": true
+      },
+      "sdk_symbol": "spaces.cloud.budget()",
+      "rust_symbol": "Spaces::elastic_policy",
+      "notes": [],
+      "result": "JSON: `policy` (`autoscale`, `max_usd_per_hour`, `monthly_usd`, `max_new_hosts`, `warm`, `interactive_slo_secs`, `routed`, `allow_metal`), `month_usd` (spent this month on elastic hosts), `running_usd_per_hour` and `hosts` (how many run).",
+      "errors": [
+        "invalid_argument"
+      ],
+      "input_schema": {
+        "properties": {},
+        "type": "object"
+      }
+    },
+    {
+      "name": "cloud_budget_set",
+      "category": "cloud",
+      "description": "Set the elastic pool's budget and switches. For a person only.",
+      "instructions": "Only for a person, never for an agent: no MCP server lists or runs it, and the daemon refuses it for an agent, a connected agent or another account. The caps limit what agents can spend in the user's clouds, so an agent that needs more asks the user to run `cua cloud budget`. Fields given are set; the rest stay.",
+      "platforms": [
+        "macos",
+        "windows",
+        "linux"
+      ],
+      "providers": [
+        "cloud",
+        "local",
+        "direct",
+        "relay"
+      ],
+      "metering": "free",
+      "capabilities": [
+        "cloud.budget"
       ],
       "requires": [],
       "host_requires": [],
@@ -7750,11 +7790,13 @@
       "sdk_symbol": "spaces.cloud.budget(_:)",
       "rust_symbol": "Spaces::set_elastic_policy",
       "notes": [],
-      "result": "JSON: `policy` (`autoscale`, `max_usd_per_hour`, `monthly_usd`, `max_new_hosts`, `warm`, `interactive_slo_secs`, `routed`, `allow_metal`), `month_usd` (spent this month on elastic hosts), `running_usd_per_hour` and `hosts` (how many run).",
+      "result": "JSON: what `cloud_budget` returns, with the new `policy`.",
       "errors": [
-        "invalid_argument"
+        "invalid_argument",
+        "permission_denied"
       ],
       "input_schema": {
+        "additionalProperties": false,
         "properties": {
           "allow_metal": {
             "description": "Let one small VM Space buy a KVM metal host (dollars an hour). Off:\nsuch a request is refused with the reason; batches of forks may\nstill buy one.",

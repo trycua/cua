@@ -110,6 +110,23 @@ impl Default for ElasticPolicy {
     }
 }
 
+/// Refuses a change of the pool's caps by `agent` (`None`: a person). The
+/// caps exist to limit what agents spend, and no change is safe to leave to
+/// them: a first cap, however low, also lets Spaces overflow into the clouds
+/// ([`ElasticPolicy::budget_set`]).
+pub fn refuse_budget_change_by_agent(agent: Option<&str>) -> Result<()> {
+    match agent {
+        None => Ok(()),
+        Some(who) => Err(Error::extension(
+            "permission_denied",
+            format!(
+                "only a person can change the cloud budget, and this call is {who}'s: ask the \
+                 user to run `cua cloud budget` in their own terminal"
+            ),
+        )),
+    }
+}
+
 /// One line of the ledger.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LedgerLine {

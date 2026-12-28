@@ -2167,14 +2167,26 @@ pub fn tools() -> Vec<Tool> {
             category: Category::Cloud,
             result: "JSON: `policy` (`autoscale`, `max_usd_per_hour`, `monthly_usd`, `max_new_hosts`, `warm`, `interactive_slo_secs`, `routed`, `allow_metal`), `month_usd` (spent this month on elastic hosts), `running_usd_per_hour` and `hosts` (how many run).",
             errors: &["invalid_argument"],
-            instructions: "The caps the elastic pool keeps to: it never adds a machine that would take the clouds' cost over max_usd_per_hour or this month's spend over monthly_usd, and with autoscale false it adds none. Fields given are set; the rest stay.",
-            capabilities: &["cloud.manage"],
+            instructions: "The caps the elastic pool keeps to: it never adds a machine that would take the clouds' cost over max_usd_per_hour or this month's spend over monthly_usd, and with autoscale false it adds none. It only reads: the caps are the user's to change, with `cua cloud budget`.",
+            capabilities: &["cloud.read"],
+            annotations: Annotations::reading(),
+            sdk_symbol: "spaces.cloud.budget()",
+            rust_symbol: "Spaces::elastic_policy",
+            ..Spec::new("cloud_budget", "Read the elastic pool's budget, its autoscale switch and what it spent.")
+        }
+        .with::<i::CloudBudget>(),
+        Spec {
+            category: Category::Cloud,
+            result: "JSON: what `cloud_budget` returns, with the new `policy`.",
+            errors: &["invalid_argument", "permission_denied"],
+            instructions: "Only for a person, never for an agent: no MCP server lists or runs it, and the daemon refuses it for an agent, a connected agent or another account. The caps limit what agents can spend in the user's clouds, so an agent that needs more asks the user to run `cua cloud budget`. Fields given are set; the rest stay.",
+            capabilities: &["cloud.budget"],
             annotations: Annotations::mutating_idempotent(),
             sdk_symbol: "spaces.cloud.budget(_:)",
             rust_symbol: "Spaces::set_elastic_policy",
-            ..Spec::new("cloud_budget", "Read or set the elastic pool's budget and autoscale switch.")
+            ..Spec::new("cloud_budget_set", "Set the elastic pool's budget and switches. For a person only.")
         }
-        .with::<i::CloudBudget>(),
+        .with::<i::CloudBudgetSet>(),
         Spec {
             category: Category::Cloud,
             result: "JSON array: each `host` and `action` (`action`: `keep` with `until` and `reason`, `cordon` with `reason`, or `remove` with `reason` and `saves_usd`).",
@@ -2248,7 +2260,7 @@ pub fn tools() -> Vec<Tool> {
 
 const PREWARM_INSTRUCTIONS: &str = "A prewarm keeps count Spaces of one shape (image, kind, cpus, memory_mb) ready on the machines the elastic pool picks (the same solve as on=\"auto\": devices first, then hosts with room, then new cloud machines, under the budget and pins). Any later create of that shape on those machines claims one in a fraction of a second, through every surface, with no extra argument; the pool keeps count ready until ttl_secs. A prewarm the budget, quotas or pins cannot fit is refused and buys nothing. End it with prewarm_remove when the burst is over.";
 
-const ELASTIC_INSTRUCTIONS: &str = "The elastic pool places Spaces with on=\"auto\" (or on a linked cloud) by one solve: the user's devices first (free), then cloud hosts already running, then new cloud hosts (provider x type x region) at the least cost that fits the image's needs (kind, KVM, arch, size learned from earlier Spaces), the start-time goal, the relay's machine limit and the budget (cloud_budget). Idle cloud hosts go at the end of their paid time. cloud_plan shows the decision without doing it; pins (provider, region, instance_type, hosts, no_scale, devices_only, max_usd_per_hour) are constraints of the same solve, so an agent can inspect, adjust and apply.";
+const ELASTIC_INSTRUCTIONS: &str = "The elastic pool places Spaces with on=\"auto\" (or on a linked cloud) by one solve: the user's devices first (free), then cloud hosts already running, then new cloud hosts (provider x type x region) at the least cost that fits the image's needs (kind, KVM, arch, size learned from earlier Spaces), the start-time goal, the relay's machine limit and the budget (cloud_budget). Idle cloud hosts go at the end of their paid time. cloud_plan shows the decision without doing it; pins (provider, region, instance_type, hosts, no_scale, devices_only, max_usd_per_hour, which only lowers the budget's cap) are constraints of the same solve, so an agent can inspect, adjust and apply.";
 
 const CLOUD_STATUS_RESULT: &str = "JSON: `default_on`, `providers` (each `name`, `title`, `tier` (`vm`: a VM that provides Spaces, `sandbox`: one sandbox per Space), `connected`, `default`, `credentials` (`found`, `source`), `account`, `profile`, `region`, `zone`, `project`, `environment`, `label` (\"AWS · us-west-2\"), `ttl_hours`, `kinds` (each `image`, `kind`, `supported`, `reason`, `machine_type`, `usd_per_hour`), `auth` (`cli`, `oidc` or `sealed` once connected), `status` (`connected`, `waiting-for-approval`, `not-connected`, or `failed` when the link was revoked), `budget_usd_month` and `max_size` when set, `spent_month` (estimated US dollars this calendar month), `running` (machines Cua runs there now), `approval` (`connection` or `limits` while a person's approval is pending, else absent) and, for `sealed`, `holders` (the devices that can open the API token now; at least one must be online for machines to be made there unattended)) and `resources` (what Cua created: `provider`, `id`, `type`, `space`, `region`, `state`, `created`, `expires`, `expired`).";
 
@@ -2307,6 +2319,7 @@ pub fn canonical(name: &str) -> &str {
 /// Their capabilities are never granted to an agent.
 pub const PERSON_ONLY_TOOLS: &[&str] = &[
     "cloud_approve",
+    "cloud_budget_set",
     "agent_threads",
     "agent_thread_read",
     "agent_sign_in",
@@ -2605,6 +2618,19 @@ mod tests {
             assert!(t.instructions.contains("Only for a person"), "{name}");
         }
         assert!(!person_only("cloud_connect"));
+    }
+
+    /// An agent reads the budget; only a person's tool takes a new cap.
+    #[test]
+    fn the_budget_an_agent_reads_takes_no_new_cap() {
+        let read = tool("cloud_budget").unwrap();
+        assert!(!person_only("cloud_budget"));
+        assert!(read.annotations.read_only);
+        let fields = read.input_schema["properties"].as_object();
+        assert!(fields.is_none_or(|p| p.is_empty()), "{fields:?}");
+        assert!(person_only("cloud_budget_set"));
+        let set = tool("cloud_budget_set").unwrap();
+        assert!(set.input_schema["properties"]["monthly_usd"].is_object());
     }
 
     #[test]

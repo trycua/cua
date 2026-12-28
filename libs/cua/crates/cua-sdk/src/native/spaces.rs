@@ -151,6 +151,7 @@ pub const SPACES_TOOL_METHODS: &[(&str, &str)] = &[
     ("cloud_add_host", "Spaces.cloud_add_host"),
     ("cloud_remove_host", "Spaces.cloud_remove_host"),
     ("cloud_budget", "Spaces.cloud_budget"),
+    ("cloud_budget_set", "Spaces.cloud_budget"),
     ("cloud_reconcile", "Spaces.cloud_reconcile"),
     ("prewarm", "Spaces.prewarm"),
     ("prewarm_list", "Spaces.prewarms"),
@@ -3308,6 +3309,13 @@ impl Host {
     }
 
     async fn tool(&self, name: &str, arguments: Value) -> Result<ToolOut> {
+        // A coding agent's shell is known here, in the process that calls,
+        // and not in the daemon.
+        if cua_spaces::contract::canonical(name) == "cloud_budget_set" {
+            cua_spaces::elastic::refuse_budget_change_by_agent(
+                cua_sandbox_core::byoc::caller_agent().as_deref(),
+            )?;
+        }
         match self {
             Host::Embedded(spaces) => {
                 let o = match cua_spaces::agents::keys::is_app_method(name) {

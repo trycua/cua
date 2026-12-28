@@ -43,9 +43,8 @@
 # real Apple-Silicon macOS host (self-hosted CI runner), never GitHub-hosted.
 #
 # The CuaDriverLocal.app and Cua Spacesd.app bundles must already be built AND
-# code-signed with a stable, cert-backed identity (a self-signed dev cert for
-# local use, or the Developer ID cert in CI — ad-hoc signatures do NOT hold the
-# seeded TCC grants). Pass their paths via DRIVER_APP / SPACESD_APP.
+# code-signed with Cua's Apple Developer ID (checked below: ad-hoc, self-signed
+# and other teams' signatures are refused). Pass their paths via DRIVER_APP / SPACESD_APP.
 # cua-spacesd is the only in-guest daemon: it also receives teleports and
 # files (TeleportService), so there is no separate receiver binary any more.
 set -euo pipefail
@@ -64,7 +63,13 @@ REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
 GOLDEN_SRC="$REPO_ROOT/apps/cua-spaces/scripts/golden"
 LUME_API="${LUME_API:-http://127.0.0.1:7777}"
 
-vmip() { curl -s "$LUME_API/lume/vms/$GOLDEN" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("ipAddress") or "")'; }
+# curl for the Lume API with its token, kept out of the process arguments.
+lume_curl() {
+  local token="${LUME_API_TOKEN:-}"
+  [ -n "$token" ] || token="$(cat "${LUME_HOME:-$HOME/.lume}/server.token" 2>/dev/null || cat "$HOME/.lume/server.token" 2>/dev/null || true)"
+  curl -K <(printf 'header = "Authorization: Bearer %s"\n' "$token") "$@"
+}
+vmip() { lume_curl -s "$LUME_API/lume/vms/$GOLDEN" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("ipAddress") or "")'; }
 
 # --- fast gates, before anything expensive ----------------------------------
 # Milliseconds. The alternative is learning an hour in, or — worse — at publish.
@@ -109,7 +114,7 @@ lume delete "$GOLDEN" --force >/dev/null 2>&1 || true
 lume clone "$BASE_IMAGE" "$GOLDEN"
 # Never `lume run --no-display`; drive it through the API so no window opens on
 # the runner's desktop.
-curl -s -X POST "$LUME_API/lume/vms/$GOLDEN/run" -H 'content-type: application/json' \
+lume_curl -s -X POST "$LUME_API/lume/vms/$GOLDEN/run" -H 'content-type: application/json' \
   -d '{"noDisplay":true,"vnc":"enabled"}' --max-time 10 >/dev/null
 
 echo "==> Waiting for SSH"
@@ -132,13 +137,15 @@ STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cua-golden-stage.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 ditto "$DRIVER_APP" "$STAGE_DIR/CuaDriverLocal.app"
 ditto "$SPACESD_APP" "$STAGE_DIR/Cua Spacesd.app"
-# A staged copy must still be certificate-backed; an ad-hoc signature does not
-# hold the TCC grants the golden seeds, and the failure is silent until a clone
-# prompts for Accessibility.
-for b in "$STAGE_DIR/CuaDriverLocal.app" "$STAGE_DIR/Cua Spacesd.app"; do
-  codesign -dv --verbose=2 "$b" 2>&1 | grep -q "TeamIdentifier=" \
-    || { echo "FATAL: $b is not certificate-backed (ad-hoc signatures do not hold seeded TCC grants)" >&2; exit 1; }
-done
+# The staged copies must be intact Cua Developer ID builds. An ad-hoc signature
+# does not hold the TCC grants the golden seeds, and the failure is silent until
+# a clone prompts for Accessibility.
+# shellcheck source=golden/_verify.sh
+. "$GOLDEN_SRC/_verify.sh"
+verify_cua_app "$STAGE_DIR/CuaDriverLocal.app" "$CUA_DRIVER_BUNDLE_ID" \
+  || { echo "FATAL: $DRIVER_APP is not a Cua Developer ID build" >&2; exit 1; }
+verify_cua_app "$STAGE_DIR/Cua Spacesd.app" "$CUA_SPACESD_BUNDLE_ID" \
+  || { echo "FATAL: $SPACESD_APP is not a Cua Developer ID build" >&2; exit 1; }
 
 # --- the whole provisioning phase, from the ONE definition of a golden -------
 # Everything a golden contains, in order, ending with the sanitizer and the

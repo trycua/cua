@@ -15,6 +15,7 @@ import pytest
 from e2b import (
     AsyncSandbox,
     CommandExitException,
+    InvalidArgumentException,
     SandboxException,
 )
 from e2b._backend import set_backend
@@ -30,13 +31,18 @@ def backend():
     set_backend(None)
 
 
-async def test_create_from_a_snapshot_with_the_rollout_options(backend):
-    sb = await AsyncSandbox.create(
-        template="baked-world", timeout=7200, allow_internet_access=False, request_timeout=30
-    )
+async def test_create_with_the_rollout_options(backend):
+    """A new VM takes `allow_internet_access=False`; a fork of a snapshot has
+    the snapshot's network, so there it is refused, not ignored."""
+    backend.checkpoints.add("baked-world")
+    options = {"timeout": 7200, "request_timeout": 30}
+    sb = await AsyncSandbox.create(template="linux", allow_internet_access=False, **options)
     assert backend.machines[sb.sandbox_id].network == "none"
     assert backend.machines[sb.sandbox_id].lifetime[0] == 7200
-    sb2 = await AsyncSandbox.create(template="baked-world", allow_internet_access=True)
+    with pytest.raises(InvalidArgumentException):
+        await AsyncSandbox.create(template="baked-world", allow_internet_access=False, **options)
+    assert len(backend.machines) == 1
+    sb2 = await AsyncSandbox.create(template="baked-world", **options)
     assert backend.machines[sb2.sandbox_id].network is None
 
 

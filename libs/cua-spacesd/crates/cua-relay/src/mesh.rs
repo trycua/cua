@@ -46,18 +46,57 @@
 //! for each one kept the relay serializing megabytes several times a second
 //! under reconnect churn (20 Nov 2026). The registry is also soft state: every node registers
 //! again when it reconnects, so a lost write costs at most a reconnect.
+//!
+//! **Joining and revoking.** A credential is checked before the WebSocket
+//! upgrade, and the upgrade and the hello then take as long as the client
+//! likes. So a connection keeps what it authenticated with ([`Joining`]) and
+//! [`check_join`] decides again, under the locks of the insert, when its node
+//! is registered and when its connection goes live. Whoever revokes a
+//! credential changes its store first and then drops the nodes that used it:
+//! a join either sees the change or is dropped by it. An account erasure
+//! changes several stores, so it keeps the account out of the mesh for as long
+//! as it runs ([`Relay::begin_erase`]); from then on `grants` refuses the
+//! account tokens issued before it.
+//!
+//! **Limits per account.** A node key costs its client nothing, so whatever
+//! an account can use up is counted per account, not per key:
+//!
+//! - it keeps at most [`MAX_CLIENTS_PER_ACCOUNT`] client nodes, and one
+//!   enrolled device at most [`MAX_CLIENTS_PER_DEVICE`] of them. A new node
+//!   past that replaces the one offline for longest; when every one of them is
+//!   connected, the new node is refused. (Machines are capped by the directory,
+//!   one node each.)
+//! - it adds at most [`MAX_NEW_NODES_PER_WINDOW`] nodes to the registry, and
+//!   makes at most [`MAX_ACCOUNT_CONNECTS_PER_WINDOW`] client connects, per
+//!   [`CONNECT_WINDOW`].
+//!
+//! A refused join changes nothing, so it never causes a registry write. The
+//! pairing requests a static relay holds are capped per client too
+//! ([`PairSource`]).
+//!
+//! **Lock order** (outermost first; skipping some is fine, going back is not):
+//!
+//! 1. `writing` (the registry file)
+//! 2. `Relay::machines`
+//! 3. `nodes`
+//! 4. `pairs`
+//! 5. `conns`
+//! 6. one leaf at a time: a connection's `allowed`, `joining`, `pending`,
+//!    `denied`, `pair_seen`, `new_nodes`, and the locks inside the directory,
+//!    the device store (its audit log too), `grants` and [`crate::erasure`],
+//!    which never call back into the mesh.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash as _, Hasher as _};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::ws::{close_code, CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, State};
+use axum::http::{header, Extensions, HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
 use cua_mesh::proto::{self, ClientMsg, Grant, Mode, NodeKind, PeerInfo, ServerMsg};
 use cua_mesh::{PublicKey, SecretKey};
@@ -65,12 +104,13 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, Notify};
+use tokio_util::sync::CancellationToken;
 
 use crate::devices::AuditEvent;
 use crate::directory::MACHINE_TOKEN_PREFIX;
 use crate::meter::MeterStream;
 use crate::oidc::Identity;
-use crate::server::{account_token, bearer, Registrant, Relay};
+use crate::server::{account_token, bearer, Machine, Registrant, Relay};
 use crate::storage::{store, Storage};
 use crate::valid_machine_id;
 
@@ -80,6 +120,8 @@ const MAX_ACCOUNT_SESSION: Duration = Duration::from_secs(12 * 3600);
 /// A connection that says nothing for this long is dropped (nodes ping
 /// every 15 s).
 const IDLE: Duration = Duration::from_secs(60);
+/// How long a connection the relay ended may take to receive the reason.
+const CLOSE_FLUSH: Duration = Duration::from_secs(2);
 /// Nodes not seen for this long are forgotten.
 const FORGET_AFTER_SECS: u64 = 30 * 86_400;
 /// Unpaired static-relay clients connected at once.
@@ -100,6 +142,30 @@ const DENY_FOR: Duration = Duration::from_secs(30);
 /// relay: the node's own backoff keeps well under this).
 const MAX_CONNECTS_PER_WINDOW: usize = 10;
 const CONNECT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Client nodes one account may have in the registry, connected or not.
+/// Enough for every device an account may enroll
+/// ([`crate::devices::MAX_DEVICES_PER_ACCOUNT`]) to run four.
+pub const MAX_CLIENTS_PER_ACCOUNT: usize = 256;
+/// Client nodes one enrolled device may have among them, so one device cannot
+/// push out the others'.
+pub const MAX_CLIENTS_PER_DEVICE: usize = 64;
+/// Client connects one account may make per [`CONNECT_WINDOW`], over all its
+/// node keys: a full account reconnects four times over.
+pub const MAX_ACCOUNT_CONNECTS_PER_WINDOW: usize = 4 * MAX_CLIENTS_PER_ACCOUNT;
+/// Nodes one account or static token may add to the registry per
+/// [`CONNECT_WINDOW`] (or as many as it may have machines, if that is more).
+/// Each is a registry write; a node that comes back with its key is not new.
+pub const MAX_NEW_NODES_PER_WINDOW: usize = 60;
+
+/// Pairing requests waiting for their machine's answer, in all ...
+const MAX_PENDING_PAIRS: usize = 1024;
+/// ... from one [`PairSource`] (clients behind one address share it) ...
+const MAX_PENDING_PAIRS_PER_SOURCE: usize = 64;
+/// ... and from one node.
+const MAX_PENDING_PAIRS_PER_NODE: usize = 8;
+/// How long a machine has to answer a pairing request.
+const PAIR_ANSWER_WITHIN: Duration = Duration::from_secs(30);
 /// How long a refused connect is held open before the refusal is sent.
 const LIMITED_HOLD_S: u64 = 5;
 /// A node that keeps being refused is logged on its first refusal, then once
@@ -147,7 +213,8 @@ enum Owner {
     /// A hosted machine.
     Machine {
         id: String,
-        /// `account:<owner>` or `static:<token index>`.
+        /// `account:<owner>` or `static:<token tag>`
+        /// ([`Relay::registrant_name`]).
         registrant: String,
     },
     /// A client device of an account.
@@ -163,6 +230,163 @@ enum Owner {
     },
     /// A client of a static-token relay (peers only by pairing).
     Static,
+}
+
+impl Owner {
+    /// The account or static token its nodes count against (`None`: a static
+    /// relay's client, which is only stored once a machine accepted it).
+    fn registrant(&self) -> Option<String> {
+        match self {
+            Self::Machine { registrant, .. } => Some(registrant.clone()),
+            Self::Account { account, .. } => Some(crate::server::account_registrant(account)),
+            Self::Static => None,
+        }
+    }
+}
+
+/// Whether a machine's registrant is an account (else a static token).
+fn is_account(registrant: &str) -> bool {
+    registrant.starts_with("account:")
+}
+
+/// What a connection authenticated with, kept so the join can be checked
+/// again when it is committed.
+struct Joining {
+    owner: Owner,
+    /// Hash of the machine token (a machine of an account).
+    token_sha256: Option<String>,
+    /// Withdrawn when the account is erased (a client of an account).
+    ticket: Option<JoinTicket>,
+}
+
+/// An account client's entry in [`MeshState::joining`] until it is live.
+struct JoinTicket {
+    mesh: Arc<MeshState>,
+    id: u64,
+    /// When its account token was issued.
+    issued_at: Option<u64>,
+}
+
+impl JoinTicket {
+    fn new(mesh: &Arc<MeshState>, who: &Identity) -> Self {
+        let id = mesh.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        mesh.joining
+            .lock()
+            .expect("joining")
+            .insert(id, (who.account.clone(), who.user.clone()));
+        Self {
+            mesh: mesh.clone(),
+            id,
+            issued_at: who.issued_at,
+        }
+    }
+
+    /// Whether no erasure of its account withdrew it.
+    fn is_valid(&self) -> bool {
+        self.mesh
+            .joining
+            .lock()
+            .expect("joining")
+            .contains_key(&self.id)
+    }
+}
+
+impl Drop for JoinTicket {
+    fn drop(&mut self) {
+        self.mesh.joining.lock().expect("joining").remove(&self.id);
+    }
+}
+
+/// Why a node may not join: an HTTP answer before the upgrade, a close frame
+/// after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Refusal {
+    status: StatusCode,
+    code: u16,
+    reason: &'static str,
+}
+
+impl Refusal {
+    const fn new(status: StatusCode, code: u16, reason: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            reason,
+        }
+    }
+
+    const DRAINING: Self = Self::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        proto::CLOSE_RELAY_CHANGED,
+        "the relay is restarting: reconnect",
+    );
+    const MACHINE_REVOKED: Self = Self::new(
+        StatusCode::UNAUTHORIZED,
+        proto::CLOSE_ERASED,
+        "the machine was removed or its token was replaced",
+    );
+    const DETACHED: Self = Self::new(
+        StatusCode::FORBIDDEN,
+        proto::CLOSE_ERASED,
+        crate::api::DETACHED_MESSAGE,
+    );
+    const ACCOUNT_MACHINE: Self = Self::new(
+        StatusCode::CONFLICT,
+        close_code::POLICY,
+        "machine id is registered to an account",
+    );
+    const OTHER_TOKEN: Self = Self::new(
+        StatusCode::CONFLICT,
+        close_code::POLICY,
+        "machine id joined with another token",
+    );
+    const TOKEN_LIMIT: Self = Self::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        close_code::AGAIN,
+        "machine limit for this token reached",
+    );
+    const TOO_MANY_UNPAIRED: Self = Self::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        close_code::AGAIN,
+        "too many unpaired mesh clients; retry later",
+    );
+    const ACCOUNT_LIMIT: Self = Self::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        close_code::AGAIN,
+        "mesh client limit for this account reached: disconnect one first",
+    );
+    const DEVICE_LIMIT: Self = Self::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        close_code::AGAIN,
+        "mesh client limit for this device reached: disconnect one first",
+    );
+    /// The node waits as long as the reason says ([`proto::parse_retry_after`]):
+    /// one [`CONNECT_WINDOW`].
+    const TOO_MANY_NEW: Self = Self::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        proto::CLOSE_RATE_LIMITED,
+        "too many new mesh nodes: retry after 60 s",
+    );
+    const DEVICE: Self = Self::new(
+        StatusCode::FORBIDDEN,
+        proto::CLOSE_DEVICE,
+        "the device is no longer enrolled or was revoked",
+    );
+    const ERASED: Self = Self::new(
+        StatusCode::UNAUTHORIZED,
+        proto::CLOSE_ERASED,
+        crate::erasure::ERASED,
+    );
+    const OTHER_OWNER: Self = Self::new(
+        StatusCode::CONFLICT,
+        close_code::POLICY,
+        "this node key belongs to another owner",
+    );
+    const REPLACED: Self = Self::new(
+        StatusCode::CONFLICT,
+        proto::CLOSE_REPLACED,
+        "replaced: another connection of the same node took over",
+    );
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +413,14 @@ struct Node {
     /// enters `conns`.
     #[serde(skip)]
     generation: u64,
+    /// Hash of the machine token it last registered with (a machine of an
+    /// account; `None` for entries loaded from disk).
+    #[serde(skip)]
+    token_sha256: Option<String>,
+    /// Registered by a join whose connection is not live yet: in use, though
+    /// not in `conns`.
+    #[serde(skip)]
+    joining: bool,
 }
 
 impl Node {
@@ -213,6 +445,7 @@ impl Node {
                 email: email.clone(),
                 name: name.clone(),
                 auth_time: None,
+                issued_at: None,
                 mfa: false,
                 azp: None,
                 orgs: Vec::new(),
@@ -251,6 +484,14 @@ struct Persisted {
 
 struct Conn {
     tx: mpsc::Sender<Message>,
+    /// Who this connection authenticated as (its node may meanwhile be
+    /// registered again by a newer one).
+    owner: Owner,
+    /// Hash of the machine token (a machine of an account).
+    token_sha256: Option<String>,
+    /// Cancelled when the relay ends the connection: nothing more is read
+    /// from it, whether or not the node honours the close frame.
+    ended: CancellationToken,
     generation: u64,
     since: Instant,
     /// Peer keys this node may send relayed packets to.
@@ -266,9 +507,65 @@ struct Conn {
     netmap_deferred: bool,
 }
 
+impl Conn {
+    fn new(
+        tx: mpsc::Sender<Message>,
+        owner: Owner,
+        generation: u64,
+        allowed: Arc<RwLock<HashSet<PublicKey>>>,
+    ) -> Self {
+        Self {
+            tx,
+            owner,
+            token_sha256: None,
+            ended: CancellationToken::new(),
+            generation,
+            since: Instant::now(),
+            allowed,
+            netmap_hash: None,
+            netmap_deferred: false,
+        }
+    }
+
+    /// Ends the connection now: it relays nothing more and is told why.
+    fn end(self, code: u16, reason: &str) {
+        self.allowed.write().expect("allowed").clear();
+        let _ = self.tx.try_send(close(code, reason));
+        self.ended.cancel();
+    }
+}
+
+/// Who a pairing request counts against. A static relay's client makes up its
+/// own node key, so that key alone would limit nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum PairSource {
+    Account(String),
+    /// The client's address, or its /64 (one IPv6 host has a whole /64).
+    Network(IpAddr),
+    /// The address is not known (a relay served without a TCP peer).
+    Node(PublicKey),
+}
+
+impl PairSource {
+    fn new(owner: &Owner, ip: Option<IpAddr>, node: PublicKey) -> Self {
+        match (owner, ip) {
+            (Owner::Account { account, .. }, _) => Self::Account(account.clone()),
+            (_, Some(IpAddr::V6(ip))) => {
+                let network = u128::from(ip) & (u128::MAX << 64);
+                Self::Network(Ipv6Addr::from(network).into())
+            }
+            (_, Some(ip)) => Self::Network(ip),
+            (_, None) => Self::Node(node),
+        }
+    }
+}
+
 struct PendingPair {
     client: PublicKey,
+    source: PairSource,
     machine_id: String,
+    /// The node the request was sent to: only its answer counts.
+    machine_key: PublicKey,
     expires: Instant,
 }
 
@@ -300,6 +597,10 @@ pub struct MeshState {
     pairs: Mutex<BTreeSet<(String, PublicKey)>>,
     conns: Mutex<HashMap<PublicKey, Conn>>,
     pending: Mutex<HashMap<String, PendingPair>>,
+    joining: Mutex<HashMap<u64, (String, String)>>,
+    /// Held while the registry is encoded and written, so an older snapshot
+    /// never lands on disk after a newer one (an erased account's).
+    writing: Mutex<()>,
     generation: AtomicU64,
     kick: Notify,
     dirty: Notify,
@@ -325,7 +626,12 @@ pub struct MeshState {
     /// Sessions refused by an enforced plan since start.
     sessions_refused: AtomicU64,
     /// When each node connected lately (see [`MeshState::admit`]).
-    connects: Mutex<HashMap<PublicKey, VecDeque<Instant>>>,
+    connects: Mutex<Recent<PublicKey>>,
+    /// When each account's clients connected lately, whatever their keys.
+    account_connects: Mutex<Recent<String>>,
+    /// When each registrant ([`Owner::registrant`]) lately added a node to the
+    /// registry.
+    new_nodes: Mutex<Recent<String>>,
     /// Connects turned away for coming too often since start.
     reconnects_limited: AtomicU64,
     /// Duration of the most recent network map recomputation in microseconds.
@@ -376,24 +682,26 @@ impl MeshState {
             None => Persisted::default(),
         };
         let now = crate::assertion::now_secs();
+        let mut nodes: HashMap<PublicKey, Node> = persisted
+            .nodes
+            .into_iter()
+            .filter(|n| !n.ephemeral && n.last_seen + FORGET_AFTER_SECS > now)
+            .map(|mut n| {
+                // Registries written before endpoints stopped being
+                // persisted still carry them.
+                n.endpoints.clear();
+                (n.node_key, n)
+            })
+            .collect();
+        trim_accounts(&mut nodes);
         Ok(Self {
             path,
-            nodes: Mutex::new(
-                persisted
-                    .nodes
-                    .into_iter()
-                    .filter(|n| !n.ephemeral && n.last_seen + FORGET_AFTER_SECS > now)
-                    .map(|mut n| {
-                        // Registries written before endpoints stopped being
-                        // persisted still carry them.
-                        n.endpoints.clear();
-                        (n.node_key, n)
-                    })
-                    .collect(),
-            ),
+            nodes: Mutex::new(nodes),
             pairs: Mutex::new(persisted.pairs.into_iter().collect()),
             conns: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            joining: Mutex::default(),
+            writing: Mutex::new(()),
             generation: AtomicU64::new(0),
             kick: Notify::new(),
             dirty: Notify::new(),
@@ -406,6 +714,8 @@ impl MeshState {
             denied: Mutex::new(HashMap::new()),
             sessions_refused: AtomicU64::new(0),
             connects: Mutex::default(),
+            account_connects: Mutex::default(),
+            new_nodes: Mutex::default(),
             reconnects_limited: AtomicU64::new(0),
             recompute_last_us: AtomicU64::new(0),
             netmap_deferred: AtomicU64::new(0),
@@ -436,27 +746,33 @@ impl MeshState {
     }
 
     /// Account deletion: forgets `account`'s nodes (its client devices and
-    /// the machines it registered, or any of `machines`), their pairings,
-    /// connections, pending pairs and activity, then rewrites the registry.
-    /// Returns the nodes removed. Callers follow with [`Self::changed`] so
-    /// the remaining nodes' maps drop the removed peers.
+    /// the machines it registered), their pairings (those of `machines`
+    /// too), connections, pending pairs and activity, then rewrites the
+    /// registry. A client of the account that authenticated before this and
+    /// has not joined yet is refused when it does. Returns the nodes removed.
+    /// Callers follow with [`Self::changed`] so the remaining nodes' maps
+    /// drop the removed peers.
     pub fn erase_account(&self, account: &str, machines: &[String]) -> std::io::Result<usize> {
-        let registrant = format!("account:{account}");
+        let registrant = crate::server::account_registrant(account);
+        let mine = |owner: &Owner| match owner {
+            Owner::Account {
+                user, account: a, ..
+            } => a == account || user == account,
+            Owner::Machine { registrant: r, .. } => *r == registrant,
+            Owner::Static => false,
+        };
         let mut removed_keys: HashSet<PublicKey> = HashSet::new();
         let mut removed_machines: HashSet<String> = machines.iter().cloned().collect();
         {
             let mut nodes = self.nodes.lock().expect("nodes");
+            let mut pairs = self.pairs.lock().expect("pairs");
+            let mut conns = self.conns.lock().expect("conns");
+            self.joining
+                .lock()
+                .expect("joining")
+                .retain(|_, (a, user)| a != account && user != account);
             nodes.retain(|key, n| {
-                let mine = match &n.owner {
-                    Owner::Account {
-                        user, account: a, ..
-                    } => a == account || user == account,
-                    Owner::Machine {
-                        id,
-                        registrant: reg,
-                    } => *reg == registrant || machines.contains(id),
-                    Owner::Static => false,
-                };
+                let mine = mine(&n.owner);
                 if mine {
                     removed_keys.insert(*key);
                     if let Some(id) = n.machine_id() {
@@ -465,18 +781,19 @@ impl MeshState {
                 }
                 !mine
             });
-        }
-        self.pairs
-            .lock()
-            .expect("pairs")
-            .retain(|(m, c)| !removed_machines.contains(m) && !removed_keys.contains(c));
-        {
-            let mut conns = self.conns.lock().expect("conns");
-            for key in &removed_keys {
-                if let Some(conn) = conns.remove(key) {
-                    let _ = conn
-                        .tx
-                        .try_send(close(proto::CLOSE_ERASED, "the account was erased"));
+            // An id someone else registered since is theirs.
+            for id in nodes.values().filter_map(Node::machine_id) {
+                removed_machines.remove(id);
+            }
+            pairs.retain(|(m, c)| !removed_machines.contains(m) && !removed_keys.contains(c));
+            let ended: Vec<PublicKey> = conns
+                .iter()
+                .filter(|(k, c)| removed_keys.contains(k) || mine(&c.owner))
+                .map(|(k, _)| *k)
+                .collect();
+            for key in ended {
+                if let Some(conn) = conns.remove(&key) {
+                    conn.end(Refusal::ERASED.code, Refusal::ERASED.reason);
                 }
             }
         }
@@ -496,6 +813,136 @@ impl MeshState {
         self.storage.record(store::MESH, &saved);
         saved?;
         Ok(removed_keys.len())
+    }
+
+    /// Drops account machine `id` where its machine token no longer stands
+    /// (replaced, removed, or its Space detached): its node is forgotten and
+    /// its connection ends now. Call it after the directory changed. Whoever
+    /// took the id since keeps it. Returns the nodes forgotten.
+    pub(crate) fn drop_machine(&self, relay: &Relay, id: &str) -> usize {
+        self.drop_owned(
+            |owner, token| match owner {
+                Owner::Machine { id: m, registrant } if m == id => registrant
+                    .strip_prefix("account:")
+                    .is_some_and(|account| !relay.machine_token_stands(id, account, token)),
+                _ => false,
+            },
+            Refusal::MACHINE_REVOKED,
+        )
+    }
+
+    /// Drops `account`'s client nodes whose device `revoked` says is gone.
+    /// Call it after the device store changed.
+    pub(crate) fn drop_devices(&self, account: &str, revoked: impl Fn(&str) -> bool) {
+        self.drop_owned(
+            |owner, _| {
+                matches!(owner, Owner::Account { account: a, device: Some(d), .. }
+                    if a == account && revoked(d))
+            },
+            Refusal::DEVICE,
+        );
+    }
+
+    /// Forgets the nodes and ends the connections `gone` picks by their owner
+    /// and the hash of their machine token. Returns the nodes forgotten.
+    fn drop_owned(&self, gone: impl Fn(&Owner, Option<&str>) -> bool, why: Refusal) -> usize {
+        let (mut dropped, mut stored, mut forgotten) = (false, false, 0);
+        {
+            let mut nodes = self.nodes.lock().expect("nodes");
+            let mut conns = self.conns.lock().expect("conns");
+            let ended: Vec<PublicKey> = conns
+                .iter()
+                .filter(|(_, c)| gone(&c.owner, c.token_sha256.as_deref()))
+                .map(|(k, _)| *k)
+                .collect();
+            for key in ended {
+                if let Some(conn) = conns.remove(&key) {
+                    dropped = true;
+                    conn.end(why.code, why.reason);
+                }
+            }
+            nodes.retain(|key, n| {
+                if !gone(&n.owner, n.token_sha256.as_deref()) {
+                    return true;
+                }
+                dropped = true;
+                stored |= !n.ephemeral;
+                // The connection it was replacing is still good.
+                let live = conns.get(key).is_some_and(|live| {
+                    n.owner = live.owner.clone();
+                    n.token_sha256 = live.token_sha256.clone();
+                    n.generation = live.generation;
+                    n.joining = false;
+                    true
+                });
+                forgotten += usize::from(!live);
+                live
+            });
+        }
+        if stored {
+            self.dirty.notify_one();
+        }
+        if dropped {
+            self.changed();
+        }
+        forgotten
+    }
+
+    /// Whether a machine is connected as `id` with a static relay token.
+    pub(crate) fn static_connected(&self, id: &str) -> bool {
+        self.machine_connected(id, |registrant| !is_account(registrant))
+    }
+
+    /// Whether `account`'s machine `id` is connected.
+    pub(crate) fn account_connected(&self, id: &str, account: &str) -> bool {
+        let owner = crate::server::account_registrant(account);
+        self.machine_connected(id, |registrant| registrant == owner)
+    }
+
+    fn machine_connected(&self, id: &str, by: impl Fn(&str) -> bool) -> bool {
+        self.conns.lock().expect("conns").values().any(|c| {
+            matches!(&c.owner, Owner::Machine { id: m, registrant } if m == id && by(registrant))
+        })
+    }
+
+    /// Whether another static token than `registrant` claims machine `id`.
+    pub(crate) fn claimed_by_other(&self, relay: &Relay, id: &str, registrant: &str) -> bool {
+        claimed_by_other(relay, &self.nodes.lock().expect("nodes"), id, registrant)
+    }
+
+    /// The ids of the machines connected as `registrant`.
+    pub(crate) fn connected_ids(&self, registrant: &str) -> HashSet<String> {
+        connected_ids(&self.conns.lock().expect("conns"), registrant)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Forgets what an offline static machine left under `id` (its node,
+    /// pairings and unanswered pairing requests) once an account has
+    /// registered that id.
+    pub(crate) fn forget_static(&self, relay: &Relay, id: &str) {
+        let forgotten = {
+            let mut nodes = self.nodes.lock().expect("nodes");
+            let mut pairs = self.pairs.lock().expect("pairs");
+            if relay.directory.get(id).is_none() {
+                return;
+            }
+            let before = nodes.len() + pairs.len();
+            nodes.retain(|_, n| {
+                !matches!(&n.owner, Owner::Machine { id: m, registrant }
+                    if m == id && !is_account(registrant))
+            });
+            pairs.retain(|(m, _)| m != id);
+            self.pending
+                .lock()
+                .expect("pending")
+                .retain(|_, p| p.machine_id != id);
+            before != nodes.len() + pairs.len()
+        };
+        if forgotten {
+            self.dirty.notify_one();
+            self.changed();
+        }
     }
 
     /// Forgets the endpoints of every node that has been offline for more
@@ -593,6 +1040,7 @@ impl MeshState {
         let Some(path) = &self.path else {
             return Ok(());
         };
+        let _writing = self.writing.lock().expect("writing");
         let json = self.encode().map_err(std::io::Error::other)?;
         crate::assertion::write_private(path, &json)
     }
@@ -601,26 +1049,8 @@ impl MeshState {
     /// shutdown, or a test standing in for a crash).
     pub fn disconnect_all(&self) {
         for (_, conn) in self.conns.lock().expect("conns").drain() {
-            let _ = conn.tx.try_send(close(
-                proto::CLOSE_RELAY_CHANGED,
-                "the relay is restarting: reconnect",
-            ));
+            conn.end(Refusal::DRAINING.code, Refusal::DRAINING.reason);
         }
-    }
-
-    /// Connected static-relay clients no machine has accepted yet.
-    fn anonymous(&self) -> usize {
-        let nodes = self.nodes.lock().expect("nodes");
-        let pairs = self.pairs.lock().expect("pairs");
-        self.conns
-            .lock()
-            .expect("conns")
-            .keys()
-            .filter(|k| {
-                nodes.get(k).is_some_and(|n| n.owner == Owner::Static)
-                    && !pairs.iter().any(|(_, c)| c == *k)
-            })
-            .count()
     }
 
     /// Nodes connected right now.
@@ -660,7 +1090,7 @@ impl MeshState {
     pub(crate) fn metrics(&self) -> String {
         let recompute_secs = self.recompute_last_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         format!(
-            "# HELP cua_relay_reconnect_rejected_total Mesh connects refused because the node connected too often.\n\
+            "# HELP cua_relay_reconnect_rejected_total Mesh connects refused because the node or its account connected too often.\n\
              # TYPE cua_relay_reconnect_rejected_total counter\n\
              cua_relay_reconnect_rejected_total {}\n\
              # HELP cua_relay_mesh_recompute_duration_seconds Duration of the last mesh network map recomputation.\n\
@@ -704,6 +1134,9 @@ impl MeshState {
         }
         if let Some(live) = conns.get(node_key) {
             node.generation = live.generation;
+            node.owner = live.owner.clone();
+            node.token_sha256 = live.token_sha256.clone();
+            node.joining = false;
             return false;
         }
         let paired = *owner == Owner::Static && pairs.iter().any(|(_, c)| c == node_key);
@@ -713,6 +1146,7 @@ impl MeshState {
             nodes.remove(node_key);
             false
         } else {
+            node.joining = false;
             node.last_seen = crate::assertion::now_secs();
             stored
         }
@@ -723,27 +1157,120 @@ impl MeshState {
     /// [`CONNECT_WINDOW`] are refused (and not counted, so the wait ends).
     fn admit(&self, node: &PublicKey, now: Instant) -> Result<(), u64> {
         let mut connects = self.connects.lock().expect("connects");
-        if connects.len() > 4096 {
-            connects.retain(|_, t| {
+        self.count_limited(connects.admit(node, MAX_CONNECTS_PER_WINDOW, now))
+    }
+
+    /// [`MeshState::admit`] for all of `account`'s clients together: a new
+    /// key for every connect does not get around it.
+    fn admit_account(&self, account: &str, now: Instant) -> Result<(), u64> {
+        let mut connects = self.account_connects.lock().expect("account connects");
+        self.count_limited(connects.admit(account, MAX_ACCOUNT_CONNECTS_PER_WINDOW, now))
+    }
+
+    fn count_limited(&self, admitted: Result<(), u64>) -> Result<(), u64> {
+        if admitted.is_err() {
+            self.reconnects_limited.fetch_add(1, Ordering::Relaxed);
+        }
+        admitted
+    }
+
+    /// Holds a pairing request until `machine_key` answers it: its id, or why
+    /// there is no room for it.
+    fn hold_pair(&self, pair: PendingPair, now: Instant) -> Result<String, &'static str> {
+        let mut pending = self.pending.lock().expect("pending");
+        pending.retain(|_, p| p.expires > now);
+        let of_node = pending.values().filter(|p| p.client == pair.client);
+        let of_source = pending.values().filter(|p| p.source == pair.source);
+        if of_node.count() >= MAX_PENDING_PAIRS_PER_NODE
+            || of_source.count() >= MAX_PENDING_PAIRS_PER_SOURCE
+        {
+            return Err("too many pairing requests from this client; try again later");
+        }
+        if pending.len() >= MAX_PENDING_PAIRS {
+            return Err("too many pairing requests");
+        }
+        let id = hex::encode(rand::random::<[u8; 12]>());
+        pending.insert(id.clone(), pair);
+        Ok(id)
+    }
+
+    /// Takes the pairing request node `machine_key`, connected as machine
+    /// `machine_id`, answers. Any other node's answer, or a late one, leaves
+    /// it where it is.
+    fn take_pair(
+        &self,
+        request_id: &str,
+        machine_id: &str,
+        machine_key: &PublicKey,
+        now: Instant,
+    ) -> Option<PendingPair> {
+        let mut pending = self.pending.lock().expect("pending");
+        pending.get(request_id).filter(|p| {
+            p.machine_id == machine_id && p.machine_key == *machine_key && p.expires > now
+        })?;
+        pending.remove(request_id)
+    }
+}
+
+/// When each key was admitted within the last [`CONNECT_WINDOW`].
+struct Recent<K>(HashMap<K, VecDeque<Instant>>);
+
+impl<K> Default for Recent<K> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<K: Eq + std::hash::Hash> Recent<K> {
+    /// Notes one more for `key` at `now`, or says how many seconds it must
+    /// wait: past `limit` in the window it is refused, and not counted.
+    fn admit<Q>(&mut self, key: &Q, limit: usize, now: Instant) -> Result<(), u64>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ToOwned<Owned = K> + ?Sized,
+    {
+        if self.0.len() > 4096 {
+            self.0.retain(|_, t| {
                 t.back()
-                    .is_some_and(|b| now.duration_since(*b) < CONNECT_WINDOW)
+                    .is_some_and(|b| now.saturating_duration_since(*b) < CONNECT_WINDOW)
             });
         }
-        let times = connects.entry(*node).or_default();
+        let times = self.0.entry(key.to_owned()).or_default();
         while times
             .front()
             .is_some_and(|t| now.saturating_duration_since(*t) >= CONNECT_WINDOW)
         {
             times.pop_front();
         }
-        if times.len() >= MAX_CONNECTS_PER_WINDOW {
-            let oldest = *times.front().expect("a full window has a first");
+        if times.len() >= limit {
+            let oldest = times.front().copied().unwrap_or(now);
             let wait = CONNECT_WINDOW.saturating_sub(now.saturating_duration_since(oldest));
-            self.reconnects_limited.fetch_add(1, Ordering::Relaxed);
             return Err(wait.as_secs() + 1);
         }
         times.push_back(now);
         Ok(())
+    }
+}
+
+/// Keeps the [`MAX_CLIENTS_PER_ACCOUNT`] client nodes of each account seen
+/// last (a registry written before there was a limit may hold more).
+fn trim_accounts(nodes: &mut HashMap<PublicKey, Node>) {
+    let mut clients: HashMap<&str, Vec<(u64, PublicKey)>> = HashMap::new();
+    for (key, n) in nodes.iter() {
+        if let Owner::Account { account, .. } = &n.owner {
+            clients
+                .entry(account)
+                .or_default()
+                .push((n.last_seen, *key));
+        }
+    }
+    let mut surplus = Vec::new();
+    for mut of_account in clients.into_values() {
+        of_account.sort_unstable_by(|a, b| b.cmp(a));
+        surplus.extend(of_account.into_iter().skip(MAX_CLIENTS_PER_ACCOUNT));
+    }
+    for (_, key) in surplus {
+        nodes.remove(&key);
     }
 }
 
@@ -819,6 +1346,19 @@ pub fn spawn(relay: &Relay) {
     });
 }
 
+/// The record of machine `id` if `registrant` is the account that owns it
+/// now. The id may have been removed by the account a node joined for and
+/// registered by another since: such a node has no record.
+fn owned_record<'r>(
+    records: &'r HashMap<String, crate::directory::MachineRecord>,
+    id: &str,
+    registrant: &str,
+) -> Option<&'r crate::directory::MachineRecord> {
+    records
+        .get(id)
+        .filter(|r| registrant.strip_prefix("account:") == Some(r.owner.id.as_str()))
+}
+
 /// Indexed snapshot of everything one recomputation pass reads from the rest of
 /// the relay, taken once per store (one lock per table) instead of once per
 /// `(connection, peer)` pair: with thousands of connections, tens of thousands
@@ -829,7 +1369,8 @@ struct MapInputs<'a> {
     /// When device enrollment is active: `(enrolled_device_ids, in_grace)`.
     /// `None` when enrollment is off (every account client device is ok).
     enrollment: Option<(HashSet<String>, bool)>,
-    /// Per account machine id: its directory record (present records only).
+    /// Per account machine id: its directory record. Removed machines and
+    /// detached Spaces have none.
     records: HashMap<String, crate::directory::MachineRecord>,
     use_org: bool,
     team_only_sharing: bool,
@@ -871,7 +1412,7 @@ impl<'a> MapInputs<'a> {
                         .entry(id.as_str())
                         .or_default()
                         .push(n.node_key);
-                    if registrant.starts_with("account:") {
+                    if is_account(registrant) {
                         machine_ids.push(id.as_str());
                     }
                 }
@@ -906,7 +1447,7 @@ impl<'a> MapInputs<'a> {
         let records = if machine_ids.is_empty() {
             HashMap::new()
         } else {
-            relay.directory.get_many(machine_ids)
+            relay.directory.get_attached(machine_ids)
         };
 
         let mut machines_by_owner: HashMap<&'a str, Vec<PublicKey>> = HashMap::new();
@@ -916,10 +1457,7 @@ impl<'a> MapInputs<'a> {
             let (Owner::Machine { id, registrant }, NodeKind::Machine) = (&n.owner, n.kind) else {
                 continue;
             };
-            if !registrant.starts_with("account:") {
-                continue;
-            }
-            let Some(r) = records.get(id.as_str()) else {
+            let Some(r) = owned_record(&records, id, registrant) else {
                 continue;
             };
             if r.host.is_none() {
@@ -930,14 +1468,7 @@ impl<'a> MapInputs<'a> {
             }
             if r.sharing {
                 if let Some(owner) = registrant.strip_prefix("account:") {
-                    if owner == r.owner.id {
-                        machines_by_owner.entry(owner).or_default().push(n.node_key);
-                    } else {
-                        machines_by_share_key
-                            .entry(r.owner.id.to_ascii_lowercase())
-                            .or_default()
-                            .push(n.node_key);
-                    }
+                    machines_by_owner.entry(owner).or_default().push(n.node_key);
                 }
                 for entry in r.allow.iter().chain(&r.viewers) {
                     machines_by_share_key
@@ -1011,8 +1542,8 @@ impl<'a> MapInputs<'a> {
         }
     }
 
-    fn record(&self, id: &str) -> Option<&crate::directory::MachineRecord> {
-        self.records.get(id)
+    fn record(&self, id: &str, registrant: &str) -> Option<&crate::directory::MachineRecord> {
+        owned_record(&self.records, id, registrant)
     }
 
     /// `who`'s role on `record` for the mesh, matching
@@ -1081,10 +1612,7 @@ fn peers_for(
     let mut out = Vec::new();
     match (&node.owner, node.kind) {
         (Owner::Machine { id, registrant }, NodeKind::Machine) => {
-            let record = registrant
-                .starts_with("account:")
-                .then(|| inputs.record(id))
-                .flatten();
+            let record = inputs.record(id, registrant);
             let mut candidates: Vec<PublicKey> = Vec::new();
             if let Some(r) = record {
                 if r.sharing {
@@ -1151,8 +1679,11 @@ fn peers_for(
                         }
                     }
                 }
-            } else if let Some(keys) = inputs.pairs_by_machine.get(id.as_str()) {
-                for key in keys {
+            } else if !is_account(registrant) {
+                // Pairings are a static machine's: an account machine
+                // without a record reaches nobody.
+                let keys = inputs.pairs_by_machine.get(id.as_str());
+                for key in keys.into_iter().flatten() {
                     if let Some(c) = nodes.get(key) {
                         if c.kind == NodeKind::Client {
                             out.push(c.info(online.contains(&c.node_key), None));
@@ -1182,7 +1713,7 @@ fn peers_for(
                         if theirs != registrant || other == id {
                             continue;
                         }
-                        let Some(o) = inputs.record(other) else {
+                        let Some(o) = inputs.record(other, theirs) else {
                             continue;
                         };
                         if o.owner.id != r.owner.id || o.host.is_some() {
@@ -1272,10 +1803,10 @@ fn peers_for(
                 let Owner::Machine { id, registrant } = &m.owner else {
                     continue;
                 };
-                let allowed = if registrant.starts_with("account:") {
+                let allowed = if is_account(registrant) {
                     device_ok
                         && who.as_ref().is_some_and(|who| {
-                            inputs.record(id).is_some_and(|r| {
+                            inputs.record(id, registrant).is_some_and(|r| {
                                 r.sharing && inputs.mesh_role(r, who, device).is_some()
                             })
                         })
@@ -1382,10 +1913,7 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
             if matches!(node.owner, Owner::Account { .. }) {
                 if !inputs.device_ok(node) {
                     allowed.write().expect("allowed").clear();
-                    update(Err((
-                        proto::CLOSE_DEVICE,
-                        "the device is no longer enrolled or was revoked",
-                    )));
+                    update(Err((Refusal::DEVICE.code, Refusal::DEVICE.reason)));
                     continue;
                 }
                 if session_now.saturating_duration_since(since) > MAX_ACCOUNT_SESSION {
@@ -1435,7 +1963,7 @@ fn recompute_at(relay: &Relay, session_now: Instant) {
                     }
                     Err((code, reason)) => {
                         if let Some(conn) = conns.remove(&u.key) {
-                            let _ = conn.tx.try_send(close(code, reason));
+                            conn.end(code, reason);
                         }
                     }
                 }
@@ -1520,24 +2048,30 @@ impl MachineUsage {
             // Only a peer the relay put in this machine's map (owner, share
             // list, approved team device), and only as that peer's own
             // account: a machine cannot charge anyone else.
-            let who = allowed
-                .read()
-                .expect("allowed")
-                .contains(&entry.peer)
-                .then(|| {
-                    mesh.nodes
-                        .lock()
-                        .expect("nodes")
-                        .get(&entry.peer)
-                        .and_then(Node::identity)
-                })
-                .flatten()
-                .filter(|who| who.user == entry.user);
-            let Some(who) = who else {
+            let is_peer = allowed.read().expect("allowed").contains(&entry.peer);
+            let node = || {
+                mesh.nodes
+                    .lock()
+                    .expect("nodes")
+                    .get(&entry.peer)
+                    .and_then(Node::identity)
+                    .filter(|who| who.user == entry.user)
+            };
+            let Some(who) = is_peer.then(node).flatten() else {
                 rejected += 1;
                 seen.remove(&entry.peer);
                 continue;
             };
+            // Nothing is metered for an account while it is erased, nor after:
+            // its node is gone by then, so it is looked up again. What the
+            // peer had open closes.
+            let hold = relay.erasures.try_hold_sync(&[&who.account, &who.user]);
+            let still = hold.is_some()
+                && node().is_some_and(|now| now.account == who.account && now.user == who.user);
+            if !still {
+                seen.remove(&entry.peer);
+                continue;
+            }
             let open = entry.open.min(MAX_OPEN_PER_PEER) as usize;
             let p = self.peers.entry(entry.peer).or_insert_with(|| MeteredPeer {
                 user: who.user.clone(),
@@ -1625,6 +2159,7 @@ fn refuse(status: StatusCode, message: &str) -> Response {
 pub(crate) async fn connect(
     State(relay): State<Relay>,
     headers: HeaderMap,
+    extensions: Extensions,
     upgrade: WebSocketUpgrade,
 ) -> Response {
     if !relay.config.mesh.enabled {
@@ -1633,10 +2168,36 @@ pub(crate) async fn connect(
     if relay.is_draining() {
         return crate::server::draining_response();
     }
-    let owner = match authenticate(&relay, &headers).await {
-        Ok(o) => o,
+    let joining = match authenticate(&relay, &headers).await {
+        Ok(j) => j,
         Err(r) => return r,
     };
+    if let Owner::Account { account, .. } = &joining.owner {
+        if let Err(wait) = relay.mesh.admit_account(account, Instant::now()) {
+            let mut response = refuse(
+                StatusCode::TOO_MANY_REQUESTS,
+                "this account's mesh clients connect too often",
+            );
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, wait.into());
+            return response;
+        }
+    }
+    // Refuses what is already known to fail, with an HTTP status. The join is
+    // settled after the hello.
+    if let Err(refusal) = with_join_locks(&relay, &joining, |locks| {
+        check_join(&relay, locks, &joining, None)
+    }) {
+        return refuse(refusal.status, refusal.reason);
+    }
+    let ip = extensions.get::<ConnectInfo<SocketAddr>>().map(|peer| {
+        let forwarded = headers.get_all("x-forwarded-for").iter();
+        relay
+            .config
+            .trusted_proxies
+            .client_ip(peer.0.ip(), forwarded.filter_map(|v| v.to_str().ok()))
+    });
     // The client's own name and version (cua-mesh/x.y.z; older clients send
     // none), for the logs of a loop.
     let agent = headers
@@ -1649,11 +2210,11 @@ pub(crate) async fn connect(
         // WebSocket default (128 KiB, allocated per connection up front)
         // made each idle node cost the relay ~150 KiB.
         .read_buffer_size(MESH_READ_BUFFER)
-        .on_upgrade(move |socket| async move { session(relay, owner, agent, socket).await })
+        .on_upgrade(move |socket| async move { session(relay, joining, ip, agent, socket).await })
 }
 
 #[allow(clippy::result_large_err)]
-async fn authenticate(relay: &Relay, headers: &HeaderMap) -> Result<Owner, Response> {
+async fn authenticate(relay: &Relay, headers: &HeaderMap) -> Result<Joining, Response> {
     if let Some(id) = headers
         .get(proto::MACHINE_ID_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -1662,33 +2223,26 @@ async fn authenticate(relay: &Relay, headers: &HeaderMap) -> Result<Owner, Respo
             return Err(refuse(StatusCode::BAD_REQUEST, "invalid machine id"));
         }
         if let Some(index) = relay.token_index(headers) {
-            if relay.directory.get(id).is_some() {
-                return Err(refuse(
-                    StatusCode::CONFLICT,
-                    "machine id is registered to an account",
-                ));
-            }
-            if relay
-                .machine(id)
-                .is_some_and(|m| m.registrant != Registrant::Static(index))
-            {
-                return Err(refuse(
-                    StatusCode::CONFLICT,
-                    "machine id joined with another token",
-                ));
-            }
-            return Ok(Owner::Machine {
-                id: id.to_owned(),
-                registrant: format!("static:{index}"),
+            return Ok(Joining {
+                owner: Owner::Machine {
+                    id: id.to_owned(),
+                    registrant: relay.registrant_name(&Registrant::Static(index)),
+                },
+                token_sha256: None,
+                ticket: None,
             });
         }
         let record = bearer(headers, header::AUTHORIZATION.as_str())
             .filter(|t| t.starts_with(MACHINE_TOKEN_PREFIX))
-            .and_then(|t| relay.directory.machine_for_token(t));
+            .and_then(|t| relay.machine_for_token(t));
         return match record {
-            Some(r) if r.id == id => Ok(Owner::Machine {
-                id: id.to_owned(),
-                registrant: format!("account:{}", r.owner.id),
+            Some(r) if r.id == id => Ok(Joining {
+                owner: Owner::Machine {
+                    id: r.id,
+                    registrant: crate::server::account_registrant(&r.owner.id),
+                },
+                token_sha256: Some(r.token_sha256),
+                ticket: None,
             }),
             Some(_) => Err(refuse(
                 StatusCode::FORBIDDEN,
@@ -1700,34 +2254,35 @@ async fn authenticate(relay: &Relay, headers: &HeaderMap) -> Result<Owner, Respo
     // A client device.
     match (account_token(headers), &relay.config.oidc) {
         (Some(token), Some(oidc)) => {
-            let who = oidc.validate(token).await.map_err(|e| {
+            let who = relay.account_for_token(oidc, token).await.map_err(|e| {
                 refuse(
                     StatusCode::UNAUTHORIZED,
                     &format!("invalid account token: {e}"),
                 )
             })?;
+            let ticket = JoinTicket::new(&relay.mesh, &who);
             let gate =
                 crate::device_api::gate(relay, crate::device_api::session_header(headers), &who)
                     .map_err(|m| refuse(StatusCode::FORBIDDEN, &m))?;
-            Ok(Owner::Account {
-                user: who.user.clone(),
-                account: who.account.clone(),
-                email: who.email.clone(),
-                name: who.name.clone(),
-                device: gate.device().map(str::to_owned),
+            Ok(Joining {
+                owner: Owner::Account {
+                    user: who.user,
+                    account: who.account,
+                    email: who.email,
+                    name: who.name,
+                    device: gate.device().map(str::to_owned),
+                },
+                token_sha256: None,
+                ticket: Some(ticket),
             })
         }
         // Static-token relays: anyone may connect, and peers with nothing
         // until a machine accepts its pairing proof.
-        _ if !relay.config.tokens.is_empty() => {
-            if relay.mesh.anonymous() >= MAX_ANONYMOUS {
-                return Err(refuse(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "too many unpaired mesh clients; retry later",
-                ));
-            }
-            Ok(Owner::Static)
-        }
+        _ if !relay.config.tokens.is_empty() => Ok(Joining {
+            owner: Owner::Static,
+            token_sha256: None,
+            ticket: None,
+        }),
         _ => Err(refuse(
             StatusCode::UNAUTHORIZED,
             "sign in: this relay accepts account tokens",
@@ -1735,7 +2290,394 @@ async fn authenticate(relay: &Relay, headers: &HeaderMap) -> Result<Owner, Respo
     }
 }
 
-async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
+/// The tables a join is decided on, all locked.
+struct JoinLocks<'a> {
+    /// The HTTPS tunnels (for a static token only: nothing else needs them,
+    /// and every request looks its machine up there).
+    machines: Option<&'a HashMap<String, Arc<Machine>>>,
+    nodes: &'a mut HashMap<PublicKey, Node>,
+    pairs: &'a mut BTreeSet<(String, PublicKey)>,
+    conns: &'a mut HashMap<PublicKey, Conn>,
+}
+
+/// Runs `decide` with the tables `joining` is decided on locked, in the
+/// module's lock order.
+fn with_join_locks<T>(
+    relay: &Relay,
+    joining: &Joining,
+    decide: impl FnOnce(&mut JoinLocks<'_>) -> T,
+) -> T {
+    let mesh = &relay.mesh;
+    let by_static_token =
+        matches!(&joining.owner, Owner::Machine { registrant, .. } if !is_account(registrant));
+    let machines = by_static_token.then(|| relay.machines.lock().expect("machines"));
+    let mut nodes = mesh.nodes.lock().expect("nodes");
+    let mut pairs = mesh.pairs.lock().expect("pairs");
+    let mut conns = mesh.conns.lock().expect("conns");
+    decide(&mut JoinLocks {
+        machines: machines.as_deref(),
+        nodes: &mut nodes,
+        pairs: &mut pairs,
+        conns: &mut conns,
+    })
+}
+
+/// Whether a static token other than `registrant` claims machine `id`: one
+/// this relay still accepts. A claim outlives the connection, because the
+/// clients paired with `id` would follow whoever joins as it.
+fn claimed_by_other(
+    relay: &Relay,
+    nodes: &HashMap<PublicKey, Node>,
+    id: &str,
+    registrant: &str,
+) -> bool {
+    nodes.values().any(|n| {
+        matches!(&n.owner, Owner::Machine { id: m, registrant: r }
+            if m == id && r != registrant && relay.is_static_registrant(r))
+    })
+}
+
+/// The ids of the machines connected as `registrant`.
+fn connected_ids<'a>(
+    conns: &'a HashMap<PublicKey, Conn>,
+    registrant: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    conns.values().filter_map(move |c| match &c.owner {
+        Owner::Machine { id, registrant: r } if r == registrant => Some(id.as_str()),
+        _ => None,
+    })
+}
+
+/// Whether `joining` may join now, as node `key` once it is known. The answer
+/// holds only while the locks are kept.
+fn check_join(
+    relay: &Relay,
+    locks: &JoinLocks<'_>,
+    joining: &Joining,
+    key: Option<&PublicKey>,
+) -> Result<(), Refusal> {
+    // Under the `conns` lock: the drain closes what is in there after it
+    // starts, and would not see a connection that joins later.
+    if relay.is_draining() {
+        return Err(Refusal::DRAINING);
+    }
+    match &joining.owner {
+        Owner::Machine { id, registrant } if is_account(registrant) => {
+            let account = registrant.strip_prefix("account:");
+            if account.is_some_and(|a| relay.erasures.is_erasing(a)) {
+                return Err(Refusal::ERASED);
+            }
+            let record = relay.directory.get(id).filter(|r| {
+                account == Some(r.owner.id.as_str())
+                    && joining.token_sha256.as_ref() == Some(&r.token_sha256)
+            });
+            match record {
+                None => Err(Refusal::MACHINE_REVOKED),
+                Some(r) if relay.directory.is_detached(&r) => Err(Refusal::DETACHED),
+                Some(_) => Ok(()),
+            }
+        }
+        Owner::Machine { id, registrant } => {
+            if relay.directory.get(id).is_some() {
+                return Err(Refusal::ACCOUNT_MACHINE);
+            }
+            let tunnels = || locks.machines.into_iter().flatten();
+            if tunnels().any(|(m, tunnel)| {
+                m == id && relay.registrant_name(&tunnel.registrant) != *registrant
+            }) || claimed_by_other(relay, locks.nodes, id, registrant)
+            {
+                return Err(Refusal::OTHER_TOKEN);
+            }
+            // As for a tunnel: every computer the token has connected, by
+            // tunnel or mesh, counts once.
+            let mut ids: HashSet<&str> = connected_ids(locks.conns, registrant).collect();
+            ids.extend(
+                tunnels()
+                    .filter(|(_, tunnel)| relay.registrant_name(&tunnel.registrant) == *registrant)
+                    .map(|(m, _)| m.as_str()),
+            );
+            ids.remove(id.as_str());
+            if ids.len() >= relay.config.max_machines_per_token {
+                return Err(Refusal::TOKEN_LIMIT);
+            }
+            Ok(())
+        }
+        Owner::Account {
+            account,
+            user,
+            device,
+            ..
+        } => {
+            // In this order: an erasure leaves its mark in `grants` before it
+            // lets go of the account.
+            let erased = joining.ticket.as_ref().is_none_or(|ticket| {
+                !ticket.is_valid()
+                    || relay.erasures.is_erasing(account)
+                    || relay.erasures.is_erasing(user)
+                    || relay.erased_since(account, user, ticket.issued_at)
+            });
+            if erased {
+                return Err(Refusal::ERASED);
+            }
+            if !crate::device_api::still_admitted(relay, account, device.as_deref()) {
+                return Err(Refusal::DEVICE);
+            }
+            Ok(())
+        }
+        Owner::Static => {
+            let paired: HashSet<&PublicKey> = locks.pairs.iter().map(|(_, c)| c).collect();
+            if key.is_some_and(|k| paired.contains(k)) {
+                return Ok(());
+            }
+            // Connected static-relay clients no machine has accepted yet.
+            let unpaired = locks
+                .conns
+                .iter()
+                .filter(|(k, c)| c.owner == Owner::Static && Some(*k) != key && !paired.contains(k))
+                .count();
+            if unpaired >= MAX_ANONYMOUS {
+                return Err(Refusal::TOO_MANY_UNPAIRED);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The account client nodes to forget so that `owner`'s node `key` fits its
+/// device's and its account's limits: those offline for longest.
+fn room_for(
+    locks: &JoinLocks<'_>,
+    key: &PublicKey,
+    owner: &Owner,
+) -> Result<Vec<PublicKey>, Refusal> {
+    let Owner::Account {
+        account, device, ..
+    } = owner
+    else {
+        return Ok(Vec::new());
+    };
+    let device_of = |n: &Node| match &n.owner {
+        Owner::Account { device, .. } => device.clone(),
+        _ => None,
+    };
+    let known = locks.nodes.get(key);
+    let mut others: Vec<&Node> = locks
+        .nodes
+        .values()
+        .filter(|n| {
+            n.node_key != *key
+                && matches!(&n.owner, Owner::Account { account: a, .. } if a == account)
+        })
+        .collect();
+    // Longest offline first.
+    others.sort_unstable_by_key(|n| (n.last_seen, n.generation));
+    let surplus = |held: &[&Node], limit: usize, full: Refusal| {
+        let excess = (held.len() + 1).saturating_sub(limit);
+        let offline: Vec<PublicKey> = held
+            .iter()
+            .filter(|n| !n.joining && !locks.conns.contains_key(&n.node_key))
+            .take(excess)
+            .map(|n| n.node_key)
+            .collect();
+        if offline.len() < excess {
+            return Err(full);
+        }
+        Ok(offline)
+    };
+    let mut forget = Vec::new();
+    if device.is_some() && known.is_none_or(|n| device_of(n) != *device) {
+        let same_device: Vec<&Node> = others
+            .iter()
+            .copied()
+            .filter(|n| device_of(n) == *device)
+            .collect();
+        forget = surplus(&same_device, MAX_CLIENTS_PER_DEVICE, Refusal::DEVICE_LIMIT)?;
+    }
+    if known.is_none() {
+        others.retain(|n| !forget.contains(&n.node_key));
+        forget.extend(surplus(
+            &others,
+            MAX_CLIENTS_PER_ACCOUNT,
+            Refusal::ACCOUNT_LIMIT,
+        )?);
+    }
+    Ok(forget)
+}
+
+/// What [`register_node`] did.
+struct Registered {
+    generation: u64,
+    /// The registry on disk changes by more than `last_seen`.
+    fresh: bool,
+    /// The registry keeps this node.
+    stored: bool,
+}
+
+/// Checks the join again and puts `node` in the registry. A refused node
+/// leaves the ones already in, and their connections, untouched.
+fn register_node(relay: &Relay, joining: &Joining, mut node: Node) -> Result<Registered, Refusal> {
+    let mesh = &relay.mesh;
+    let key = node.node_key;
+    with_join_locks(relay, joining, |locks| {
+        check_join(relay, locks, joining, Some(&key))?;
+        let old = locks.nodes.get(&key);
+        // A key belongs to one owner (a device or a machine) for life, or
+        // until its machine is no longer its registrant's.
+        let same_owner = old.is_none_or(|old| match (&old.owner, &node.owner) {
+            (
+                Owner::Machine { id, registrant },
+                Owner::Machine {
+                    id: new_id,
+                    registrant: new_registrant,
+                },
+            ) => {
+                (id == new_id && registrant == new_registrant)
+                    || !holds_machine(relay, id, registrant)
+            }
+            (Owner::Account { account: a, .. }, Owner::Account { account: b, .. }) => a == b,
+            (Owner::Static, Owner::Static) => true,
+            _ => false,
+        });
+        if !same_owner {
+            return Err(Refusal::OTHER_OWNER);
+        }
+        let is_paired = locks.pairs.iter().any(|(_, c)| *c == key);
+        let was_stored = old.is_some_and(|o| is_stored(o.ephemeral, &o.owner, is_paired));
+        let stored = is_stored(node.ephemeral, &node.owner, is_paired);
+        // Only rewrite the registry when `encode()`'s output actually changes:
+        // ephemeral clients and unpaired static clients are never written.
+        let mut fresh = was_stored != stored
+            || (stored
+                && old.is_some_and(|o| {
+                    o.disco_key != node.disco_key
+                        || o.quic_pin != node.quic_pin
+                        || o.kind != node.kind
+                        || o.owner != node.owner
+                        || o.name != node.name
+                        || o.version != node.version
+                }));
+        let forget = room_for(locks, &key, &node.owner)?;
+        // The last check: a node refused above does not count as added, and
+        // nothing has changed yet.
+        if stored && !was_stored {
+            if let Some(registrant) = node.owner.registrant() {
+                let machines = if is_account(&registrant) {
+                    relay.config.max_machines_per_account
+                } else {
+                    relay.config.max_machines_per_token
+                };
+                mesh.count_limited(mesh.new_nodes.lock().expect("new nodes").admit(
+                    registrant.as_str(),
+                    MAX_NEW_NODES_PER_WINDOW.max(machines),
+                    Instant::now(),
+                ))
+                .map_err(|_| Refusal::TOO_MANY_NEW)?;
+            }
+        }
+        // The machine this key was before is no longer its registrant's
+        // (checked above): the clients paired with it are not this one's.
+        let left = old.and_then(|old| match &old.owner {
+            Owner::Machine { id, .. } if old.owner != node.owner => Some(id.clone()),
+            _ => None,
+        });
+        if let Some(left) = left {
+            let before = locks.pairs.len();
+            locks.pairs.retain(|(m, _)| *m != left);
+            fresh |= before != locks.pairs.len();
+        }
+        if let Owner::Machine { id, registrant } = &node.owner {
+            // One node per machine: a new key replaces the registrant's old
+            // one. Any other registrant left here has lost the id
+            // ([`check_join`] refuses the join otherwise), and the clients
+            // paired with its machine are not this one's.
+            let replaced: Vec<PublicKey> = locks
+                .nodes
+                .iter()
+                .filter(|(k, n)| **k != key && n.machine_id() == Some(id.as_str()))
+                .map(|(k, _)| *k)
+                .collect();
+            for k in replaced {
+                if let Some(n) = locks.nodes.remove(&k) {
+                    fresh |= !n.ephemeral;
+                    if !matches!(&n.owner, Owner::Machine { registrant: r, .. } if r == registrant)
+                    {
+                        locks.pairs.retain(|(m, _)| m != id);
+                    }
+                }
+                if let Some(conn) = locks.conns.remove(&k) {
+                    conn.end(
+                        proto::CLOSE_REPLACED,
+                        "replaced: this machine connected with a new node key",
+                    );
+                }
+            }
+        }
+        let generation = mesh.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        node.generation = generation;
+        node.joining = true;
+        // Whoever comes back with a forgotten key is registered again.
+        for k in forget {
+            fresh |= locks.nodes.remove(&k).is_some_and(|n| !n.ephemeral);
+        }
+        locks.nodes.insert(key, node);
+        Ok(Registered {
+            generation,
+            fresh,
+            stored,
+        })
+    })
+}
+
+/// Whether `registrant` still has machine `id`: its account owns the record,
+/// or its static token is accepted and no account took the id.
+fn holds_machine(relay: &Relay, id: &str, registrant: &str) -> bool {
+    match relay.directory.get(id) {
+        Some(r) => registrant.strip_prefix("account:") == Some(r.owner.id.as_str()),
+        None => relay.is_static_registrant(registrant),
+    }
+}
+
+/// Checks the join a last time and makes `conn` the live connection of node
+/// `key`, which [`register_node`] registered with the same generation.
+/// Returns the connection it replaces.
+fn go_live(
+    relay: &Relay,
+    joining: &Joining,
+    key: PublicKey,
+    conn: Conn,
+) -> Result<Option<Conn>, Refusal> {
+    with_join_locks(relay, joining, |locks| {
+        check_join(relay, locks, joining, Some(&key))?;
+        match locks.nodes.get_mut(&key) {
+            Some(node) if node.generation == conn.generation => node.joining = false,
+            _ => return Err(Refusal::REPLACED),
+        }
+        if let Owner::Account {
+            account, device, ..
+        } = &joining.owner
+        {
+            // Under the locks: an erasure ends this connection before it
+            // drops the account's audit log.
+            relay.devices.audit_throttled(
+                &format!("mesh:{}", key.short()),
+                account,
+                AuditEvent::new("mesh_connected")
+                    .device(device.as_deref())
+                    .detail(format!("node {}", key.short())),
+            );
+        }
+        Ok(locks.conns.insert(key, conn))
+    })
+}
+
+async fn session(
+    relay: Relay,
+    joining: Joining,
+    ip: Option<IpAddr>,
+    agent: String,
+    socket: WebSocket,
+) {
+    let owner = joining.owner.clone();
     let (mut sink, mut stream) = socket.split();
     let server = SecretKey::generate();
     let nonce = hex::encode(rand::random::<[u8; 16]>());
@@ -1832,84 +2774,37 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
             .await;
         return;
     }
-    let trimmed_name: String = name.chars().take(64).collect();
-    let (conflict, fresh, now_stored, generation) = {
-        let mut nodes = mesh.nodes.lock().expect("nodes");
-        // A key belongs to one owner (a device or a machine) for life.
-        let conflict =
-            nodes
-                .get(&node_key)
-                .is_some_and(|existing| !match (&existing.owner, &owner) {
-                    (Owner::Machine { id: a, .. }, Owner::Machine { id: b, .. }) => a == b,
-                    (Owner::Account { account: a, .. }, Owner::Account { account: b, .. }) => {
-                        a == b
-                    }
-                    (Owner::Static, Owner::Static) => true,
-                    _ => false,
-                });
-        let old = nodes.get(&node_key);
-        let check_paired = owner == Owner::Static || old.is_some_and(|o| o.owner == Owner::Static);
-        let is_paired = check_paired
-            && mesh
-                .pairs
-                .lock()
-                .expect("pairs")
-                .iter()
-                .any(|(_, c)| *c == node_key);
-        let was_stored = old.is_some_and(|o| is_stored(o.ephemeral, &o.owner, is_paired));
-        let now_stored = is_stored(ephemeral, &owner, is_paired);
-        // Only rewrite the registry when `encode()`'s output actually changes:
-        // ephemeral clients and unpaired static clients are never written.
-        let mut fresh = was_stored != now_stored
-            || (now_stored
-                && old.is_some_and(|o| {
-                    o.disco_key != disco_key
-                        || o.quic_pin != quic_pin
-                        || o.kind != kind
-                        || o.owner != owner
-                        || o.name != trimmed_name
-                        || o.version != version
-                }));
-        let mut generation = 0u64;
-        if !conflict {
-            if let Owner::Machine { id, .. } = &owner {
-                // One node per machine: a new key replaces the old one.
-                let mut evicted_stored = false;
-                nodes.retain(|k, n| {
-                    let keep = *k == node_key || n.machine_id() != Some(id.as_str());
-                    if !keep && !n.ephemeral {
-                        evicted_stored = true;
-                    }
-                    keep
-                });
-                fresh |= evicted_stored;
-            }
-            generation = mesh.generation.fetch_add(1, Ordering::SeqCst) + 1;
-            nodes.insert(
-                node_key,
-                Node {
-                    node_key,
-                    disco_key,
-                    quic_pin,
-                    kind,
-                    owner: owner.clone(),
-                    name: trimmed_name,
-                    endpoints: endpoints.into_iter().take(32).collect(),
-                    version,
-                    last_seen: crate::assertion::now_secs(),
-                    ephemeral,
-                    generation,
-                },
-            );
+    let registered = register_node(
+        &relay,
+        &joining,
+        Node {
+            node_key,
+            disco_key,
+            quic_pin,
+            kind,
+            owner: owner.clone(),
+            name: name.chars().take(64).collect(),
+            endpoints: endpoints.into_iter().take(32).collect(),
+            version,
+            last_seen: crate::assertion::now_secs(),
+            ephemeral,
+            generation: 0,
+            token_sha256: joining.token_sha256.clone(),
+            joining: true,
+        },
+    );
+    let Registered {
+        generation,
+        fresh,
+        stored,
+    } = match registered {
+        Ok(r) => r,
+        Err(refusal) => {
+            tracing::info!(node = %node_key.short(), ?kind, reason = refusal.reason, "mesh node refused");
+            let _ = sink.send(close(refusal.code, refusal.reason)).await;
+            return;
         }
-        (conflict, fresh, now_stored, generation)
     };
-    if conflict {
-        let _ = sink
-            .send(error("this node key belongs to another owner"))
-            .await;
-        return;
-    }
     // A new key or owner is saved before the node is welcomed, so a crash
     // right after cannot forget it (endpoint updates are batched instead).
     // A failed save is reported by the saver; the node is welcomed anyway:
@@ -1918,18 +2813,18 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
         if !mesh.persist().await {
             tracing::warn!(node = %node_key, "mesh node welcomed before it could be saved");
         }
-    } else if now_stored {
+    } else if stored {
         mesh.touched();
     }
     let mode = match &owner {
-        Owner::Machine { registrant, .. } if registrant.starts_with("static:") => Mode::Static,
+        Owner::Machine { registrant, .. } if !is_account(registrant) => Mode::Static,
         Owner::Static => Mode::Static,
         _ => Mode::Account,
     };
     // Account machines report their peers' streams for the meter (a
     // relay that meters nothing asks for none).
     let account_machine =
-        matches!(&owner, Owner::Machine { registrant, .. } if registrant.starts_with("account:"));
+        matches!(&owner, Owner::Machine { registrant, .. } if is_account(registrant));
     let meters = account_machine && relay.config.oidc.is_some() && relay.meter.config().enabled;
     let welcome = ServerMsg::Welcome {
         version: proto::VERSION,
@@ -1950,74 +2845,39 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
         }
         return;
     }
-    if let Owner::Account {
-        account, device, ..
-    } = &owner
-    {
-        relay.devices.audit_throttled(
-            &format!("mesh:{}", node_key.short()),
-            account,
-            AuditEvent::new("mesh_connected")
-                .device(device.as_deref())
-                .detail(format!("node {}", node_key.short())),
-        );
-    }
     let (tx, mut rx) = mpsc::channel::<Message>(QUEUE);
-    if relay.is_draining() {
-        // Past the check at the door: the drain would not see this one.
-        let _ = sink
-            .send(close(
-                proto::CLOSE_RELAY_CHANGED,
-                "the relay is restarting: reconnect",
-            ))
-            .await;
-        if mesh.release_node(&node_key, &owner, ephemeral, generation) {
-            mesh.touched();
-        }
-        return;
-    }
     let allowed: Arc<RwLock<HashSet<PublicKey>>> = Arc::default();
-    let inserted = {
-        let nodes = mesh.nodes.lock().expect("nodes");
-        match nodes.get(&node_key) {
-            Some(n) if n.generation == generation => Ok(mesh.conns.lock().expect("conns").insert(
-                node_key,
-                Conn {
-                    tx: tx.clone(),
-                    generation,
-                    since: Instant::now(),
-                    allowed: allowed.clone(),
-                    netmap_hash: None,
-                    netmap_deferred: false,
-                },
-            )),
-            Some(_) => Err((
-                proto::CLOSE_REPLACED,
-                "replaced: another connection with the same node key took over",
-            )),
-            None => Err((proto::CLOSE_ERASED, "the account was erased")),
-        }
+    let conn = Conn {
+        token_sha256: joining.token_sha256.clone(),
+        ..Conn::new(tx.clone(), owner.clone(), generation, allowed.clone())
     };
-    let old = match inserted {
+    let ended = conn.ended.clone();
+    let old = match go_live(&relay, &joining, node_key, conn) {
         Ok(old) => old,
-        Err((code, reason)) => {
-            let _ = sink.send(close(code, reason)).await;
+        Err(refusal) => {
+            tracing::info!(node = %node_key.short(), ?kind, reason = refusal.reason, "mesh node refused");
+            if mesh.release_node(&node_key, &owner, ephemeral, generation) {
+                mesh.touched();
+            }
+            let _ = sink.send(close(refusal.code, refusal.reason)).await;
             return;
         }
     };
+    // From here on an erasure finds the connection itself.
+    drop(joining);
     if let Some(old) = old {
         // The same node reconnected: the newer connection wins. A live old
         // connection means a second process holds this node key; it is told
         // so, and a node that keeps hearing it stops reconnecting.
         tracing::info!(node = %node_key.short(), %agent, "mesh node replaced its older connection");
-        let _ = old.tx.try_send(close(
+        old.end(
             proto::CLOSE_REPLACED,
             "replaced: another connection with the same node key took over",
-        ));
+        );
     }
     tracing::info!(node = %node_key.short(), ?kind, "mesh node connected");
     mesh.changed();
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         while let Some(m) = rx.recv().await {
             let close = matches!(m, Message::Close(_));
             if sink.send(m).await.is_err() || close {
@@ -2035,6 +2895,7 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
         peers: HashMap::new(),
         warned: false,
     });
+    let source = PairSource::new(&owner, ip, node_key);
     let mut marks: HashMap<PublicKey, Instant> = HashMap::new();
     let mut attribute = tokio::time::interval(ATTRIBUTE_EVERY);
     attribute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2042,16 +2903,18 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
     loop {
         let metering = usage.as_ref().is_some_and(|u| !u.peers.is_empty());
         let msg = tokio::select! {
-            m = tokio::time::timeout_at(heard + IDLE, stream.next()) => match m {
-                Ok(Some(Ok(m))) => m,
-                _ => break,
-            },
+            biased;
+            () = ended.cancelled() => break,
             _ = attribute.tick(), if metering => {
                 if let Some(u) = &usage {
                     u.attribute(&relay, &node_key);
                 }
                 continue;
             }
+            m = tokio::time::timeout_at(heard + IDLE, stream.next()) => match m {
+                Ok(Some(Ok(m))) => m,
+                _ => break,
+            },
         };
         heard = tokio::time::Instant::now();
         match msg {
@@ -2077,20 +2940,30 @@ async fn session(relay: Relay, owner: Owner, agent: String, socket: WebSocket) {
                     }
                     continue;
                 }
-                control(&relay, &node_key, &owner, &tx, msg);
+                control(&relay, &node_key, &owner, &source, &tx, msg);
             }
             Message::Close(_) => break,
             _ => {}
         }
     }
     drop(usage);
-    writer.abort();
     // What a departure changes on disk is `last_seen` at most: forgotten
     // nodes (ephemeral, unpaired static) are never written.
     if mesh.release_node(&node_key, &owner, ephemeral, generation) {
         mesh.touched();
     }
     mesh.changed();
+    if ended.is_cancelled() {
+        // The close frame says why. What the node still sends is discarded,
+        // so the frame is not lost to a reset.
+        drop(tx);
+        let _ = tokio::time::timeout(CLOSE_FLUSH, async {
+            let _ = (&mut writer).await;
+            while let Some(Ok(_)) = stream.next().await {}
+        })
+        .await;
+    }
+    writer.abort();
     tracing::info!(node = %node_key.short(), "mesh node disconnected");
 }
 
@@ -2157,6 +3030,7 @@ fn control(
     relay: &Relay,
     me: &PublicKey,
     owner: &Owner,
+    source: &PairSource,
     tx: &mpsc::Sender<Message>,
     msg: ClientMsg,
 ) {
@@ -2217,7 +3091,7 @@ fn control(
             let Some(machine) = machine else {
                 return fail("that machine is not on the mesh");
             };
-            if matches!(&machine.owner, Owner::Machine { registrant, .. } if registrant.starts_with("account:"))
+            if matches!(&machine.owner, Owner::Machine { registrant, .. } if is_account(registrant))
             {
                 return fail("an account machine is shared from its owner's account, not paired");
             }
@@ -2230,21 +3104,21 @@ fn control(
             let Some(conn) = conn else {
                 return fail("that machine is offline");
             };
-            let id = hex::encode(rand::random::<[u8; 12]>());
-            {
-                let mut pending = mesh.pending.lock().expect("pending");
-                if pending.len() > 1024 {
-                    return fail("too many pairing requests");
-                }
-                pending.insert(
-                    id.clone(),
-                    PendingPair {
-                        client: *me,
-                        machine_id: machine_id.clone(),
-                        expires: Instant::now() + Duration::from_secs(30),
-                    },
-                );
-            }
+            let now = Instant::now();
+            let held = mesh.hold_pair(
+                PendingPair {
+                    client: *me,
+                    source: source.clone(),
+                    machine_id: machine_id.clone(),
+                    machine_key: machine.node_key,
+                    expires: now + PAIR_ANSWER_WITHIN,
+                },
+                now,
+            );
+            let id = match held {
+                Ok(id) => id,
+                Err(reason) => return fail(reason),
+            };
             let name = mesh
                 .nodes
                 .lock()
@@ -2268,15 +3142,16 @@ fn control(
             accept,
             reason,
         } => {
-            let Owner::Machine { id, .. } = owner else {
+            // Account machines are shared, never paired with.
+            let Owner::Machine { id, registrant } = owner else {
                 return;
             };
-            let Some(p) = mesh.pending.lock().expect("pending").remove(&request_id) else {
-                return;
-            };
-            if &p.machine_id != id {
+            if is_account(registrant) {
                 return;
             }
+            let Some(p) = mesh.take_pair(&request_id, id, me, Instant::now()) else {
+                return;
+            };
             if accept {
                 mesh.pairs
                     .lock()
@@ -2520,6 +3395,8 @@ mod tests {
                 last_seen: crate::assertion::now_secs(),
                 ephemeral: false,
                 generation: 0,
+                token_sha256: None,
+                joining: false,
             },
         );
         mesh.save_now().unwrap();
@@ -2558,22 +3435,17 @@ mod tests {
                     last_seen: now - age_days * day,
                     ephemeral: false,
                     generation: 0,
+                    token_sha256: None,
+                    joining: false,
                 },
             );
         }
         // "live" is connected: its old last_seen does not matter.
         let (tx, _rx) = mpsc::channel(1);
-        mesh.conns.lock().unwrap().insert(
-            keys[2],
-            Conn {
-                tx,
-                generation: 1,
-                since: Instant::now(),
-                allowed: Arc::default(),
-                netmap_hash: None,
-                netmap_deferred: false,
-            },
-        );
+        mesh.conns
+            .lock()
+            .unwrap()
+            .insert(keys[2], test_conn(tx, 1, Arc::default()));
         assert_eq!(mesh.forget_stale_endpoints(0), 0);
         assert_eq!(mesh.forget_stale_endpoints(7), 1);
         let nodes = mesh.nodes.lock().unwrap();
@@ -2634,20 +3506,15 @@ mod tests {
                 last_seen: crate::assertion::now_secs(),
                 ephemeral: false,
                 generation: 0,
+                token_sha256: None,
+                joining: false,
             },
         );
         let (tx, mut rx) = mpsc::channel(8);
-        mesh.conns.lock().unwrap().insert(
-            key,
-            Conn {
-                tx,
-                generation: 1,
-                since: Instant::now(),
-                allowed: Arc::default(),
-                netmap_hash: None,
-                netmap_deferred: false,
-            },
-        );
+        mesh.conns
+            .lock()
+            .unwrap()
+            .insert(key, test_conn(tx, 1, Arc::default()));
         let held = relay.directory.hold_lock();
         let worker = {
             let relay = relay.clone();
@@ -2667,6 +3534,15 @@ mod tests {
         assert!(mesh.conns.lock().unwrap()[&key].netmap_hash.is_some());
     }
 
+    /// A live connection; its owner matters only to joins and revocations.
+    fn test_conn(
+        tx: mpsc::Sender<Message>,
+        generation: u64,
+        allowed: Arc<RwLock<HashSet<PublicKey>>>,
+    ) -> Conn {
+        Conn::new(tx, Owner::Static, generation, allowed)
+    }
+
     fn node(kind: NodeKind, owner: Owner) -> Node {
         Node {
             node_key: SecretKey::generate().public(),
@@ -2680,6 +3556,8 @@ mod tests {
             last_seen: crate::assertion::now_secs(),
             ephemeral: false,
             generation: 0,
+            token_sha256: None,
+            joining: false,
         }
     }
 
@@ -2724,14 +3602,7 @@ mod tests {
             let allowed: Arc<RwLock<HashSet<PublicKey>>> = Arc::default();
             mesh.conns.lock().unwrap().insert(
                 m.node_key,
-                Conn {
-                    tx: mpsc::channel(8).0,
-                    generation: 1,
-                    since: Instant::now(),
-                    allowed: allowed.clone(),
-                    netmap_hash: None,
-                    netmap_deferred: false,
-                },
+                test_conn(mpsc::channel(8).0, 1, allowed.clone()),
             );
             mesh.nodes.lock().unwrap().insert(m.node_key, m.clone());
             let usage = MachineUsage {
@@ -2779,6 +3650,67 @@ mod tests {
         assert!(machines[1].1.read().unwrap().contains(&ada.node_key));
     }
 
+    /// A report about a peer whose account is being erased meters nothing and
+    /// closes what the peer had open. The other peers' sessions go on.
+    #[cfg(feature = "hosted")]
+    #[tokio::test]
+    async fn a_usage_report_does_not_bring_an_erased_account_back() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let mesh = relay.mesh.clone();
+        let account = |user: &str| Owner::Account {
+            user: user.into(),
+            account: format!("{user}-account"),
+            email: Some(format!("{user}@example.com")),
+            name: None,
+            device: None,
+        };
+        let ada = node(NodeKind::Client, account("ada"));
+        let bob = node(NodeKind::Client, account("bob"));
+        let machine = SecretKey::generate().public();
+        let allowed = RwLock::new(HashSet::from([ada.node_key, bob.node_key]));
+        for n in [&ada, &bob] {
+            mesh.nodes.lock().unwrap().insert(n.node_key, n.clone());
+        }
+        let mut usage = MachineUsage {
+            mesh: mesh.clone(),
+            machine: "machine-0".into(),
+            peers: HashMap::new(),
+            warned: false,
+        };
+        let report = || {
+            [(&ada, "ada"), (&bob, "bob")]
+                .map(|(n, user)| proto::PeerUsage {
+                    peer: n.node_key,
+                    user: user.into(),
+                    open: 1,
+                    live: true,
+                })
+                .to_vec()
+        };
+        let metered = || -> Vec<String> {
+            let rows = relay.meter.all();
+            rows.into_iter().map(|r| r.user).collect()
+        };
+        usage.apply(&relay, &allowed, &machine, report());
+        assert_eq!(metered(), ["ada", "bob"]);
+
+        // Either id keeps it out.
+        for id in ["bob", "bob-account"] {
+            let erasing = relay.begin_erase(id);
+            erasing.requests_done().await;
+            relay.meter.erase_user("bob").await.unwrap();
+            usage.apply(&relay, &allowed, &machine, report());
+            assert_eq!(metered(), ["ada"], "{id}");
+            assert_eq!(usage.streams(), 1, "{id}");
+            // No report is left holding it.
+            erasing.requests_done().await;
+        }
+        // Erased: its node is gone, though the machine still names it.
+        mesh.erase_account("bob-account", &[]).unwrap();
+        usage.apply(&relay, &allowed, &machine, report());
+        assert_eq!(metered(), ["ada"]);
+    }
+
     fn machine_record(
         id: &str,
         owner: &str,
@@ -2789,6 +3721,7 @@ mod tests {
     ) -> crate::directory::MachineRecord {
         crate::directory::MachineRecord {
             id: id.into(),
+            share_label: String::new(),
             name: format!("{id} name"),
             owner: crate::directory::Owner {
                 id: owner.into(),
@@ -2879,13 +3812,15 @@ mod tests {
                 })
                 .then_some(role)
         };
+        let record_of = |id: &str, registrant: &str| {
+            relay.directory.get(id).filter(|r| {
+                *registrant == format!("account:{}", r.owner.id) && !relay.directory.is_detached(r)
+            })
+        };
         let mut out = Vec::new();
         match (&target.owner, target.kind) {
             (Owner::Machine { id, registrant }, NodeKind::Machine) => {
-                let record = registrant
-                    .starts_with("account:")
-                    .then(|| relay.directory.get(id))
-                    .flatten();
+                let record = record_of(id, registrant);
                 for c in nodes.values().filter(|c| c.kind == NodeKind::Client) {
                     let device = match &c.owner {
                         Owner::Account { device, .. } => device.as_deref(),
@@ -2908,7 +3843,7 @@ mod tests {
                     };
                     if grant.is_some() {
                         out.push(c.info(online.contains(&c.node_key), grant));
-                    } else if record.is_none() && pairs.contains(&(id.clone(), c.node_key)) {
+                    } else if !is_account(registrant) && pairs.contains(&(id.clone(), c.node_key)) {
                         out.push(c.info(online.contains(&c.node_key), None));
                     }
                 }
@@ -2927,7 +3862,7 @@ mod tests {
                         if theirs != registrant || other == id {
                             continue;
                         }
-                        let Some(o) = relay.directory.get(other) else {
+                        let Some(o) = record_of(other, theirs) else {
                             continue;
                         };
                         if o.owner.id != r.owner.id || o.host.is_some() {
@@ -2960,9 +3895,7 @@ mod tests {
                     };
                     let allowed = if registrant.starts_with("account:") {
                         ok && who.as_ref().is_some_and(|who| {
-                            relay
-                                .directory
-                                .get(id)
+                            record_of(id, registrant)
                                 .is_some_and(|r| r.sharing && role_of(&r, who, device).is_some())
                         })
                     } else {
@@ -3057,7 +3990,7 @@ mod tests {
                     registrant: "account:ada".into(),
                 },
             ),
-            // Registrant differs from directory owner (owner transfer edge case).
+            // Joined for an account that no longer owns the id: reaches nobody.
             node(
                 NodeKind::Machine,
                 Owner::Machine {
@@ -3201,17 +4134,10 @@ mod tests {
         let key = client.node_key;
         mesh.nodes.lock().unwrap().insert(key, client);
         let (tx, mut rx) = mpsc::channel(4);
-        mesh.conns.lock().unwrap().insert(
-            key,
-            Conn {
-                tx,
-                generation: 1,
-                since: Instant::now(),
-                allowed: Arc::default(),
-                netmap_hash: None,
-                netmap_deferred: false,
-            },
-        );
+        mesh.conns
+            .lock()
+            .unwrap()
+            .insert(key, test_conn(tx, 1, Arc::default()));
 
         recompute(&relay);
         let Message::Text(raw) = rx.try_recv().expect("initial empty netmap") else {
@@ -3224,14 +4150,7 @@ mod tests {
 
         // A netmap whose hash collides with 0 is still delivered once.
         let (tx0, mut rx0) = mpsc::channel(2);
-        let mut conn0 = Conn {
-            tx: tx0,
-            generation: 1,
-            since: Instant::now(),
-            allowed: Arc::default(),
-            netmap_hash: None,
-            netmap_deferred: false,
-        };
+        let mut conn0 = test_conn(tx0, 1, Arc::default());
         assert!(!deliver_netmap(&mut conn0, raw.to_string(), 0));
         assert_eq!(conn0.netmap_hash, Some(0));
         assert!(matches!(rx0.try_recv(), Ok(Message::Text(_))));
@@ -3258,17 +4177,10 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         // Saturate the outbound queue with a relayed packet.
         tx.try_send(Message::Binary(vec![1, 2, 3].into())).unwrap();
-        mesh.conns.lock().unwrap().insert(
-            key,
-            Conn {
-                tx,
-                generation: 1,
-                since: Instant::now(),
-                allowed: Arc::default(),
-                netmap_hash: None,
-                netmap_deferred: false,
-            },
-        );
+        mesh.conns
+            .lock()
+            .unwrap()
+            .insert(key, test_conn(tx, 1, Arc::default()));
 
         recompute(&relay);
         assert_eq!(
@@ -3325,17 +4237,10 @@ mod tests {
 
         // Session 2 enters `conns` and receives its initial netmap.
         let (tx, mut rx) = mpsc::channel(4);
-        mesh.conns.lock().unwrap().insert(
-            key,
-            Conn {
-                tx,
-                generation: 2,
-                since: Instant::now(),
-                allowed: Arc::default(),
-                netmap_hash: None,
-                netmap_deferred: false,
-            },
-        );
+        mesh.conns
+            .lock()
+            .unwrap()
+            .insert(key, test_conn(tx, 2, Arc::default()));
         recompute(&relay);
         assert!(matches!(rx.try_recv(), Ok(Message::Text(_))));
 
@@ -3372,17 +4277,10 @@ mod tests {
         mesh.nodes.lock().unwrap().insert(key, client);
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(Message::Binary(vec![1].into())).unwrap();
-        mesh.conns.lock().unwrap().insert(
-            key,
-            Conn {
-                tx: tx.clone(),
-                generation: 1,
-                since: Instant::now(),
-                allowed: Arc::default(),
-                netmap_hash: None,
-                netmap_deferred: false,
-            },
-        );
+        mesh.conns
+            .lock()
+            .unwrap()
+            .insert(key, test_conn(tx.clone(), 1, Arc::default()));
         assert!(!take_kick(&mesh).await);
 
         // First deferral transitions `false -> true` and schedules one retry.
@@ -3451,17 +4349,10 @@ mod tests {
             let key = s1.node_key;
             mesh.nodes.lock().unwrap().insert(key, s1.clone());
             let (tx, _rx) = mpsc::channel(2);
-            mesh.conns.lock().unwrap().insert(
-                key,
-                Conn {
-                    tx,
-                    generation: 1,
-                    since: Instant::now(),
-                    allowed: Arc::default(),
-                    netmap_hash: None,
-                    netmap_deferred: false,
-                },
-            );
+            mesh.conns
+                .lock()
+                .unwrap()
+                .insert(key, Conn::new(tx, owner.clone(), 1, Arc::default()));
             let mut s2 = s1;
             s2.generation = 2;
             mesh.nodes.lock().unwrap().insert(key, s2);
@@ -3490,14 +4381,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(2);
         mesh.conns.lock().unwrap().insert(
             pkey,
-            Conn {
-                tx,
-                generation: 1,
-                since: Instant::now(),
-                allowed: Arc::default(),
-                netmap_hash: None,
-                netmap_deferred: false,
-            },
+            Conn::new(tx, account_owner.clone(), 1, Arc::default()),
         );
         let mut p2 = p1;
         p2.generation = 2;
@@ -3562,17 +4446,10 @@ mod tests {
         mesh.nodes.lock().unwrap().insert(k1, c1);
         let (tx1, mut rx1) = mpsc::channel(1);
         let allowed1: Arc<RwLock<HashSet<PublicKey>>> = Arc::default();
-        mesh.conns.lock().unwrap().insert(
-            k1,
-            Conn {
-                tx: tx1.clone(),
-                generation: 1,
-                since: Instant::now(),
-                allowed: allowed1.clone(),
-                netmap_hash: None,
-                netmap_deferred: false,
-            },
-        );
+        mesh.conns
+            .lock()
+            .unwrap()
+            .insert(k1, test_conn(tx1.clone(), 1, allowed1.clone()));
         recompute(&relay);
         assert!(allowed1.read().unwrap().contains(&mkey));
         assert!(matches!(rx1.try_recv(), Ok(Message::Text(_))));
@@ -3603,12 +4480,8 @@ mod tests {
         mesh.conns.lock().unwrap().insert(
             k2,
             Conn {
-                tx: tx2.clone(),
-                generation: 1,
                 since: connected_at,
-                allowed: allowed2.clone(),
-                netmap_hash: None,
-                netmap_deferred: false,
+                ..test_conn(tx2.clone(), 1, allowed2.clone())
             },
         );
         recompute(&relay);
@@ -3666,6 +4539,7 @@ mod tests {
                 &relay,
                 &key,
                 &owner,
+                &PairSource::Node(key),
                 &tx,
                 ClientMsg::Endpoints {
                     endpoints: vec![ep],
@@ -3686,6 +4560,7 @@ mod tests {
             &relay,
             &ghost,
             &Owner::Static,
+            &PairSource::Node(ghost),
             &tx,
             ClientMsg::Endpoints {
                 endpoints: vec![ep],
@@ -4022,17 +4897,7 @@ mod tests {
                     continue;
                 }
                 let (tx, rx) = mpsc::channel(4);
-                conns.insert(
-                    key,
-                    Conn {
-                        tx,
-                        generation: 1,
-                        since: Instant::now(),
-                        allowed: Arc::default(),
-                        netmap_hash: None,
-                        netmap_deferred: false,
-                    },
-                );
+                conns.insert(key, test_conn(tx, 1, Arc::default()));
                 receivers.push((key, rx));
             }
         }
@@ -4059,5 +4924,290 @@ mod tests {
             .mesh
             .metrics()
             .contains("\n# TYPE cua_relay_mesh_recompute_duration_seconds gauge\n"));
+    }
+
+    fn who(account: &str) -> Identity {
+        node(NodeKind::Client, client_of(account, None))
+            .identity()
+            .unwrap()
+    }
+
+    fn client_of(account: &str, device: Option<&str>) -> Owner {
+        Owner::Account {
+            user: account.into(),
+            account: account.into(),
+            email: None,
+            name: None,
+            device: device.map(str::to_owned),
+        }
+    }
+
+    /// A registered client that went offline `age` seconds ago.
+    fn offline(relay: &Relay, owner: Owner, age: u64) -> PublicKey {
+        let mut n = node(NodeKind::Client, owner);
+        n.last_seen -= age;
+        let key = n.node_key;
+        relay.mesh.nodes.lock().unwrap().insert(key, n);
+        key
+    }
+
+    fn connect_all(relay: &Relay, keys: &[PublicKey]) {
+        for key in keys {
+            let (tx, _) = mpsc::channel(1);
+            let conn = test_conn(tx, 1, Arc::default());
+            relay.mesh.conns.lock().unwrap().insert(*key, conn);
+        }
+    }
+
+    fn register(relay: &Relay, node: Node) -> Result<Registered, Refusal> {
+        let Owner::Account { account, .. } = &node.owner else {
+            panic!("an account client");
+        };
+        let joining = Joining {
+            owner: node.owner.clone(),
+            token_sha256: None,
+            ticket: Some(JoinTicket::new(&relay.mesh, &who(account))),
+        };
+        register_node(relay, &joining, node)
+    }
+
+    fn known(relay: &Relay, key: &PublicKey) -> bool {
+        relay.mesh.nodes.lock().unwrap().contains_key(key)
+    }
+
+    #[test]
+    fn a_full_account_replaces_its_longest_offline_client() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let other = offline(&relay, client_of("bob", None), 9_000);
+        let connected = offline(&relay, client_of("ada", None), 8_000);
+        connect_all(&relay, &[connected]);
+        let oldest = offline(&relay, client_of("ada", None), 7_000);
+        let next = offline(&relay, client_of("ada", None), 6_000);
+        for _ in 3..MAX_CLIENTS_PER_ACCOUNT {
+            offline(&relay, client_of("ada", None), 10);
+        }
+        let new = node(NodeKind::Client, client_of("ada", None));
+        let key = new.node_key;
+        assert!(register(&relay, new.clone()).unwrap().fresh);
+        assert!(known(&relay, &key) && !known(&relay, &oldest));
+        assert!(known(&relay, &connected), "a connected node stays");
+        assert!(known(&relay, &next) && known(&relay, &other));
+        let count = || relay.mesh.nodes.lock().unwrap().len();
+        assert_eq!(count(), MAX_CLIENTS_PER_ACCOUNT + 1);
+        // The same key again takes no other slot.
+        assert!(!register(&relay, new).unwrap().fresh);
+        assert_eq!(count(), MAX_CLIENTS_PER_ACCOUNT + 1);
+        assert!(known(&relay, &next));
+    }
+
+    #[test]
+    fn an_account_with_every_client_in_use_is_refused_a_new_one() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let keys: Vec<PublicKey> = (0..MAX_CLIENTS_PER_ACCOUNT)
+            .map(|_| offline(&relay, client_of("ada", None), 10))
+            .collect();
+        // One of them has joined but is not live yet.
+        connect_all(&relay, &keys[1..]);
+        let mut joining = relay.mesh.nodes.lock().unwrap();
+        joining.get_mut(&keys[0]).unwrap().joining = true;
+        drop(joining);
+        for ephemeral in [false, true] {
+            let mut new = node(NodeKind::Client, client_of("ada", None));
+            new.ephemeral = ephemeral;
+            assert_eq!(register(&relay, new).err().unwrap(), Refusal::ACCOUNT_LIMIT);
+        }
+        assert!(keys.iter().all(|k| known(&relay, k)));
+        assert_eq!(relay.mesh.nodes.lock().unwrap().len(), keys.len());
+        // Its own nodes and other accounts still get in.
+        let back = relay.mesh.nodes.lock().unwrap()[&keys[5]].clone();
+        assert!(register(&relay, back).is_ok());
+        assert!(register(&relay, node(NodeKind::Client, client_of("bob", None))).is_ok());
+    }
+
+    #[test]
+    fn a_full_device_replaces_only_its_own_clients() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let laptop = offline(&relay, client_of("ada", Some("laptop")), 9_000);
+        let mut phone: Vec<PublicKey> = (0..MAX_CLIENTS_PER_DEVICE as u64)
+            .map(|i| offline(&relay, client_of("ada", Some("phone")), 5_000 - i))
+            .collect();
+        let new = node(NodeKind::Client, client_of("ada", Some("phone")));
+        phone.push(new.node_key);
+        register(&relay, new).unwrap();
+        assert!(!known(&relay, &phone[0]) && known(&relay, &phone[1]));
+        assert!(known(&relay, &laptop));
+        connect_all(&relay, &phone[1..]);
+        let refused = register(
+            &relay,
+            node(NodeKind::Client, client_of("ada", Some("phone"))),
+        );
+        assert_eq!(refused.err().unwrap(), Refusal::DEVICE_LIMIT);
+        assert!(known(&relay, &laptop));
+    }
+
+    #[test]
+    fn a_node_is_in_use_from_its_registration_until_it_leaves() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let new = node(NodeKind::Client, client_of("ada", None));
+        let (key, owner) = (new.node_key, new.owner.clone());
+        let joining = |r: &Relay| r.mesh.nodes.lock().unwrap()[&key].joining;
+        let generation = register(&relay, new.clone()).unwrap().generation;
+        assert!(joining(&relay));
+        assert!(relay.mesh.release_node(&key, &owner, false, generation));
+        assert!(!joining(&relay));
+        let generation = register(&relay, new).unwrap().generation;
+        let join = Joining {
+            owner: owner.clone(),
+            token_sha256: None,
+            ticket: Some(JoinTicket::new(&relay.mesh, &who("ada"))),
+        };
+        let (tx, _rx) = mpsc::channel(1);
+        let conn = Conn::new(tx, owner, generation, Arc::default());
+        assert!(go_live(&relay, &join, key, conn).is_ok());
+        assert!(!joining(&relay));
+    }
+
+    #[test]
+    fn an_account_adds_only_so_many_nodes_a_minute() {
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let new = || node(NodeKind::Client, client_of("ada", None));
+        let first = new();
+        register(&relay, first.clone()).unwrap();
+        for _ in 1..MAX_NEW_NODES_PER_WINDOW {
+            register(&relay, new()).unwrap();
+        }
+        let refused = register(&relay, new()).err().unwrap();
+        assert_eq!(refused, Refusal::TOO_MANY_NEW);
+        assert_eq!(
+            proto::parse_retry_after(refused.reason),
+            Some(CONNECT_WINDOW.as_secs())
+        );
+        let count = relay.mesh.nodes.lock().unwrap().len();
+        assert_eq!(count, MAX_NEW_NODES_PER_WINDOW);
+        // Known nodes, one-off clients (never stored) and other accounts are
+        // not held up.
+        register(&relay, first).unwrap();
+        let mut one_off = new();
+        one_off.ephemeral = true;
+        register(&relay, one_off).unwrap();
+        register(&relay, node(NodeKind::Client, client_of("bob", None))).unwrap();
+    }
+
+    #[test]
+    fn an_accounts_connects_are_limited_whatever_its_keys() {
+        let mesh = MeshState::open(None).unwrap();
+        let t0 = Instant::now();
+        for _ in 0..MAX_ACCOUNT_CONNECTS_PER_WINDOW {
+            mesh.admit_account("ada", t0).unwrap();
+        }
+        assert_eq!(mesh.admit_account("ada", t0), Err(61));
+        assert!(mesh.admit_account("bob", t0).is_ok());
+        assert!(mesh.admit_account("ada", t0 + CONNECT_WINDOW).is_ok());
+    }
+
+    #[test]
+    fn a_registry_over_the_account_limit_is_trimmed_when_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("relay.mesh.json");
+        let relay = Relay::new(crate::server::RelayConfig::default());
+        let old: Vec<PublicKey> = (0..5)
+            .map(|_| offline(&relay, client_of("ada", None), 5_000))
+            .collect();
+        for _ in 0..MAX_CLIENTS_PER_ACCOUNT {
+            offline(&relay, client_of("ada", None), 10);
+        }
+        let bob = offline(&relay, client_of("bob", None), 9_000);
+        let json = relay.mesh.encode().unwrap();
+        std::fs::write(&path, json).unwrap();
+        let mesh = MeshState::open(Some(path)).unwrap();
+        let nodes = mesh.nodes.lock().unwrap();
+        assert_eq!(nodes.len(), MAX_CLIENTS_PER_ACCOUNT + 1);
+        assert!(nodes.contains_key(&bob));
+        assert!(old.iter().all(|k| !nodes.contains_key(k)));
+    }
+
+    fn pair_from(source: &PairSource, client: PublicKey, now: Instant) -> PendingPair {
+        PendingPair {
+            client,
+            source: source.clone(),
+            machine_id: "machine-0001".into(),
+            machine_key: client,
+            expires: now + PAIR_ANSWER_WITHIN,
+        }
+    }
+
+    #[test]
+    fn one_client_cannot_use_up_the_pairing_requests() {
+        let mesh = MeshState::open(None).unwrap();
+        let now = Instant::now();
+        let key = || SecretKey::generate().public();
+        let source = |ip: &str| PairSource::new(&Owner::Static, Some(ip.parse().unwrap()), key());
+        // One node, then one /64 with a new key and address each time.
+        let greedy = key();
+        for _ in 0..MAX_PENDING_PAIRS_PER_NODE {
+            let p = pair_from(&source("2001:db8::1"), greedy, now);
+            mesh.hold_pair(p, now).unwrap();
+        }
+        let p = pair_from(&source("2001:db8::1"), greedy, now);
+        assert!(mesh.hold_pair(p, now).is_err());
+        for i in MAX_PENDING_PAIRS_PER_NODE..MAX_PENDING_PAIRS_PER_SOURCE {
+            let p = pair_from(&source(&format!("2001:db8::{i:x}:1")), key(), now);
+            mesh.hold_pair(p, now).unwrap();
+        }
+        let p = pair_from(&source("2001:db8::ffff"), key(), now);
+        assert!(mesh.hold_pair(p, now).is_err());
+        // Others still pair, up to the relay's own limit.
+        let mut held = MAX_PENDING_PAIRS_PER_SOURCE;
+        for i in 0.. {
+            let from = source(&format!("198.51.{}.{}", i / 250, i % 250));
+            if mesh.hold_pair(pair_from(&from, key(), now), now).is_err() {
+                break;
+            }
+            held += 1;
+        }
+        assert_eq!(held, MAX_PENDING_PAIRS);
+        // What nobody answered in time makes room.
+        let later = now + PAIR_ANSWER_WITHIN;
+        let p = pair_from(&source("2001:db8::1"), greedy, later);
+        assert!(mesh.hold_pair(p, later).is_ok());
+        assert_eq!(mesh.pending.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pairing_requests_count_against_the_account_or_the_network() {
+        let key = SecretKey::generate().public();
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let of = |ip| PairSource::new(&Owner::Static, ip, key);
+        assert_eq!(of(ip("2001:db8:0:1::1")), of(ip("2001:db8:0:1:ffff::2")));
+        assert_ne!(of(ip("2001:db8:0:1::1")), of(ip("2001:db8:0:2::1")));
+        assert_ne!(of(ip("198.51.100.1")), of(ip("198.51.100.2")));
+        assert_eq!(of(None), PairSource::Node(key));
+        assert_eq!(
+            PairSource::new(&client_of("ada", None), ip("198.51.100.1"), key),
+            PairSource::Account("ada".into())
+        );
+    }
+
+    #[test]
+    fn only_the_asked_machine_takes_a_pairing_request_and_in_time() {
+        let mesh = MeshState::open(None).unwrap();
+        let now = Instant::now();
+        let machine = SecretKey::generate().public();
+        let other = SecretKey::generate().public();
+        let id = mesh
+            .hold_pair(pair_from(&PairSource::Node(machine), machine, now), now)
+            .unwrap();
+        assert!(mesh.take_pair(&id, "machine-0002", &machine, now).is_none());
+        assert!(mesh.take_pair(&id, "machine-0001", &other, now).is_none());
+        let late = now + PAIR_ANSWER_WITHIN;
+        assert!(mesh
+            .take_pair(&id, "machine-0001", &machine, late)
+            .is_none());
+        assert!(mesh
+            .take_pair("other", "machine-0001", &machine, now)
+            .is_none());
+        // None of those used it up; the right answer does.
+        assert!(mesh.take_pair(&id, "machine-0001", &machine, now).is_some());
+        assert!(mesh.take_pair(&id, "machine-0001", &machine, now).is_none());
     }
 }

@@ -315,8 +315,10 @@ struct Args {
         default_value_t = 600.0
     )]
     share_public_burst_per_machine: f64,
-    /// File holding the 32-byte key behind analytics ids and log tags;
-    /// created 0600 on first use. Default: `<state file>.analytics-key`.
+    /// File holding the 32-byte key behind analytics ids, log tags and the
+    /// names of static tokens in the mesh registry; created 0600 on first
+    /// use. Default: `<state file>.analytics-key`, else next to the devices
+    /// or mesh file.
     #[arg(long, env = "CUA_RELAY_ANALYTICS_KEY_FILE")]
     analytics_key_file: Option<std::path::PathBuf>,
     /// Days audit log entries are kept (0: only the per-account count limit).

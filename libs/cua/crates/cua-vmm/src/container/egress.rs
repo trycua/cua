@@ -8,7 +8,7 @@
 //! root or not, can reach them.
 //!
 //! Every container gets a MAC address of its own at create
-//! ([`crate::egress::engine_mac`], recorded in [`LABEL_MAC`]), so its rules
+//! ([`crate::egress::new_engine_mac`], recorded in [`LABEL_MAC`]), so its rules
 //! are in place before the container starts, keyed by that MAC; once it
 //! runs, they are also bound to its bridge port, which must carry that
 //! MAC (no frame can pass for another container's). A container created
@@ -20,7 +20,11 @@
 //!
 //! The policy is kept per container under `~/.cua/docker/egress/<name>.json`:
 //! every start applies it again (an engine or host restart drops the
-//! rules), and forks inherit it.
+//! rules), and forks inherit it. The record says which container it belongs
+//! to ([`Kept::mac`]): one that is going away takes only its own rules and
+//! record with it, not those of a container that has its name by then. A
+//! checkpoint's is kept apart, under `checkpoints/`: a checkpoint may have
+//! the name of a container.
 //!
 //! **Secure default** ([`crate::network`]). Unless `CUA_SECURE_DEFAULT=0`,
 //! every container is policed, policy or not: its network settings
@@ -87,6 +91,37 @@ const OPT_BRIDGE_NAME: &str = "com.docker.network.bridge.name";
 /// Maximum byte length of a Linux network interface name (`IFNAMSIZ - 1`).
 const MAX_IFNAME_LEN: usize = 15;
 
+/// Prefix length of each IPv4 subnet allocated for a tree network (`/24` gives
+/// 253 usable container addresses per tree).
+const TREE_SUBNET_PREFIX: u8 = 24;
+
+/// Maximum attempts when creating a tree network whose chosen subnet overlaps
+/// a concurrently created network or an engine-host route.
+const TREE_SUBNET_MAX_ATTEMPTS: usize = 32;
+
+/// Slot stride added after an overlap rejection so retries jump across `/16`
+/// boundaries (256 `/24`s) while remaining coprime with 256.
+const TREE_SUBNET_RETRY_STRIDE: usize = 257;
+
+/// RFC 1918 IPv4 pools carved into `/24` subnets (5,376 total) for per-tree
+/// Docker bridge networks.
+///
+/// Excludes `172.16.0.0/16` (microVMs), `172.17.0.0/16` (default `docker0`),
+/// `172.31.0.0/16` (AWS default VPCs), `10.88.0.0/16` (Podman default bridge),
+/// `10.230.0.0/24` and `10.232.0.0/24` (managed Windows runtime), and
+/// `192.168.0.0/16` (common LANs, Docker Desktop, Lima, and macOS vmnet).
+const TREE_SUBNET_POOLS: &[(Ipv4Addr, u8)] = &[
+    (Ipv4Addr::new(172, 20, 0, 0), 14),
+    (Ipv4Addr::new(172, 24, 0, 0), 14),
+    (Ipv4Addr::new(172, 28, 0, 0), 15),
+    (Ipv4Addr::new(172, 30, 0, 0), 16),
+    (Ipv4Addr::new(172, 18, 0, 0), 15),
+    (Ipv4Addr::new(10, 231, 0, 0), 16),
+    (Ipv4Addr::new(10, 233, 0, 0), 16),
+    (Ipv4Addr::new(10, 234, 0, 0), 15),
+    (Ipv4Addr::new(10, 236, 0, 0), 14),
+];
+
 /// Host aliases of Docker Desktop's VM (`host.docker.internal`, the
 /// gateway), blocked when the engine host is on its network.
 const DESKTOP_ALIASES: [&str; 3] = ["192.168.65.254", "192.168.65.1", "192.168.65.2"];
@@ -101,6 +136,10 @@ const HELPER_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct Kept {
     /// The policy (empty: none, set on purpose).
     pub policy: EgressPolicy,
+    /// The MAC of the container this belongs to ([`LABEL_MAC`]); `None`: kept
+    /// from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
     /// The nft table its rules were last written to, so a new MAC (a
     /// recreate) does not leave the old one behind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,6 +157,30 @@ pub(crate) struct Kept {
     pub drop_labels: Vec<(String, String)>,
 }
 
+impl Kept {
+    /// What a copy of this container starts with: its policy and network
+    /// settings, and its tree unless the copy stands `apart`.
+    pub(crate) fn copied(self, apart: bool) -> Self {
+        Self {
+            policy: self.policy,
+            mac: None,
+            table: None,
+            network: self.network,
+            tree: self.tree.filter(|_| !apart),
+            drop_labels: vec![],
+        }
+    }
+
+    /// Whether this may be the record of the container with MAC `mac`: not
+    /// when it names another one's.
+    fn belongs_to(&self, mac: Option<&str>) -> bool {
+        match (self.mac.as_deref(), mac) {
+            (Some(own), Some(mac)) => own == mac,
+            _ => true,
+        }
+    }
+}
+
 fn dir() -> PathBuf {
     host::cua_home().join("docker").join("egress")
 }
@@ -126,10 +189,103 @@ fn path(name: &str) -> PathBuf {
     dir().join(format!("{name}.json"))
 }
 
+fn checkpoint_path(name: &str) -> PathBuf {
+    dir().join("checkpoints").join(format!("{name}.json"))
+}
+
+fn read(path: &std::path::Path) -> Option<Kept> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Where the record of a container that is being policed is.
+enum Record<'a> {
+    /// On disk, under the sandbox's name.
+    Named,
+    /// In memory: a replacement's, while the sandbox's record is still that of
+    /// the container it is to replace.
+    Held(&'a mut Option<Kept>),
+}
+
+impl Record<'_> {
+    fn get(&self, name: &str) -> Option<Kept> {
+        match self {
+            Self::Named => kept(name),
+            Self::Held(k) => (*k).clone(),
+        }
+    }
+
+    fn put(&mut self, name: &str, k: Kept) -> Result<()> {
+        match self {
+            Self::Named => keep(name, &k),
+            Self::Held(held) => {
+                **held = Some(k);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The policy a container with record `k` is started under; `None`: no rules.
+pub(crate) fn enforced(k: Option<&Kept>) -> Option<EgressPolicy> {
+    // Under the secure default every container is policed.
+    k.map(|k| k.policy.clone())
+        .filter(|p| secure() || policy_blocks(p))
+        .or_else(|| secure().then(EgressPolicy::default))
+}
+
+/// What [`take_over`] found.
+pub(crate) struct TakenOver {
+    /// The table of the container that was replaced.
+    pub(crate) old_table: Option<String>,
+    /// The policy or settings were changed while the replacement was made: its
+    /// rules are not theirs yet.
+    pub(crate) changed: bool,
+}
+
+/// Makes the record of sandbox `name` that of the container with MAC `mac`,
+/// which has replaced the one before. `held`: the record it was started with,
+/// made from `seen`. The policy, settings and tree stay as they are on disk by
+/// now: they are the sandbox's, not the container's.
+pub(crate) fn take_over(
+    name: &str,
+    seen: Option<&Kept>,
+    held: Option<Kept>,
+    mac: &str,
+) -> TakenOver {
+    let now = kept(name);
+    let changed = now
+        .as_ref()
+        .is_some_and(|n| seen.is_none_or(|s| (&s.policy, &s.network) != (&n.policy, &n.network)));
+    let old_table = now.as_ref().or(seen).and_then(|k| k.table.clone());
+    let new = match (now, held) {
+        (Some(now), held) => {
+            let held = held.unwrap_or_default();
+            Some(Kept {
+                mac: held.mac.or_else(|| Some(mac.to_string())),
+                table: held.table,
+                drop_labels: held.drop_labels,
+                network: now.network.or(held.network.filter(|_| !changed)),
+                policy: now.policy,
+                tree: now.tree,
+            })
+        }
+        (None, held) => held,
+    };
+    let table = new.as_ref().and_then(|k| k.table.clone());
+    if let Some(k) = &new
+        && let Err(e) = keep(name, k)
+    {
+        tracing::warn!(container = name, error = %e, "could not keep a container's egress record");
+    }
+    TakenOver {
+        old_table: old_table.filter(|t| Some(t) != table.as_ref()),
+        changed,
+    }
+}
+
 /// The policy kept for container `name`; `None` when none was ever set.
 pub(crate) fn kept(name: &str) -> Option<Kept> {
-    let bytes = std::fs::read(path(name)).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    read(&path(name))
 }
 
 /// Keeps `k` for container `name` (atomically via a unique sibling temp file).
@@ -148,6 +304,7 @@ pub(crate) fn planned_kept(spec: &crate::StartSpec) -> Option<Kept> {
     } else {
         Some(Kept {
             policy: spec.egress.clone(),
+            mac: None,
             table: None,
             network: spec.network.clone(),
             tree: spec.tree.clone(),
@@ -161,31 +318,49 @@ pub(crate) fn forget(name: &str) {
     let _ = std::fs::remove_file(path(name));
 }
 
-/// Gives container `to` the policy, network settings and tree of `from`
-/// (a fork, a rename, a checkpoint). A fork of a child stays in its tree;
-/// a fork of a top-level sandbox is a tree of its own, as its Space is.
-pub(crate) fn copy(from: &str, to: &str) -> Result<()> {
-    match kept(from) {
-        Some(k) => keep(
-            to,
-            &Kept {
-                policy: k.policy,
-                table: None,
-                network: k.network,
-                tree: k.tree,
-                drop_labels: vec![],
-            },
-        ),
-        None => Ok(()),
+/// Forgets what is kept for container `name`, unless another container took the
+/// name since `seen` was read.
+pub(crate) fn forget_unchanged(name: &str, seen: Option<&Kept>) {
+    if kept(name).as_ref() == seen {
+        forget(name);
     }
 }
 
-/// After a warm-pool claim: `to` stays in the tree `from` was in (`from`'s own tree when it had none), since the
-/// container did not move networks when it was renamed.
-pub(crate) fn keep_tree_of_claimed(from: &str, to: &str) -> Result<()> {
-    let Some(mut k) = kept(to) else { return Ok(()) };
-    k.tree = Some(claimed_tree(kept(from).and_then(|f| f.tree), from));
-    keep(to, &k)
+/// Keeps the policy, network settings and tree of container `from` for its
+/// checkpoint `checkpoint`: forks of the checkpoint start with them.
+pub(crate) fn keep_for_checkpoint(from: &str, checkpoint: &str) -> Result<()> {
+    let path = checkpoint_path(checkpoint);
+    std::fs::create_dir_all(dir().join("checkpoints"))?;
+    // Written even without a policy: an earlier checkpoint of this name may
+    // have left one.
+    let k = kept(from).unwrap_or_default().copied(false);
+    host::write_atomic(&path, &serde_json::to_vec_pretty(&k)?)?;
+    Ok(())
+}
+
+/// Forgets what is kept for checkpoint `checkpoint`.
+pub(crate) fn forget_checkpoint(checkpoint: &str) {
+    let _ = std::fs::remove_file(checkpoint_path(checkpoint));
+}
+
+/// What a fork of checkpoint or base `source` starts with. A checkpoint made
+/// before checkpoints had records of their own has it under its plain name.
+pub(crate) fn kept_for_checkpoint(source: &str) -> Option<Kept> {
+    read(&checkpoint_path(source)).or_else(|| kept(source))
+}
+
+/// After a warm-pool claim renamed container `from` to `to`: its record moves
+/// with it, still naming its MAC and the table its rules are in. It stays in the
+/// tree it was in (its own when it had none), since the container did not move
+/// networks when it was renamed.
+pub(crate) fn rename_claimed(from: &str, to: &str) -> Result<()> {
+    let Some(mut k) = kept(from) else {
+        return Ok(());
+    };
+    k.tree = Some(claimed_tree(k.tree, from));
+    keep(to, &k)?;
+    forget(from);
+    Ok(())
 }
 
 /// The tree a claimed container stays in: the one the member had, else the member's own.
@@ -229,7 +404,11 @@ pub(crate) fn tree_of_from(name: &str, k: Option<&Kept>) -> String {
     let tree = k
         .and_then(|k| k.tree.clone())
         .unwrap_or_else(|| name.to_string());
-    canonical_tree(&tree, |root| kept(root).and_then(|k| k.tree))
+    canonical_tree(&tree, |root| {
+        // The root names a file: only a real container name is looked up.
+        crate::types::validate_name(root).ok()?;
+        kept(root).and_then(|k| k.tree)
+    })
 }
 
 /// The tree `name` belongs to.
@@ -257,6 +436,26 @@ mod canonical_tree_tests {
         // A home made cold has no kept tree: its tree is its id, as before.
         assert_eq!(canonical_tree("local:cold", kept), "local:cold");
         assert_eq!(canonical_tree("not-a-space-id", kept), "not-a-space-id");
+    }
+
+    #[test]
+    fn a_tree_never_names_a_file_outside_the_kept_records() {
+        crate::host::temp_home();
+        let outside = super::dir().parent().unwrap().join("outside.json");
+        std::fs::create_dir_all(super::dir()).unwrap();
+        let kept = super::Kept {
+            tree: Some("theirs".into()),
+            ..Default::default()
+        };
+        std::fs::write(&outside, serde_json::to_vec(&kept).unwrap()).unwrap();
+        let member = super::Kept {
+            tree: Some("local:../outside".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::tree_of_from("member", Some(&member)),
+            "local:../outside"
+        );
     }
 }
 
@@ -324,13 +523,243 @@ pub(crate) fn tree_bridge_name(net: &str) -> Option<String> {
     egress::valid_ifname(&candidate).then_some(candidate)
 }
 
+/// Subnets currently being requested by in-flight `create_network` calls in
+/// this process, keyed by `(engine_uri, network_addr, prefix)` so concurrent
+/// tasks pick distinct subnets before Docker lists them.
+fn in_flight_subnets()
+-> &'static std::sync::Mutex<std::collections::HashSet<(String, Ipv4Addr, u8)>> {
+    static M: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<(String, Ipv4Addr, u8)>>,
+    > = std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Drops an in-flight subnet reservation once `create_network` finishes or is
+/// cancelled.
+struct SubnetLease {
+    key: (String, Ipv4Addr, u8),
+}
+
+impl Drop for SubnetLease {
+    fn drop(&mut self) {
+        in_flight_subnets()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+/// Parses a non-default IPv4 CIDR string (`address/prefix` with `prefix > 0`,
+/// clearing host bits). IPv6 CIDRs, `/0` routes, and malformed strings
+/// (including bare addresses without `/`) return `None`.
+fn parse_ipv4_cidr(raw: &str) -> Option<Net> {
+    let trimmed = raw.trim();
+    if !trimmed.contains('/') {
+        return None;
+    }
+    match Net::parse(trimmed).ok()? {
+        net @ Net::V4(_, p) if p > 0 => Some(net),
+        _ => None,
+    }
+}
+
+/// Extracts every valid IPv4 subnet or IP range reported by `GET /networks`.
+fn collect_network_subnets(networks: &[bollard::models::Network]) -> Vec<Net> {
+    networks
+        .iter()
+        .filter_map(|n| n.ipam.as_ref()?.config.as_deref())
+        .flatten()
+        .flat_map(|c| [c.subnet.as_deref(), c.ip_range.as_deref()])
+        .flatten()
+        .filter_map(parse_ipv4_cidr)
+        .collect()
+}
+
+/// Parses active, directly-attached on-link IPv4 routes (prefix >= 8) from
+/// Linux's `/proc/net/route`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_net_route(contents: &str) -> Vec<Net> {
+    const RTF_UP: u32 = 0x1;
+    const RTF_GATEWAY: u32 = 0x2;
+    let mut out = Vec::new();
+    for line in contents.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let _iface = cols.next();
+        let Some(dest_hex) = cols.next() else {
+            continue;
+        };
+        let _gateway = cols.next();
+        let Some(flags_hex) = cols.next() else {
+            continue;
+        };
+        let Some(mask_hex) = cols.nth(3) else {
+            continue;
+        };
+        let (Ok(raw_dest), Ok(flags), Ok(raw_mask)) = (
+            u32::from_str_radix(dest_hex, 16),
+            u32::from_str_radix(flags_hex, 16),
+            u32::from_str_radix(mask_hex, 16),
+        ) else {
+            continue;
+        };
+        // Skip inactive routes and gateway routes so only directly-attached
+        // on-link routes hard-exclude subnets (matching Moby's SCOPE_LINK
+        // filter for moby/moby#42598).
+        if flags & RTF_UP == 0 || flags & RTF_GATEWAY != 0 {
+            continue;
+        }
+        let mask = u32::from_be_bytes(raw_mask.to_ne_bytes());
+        let prefix = mask.leading_ones();
+        // Skip default, split-default (such as OpenVPN/WireGuard 0.0.0.0/1 and
+        // 128.0.0.0/1 on tun/wg with RTF_UP only), super-broad routes (< /8),
+        // and non-contiguous masks.
+        if prefix < 8 || prefix + mask.trailing_zeros() != 32 {
+            continue;
+        }
+        let dest = u32::from_be_bytes(raw_dest.to_ne_bytes()) & mask;
+        out.push(Net::V4(Ipv4Addr::from(dest), prefix as u8));
+    }
+    out
+}
+
+fn pool_subnet_count(pool_prefix: u8, subnet_prefix: u8) -> usize {
+    if subnet_prefix == 0 || subnet_prefix > 32 || subnet_prefix < pool_prefix {
+        return 0;
+    }
+    let shift = u32::from(subnet_prefix - pool_prefix);
+    1usize.checked_shl(shift).unwrap_or(0)
+}
+
+fn total_tree_subnets(pools: &[(Ipv4Addr, u8)], subnet_prefix: u8) -> usize {
+    pools
+        .iter()
+        .map(|&(_, pool_prefix)| pool_subnet_count(pool_prefix, subnet_prefix))
+        .fold(0usize, usize::saturating_add)
+}
+
+fn subnet_at(pools: &[(Ipv4Addr, u8)], subnet_prefix: u8, mut index: usize) -> Option<Net> {
+    if subnet_prefix == 0 || subnet_prefix > 32 {
+        return None;
+    }
+    let step = 1u32 << (32 - u32::from(subnet_prefix));
+    for &(base, pool_prefix) in pools {
+        let count = pool_subnet_count(pool_prefix, subnet_prefix);
+        if index < count {
+            let base_mask = if pool_prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(pool_prefix))
+            };
+            let offset = u32::try_from(index).ok()?.checked_mul(step)?;
+            let addr = (u32::from(base) & base_mask).checked_add(offset)?;
+            return Some(Net::V4(Ipv4Addr::from(addr), subnet_prefix));
+        }
+        index -= count;
+    }
+    None
+}
+
+fn tree_subnet_start_index(net: &str, total_slots: usize) -> usize {
+    if total_slots == 0 {
+        return 0;
+    }
+    let digest = Sha256::digest(net.as_bytes());
+    let n = u64::from_be_bytes(digest[..8].try_into().expect("sha256 is 32 bytes"));
+    (n % total_slots as u64) as usize
+}
+
+/// Returns the first `(slot_index, subnet)` in `pools` (starting at
+/// `start_index` and wrapping around) that does not overlap any CIDR in `used`.
+fn select_tree_subnet_index(
+    used: &[Net],
+    pools: &[(Ipv4Addr, u8)],
+    subnet_prefix: u8,
+    start_index: usize,
+) -> Option<(usize, Net)> {
+    let total = total_tree_subnets(pools, subnet_prefix);
+    if total == 0 {
+        return None;
+    }
+    let start = start_index % total;
+    for offset in 0..total {
+        let idx = (start + offset) % total;
+        let candidate = subnet_at(pools, subnet_prefix, idx)?;
+        if !used.iter().any(|u| u.overlaps(&candidate)) {
+            return Some((idx, candidate));
+        }
+    }
+    None
+}
+
+fn claim_tree_subnet(
+    endpoint_uri: &str,
+    base_used: &[Net],
+    pools: &[(Ipv4Addr, u8)],
+    subnet_prefix: u8,
+    start_index: usize,
+) -> Option<(usize, Net, SubnetLease)> {
+    let mut held = in_flight_subnets()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut used = Vec::with_capacity(base_used.len() + held.len());
+    used.extend_from_slice(base_used);
+    for (uri, addr, prefix) in held.iter() {
+        if uri == endpoint_uri {
+            used.push(Net::V4(*addr, *prefix));
+        }
+    }
+    let (idx, subnet) = select_tree_subnet_index(&used, pools, subnet_prefix, start_index)?;
+    let Net::V4(addr, prefix) = subnet else {
+        return None;
+    };
+    let key = (endpoint_uri.to_string(), addr, prefix);
+    held.insert(key.clone());
+    Some((idx, subnet, SubnetLease { key }))
+}
+
+/// Whether a Docker or Podman `POST /networks/create` error indicates the
+/// requested IPAM subnet overlapped another network or an engine-host route.
+fn is_subnet_overlap_response(status_code: u16, message: &str) -> bool {
+    if !matches!(status_code, 400 | 403 | 409 | 500) {
+        return false;
+    }
+    let msg = message.to_ascii_lowercase();
+    msg.contains("pool overlaps")
+        || msg.contains("overlapping ipv4")
+        || msg.contains("conflicts with non-docker")
+        || (msg.contains("address space") && msg.contains("overlap"))
+        || (msg.contains("route") && msg.contains("overlap"))
+        || (msg.contains("subnet")
+            && (msg.contains("overlap") || msg.contains("already used") || msg.contains("in use")))
+}
+
+fn is_subnet_overlap_error(err: &bollard::errors::Error) -> bool {
+    matches!(
+        err,
+        bollard::errors::Error::DockerResponseServerError {
+            status_code,
+            message,
+        } if is_subnet_overlap_response(*status_code, message)
+    )
+}
+
+struct TreeSubnetPlan<'a> {
+    pools: &'a [(Ipv4Addr, u8)],
+    prefix: u8,
+    start_index: usize,
+    max_attempts: usize,
+}
+
 /// Builds the Docker-compatible network creation request for tree network `net`,
 /// pinning its Linux bridge name via [`OPT_BRIDGE_NAME`] and [`LABEL_BRIDGE`]
-/// so Docker and Podman both create a deterministic `br-*` device.
+/// so Docker and Podman both create a deterministic `br-*` device, and setting
+/// an explicit compact IPv4 IPAM subnet so stock Docker does not exhaust its
+/// default `/16` and `/20` address pools after ~31 networks.
 pub(crate) fn tree_network_request(
     net: &str,
     tree: &str,
     home_tag: &str,
+    subnet: Net,
 ) -> bollard::models::NetworkCreateRequest {
     let mut options = std::collections::HashMap::from([(
         "com.docker.network.bridge.enable_icc".to_string(),
@@ -344,10 +773,18 @@ pub(crate) fn tree_network_request(
         options.insert(OPT_BRIDGE_NAME.to_string(), bridge.clone());
         labels.insert(LABEL_BRIDGE.to_string(), bridge);
     }
+    let ipam = bollard::models::Ipam {
+        config: Some(vec![bollard::models::IpamConfig {
+            subnet: Some(subnet.cidr()),
+            ..Default::default()
+        }]),
+        ..Default::default()
+    };
     bollard::models::NetworkCreateRequest {
         name: net.to_string(),
         driver: Some("bridge".into()),
         enable_ipv6: Some(false),
+        ipam: Some(ipam),
         options: Some(options),
         labels: Some(labels),
         ..Default::default()
@@ -464,9 +901,13 @@ pub(crate) fn policy_blocks(policy: &EgressPolicy) -> bool {
     policy.parse().is_ok_and(|r| r.blocks_anything())
 }
 
-/// The MAC address a new container named `name` gets.
-pub(crate) fn mac_for(name: &str) -> String {
-    egress::engine_mac(&format!("{}:{name}", super::home_tag()))
+/// The MAC address container `i` was created with ([`LABEL_MAC`]).
+pub(crate) fn labelled_mac(i: &bollard::models::ContainerInspectResponse) -> Option<String> {
+    i.config
+        .as_ref()
+        .and_then(|c| c.labels.as_ref())
+        .and_then(|l| l.get(LABEL_MAC))
+        .and_then(|m| egress::normalize_mac(m))
 }
 
 /// The part of [`PROBE`] that reports the host end of container process
@@ -615,7 +1056,7 @@ impl EngineCaps {
 const RESOLV_DIR: &str = "/var/lib/cua/resolv";
 
 /// The guest path the file is mounted at.
-const RESOLV_TARGET: &str = "/etc/resolv.conf";
+pub(crate) const RESOLV_TARGET: &str = "/etc/resolv.conf";
 
 /// The engine-host script that writes `$1` as container `$2`'s resolv.conf
 /// (in place, so a mounted file follows).
@@ -699,23 +1140,7 @@ async fn remove_resolv_with_helper(helper: &super::snapshot::Helper, key: &str) 
     if !file_name_ok(key) {
         return;
     }
-    if let Err(e) = helper.ensure().await {
-        tracing::debug!(resolv = key, error = %e, "could not start helper to remove resolv.conf");
-        return;
-    }
-    let argv = [
-        "nsenter",
-        "-t",
-        "1",
-        "-n",
-        "--",
-        "sh",
-        "-c",
-        REMOVE_RESOLV,
-        "sh",
-        key,
-    ];
-    if let Err(e) = helper.run(&argv, HELPER_TIMEOUT).await {
+    if let Err(e) = host_sh(helper, REMOVE_RESOLV, &[key]).await {
         tracing::debug!(resolv = key, error = %e, "could not remove a container's resolv.conf");
     }
 }
@@ -1055,15 +1480,66 @@ fn libpod_lookup_targets<'a>(net: &'a str, n: &'a bollard::models::NetworkInspec
 /// The engine-host script that feeds `$1` to `nft -f -`.
 const APPLY: &str = r#"printf '%s' "$1" | nft -f -"#;
 
+/// Runs `script` with `args` as root in the engine host's own network
+/// namespace (the helper's chroot, then `nsenter` into pid 1's).
+async fn host_sh(
+    helper: &super::snapshot::Helper,
+    script: &str,
+    args: &[&str],
+) -> Result<super::snapshot::HelperOut> {
+    helper.ensure().await?;
+    let mut argv = vec!["nsenter", "-t", "1", "-n", "--", "sh", "-c", script, "sh"];
+    argv.extend_from_slice(args);
+    helper.run(&argv, HELPER_TIMEOUT).await
+}
+
+/// Writes `text` with nft on the engine host.
+async fn host_apply(helper: &super::snapshot::Helper, text: &str) -> Result<()> {
+    let out = host_sh(helper, APPLY, &[text]).await?;
+    if out.code != 0 {
+        return Err(VmmError::Engine(format!(
+            "the engine's host refused the egress rules: {}",
+            out.stderr.trim()
+        )));
+    }
+    Ok(())
+}
+
+/// Removes tables from an engine host, also after the operation that needs it
+/// was cancelled.
+#[derive(Clone)]
+pub(crate) struct TableRemover {
+    helper: super::snapshot::Helper,
+    bridge_family: bool,
+}
+
+impl TableRemover {
+    /// Removes nft tables of container `name` (best effort).
+    pub(crate) async fn remove(&self, name: &str, tables: &[String]) {
+        if tables.is_empty() {
+            return;
+        }
+        let text: String = tables
+            .iter()
+            .map(|t| egress::engine_remove_for(t, self.bridge_family))
+            .collect();
+        if let Err(e) = host_apply(&self.helper, &text).await {
+            tracing::warn!(container = name, error = %e, "could not remove a container's egress rules");
+        }
+    }
+}
+
 impl ContainerRuntime {
-    /// Runs `script` with `args` as root in the engine host's own network
-    /// namespace (the helper's chroot, then `nsenter` into pid 1's).
+    /// [`host_sh`] on this engine's host.
     async fn engine_sh(&self, script: &str, args: &[&str]) -> Result<super::snapshot::HelperOut> {
-        let helper = self.helper();
-        helper.ensure().await?;
-        let mut argv = vec!["nsenter", "-t", "1", "-n", "--", "sh", "-c", script, "sh"];
-        argv.extend_from_slice(args);
-        helper.run(&argv, HELPER_TIMEOUT).await
+        host_sh(&self.helper(), script, args).await
+    }
+
+    pub(crate) async fn table_remover(&self) -> TableRemover {
+        TableRemover {
+            helper: self.helper(),
+            bridge_family: self.engine_bridge_family().await,
+        }
     }
 
     /// The `/etc/resolv.conf` mount for a container about to be created
@@ -1114,6 +1590,7 @@ impl ContainerRuntime {
     async fn set_guest_dns(
         &self,
         name: &str,
+        id: &str,
         i: &bollard::models::ContainerInspectResponse,
         servers: &[IpAddr],
     ) -> Result<()> {
@@ -1133,7 +1610,7 @@ impl ContainerRuntime {
             user: Some("0".into()),
             ..req
         };
-        if let Err(e) = self.exec_handle(name).exec(req).await {
+        if let Err(e) = self.exec_handle(id).exec(req).await {
             tracing::warn!(container = name, error = %e, "could not write the resolv.conf of a container made before Cua mounted one");
         }
         Ok(())
@@ -1220,11 +1697,47 @@ impl ContainerRuntime {
             .map(|e| e.to_string())
     }
 
+    fn host_route_subnets(&self) -> Vec<Net> {
+        #[cfg(target_os = "linux")]
+        {
+            let local_socket =
+                self.endpoint.uri.starts_with("unix://") || self.endpoint.uri.starts_with('/');
+            if self.endpoint.kind == super::EngineKind::NativeLinux && local_socket {
+                return std::fs::read_to_string("/proc/net/route")
+                    .map(|s| parse_proc_net_route(&s))
+                    .unwrap_or_default();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = self;
+        Vec::new()
+    }
+
     /// The Docker network of `tree` (for container `name`), created when
     /// missing (a bridge with inter-container traffic on: the tree's members
     /// reach each other directly).
     pub(crate) async fn ensure_tree_network_for(&self, name: &str, tree: &str) -> Result<String> {
-        let net = tree_network(&super::home_tag(), tree);
+        let home_tag = super::home_tag();
+        let net = tree_network(&home_tag, tree);
+        let total = total_tree_subnets(TREE_SUBNET_POOLS, TREE_SUBNET_PREFIX);
+        let plan = TreeSubnetPlan {
+            pools: TREE_SUBNET_POOLS,
+            prefix: TREE_SUBNET_PREFIX,
+            start_index: tree_subnet_start_index(&net, total),
+            max_attempts: TREE_SUBNET_MAX_ATTEMPTS,
+        };
+        self.ensure_tree_network_with_plan(name, tree, &home_tag, plan)
+            .await
+    }
+
+    async fn ensure_tree_network_with_plan(
+        &self,
+        name: &str,
+        tree: &str,
+        home_tag: &str,
+        plan: TreeSubnetPlan<'_>,
+    ) -> Result<String> {
+        let net = tree_network(home_tag, tree);
         if self.docker.inspect_network(&net, None).await.is_ok() {
             return Ok(net);
         }
@@ -1233,20 +1746,67 @@ impl ContainerRuntime {
         if freed > 0 {
             tracing::info!(freed, "removed tree networks no container was on");
         }
-        let req = tree_network_request(&net, tree, &super::home_tag());
-        match self.docker.create_network(req).await {
-            Ok(_) => {
-                note_made(&net);
-                Ok(net)
-            }
-            // Another start made it first.
-            Err(e) => match self.docker.inspect_network(&net, None).await {
-                Ok(_) => Ok(net),
-                Err(_) => Err(VmmError::Engine(format!(
-                    "could not create the network of {name}'s tree ({net}): {e}"
-                ))),
-            },
+        let total_slots = total_tree_subnets(plan.pools, plan.prefix);
+        if total_slots == 0 {
+            return Err(VmmError::Engine(format!(
+                "could not create the network of {name}'s tree ({net}): \
+                 no candidate tree subnets configured"
+            )));
         }
+        let host_routes = self.host_route_subnets();
+        let mut rejected: Vec<Net> = Vec::new();
+        let mut cursor = plan.start_index % total_slots;
+        let max_attempts = plan.max_attempts.max(1);
+        for attempt in 0..max_attempts {
+            let listed = self.docker.list_networks(None).await.map_err(|e| {
+                VmmError::Engine(format!(
+                    "could not list networks for {name}'s tree ({net}): {e}"
+                ))
+            })?;
+            let mut used = collect_network_subnets(&listed);
+            used.extend_from_slice(&host_routes);
+            used.extend_from_slice(&rejected);
+            let Some((idx, subnet, lease)) =
+                claim_tree_subnet(&self.endpoint.uri, &used, plan.pools, plan.prefix, cursor)
+            else {
+                return Err(VmmError::Engine(format!(
+                    "could not create the network of {name}'s tree ({net}): \
+                     all {total_slots} candidate tree subnets are in use"
+                )));
+            };
+            let req = tree_network_request(&net, tree, home_tag, subnet);
+            match self.docker.create_network(req).await {
+                Ok(_) => {
+                    note_made(&net);
+                    drop(lease);
+                    return Ok(net);
+                }
+                Err(e) => {
+                    drop(lease);
+                    // Another start made this same tree network first.
+                    if self.docker.inspect_network(&net, None).await.is_ok() {
+                        note_made(&net);
+                        return Ok(net);
+                    }
+                    if is_subnet_overlap_error(&e) && attempt + 1 < max_attempts {
+                        tracing::debug!(
+                            network = %net,
+                            subnet = %subnet.cidr(),
+                            attempt = attempt + 1,
+                            error = %e,
+                            "tree network subnet overlapped; retrying with another subnet"
+                        );
+                        rejected.push(subnet);
+                        cursor = (idx + TREE_SUBNET_RETRY_STRIDE) % total_slots;
+                        continue;
+                    }
+                    return Err(VmmError::Engine(format!(
+                        "could not create the network of {name}'s tree ({net}): {e}"
+                    )));
+                }
+            }
+        }
+        unreachable!("loop always returns on or before the last attempt")
     }
 
     /// Removes every tree network of this home that no container is on. A container can be removed on paths that never
@@ -1332,8 +1892,8 @@ impl ContainerRuntime {
 
     /// Reattaches stopped container `name` when a tree network it was on no longer exists. Best effort: a container that
     /// cannot be repaired here still gets the error its start gives.
-    async fn repair_missing_tree_network(&self, name: &str) {
-        let Ok(Some(i)) = self.inspect(name).await else {
+    async fn repair_missing_tree_network(&self, name: &str, id: &str) {
+        let Ok(Some(i)) = self.inspect(id).await else {
             return;
         };
         if Self::status_from(&i) == crate::Status::Running {
@@ -1350,16 +1910,22 @@ impl ContainerRuntime {
         .await
         .into_iter()
         .any(|gone| gone);
-        if on_missing && let Err(e) = self.reattach_tree_network(name).await {
+        if on_missing && let Err(e) = self.reattach_tree_network(name, id).await {
             tracing::warn!(container = name, error = %e, "could not put a Space back on its tree network");
         }
     }
 
     /// Puts stopped container `name` back on its tree's network after that network was removed under it: makes the
     /// network when missing, clears the container's stale endpoint, and attaches it again with its own MAC and alias.
-    async fn reattach_tree_network(&self, name: &str) -> Result<()> {
-        let (cfg, _mac) = self
-            .mac_config(name)
+    /// The network is looked up by `name`; the engine is only told the verified container `id`.
+    async fn reattach_tree_network(&self, name: &str, id: &str) -> Result<()> {
+        // Its own MAC, which its label and its rules name.
+        let mac = match self.inspect(id).await?.as_ref().and_then(labelled_mac) {
+            Some(mac) => mac,
+            None => egress::new_engine_mac()?,
+        };
+        let cfg = self
+            .mac_config(name, &tree_of(name), &mac)
             .await?
             .ok_or_else(|| VmmError::Engine(format!("{name} has no network to return to")))?;
         let (net, endpoint) = cfg
@@ -1372,7 +1938,7 @@ impl ContainerRuntime {
             .disconnect_network(
                 &net,
                 bollard::models::NetworkDisconnectRequest {
-                    container: name.to_string(),
+                    container: id.to_string(),
                     force: Some(true),
                 },
             )
@@ -1381,7 +1947,7 @@ impl ContainerRuntime {
             .connect_network(
                 &net,
                 bollard::models::NetworkConnectRequest {
-                    container: name.to_string(),
+                    container: id.to_string(),
                     endpoint_config: Some(endpoint),
                 },
             )
@@ -1389,26 +1955,18 @@ impl ContainerRuntime {
             .map_err(engine_err)
     }
 
-    /// The `NetworkingConfig` that gives a new container `name` its own MAC
-    /// on the network it belongs on, with the MAC: its tree's network under
-    /// the secure default (an error when it can't be made: never an open
+    /// The `NetworkingConfig` that puts container `name` of tree `tree` on the
+    /// network it belongs on with MAC `mac`: its tree's network under the
+    /// secure default (an error when it can't be made: never an open
     /// container), else the engine's default bridge (`None` when the engine
-    /// has none: such an engine refuses policies).
+    /// has none: such an engine refuses policies). It reads no record kept
+    /// for `name`, so a fresh create persists nothing before it won the name.
     pub(crate) async fn mac_config(
         &self,
         name: &str,
-    ) -> Result<Option<(bollard::models::NetworkingConfig, String)>> {
-        self.mac_config_for(name, &tree_of(name)).await
-    }
-
-    /// Like [`Self::mac_config`], using `tree` instead of reading `name`'s
-    /// on-disk egress record (so a fresh create can build its create body in
-    /// memory before persisting anything).
-    pub(crate) async fn mac_config_for(
-        &self,
-        name: &str,
         tree: &str,
-    ) -> Result<Option<(bollard::models::NetworkingConfig, String)>> {
+        mac: &str,
+    ) -> Result<Option<bollard::models::NetworkingConfig>> {
         let net = if secure() {
             self.ensure_tree_network_for(name, tree).await?
         } else {
@@ -1420,21 +1978,17 @@ impl ContainerRuntime {
             }
             DEFAULT_NETWORK.to_string()
         };
-        let mac = mac_for(name);
         // On its tree's network, its tree reaches it by name too:
         // `<space>.<tree>` (crate::tree::member_name).
         let aliases = secure().then(|| vec![tree_alias(name, tree)]);
         let endpoint = bollard::models::EndpointSettings {
-            mac_address: Some(mac.clone()),
+            mac_address: Some(mac.to_string()),
             aliases,
             ..Default::default()
         };
-        Ok(Some((
-            bollard::models::NetworkingConfig {
-                endpoints_config: Some([(net, endpoint)].into_iter().collect()),
-            },
-            mac,
-        )))
+        Ok(Some(bollard::models::NetworkingConfig {
+            endpoints_config: Some([(net, endpoint)].into_iter().collect()),
+        }))
     }
 
     /// The subnets and gateways of Docker network `net`.
@@ -1524,18 +2078,15 @@ impl ContainerRuntime {
             ));
         }
         let (net, ep) = nets.into_iter().next().expect("one network");
-        let label_mac = i
-            .config
-            .as_ref()
-            .and_then(|c| c.labels.as_ref())
-            .and_then(|l| l.get(LABEL_MAC))
-            .map(String::as_str);
-        let mac = rules_mac(ep.mac_address.as_deref(), label_mac, running).ok_or_else(|| {
-            VmmError::other(format!(
-                "container {name} has no MAC address on {net} yet; start it once, or \
+        let label_mac = labelled_mac(i);
+        let mac = rules_mac(ep.mac_address.as_deref(), label_mac.as_deref(), running).ok_or_else(
+            || {
+                VmmError::other(format!(
+                    "container {name} has no MAC address on {net} yet; start it once, or \
                      recreate it"
-            ))
-        })?;
+                ))
+            },
+        )?;
         let bridge = self.bridge_device(&net).await?;
         let pid = if running {
             i.state.as_ref().and_then(|s| s.pid).unwrap_or(0)
@@ -1687,41 +2238,39 @@ impl ContainerRuntime {
 
     /// Writes `text` with nft on the engine host.
     async fn engine_apply(&self, text: &str) -> Result<()> {
-        let out = self.engine_sh(APPLY, &[text]).await?;
-        if out.code != 0 {
-            return Err(VmmError::Engine(format!(
-                "the engine's host refused the egress rules: {}",
-                out.stderr.trim()
-            )));
-        }
-        Ok(())
+        host_apply(&self.helper(), text).await
     }
 
-    /// Writes `policy` for container `name` on the engine host (keyed by
+    /// Writes `policy` for container `name` (`id`) on the engine host (keyed by
     /// its MAC; bound to its bridge port as well when it runs) and keeps it.
-    pub(crate) async fn police(&self, name: &str, policy: &EgressPolicy) -> Result<()> {
-        self.police_with(name, policy, None).await.map(|_| ())
+    pub(crate) async fn police(&self, name: &str, id: &str, policy: &EgressPolicy) -> Result<()> {
+        self.police_with(name, id, policy, None, &mut Record::Named)
+            .await
+            .map(|_| ())
     }
 
     /// [`Self::police`]; with `known` (what the pass just before it in the
     /// same start read), the engine host is not probed again on the same bridge
     /// and a mounted resolv.conf, written by that pass, is not rewritten. It
     /// returns `Some` with what it read of the host once the bridge's MAC is
-    /// available, for such a following pass.
+    /// available, for such a following pass. The settings come from `record`,
+    /// the table it names is replaced, and what was written is kept there.
     async fn police_with(
         &self,
         name: &str,
+        id: &str,
         policy: &EgressPolicy,
         known: Option<&HostFacts>,
+        record: &mut Record<'_>,
     ) -> Result<Option<HostFacts>> {
         let legacy = egress::check(crate::BackendKind::Container, policy)?;
         let i = self
-            .inspect(name)
+            .inspect(id)
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
-        let previous_kept = kept(name);
+        let previous_kept = record.get(name);
         let previous = previous_kept.as_ref().and_then(|k| k.table.clone());
-        let network = settings(name);
+        let network = settings_from(previous_kept.as_ref());
         if network.is_none() && !legacy.blocks_anything() {
             // Nothing to filter: remove what was there.
             if let Some(t) = &previous {
@@ -1729,15 +2278,12 @@ impl ContainerRuntime {
                 self.engine_apply(&egress::engine_remove_for(t, family))
                     .await?;
             }
-            return keep(
-                name,
-                &Kept {
-                    policy: policy.clone(),
-                    table: None,
-                    ..previous_kept.unwrap_or_default()
-                },
-            )
-            .map(|_| None);
+            let k = Kept {
+                policy: policy.clone(),
+                table: None,
+                ..previous_kept.unwrap_or_default()
+            };
+            return record.put(name, k).map(|_| None);
         }
         let running = matches!(
             Self::status_from(&i),
@@ -1750,7 +2296,7 @@ impl ContainerRuntime {
             && resolv_bind_key(i.host_config.as_ref().and_then(|h| h.binds.as_ref())).is_some();
         if secure() && !written {
             let servers = guest_servers(network.as_ref(), &ctx);
-            self.set_guest_dns(name, &i, &servers).await?;
+            self.set_guest_dns(name, id, &i, &servers).await?;
         }
         let rules = match &network {
             Some(s) => crate::network::compile_mode(s, &ctx, Mode::Secure)?,
@@ -1780,10 +2326,12 @@ impl ContainerRuntime {
             }
             return Err(e);
         }
-        keep(
+        record.put(
             name,
-            &Kept {
+            Kept {
                 policy: policy.clone(),
+                // The label's, which its removal will name.
+                mac: labelled_mac(&i).or(Some(target.mac)),
                 table: Some(target.table),
                 network: network.or(previous_kept.as_ref().and_then(|k| k.network.clone())),
                 tree: previous_kept.and_then(|k| k.tree),
@@ -1835,25 +2383,37 @@ impl ContainerRuntime {
         )))
     }
 
-    /// Removes container `name`'s rules from the engine host and forgets
-    /// its policy (the container is gone). Its resolv.conf is removed only
-    /// when a file key is given (`resolv_key`): the removal goes through the
-    /// helper, which must not be started for a file that was never written.
-    pub(crate) async fn unpolice(&self, name: &str, resolv_key: Option<&str>) {
-        if let Some(t) = kept(name).and_then(|k| k.table)
-            && let family = self.engine_bridge_family().await
-            && let Err(e) = self
-                .engine_apply(&egress::engine_remove_for(&t, family))
-                .await
-        {
-            tracing::warn!(container = name, error = %e, "could not remove a deleted container's egress rules");
+    /// Removes the rules of the container created with MAC `mac` from the
+    /// engine host and forgets the policy kept for `name` (the container is
+    /// gone), unless a new container has the name, and so the record, by now.
+    /// Its resolv.conf is removed only when a file key is given
+    /// (`resolv_key`): the removal goes through the helper, which must not be
+    /// started for a file that was never written.
+    pub(crate) async fn unpolice(&self, name: &str, mac: Option<&str>, resolv_key: Option<&str>) {
+        let record = kept(name);
+        let ours = record.as_ref().is_none_or(|k| k.belongs_to(mac));
+        let mut tables: Vec<String> = Vec::new();
+        if ours {
+            tables.extend(record.as_ref().and_then(|k| k.table.clone()));
+        }
+        // Under the secure default every container has rules, also one whose
+        // record does not say so.
+        if secure() || !ours {
+            tables.extend(mac.map(egress::engine_table));
+        }
+        tables.dedup();
+        if !tables.is_empty() {
+            self.table_remover().await.remove(name, &tables).await;
         }
         if let Some(key) = resolv_key {
             remove_resolv_with_helper(&self.helper(), key).await;
         }
+        if !ours {
+            return;
+        }
         let tree = tree_of(name);
         egress::forget_counted(name);
-        forget(name);
+        forget_unchanged(name, record.as_ref());
         // Its tree's network goes with the tree's last member.
         self.drop_tree_network_if_empty(&tree).await;
     }
@@ -1869,12 +2429,7 @@ impl ContainerRuntime {
         if !blocks(name) {
             return false;
         }
-        let labelled = i
-            .config
-            .as_ref()
-            .and_then(|c| c.labels.as_ref())
-            .and_then(|l| l.get(LABEL_MAC))
-            .and_then(|m| egress::normalize_mac(m));
+        let labelled = labelled_mac(i);
         let running = matches!(
             Self::status_from(i),
             crate::Status::Running | crate::Status::Paused
@@ -1910,25 +2465,40 @@ impl ContainerRuntime {
         )
     }
 
-    /// Starts container `name` under the policy kept for it: the rules are
+    /// Starts container `name` under the policy kept for it. The policy is
+    /// kept by `name`; every engine call goes to `id`, the container the
+    /// caller verified or created, never to whatever holds the name now. The rules are
     /// written (keyed by its MAC) before it starts and bound to its bridge
     /// port once it runs. A container whose rules cannot be written does
     /// not start, and one whose port cannot be bound is killed.
-    pub(crate) async fn start_policed(&self, name: &str) -> Result<()> {
+    pub(crate) async fn start_policed(&self, name: &str, id: &str) -> Result<()> {
+        self.start_with(name, id, Record::Named).await
+    }
+
+    /// [`Self::start_policed`] for container `id` that is to replace the one of
+    /// sandbox `name`: its record is `held` in memory. The record on disk and the
+    /// rules on the engine host stay the other container's, which something may
+    /// start at any time until it is replaced ([`take_over`]).
+    pub(crate) async fn start_replacement(
+        &self,
+        name: &str,
+        id: &str,
+        held: &mut Option<Kept>,
+    ) -> Result<()> {
+        self.start_with(name, id, Record::Held(held)).await
+    }
+
+    async fn start_with(&self, name: &str, id: &str, mut record: Record<'_>) -> Result<()> {
         // A Space stopped while its tree network was removed (#9621) must get one back before anything looks at it.
         if secure() {
-            self.repair_missing_tree_network(name).await;
+            self.repair_missing_tree_network(name, id).await;
         }
-        // Under the secure default every container is policed.
-        let policy = kept(name)
-            .map(|k| k.policy)
-            .filter(|p| secure() || policy_blocks(p))
-            .or_else(|| secure().then(EgressPolicy::default));
+        let policy = enforced(record.get(name).as_ref());
         let mut known = match &policy {
-            Some(p) => self.police_with(name, p, None).await?,
+            Some(p) => self.police_with(name, id, p, None, &mut record).await?,
             None => None,
         };
-        if let Err(e) = self.docker.start_container(name, None).await {
+        if let Err(e) = self.docker.start_container(id, None).await {
             // A Space stopped while its network was removed (#9621): put it back on a network and start it again,
             // rather than leaving it unstartable.
             if !is_missing_network(&e.to_string()) {
@@ -1938,30 +2508,29 @@ impl ContainerRuntime {
                 container = name,
                 "its network is gone; attaching it to a new one"
             );
-            self.reattach_tree_network(name).await?;
+            self.reattach_tree_network(name, id).await?;
             // The network was recreated (possibly keeping the same pinned
             // bridge name with a new MAC), so re-probe on the pass below.
             known = None;
             self.docker
-                .start_container(name, None)
+                .start_container(id, None)
                 .await
                 .map_err(engine_err)?;
         }
         // Bound to its port now that it runs, from what the pass above read
         // of the engine host a moment ago.
         if let Some(p) = &policy
-            && let Err(e) = self.police_with(name, p, known.as_ref()).await
+            && let Err(e) = self
+                .police_with(name, id, p, known.as_ref(), &mut record)
+                .await
         {
             let _ = self
                 .docker
-                .kill_container(
-                    name,
-                    None::<bollard::query_parameters::KillContainerOptions>,
-                )
+                .kill_container(id, None::<bollard::query_parameters::KillContainerOptions>)
                 .await;
             return Err(e);
         }
-        self.fix_gvisor_dns(name).await;
+        self.fix_gvisor_dns(name, id).await;
         Ok(())
     }
 
@@ -1974,10 +2543,10 @@ impl ContainerRuntime {
     /// own resolvers are reachable (the egress rules allow them on port 53),
     /// so the container's resolv.conf is rewritten to name them. Best effort:
     /// a container that keeps the embedded resolver is as it was before.
-    async fn fix_gvisor_dns(&self, name: &str) {
+    async fn fix_gvisor_dns(&self, name: &str, id: &str) {
         let Some(hc) = self
             .docker
-            .inspect_container(name, None)
+            .inspect_container(id, None)
             .await
             .ok()
             .and_then(|i| i.host_config)
@@ -1988,7 +2557,7 @@ impl ContainerRuntime {
         if hc.runtime.as_deref() != Some("runsc") || resolv_bind_key(hc.binds.as_ref()).is_some() {
             return;
         }
-        let Ok(current) = self.exec_capture(name, &["cat", "/etc/resolv.conf"]).await else {
+        let Ok(current) = self.exec_capture(id, &["cat", "/etc/resolv.conf"]).await else {
             return;
         };
         if !uses_embedded_resolver(&current) {
@@ -2015,7 +2584,7 @@ impl ContainerRuntime {
             text.replace('\'', "")
         );
         if let Err(e) = self
-            .exec_capture_as(name, &["sh", "-c", &write], Some("0"))
+            .exec_capture_as(id, &["sh", "-c", &write], Some("0"))
             .await
         {
             tracing::warn!(
@@ -2076,6 +2645,29 @@ mod tests {
         // the ruleset arrive as $1/$2.
         assert!(PROBE.contains(r#"br="$1"; pid="$2""#));
         assert!(APPLY.contains(r#""$1""#));
+    }
+
+    #[test]
+    fn a_fork_apart_leaves_its_sources_tree() {
+        let child = Kept {
+            policy: EgressPolicy::default(),
+            mac: Some("02:00:00:00:00:01".into()),
+            table: Some("t".into()),
+            network: Some(NetworkSettings::default()),
+            tree: Some("local:root".into()),
+            drop_labels: vec![("a".into(), "b".into())],
+        };
+        let same = child.clone().copied(false);
+        assert_eq!(tree_of_from("fork", Some(&same)), "local:root");
+        let apart = child.copied(true);
+        assert_eq!(apart.tree, None);
+        assert_eq!(
+            tree_of_from("fork", Some(&apart)),
+            tree_of_from("fork", None)
+        );
+        assert!(apart.network.is_some(), "the network settings stay");
+        assert!(apart.table.is_none());
+        assert!(apart.mac.is_none(), "the copy is another container");
     }
 
     #[test]
@@ -2473,10 +3065,68 @@ mod tests {
     }
 
     #[test]
-    fn a_mac_per_container_name() {
-        assert_eq!(mac_for("web"), mac_for("web"));
-        assert_ne!(mac_for("web"), mac_for("db"));
-        assert!(egress::normalize_mac(&mac_for("web")).is_some());
+    fn a_record_belongs_to_one_container() {
+        let k = |mac: Option<&str>| Kept {
+            mac: mac.map(str::to_string),
+            ..Default::default()
+        };
+        assert!(k(Some("a")).belongs_to(Some("a")));
+        assert!(!k(Some("a")).belongs_to(Some("b")));
+        // From before records or containers named a MAC.
+        assert!(k(None).belongs_to(Some("b")));
+        assert!(k(Some("a")).belongs_to(None));
+    }
+
+    #[test]
+    fn a_checkpoint_never_shares_a_containers_record() {
+        crate::host::temp_home();
+        let policy = |deny: &str| Kept {
+            policy: EgressPolicy {
+                deny: vec![deny.into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (box_, other) = ("ckpt-ns-box", "ckpt-ns-other");
+        keep(box_, &policy("10.0.0.0/8")).unwrap();
+        keep(other, &policy("192.0.2.0/24")).unwrap();
+        // A checkpoint of `other` named as the running container `box`.
+        keep_for_checkpoint(other, box_).unwrap();
+        assert_eq!(kept(box_), Some(policy("10.0.0.0/8")));
+        assert_eq!(kept_for_checkpoint(box_), Some(policy("192.0.2.0/24")));
+        forget_checkpoint(box_);
+        assert_eq!(kept(box_), Some(policy("10.0.0.0/8")));
+        // One made without a policy does not keep an older one's.
+        keep_for_checkpoint(other, "ckpt-ns-c").unwrap();
+        keep_for_checkpoint("ckpt-ns-unknown", "ckpt-ns-c").unwrap();
+        assert_eq!(kept_for_checkpoint("ckpt-ns-c"), Some(Kept::default()));
+        // A checkpoint from before they were kept apart.
+        assert_eq!(kept_for_checkpoint(other), Some(policy("192.0.2.0/24")));
+        forget(box_);
+        forget(other);
+        forget_checkpoint("ckpt-ns-c");
+    }
+
+    #[test]
+    fn a_claimed_member_takes_its_record_along() {
+        crate::host::temp_home();
+        let member = Kept {
+            mac: Some("02:00:00:00:00:09".into()),
+            table: Some("cua_egress_member".into()),
+            drop_labels: vec![("default:lan".into(), "10.0.0.0/8".into())],
+            ..Default::default()
+        };
+        keep("cua-pool-rec", &member).unwrap();
+        rename_claimed("cua-pool-rec", "claimed-rec").unwrap();
+        assert_eq!(kept("cua-pool-rec"), None);
+        assert_eq!(
+            kept("claimed-rec"),
+            Some(Kept {
+                tree: Some("cua-pool-rec".into()),
+                ..member
+            })
+        );
+        forget("claimed-rec");
     }
 
     #[test]
@@ -2625,9 +3275,15 @@ mod tests {
         assert_eq!(bridge.len(), MAX_IFNAME_LEN, "{bridge}");
         assert!(egress::valid_ifname(&bridge), "{bridge}");
 
-        let req = tree_network_request(&net, "local:root", "home1");
+        let subnet = Net::V4(Ipv4Addr::new(172, 20, 4, 0), TREE_SUBNET_PREFIX);
+        let req = tree_network_request(&net, "local:root", "home1", subnet);
         let opts = req.options.expect("options");
         let labels = req.labels.expect("labels");
+        let ipam = req.ipam.expect("ipam");
+        assert_eq!(ipam.driver, None);
+        let cfg = ipam.config.expect("ipam config");
+        assert_eq!(cfg.len(), 1);
+        assert_eq!(cfg[0].subnet.as_deref(), Some("172.20.4.0/24"));
         assert_eq!(opts.get(OPT_BRIDGE_NAME), Some(&bridge));
         assert_eq!(
             opts.get("com.docker.network.bridge.enable_icc")
@@ -3085,5 +3741,694 @@ mod tests {
                 "/v6.2.1/libpod/networks/podman/json",
             ]
         );
+    }
+
+    #[test]
+    fn tree_subnet_pools_are_compact_disjoint_rfc1918_and_avoid_reserved() {
+        assert_eq!(
+            total_tree_subnets(TREE_SUBNET_POOLS, TREE_SUBNET_PREFIX),
+            5376
+        );
+        let rfc1918_10 = Net::parse("10.0.0.0/8").unwrap();
+        let rfc1918_172 = Net::parse("172.16.0.0/12").unwrap();
+        let pool_nets: Vec<Net> = TREE_SUBNET_POOLS
+            .iter()
+            .map(|&(base, prefix)| {
+                let parsed = Net::parse(&format!("{base}/{prefix}")).unwrap();
+                assert_eq!(
+                    parsed,
+                    Net::V4(base, prefix),
+                    "pool {base}/{prefix} must be aligned"
+                );
+                assert!(
+                    rfc1918_10.covers(&parsed) || rfc1918_172.covers(&parsed),
+                    "pool {parsed:?} must stay inside RFC 1918"
+                );
+                parsed
+            })
+            .collect();
+        for (i, a) in pool_nets.iter().enumerate() {
+            for b in &pool_nets[i + 1..] {
+                assert!(!a.overlaps(b), "pools {a:?} and {b:?} overlap");
+            }
+        }
+        let excluded: Vec<Net> = [
+            "172.16.0.0/16",
+            "172.17.0.0/16",
+            "172.31.0.0/16",
+            "10.0.2.0/24",
+            "10.88.0.0/16",
+            "10.230.0.0/24",
+            "10.232.0.0/24",
+            "192.168.0.0/16",
+        ]
+        .into_iter()
+        .chain(crate::network::METADATA)
+        .chain(crate::network::DEFAULT_DENY_RESERVED)
+        .map(|s| Net::parse(s).unwrap())
+        .collect();
+        for pool in &pool_nets {
+            for bad in &excluded {
+                assert!(
+                    !pool.overlaps(bad),
+                    "pool {} overlaps excluded {}",
+                    pool.cidr(),
+                    bad.cidr()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn select_tree_subnet_avoids_overlaps_wraps_and_reports_exhaustion() {
+        let pools = &[(Ipv4Addr::new(172, 20, 0, 0), 22)]; // 4 /24s: .0, .1, .2, .3
+        assert_eq!(total_tree_subnets(pools, 24), 4);
+        assert_eq!(
+            select_tree_subnet_index(&[], pools, 24, 0),
+            Some((0, Net::parse("172.20.0.0/24").unwrap()))
+        );
+        // Larger existing (/23) skips .0 and .1; smaller existing (/28 and /32) skips .2.
+        let used = [
+            Net::parse("172.20.0.0/23").unwrap(),
+            Net::parse("172.20.2.16/28").unwrap(),
+        ];
+        assert_eq!(
+            select_tree_subnet_index(&used, pools, 24, 0),
+            Some((3, Net::parse("172.20.3.0/24").unwrap()))
+        );
+        // Wrap-around from a non-zero start index finds an earlier free slot.
+        let only_zero_free = [
+            Net::parse("172.20.1.0/24").unwrap(),
+            Net::parse("172.20.2.128/25").unwrap(),
+            Net::parse("172.20.3.9/32").unwrap(),
+        ];
+        assert_eq!(
+            select_tree_subnet_index(&only_zero_free, pools, 24, 2),
+            Some((0, Net::parse("172.20.0.0/24").unwrap()))
+        );
+        // Exhaustion via a covering CIDR or individual CIDRs returns None.
+        assert_eq!(
+            select_tree_subnet_index(&[Net::parse("172.20.0.0/16").unwrap()], pools, 24, 0),
+            None
+        );
+        let all_used = [
+            Net::parse("172.20.0.0/24").unwrap(),
+            Net::parse("172.20.1.0/24").unwrap(),
+            Net::parse("172.20.2.0/24").unwrap(),
+            Net::parse("172.20.3.0/24").unwrap(),
+        ];
+        assert_eq!(select_tree_subnet_index(&all_used, pools, 24, 1), None);
+        assert_eq!(select_tree_subnet_index(&[], &[], 24, 0), None);
+    }
+
+    #[test]
+    fn collect_network_subnets_ignores_ipv6_and_malformed_cidrs() {
+        let mk = |configs: Vec<bollard::models::IpamConfig>| bollard::models::Network {
+            ipam: Some(bollard::models::Ipam {
+                config: Some(configs),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let networks = vec![
+            bollard::models::Network::default(),
+            mk(vec![
+                bollard::models::IpamConfig {
+                    subnet: Some("172.20.1.5/24".into()),
+                    ip_range: Some("172.20.1.128/25".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("fd00:1234::/64".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("172.20.2.1".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("all".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("0.0.0.0/0".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("172.20.3.0/33".into()),
+                    ..Default::default()
+                },
+                bollard::models::IpamConfig {
+                    subnet: Some("not-a-cidr".into()),
+                    ip_range: Some("".into()),
+                    ..Default::default()
+                },
+            ]),
+        ];
+        let got = collect_network_subnets(&networks);
+        assert_eq!(
+            got,
+            vec![
+                Net::parse("172.20.1.0/24").unwrap(),
+                Net::parse("172.20.1.128/25").unwrap(),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_proc_net_route_extracts_active_non_default_ipv4_routes() {
+        let hex = |octets: [u8; 4]| format!("{:08X}", u32::from_ne_bytes(octets));
+        let table = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             eth0\t{zero}\t{gw}\t0003\t0\t0\t100\t{zero}\t0\t0\t0\n\
+             tun0\t{zero}\t{zero}\t0001\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             tun0\t{hi}\t{zero}\t0001\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             wg0\t{zero}\t{gw}\t0003\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             wg0\t{hi}\t{gw}\t0003\t0\t0\t0\t{m1}\t0\t0\t0\n\
+             tun0\t{net172_7}\t{zero}\t0001\t0\t0\t0\t{m7}\t0\t0\t0\n\
+             eth0\t{net172_21}\t{gw}\t0003\t0\t0\t0\t{m16}\t0\t0\t0\n\
+             eth0\t{net172}\t{zero}\t0001\t0\t0\t0\t{m16}\t0\t0\t0\n\
+             br0\t{net172_21}\t{zero}\t0001\t0\t0\t0\t{m24}\t0\t0\t0\n\
+             eth1\t{net10}\t{zero}\t0000\t0\t0\t0\t{m24}\t0\t0\t0\n\
+             wg0\t{net10b}\t{zero}\t0001\t0\t0\t0\t{m24}\t0\t0\t0\n\
+             bad0\t{net10b}\t{zero}\t0001\t0\t0\t0\t{badm}\t0\t0\t0\n\
+             short\t0000\n",
+            zero = hex([0, 0, 0, 0]),
+            hi = hex([128, 0, 0, 0]),
+            gw = hex([10, 0, 0, 1]),
+            m1 = hex([128, 0, 0, 0]),
+            m7 = hex([254, 0, 0, 0]),
+            net172_7 = hex([172, 0, 0, 0]),
+            net172 = hex([172, 20, 0, 0]),
+            net172_21 = hex([172, 21, 0, 0]),
+            m16 = hex([255, 255, 0, 0]),
+            net10 = hex([10, 1, 0, 0]),
+            net10b = hex([10, 2, 0, 0]),
+            m24 = hex([255, 255, 255, 0]),
+            badm = hex([255, 0, 255, 0]),
+        );
+        let routes = parse_proc_net_route(&table);
+        assert_eq!(
+            routes,
+            vec![
+                Net::parse("172.20.0.0/16").unwrap(),
+                Net::parse("172.21.0.0/24").unwrap(),
+                Net::parse("10.2.0.0/24").unwrap(),
+            ]
+        );
+        // Split-default and RTF_GATEWAY routes (including 172.21.0.0/16) do not
+        // block allocation, while on-link 172.20.0.0/16 and 172.21.0.0/24 still
+        // exclude slots 0..=256.
+        assert_eq!(
+            select_tree_subnet_index(&routes, TREE_SUBNET_POOLS, TREE_SUBNET_PREFIX, 0),
+            Some((257, Net::parse("172.21.1.0/24").unwrap()))
+        );
+    }
+
+    #[test]
+    fn is_subnet_overlap_response_classifies_docker_and_podman_errors() {
+        for (code, msg) in [
+            (403, "Pool overlaps with other one on this address space"),
+            (400, "Pool overlaps with other one on this address space"),
+            (409, "Pool overlaps with other one on this address space"),
+            (500, "networks have overlapping IPv4"),
+            (
+                500,
+                "subnet 172.20.0.0/24 is already used on the host or by another config",
+            ),
+            (403, "network conflicts with non-docker network"),
+        ] {
+            assert!(is_subnet_overlap_response(code, msg), "{code}: {msg}");
+        }
+        for (code, msg) in [
+            (409, "network with name cua-t-0123456789ab already exists"),
+            (403, "permission denied"),
+            (500, "driver not found"),
+            (404, "Pool overlaps with other one on this address space"),
+            (400, "invalid subnet"),
+        ] {
+            assert!(!is_subnet_overlap_response(code, msg), "{code}: {msg}");
+        }
+    }
+
+    #[cfg(unix)]
+    async fn read_http_request<S: tokio::io::AsyncRead + Unpin>(
+        stream: &mut S,
+    ) -> (String, String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 512];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(
+                n > 0,
+                "EOF reading HTTP request: {:?}",
+                String::from_utf8_lossy(&buf)
+            );
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut first = header_text
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace();
+        let method = first.next().unwrap_or_default().to_string();
+        let path = first.next().unwrap_or_default().to_string();
+        let content_len = header_text
+            .lines()
+            .skip(1)
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = buf[header_end + 4..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "EOF reading HTTP body");
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_len);
+        (method, path, body)
+    }
+
+    #[cfg(unix)]
+    async fn write_json_response<S: tokio::io::AsyncWrite + Unpin>(
+        stream: &mut S,
+        status: u16,
+        reason: &str,
+        body: &str,
+    ) {
+        use tokio::io::AsyncWriteExt;
+        let resp = format!(
+            "HTTP/1.1 {status} {reason}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n\
+             {body}",
+            body.len()
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mock_runtime_for_socket(sock: &std::path::Path) -> ContainerRuntime {
+        let uri = format!("unix://{}", sock.display());
+        let docker =
+            bollard::Docker::connect_with_socket(&uri, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        ContainerRuntime {
+            docker,
+            endpoint: crate::container::EngineEndpoint {
+                kind: crate::container::EngineKind::Unknown,
+                uri,
+                source: "test".into(),
+            },
+            cfg: crate::container::ContainerConfig::default(),
+            oci_runtime: tokio::sync::Mutex::new(None),
+            engine_cpus: tokio::sync::Mutex::new(None),
+            snap: tokio::sync::OnceCell::new(),
+            runsc_files: tokio::sync::OnceCell::new(),
+            podman_version: tokio::sync::OnceCell::new(),
+            engine_caps: tokio::sync::Mutex::new(None),
+            claimed_creates: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ensure_tree_network_retries_overlap_and_handles_bounds_and_concurrency() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Retries distinct subnets on 403/400 overlap responses until creation succeeds.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("retry.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let attempts = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let attempts_srv = attempts.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let (method, path, body) = read_http_request(&mut s).await;
+                    if method == "GET" && path.contains("filters=") {
+                        write_json_response(&mut s, 200, "OK", "[]").await;
+                    } else if method == "GET" && path.ends_with("/networks") {
+                        let existing = r#"[{"Name":"bridge","IPAM":{"Config":[{"Subnet":"172.17.0.0/16"}]}},{"Name":"other","IPAM":{"Config":[{"Subnet":"172.20.0.0/24"}]}}]"#;
+                        write_json_response(&mut s, 200, "OK", existing).await;
+                    } else if method == "GET" && path.contains("/networks/cua-t-") {
+                        write_json_response(&mut s, 404, "Not Found", r#"{"message":"not found"}"#)
+                            .await;
+                    } else if method == "POST" && path.ends_with("/networks/create") {
+                        let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let subnet = doc["IPAM"]["Config"][0]["Subnet"]
+                            .as_str()
+                            .expect("explicit IPAM subnet")
+                            .to_string();
+                        let count = {
+                            let mut seen = attempts_srv.lock().unwrap();
+                            seen.push(subnet);
+                            seen.len()
+                        };
+                        match count {
+                            1 => {
+                                write_json_response(
+                                    &mut s,
+                                    403,
+                                    "Forbidden",
+                                    r#"{"message":"Pool overlaps with other one on this address space"}"#,
+                                )
+                                .await;
+                            }
+                            2 => {
+                                write_json_response(
+                                    &mut s,
+                                    400,
+                                    "Bad Request",
+                                    r#"{"message":"Pool overlaps with other one on this address space"}"#,
+                                )
+                                .await;
+                            }
+                            _ => {
+                                write_json_response(
+                                    &mut s,
+                                    201,
+                                    "Created",
+                                    r#"{"Id":"net-ok","Warning":""}"#,
+                                )
+                                .await;
+                                break;
+                            }
+                        }
+                    } else {
+                        panic!("unexpected request {method} {path}");
+                    }
+                }
+            });
+
+            let rt = mock_runtime_for_socket(&sock);
+            let plan = TreeSubnetPlan {
+                pools: TREE_SUBNET_POOLS,
+                prefix: TREE_SUBNET_PREFIX,
+                start_index: 0,
+                max_attempts: 4,
+            };
+            let net = rt
+                .ensure_tree_network_with_plan("sb1", "tree-retry", "home-test", plan)
+                .await
+                .unwrap();
+            assert_eq!(net, tree_network("home-test", "tree-retry"));
+            server.await.unwrap();
+            let seen = attempts.lock().unwrap().clone();
+            assert_eq!(seen.len(), 3, "{seen:?}");
+            assert!(!seen.contains(&"172.20.0.0/24".to_string()), "{seen:?}");
+            let unique: std::collections::HashSet<&str> = seen.iter().map(String::as_str).collect();
+            assert_eq!(
+                unique.len(),
+                3,
+                "each retry must pick a fresh subnet: {seen:?}"
+            );
+            // Jumping by 257 moves the second attempt out of 172.20.0.0/16.
+            assert!(seen[0].starts_with("172.20."), "{seen:?}");
+            assert!(seen[1].starts_with("172.21."), "{seen:?}");
+        }
+
+        // 2. Non-overlap errors fail fast without retrying, and bounded overlap retries stop.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("bounds.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let posts = Arc::new(AtomicUsize::new(0));
+            let posts_srv = posts.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let (method, path, _) = read_http_request(&mut s).await;
+                    if method == "GET" && path.contains("/networks/cua-t-") {
+                        write_json_response(&mut s, 404, "Not Found", r#"{"message":"not found"}"#)
+                            .await;
+                    } else if method == "GET" {
+                        write_json_response(&mut s, 200, "OK", "[]").await;
+                    } else if method == "POST" && path.ends_with("/networks/create") {
+                        let n = posts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            write_json_response(
+                                &mut s,
+                                403,
+                                "Forbidden",
+                                r#"{"message":"permission denied"}"#,
+                            )
+                            .await;
+                        } else {
+                            write_json_response(
+                                &mut s,
+                                403,
+                                "Forbidden",
+                                r#"{"message":"Pool overlaps with other one on this address space"}"#,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            });
+
+            let rt = mock_runtime_for_socket(&sock);
+            let err = rt
+                .ensure_tree_network_with_plan(
+                    "sb1",
+                    "tree-denied",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: TREE_SUBNET_POOLS,
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 4,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("permission denied"), "{err}");
+            assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+            let err = rt
+                .ensure_tree_network_with_plan(
+                    "sb1",
+                    "tree-overlap-cap",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: &[(Ipv4Addr::new(172, 20, 0, 0), 22)],
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 3,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("Pool overlaps"), "{err}");
+            assert_eq!(posts.load(Ordering::SeqCst), 4);
+            server.abort();
+        }
+
+        // 3. Exhausted pool reports an explicit error without calling POST /networks/create.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("full.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let posts = Arc::new(AtomicUsize::new(0));
+            let posts_srv = posts.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let (method, path, _) = read_http_request(&mut s).await;
+                    if method == "GET" && path.contains("filters=") {
+                        write_json_response(&mut s, 200, "OK", "[]").await;
+                    } else if method == "GET" && path.ends_with("/networks") {
+                        let full = r#"[{"Name":"a","IPAM":{"Config":[{"Subnet":"172.20.0.0/24"}]}},{"Name":"b","IPAM":{"Config":[{"Subnet":"172.20.1.0/24"}]}}]"#;
+                        write_json_response(&mut s, 200, "OK", full).await;
+                    } else if method == "GET" && path.contains("/networks/cua-t-") {
+                        write_json_response(&mut s, 404, "Not Found", r#"{"message":"not found"}"#)
+                            .await;
+                    } else if method == "POST" {
+                        posts_srv.fetch_add(1, Ordering::SeqCst);
+                        write_json_response(&mut s, 500, "Error", r#"{"message":"unexpected"}"#)
+                            .await;
+                    }
+                }
+            });
+
+            let rt = mock_runtime_for_socket(&sock);
+            let err = rt
+                .ensure_tree_network_with_plan(
+                    "sb1",
+                    "tree-full",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: &[(Ipv4Addr::new(172, 20, 0, 0), 23)],
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 4,
+                    },
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("all 2 candidate tree subnets are in use"),
+                "{err}"
+            );
+            assert_eq!(posts.load(Ordering::SeqCst), 0);
+            server.abort();
+        }
+
+        // 4. Two concurrent in-process callers with the same start_index lease distinct subnets.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("concurrent.sock");
+            let listener = Arc::new(tokio::net::UnixListener::bind(&sock).unwrap());
+            let barrier = Arc::new(tokio::sync::Barrier::new(2));
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let l_srv = listener.clone();
+            let b_srv = barrier.clone();
+            let s_srv = seen.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = l_srv.accept().await {
+                    let b = b_srv.clone();
+                    let seen = s_srv.clone();
+                    tokio::spawn(async move {
+                        let (method, path, body) = read_http_request(&mut s).await;
+                        if method == "GET" && path.contains("/networks/cua-t-") {
+                            write_json_response(
+                                &mut s,
+                                404,
+                                "Not Found",
+                                r#"{"message":"not found"}"#,
+                            )
+                            .await;
+                        } else if method == "GET" {
+                            write_json_response(&mut s, 200, "OK", "[]").await;
+                        } else if method == "POST" && path.ends_with("/networks/create") {
+                            let doc: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                            let subnet = doc["IPAM"]["Config"][0]["Subnet"]
+                                .as_str()
+                                .unwrap()
+                                .to_string();
+                            seen.lock().unwrap().push(subnet);
+                            b.wait().await;
+                            write_json_response(
+                                &mut s,
+                                201,
+                                "Created",
+                                r#"{"Id":"net-ok","Warning":""}"#,
+                            )
+                            .await;
+                        }
+                    });
+                }
+            });
+
+            let rt = Arc::new(mock_runtime_for_socket(&sock));
+            const POOL: &[(Ipv4Addr, u8)] = &[(Ipv4Addr::new(172, 20, 0, 0), 23)];
+            let (r1, r2) = tokio::join!(
+                rt.ensure_tree_network_with_plan(
+                    "a",
+                    "tree-a",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: POOL,
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 2,
+                    },
+                ),
+                rt.ensure_tree_network_with_plan(
+                    "b",
+                    "tree-b",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: POOL,
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 2,
+                    },
+                ),
+            );
+            r1.unwrap();
+            r2.unwrap();
+            let mut got = seen.lock().unwrap().clone();
+            got.sort();
+            assert_eq!(got, vec!["172.20.0.0/24", "172.20.1.0/24"]);
+            server.abort();
+        }
+
+        // 5. If a concurrent creator wins on the same tree network name, return Ok on first try.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let sock = dir.path().join("same-net.sock");
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            let inspects = Arc::new(AtomicUsize::new(0));
+            let posts = Arc::new(AtomicUsize::new(0));
+            let i_srv = inspects.clone();
+            let p_srv = posts.clone();
+            let expected = tree_network("home-test", "tree-race");
+            let expected_srv = expected.clone();
+            let server = tokio::spawn(async move {
+                while let Ok((mut s, _)) = listener.accept().await {
+                    let (method, path, _) = read_http_request(&mut s).await;
+                    if method == "GET" && path.contains("/networks/cua-t-") {
+                        let n = i_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n == 1 {
+                            write_json_response(
+                                &mut s,
+                                404,
+                                "Not Found",
+                                r#"{"message":"not found"}"#,
+                            )
+                            .await;
+                        } else {
+                            let body = format!(r#"{{"Name":"{expected_srv}","Id":"net-winner"}}"#);
+                            write_json_response(&mut s, 200, "OK", &body).await;
+                            break;
+                        }
+                    } else if method == "GET" {
+                        write_json_response(&mut s, 200, "OK", "[]").await;
+                    } else if method == "POST" && path.ends_with("/networks/create") {
+                        p_srv.fetch_add(1, Ordering::SeqCst);
+                        write_json_response(
+                            &mut s,
+                            409,
+                            "Conflict",
+                            r#"{"message":"network already exists"}"#,
+                        )
+                        .await;
+                    }
+                }
+            });
+
+            let rt = mock_runtime_for_socket(&sock);
+            let got = rt
+                .ensure_tree_network_with_plan(
+                    "sb1",
+                    "tree-race",
+                    "home-test",
+                    TreeSubnetPlan {
+                        pools: TREE_SUBNET_POOLS,
+                        prefix: 24,
+                        start_index: 0,
+                        max_attempts: 4,
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(posts.load(Ordering::SeqCst), 1);
+            assert!(recently_made(&expected));
+            server.await.unwrap();
+        }
     }
 }

@@ -62,6 +62,16 @@ pub fn routes(d: Arc<Daytona>) -> Router {
         .route("/api/sandbox/{id}/parent", get(parent))
         .route("/api/sandbox/{id}/ancestors", get(ancestors))
         .route("/api/sandbox/{id}/resize", post(resize))
+        .route("/api/sandbox/{id}/nodes", post(no_multi_node))
+        .route("/api/sandbox/{id}/nodes/remove", post(no_multi_node))
+        .route(
+            "/api/sandbox/{id}/nodes/{rank}/replace",
+            post(no_multi_node_sub),
+        )
+        .route(
+            "/api/sandbox/{id}/membership-operations/{operation_id}",
+            get(no_multi_node_sub),
+        )
         .route("/api/sandbox/{id}/network-settings", post(network_settings))
         .route(
             "/api/sandbox/{id}/secrets",
@@ -335,13 +345,8 @@ pub(super) async fn resolve_snapshot(
     if snapshot.is_empty() || snapshot == "base" {
         return Ok((Source::Image(None), CreateExtras::default()));
     }
-    let found = d
-        .snapshots
-        .lock()
-        .await
-        .iter()
-        .find(|s| s.name == snapshot || s.id == snapshot)
-        .cloned();
+    let kid = key.id();
+    let found = super::snapshots::find(d, &kid, snapshot).await;
     if let Some(s) = &found {
         if s.state != "active" {
             return Err(error(
@@ -355,10 +360,11 @@ pub(super) async fn resolve_snapshot(
             TemplateTarget::Checkpoint(c) => Source::Checkpoint(c.clone()),
         };
         if let Some(b) = &s.build {
-            let built = super::build::resolve(d, &b.dockerfile, &b.context_hashes)
+            let built = super::build::resolve(d, &kid, &b.dockerfile, &b.context_hashes)
                 .await
                 .map_err(|m| error(StatusCode::BAD_REQUEST, format!("Snapshot {snapshot}: {m}")))?;
             extras.build = built.build;
+            extras.build_files = built.stage;
             extras.command = built.command;
             source = Source::Image(Some(built.from));
         }
@@ -2107,6 +2113,36 @@ async fn no_telemetry() -> Response<Body> {
         StatusCode::NOT_FOUND,
         "Sandbox telemetry is not available from the Cua gateway",
     )
+}
+
+async fn reject_multi_node(d: &Daytona, headers: &HeaderMap, id: &str) -> Response<Body> {
+    let key = match authed(d, headers).await {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    if let Err(r) = owned(d, &key, id).await {
+        return r;
+    }
+    error(
+        StatusCode::BAD_REQUEST,
+        "Multi-node sandboxes are not supported by the Cua gateway: each sandbox maps to a single Cua Space",
+    )
+}
+
+async fn no_multi_node(
+    State(d): State<Arc<Daytona>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response<Body> {
+    reject_multi_node(&d, &headers, &id).await
+}
+
+async fn no_multi_node_sub(
+    State(d): State<Arc<Daytona>>,
+    headers: HeaderMap,
+    Path((id, _)): Path<(String, String)>,
+) -> Response<Body> {
+    reject_multi_node(&d, &headers, &id).await
 }
 /// `GET .../build-logs-url`: `{url}` of the log stream.
 pub(super) async fn logs_url(d: &Daytona, path: String) -> Response<Body> {

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use cua_keyvault::broker::{
     AccessRequest, Backend, Broker, Captured, Decision, DeliveryOutcome, FakePresence, ImportSpec,
-    InitRequest, Inventory, Selector, SiteChoice, TeleportRequest,
+    InitRequest, Inventory, Selector, SiteChoice, Target, TeleportRequest,
 };
 use cua_keyvault::model::PayloadEntry;
 use cua_keyvault::record::{self, CookieRecord};
@@ -34,8 +34,10 @@ fn fixture(app: &str, site: Option<&str>) -> Captured {
         Some(s) => record::cookie_record(&CookieRecord {
             creation_utc: None,
             expires_utc: 0,
+            has_cross_site_ancestor: None,
             host_key: format!(".{s}"),
             http_only: true,
+            last_access_utc: None,
             last_update_utc: None,
             name: "fixture_session".into(),
             partition_key: None,
@@ -45,6 +47,7 @@ fn fixture(app: &str, site: Option<&str>) -> Captured {
             secure: true,
             source_port: None,
             source_scheme: None,
+            source_type: None,
             value: b"FIXTURE-NOT-A-SECRET".to_vec(),
         })
         .unwrap(),
@@ -56,6 +59,10 @@ fn fixture(app: &str, site: Option<&str>) -> Captured {
 
 #[async_trait::async_trait]
 impl Backend for FakeBackend {
+    fn resolve_target(&self, name: &str) -> cua_keyvault::Result<String> {
+        Ok(format!("instance-of-{name}"))
+    }
+
     fn inventory(&self, app: &str, _profile: Option<&str>) -> cua_keyvault::Result<Inventory> {
         Ok(Inventory {
             provider_id: app.into(),
@@ -78,7 +85,7 @@ impl Backend for FakeBackend {
 
     async fn deliver(
         &self,
-        target: &str,
+        target: &Target,
         _provider_id: &str,
         _scope: &str,
         entries: Vec<PayloadEntry>,
@@ -86,7 +93,7 @@ impl Backend for FakeBackend {
     ) -> cua_keyvault::Result<DeliveryOutcome> {
         let paths: Vec<String> = entries.iter().map(|e| e.rel_path.clone()).collect();
         let mut d = self.delivered.lock().unwrap();
-        d.push((target.into(), paths.clone()));
+        d.push((target.name.clone(), paths.clone()));
         Ok(DeliveryOutcome {
             import_id: format!("imp-{}", d.len()),
             imported: paths,
@@ -94,7 +101,12 @@ impl Backend for FakeBackend {
         })
     }
 
-    async fn wipe(&self, target: &str, import_id: &str) -> cua_keyvault::Result<Vec<String>> {
+    async fn wipe(
+        &self,
+        target: &str,
+        _: Option<&str>,
+        import_id: &str,
+    ) -> cua_keyvault::Result<Vec<String>> {
         self.wiped
             .lock()
             .unwrap()
@@ -292,8 +304,9 @@ async fn kill_switch_refuses_teleport_app_and_outstanding_grants() {
 
     // The daemon-hosted `teleport_app` seam files requests while enabled.
     let seam = r.kv.session_broker();
+    let parts = ["fixture/state.json".to_string()];
     let before = seam
-        .request_access("slack", "dev-1", 900, "fixture")
+        .request_access("slack", "dev-1", &parts, 900, "fixture")
         .await
         .expect("enabled vault accepts a request");
 
@@ -308,7 +321,7 @@ async fn kill_switch_refuses_teleport_app_and_outstanding_grants() {
 
     // `teleport_app` (the MCP seam the daemon routes it through) is refused.
     let err = seam
-        .request_access("slack", "dev-1", 900, "fixture")
+        .request_access("slack", "dev-1", &parts, 900, "fixture")
         .await
         .expect_err("a disabled vault refuses teleport_app");
     assert_eq!(err.code, "disabled");
@@ -333,6 +346,7 @@ async fn kill_switch_refuses_teleport_app_and_outstanding_grants() {
                 token: Some(token),
                 items: vec![gh.clone()],
                 target: "dev-1".into(),
+                ..Default::default()
             },
         )
         .await;
@@ -444,6 +458,7 @@ async fn pending_requests_can_be_denied_and_grants_revoked() {
                 token: Some(token),
                 items: vec![gh],
                 target: "dev-1".into(),
+                ..Default::default()
             },
         )
         .await
@@ -464,6 +479,7 @@ async fn a_delivery_can_be_wiped_from_the_page() {
                 token: Some(token),
                 items: vec![gh],
                 target: "dev-1".into(),
+                ..Default::default()
             },
         )
         .await
@@ -618,4 +634,47 @@ async fn a_passphrase_sets_up_and_unlocks_without_the_key_store() {
         .await
         .unwrap();
     assert_eq!(page.overview().await.availability, "ready");
+}
+
+/// Approving a device off macOS asks for the Keyvault passphrase. An unlocked
+/// Keyvault must not make any passphrase good enough.
+#[tokio::test]
+async fn the_presence_passphrase_is_checked_while_the_keyvault_is_unlocked() {
+    use cua_spaces_app_core::keyvault::client::Zeroizing;
+    use cua_spaces_lib::devices::confirm_passphrase;
+    let dir = tempfile::tempdir().unwrap();
+    let kv = Keyvault::new(
+        dir.path().join("keyvault"),
+        Arc::new(FakeBackend::default()),
+        Arc::new(FakePresence::new(true)),
+        false,
+    )
+    .unwrap();
+    let page = KeyvaultCommands::new(Arc::new(DirectTransport {
+        broker: kv.broker(),
+        caller: CallerIdentity::for_tests("com.trycua.spaces.prototype", true),
+    }));
+    let pass = "fixture passphrase, not a secret";
+    page.setup_with_passphrase(Zeroizing::new(pass.into()))
+        .await
+        .unwrap();
+    assert_eq!(page.overview().await.availability, "ready");
+
+    let e = confirm_passphrase(&page, Some("wrong passphrase!".into()))
+        .await
+        .unwrap_err();
+    assert!(e.contains("not accepted") && !e.contains("wrong passphrase!"));
+    for blank in [None, Some(String::new())] {
+        assert!(confirm_passphrase(&page, blank).await.is_err());
+    }
+    assert_eq!(page.overview().await.availability, "ready");
+    confirm_passphrase(&page, Some(pass.into())).await.unwrap();
+
+    // A locked Keyvault answers too, and stays locked.
+    page.lock().await.unwrap();
+    assert!(confirm_passphrase(&page, Some("wrong passphrase!".into()))
+        .await
+        .is_err());
+    confirm_passphrase(&page, Some(pass.into())).await.unwrap();
+    assert_eq!(page.overview().await.availability, "locked");
 }

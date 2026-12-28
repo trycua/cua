@@ -64,7 +64,7 @@ fn proto_node(node: &A11yNode) -> AccessibilityNode {
 impl Accessibility {
     async fn resolve_window(&self, reference: Option<WindowRef>) -> Result<WindowRecord, Status> {
         if let Some(reference) = reference {
-            return self.0.window(&reference);
+            return self.0.window(&reference).await;
         }
         let state = self.0.clone();
         let windows = tokio::task::spawn_blocking(move || state.backend.windows())

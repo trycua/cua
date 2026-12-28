@@ -3,7 +3,7 @@
 
 //! UI Automation (UIA) tree walking for Windows.
 //!
-//! Produces the same Markdown format as the macOS AX tree:
+//! Produces the same text rows as the macOS AX tree:
 //!   `INDENT- [N] ControlType "Name" [value="..." id=... selected=true actions=[...]]`
 //!   `INDENT- ControlType "Name" = "Value" [id=... enabled=false]` (non-indexed read-only elements)
 //!
@@ -18,8 +18,9 @@
 //! [`nav`] for which children may arrive together.
 
 use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, Walk};
-use cua_driver_core::accessibility::{Frame, Node};
+use cua_driver_core::accessibility::{Frame, Node, TreeText, Unread};
 use cua_driver_core::desktop_state::{desktop, DesktopState};
+use cua_driver_core::os::IntegrityBar;
 use cua_driver_core::walk_budget::WalkBudget;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
@@ -44,15 +45,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTORADIOBUTTON, BS_CHECKBOX, BS_GROUPBOX, BS_RADIOBUTTON, BS_TYPEMASK, GWL_STYLE,
 };
 
+pub(crate) mod click;
 pub mod fg_bypass;
 pub(crate) mod focused_document;
+pub(crate) mod focused_element;
 pub(crate) mod nav;
+#[cfg(test)]
+mod row_tests;
 pub mod scroll;
 pub mod snapshot;
+pub(crate) mod text;
 mod tooltip;
 pub mod windows_enum;
 pub use snapshot::Snapshots;
 
+pub(crate) const PLATFORM: cua_driver_contract::Platform = cua_driver_contract::Platform::Windows;
 /// Default cap; callers can override via [`walk_tree_bounded`].
 pub const DEFAULT_MAX_DEPTH: usize = 25;
 /// Default cap; callers can override via [`walk_tree_bounded`].
@@ -63,7 +70,7 @@ pub const DEFAULT_MAX_TOTAL_ELEMENTS: usize = 5000;
 /// Same shape for the UIA primary path AND the MSAA fallback (used for
 /// SAL/VCL window classes — see `msaa.rs`). MSAA-only fields use the
 /// `_ptr is IAccessible` / `msaa_role = Some(...)` discriminator.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct UiaNode {
     pub element_index: Option<usize>,
     pub control_type: String,
@@ -97,12 +104,12 @@ pub struct UiaNode {
     /// this to route `action:"expand"` to a right-edge SendInput click
     /// instead of an unsupported UIA pattern lookup.
     pub msaa_role: Option<i32>,
-    /// Depth in the rendered markdown tree (matches the `lines` indent
+    /// Depth in the text tree (matches the `lines` indent
     /// level). Defaults to 0 when the node came from a builder that
     /// doesn't track depth.
     pub depth: usize,
     /// `element_index` of the nearest actionable ancestor, if any.
-    /// Mirrors the markdown's parent-of-this-row.
+    /// Mirrors the text's parent-of-this-row.
     pub parent_element_index: Option<usize>,
     /// True when this node is below a UIA Document control. Browser-owned
     /// consent chrome must never match renderer-controlled descendants.
@@ -117,6 +124,8 @@ impl UiaNode {
             depth: self.depth,
             parent: self.parent_element_index,
             in_web_content: self.in_web_content,
+            name: self.name.as_deref(),
+            native_help: self.help_text.as_deref(),
             label: self
                 .name
                 .as_deref()
@@ -142,14 +151,17 @@ impl UiaNode {
     }
 }
 
+#[derive(Default)]
 pub struct UiaTreeResult {
-    pub tree_markdown: String,
+    pub text: TreeText,
     pub nodes: Vec<UiaNode>,
     /// True when the unprojected native walk visited every node exposed by
     /// the selected root without a bound or enumeration failure skipping a
     /// node/subtree. A `query` only projects the response and does not change
     /// this underlying snapshot property.
     pub elements_complete: bool,
+    /// Why UI Automation was not asked for this window at all.
+    pub(crate) barred: Option<IntegrityBar>,
 }
 
 type WalkState<'a> = Walk<'a, UiaNode, DEFAULT_MAX_DEPTH>;
@@ -287,14 +299,11 @@ fn usable_menu_segment(nodes: &[UiaNode], path: &[String], depth: usize) -> Resu
         }
     };
     if nodes[index].enabled == Some(false) {
-        return Err(format!(
-            "menu path segment {depth}: menu path segment {depth} is disabled"
-        ));
+        return Err(format!("menu path segment {depth} is disabled"));
     }
     if nodes[index].msaa_role.is_some() {
         return Err(format!(
-            "menu path segment {depth}: menu path segment {depth} is exposed only through MSAA, \
-             not UI Automation"
+            "menu path segment {depth} is exposed only through MSAA, not UI Automation"
         ));
     }
     Ok(index)
@@ -343,7 +352,7 @@ pub fn invoke_menu_path(hwnd: u64, path: &[String], settled_by: Instant) -> Resu
 }
 
 /// Walk the UIA tree with caller-supplied caps. `max_elements`/`max_depth`
-/// truncate the walk and the rendered markdown identically. These caps
+/// truncate the walk and the text identically. These caps
 /// protect against Electron / large web apps that produce 10k+
 /// element trees and blow context windows.
 pub fn walk_tree_bounded(
@@ -380,23 +389,6 @@ pub(crate) fn walk_window_state(
     budget: &mut WalkBudget,
 ) -> UiaTreeResult {
     unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget, Some(pid)) }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum TreeReader {
-    Msaa,
-    Uia,
-    Refused(String),
-}
-
-/// Refuse only a UIA walk: walking a higher-integrity window's tree has crashed
-/// uiautomationcore.dll inside the Driver (#3656). A window read through MSAA
-/// never enters that DLL's walk, so it needs no integrity check.
-fn tree_reader(msaa: bool, refusal: impl FnOnce() -> Option<String>) -> TreeReader {
-    if msaa {
-        return TreeReader::Msaa;
-    }
-    refusal().map_or(TreeReader::Uia, TreeReader::Refused)
 }
 
 unsafe fn walk_tree_unsafe(
@@ -437,12 +429,16 @@ unsafe fn walk_tree_unsafe(
     // host. Net win.
     let msaa =
         floating_overlay || crate::win32::combo::class_name(hwnd as isize).starts_with("SAL");
-    match tree_reader(msaa, || crate::input::uia_walk_blocked_by_uipi(hwnd)) {
-        TreeReader::Msaa => {
-            return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget)
-        }
-        TreeReader::Refused(refusal) => return unread_tree(refusal),
-        TreeReader::Uia => {}
+    // A window read through MSAA never enters UIA's walk, so it needs no
+    // integrity check.
+    if msaa {
+        return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
+    }
+    if let Some(bar) = crate::input::uia_barrier(hwnd) {
+        return UiaTreeResult {
+            barred: Some(bar.clone()),
+            ..unread_tree(bar.why)
+        };
     }
 
     nav::with_client(|client| walk_client(client, hwnd_win, query, max_depth, budget, popup_pid))
@@ -451,9 +447,8 @@ unsafe fn walk_tree_unsafe(
 
 fn unread_tree(why: String) -> UiaTreeResult {
     UiaTreeResult {
-        tree_markdown: why,
-        nodes: Vec::new(),
-        elements_complete: false,
+        text: TreeText::unread(&Unread::Barred(why)),
+        ..Default::default()
     }
 }
 
@@ -526,9 +521,10 @@ unsafe fn walk_client(
         }
     }
     UiaTreeResult {
-        tree_markdown: state.render(query),
+        text: state.text(query),
         nodes: state.nodes,
         elements_complete: state.complete,
+        barred: None,
     }
 }
 
@@ -700,7 +696,7 @@ fn emit_cached_node(
     let enabled = read_cached_bool(element, UIA_IsEnabledPropertyId);
     // A disabled control is indexed and published with `enabled: false`, as on
     // macOS: enablement is state the caller needs to read, not a reason to hide
-    // the row. The token writers refuse it (`tools::impl_::refuse_if_disabled`).
+    // the row. The token writers refuse it (`Target::refuse_unready`).
     let (mut actions, selected, has_value) = cached_actions(element, &control_type);
     if actions.is_empty() {
         if let Some((role, raw)) = projected_role.zip(projected_hwnd) {
@@ -777,12 +773,12 @@ fn emit_cached_node(
             center_x,
             center_y,
             rect,
-            msaa_role: None,
             depth,
             parent_element_index: parent_index,
             in_web_content,
+            ..Default::default()
         };
-        let line = Some(format_node_line(&node));
+        let line = Some(node.row().text(PLATFORM));
         state.push(node, depth, element_index, line);
     }
     Emitted {
@@ -867,7 +863,7 @@ pub(crate) fn text_entry_is_password(
 
 /// Drop an element's value when it reports itself as a password field, so a
 /// provider that does not blank Value cannot leak the secret through `value`,
-/// the label fallback, or the Markdown row.
+/// the label fallback, or the text row.
 pub(crate) fn redact_password_value(
     value: Option<String>,
     is_password: Option<bool>,
@@ -1086,28 +1082,9 @@ fn control_type_name(id: i32) -> String {
     .into()
 }
 
-pub(crate) fn format_node_line(node: &UiaNode) -> String {
-    node.row().markdown(
-        cua_driver_contract::Platform::Windows,
-        node.name.as_deref(),
-        node.help_text.as_deref(),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_uia_refusal_does_not_stop_an_msaa_read() {
-        let refused = || Some("uia_integrity_unknown: denied".to_owned());
-        assert_eq!(tree_reader(true, refused), TreeReader::Msaa);
-        assert_eq!(
-            tree_reader(false, refused),
-            TreeReader::Refused("uia_integrity_unknown: denied".into())
-        );
-        assert_eq!(tree_reader(false, || None), TreeReader::Uia);
-    }
 
     #[test]
     fn desktop_fallback_excludes_other_frames_in_the_same_host_process() {
@@ -1166,98 +1143,6 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_control_row_says_so() {
-        let node = UiaNode {
-            element_index: Some(7),
-            control_type: "CheckBox".into(),
-            name: Some("Reset".into()),
-            value: None,
-            automation_id: Some("chk-reset".into()),
-            help_text: None,
-            actions: vec!["toggle".into()],
-            enabled: Some(false),
-            selected: Some(false),
-            is_password: None,
-            element_ptr: 0,
-            center_x: 0,
-            center_y: 0,
-            rect: None,
-            msaa_role: None,
-            depth: 0,
-            parent_element_index: None,
-            in_web_content: false,
-        };
-        assert_eq!(
-            format_node_line(&node),
-            "- [7] CheckBox \"Reset\" [id=chk-reset enabled=false selected=false actions=[toggle]]"
-        );
-        let enabled = UiaNode {
-            enabled: Some(true),
-            ..node
-        };
-        assert_eq!(
-            format_node_line(&enabled),
-            "- [7] CheckBox \"Reset\" [id=chk-reset selected=false actions=[toggle]]"
-        );
-    }
-
-    #[test]
-    fn a_row_shows_its_toggle_or_selection_state() {
-        // A toggle's on/off state and a radio item's selection appear on the
-        // same row as its automation ID, so a caller holding the ID can read
-        // the state without matching an `elements` entry by label (#6385).
-        let toggle = UiaNode {
-            element_index: Some(115),
-            control_type: "Button".into(),
-            name: Some("Rapid charge".into()),
-            value: None,
-            automation_id: Some("rapid-charge-checkbox".into()),
-            help_text: None,
-            actions: vec!["toggle".into(), "set_value".into()],
-            enabled: Some(true),
-            selected: Some(true),
-            is_password: None,
-            element_ptr: 0,
-            center_x: 0,
-            center_y: 0,
-            rect: None,
-            msaa_role: None,
-            depth: 0,
-            parent_element_index: None,
-            in_web_content: false,
-        };
-        assert_eq!(
-            format_node_line(&toggle),
-            "- [115] Button \"Rapid charge\" [id=rapid-charge-checkbox selected=true actions=[toggle,set_value]]"
-        );
-        let off = UiaNode {
-            selected: Some(false),
-            ..toggle
-        };
-        assert_eq!(
-            format_node_line(&off),
-            "- [115] Button \"Rapid charge\" [id=rapid-charge-checkbox selected=false actions=[toggle,set_value]]"
-        );
-        // No toggle or selection pattern: no state is claimed.
-        let plain = UiaNode {
-            selected: None,
-            ..off
-        };
-        assert_eq!(
-            format_node_line(&plain),
-            "- [115] Button \"Rapid charge\" [id=rapid-charge-checkbox actions=[toggle,set_value]]"
-        );
-
-        // A read-only row with a state shows it too.
-        let mut item = display_only("ListItem", "Archived", "itmArchived");
-        item.selected = Some(true);
-        assert_eq!(
-            format_node_line(&item),
-            "- ListItem \"Archived\" [id=itmArchived selected=true]"
-        );
-    }
-
-    #[test]
     fn only_generic_containers_with_nothing_of_their_own_are_wrappers() {
         assert!(is_anonymous_wrapper("Group", None, None, None, None, false));
         assert!(is_anonymous_wrapper(
@@ -1308,63 +1193,6 @@ mod tests {
         assert!(!is_anonymous_wrapper(
             "Document", None, None, None, None, false
         ));
-    }
-
-    /// Nested anonymous `<div>` wrappers (Electron, Chromium) spend no
-    /// `max_depth`, so a shallow read reaches the pane inside them (#6270);
-    /// the platform cap still bounds the raw depth.
-    fn display_only(control_type: &str, name: &str, automation_id: &str) -> UiaNode {
-        UiaNode {
-            element_index: None,
-            control_type: control_type.to_owned(),
-            name: Some(name.to_owned()),
-            value: None,
-            automation_id: Some(automation_id.to_owned()),
-            help_text: None,
-            actions: vec![],
-            enabled: Some(true),
-            selected: None,
-            is_password: None,
-            element_ptr: 0,
-            center_x: 0,
-            center_y: 0,
-            rect: None,
-            msaa_role: None,
-            depth: 2,
-            parent_element_index: None,
-            in_web_content: false,
-        }
-    }
-
-    #[test]
-    fn display_only_rows_keep_their_automation_id() {
-        // A read-only label: the text alone cannot say which label it is.
-        let label = display_only("Text", "RP-20417", "lblAgent");
-        assert_eq!(
-            format_node_line(&label),
-            "- Text \"RP-20417\" [id=lblAgent]"
-        );
-
-        // A disabled read-only row says so, as an indexed row does.
-        let mut status = display_only("Text", "Offline", "lblStatus");
-        status.value = Some("since 10:15".to_owned());
-        status.enabled = Some(false);
-        assert_eq!(
-            format_node_line(&status),
-            "- Text \"Offline\" = \"since 10:15\" [id=lblStatus enabled=false]"
-        );
-
-        let mut secret = display_only("Edit", "PIN", "txtPin");
-        secret.is_password = Some(true);
-        assert_eq!(
-            format_node_line(&secret),
-            "- Edit \"PIN\" [id=txtPin password]"
-        );
-
-        let mut bare = display_only("Text", "Agent:", "");
-        bare.automation_id = None;
-        bare.enabled = None;
-        assert_eq!(format_node_line(&bare), "- Text \"Agent:\"");
     }
 
     #[test]

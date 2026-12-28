@@ -11,7 +11,7 @@
 //! PID matches `WAYLAND_DISPLAY`, and finishes by its deadline.
 
 use super::capture::{exact_toplevel, screencopy_output};
-use super::compositor::{focused_pid, tree_transaction, Body, Focused, Listing, WaylandCompositor};
+use super::compositor::{focus_in_tree, focused_pid, Focused, Listing, WaylandCompositor};
 use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
 use super::geometry::Rect;
 use super::identity::windows as ids;
@@ -20,6 +20,7 @@ use crate::input::Request;
 use crate::routes::{Backend, Outcome};
 use cua_driver_core::desktop_state::foreground::operation_deadline;
 use cua_driver_core::image_utils::CapturedImage;
+use cua_driver_core::os::Monitor;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -292,35 +293,28 @@ pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
 }
 
 /// The desktop frame plus the monitor list `get_desktop_state` reports.
-pub fn screen_report() -> Result<(DesktopFrame, Value)> {
+pub fn screen_report() -> Result<(DesktopFrame, Vec<Monitor>)> {
     let deadline = operation_deadline(QUERY_CAP);
     let raw_outputs = query_outputs(deadline)?;
     let frame = desktop_frame_from_outputs(&raw_outputs)?;
-    let monitors: Vec<Value> = raw_outputs
+    let monitors = raw_outputs
         .iter()
         .filter(|o| o.enabled && o.logical_size.width > 0 && o.logical_size.height > 0)
-        .map(|o| {
-            let scale = if o.scale.is_finite() && o.scale > 0.0 {
+        .map(|o| Monitor {
+            name: o.name.clone(),
+            size: Some((o.logical_size.width as u32, o.logical_size.height as u32)),
+            scale: if o.scale.is_finite() && o.scale > 0.0 {
                 o.scale
             } else {
                 frame.scale
-            };
-            let mut report = serde_json::json!({
-                "name": o.name,
-                "width": o.logical_size.width,
-                "height": o.logical_size.height,
-                "scale": scale,
-                "powered": o.powered,
-            });
-            if o.powered {
-                let (x, y) = frame.from_layout(o.position.x, o.position.y);
-                report["frame_x"] = x.into();
-                report["frame_y"] = y.into();
-            }
-            report
+            },
+            powered: o.powered,
+            frame_origin: o
+                .powered
+                .then(|| frame.from_layout(o.position.x, o.position.y)),
         })
         .collect();
-    Ok((frame, Value::Array(monitors)))
+    Ok((frame, monitors))
 }
 
 fn query_windows(deadline: Instant) -> Result<Vec<Window>> {
@@ -448,17 +442,16 @@ impl WaylandCompositor for Adapter {
         Outcome::when(is_session(), || activate(id, pid))
     }
 
-    fn with_focus(
+    fn focus(
         &self,
         req: Request<'_>,
         target: cua_driver_core::desktop_state::Window,
-        body: &mut Body<'_>,
     ) -> Outcome<Focused> {
         if !is_session() {
             return Outcome::NotApplicable;
         }
         let windows = list_windows().unwrap_or_default();
-        tree_transaction(req, target, &windows, focused, focus, body)
+        focus_in_tree(req, target, &windows, focused, focus)
     }
 
     /// Copy the toplevel through its ext-foreign-toplevel-list identifier,
@@ -509,7 +502,7 @@ impl WaylandCompositor for Adapter {
         Ok((desktop_snapshot()?.frame, true))
     }
 
-    fn screen_report(&self) -> Result<(DesktopFrame, Value)> {
+    fn screen_report(&self) -> Result<(DesktopFrame, Vec<Monitor>)> {
         screen_report()
     }
 

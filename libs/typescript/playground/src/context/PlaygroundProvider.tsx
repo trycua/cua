@@ -1,7 +1,8 @@
 // Provider for playground state management
 // Adapted from cloud/src/website/app/providers/PlaygroundProvider.tsx
 
-import { useReducer, useEffect, useMemo, type ReactNode } from 'react';
+import { useCallback, useReducer, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { AgentRuns } from './agentRuns';
 import {
   PlaygroundContext,
   type PlaygroundState,
@@ -23,6 +24,7 @@ const initialState: PlaygroundState = {
   selectedModel: null,
   isLoading: true,
   error: null,
+  persistenceError: null,
   generatingChatIds: new Set(),
   requestStartTimes: new Map(),
   lastRequestDurations: new Map(),
@@ -75,6 +77,14 @@ function playgroundReducer(state: PlaygroundState, action: PlaygroundAction): Pl
       return { ...state, chats: updatedChats };
     }
 
+    case 'LOAD_CHAT_MESSAGES': {
+      const { id, replaces, messages } = action.payload;
+      const updatedChats = state.chats.map((chat) =>
+        chat.id === id && chat.messages === replaces ? { ...chat, messages } : chat
+      );
+      return { ...state, chats: updatedChats };
+    }
+
     case 'SET_COMPUTERS':
       return { ...state, computers: action.payload };
 
@@ -92,6 +102,12 @@ function playgroundReducer(state: PlaygroundState, action: PlaygroundAction): Pl
 
     case 'SET_ERROR':
       return { ...state, error: action.payload };
+
+    case 'SET_PERSISTENCE_ERROR':
+      // Reported after every save, so skip the re-render when nothing changed
+      return state.persistenceError === action.payload
+        ? state
+        : { ...state, persistenceError: action.payload };
 
     case 'SET_CHAT_GENERATING': {
       const newGeneratingChatIds = new Set(state.generatingChatIds);
@@ -151,20 +167,44 @@ interface PlaygroundProviderProps {
   children: ReactNode;
   /** Optional initial chats (for SSR or pre-loading) */
   initialChats?: Chat[];
+  /** Most agent steps one message or retry may run (a positive integer, default 100) */
+  maxAgentSteps?: number;
 }
 
 // =============================================================================
 // Provider Component
 // =============================================================================
 
-export function PlaygroundProvider({ adapters, children, initialChats }: PlaygroundProviderProps) {
-  const [state, dispatch] = useReducer(playgroundReducer, {
+export function PlaygroundProvider({
+  adapters,
+  children,
+  initialChats,
+  maxAgentSteps,
+}: PlaygroundProviderProps) {
+  const [state, dispatchAction] = useReducer(playgroundReducer, {
     ...initialState,
     chats: initialChats || [],
   });
 
+  const [agentRuns] = useState(() => new AgentRuns());
+
+  // A deleted chat has no Stop button, so its agent must not keep using the computer
+  const dispatch = useCallback(
+    (action: PlaygroundAction) => {
+      if (action.type === 'DELETE_CHAT') agentRuns.abort(action.payload, 'manual');
+      dispatchAction(action);
+    },
+    [agentRuns]
+  );
+
+  // The same goes for every run once the playground is closed
+  useEffect(() => () => agentRuns.abortAll(), [agentRuns]);
+
   // Initialize from adapters
   useEffect(() => {
+    // Set when other adapters replace these: a slow answer must not show the previous user's data
+    let cancelled = false;
+
     async function initialize() {
       try {
         const [chats, computers, models] = await Promise.all([
@@ -172,6 +212,7 @@ export function PlaygroundProvider({ adapters, children, initialChats }: Playgro
           adapters.computer.listComputers(),
           adapters.inference.getAvailableModels(),
         ]);
+        if (cancelled) return;
 
         dispatch({ type: 'SET_CHATS', payload: chats });
         dispatch({ type: 'SET_COMPUTERS', payload: computers });
@@ -190,6 +231,7 @@ export function PlaygroundProvider({ adapters, children, initialChats }: Playgro
         dispatch({ type: 'SET_LOADING', payload: false });
         dispatch({ type: 'SET_INITIALIZED', payload: true });
       } catch (error) {
+        if (cancelled) return;
         dispatch({
           type: 'SET_ERROR',
           payload: error instanceof Error ? error.message : 'Failed to initialize',
@@ -199,7 +241,10 @@ export function PlaygroundProvider({ adapters, children, initialChats }: Playgro
     }
 
     initialize();
-  }, [adapters, initialChats]);
+    return () => {
+      cancelled = true;
+    };
+  }, [adapters, initialChats, dispatch]);
 
   // Sync currentComputerId when active chat changes
   // This ensures the VNC iframe shows the correct VM for each chat
@@ -215,7 +260,7 @@ export function PlaygroundProvider({ adapters, children, initialChats }: Playgro
         });
       }
     }
-  }, [state.activeChatId, state.chats, state.currentComputerId, state.initialized]);
+  }, [state.activeChatId, state.chats, state.currentComputerId, state.initialized, dispatch]);
 
   // Memoize context value to prevent unnecessary re-renders
   const contextValue = useMemo(
@@ -223,8 +268,10 @@ export function PlaygroundProvider({ adapters, children, initialChats }: Playgro
       adapters,
       state,
       dispatch,
+      agentRuns,
+      maxAgentSteps,
     }),
-    [adapters, state]
+    [adapters, state, dispatch, agentRuns, maxAgentSteps]
   );
 
   return <PlaygroundContext.Provider value={contextValue}>{children}</PlaygroundContext.Provider>;

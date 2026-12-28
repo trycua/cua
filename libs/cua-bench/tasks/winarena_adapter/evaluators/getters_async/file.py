@@ -1,16 +1,14 @@
 """Async file getters - download files from VM, cloud, check existence."""
 
-import logging
+import asyncio
 import os
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
 
-import aiohttp
 import pandas as pd
 
-from .base import get_cache_path
-
-logger = logging.getLogger("winarena.getters_async.file")
+from ...downloads import copy_reference
 
 
 async def get_cloud_file(session, config: Dict[str, Any]) -> Union[str, List[str]]:
@@ -32,32 +30,16 @@ async def get_cloud_file(session, config: Dict[str, Any]) -> Union[str, List[str
         paths = config["path"]
         dests = config["dest"]
 
-    cache_paths: List[str] = []
     gives: Set[int] = set(config.get("gives", [0]))
+    local_paths: List[str] = []
 
-    async with aiohttp.ClientSession() as http:
-        for i, (url, dest) in enumerate(zip(paths, dests)):
-            local_path = get_cache_path(dest)
+    for i, (url, dest) in enumerate(zip(paths, dests)):
+        local_path = session.new_file(dest)
+        await asyncio.to_thread(copy_reference, url, local_path)
+        if i in gives:
+            local_paths.append(str(local_path))
 
-            if i in gives:
-                cache_paths.append(str(local_path))
-
-            # Skip if already cached
-            if local_path.exists():
-                continue
-
-            try:
-                async with http.get(url) as response:
-                    response.raise_for_status()
-                    content = await response.read()
-                    local_path.write_bytes(content)
-            except Exception as e:
-                logger.error(f"Failed to download {url}: {e}")
-                if i in gives and str(local_path) in cache_paths:
-                    cache_paths.remove(str(local_path))
-                    cache_paths.append(None)
-
-    return cache_paths[0] if len(cache_paths) == 1 else cache_paths
+    return local_paths[0] if len(local_paths) == 1 else local_paths
 
 
 async def get_vm_file(session, config: Dict[str, Any]) -> Union[Optional[str], List[Optional[str]]]:
@@ -102,46 +84,35 @@ async def get_vm_file(session, config: Dict[str, Any]) -> Union[Optional[str], L
         paths = config["path"]
         dests = config["dest"]
 
-    cache_paths: List[Optional[str]] = []
     gives: Set[int] = set(config.get("gives", [0]))
+    local_paths: List[Optional[str]] = []
 
     for i, (vm_path, dest) in enumerate(zip(paths, dests)):
-        local_path = get_cache_path(dest)
-
-        try:
-            content = await session.read_bytes(vm_path)
-            if content is None:
-                if i in gives:
-                    cache_paths.append(None)
-                continue
-
+        content = await session.read_bytes(vm_path)
+        local_path: Optional[Path] = None
+        if content is not None:
+            local_path = session.new_file(dest)
             local_path.write_bytes(content)
-            if i in gives:
-                cache_paths.append(str(local_path))
+        if i in gives:
+            local_paths.append(str(local_path) if local_path else None)
 
-        except Exception as e:
-            logger.error(f"Failed to get VM file {vm_path}: {e}")
-            if i in gives:
-                cache_paths.append(None)
-
-    return cache_paths[0] if len(cache_paths) == 1 else cache_paths
+    return local_paths[0] if len(local_paths) == 1 else local_paths
 
 
 async def get_cache_file(session, config: Dict[str, Any]) -> str:
-    """Get path to a cached file.
+    """Get the path of a file this run saved earlier (the newest of that name).
 
     Config:
-        path (str): Relative path in cache directory
-
-    Returns:
-        Absolute path to cached file
+        path (str): File name
 
     Raises:
-        AssertionError if file doesn't exist
+        RuntimeError if this run saved no such file
     """
-    local_path = get_cache_path(config["path"])
-    assert local_path.exists(), f"Cache file not found: {local_path}"
-    return str(local_path)
+    name = Path(config["path"]).name
+    found = [path for path in session.run_dir.rglob("*") if path.name == name and path.is_file()]
+    if not found:
+        raise RuntimeError(f"This run saved no file named {name}")
+    return str(max(found, key=lambda path: path.stat().st_mtime_ns))
 
 
 async def get_content_from_vm_file(session, config: Dict[str, Any]) -> Any:
@@ -198,9 +169,4 @@ async def get_vm_file_exists_in_vm_folder(session, config: Dict[str, Any]) -> fl
     else:
         file_path = f"{folder_name}/{file_name}"
 
-    try:
-        exists = await session.file_exists(file_path)
-        return 1.0 if exists else 0.0
-    except Exception as e:
-        logger.error(f"Failed to check file existence: {e}")
-        return 0.0
+    return 1.0 if await session.file_exists(file_path) else 0.0

@@ -11,8 +11,10 @@ S = {"python": surface.py_surface(), "typescript": surface.ts_surface()}
 rows = []
 
 
-def row(area, py, ts, cases, status="implemented", source="", note="", reason=""):
+def row(area, py, ts, cases, status="implemented", source="", note="", reason="", since=""):
     r = {"area": area, "py": py, "ts": ts, "status": status, "cases": cases, "source": source}
+    if since:
+        r["since"] = since
     if note:
         r["note"] = note
     if reason:
@@ -251,6 +253,18 @@ row(
     ["api.create_params"],
     source="Sandbox.d.ts / sandbox.py",
     note="Accessors and DTO fields; covered through the rows of the services they return and by the DTO checks of api.create_params.",
+)
+row(
+    "Sandbox: multi-node gang membership and serialization (SDK >= 0.233.0)",
+    P("Sandbox", "to_dict"),
+    P("Sandbox", "nodeCount", "nodes"),
+    [
+        "api.create_params",
+        "rust:daytona_api::multi_node_sandbox_routes_return_native_error",
+    ],
+    since="0.233.0",
+    source="daytona/_sync/sandbox.py to_dict; Sandbox.d.ts nodeCount/nodes; SandboxApi add/remove/replace node",
+    note="Each sandbox maps to a single Cua Space (nodeCount is 1, nodes holds only rank 0, and to_dict omits SDK-synthesized node membership). Multi-node routes (POST /sandbox/{id}/nodes, POST /sandbox/{id}/nodes/remove, POST /sandbox/{id}/nodes/{rank}/replace, GET /sandbox/{id}/membership-operations/{operationId}) answer with Daytona's 400 error explaining that multi-node sandboxes are not supported.",
 )
 row(
     "Process: exec, code_run (python/javascript/typescript, argv, env, timeout), exit codes, timeout error",

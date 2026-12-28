@@ -7,6 +7,7 @@ import { firstMessage, newPendingId, useBridge, useFirstSpaceOffers, useSavedOnb
 import { useInstalledAgents } from "@/components/ask-first/use-installed-agents";
 import { useSummonIn } from "@/components/ask-first/use-summon-in";
 import { setPrepareSink } from "@/components/space-thread/queued";
+import { onAccountLeft } from "@/lib/account-storage";
 import { updateAskTask } from "@/lib/ask-first";
 import { spaceState } from "@/lib/spaces";
 
@@ -24,6 +25,15 @@ const CREATE_FOLLOW_MS = 40 * 60_000;
 /** The name of the Space this prepares: fixed, so a second page load finds the first one's create. */
 export { homeNameOf } from "./store";
 const POLL_MS = 800;
+
+/** Forgets the messages kept for the home, in the driver or (before there is one) in what it saved. */
+function forgetPreparedMessages(): void {
+  const driver = getDriver();
+  if (driver) return driver.forgetMessages();
+  const storage = localPrepareStorage();
+  const saved = storage.load();
+  if (saved?.messages?.length) storage.save({ ...saved, messages: [] });
+}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -138,7 +148,11 @@ export function PrepareRoot(): null {
   }, [core]);
 
   // The offers must be read first: before that there is no image to make the home from.
-  const ready = Boolean(core && host && spaces && known);
+  // The session too: a saved message is only carried on for the account that wrote it.
+  const ready = Boolean(core && host && spaces && known && session.data);
+
+  // Messages kept for the home are the account's that wrote them.
+  useEffect(() => onAccountLeft(forgetPreparedMessages), []);
 
   // Start at launch; a saved record resumes once.
   const driverNow = usePrepare().driver;

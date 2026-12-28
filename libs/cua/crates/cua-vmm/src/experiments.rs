@@ -247,9 +247,7 @@ pub fn set_switch(home: &std::path::Path, gate: Gate, on: bool) -> std::io::Resu
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, if on { "on\n" } else { "off\n" })?;
-    std::fs::rename(&tmp, &path)
+    crate::host::write_atomic(&path, if on { b"on\n" } else { b"off\n" })
 }
 
 #[cfg(test)]
@@ -272,6 +270,21 @@ mod tests {
             super::set_switch(home.path(), g, false).unwrap();
             assert_eq!(super::switch(home.path(), g), Some(false));
         }
+    }
+
+    #[test]
+    fn a_switch_set_at_once_by_many_is_set() {
+        let home = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for i in 0..200 {
+                        super::set_switch(home.path(), Gate::Mobile, i % 2 == 0).unwrap();
+                        assert!(super::switch(home.path(), Gate::Mobile).is_some());
+                    }
+                });
+            }
+        });
     }
 
     #[test]

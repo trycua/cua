@@ -74,14 +74,29 @@ pub fn scrub_text(s: &str) -> String {
 /// Replaces home folder prefixes (`/Users/<x>`, `/home/<x>`,
 /// `C:\Users\<x>`, and `home` itself) with `~` and emails with `[email]`.
 pub fn scrub_text_with_home(s: &str, home: Option<&str>) -> String {
-    let mut out = s.to_string();
-    if let Some(h) = home.map(|h| h.trim_end_matches(['/', '\\']))
-        && h.len() > 1
-        && out.contains(h)
-    {
-        out = out.replace(h, "~");
-    }
+    let out = match home.map(|h| h.trim_end_matches(['/', '\\'])) {
+        Some(h) if h.len() > 1 => replace_home(s, h),
+        _ => s.to_string(),
+    };
     scrub_emails(&scrub_home_dirs(&scrub_secrets(&out)))
+}
+
+/// `home` as `~`, only where it is a whole folder: with `/Users/al` as home,
+/// `/Users/alice/x` is someone else's (and would become `~ice/x`, which no
+/// later rule recognises).
+fn replace_home(s: &str, home: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut last = 0;
+    for (i, _) in s.match_indices(home) {
+        let end = i + home.len();
+        if s[end..].chars().next().is_none_or(is_sep) {
+            out.push_str(&s[last..i]);
+            out.push('~');
+            last = end;
+        }
+    }
+    out.push_str(&s[last..]);
+    out
 }
 
 fn is_sep(c: char) -> bool {
@@ -230,9 +245,20 @@ pub fn scrub_event(mut event: Event<'static>, home: Option<&str>) -> Event<'stat
     event.logger = None;
     scrub_opt(&mut event.culprit, home);
     scrub_opt(&mut event.transaction, home);
+    event.fingerprint = event
+        .fingerprint
+        .iter()
+        .map(|v| scrub_text_with_home(v, home).into())
+        .collect();
 
     for ex in &mut event.exception.values {
         ex.value = None;
+        ex.ty = scrub_text_with_home(&ex.ty, home);
+        if let Some(m) = &mut ex.mechanism {
+            m.description = None;
+            m.help_link = None;
+            m.data.clear();
+        }
         scrub_opt(&mut ex.module, home);
         scrub_stacktrace(&mut ex.stacktrace, home);
         scrub_stacktrace(&mut ex.raw_stacktrace, home);
@@ -306,6 +332,35 @@ mod tests {
         assert_eq!(scrub_text("/Users/"), "/Users/");
         assert_eq!(scrub_text("/usr/lib/libc.dylib"), "/usr/lib/libc.dylib");
         assert_eq!(scrub_text("/Users/a/x and /Users/b/y"), "~/x and ~/y");
+    }
+
+    /// A home folder whose name starts another user's never cuts that name in
+    /// half, which left the rest of it in the report.
+    #[test]
+    fn a_home_that_prefixes_another_user_leaks_nothing() {
+        let al = Some("/Users/al");
+        assert_eq!(scrub_text_with_home("/Users/alice/x.rs", al), "~/x.rs");
+        assert_eq!(scrub_text_with_home("/Users/al/x.rs", al), "~/x.rs");
+        assert_eq!(scrub_text_with_home("in /Users/al", al), "in ~");
+        assert_eq!(
+            scrub_text_with_home("/data/al/a /data/alice/b", Some("/data/al/")),
+            "~/a /data/alice/b"
+        );
+    }
+
+    #[test]
+    fn every_other_string_of_an_event_is_scrubbed() {
+        let mut ev = dirty();
+        ev.fingerprint = vec!["/home/alice/x".into()].into();
+        ev.exception.values[0].ty = "Bad</Users/alice/x>".into();
+        ev.exception.values[0].mechanism = Some(sentry::protocol::Mechanism {
+            ty: "panic".into(),
+            description: Some("alice".into()),
+            data: [("file".to_string(), "alice".into())].into(),
+            ..Default::default()
+        });
+        let all = format!("{:?}", scrub_event(ev, None));
+        assert!(!all.contains("alice"), "{all}");
     }
 
     #[test]

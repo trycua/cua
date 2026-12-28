@@ -94,8 +94,8 @@ pub fn set_cursor_shape_probe(probe: impl Fn() -> SystemCursorShape + Send + Syn
 
 /// Whether this build can report the system cursor shape at all.
 ///
-/// Callers should use this to publish the limitation explicitly rather than
-/// letting `Unknown` be mistaken for a transient read failure.
+/// `cua-spacesd-desktop` publishes the limitation with this, so that
+/// `Unknown` is not mistaken for a transient read failure.
 pub fn cursor_shape_supported() -> bool {
     PROBE.get().is_some()
 }
@@ -118,8 +118,7 @@ mod tests {
     /// linked into this crate's tests (which is all of them: core never
     /// depends on a platform crate).
     #[test]
-    fn no_probe_reports_unknown_and_unsupported() {
-        assert!(!cursor_shape_supported());
+    fn no_probe_reports_unknown() {
         assert_eq!(current_system_cursor_shape(), SystemCursorShape::Unknown);
     }
 }

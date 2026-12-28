@@ -1970,8 +1970,8 @@ pub fn generated_space_name(seed: Option<u64>) -> String {
     }
 }
 
-/// An input to the wizard.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An input to the wizard. `Debug` never prints the token.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum WizardAction {
     /// The configured default location arrived (ignored once picked).
@@ -2121,6 +2121,21 @@ pub enum WizardAction {
 /// `location`, or this Mac when no cloud of the user's is offered
 /// ([`offered_clouds`]) or it names no machine (a default is never one of
 /// your machines).
+impl std::fmt::Debug for WizardAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SetToken { .. } => f
+                .debug_struct("SetToken")
+                .field("token", &"<redacted>")
+                .finish(),
+            other => match serde_json::to_string(other) {
+                Ok(json) => f.write_str(&json),
+                Err(_) => f.write_str("WizardAction"),
+            },
+        }
+    }
+}
+
 fn offered_location(location: Location, env: &WizardEnv) -> Location {
     match location {
         Location::Yours if offered_clouds(env).is_empty() => Location::Local,
@@ -6455,7 +6470,7 @@ mod tests {
                     &["docker"],
                     &[(
                         "firecracker",
-                        "Firecracker microVMs are not set up; missing: debugfs (e2fsprogs)",
+                        "Firecracker microVMs are not set up; missing: mkfs.ext4 (e2fsprogs)",
                     )],
                 ),
                 SpaceOs::Linux,
@@ -7800,5 +7815,20 @@ mod tests {
             .unwrap();
         assert!(!mac_entry.enabled);
         assert!(mac_entry.label.contains("not a Mac"));
+    }
+
+    #[test]
+    fn debug_output_never_holds_the_typed_token() {
+        let shown = format!(
+            "{:?}",
+            WizardAction::SetToken {
+                token: "hunter2".into()
+            }
+        );
+        assert!(!shown.contains("hunter2"), "{shown}");
+        let name = WizardAction::SetName {
+            name: "Aurora".into(),
+        };
+        assert!(format!("{name:?}").contains("Aurora"));
     }
 }

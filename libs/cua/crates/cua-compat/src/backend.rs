@@ -168,6 +168,8 @@ pub struct CreateExtras {
     pub gpu: Option<String>,
     /// Image layers built on top of the image (a Dockerfile's steps).
     pub build: Option<cua_sdk::ImageBuild>,
+    /// The directory `build`'s files are in, kept until the create is over.
+    pub build_files: Option<Arc<tempfile::TempDir>>,
     /// The sandbox's command (a Dockerfile's ENTRYPOINT/CMD).
     pub command: Option<Vec<String>>,
     /// Take the sandbox from this Cua pool (a warm pool's ready instances).

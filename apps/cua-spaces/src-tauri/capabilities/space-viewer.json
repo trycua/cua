@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability",
+  "identifier": "space-viewer",
+  "description": "Interactive desktop window of one Space: its stream, clipboard, presence, transfer overlay, stopping network sharing, and opening the teleport picker (which holds the consent and runs the teleport).",
+  "windows": ["space-*"],
+  "permissions": [
+    "core:default",
+    "allow-cancel-space-transfer",
+    "allow-hotspot-status",
+    "allow-launch-agent-terminal",
+    "allow-open-space-stream",
+    "allow-open-teleport-picker",
+    "allow-presence-join",
+    "allow-presence-leave",
+    "allow-presence-publish",
+    "allow-retry-space-transfer",
+    "allow-set-space-clipboard",
+    "allow-sf-symbol",
+    "allow-space-clipboard-setting",
+    "allow-space-info",
+    "allow-stop-hotspot",
+    "allow-telemetry-record-stream",
+    "allow-telemetry-set-ui-locale",
+    "allow-teleport-entry-for-path",
+    "allow-teleport-parse-drop",
+    "allow-viewer-config"
+  ]
+}

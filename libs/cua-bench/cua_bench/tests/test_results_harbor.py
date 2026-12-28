@@ -242,7 +242,12 @@ def local_registry(tmp_path, monkeypatch):
         ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True
     ).stdout.strip()
     _git("config", "uploadpack.allowAnySHA1InWant", "true", cwd=repo)
-    url = repo.as_uri()
+    # Registry URLs are https only; git maps this one to the local repo.
+    url = "https://registry.test/upstream.git"
+    gitconfig = tmp_path / "gitconfig"
+    gitconfig.write_text(f'[url "{repo.as_uri()}"]\n\tinsteadOf = {url}\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(gitconfig))
+    monkeypatch.setattr(registry, "GIT_PROTOCOLS", "file")
     index = tmp_path / "registry.json"
     index.write_text(
         json.dumps(

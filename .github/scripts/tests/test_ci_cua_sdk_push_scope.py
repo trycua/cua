@@ -395,10 +395,10 @@ def test_ci_cua_sdk_node_guards_only_protoc_on_linux():
     """Linux node smoke still compiles cua_node_runtime.node via build-node-runtime.mjs."""
     wf = _load(SDK_WF)
     steps = wf["jobs"]["node"]["steps"]
-    by_uses = {s.get("uses"): s for s in steps if "uses" in s}
+    by_uses = {s["uses"].split("@")[0]: s for s in steps if "uses" in s}
     assert by_uses["./.github/actions/setup-protoc"].get("if") == "runner.os != 'Linux'"
     for action in (
-        "dtolnay/rust-toolchain@1.97.1",
+        "dtolnay/rust-toolchain",
         "./.github/actions/rust-cache",
     ):
         assert "if" not in by_uses[action], f"{action} must stay active on Linux for build-node-runtime.mjs"

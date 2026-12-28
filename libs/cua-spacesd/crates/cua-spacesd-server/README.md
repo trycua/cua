@@ -8,7 +8,7 @@ The gRPC, gRPC-Web and HTTP server core of `cua-spacesd`. One TCP port
 | `cua.env.v1.*` over native gRPC (h2c) and gRPC-Web (HTTP/1.1) | root token | `authorization: Bearer <token>` **or** `x-cua-env-authorization: Bearer <token>` (a gateway in front of the daemon can strip `authorization`) |
 | gRPC reflection (`grpc.reflection.v1`, `v1alpha`) | root token | from `cua_proto::FILE_DESCRIPTOR_SET` |
 | `GET /health` | none | 204 while serving, 503 while shutting down |
-| `GET/HEAD/PUT/POST /files?path&method&exp&sig` | HMAC signed URL | from `FilesystemService.CreateSignedUrl`; mandatory expiry; `Range`; 507 on a full disk; a URL signed for `PUT` also takes `POST multipart/form-data` (the first file part is written like the `PUT` body, answer `[{"name","path","type"}]`); a URL signed with `run_as` acts as that guest user |
+| `GET/HEAD/PUT/POST /files?path&method&exp&sig` | HMAC signed URL | from `FilesystemService.CreateSignedUrl`; mandatory expiry; bound to the account that signed it; `Range`; 507 on a full disk; a URL signed for `PUT` also takes `POST multipart/form-data` (the first file part is written like the `PUT` body, answer `[{"name","path","type"}]`); a URL signed with `run_as` acts as that guest user |
 | `POST /mcp` | root token (either header) | streamable-HTTP MCP over the cua-driver registry (`cua_driver_core::server` dispatch) |
 | `GET /tunnel` (WebSocket) | `tunnel` ticket | from `TunnelService.Forward` |
 | `GET /hotspot` (WebSocket) | `hotspot` ticket | from `TunnelService.StartHotspot` |
@@ -59,6 +59,15 @@ metadata (`FAILED_PRECONDITION`) and reports none.
   `Init` answer until `Init` installs a token.
 - Tickets and signed URLs are keyed by an HMAC key derived from the token,
   so rotating the token (via `Init`) revokes them all.
+- Only the token itself may call `Init` and `Shutdown`: no account a relay or
+  a tailnet lets in may, the owner's included.
+- The signed URL key also changes every 24 hours. The key before it still
+  verifies, so a URL lives out its lifetime (at most 24 hours).
+- A URL signed by an account names it (`by`, `iat`, `dev`, `g`, all signed)
+  and works only while the account may edit this machine. The driver checks
+  its host policy on every use and the relay checks its revocations. Such
+  URLs also end when the driver restarts or leaves the relay. URLs signed
+  with the token do not.
 
 ## Await-token-file mode
 

@@ -639,7 +639,9 @@ enum SkillsCmd {
     /// Record a demonstration in the HTML5 viewer (it records the screen and your input).
     #[command(after_help = "Examples:
   # Record on the sandbox dev and caption with Anthropic
-  cua skills record --sandbox dev --name export-invoice")]
+  cua skills record --sandbox dev --name export-invoice
+  # Read the captioning key from a file only you can read
+  cua skills record --sandbox dev --api-key-file ~/.config/anthropic-key")]
     Record {
         /// Sandbox whose display service to record.
         #[arg(short, long)]
@@ -653,9 +655,8 @@ enum SkillsCmd {
         /// Captioning model.
         #[arg(short, long)]
         model: Option<String>,
-        /// API key for the captioning provider.
-        #[arg(short = 'k', long, hide_env_values = true)]
-        api_key: Option<String>,
+        #[command(flatten)]
+        key: skills::KeyArgs,
         /// Skill name.
         #[arg(short, long)]
         name: Option<String>,
@@ -708,10 +709,10 @@ enum TrajCmd {
         #[arg(short, long)]
         yes: bool,
     },
-    /// (internal) Serve a directory for the viewer.
+    /// (internal) Serve one archive to the viewer.
     #[command(hide = true)]
     Serve {
-        dir: PathBuf,
+        archive: PathBuf,
         #[arg(long, default_value_t = 8089)]
         port: u16,
     },
@@ -1245,6 +1246,15 @@ fn stranger_daemon_for(
 /// an embedded runtime (relay and hosted Spaces features); the token
 /// refreshes itself.
 async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
+    open_with_source(cli, with_session)
+        .await
+        .map(|(cua, _)| cua)
+}
+
+async fn open_with_source(
+    cli: &Cli,
+    with_session: bool,
+) -> Result<(Arc<Cua>, Option<sandbox::DaemonSource>), CuaError> {
     let embedded = move || {
         Cua::embedded(CuaConfig {
             state_dir: cli.state_dir.clone(),
@@ -1254,11 +1264,16 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
     };
     if cli.embedded {
         let _ = TOPOLOGY.set("embedded");
-        return embedded();
+        return Ok((embedded()?, None));
     }
-    if cli.daemon.is_some() {
+    if let Some(address) = cli.daemon.clone() {
         let _ = TOPOLOGY.set("daemon");
-        return Cua::connect(cli.daemon.clone(), cli.daemon_token.clone());
+        let token = cli.daemon_token.clone();
+        let cua = Cua::connect(Some(address.clone()), token.clone())?;
+        return Ok((
+            cua,
+            Some(sandbox::DaemonSource::Explicit { address, token }),
+        ));
     }
     // Inside a Space with children on: its spawn channel, where every
     // Space made is a child of this one.
@@ -1266,7 +1281,10 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
         cua_daemon::client::spawn_channel()
     {
         let _ = TOPOLOGY.set("space");
-        return Cua::connect(Some(url), Some(token));
+        return Ok((
+            Cua::connect(Some(url), Some(token))?,
+            Some(sandbox::DaemonSource::SpawnChannel),
+        ));
     }
     // A daemon that is starting is waited for (bounded), never raced with
     // a runtime of this process's own (a `cua volume mount` would mount
@@ -1297,10 +1315,10 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
             cua_daemon::identity::check(&info)?;
         }
         let _ = TOPOLOGY.set("daemon");
-        return Ok(c);
+        return Ok((c, Some(sandbox::DaemonSource::Auto)));
     }
     let _ = TOPOLOGY.set("embedded");
-    embedded()
+    Ok((embedded()?, None))
 }
 
 /// Which runtime this command used (`embedded`, `daemon`), for the
@@ -1380,6 +1398,10 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
         && !cua_vmm::experiments::enabled(g)
     {
         return Err(CuaError::InvalidArgument(g.off_message()));
+    }
+    // So is a captioning key on the command line.
+    if let Command::Skills(SkillsCmd::Record { provider, key, .. }) = &cli.command {
+        key.refuse_argv(provider)?;
     }
     // Commands that need no SDK handle.
     match &cli.command {
@@ -1648,17 +1670,16 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
         Command::Trajectory(t) => {
             return match t {
                 TrajCmd::Ls { machine } => trajectory::cmd_ls(machine.clone(), json, out),
-                TrajCmd::View { target, port } => trajectory::cmd_view(target.clone(), *port, out),
-                TrajCmd::Stop => {
-                    trajectory::stop_server(false);
-                    Ok(0)
+                TrajCmd::View { target, port } => {
+                    trajectory::cmd_view(target.clone(), *port, out).await
                 }
+                TrajCmd::Stop => trajectory::cmd_stop().await,
                 TrajCmd::Clean {
                     older_than,
                     machine,
                     yes,
                 } => trajectory::cmd_clean(*older_than, machine.clone(), *yes, out),
-                TrajCmd::Serve { dir, port } => trajectory::serve(dir.clone(), *port).await,
+                TrajCmd::Serve { archive, port } => trajectory::serve(archive.clone(), *port).await,
             };
         }
         Command::Skills(s)
@@ -1680,7 +1701,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     viewer_url,
                     provider,
                     model,
-                    api_key,
+                    key,
                     name,
                     description,
                     ..
@@ -1692,9 +1713,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     };
                     skills::cmd_record(
                         u,
-                        provider.clone(),
-                        model.clone(),
-                        api_key.clone(),
+                        skills::Captioner::resolve(provider, model.clone(), key)?,
                         name.clone(),
                         description.clone(),
                         out,
@@ -2095,9 +2114,29 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             .await
             .map_err(|e| CuaError::Internal(format!("the cua daemon: {e}")))?;
     }
-    let cua = open(&cli, needs_session).await?;
+    let (cua, daemon_source) = open_with_source(&cli, needs_session).await?;
     match cli.command {
-        Command::Sandbox(cmd) => return sandbox::run(&cua, *cmd, json, out).await,
+        Command::Sandbox(cmd) => match *cmd {
+            sandbox::SandboxCmd::PortForward {
+                name,
+                at,
+                spec,
+                no_wait,
+            } => {
+                let name = at.apply(&name)?;
+                return sandbox::port_forward(
+                    &cua,
+                    daemon_source,
+                    &name,
+                    &spec,
+                    no_wait,
+                    json,
+                    out,
+                )
+                .await;
+            }
+            other => return sandbox::run(&cua, other, json, out).await,
+        },
         Command::Viewer { listen, no_open } => {
             return extension::viewer(cua.clone(), &listen, no_open, out).await;
         }
@@ -2136,15 +2175,16 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
             sandbox: Some(sb),
             provider,
             model,
-            api_key,
+            key,
             name,
             description,
             ..
         }) => {
+            let cap = skills::Captioner::resolve(&provider, model, &key)?;
             let url = sandbox::viewer_link(&cua, &sb, None, false, None)
                 .await?
                 .url;
-            return skills::cmd_record(url, provider, model, api_key, name, description, out).await;
+            return skills::cmd_record(url, cap, name, description, out).await;
         }
         Command::Spacesd(cmd) => match cmd {
             SpacesdCmd::Caps { url, token } => {

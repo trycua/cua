@@ -3,6 +3,7 @@
 
 import { beforeEach, describe, expect, it } from "vitest";
 
+import { accountKey, setStorageAccount } from "./account-storage";
 import {
   defaultAddressee,
   EMPTY_ADDRESS,
@@ -119,7 +120,10 @@ describe("what is kept per Space", () => {
   });
 
   it("is written to this machine so a reload keeps it", () => {
+    setStorageAccount("ada@example.com");
     setAddress("a", { pinned: ["claude"], last: "claude", off: false, told: true });
-    expect(JSON.parse(localStorage.getItem("cua.thread.addressing")!)).toEqual({ a: { pinned: ["claude"], last: "claude", off: false, told: true } });
+    expect(JSON.parse(localStorage.getItem(accountKey("cua.thread.addressing", "ada@example.com"))!)).toEqual({
+      a: { pinned: ["claude"], last: "claude", off: false, told: true },
+    });
   });
 });

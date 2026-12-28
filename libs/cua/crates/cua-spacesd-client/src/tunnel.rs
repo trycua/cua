@@ -304,7 +304,10 @@ impl SpacesdClient {
                         404 | 410 => tonic::Code::NotFound,
                         _ => tonic::Code::Unavailable,
                     } as i32,
-                    message: format!("WebSocket {status}: {}", body.trim()),
+                    message: crate::error::printable(&format!(
+                        "WebSocket {status}: {}",
+                        body.trim()
+                    )),
                     metadata: Default::default(),
                 };
                 Err(match status.as_u16() {
@@ -323,27 +326,19 @@ impl SpacesdClient {
 
 async fn mint(client: &SpacesdClient, options: &ForwardOptions) -> Result<Ticket> {
     let resp = client
-        .tunnel()
-        .forward(pb::ForwardRequest {
+        .call(client.tunnel().forward(pb::ForwardRequest {
             port: options.port as u32,
             host: options.host.clone(),
-            ttl: options.ttl.map(|d| pbjson_types::Duration {
-                seconds: d.as_secs() as i64,
-                nanos: d.subsec_nanos() as i32,
-            }),
-        })
+            ttl: options.ttl.map(crate::process::duration_pb),
+        }))
         .await
-        .map_err(|status| {
-            if status.code() == tonic::Code::Unimplemented {
-                unsupported(format!(
-                    "cua-spacesd does not implement TunnelService.Forward: {}",
-                    status.message()
-                ))
-            } else {
-                Error::from(status)
-            }
-        })?
-        .into_inner();
+        .map_err(|e| match &e {
+            Error::Rpc(d) if e.code() == Some(tonic::Code::Unimplemented) => unsupported(format!(
+                "cua-spacesd does not implement TunnelService.Forward: {}",
+                d.message
+            )),
+            _ => e,
+        })?;
     let ws_path = if resp.ws_path.is_empty() {
         format!(
             "{}?ticket={}",
@@ -355,7 +350,8 @@ async fn mint(client: &SpacesdClient, options: &ForwardOptions) -> Result<Ticket
     };
     let expires_at = resp.expires_at.and_then(|t| {
         let secs = u64::try_from(t.seconds).ok()?;
-        Some(SystemTime::UNIX_EPOCH + Duration::new(secs, t.nanos.max(0) as u32))
+        // A time past what this machine can represent is no expiry.
+        SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, t.nanos.max(0) as u32))
     });
     Ok(Ticket {
         forward_id: resp.forward_id,
@@ -411,13 +407,7 @@ async fn accept_loop(
             _ = stopped.changed() => break,
         };
         let inbound = tokio::select! {
-            r = listener.accept() => match r {
-                Ok((s, _)) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, "tunnel listener failed");
-                    break;
-                }
-            },
+            s = crate::accept::accept(&listener, "tunnel port forward") => s,
             _ = stopped.changed() => break,
         };
         // Reap finished connections so the set stays bounded.

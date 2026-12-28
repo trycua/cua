@@ -22,23 +22,35 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import inspect
 import json
 import logging
 import os
 import platform as _plat
+import re
+import secrets
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Optional
 
+from cua_sandbox import _qmp
+from cua_sandbox._atomic import atomic_file, publish, sha256_file, staging_dir
 from cua_sandbox._paths import cua_home
+from cua_sandbox._qemu_args import NO_MONITOR, opt_value, vnc_args
+from cua_sandbox._qemu_args import win_to_wsl as _win_to_wsl
 from cua_sandbox.builder.windows_unattend import (
     create_unattend_iso,
     download_file,
     download_windows_iso,
 )
+from cua_sandbox.disk_image import QCOW2, admit, admit_iso
+from cua_sandbox.runtime._qemu_process import wsl_home
 
 logger = logging.getLogger(__name__)
 
@@ -72,68 +84,123 @@ class QEMUImageConfig:
 
 
 def download_virtio_iso(work_dir: Optional[Path] = None) -> Path:
-    """Download virtio-win.iso from Fedora; refuse (and delete) one that is not the pinned release."""
+    """Download virtio-win.iso from Fedora; replace or refuse one that is not the pinned release."""
     dest = (work_dir or WORK_DIR) / "virtio-win.iso"
-
-    def sha256() -> str:
-        h = hashlib.sha256()
-        with open(dest, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        return h.hexdigest()
-
-    if dest.is_file() and sha256() != VIRTIO_ISO_SHA256:
+    if dest.is_file() and sha256_file(dest) != VIRTIO_ISO_SHA256:
         dest.unlink()
-    path = download_file(VIRTIO_ISO_URL, dest, "virtio-win.iso")
-    got = sha256()
-    if got != VIRTIO_ISO_SHA256:
-        dest.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"virtio-win.iso does not match the pinned release (expected {VIRTIO_ISO_SHA256}, got {got})"
-        )
-    return path
+    return download_file(VIRTIO_ISO_URL, dest, "virtio-win.iso", sha256=VIRTIO_ISO_SHA256)
 
 
 # ── Disk creation ───────────────────────────────────────────────────────────
 
 
-def create_qcow2(path: Path, size_gb: int) -> Path:
-    """Create a qcow2 disk image."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [
-        "qemu-img",
-        "create",
-        "-q",
-        "-f",
-        "qcow2",
-        "-o",
-        "lazy_refcounts=on,preallocation=off",
-        str(path),
-        f"{size_gb}G",
-    ]
-    # Try system qemu-img first, then portable
+def _qemu_img(*args: str) -> None:
+    """Run the system's qemu-img, or the one of the portable QEMU."""
     try:
-        subprocess.run(cmd, check=True, capture_output=True)
+        subprocess.run(["qemu-img", *args], check=True, capture_output=True)
     except FileNotFoundError:
         from cua_sandbox.runtime.qemu_installer import qemu_bin
 
-        cmd[0] = str(Path(qemu_bin("x86_64")).parent / "qemu-img")
-        if not Path(cmd[0]).exists():
-            cmd[0] = str(Path(qemu_bin("x86_64")).parent / "qemu-img.exe")
-        subprocess.run(cmd, check=True, capture_output=True)
+        portable = Path(qemu_bin("x86_64")).parent / "qemu-img"
+        if not portable.exists():
+            portable = portable.with_name("qemu-img.exe")
+        subprocess.run([str(portable), *args], check=True, capture_output=True)
+
+
+def create_qcow2(path: Path, size_gb: int) -> Path:
+    """Create a qcow2 disk image."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    options = "lazy_refcounts=on,preallocation=off"
+    _qemu_img("create", "-q", "-f", "qcow2", "-o", options, str(path.absolute()), f"{size_gb}G")
     logger.info(f"Created {size_gb}G qcow2 disk: {path}")
     return path
+
+
+def _check_installed_disk(path: Path) -> None:
+    """Refuse a disk that is not a sound, self-contained qcow2."""
+    if admit(path).format != QCOW2:
+        raise RuntimeError(f"The install left no qcow2 disk at {path}")
+    try:
+        _qemu_img("check", "-q", "-f", "qcow2", str(path.absolute()))
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 3:  # 3: leaked clusters, which only waste space
+            detail = (exc.stderr or b"").decode(errors="replace").strip()
+            raise RuntimeError(f"The installed disk {path} is damaged: {detail}") from exc
 
 
 # ── WSL2 build helper ──────────────────────────────────────────────────────
 
 
-def _win_to_wsl(p: Path | str) -> str:
-    """Convert a Windows path to WSL /mnt/... path."""
-    s = str(p).replace("\\", "/")
-    if len(s) >= 2 and s[1] == ":":
-        return f"/mnt/{s[0].lower()}{s[2:]}"
-    return s
+def _wsl(args: list[str]) -> str:
+    """Run a program inside WSL2, without a shell, and return its stdout."""
+    result = subprocess.run(
+        ["wsl", "--exec", *args], check=True, capture_output=True, text=True, encoding="utf-8"
+    )
+    return result.stdout
+
+
+def _wsl_qmp(path: str, command: str, arguments: Optional[dict] = None) -> None:
+    """Run one QMP command on a UNIX socket inside WSL, which Windows cannot open."""
+    client = f"""\
+import json, socket, sys
+
+{inspect.getsource(_qmp.check_greeting)}
+{inspect.getsource(_qmp.exchange)}
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(3)
+sock.connect(sys.argv[1])
+exchange(sock, json.loads(sys.argv[2]))
+"""
+    request: dict[str, object] = {"execute": command}
+    if arguments:
+        request["arguments"] = arguments
+    subprocess.run(
+        ["wsl", "--exec", "python3", "-", path, json.dumps(request)],
+        input=client,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+
+
+@contextmanager
+def _wsl_qmp_socket() -> Iterator[str]:
+    """A path for a QMP socket inside WSL, in a new directory only this user can open."""
+    # The QEMU in WSL has user-mode networking too: its guest reaches WSL's loopback.
+    directory = _wsl(["mktemp", "-d", "/tmp/cua-qmp-XXXXXXXX"]).strip()
+    path = f"{directory}/qmp.sock"
+    # Both go to `rm` and `rmdir`: nothing but what mktemp makes of the template.
+    if (
+        not re.fullmatch(r"/tmp/cua-qmp-[A-Za-z0-9]{8}", directory)
+        or len(os.fsencode(path)) >= 108  # sun_path on Linux
+    ):
+        raise RuntimeError(
+            f"Could not create a directory for the QEMU control socket in WSL: {directory!r}"
+        )
+    try:
+        yield path
+    finally:
+        try:
+            _wsl(["rm", "-f", "--", path])
+            _wsl(["rmdir", "--", directory])
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning(f"Could not remove {directory} in WSL: {exc}")
+
+
+def _qmp_sent(send: Callable[..., object], command: str, arguments: Optional[dict] = None) -> bool:
+    """``send(command, arguments)``; False when QEMU does not answer (yet, or any more)."""
+    try:
+        send(command, arguments)
+        return True
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        logger.debug(f"QMP {command} failed: {exc}")
+        return False
+
+
+#: ``send-key`` arguments for Enter.
+_ENTER = {"keys": [{"type": "qcode", "data": "ret"}]}
 
 
 def _guest_daemon_answers(port: int) -> bool:
@@ -154,200 +221,285 @@ def _guest_daemon_answers(port: int) -> bool:
         return False
 
 
-def _build_image_wsl2(
+def _windows_install_cmd(
+    qemu: str,
     config: QEMUImageConfig,
-    cmd: list[str],
-    disk_path: Path,
-    work_dir: Path,
-    proc_port: int = 18000,
-) -> Path:
-    """Run QEMU build inside WSL2 with KVM acceleration.
+    *,
+    ovmf_code: str | Path,
+    efivars: str | Path,
+    disk: str | Path,
+    windows_iso: str | Path,
+    unattend_iso: str | Path,
+    virtio_iso: str | Path,
+    cpu: str = "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt",
+) -> list[str]:
+    """The QEMU command of the unattended install. The paths are as the QEMU
+    that runs it (on this host or inside WSL) sees them, and the disks have
+    been admitted: a qcow2 and raw ISOs. The caller adds QMP, on a socket that
+    lives as long as the install."""
 
-    Converts all Windows paths in the QEMU command to WSL /mnt/... paths,
-    uses the WSL2 qemu-system-x86_64 with -enable-kvm and -cpu host.
+    def cdrom(path: str | Path, index: int) -> str:
+        return f"file={opt_value(path)},if=none,media=cdrom,readonly=on,format=raw,id=cd{index}"
+
+    return [
+        qemu,
+        "-name",
+        "windows-install",
+        "-machine",
+        "q35,smm=off",
+        "-m",
+        str(config.ram_mb),
+        "-smp",
+        str(config.cpu),
+        "-cpu",
+        cpu,
+        # UEFI firmware
+        "-drive",
+        f"if=pflash,format=raw,readonly=on,file={opt_value(ovmf_code)}",
+        "-drive",
+        f"if=pflash,format=raw,file={opt_value(efivars)}",
+        # Main disk: virtio-blk (bootindex=1: the install media is tried first; its "press any key" prompt times out on
+        # later boots, which then fall through to the disk)
+        "-drive",
+        f"file={opt_value(disk)},id=disk0,format=qcow2,if=none",
+        "-device",
+        "virtio-blk-pci,drive=disk0,bootindex=1",
+        # AHCI controller for all CDROMs (Q35 built-in IDE only supports 1 unit)
+        "-device",
+        "ich9-ahci,id=sata",
+        # Windows ISO: bootindex=0 so OVMF boots from it first
+        "-drive",
+        cdrom(windows_iso, 0),
+        "-device",
+        "ide-cd,drive=cd0,bus=sata.0,bootindex=0",
+        # Unattend ISO (data-only: Autounattend.xml + setup script + startup.nsh)
+        "-drive",
+        cdrom(unattend_iso, 1),
+        "-device",
+        "ide-cd,drive=cd1,bus=sata.1",
+        # VirtIO drivers ISO
+        "-drive",
+        cdrom(virtio_iso, 2),
+        "-device",
+        "ide-cd,drive=cd2,bus=sata.2",
+        *vnc_args(0),
+        *NO_MONITOR,
+        # Network (localhost only, no firewall prompt)
+        "-netdev",
+        "user,id=net0,hostfwd=tcp:127.0.0.1:18000-:3211",
+        "-device",
+        "virtio-net-pci,netdev=net0,mac=52:55:00:d1:55:01",
+        # Disable S3/S4 (avoids ACPI sleep issues during install), same as dockur
+        "-global",
+        "ICH9-LPC.disable_s3=1",
+        "-global",
+        "ICH9-LPC.disable_s4=1",
+        # RTC base localtime for Windows
+        "-rtc",
+        "base=localtime",
+    ]
+
+
+def _stop_proc(proc: subprocess.Popen, *, timeout: float = 10) -> None:
+    """Terminate ``proc`` and wait for it, escalating to kill on timeout."""
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        proc.wait()
+
+
+def _run_install(
+    cmd: list[str],
+    send: Callable[..., object],
+    port: int,
+    *,
+    boot_keys: int,
+    key_interval: float,
+    daemon_minutes: int,
+) -> None:
+    """Run the install QEMU until it exits: get it past the boot prompt, and shut
+    the guest down once its daemon answers on ``port``.
+
+    ``send`` runs one QMP command. Raises unless the setup finished in the guest
+    and the guest then shut down by itself: QEMU also exits with 0 when it is
+    closed or terminated halfway.
     """
-    import socket
     import threading
     import time
 
-    def _convert_arg(arg: str) -> str:
-        """Convert Windows paths in a QEMU argument to WSL paths."""
-        if len(arg) >= 3 and arg[1] == ":" and arg[2] in ("/", "\\"):
-            return _win_to_wsl(arg)
-        if "=" in arg and (":\\" in arg or ":/" in arg):
-            parts = arg.split(",")
-            converted = []
-            for part in parts:
-                if "=" in part:
-                    k, v = part.split("=", 1)
-                    if len(v) >= 3 and v[1] == ":" and v[2] in ("/", "\\"):
-                        v = _win_to_wsl(v)
-                    converted.append(f"{k}={v}")
-                else:
-                    converted.append(part)
-            return ",".join(converted)
-        return arg
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    logger.info(f"QEMU install running as PID {proc.pid}. Monitor via VNC on port 5900.")
+    # Why the disk is not usable; None once it is.
+    failure: list[Optional[str]] = ["QEMU exited before the guest setup finished"]
+    stop = threading.Event()
 
-    # Build WSL2 command: replace binary, convert paths, use native OVMF
-    wsl_cmd = ["qemu-system-x86_64"]
-    skip_next = False
-    for i, arg in enumerate(cmd[1:], 1):
-        if skip_next:
-            skip_next = False
-            continue
+    def _force_stop() -> None:
+        # "quit" also reaches a QEMU inside WSL, which outlives its launcher.
+        _qmp_sent(send, "quit")
+        _stop_proc(proc, timeout=10)
 
-        # Replace -cpu with host passthrough
-        if arg == "-cpu":
-            wsl_cmd += ["-cpu", "host"]
-            skip_next = True
-            continue
+    def _sleep(seconds: float) -> bool:
+        remaining = seconds
+        while remaining > 0:
+            if stop.is_set() or proc.poll() is not None:
+                return True
+            step = min(1.0, remaining)
+            time.sleep(step)
+            remaining -= step
+        return stop.is_set() or proc.poll() is not None
 
-        # Replace OVMF pflash with WSL2 native paths
-        if (
-            arg == "-drive" and i + 1 <= len(cmd) and "if=pflash" in cmd[i]
-            if i < len(cmd)
-            else False
-        ):
-            pass  # handled below
-        if "if=pflash" in arg:
-            if "readonly=on" in arg:
-                # OVMF code — use WSL2 native
-                wsl_cmd.append(
-                    "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd"
-                )
-            else:
-                # EFI vars — create from WSL2 native template (must match OVMF_CODE_4M size)
-                wsl_efivars = _win_to_wsl(work_dir / "efivars-wsl.fd")
-                wsl_cmd.append(f"if=pflash,format=raw,file={wsl_efivars}")
-            continue
+    def _boot_and_monitor() -> None:
+        # Phase 1: boot keypresses, for "Press any key to boot from CD".
+        for i in range(boot_keys):
+            if stop.is_set() or proc.poll() is not None:
+                return
+            if _qmp_sent(send, "send-key", _ENTER) and i % 20 == 0:
+                logger.info(f"Sent boot keypress ({i + 1}/{boot_keys})")
+            if _sleep(key_interval):
+                return
 
-        wsl_cmd.append(_convert_arg(arg))
-
-    wsl_cmd.append("-enable-kvm")
-
-    # Bind QMP and network to 0.0.0.0 so Windows host can reach them
-    for i, a in enumerate(wsl_cmd):
-        if "tcp:127.0.0.1:4444" in a:
-            wsl_cmd[i] = a.replace("127.0.0.1", "0.0.0.0")
-        if "hostfwd=tcp::" in a:
-            wsl_cmd[i] = a.replace("hostfwd=tcp::", "hostfwd=tcp:0.0.0.0:")
-
-    # Create WSL2-compatible EFI vars from WSL native template
-    wsl_efivars_win = work_dir / "efivars-wsl.fd"
-    if not wsl_efivars_win.exists():
-        subprocess.run(
-            [
-                "wsl",
-                "-e",
-                "bash",
-                "-c",
-                f"cp /usr/share/OVMF/OVMF_VARS_4M.fd '{_win_to_wsl(wsl_efivars_win)}'",
-            ],
-            check=True,
-            capture_output=True,
-        )
-
-    # Files on /mnt/<drive> go through 9p, which stalls the firmware and the installer. Stage everything
-    # QEMU opens on the WSL ext4 disk, and copy the disk image back when the install is done.
-    stage = f"$HOME/cua-build/{work_dir.name}"
-    staged_disk_wsl = None
-    for i, a in enumerate(wsl_cmd):
-        parts = a.split(",")
-        for j, part in enumerate(parts):
-            if part.startswith("file=/mnt/"):
-                src = part[len("file=") :]
-                dst = f"{stage}/{src.rsplit('/', 1)[-1]}"
-                subprocess.run(
-                    ["wsl", "-e", "bash", "-c", f"mkdir -p {stage} && cp -u '{src}' {dst}"],
-                    check=True,
-                    capture_output=True,
-                )
-                parts[j] = f"file={dst}"
-                if src == _win_to_wsl(disk_path):
-                    staged_disk_wsl = (src, dst)
-        wsl_cmd[i] = ",".join(parts)
-
-    shell_cmd = " ".join(wsl_cmd)
-    logger.info(f"WSL2 QEMU command: {shell_cmd}")
-
-    # Launch QEMU in WSL2
-    proc = subprocess.Popen(
-        ["wsl", "-e", "bash", "-c", shell_cmd],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    logger.info(f"QEMU WSL2 install running as PID {proc.pid}. Monitor via VNC on port 5900.")
-
-    def _qmp_cmd(cmd_json: bytes):
-        try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(3)
-            s.connect(("127.0.0.1", 4444))
-            s.recv(4096)
-            s.sendall(b'{"execute":"qmp_capabilities"}\n')
-            s.recv(4096)
-            s.sendall(cmd_json + b"\n")
-            s.recv(4096)
-            s.close()
-            return True
-        except Exception:
-            return False
-
-    def _boot_and_monitor():
-        # Phase 1: boot keypresses. "Press any key to boot from CD" stays up for only a few seconds, and when it is missed
-        # the firmware falls into the EFI shell (the disk is blank). Press Enter every half second from the start, for a
-        # minute; the installer's own window needs far longer than that to appear, so nothing here can reach its buttons.
-        for i in range(120):
-            if _qmp_cmd(
-                b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}'
-            ):
-                if i % 20 == 0:
-                    logger.info(f"Sent boot keypress ({i+1}/120)")
-            time.sleep(0.5)
-
-        # Phase 2: wait for CUA server (KVM is much faster, ~15-30 min)
-        logger.info(f"Waiting for cua-spacesd on port {proc_port}...")
-        for i in range(180):  # 180 * 10s = 30 min
-            time.sleep(10)
-            if _guest_daemon_answers(proc_port):
+        # Phase 2: wait for the daemon, which the last step of the setup starts.
+        logger.info(f"Waiting for cua-spacesd on port {port}...")
+        for i in range(daemon_minutes * 6):
+            if _sleep(10):
+                return
+            if _guest_daemon_answers(port):
                 logger.info("cua-spacesd is running! Sending ACPI shutdown...")
+                failure[0] = None
                 break
-            else:
-                if i % 6 == 0:
-                    logger.info(f"Still waiting... ({i * 10 // 60} min elapsed)")
+            if i % 6 == 0:
+                logger.info(f"Still waiting... ({i * 10 // 60} min elapsed)")
         else:
-            logger.warning("Timed out waiting for CUA server. Shutting down anyway.")
+            failure[0] = f"cua-spacesd did not answer within {daemon_minutes} minutes"
+            logger.warning(f"{failure[0]}. Shutting down.")
 
         # Phase 3: ACPI shutdown
-        time.sleep(5)
-        _qmp_cmd(b'{"execute":"system_powerdown"}')
+        if _sleep(5):
+            return
+        _qmp_sent(send, "system_powerdown")
         for _ in range(12):
-            time.sleep(10)
-            if proc.poll() is not None:
+            if _sleep(10):
                 return
-            _qmp_cmd(b'{"execute":"system_powerdown"}')
-        logger.warning("ACPI shutdown did not work, terminating.")
-        proc.terminate()
+            _qmp_sent(send, "system_powerdown")
+        if stop.is_set() or proc.poll() is not None:
+            return
+        logger.warning("ACPI shutdown did not work, stopping QEMU.")
+        failure[0] = failure[0] or "Windows did not shut down after the setup"
+        _force_stop()
 
-    t = threading.Thread(target=_boot_and_monitor, daemon=True)
-    t.start()
+    monitor = threading.Thread(target=_boot_and_monitor, daemon=True)
+    monitor.start()
 
-    logger.info("Waiting for QEMU WSL2 to exit (15-30 min with KVM)...")
-    proc.wait()
+    logger.info(f"Waiting for QEMU to exit (up to {daemon_minutes} minutes)...")
+    try:
+        _, stderr = proc.communicate()
+    except BaseException:
+        # Interrupted: no QEMU may keep writing to a disk that is about to go.
+        stop.set()
+        _force_stop()
+        raise
+    finally:
+        stop.set()
+        monitor.join(timeout=15)
     if proc.returncode != 0:
-        stderr = proc.stderr.read().decode() if proc.stderr else ""
-        raise RuntimeError(f"QEMU WSL2 install failed (exit {proc.returncode}): {stderr}")
+        detail = (stderr or b"").decode(errors="replace")
+        raise RuntimeError(f"QEMU install failed with exit code {proc.returncode}: {detail}")
+    if failure[0]:
+        raise RuntimeError(f"Windows install failed: {failure[0]}")
 
-    if staged_disk_wsl:
-        subprocess.run(
-            ["wsl", "-e", "bash", "-c", f"cp '{staged_disk_wsl[1]}' '{staged_disk_wsl[0]}'"],
-            check=True,
-            capture_output=True,
+
+def _build_image_wsl2(
+    config: QEMUImageConfig,
+    disk_path: Path,
+    work_dir: Path,
+    *,
+    windows_iso: Path,
+    unattend_iso: Path,
+    virtio_iso: Path,
+    proc_port: int = 18000,
+) -> None:
+    """Install onto ``disk_path`` with a QEMU inside WSL2, with KVM acceleration.
+
+    Uses the WSL2 qemu-system-x86_64 and OVMF with -enable-kvm and -cpu host.
+    QEMU listens on WSL's loopback, which Windows reaches as its own localhost.
+    """
+    # Files on /mnt/<drive> go through 9p, which stalls the firmware and the installer. Stage everything
+    # QEMU opens on the WSL ext4 disk, and copy the disk image back when the install is done.
+    stage = f"{wsl_home(_wsl)}/cua-build/{work_dir.name}"
+    _wsl(["mkdir", "-p", "-m", "700", "--", stage])
+    token = secrets.token_hex(8)
+    created: list[str] = []
+
+    def own(src: str, name: str) -> str:
+        """A copy for this build only."""
+        dst = f"{stage}/{token}-{name}"
+        created.append(dst)
+        _wsl(["cp", "--", src, dst])
+        return dst
+
+    def cached(path: Path, name: str) -> str:
+        """A copy later builds use too. It gets its name when it is complete."""
+        src = _win_to_wsl(path)
+        # The source is part of the name, so that this is never another file's copy.
+        dst = f"{stage}/{hashlib.sha256(src.encode()).hexdigest()[:12]}-{name}"
+        try:
+            _wsl(["test", dst, "-nt", src])
+        except subprocess.CalledProcessError:
+            _wsl(["mv", "-f", "--", own(src, f"{name}.partial"), dst])
+        return dst
+
+    # QMP listens inside WSL, on a socket only this user can open; its client runs there too.
+    try:
+        _wsl(["python3", "--version"])
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("The WSL distribution needs python3 to control the install") from exc
+
+    disk = _win_to_wsl(disk_path)
+    try:
+        staged_disk = own(disk, "disk.qcow2")
+        wsl_cmd = _windows_install_cmd(
+            "qemu-system-x86_64",
+            config,
+            ovmf_code="/usr/share/OVMF/OVMF_CODE_4M.fd",
+            # WSL's own template: it has to match the size of OVMF_CODE_4M.
+            efivars=own("/usr/share/OVMF/OVMF_VARS_4M.fd", "efivars.fd"),
+            disk=staged_disk,
+            windows_iso=cached(windows_iso, "windows.iso"),
+            unattend_iso=own(_win_to_wsl(unattend_iso), "unattend.iso"),
+            virtio_iso=cached(virtio_iso, "virtio.iso"),
+            cpu="host",
         )
-    logger.info(f"Windows install complete. Disk image: {disk_path}")
-    config_path = work_dir / "config.json"
-    config_path.write_text(json.dumps(asdict(config), indent=2))
-    return disk_path
+        wsl_cmd.append("-enable-kvm")
+        with _wsl_qmp_socket() as qmp_socket:
+            wsl_cmd += _qmp.qmp_args(qmp_socket)
+            logger.info(f"WSL2 QEMU command: {' '.join(wsl_cmd)}")
+            # The boot prompt stays up for only a few seconds, and when it is missed the firmware falls
+            # into the EFI shell (the disk is blank). Press Enter every half second from the start, for a
+            # minute; the installer's own window needs far longer than that to appear, so nothing here can
+            # reach its buttons.
+            _run_install(
+                ["wsl", "--exec", *wsl_cmd],
+                partial(_wsl_qmp, qmp_socket),
+                proc_port,
+                boot_keys=120,
+                key_interval=0.5,
+                daemon_minutes=30,
+            )
+        _wsl(["cp", "--", staged_disk, disk])
+    finally:
+        try:
+            _wsl(["rm", "-f", "--", *created])
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning(f"Could not remove the build files in {stage} in WSL: {exc}")
 
 
 # ── Full build ──────────────────────────────────────────────────────────────
@@ -359,7 +511,7 @@ def wsl2_kvm_available() -> bool:
         return False
     try:
         r = subprocess.run(
-            ["wsl", "-e", "sh", "-c", "test -r /dev/kvm -a -w /dev/kvm"],
+            ["wsl", "--exec", "test", "-r", "/dev/kvm", "-a", "-w", "/dev/kvm"],
             capture_output=True,
             timeout=60,
         )
@@ -400,7 +552,10 @@ def build_image(
 ) -> Path:
     """Build a Windows qcow2 image via unattended QEMU install.
 
-    Returns the path to the completed qcow2 disk.
+    Returns the path to the completed qcow2 disk. Everything is built in a
+    private directory next to it: the disk gets its name after the install
+    finished and the disk was checked, and a build that fails or is interrupted
+    changes no existing disk.
 
     This is a long-running operation (30-60 minutes for Windows install).
     """
@@ -409,9 +564,34 @@ def build_image(
     work_dir.mkdir(parents=True, exist_ok=True)
 
     disk_path = work_dir / "disk.qcow2"
-    if disk_path.exists():
+    config_path = work_dir / "config.json"  # written last: it marks a complete disk
+    if disk_path.exists() and config_path.exists():
         logger.info(f"Disk already exists: {disk_path}")
         return disk_path
+    if disk_path.exists():
+        logger.warning(f"{disk_path} is from a build that did not finish; building it again")
+
+    with staging_dir(work_dir, "build-") as staging:
+        built = _install_windows(config, work_dir, staging, windows_iso, product_key, use_wsl2)
+        _check_installed_disk(built)
+        publish(built, disk_path)
+    with atomic_file(config_path) as config_file:
+        config_file.write_text(json.dumps(asdict(config), indent=2))
+    logger.info(f"Windows install complete. Disk image: {disk_path}")
+    return disk_path
+
+
+def _install_windows(
+    config: QEMUImageConfig,
+    work_dir: Path,
+    staging: Path,
+    windows_iso: Optional[str],
+    product_key: Optional[str],
+    use_wsl2: bool,
+) -> Path:
+    """Install Windows onto a new disk in ``staging`` and return the disk. Only
+    the downloaded ISOs are kept in ``work_dir``."""
+    disk_path = staging / "disk.qcow2"
 
     # Step 1: Get ISOs
     win_iso = download_windows_iso(config.version, work_dir, windows_iso)
@@ -419,10 +599,18 @@ def build_image(
     # Create a small data-only ISO with Autounattend.xml + setup script.
     # Windows Setup searches all drives for Autounattend.xml automatically,
     # so we keep the original Windows ISO unchanged (it's UEFI-bootable).
-    unattend_iso = create_unattend_iso(work_dir, product_key, version=config.version)
+    unattend_iso = create_unattend_iso(staging, product_key, version=config.version)
+
+    # QEMU opens exactly the files checked here, as the format they have.
+    win_iso, virtio_iso, unattend_iso = (
+        admit_iso(iso).path for iso in (win_iso, virtio_iso, unattend_iso)
+    )
 
     # Step 2: Create disk
     create_qcow2(disk_path, config.disk_size_gb)
+    install_disk = admit(disk_path)
+    if install_disk.format != QCOW2:
+        raise RuntimeError(f"qemu-img did not create a qcow2 disk at {disk_path}")
 
     # Step 3: Run QEMU install
     logger.info("Starting unattended Windows install via QEMU...")
@@ -456,102 +644,25 @@ def build_image(
         )
 
     # Create EFI vars file (writable copy for this install)
-    efivars = work_dir / "efivars.fd"
-    if not efivars.exists():
-        vars_template = qemu_dir / "share" / "edk2-i386-vars.fd"
-        if not vars_template.exists():
-            vars_template = qemu_dir.parent / "share" / "qemu" / "edk2-i386-vars.fd"
-        if vars_template.exists():
-            shutil.copy2(vars_template, efivars)
-        else:
-            efivars.write_bytes(b"\x00" * (256 * 1024))
+    efivars = staging / "efivars.fd"
+    vars_template = qemu_dir / "share" / "edk2-i386-vars.fd"
+    if not vars_template.exists():
+        vars_template = qemu_dir.parent / "share" / "qemu" / "edk2-i386-vars.fd"
+    if vars_template.exists():
+        shutil.copyfile(vars_template, efivars)
+    else:
+        efivars.write_bytes(b"\x00" * (256 * 1024))
 
-    cmd = [
+    cmd = _windows_install_cmd(
         qemu,
-        "-name",
-        "windows-install",
-        "-machine",
-        "q35,smm=off",
-        "-m",
-        str(config.ram_mb),
-        "-smp",
-        str(config.cpu),
-        "-cpu",
-        "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt",
-        # UEFI firmware
-        "-drive",
-        f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
-        "-drive",
-        f"if=pflash,format=raw,file={efivars}",
-        # Main disk — virtio-blk (bootindex=1: the install media is tried first; its "press any key" prompt times out on
-        # later boots, which then fall through to the disk)
-        "-drive",
-        f"file={disk_path},id=disk0,format=qcow2,if=none",
-        "-device",
-        "virtio-blk-pci,drive=disk0,bootindex=1",
-        # AHCI controller for all CDROMs (Q35 built-in IDE only supports 1 unit)
-        "-device",
-        "ich9-ahci,id=sata",
-        # Windows ISO — bootindex=0 so OVMF boots from it first
-        "-drive",
-        f"file={win_iso},if=none,media=cdrom,readonly=on,id=cd0",
-        "-device",
-        "ide-cd,drive=cd0,bus=sata.0,bootindex=0",
-        # Unattend ISO (data-only: Autounattend.xml + setup script + startup.nsh)
-        "-drive",
-        f"file={unattend_iso},if=none,media=cdrom,readonly=on,id=cd1",
-        "-device",
-        "ide-cd,drive=cd1,bus=sata.1",
-        # VirtIO drivers ISO
-        "-drive",
-        f"file={virtio_iso},if=none,media=cdrom,readonly=on,id=cd2",
-        "-device",
-        "ide-cd,drive=cd2,bus=sata.2",
-        "-vnc",
-        ":0",
-        # QMP monitor for sending keypresses (bypass "press any key to boot from CD")
-        "-qmp",
-        "tcp:127.0.0.1:4444,server,nowait",
-        # Network (localhost only, no firewall prompt)
-        "-netdev",
-        "user,id=net0,hostfwd=tcp::18000-:3211",
-        "-device",
-        "virtio-net-pci,netdev=net0,mac=52:55:00:d1:55:01",
-        # Disable S3/S4 (avoids ACPI sleep issues during install) — same as dockur
-        "-global",
-        "ICH9-LPC.disable_s3=1",
-        "-global",
-        "ICH9-LPC.disable_s4=1",
-        # RTC base localtime for Windows
-        "-rtc",
-        "base=localtime",
-    ]
-
-    # TPM (requires swtpm — not available on Windows)
-    if config.tpm and shutil.which("swtpm") and _plat.system() != "Windows":
-        tpm_dir = work_dir / "tpm"
-        tpm_dir.mkdir(exist_ok=True)
-        cmd += [
-            "-chardev",
-            f"socket,id=chrtpm,path={tpm_dir}/swtpm-sock",
-            "-tpmdev",
-            "emulator,id=tpm0,chardev=chrtpm",
-            "-device",
-            "tpm-tis,tpmdev=tpm0",
-        ]
-        subprocess.Popen(
-            [
-                "swtpm",
-                "socket",
-                "--tpmstate",
-                f"dir={tpm_dir}",
-                "--ctrl",
-                f"type=unixio,path={tpm_dir}/swtpm-sock",
-                "--tpm2",
-                "--log",
-                f"file={tpm_dir}/swtpm.log",
-            ]
-        )
+        config,
+        ovmf_code=ovmf_code,
+        efivars=efivars.absolute(),
+        disk=install_disk.path,
+        windows_iso=win_iso,
+        unattend_iso=unattend_iso,
+        virtio_iso=virtio_iso,
+    )
 
     # Hardware acceleration: on a Windows host prefer WSL2 with KVM (15 to 30 minutes) over anything else
     if (
@@ -563,14 +674,15 @@ def build_image(
         logger.info("Using WSL2 with KVM for the install")
         use_wsl2 = True
     if use_wsl2:
-        # WSL2 path: rewrite entire command for WSL2 with KVM
-        return _build_image_wsl2(
+        _build_image_wsl2(
             config,
-            cmd,
-            disk_path,
+            install_disk.path,
             work_dir,
-            proc_port=18000,
+            windows_iso=win_iso,
+            unattend_iso=unattend_iso,
+            virtio_iso=virtio_iso,
         )
+        return disk_path
 
     if _plat.system() == "Windows":
         cmd = apply_windows_accel(cmd, os.environ)
@@ -581,101 +693,60 @@ def build_image(
     elif Path("/dev/kvm").exists():
         cmd.append("-enable-kvm")
 
-    # Run QEMU install
-    logger.info(f"QEMU command: {' '.join(cmd)}")
-    if _plat.system() == "Windows":
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        logger.info(f"QEMU install running as PID {proc.pid}. Monitor via VNC on port 5900.")
+    # TPM (requires swtpm - not available on Windows)
+    swtpm_proc: Optional[subprocess.Popen] = None
+    tpm_dir: Optional[Path] = None
+    try:
+        if config.tpm and shutil.which("swtpm") and _plat.system() != "Windows":
+            tpm_dir = (staging / "tpm").absolute()
+            tpm_dir.mkdir(exist_ok=True)
+            cmd += [
+                "-chardev",
+                f"socket,id=chrtpm,path={opt_value(tpm_dir / 'swtpm-sock')}",
+                "-tpmdev",
+                "emulator,id=tpm0,chardev=chrtpm",
+                "-device",
+                "tpm-tis,tpmdev=tpm0",
+            ]
+            # Relative paths: swtpm options are comma-separated too, without an escape.
+            swtpm_proc = subprocess.Popen(
+                [
+                    "swtpm",
+                    "socket",
+                    "--tpmstate",
+                    "dir=.",
+                    "--ctrl",
+                    "type=unixio,path=swtpm-sock",
+                    "--tpm2",
+                    "--terminate",
+                    "--log",
+                    "file=swtpm.log",
+                ],
+                cwd=tpm_dir,
+            )
 
-        # Background thread: send boot keypresses, then health-check server, then shutdown
-        import socket
-        import threading
-        import time
-
-        def _qmp_cmd(cmd_json: bytes):
-            """Send a QMP command and return."""
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(3)
-                s.connect(("127.0.0.1", 4444))
-                s.recv(4096)  # QMP greeting
-                s.sendall(b'{"execute":"qmp_capabilities"}\n')
-                s.recv(4096)
-                s.sendall(cmd_json + b"\n")
-                s.recv(4096)
-                s.close()
-                return True
-            except Exception:
-                return False
-
-        def _boot_and_monitor():
-            """Phase 1: send Enter keys for 30s to bypass boot prompts.
-            Phase 2: poll the forwarded cua-spacesd port 18000 until it responds.
-            Phase 3: send ACPI shutdown via QMP."""
-            # Phase 1: boot keypresses
-            for i in range(15):
-                time.sleep(2)
-                if _qmp_cmd(
-                    b'{"execute":"send-key","arguments":{"keys":[{"type":"qcode","data":"ret"}]}}'
-                ):
-                    logger.info(f"Sent boot keypress ({i+1}/15)")
-
-            # Phase 2: wait for CUA server (up to 90 min for TCG installs)
-            logger.info("Waiting for cua-spacesd to become available on port 18000...")
-            for i in range(540):  # 540 * 10s = 90 min
-                time.sleep(10)
-                if _guest_daemon_answers(18000):
-                    logger.info("cua-spacesd is running! Sending ACPI shutdown...")
-                    break
-                else:
-                    if i % 6 == 0:
-                        logger.info(f"Still waiting for CUA server... ({i * 10 // 60} min elapsed)")
-            else:
-                logger.warning("Timed out waiting for CUA server (90 min). Shutting down anyway.")
-
-            # Phase 3: ACPI shutdown
-            time.sleep(5)
-            _qmp_cmd(b'{"execute":"system_powerdown"}')
-            # Wait and retry if needed
-            for _ in range(12):
-                time.sleep(10)
-                if proc.poll() is not None:
-                    return
-                _qmp_cmd(b'{"execute":"system_powerdown"}')
-            logger.warning("ACPI shutdown did not work, terminating QEMU.")
-            proc.terminate()
-
-        t = threading.Thread(target=_boot_and_monitor, daemon=True)
-        t.start()
-
-        logger.info("Waiting for QEMU to exit (this takes 30-60 minutes)...")
-        proc.wait()
-        if proc.returncode != 0:
-            stderr = proc.stderr.read().decode() if proc.stderr else ""
-            raise RuntimeError(f"QEMU install failed (exit {proc.returncode}): {stderr}")
-    else:
-        result = subprocess.run(cmd)
-        if result.returncode != 0:
-            raise RuntimeError(f"QEMU install failed with exit code {result.returncode}")
-
-    logger.info(f"Windows install complete. Disk image: {disk_path}")
-
-    # Save config alongside disk
-    config_path = work_dir / "config.json"
-    config_path.write_text(json.dumps(asdict(config), indent=2))
-
+        # Run QEMU install
+        with _qmp.private_socket() as qmp_socket:
+            cmd += _qmp.qmp_args(qmp_socket)
+            logger.info(f"QEMU command: {' '.join(cmd)}")
+            accelerated = "-enable-kvm" in cmd or any(arg.startswith("whpx") for arg in cmd)
+            _run_install(
+                cmd,
+                partial(_qmp.execute, qmp_socket),
+                18000,
+                boot_keys=15,
+                key_interval=2,
+                daemon_minutes=90 if accelerated else 480,
+            )
+    finally:
+        if swtpm_proc is not None:
+            _stop_proc(swtpm_proc, timeout=10)
+        if tpm_dir is not None:
+            shutil.rmtree(tpm_dir, ignore_errors=True)
     return disk_path
 
 
 # ── OCI push/pull ───────────────────────────────────────────────────────────
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def push_image(
@@ -689,7 +760,7 @@ def push_image(
     """
     import oras.provider
     from cua_sandbox.registry.media_types import QEMU_CONFIG, QEMU_DISK_GZIP
-    from cua_sandbox.registry.ref import parse_ref
+    from cua_sandbox.registry.ref import format_ref, is_digest, parse_ref
 
     disk_path = Path(disk_path)
     if not disk_path.exists():
@@ -697,9 +768,12 @@ def push_image(
 
     config = config or QEMUImageConfig()
     registry, org, name, tag = parse_ref(ref)
-    full_repo = f"{registry}/{org}/{name}"
+    if is_digest(tag):
+        raise ValueError(f"Push to a tag, not to a digest: {ref}")
 
     r = oras.provider.Registry()
+    target = r.get_container(format_ref(registry, org, name, tag))
+    r.auth.load_configs(target)
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -749,20 +823,21 @@ def push_image(
                 )
 
                 # Push blob
-                r.push_blob(full_repo, chunk_path, chunk_digest)
+                r.upload_blob(str(chunk_path), target, layers[-1]).raise_for_status()
 
         # Push config blob
-        r.push_blob(full_repo, config_path, config_digest)
+        config_blob = {
+            "mediaType": QEMU_CONFIG,
+            "digest": config_digest,
+            "size": len(config_data),
+        }
+        r.upload_blob(str(config_path), target, config_blob).raise_for_status()
 
         # Create and push manifest
         manifest = {
             "schemaVersion": 2,
             "mediaType": "application/vnd.oci.image.manifest.v1+json",
-            "config": {
-                "mediaType": QEMU_CONFIG,
-                "digest": config_digest,
-                "size": len(config_data),
-            },
+            "config": config_blob,
             "layers": layers,
             "annotations": {
                 "org.trycua.qemu.guest-os": config.guest_os,
@@ -772,8 +847,40 @@ def push_image(
             },
         }
 
-        r.put_manifest(f"{full_repo}:{tag}", json.dumps(manifest))
+        r.upload_manifest(manifest, target).raise_for_status()
         logger.info(f"Pushed {ref} ({part_total} layers, {disk_size / 1024 / 1024:.0f} MB)")
+
+
+def _get_blob(registry, repo: str, digest: str) -> bytes:
+    """A registry blob, checked against its digest."""
+    data = registry.get_blob(repo, digest).content
+    got = f"sha256:{hashlib.sha256(data).hexdigest()}"
+    if got != digest:
+        raise RuntimeError(f"A blob of {repo} is damaged: expected {digest}, got {got}")
+    return data
+
+
+def _get_manifest(registry, ref: str, reference: str) -> dict:
+    """The manifest of ``ref``, checked against ``reference`` if that is a digest."""
+    import oras.defaults
+    from cua_sandbox.registry.ref import is_digest
+
+    container = registry.get_container(ref)
+    registry.auth.load_configs(container)
+    # Not registry.get_manifest(): it drops the bytes that the digest is of.
+    response = registry.do_request(
+        f"{registry.prefix}://{container.manifest_url()}",
+        "GET",
+        headers={"Accept": oras.defaults.default_manifest_media_type},
+    )
+    response.raise_for_status()
+    data = response.content
+    if is_digest(reference):
+        algorithm = reference.partition(":")[0]
+        got = f"{algorithm}:{hashlib.new(algorithm, data).hexdigest()}"
+        if got != reference:
+            raise RuntimeError(f"The manifest of {ref} is damaged: got {got}")
+    return json.loads(data)
 
 
 def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImageConfig, Path]:
@@ -786,9 +893,8 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
     """
     import oras.provider
     from cua_sandbox.registry.cache import ImageCache
-    from cua_sandbox.registry.manifest import get_manifest
     from cua_sandbox.registry.media_types import QEMU_DISK, QEMU_DISK_GZIP
-    from cua_sandbox.registry.ref import parse_ref
+    from cua_sandbox.registry.ref import format_ref, parse_ref
 
     registry, org, name, tag = parse_ref(ref)
     full_repo = f"{registry}/{org}/{name}"
@@ -803,6 +909,7 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
 
     # Check cache
     if disk_path.exists() and config_path.exists():
+        admit(disk_path)
         logger.info(f"Using cached QEMU image: {dest_dir}")
         data = json.loads(config_path.read_text())
         return (
@@ -812,16 +919,16 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
             disk_path,
         )
 
-    manifest = get_manifest(ref)
     r = oras.provider.Registry()
+    manifest = _get_manifest(r, format_ref(registry, org, name, tag), tag)
 
     # Download config
     config_blob = manifest.get("config", {})
     if config_blob.get("digest"):
-        resp = r.get_blob(full_repo, config_blob["digest"])
-        config_path.write_bytes(resp.content)
-        config_data = resp.json() if hasattr(resp, "json") else {}
+        raw_config = _get_blob(r, full_repo, config_blob["digest"])
+        config_data = json.loads(raw_config)
     else:
+        raw_config = None
         config_data = {}
 
     config = QEMUImageConfig(
@@ -847,21 +954,27 @@ def pull_qemu_image(ref: str, dest_dir: Optional[Path] = None) -> tuple[QEMUImag
     total = len(disk_parts)
     logger.info(f"Downloading {total} disk parts for {ref}...")
 
-    with open(disk_path, "wb") as f:
-        for part_num, layer in disk_parts:
-            mt = layer.get("mediaType", "")
-            digest = layer["digest"]
-            size = layer.get("size", 0)
-            logger.info(f"  part {part_num}/{total}: {size / 1024 / 1024:.1f} MB")
+    with atomic_file(disk_path) as assembled:
+        with open(assembled, "wb") as f:
+            for part_num, layer in disk_parts:
+                mt = layer.get("mediaType", "")
+                digest = layer["digest"]
+                size = layer.get("size", 0)
+                logger.info(f"  part {part_num}/{total}: {size / 1024 / 1024:.1f} MB")
 
-            resp = r.get_blob(full_repo, digest)
-            data = resp.content
+                data = _get_blob(r, full_repo, digest)
 
-            # Decompress gzip if needed
-            if mt == QEMU_DISK_GZIP or mt.endswith("+gzip"):
-                data = gzip.decompress(data)
+                # Decompress gzip if needed
+                if mt == QEMU_DISK_GZIP or mt.endswith("+gzip"):
+                    data = gzip.decompress(data)
 
-            f.write(data)
+                f.write(data)
+        # Checked before it gets the name anything opens.
+        admit(assembled)
+    if raw_config is not None:
+        # Last: the two files together are what makes a cached image.
+        with atomic_file(config_path) as config_file:
+            config_file.write_bytes(raw_config)
 
     logger.info(f"Assembled disk: {disk_path} ({disk_path.stat().st_size / 1024 / 1024:.0f} MB)")
 

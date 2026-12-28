@@ -57,12 +57,12 @@ pub trait NativeCatalog: Send + Sync + 'static {
 }
 
 /// [`DriverTools`] over the in-process cua-driver registry.
-pub struct RegistryTools(pub Arc<cua_driver_core::tool::ToolRegistry>);
+pub struct RegistryTools(pub Arc<cua_driver_core::wire::Wire>);
 
 impl DriverTools for RegistryTools {
     fn invoke(&self, name: &str, mut arguments: Value) -> Result<Value, String> {
         if let Value::Object(map) = &mut arguments {
-            map.entry("_session_id")
+            map.entry("session")
                 .or_insert_with(|| crate::CUA_PROVIDER_SESSION_ID.into());
         }
         let registry = self.0.clone();
@@ -162,7 +162,7 @@ pub struct ToolBackend {
     tools: Arc<dyn DriverTools>,
     catalog: Arc<dyn NativeCatalog>,
     media: MediaProviders,
-    driver: Option<Arc<cua_driver_core::driver_surface::DriverSurface>>,
+    driver: Option<Arc<cua_driver_core::wire::Wire>>,
     platform: &'static str,
     /// Per window: the current snapshot generation and the driver's
     /// `element_token` per element (the only element target it accepts).
@@ -264,7 +264,7 @@ impl ToolBackend {
         tools: Arc<dyn DriverTools>,
         catalog: Arc<dyn NativeCatalog>,
         media: MediaProviders,
-        driver: Option<Arc<cua_driver_core::driver_surface::DriverSurface>>,
+        driver: Option<Arc<cua_driver_core::wire::Wire>>,
         platform: &'static str,
     ) -> Self {
         Self {
@@ -329,7 +329,7 @@ impl ToolBackend {
         };
         let driver = bundle.driver.clone();
         Self::new(
-            Arc::new(RegistryTools(driver.registry().clone())),
+            Arc::new(RegistryTools(driver.clone())),
             Arc::new(BundleCatalog(Arc::new(bundle))),
             media,
             Some(driver),
@@ -921,10 +921,18 @@ impl DesktopBackend for ToolBackend {
                 ))
             })
             .collect();
-        self.a11y_generation
-            .lock()
-            .unwrap()
-            .insert((native.pid, native.window_id), (generation, tokens));
+        {
+            let mut generations = self.a11y_generation.lock().unwrap();
+            generations.insert((native.pid, native.window_id), (generation, tokens));
+            // Clients can act on the newest snapshots only.
+            if generations.len() > super::A11Y_HISTORY {
+                let oldest = generations
+                    .iter()
+                    .min_by_key(|(_, (generation, _))| *generation)
+                    .map(|(window, _)| *window);
+                oldest.and_then(|window| generations.remove(&window));
+            }
+        }
         let nodes: Vec<A11yNode> = elements
             .iter()
             .enumerate()
@@ -1044,7 +1052,7 @@ impl DesktopBackend for ToolBackend {
         self.media.clone()
     }
 
-    fn driver(&self) -> Option<Arc<cua_driver_core::driver_surface::DriverSurface>> {
+    fn driver(&self) -> Option<Arc<cua_driver_core::wire::Wire>> {
         self.driver.clone()
     }
 
@@ -1170,7 +1178,7 @@ mod registry_tools_tests {
     use std::sync::Arc;
 
     fn tools() -> RegistryTools {
-        RegistryTools(Arc::new(cua_driver_core::tool::ToolRegistry::new()))
+        RegistryTools(Arc::new(cua_driver_core::wire::Wire::new()))
     }
 
     // The gRPC services (window streams, SetWindowBounds, GetTree) call the
@@ -1198,50 +1206,30 @@ mod registry_tools_tests {
             .is_err());
     }
 
-    /// Records the arguments the driver's dispatch hands the tool.
-    struct Probe(Arc<std::sync::Mutex<Option<serde_json::Value>>>);
-
-    #[async_trait::async_trait]
-    impl cua_driver_core::tool::Tool for Probe {
-        fn def(&self) -> &cua_driver_core::tool::ToolDef {
-            static DEF: std::sync::OnceLock<cua_driver_core::tool::ToolDef> =
-                std::sync::OnceLock::new();
-            DEF.get_or_init(|| cua_driver_core::tool::ToolDef {
-                name: "click".into(),
-                description: "probe".into(),
-                input_schema: serde_json::json!({ "type": "object" }),
-                read_only: false,
-                destructive: false,
-                idempotent: false,
-                open_world: false,
-            })
-        }
-
-        async fn invoke(&self, args: serde_json::Value) -> cua_driver_core::protocol::ToolResult {
-            self.0.lock().unwrap().replace(args);
-            cua_driver_core::protocol::ToolResult::text("ok")
-        }
-    }
-
     // Window pointer input carries pixels this backend computed from window
     // bounds, with no driver screenshot read; the driver must take them as
     // native window pixels instead of refusing for a missing screenshot.
     #[test]
     fn window_pixels_reach_the_driver_as_native_pixels() {
         let received = Arc::new(std::sync::Mutex::new(None));
-        let mut registry = cua_driver_core::tool::ToolRegistry::new();
-        registry.register(Box::new(Probe(received.clone())));
+        let mut registry = cua_driver_core::wire::Wire::new();
+        let seen = received.clone();
+        registry.register_call_handler(
+            cua_driver_core::wire::Operation::Click
+                .definition(cua_driver_contract::Platform::Linux),
+            move |call, _, _| {
+                seen.lock().unwrap().replace(call.pixels);
+                async { cua_driver_core::protocol::ToolResult::text("ok") }
+            },
+        );
         RegistryTools(Arc::new(registry))
             .invoke(
                 "click",
                 serde_json::json!({ "pid": 7, "window_id": 11, "x": 20.0, "y": 30.0 }),
             )
             .unwrap();
-        let received = received.lock().unwrap().clone().expect("click ran");
-        assert_eq!(
-            received[cua_driver_core::observations::NATIVE_WINDOW_PIXELS_ARG],
-            serde_json::json!(true)
-        );
+        let received = (*received.lock().unwrap()).expect("click ran");
+        assert_eq!(received, cua_driver_core::command::Pixels::Native);
     }
 }
 

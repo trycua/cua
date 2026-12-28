@@ -25,10 +25,10 @@
 use crate::SpacesDrive as _;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cua_spacesd_client::{DownloadOptions, SpacesdClient, UploadOptions, pb};
 use serde_json::{Map, Value, json};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::members::PostArgs;
 use super::{AgentRecord, Persistent};
@@ -36,8 +36,11 @@ use cua_spaces::extension::Caller;
 use cua_spaces::mcp::{McpServer, ToolExtension, ToolOutcome};
 use cua_spaces::{Error, Result, Spaces};
 
-/// Largest unanswered line buffered per session.
+/// Largest request line, and the most read from a session in one pass.
 const MAX_LINE: usize = 16 * 1024 * 1024;
+
+/// Calls of one session answered at a time. The rest wait in the pipe.
+const MAX_INFLIGHT: usize = 256;
 
 /// Server instructions the agent sees.
 const BASE_INSTRUCTIONS: &str = "Cua: tools for a persistent agent. Your Space has a thread where people and other agents talk: thread_read reads it, thread_post posts (an @name of another agent gives it a task), thread_inbox lists the tasks addressed to you, thread_claim takes one and thread_reply answers it and marks it done. notify_user tells your user something in the Cua app (use it for results they asked for, or when you need them). The Cua Volume keeps files beyond this Space: your home is agents/<you>/ (your memory lives there too), public/ is shared reference (read only), spaces/<this space>/ is this Space's folder; anything else needs volume_request_access, which the user approves. computer_list shows the user's own computers you were allowed to use; computer_list_tools and computer_call use them. Never put secrets in the drive: the user's Keyvault holds them.";
@@ -59,10 +62,62 @@ pub fn instructions() -> &'static str {
 /// Per-run pipe state kept by the supervisor.
 #[derive(Default)]
 pub struct BridgeState {
-    offsets: HashMap<String, u64>,
-    partial: HashMap<String, Vec<u8>>,
-    writers: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
-    inflight: HashMap<String, Arc<AtomicUsize>>,
+    pipes: HashMap<String, Pipe>,
+}
+
+/// One session's pipe.
+struct Pipe {
+    /// Bytes of `.in` read so far.
+    offset: u64,
+    /// What was read and not handed out yet.
+    buffer: Vec<u8>,
+    /// Inside a line that was too long: everything up to its end is dropped.
+    skipping: bool,
+    /// The answers already in `.out` when this pipe was first seen, and the
+    /// size `.in` had: calls up to there may have run before.
+    answered: HashMap<String, usize>,
+    answered_until: u64,
+    writer: Arc<tokio::sync::Mutex<()>>,
+    /// One permit per call being answered.
+    calls: Arc<Semaphore>,
+}
+
+impl Pipe {
+    fn new(answered: HashMap<String, usize>, answered_until: u64) -> Pipe {
+        Pipe {
+            offset: 0,
+            buffer: Vec::new(),
+            skipping: false,
+            answered,
+            answered_until,
+            writer: Arc::default(),
+            calls: Arc::new(Semaphore::new(MAX_INFLIGHT)),
+        }
+    }
+
+    fn has_line(&self) -> bool {
+        self.buffer.contains(&b'\n')
+    }
+
+    /// Takes in the next bytes of `.in`. A line that passes [`MAX_LINE`] is
+    /// dropped whole (its end must not be read as a request of its own): true
+    /// when that starts.
+    fn receive(&mut self, mut bytes: &[u8]) -> bool {
+        self.offset += bytes.len() as u64;
+        if self.skipping {
+            let Some(end) = bytes.iter().position(|b| *b == b'\n') else {
+                return false;
+            };
+            self.skipping = false;
+            bytes = &bytes[end + 1..];
+        }
+        self.buffer.extend_from_slice(bytes);
+        if self.buffer.len() > MAX_LINE && !self.has_line() {
+            self.buffer = Vec::new();
+            self.skipping = true;
+        }
+        self.skipping
+    }
 }
 
 fn request_id(message: &Value) -> Option<String> {
@@ -229,76 +284,46 @@ pub async fn pump(
         let Some(id) = e.name.strip_suffix(".in") else {
             continue;
         };
-        let offset = *state.offsets.get(id).unwrap_or(&0);
-        if e.size > offset {
-            let out_path = format!("{dir}/{id}.out");
-            let mut answered = if !state.offsets.contains_key(id) {
-                match entries
-                    .iter()
-                    .find(|entry| entry.name == format!("{id}.out"))
-                {
-                    Some(output) => answered_calls(guest, &out_path, output.size).await?,
-                    None => HashMap::new(),
-                }
-            } else {
-                HashMap::new()
+        let out_path = format!("{dir}/{id}.out");
+        if e.size > 0 && !state.pipes.contains_key(id) {
+            let answered = match entries
+                .iter()
+                .find(|entry| entry.name == format!("{id}.out"))
+            {
+                Some(output) => answered_calls(guest, &out_path, output.size).await?,
+                None => HashMap::new(),
             };
-            let mut buf = Vec::new();
-            guest
-                .download_with(
-                    &e.path,
-                    DownloadOptions {
-                        offset,
-                        length: e.size - offset,
-                        ..Default::default()
-                    },
-                    &mut buf,
-                )
-                .await
-                .map_err(Error::Env)?;
             state
-                .offsets
-                .insert(id.to_string(), offset + buf.len() as u64);
-            let pending = state.partial.entry(id.to_string()).or_default();
-            pending.extend_from_slice(&buf);
-            let Some(last_nl) = pending.iter().rposition(|b| *b == b'\n') else {
-                if pending.len() > MAX_LINE {
-                    pending.clear();
-                }
-                continue;
-            };
-            let complete: Vec<u8> = pending.drain(..=last_nl).collect();
-            let writer = state
-                .writers
-                .entry(id.to_string())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-                .clone();
-            let inflight = state
-                .inflight
-                .entry(id.to_string())
-                .or_insert_with(|| Arc::new(AtomicUsize::new(0)))
-                .clone();
-            for line in complete.split(|b| *b == b'\n') {
-                if line.iter().all(u8::is_ascii_whitespace) {
-                    continue;
-                }
-                let message: Value = match serde_json::from_slice(line) {
-                    Ok(v) => v,
-                    Err(e) => json!({"jsonrpc": "2.0", "id": null, "__parse_error": e.to_string()}),
-                };
-                let Some(message) = unanswered(message, &mut answered) else {
-                    continue;
-                };
-                dispatched += 1;
-                let (server, guest, out_path, writer, inflight) = (
+                .pipes
+                .insert(id.to_string(), Pipe::new(answered, e.size));
+        }
+        if let Some(pipe) = state.pipes.get_mut(id) {
+            let mut too_long = false;
+            if e.size > pipe.offset && !pipe.has_line() {
+                let mut buf = Vec::new();
+                guest
+                    .download_with(
+                        &e.path,
+                        DownloadOptions {
+                            offset: pipe.offset,
+                            length: (e.size - pipe.offset).min(MAX_LINE as u64),
+                            ..Default::default()
+                        },
+                        &mut buf,
+                    )
+                    .await
+                    .map_err(Error::Env)?;
+                too_long = pipe.receive(&buf);
+            }
+            let answer = |message: Value, permit: OwnedSemaphorePermit| {
+                let (server, guest, out_path, writer) = (
                     server.clone(),
                     guest.clone(),
                     out_path.clone(),
-                    writer.clone(),
-                    inflight.clone(),
+                    pipe.writer.clone(),
                 );
-                inflight.fetch_add(1, Ordering::SeqCst);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let reply = match message.get("__parse_error").and_then(Value::as_str) {
                         Some(e) => Some(json!({"jsonrpc": "2.0", "id": null,
                             "error": {"code": cua_spaces::mcp::codes::PARSE_ERROR, "message": e}})),
@@ -323,25 +348,51 @@ pub async fn pump(
                             tracing::warn!("bridge: could not answer {out_path}: {e}");
                         }
                     }
-                    inflight.fetch_sub(1, Ordering::SeqCst);
                 });
+            };
+            let mut used = 0;
+            while let Some(len) = pipe.buffer[used..].iter().position(|b| *b == b'\n') {
+                let line = &pipe.buffer[used..used + len];
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    used += len + 1;
+                    continue;
+                }
+                let Ok(permit) = pipe.calls.clone().try_acquire_owned() else {
+                    break;
+                };
+                let message: Value = match serde_json::from_slice(line) {
+                    Ok(v) => v,
+                    Err(e) => json!({"jsonrpc": "2.0", "id": null, "__parse_error": e.to_string()}),
+                };
+                used += len + 1;
+                let Some(message) = unanswered(message, &mut pipe.answered) else {
+                    continue;
+                };
+                dispatched += 1;
+                answer(message, permit);
+            }
+            if too_long && let Ok(permit) = pipe.calls.clone().try_acquire_owned() {
+                answer(
+                    json!({"__parse_error": format!("a request is at most {MAX_LINE} bytes")}),
+                    permit,
+                );
+            }
+            pipe.buffer.drain(..used);
+            if pipe.offset >= pipe.answered_until && !pipe.has_line() {
+                pipe.answered.clear();
             }
         }
         // A session whose pipe closed and whose answers are all written is
         // cleaned up.
         let closed = names.contains(&format!("{id}.closed"));
-        let idle = state
-            .inflight
-            .get(id)
-            .is_none_or(|n| n.load(Ordering::SeqCst) == 0);
-        if closed && idle && state.offsets.get(id).copied().unwrap_or(0) >= e.size {
+        let done = state.pipes.get(id).map_or(e.size == 0, |p| {
+            p.offset >= e.size && !p.has_line() && p.calls.available_permits() == MAX_INFLIGHT
+        });
+        if closed && done {
             for ext in ["in", "out", "closed"] {
                 let _ = guest.remove(&format!("{dir}/{id}.{ext}"), false).await;
             }
-            state.offsets.remove(id);
-            state.partial.remove(id);
-            state.writers.remove(id);
-            state.inflight.remove(id);
+            state.pipes.remove(id);
         }
     }
     Ok(dispatched)
@@ -539,8 +590,7 @@ impl AgentTools {
                     o.entry("space").or_insert(json!(self.space));
                     o.remove("agent");
                 }
-                let args: cua_spaces_contract::inputs::RequestSiteLogin = serde_json::from_value(a)
-                    .map_err(|e| Error::invalid(format!("request_site_login: {e}")))?;
+                let args = cua_spaces::site_login::parse_args(a)?;
                 let v = cua_spaces::site_login::request_site_login(
                     &self.persistent.spaces,
                     args,

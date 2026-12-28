@@ -22,7 +22,7 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { createServer, type Server, type Socket } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { EVENT_EXIT, EVENT_STDERR, EVENT_STDOUT, type SpacesdLike, killGroup } from "./spacesd.js"
+import { EVENT_EXIT, EVENT_STDERR, EVENT_STDOUT, fencingEpoch, type SpacesdLike, killGroup } from "./spacesd.js"
 
 /** Largest stdin chunk sent in one `SendInput`. */
 const WRITE_CHUNK = 1024 * 1024
@@ -51,7 +51,7 @@ export interface GuestPipeOptions {
   program: () => Promise<string>
   /** Working directory of the guest process. */
   cwd: string
-  /** The fencing epoch the guest process is started with (0 = unfenced). */
+  /** The fencing epoch the guest process is started with (positive). */
   epoch: () => number
   /** Diagnostic output (the guest's stderr). */
   onLog?: (text: string) => void
@@ -93,6 +93,8 @@ export class GuestPipe {
 
   #serve(socket: Socket): void {
     this.#sockets.add(socket)
+    // One signal for everything this connection waits on, so closing it ends every wait.
+    const closed = new AbortController()
     let header = Buffer.alloc(0)
     let started = false
     const pending: Buffer[] = []
@@ -110,19 +112,23 @@ export class GuestPipe {
       const args = JSON.parse(header.subarray(0, newline).toString("utf8")) as string[]
       const rest = header.subarray(newline + 1)
       if (rest.length > 0) pending.push(Buffer.from(rest))
-      this.#bridge(socket, args, pending, (w) => {
+      this.#bridge(socket, closed.signal, args, pending, (w) => {
         write = w
       }).catch((error: unknown) => {
         this.#options.onLog?.(`pi-env pipe: ${error instanceof Error ? error.message : String(error)}\n`)
         socket.destroy()
       })
     })
-    socket.on("close", () => this.#sockets.delete(socket))
+    socket.on("close", () => {
+      this.#sockets.delete(socket)
+      closed.abort()
+    })
     socket.on("error", () => {})
   }
 
   async #bridge(
     socket: Socket,
+    closed: AbortSignal,
     args: string[],
     pending: Buffer[],
     setWriter: (write: (data: Buffer) => void) => void,
@@ -130,7 +136,7 @@ export class GuestPipe {
     const spacesd = await this.#options.spacesd()
     const program = await this.#options.program()
     const tag = `pi-env:${randomUUID()}`
-    const epoch = this.#options.epoch()
+    if (closed.aborted) return
     const guest = await spacesd.spawn({
       program,
       args,
@@ -138,8 +144,22 @@ export class GuestPipe {
       cwd: this.#options.cwd,
       tag,
       stdin: true,
-      ...(epoch > 0 ? { epoch: BigInt(epoch) } : {}),
+      epoch: fencingEpoch(this.#options.epoch()),
     })
+    const ended = new Promise<undefined>((resolve) => {
+      const end = () => {
+        void killGroup(spacesd, tag)
+        this.#tags.delete(tag)
+        resolve(undefined)
+      }
+      // The local side can have closed while the guest process was starting.
+      if (closed.aborted) end()
+      else closed.addEventListener("abort", end, { once: true })
+    })
+    if (closed.aborted) {
+      void guest.detach().catch(() => {})
+      return
+    }
     this.#tags.add(tag)
     // Stdin: one ordered queue of sequenced writes (exactly once across retries).
     let queue: Promise<void> = Promise.resolve()
@@ -154,18 +174,16 @@ export class GuestPipe {
     }
     for (const chunk of pending.splice(0)) write(chunk)
     setWriter(write)
-    socket.on("close", () => {
-      void killGroup(spacesd, tag)
-      this.#tags.delete(tag)
-    })
     // Stdout to the socket until the guest exits.
     try {
       for (;;) {
-        const event = await guest.nextEvent()
+        const event = await Promise.race([guest.nextEvent(), ended])
         if (event === undefined || event.kind === EVENT_EXIT) break
         if (event.kind === EVENT_STDOUT) {
           if (!socket.write(Buffer.from(event.data))) {
-            await new Promise<void>((resolve) => socket.once("drain", resolve))
+            let drained = () => {}
+            await Promise.race([new Promise<void>((resolve) => socket.once("drain", (drained = resolve))), ended])
+            socket.off("drain", drained)
           }
         } else if (event.kind === EVENT_STDERR) {
           this.#options.onLog?.(Buffer.from(event.data).toString("utf8"))

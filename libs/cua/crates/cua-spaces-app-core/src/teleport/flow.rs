@@ -865,13 +865,15 @@ fn sends_passwords(s: &PickerState) -> bool {
     s.choice.include_passwords && passwords_offered(s) && password_count(s) > 0
 }
 
-/// The review can be confirmed: a plan, secrets acknowledged when any, and
-/// the relay-plaintext warning acknowledged when it applies (S1).
+/// The review can be confirmed: a plan, the browser's sites listed when it
+/// sends cookies, secrets acknowledged when any, and the relay-plaintext
+/// warning acknowledged when it applies (S1).
 pub fn can_confirm(s: &PickerState) -> bool {
     let from_vault_ok = s.choice.source != SendSource::Vault || !s.choice.vault.selected.is_empty();
     from_vault_ok
         && s.plan.as_ref().is_some_and(|p| {
-            (!(p.sensitive || sends_passwords(s)) || s.acknowledged)
+            !awaits_domains(p, &s.choice)
+                && (!(p.sensitive || sends_passwords(s)) || s.acknowledged)
                 && (!p.relay_unsealed || s.acknowledged_relay_plaintext)
         })
 }
@@ -887,6 +889,14 @@ fn is_cookie_key(key: &str) -> bool {
 /// The plan sends a browser's cookies.
 fn sends_cookies(plan: &Plan) -> bool {
     plan.consent.iter().any(|c| is_cookie_key(&c.key))
+}
+
+/// The plan sends a browser's cookies and its sites have not been read yet.
+/// Until [`PickerEvent::DomainsLoaded`] or [`PickerEvent::DomainsFailed`],
+/// [`consent`] has no site choice to carry, which the run takes as every
+/// cookie: the review cannot be confirmed.
+fn awaits_domains(plan: &Plan, choice: &ReviewChoice) -> bool {
+    choice.source == SendSource::Live && !choice.loaded && sends_cookies(plan)
 }
 
 /// Consent lines the user may turn off: not installs, and not the cookie
@@ -1518,7 +1528,7 @@ pub fn review(s: &PickerState) -> Option<ReviewView> {
             })
             .collect(),
         offers_domains: cookies && !vault,
-        needs_domains: cookies && !vault && !choice.loaded,
+        needs_domains: awaits_domains(plan, choice),
         domains: review::domain_rows(choice),
         domain_summary: review::domain_summary(choice),
         domain_query: choice.query.clone(),
@@ -2615,5 +2625,45 @@ mod tests {
             consent(&v).from_vault,
             Some(vec!["a".to_string(), "p1".to_string(), "p2".to_string()])
         );
+    }
+
+    /// Without the browser's site list the consent carries no site choice,
+    /// which the run reads as "every cookie". So the review waits for the
+    /// list, or for the word that it could not be read.
+    #[test]
+    fn a_review_that_sends_cookies_waits_for_the_site_list() {
+        let waiting = review_state();
+        let rv = review(&waiting).unwrap();
+        assert!(rv.needs_domains);
+        assert!(!rv.can_confirm, "the sites were never shown");
+        assert!(!consent(&waiting).approved);
+        assert_eq!(
+            reduce(&waiting, &PickerEvent::Confirm).step,
+            Step::Consent,
+            "Confirm before the sites are listed sends nothing"
+        );
+
+        let listed = reduce(
+            &waiting,
+            &PickerEvent::DomainsLoaded {
+                inventory: inventory(),
+                remembered: None,
+            },
+        );
+        assert!(consent(&listed).approved);
+        assert!(consent(&listed).cookie_domains.is_some());
+        assert_eq!(reduce(&listed, &PickerEvent::Confirm).step, Step::Running);
+
+        // A list that could not be read leaves the plan as it was reviewed.
+        let failed = reduce(&waiting, &PickerEvent::DomainsFailed);
+        assert!(review(&failed).unwrap().can_confirm);
+        assert_eq!(reduce(&failed, &PickerEvent::Confirm).step, Step::Running);
+
+        // A plan without cookies has nothing to wait for.
+        let plain = reduce(
+            &consent_state(),
+            &PickerEvent::Planned { plan: plan(false) },
+        );
+        assert!(review(&plain).unwrap().can_confirm);
     }
 }

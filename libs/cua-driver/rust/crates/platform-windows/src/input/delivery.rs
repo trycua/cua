@@ -1,50 +1,25 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Shared delivery-mode logic for cua-driver-rs Windows input tools.
-//!
-//! Mirrors the macOS `DeliveryMode` model (see platform-macos
-//! `tools::DeliveryMode`): each input tool accepts an optional
-//! `delivery_mode` field with exactly two modes — the agent-selected rung
-//! of the best-effort-background ladder, passed per call (never a stored
-//! setting):
-//!
-//! - `background` (DEFAULT) — PostMessage / UIA path only, never fronts. If
-//!   `would_be_silently_dropped(target, event_kind)` returns true, the tool
-//!   returns a structured `background_unavailable` error so the caller can
-//!   retry that action with `delivery_mode:"foreground"`. This is
-//!   the default because cua-driver's value proposition is that input never
-//!   steals foreground — surfacing an honest error beats silently fronting.
-//!
-//! - `foreground` — SendInput with a brief `SetForegroundWindow(target)`
-//!   swap, restoring the prior foreground after the events flush. Brief
-//!   flash unless the target was already foreground. The agent's explicit
-//!   last resort, and the only rung that reaches Chromium-content / GTK-
-//!   button / VCL-accelerator targets reliably.
-//!
-//! The legacy Windows-only `auto` mode (silent SendInput fallback) was
-//! removed in the macOS-alignment pass: it could front without the caller
-//! opting in, breaking the no-foreground contract macOS guarantees. Any
-//! unrecognised value now resolves to `background` (see [`DeliveryMode::parse`]).
-//!
-//! The matrix of "which (window class, event kind) pairs are silently
-//! dropped by PostMessage" lives here as `would_be_silently_dropped` — a
-//! Windows-specific safeguard with no macOS analogue (CGEvent posting does
-//! not have the same per-framework silent-drop problem). Tools call into
-//! this helper instead of inlining the class checks.
+//! Which posted input a window drops while `PostMessage` still reports success.
+//! Background delivery refuses that input instead of claiming it landed.
 
-pub use crate::hybrid_chromium::EventKind;
+pub(crate) use crate::hybrid_chromium::Event;
+use crate::hybrid_chromium::HybridEventDecision;
+use cua_driver_core::{
+    background_input::Aimed,
+    os::{Refusal, RefusalCode},
+};
+use windows::Win32::{
+    Foundation::HWND,
+    UI::WindowsAndMessaging::{
+        GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, GA_ROOT,
+    },
+};
 
-/// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
-pub use cua_driver_core::delivery::DeliveryMode;
-
-/// Returns true if PostMessage on `hwnd` for this `event_kind` is empirically
-/// known to be silently dropped by the target's input stack.
-///
-/// Combines the existing `is_chromium_target_window` detector with new GTK
-/// (`gdkWindowToplevel` / `gdkSurfaceToplevel`) detection.
-pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
-    use EventKind::*;
+/// Whether the target's input stack is known to drop this kind of posted event.
+fn would_be_silently_dropped(hwnd: u64, kind: Event) -> bool {
     // Chromium top-level frames require SendInput-queue origin for all pointer
     // and keyboard events (#1623). Hybrid native windows (such as Office/Win32/
     // WPF frames embedding CEF or WebView2 children) retain the existing drag/
@@ -58,9 +33,9 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         || crate::input::has_chromium_descendant(hwnd),
         || crate::input::keyboard::probe_hybrid_focus(hwnd),
     ) {
-        crate::hybrid_chromium::HybridEventDecision::Drop => return true,
-        crate::hybrid_chromium::HybridEventDecision::Allow => return false,
-        crate::hybrid_chromium::HybridEventDecision::DeferToHost => {}
+        HybridEventDecision::Drop => return true,
+        HybridEventDecision::Allow => return false,
+        HybridEventDecision::DeferToHost => {}
     }
     if is_wpf_target_window(hwnd) {
         // WPF ignores posted pointer messages unless the live system cursor is
@@ -96,12 +71,10 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // Conservative flag for GTK: button widgets ignore PostMessage
         // clicks, drawing-area widgets accept them. We cannot distinguish
         // at the HWND level (single HWND for the whole GTK window) so we
-        // flag mouse clicks broadly. Canvas-style drag works in practice;
-        // caller can still opt to retry with delivery_mode:"background" on the
-        // drag path if the click error wasn't actually load-bearing.
+        // flag mouse clicks broadly. Canvas-style drag works in practice.
         // GDK reads modifier state from the thread keyboard state, so a posted
         // chord arrives without its modifiers like any other Win32 target.
-        return matches!(kind, MouseClick) || posted_modifiers_are_ignored(kind);
+        return matches!(kind, Event::Click) || posted_modifiers_are_ignored(kind);
     }
     if is_vcl_target_window(hwnd) {
         // VCL (LibreOffice / OpenOffice family) routes accelerator keys
@@ -111,10 +84,8 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // confirmations, Esc / Enter / Tab) and modifier combos (Ctrl+S,
         // Alt+F4) silently fail. Plain WM_CHAR text input through the
         // document widgets still works (verified end-to-end against
-        // Writer's main editing area). Flag the keystroke-class events
-        // so delivery_mode:"background" surfaces a structured error instead
-        // of pretending to succeed.
-        return matches!(kind, Keystroke | KeyCombo);
+        // Writer's main editing area).
+        return matches!(kind, Event::Key | Event::KeyCombo);
     }
     // Every other Win32 target (classic Edit / RichEdit, dialogs, Notepad,
     // WinForms, Qt, ...) reads modifiers through GetKeyState or
@@ -130,13 +101,13 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
 /// finish.
 pub(crate) async fn background_key_would_be_dropped(
     hwnd: u64,
-    kind: EventKind,
+    kind: Event,
     check_element_target: bool,
-    admitted: &Option<crate::uia::snapshot::RetainedElement>,
+    admitted: Option<&crate::uia::snapshot::RetainedElement>,
 ) -> bool {
-    let admitted = check_element_target.then(|| admitted.clone()).flatten();
+    let admitted = admitted.filter(|_| check_element_target).cloned();
     cua_driver_core::desktop_state::spawn_blocking(move || {
-        would_be_silently_dropped(hwnd, kind)
+        !posted_input_reaches(hwnd, kind)
             || (check_element_target
                 && hybrid_element_targets_chromium_sync(hwnd, admitted.as_ref()))
     })
@@ -164,26 +135,24 @@ fn hybrid_element_targets_chromium_sync(
 /// A posted modifier key never reaches `GetKeyState`, so a background chord
 /// lands as its bare key on any target not proven to read modifiers from the
 /// message itself. Refuse it rather than type the wrong key.
-fn posted_modifiers_are_ignored(kind: EventKind) -> bool {
-    matches!(kind, EventKind::KeyCombo)
+fn posted_modifiers_are_ignored(kind: Event) -> bool {
+    matches!(kind, Event::KeyCombo)
 }
 
-fn wpf_drops_event(kind: EventKind, target_is_foreground: bool) -> bool {
-    matches!(kind, EventKind::MouseClick | EventKind::MouseMove)
+fn wpf_drops_event(kind: Event, target_is_foreground: bool) -> bool {
+    matches!(kind, Event::Click | Event::Drag)
         || posted_modifiers_are_ignored(kind)
-        || (!target_is_foreground && matches!(kind, EventKind::Keystroke))
+        || (!target_is_foreground && matches!(kind, Event::Key))
 }
 
-fn tk_drops_event(kind: EventKind) -> bool {
+fn tk_drops_event(kind: Event) -> bool {
     matches!(
         kind,
-        EventKind::MouseClick | EventKind::Keystroke | EventKind::KeyCombo | EventKind::TextInput
+        Event::Click | Event::Key | Event::KeyCombo | Event::Text
     )
 }
 
 fn target_is_foreground(hwnd: u64) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetForegroundWindow, GA_ROOT};
     if hwnd == 0 {
         return false;
     }
@@ -202,34 +171,20 @@ fn target_is_foreground(hwnd: u64) -> bool {
 /// (dialogs / popups), `SALOBJECT` (embedded), `SALMENU` (menu host),
 /// `SALTMPSUBFRAME` (transient). The `SAL` prefix is unique enough to
 /// match by leading characters.
-pub fn is_vcl_target_window(hwnd: u64) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
-    if hwnd == 0 {
-        return false;
-    }
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetClassNameW(HWND(hwnd as *mut _), &mut buf) };
-    if n <= 0 {
-        return false;
-    }
-    let class = String::from_utf16_lossy(&buf[..n as usize]);
-    class.starts_with("SAL")
+pub(crate) fn is_vcl_target_window(hwnd: u64) -> bool {
+    read_class_name(hwnd).starts_with("SAL")
 }
 
-/// Detect WPF top-level windows. WPF hosts its visual tree in an HWND whose
-/// class is `HwndWrapper[<module>;;<guid>]`. WPF TextBoxes consume only real
-/// keyboard input routed through WPF's input manager, so a posted `WM_CHAR`
-/// (the `post_type_text` path) is silently dropped — so in background, type_text
-/// with no element_index returns `background_unavailable` (escalate to
-/// `delivery_mode:"foreground"`); with an element_index it uses UIA ValuePattern.
-pub fn is_wpf_target_window(hwnd: u64) -> bool {
+/// Detect WPF top-level windows: an HWND of class `HwndWrapper[<module>;;<guid>]`
+/// hosts the visual tree. WPF TextBoxes consume only keyboard input routed
+/// through WPF's input manager, so a posted `WM_CHAR` is silently dropped.
+pub(crate) fn is_wpf_target_window(hwnd: u64) -> bool {
     read_class_name(hwnd).starts_with("HwndWrapper")
 }
 
 /// Detect Tk/Tkinter top-level windows. Tk registers this stable class name
 /// for its root and child toplevels on Windows.
-pub fn is_tk_target_window(hwnd: u64) -> bool {
+pub(crate) fn is_tk_target_window(hwnd: u64) -> bool {
     is_tk_class_name(&read_class_name(hwnd))
 }
 
@@ -246,11 +201,9 @@ fn is_tk_class_name(class: &str) -> bool {
 /// posted `WM_*BUTTON` messages AND the synthetic pen/touch injector (the
 /// latter additionally click-activates the frame: measured 8/8 foreground
 /// steals). The only background-safe actuator that lands on a WinUI3 element is
-/// a UIA pattern call (see `winui3_uia_multi_invoke` in the tools layer), and
-/// that has no right-click / drag analogue — so those gestures cannot both land
-/// and hold the no-foreground contract and surface a structured
-/// `background_unavailable` error instead.
-pub fn is_winui3_target_window(hwnd: u64) -> bool {
+/// a UIA pattern call (see `uia::click::multi_invoke`), which has no
+/// right-click or drag analogue.
+pub(crate) fn is_winui3_target_window(hwnd: u64) -> bool {
     read_class_name(hwnd) == "WinUIDesktopWin32WindowClass"
 }
 
@@ -260,26 +213,14 @@ pub fn is_winui3_target_window(hwnd: u64) -> bool {
 /// `gdkSurfaceToplevel`. Match by prefix in case future GTK versions
 /// append a suffix the way Chromium does (`Chrome_WidgetWin_0` /
 /// `Chrome_WidgetWin_1`).
-pub fn is_gtk_target_window(hwnd: u64) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
-    if hwnd == 0 {
-        return false;
-    }
-    let mut buf = [0u16; 64];
-    let n = unsafe { GetClassNameW(HWND(hwnd as *mut _), &mut buf) };
-    if n <= 0 {
-        return false;
-    }
-    let class = String::from_utf16_lossy(&buf[..n as usize]);
+pub(crate) fn is_gtk_target_window(hwnd: u64) -> bool {
+    let class = read_class_name(hwnd);
     class.starts_with("gdkWindow") || class.starts_with("gdkSurface")
 }
 
 /// Read a window's class name into an owned String. Best-effort; returns
 /// `"<unknown>"` on any failure so it can drop straight into a diagnostic.
-pub fn read_class_name(hwnd: u64) -> String {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+pub(crate) fn read_class_name(hwnd: u64) -> String {
     if hwnd == 0 {
         return "<unknown>".into();
     }
@@ -291,99 +232,29 @@ pub fn read_class_name(hwnd: u64) -> String {
     String::from_utf16_lossy(&buf[..n as usize])
 }
 
-/// Build the structured `background_unavailable` error returned when
-/// `delivery_mode:"background"` would silently drop.
-pub fn background_unavailable_error(
-    hwnd: u64,
-    kind: EventKind,
-) -> cua_driver_core::protocol::ToolResult {
-    let class = read_class_name(hwnd);
-    let text = format!(
-        "Background delivery is not available for target window class \
-         '{class}' on this event kind ({}). Act on the element by its element_token \
-         from get_window_state if it has one. Retry this action with \
-         delivery_mode:\"foreground\" otherwise; Cua Driver will activate the target for \
-         the action and restore the previous foreground afterward.",
-        kind.name()
-    );
-    // Windows analog of the macOS escalation signal: this surface drops
-    // background input, so the deliberate next rung is foreground delivery.
-    cua_driver_core::delivery::background_unavailable_result(
-        text,
-        "background_unavailable",
-        "background input is dropped by this surface; retry this \
-         action with delivery_mode:\"foreground\".",
-        serde_json::json!({
-            "target_class": class,
-            "event_kind": kind.name(),
-        }),
-    )
+/// Whether input posted to this window reaches what reads it.
+pub(crate) fn posted_input_reaches(hwnd: u64, event: Event) -> bool {
+    Aimed::Posted.reaches(|| would_be_silently_dropped(hwnd, event))
 }
 
-/// Build a structured background refusal while preserving the concrete
-/// actuator failure. This is used after a background coordinate-injection
-/// fallback was attempted and failed, so callers can distinguish a true
-/// occlusion miss from a generic class-level refusal.
-pub fn background_unavailable_error_with_cause(
-    hwnd: u64,
-    kind: EventKind,
-    cause: impl Into<String>,
-) -> cua_driver_core::protocol::ToolResult {
-    refusal_with_cause(hwnd, kind, cause.into(), "refused")
-}
-
-/// Build the refusal for a failed background coordinate injection. A stroke
-/// that failed after it began may already have reached the target, so its
-/// effect is `unverifiable`; a failure before any input was sent stays
-/// `refused`.
-pub fn background_injection_error(
-    hwnd: u64,
-    kind: EventKind,
-    error: &anyhow::Error,
-) -> cua_driver_core::protocol::ToolResult {
-    let effect = if error.is::<crate::input::inject::StrokeInterrupted>() {
-        "unverifiable"
-    } else {
-        "refused"
+/// This surface drops background input of this kind.
+pub(crate) fn dropped(hwnd: u64, event: Event) -> Refusal {
+    let what = match event {
+        Event::Click => "posted clicks",
+        Event::Scroll => "posted wheel turns",
+        Event::Drag => "posted drags",
+        Event::Key => "posted keys",
+        Event::KeyCombo => "the modifiers of posted key chords",
+        Event::Text => "posted characters",
     };
-    refusal_with_cause(hwnd, kind, error.to_string(), effect)
+    Refusal::background(format!("{} drops {what}", read_class_name(hwnd)))
 }
 
-fn refusal_with_cause(
-    hwnd: u64,
-    kind: EventKind,
-    cause: String,
-    effect: &str,
-) -> cua_driver_core::protocol::ToolResult {
-    let class = read_class_name(hwnd);
-    let cause_lower = cause.to_ascii_lowercase();
-    let code = if cause_lower.contains("occluded") {
-        "background_occluded"
-    } else if cause_lower.contains("uipi") || cause_lower.contains("higher-integrity") {
-        "background_uipi_blocked"
-    } else {
-        "background_unavailable"
-    };
-    let text = format!(
-        "Background delivery is not available for target window class \
-         '{class}' on this event kind ({}): {cause}. Act on the element by its \
-         element_token from get_window_state if it has one. Retry this action with \
-         delivery_mode:\"foreground\" otherwise; Cua Driver will activate the target for \
-         the action and restore the previous foreground afterward.",
-        kind.name()
-    );
-    cua_driver_core::delivery::background_unavailable_result(
-        text,
-        code,
-        "background input could not be delivered by the coordinate \
-         actuator; retry this action with delivery_mode:\"foreground\".",
-        serde_json::json!({
-            "target_class": class,
-            "event_kind": kind.name(),
-            "cause": cause,
-            "effect": effect,
-        }),
-    )
+/// Background input that was not sent, in the words of who found out.
+pub(crate) fn undelivered(error: anyhow::Error) -> Refusal {
+    error
+        .downcast()
+        .unwrap_or_else(|cause| Refusal::background(cause.to_string()))
 }
 
 /// Returns true when `hwnd`'s top-level window is a Chromium/Electron frame
@@ -398,12 +269,7 @@ fn refusal_with_cause(
 /// rendering and accepting UIA writes while covered, so they are exempt.
 /// Erring toward occluded is safe because no input is sent and the caller is
 /// told to uncover the window.
-pub fn chromium_window_is_occluded(hwnd: u64) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetAncestor, IsIconic, IsWindowVisible, GA_ROOT,
-    };
-
+pub(crate) fn chromium_window_is_occluded(hwnd: u64) -> bool {
     if hwnd == 0 {
         return false;
     }
@@ -421,9 +287,7 @@ pub fn chromium_window_is_occluded(hwnd: u64) -> bool {
     occluded && !window_process_disables_native_occlusion(root)
 }
 
-fn window_process_disables_native_occlusion(root: windows::Win32::Foundation::HWND) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
-
+fn window_process_disables_native_occlusion(root: HWND) -> bool {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
     pid != 0
@@ -438,32 +302,14 @@ fn args_disable_native_occlusion(args: &[String]) -> bool {
         .any(|feature| feature.trim() == "CalculateNativeWinOcclusion")
 }
 
-/// Build the structured `background_occluded` refusal for an occluded
-/// Chromium/Electron window before any background UIA write is sent.
-///
-/// `set_value` in `delivery_mode:"foreground"` does not uncover an occluded
-/// Chromium window on its own, so this omits
-/// `escalation.recommended:"foreground"` (avoiding `run_steps`
-/// `foreground_fallback` retrying into the same silent drop) and advises
-/// uncovering the window first.
-pub fn background_occluded_chromium_error(
-    hwnd: u64,
-    action: &str,
-) -> cua_driver_core::protocol::ToolResult {
+/// Chromium drops an accessibility write to a window nobody can see. The
+/// foreground does not uncover it, so it is not offered.
+pub(crate) fn chromium_occluded(hwnd: u64) -> Refusal {
     let class = read_class_name(hwnd);
-    let text = format!(
-        "Background {action} refused: target Chromium window class '{class}' is occluded \
-         (covered, minimized, hidden, or off-monitor), so Chromium would silently drop the \
-         UIA write. No input was sent. Uncover the target window, then retry."
-    );
-    cua_driver_core::protocol::ToolResult::error(text).with_structured(serde_json::json!({
-        "effect": "refused",
-        "code": "background_occluded",
-        "hint": "Uncover the target window, then retry.",
-        "suggestion": "Uncover the target window, then retry.",
-        "target_class": class,
-        "action": action,
-    }))
+    Refusal::new(
+        RefusalCode::TargetOccluded,
+        format!("{class} is covered, minimized or off screen, so Chromium drops the write"),
+    )
 }
 
 #[cfg(test)]
@@ -498,14 +344,14 @@ mod tests {
 
     #[test]
     fn wpf_refuses_posted_pointer_and_keyboard_events() {
-        assert!(wpf_drops_event(EventKind::MouseClick, true));
-        assert!(wpf_drops_event(EventKind::MouseMove, true));
-        assert!(wpf_drops_event(EventKind::Keystroke, false));
-        assert!(wpf_drops_event(EventKind::KeyCombo, false));
-        assert!(!wpf_drops_event(EventKind::Keystroke, true));
-        assert!(wpf_drops_event(EventKind::KeyCombo, true));
-        assert!(!wpf_drops_event(EventKind::TextInput, false));
-        assert!(!wpf_drops_event(EventKind::MouseScroll, false));
+        assert!(wpf_drops_event(Event::Click, true));
+        assert!(wpf_drops_event(Event::Drag, true));
+        assert!(wpf_drops_event(Event::Key, false));
+        assert!(wpf_drops_event(Event::KeyCombo, false));
+        assert!(!wpf_drops_event(Event::Key, true));
+        assert!(wpf_drops_event(Event::KeyCombo, true));
+        assert!(!wpf_drops_event(Event::Text, false));
+        assert!(!wpf_drops_event(Event::Scroll, false));
     }
 
     #[test]
@@ -514,125 +360,27 @@ mod tests {
         // confirmed native; even while foreground, raw posted KeyCombo must be
         // refused so modifiers never drop and type a bare character (#7711).
         let decision = crate::hybrid_chromium::chromium_delivery_decision(
-            EventKind::KeyCombo,
+            Event::KeyCombo,
             false,
             || true,
             || crate::hybrid_chromium::HybridFocus::Native,
         );
-        assert_eq!(
-            decision,
-            crate::hybrid_chromium::HybridEventDecision::DeferToHost
-        );
+        assert_eq!(decision, HybridEventDecision::DeferToHost);
         let dropped = match decision {
-            crate::hybrid_chromium::HybridEventDecision::Drop => true,
-            crate::hybrid_chromium::HybridEventDecision::Allow => false,
-            crate::hybrid_chromium::HybridEventDecision::DeferToHost => {
-                wpf_drops_event(EventKind::KeyCombo, true)
-            }
+            HybridEventDecision::Drop => true,
+            HybridEventDecision::Allow => false,
+            HybridEventDecision::DeferToHost => wpf_drops_event(Event::KeyCombo, true),
         };
         assert!(dropped);
     }
 
     #[test]
     fn tk_refuses_posted_clicks_and_keyboard_events() {
-        assert!(tk_drops_event(EventKind::MouseClick));
-        assert!(tk_drops_event(EventKind::Keystroke));
-        assert!(tk_drops_event(EventKind::KeyCombo));
-        assert!(tk_drops_event(EventKind::TextInput));
-        assert!(!tk_drops_event(EventKind::MouseMove));
-        assert!(!tk_drops_event(EventKind::MouseScroll));
-    }
-
-    #[test]
-    fn delivery_mode_schema_keeps_persistent_activation_out_of_the_input_ladder() {
-        let schema = cua_driver_core::os_backend::Operation::Click
-            .definition(cua_driver_contract::Platform::Windows)
-            .input_schema["properties"]["delivery_mode"]
-            .clone();
-        let description = schema["description"]
-            .as_str()
-            .expect("delivery_mode description");
-        assert!(!description.contains("bring_to_front"));
-    }
-
-    #[test]
-    fn background_unavailable_with_cause_preserves_actuator_failure() {
-        let result = background_unavailable_error_with_cause(
-            0,
-            EventKind::MouseClick,
-            "target point is occluded by another window",
-        );
-        let structured = result.structured_content.as_ref().expect("structured");
-        assert_eq!(result.is_error, Some(true));
-        assert_eq!(structured["code"].as_str(), Some("background_occluded"));
-        assert_eq!(structured["event_kind"].as_str(), Some("mouse_click"));
-        assert!(structured["cause"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("occluded"));
-
-        let text = match &result.content[0] {
-            cua_driver_core::protocol::Content::Text { text, .. } => text,
-            _ => panic!("expected text content"),
-        };
-        assert!(text.contains("occluded"), "result text lost cause: {text}");
-        assert!(text.contains("Retry this action with delivery_mode:\"foreground\""));
-        assert!(!text.contains("bring_to_front"));
-        assert!(!structured["suggestion"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("bring_to_front"));
-
-        let uipi = background_unavailable_error_with_cause(
-            0,
-            EventKind::MouseClick,
-            "blocked by UIPI higher-integrity target",
-        );
-        assert_eq!(
-            uipi.structured_content
-                .as_ref()
-                .and_then(|v| v["code"].as_str()),
-            Some("background_uipi_blocked")
-        );
-    }
-
-    #[test]
-    fn background_injection_error_reports_an_interrupted_stroke_as_unverifiable() {
-        let effect = |error: anyhow::Error| {
-            background_injection_error(0, EventKind::MouseMove, &error)
-                .structured_content
-                .and_then(|v| v["effect"].as_str().map(str::to_owned))
-        };
-        let interrupted = crate::input::inject::StrokeInterrupted(
-            "InjectSyntheticPointerInput(touch drag): failed".into(),
-        );
-        assert_eq!(effect(interrupted.into()).as_deref(), Some("unverifiable"));
-        assert_eq!(
-            effect(anyhow::anyhow!("target is occluded by another window")).as_deref(),
-            Some("refused")
-        );
-    }
-
-    #[test]
-    fn background_occluded_chromium_error_carries_refusal_contract() {
-        let result = background_occluded_chromium_error(0, "set_value");
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.as_ref().expect("structured");
-        assert_eq!(structured["effect"], "refused");
-        assert_eq!(structured["code"], "background_occluded");
-        assert_eq!(structured["action"], "set_value");
-        assert_eq!(structured["hint"], "Uncover the target window, then retry.");
-        assert_eq!(
-            structured["suggestion"],
-            "Uncover the target window, then retry."
-        );
-        assert!(structured.get("escalation").is_none());
-        let text = match &result.content[0] {
-            cua_driver_core::protocol::Content::Text { text, .. } => text,
-            _ => panic!("expected text content"),
-        };
-        assert!(text.contains("Uncover the target window"));
-        assert!(!text.contains("delivery_mode:\"foreground\""));
-        assert!(!text.contains("bring_to_front"));
+        assert!(tk_drops_event(Event::Click));
+        assert!(tk_drops_event(Event::Key));
+        assert!(tk_drops_event(Event::KeyCombo));
+        assert!(tk_drops_event(Event::Text));
+        assert!(!tk_drops_event(Event::Drag));
+        assert!(!tk_drops_event(Event::Scroll));
     }
 }

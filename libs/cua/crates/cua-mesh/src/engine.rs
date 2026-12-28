@@ -192,7 +192,41 @@ struct PathState {
     switches: u64,
 }
 
+/// Endpoints kept per peer. A peer names its own (the map, call-me-maybe,
+/// every address it pings from), so the list is bounded.
+const MAX_CANDIDATES: usize = 64;
+
 impl PathState {
+    /// The candidate `addr`, added when new. At the limit the least useful
+    /// one goes: never the path in use, and those that answered last.
+    fn learn(&mut self, addr: SocketAddr) -> &mut Candidate {
+        if !self.candidates.contains_key(&addr) && self.candidates.len() >= MAX_CANDIDATES {
+            let best = self.best.map(|b| b.0);
+            let evict = self
+                .candidates
+                .iter()
+                .filter(|(a, _)| Some(**a) != best)
+                .min_by_key(|(_, c)| (c.last_pong, c.advertised, c.last_ping))
+                .map(|(a, _)| *a);
+            if let Some(a) = evict {
+                self.candidates.remove(&a);
+            }
+        }
+        self.candidates.entry(addr).or_default()
+    }
+
+    /// Every candidate, the longest unprobed first, so a long list is worked
+    /// through round by round.
+    fn by_last_ping(&self) -> Vec<SocketAddr> {
+        let mut all: Vec<_> = self
+            .candidates
+            .iter()
+            .map(|(a, c)| (c.last_ping, *a))
+            .collect();
+        all.sort_by_key(|(at, _)| *at);
+        all.into_iter().map(|(_, a)| a).collect()
+    }
+
     fn current(&self, now: Instant) -> Path {
         match self.best {
             Some((addr, _, at)) if now.duration_since(at) < TRUST => Path::Direct(addr),
@@ -220,7 +254,8 @@ pub(crate) struct Peer {
     tunn: Mutex<Tunn>,
     sealer: Sealer,
     path: Mutex<PathState>,
-    last_activity: Mutex<Instant>,
+    /// When traffic last flowed (never, if it did not).
+    last_activity: Mutex<Option<Instant>>,
     pub(crate) counters: PeerCounters,
 }
 
@@ -250,11 +285,14 @@ impl Peer {
     }
 
     fn touch(&self) {
-        *self.last_activity.lock().expect("activity") = Instant::now();
+        *self.last_activity.lock().expect("activity") = Some(Instant::now());
     }
 
     fn active(&self, now: Instant) -> bool {
-        now.duration_since(*self.last_activity.lock().expect("activity")) < ACTIVE
+        self.last_activity
+            .lock()
+            .expect("activity")
+            .is_some_and(|at| now.duration_since(at) < ACTIVE)
     }
 }
 
@@ -411,6 +449,11 @@ impl Engine {
         *self.relay_tx.lock().expect("relay") = tx;
     }
 
+    #[cfg(test)]
+    pub(crate) fn relay_sender(&self) -> Option<RelayTx> {
+        self.relay_tx.lock().expect("relay").clone()
+    }
+
     pub(crate) fn set_relay_only(&self, on: bool) {
         self.relay_only.store(on, Ordering::SeqCst);
         if on {
@@ -518,7 +561,7 @@ impl Engine {
                         path.candidates
                             .retain(|_, c| !c.advertised || c.last_pong.is_some());
                         for e in info.endpoints.iter().filter(|e| self.may_use(e)) {
-                            path.candidates.entry(*e).or_default().advertised = true;
+                            path.learn(*e).advertised = true;
                         }
                     }
                     *existing.info.write().expect("info") = info.clone();
@@ -554,7 +597,7 @@ impl Engine {
         let sealer = Sealer::new(&self.identity.disco, &info.disco_key);
         let mut path = PathState::default();
         for e in info.endpoints.iter().filter(|e| self.may_use(e)) {
-            path.candidates.entry(*e).or_default().advertised = true;
+            path.learn(*e).advertised = true;
         }
         Peer {
             info: RwLock::new(info),
@@ -562,7 +605,7 @@ impl Engine {
             tunn: Mutex::new(tunn),
             sealer,
             path: Mutex::new(path),
-            last_activity: Mutex::new(Instant::now() - ACTIVE),
+            last_activity: Mutex::new(None),
             counters: PeerCounters::default(),
         }
     }
@@ -771,7 +814,7 @@ impl Engine {
             // Authenticated traffic from an endpoint: worth probing.
             let mut ps = peer.path.lock().expect("path");
             if ps.best.is_none() && !ps.candidates.contains_key(&addr) && self.may_use(&addr) {
-                ps.candidates.insert(addr, Candidate::default());
+                ps.learn(addr);
                 drop(ps);
                 self.disco_kick.notify_one();
             }
@@ -821,8 +864,7 @@ impl Engine {
                 {
                     let mut ps = peer.path.lock().expect("path");
                     let fresh = !ps.candidates.contains_key(&a);
-                    ps.candidates.entry(a).or_default();
-                    let unconfirmed = ps.candidates.get(&a).is_none_or(|c| c.last_pong.is_none());
+                    let unconfirmed = ps.learn(a).last_pong.is_none();
                     drop(ps);
                     if fresh || unconfirmed {
                         // Ping back right away: a ping that got through
@@ -849,7 +891,7 @@ impl Engine {
                     return;
                 }
                 let rtt = now.duration_since(sent);
-                let c = ps.candidates.entry(addr).or_default();
+                let c = ps.learn(addr);
                 c.last_pong = Some(now);
                 c.rtt = Some(rtt);
                 let switch = match ps.best {
@@ -896,10 +938,18 @@ impl Engine {
                 // peer is pinging us right now, so both NATs open.
                 let targets: Vec<SocketAddr> = {
                     let mut ps = peer.path.lock().expect("path");
-                    for e in endpoints.iter().filter(|e| self.may_use(e)) {
-                        ps.candidates.entry(*e).or_default();
+                    let mut named: Vec<SocketAddr> =
+                        endpoints.into_iter().filter(|e| self.may_use(e)).collect();
+                    for e in &named {
+                        ps.learn(*e);
                     }
-                    ps.candidates.keys().copied().collect()
+                    let rest = ps.by_last_ping();
+                    named.extend(
+                        rest.into_iter()
+                            .filter(|a| !named.contains(a))
+                            .collect::<Vec<_>>(),
+                    );
+                    named
                 };
                 peer.touch();
                 for e in targets.into_iter().take(32) {
@@ -922,7 +972,7 @@ impl Engine {
             ps.pending
                 .retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(10));
             ps.pending.insert(tx, (addr, now));
-            ps.candidates.entry(addr).or_default().last_ping = Some(now);
+            ps.learn(addr).last_ping = Some(now);
         }
         let msg = peer.sealer.seal(&Message::Ping { tx, node: self.me });
         let _ = self.send_udp(addr, &msg);
@@ -955,15 +1005,14 @@ impl Engine {
                     // Keep the working path alive; re-probe the others
                     // less often.
                     (true, Some((b, _, _))) => std::iter::once(b)
-                        .chain(ps.candidates.iter().filter_map(|(a, c)| {
-                            (*a != b
-                                && c.last_ping.is_none_or(|t| {
-                                    now.duration_since(t) > Duration::from_secs(20)
-                                }))
-                            .then_some(*a)
+                        .chain(ps.by_last_ping().into_iter().filter(|a| {
+                            *a != b
+                                && ps.candidates[a]
+                                    .last_ping
+                                    .is_none_or(|t| now.duration_since(t) > Duration::from_secs(20))
                         }))
                         .collect(),
-                    _ => ps.candidates.keys().copied().collect(),
+                    _ => ps.by_last_ping(),
                 };
                 let send_cmm = !trusted
                     && !endpoints.is_empty()
@@ -1277,6 +1326,58 @@ mod lan_tests {
             .collect();
         c.sort();
         c
+    }
+
+    /// A peer that keeps naming new endpoints costs a bounded list, never the
+    /// path in use, and every endpoint kept is still probed in turn.
+    #[tokio::test]
+    async fn a_peer_cannot_grow_its_endpoint_list_without_end() {
+        let e = Engine::new(NodeIdentity::generate().unwrap(), 0, false)
+            .await
+            .unwrap();
+        let many = |from: u16, n: u16| -> Vec<SocketAddr> {
+            (from..from + n)
+                .map(|p| SocketAddr::from(([127, 0, 0, 1], p)))
+                .collect()
+        };
+        let theirs = NodeIdentity::generate().unwrap();
+        let peer = PeerInfo {
+            node_key: theirs.public(),
+            disco_key: theirs.disco.public(),
+            ..info(many(1000, 500))
+        };
+        e.set_peers(vec![peer.clone()]);
+        assert!(candidates(&e).len() <= 64);
+        let p = e.peer(&peer.node_key).unwrap();
+        let used = a("203.0.113.9:41641");
+        {
+            let mut ps = p.path.lock().unwrap();
+            ps.best = Some((used, Duration::from_millis(5), Instant::now()));
+            ps.candidates.entry(used).or_default();
+        }
+        let sealer = Sealer::new(&theirs.disco, &e.identity.disco.public());
+        for round in 0..20 {
+            let cmm = sealer.seal(&Message::CallMeMaybe {
+                endpoints: many(2000 + round * 32, 32),
+            });
+            e.on_disco(Path::Relay, Some(peer.node_key), &cmm);
+        }
+        assert!(candidates(&e).len() <= 65);
+        assert!(candidates(&e).contains(&used));
+        // Unanswered probes rotate through the list.
+        {
+            let mut ps = p.path.lock().unwrap();
+            ps.best = None;
+            for c in ps.candidates.values_mut() {
+                c.last_ping = None;
+            }
+        }
+        for _ in 0..5 {
+            p.path.lock().unwrap().last_round = None;
+            e.discover();
+        }
+        let ps = p.path.lock().unwrap();
+        assert!(ps.candidates.values().all(|c| c.last_ping.is_some()));
     }
 
     /// A Space whose network refuses the local network (the internet-only default):

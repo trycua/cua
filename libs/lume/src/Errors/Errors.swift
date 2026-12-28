@@ -14,6 +14,10 @@ enum HomeError: Error, LocalizedError {
     case cannotCreateDirectory(String)
     case cannotGetVMsDirectory
     case vmDirectoryNotFound(String)
+    case invalidVMName(String)
+    case notADirectory(path: String)
+    case directoryChanged(path: String)
+    case unsupportedVMFile(path: String)
     
     var errorDescription: String? {
         switch self {
@@ -43,6 +47,16 @@ enum HomeError: Error, LocalizedError {
             return "Cannot determine the VMs directory."
         case .vmDirectoryNotFound(let path):
             return "VM directory not found: \(path)"
+        case .invalidVMName(let name):
+            return "Invalid VM name: \(name.debugDescription). A name cannot be empty, '.' or '..', "
+                + "contain '/' or control characters, or be longer than 200 bytes."
+        case .notADirectory(let path):
+            return "Not a VM directory: \(path) is a symbolic link or a file. "
+                + "Lume only uses real directories inside the storage location."
+        case .directoryChanged(let path):
+            return "The VM directory at \(path) was changed by another process; nothing was replaced."
+        case .unsupportedVMFile(let path):
+            return "Cannot copy \(path): a VM can only be copied when its files are regular files."
         }
     }
 }
@@ -51,15 +65,21 @@ enum PullError: Error, LocalizedError {
     case invalidImageFormat
     case tokenFetchFailed
     case manifestFetchFailed
+    /// The manifest the registry sent is not the one its digest names.
+    case manifestVerificationFailed(expected: String, actual: String)
     case layerDownloadFailed(String)
     case layerVerificationFailed(expected: String, actual: String)
     case missingPart(Int)
+    /// The image lacks something a VM needs, or unpacked to the wrong size.
+    case incompleteImage(String)
     case decompressionFailed(String)
     case reassemblyFailed(String)
     case fileCreationFailed(String)
     case reassemblySetupFailed(path: String, underlyingError: Error)
     case missingUncompressedSizeAnnotation
     case invalidMediaType
+    case invalidDigest(String)
+    case invalidRepositoryName(String)
     
     var errorDescription: String? {
         switch self {
@@ -69,6 +89,10 @@ enum PullError: Error, LocalizedError {
             return "Failed to fetch authentication token from registry."
         case .manifestFetchFailed:
             return "Failed to fetch image manifest from registry."
+        case .manifestVerificationFailed(let expected, let actual):
+            return
+                "The image manifest does not match its digest (expected \(expected), got \(actual)). "
+                + "No VM was installed or replaced."
         case .layerDownloadFailed(let digest):
             return "Failed to download layer: \(digest)"
         case .layerVerificationFailed(let expected, let actual):
@@ -78,6 +102,9 @@ enum PullError: Error, LocalizedError {
                 + "clear the lume cache and pull again."
         case .missingPart(let partNum):
             return "Missing required part number \(partNum) for reassembly."
+        case .incompleteImage(let reason):
+            return "The image is incomplete: \(reason). No VM was installed or replaced; "
+                + "pull a different tag or ask its publisher to push it again."
         case .decompressionFailed(let file):
             return "Failed to decompress file: \(file)"
         case .reassemblyFailed(let reason):
@@ -90,6 +117,10 @@ enum PullError: Error, LocalizedError {
             return "Could not find the required uncompressed disk size annotation in the image config.json."
         case .invalidMediaType:
             return "Invalid media type"
+        case .invalidDigest(let digest):
+            return "The registry returned an invalid digest: \(digest.debugDescription)"
+        case .invalidRepositoryName(let name):
+            return "Invalid image repository name: \(name.debugDescription)"
         }
     }
 }

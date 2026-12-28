@@ -82,7 +82,7 @@ class PiArmsTest(unittest.TestCase):
             auth = root / "auth.json"
             auth.write_text("{}")
             source = root / "mcp.json"
-            entry = {"type": "stdio", "command": "/d/cua-driver", "args": ["--socket", "/s", "mcp"]}
+            entry = {"type": "stdio", "command": "/d/cua-driver", "args": ["mcp", "--socket", "/s"]}
             source.write_text(json.dumps({"mcpServers": {"cua": entry}}))
             pi_root = root / "pi-root"
             with mock.patch.dict(os.environ, {"CDB_PI_AUTH_FILE": str(auth)}):

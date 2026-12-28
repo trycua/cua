@@ -337,7 +337,8 @@ pub async fn start_from_volume(
         .map(|(f, _)| f.epoch)
         .unwrap_or(0);
     let restored = session_journal::restore(backend.as_ref(), volume_space, session).await?;
-    let epoch = floor.max(restored.epoch) + 1;
+    // Saturating: the floor is a number read from the Volume.
+    let epoch = floor.max(restored.epoch).saturating_add(1);
     session_journal::raise_fence(backend.as_ref(), volume_space, session, epoch, holder).await?;
     let setup = match setup {
         Some(lk) => {

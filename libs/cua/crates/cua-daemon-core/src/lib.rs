@@ -42,6 +42,7 @@ pub mod maintenance;
 pub mod pool;
 #[doc(hidden)]
 pub mod runtime;
+pub mod service_grants;
 pub mod share_types;
 pub mod shares;
 /// Routes of public TCP shares and the share settings (from `cua-share`).
@@ -549,9 +550,23 @@ pub fn default_discovery_path() -> PathBuf {
 #[derive(Debug)]
 pub struct InstanceLock {
     _file: Option<std::fs::File>,
+    locked: bool,
     path: PathBuf,
     #[cfg(unix)]
     id: Option<(u64, u64)>,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // Explicitly unlock the open file description before closing the fd so
+        // a concurrently forked child that still holds a duplicated fd until
+        // exec cannot keep the lock held.
+        if self.locked
+            && let Some(file) = self._file.as_ref()
+        {
+            let _ = file.unlock();
+        }
+    }
 }
 
 /// The `(st_dev, st_ino)` identity of `path` itself (does not follow a final
@@ -688,7 +703,10 @@ impl InstanceLock {
             .open(path)
             .ok()?;
         match file.try_lock() {
-            Ok(()) => None,
+            Ok(()) => {
+                let _ = file.unlock();
+                None
+            }
             Err(std::fs::TryLockError::WouldBlock) => Some(InstanceHeld {
                 path: path.to_path_buf(),
                 pid: read_lock_pid(&instance_pid_path(path)),
@@ -745,6 +763,7 @@ impl InstanceLock {
                     tracing::warn!(path = %path.display(), error = %e, "no single-instance lock");
                     return Ok(Self {
                         _file: None,
+                        locked: false,
                         path: path.to_path_buf(),
                         #[cfg(unix)]
                         id: None,
@@ -759,6 +778,7 @@ impl InstanceLock {
                         if locked_id.is_some() && locked_id != target_file_id(path) {
                             // Unlinked or replaced while waiting: reopen so two
                             // processes never hold locks on different inodes.
+                            let _ = file.unlock();
                             drop(file);
                             unlink_retries = unlink_retries.saturating_add(1);
                             if unlink_retries <= 16 || std::time::Instant::now() < deadline {
@@ -781,6 +801,7 @@ impl InstanceLock {
                     let id = file.metadata().ok().map(metadata_file_id);
                     return Ok(Self {
                         _file: Some(file),
+                        locked: false,
                         path: path.to_path_buf(),
                         #[cfg(unix)]
                         id,
@@ -793,6 +814,7 @@ impl InstanceLock {
         let id = file.metadata().ok().map(metadata_file_id);
         Ok(Self {
             _file: Some(file),
+            locked: true,
             path: path.to_path_buf(),
             #[cfg(unix)]
             id,
@@ -1545,5 +1567,57 @@ mod instance_lock_tests {
         drop(first);
         assert!(InstanceLock::acquire(&path, Duration::ZERO).is_err());
         drop(second);
+    }
+
+    #[test]
+    fn dropping_lock_unlocks_even_with_cloned_descriptor_open() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("daemon.lock");
+        let first = InstanceLock::acquire(&path, Duration::ZERO).unwrap();
+        let cloned = first
+            ._file
+            .as_ref()
+            .expect("lock file")
+            .try_clone()
+            .unwrap();
+        assert_eq!(
+            InstanceLock::holder(&path).and_then(|h| h.pid),
+            Some(std::process::id())
+        );
+        // Simulate a duplicated descriptor held across drop by a forked child
+        // between fork and exec.
+        drop(first);
+        assert_eq!(InstanceLock::holder(&path), None);
+        let second = InstanceLock::acquire(&path, Duration::ZERO)
+            .expect("second acquire should succeed immediately after drop");
+        assert!(InstanceLock::holder(&path).is_some());
+        drop(second);
+        drop(cloned);
+    }
+
+    #[test]
+    fn dropping_unlocked_fallback_does_not_unlock_shared_descriptor() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("daemon.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap();
+        file.try_lock().unwrap();
+        let cloned = file.try_clone().unwrap();
+        let unlocked = InstanceLock {
+            _file: Some(cloned),
+            locked: false,
+            path: path.clone(),
+            #[cfg(unix)]
+            id: None,
+        };
+        drop(unlocked);
+        assert!(InstanceLock::holder(&path).is_some());
+        let _ = file.unlock();
+        drop(file);
     }
 }

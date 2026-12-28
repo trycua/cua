@@ -40,6 +40,7 @@ mod conn_metrics;
 pub mod device_api;
 pub mod devices;
 pub mod directory;
+pub mod erasure;
 pub mod grants;
 pub mod handover;
 pub mod ident;

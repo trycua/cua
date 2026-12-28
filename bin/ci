@@ -346,7 +346,7 @@ def color(text: str, code: str) -> str:
 
 
 def pinned_rust_channel() -> Optional[str]:
-    """The toolchain CI pins (dtolnay/rust-toolchain@1.97.1 and rust-toolchain.toml)."""
+    """The toolchain CI pins (the `toolchain:` of dtolnay/rust-toolchain and rust-toolchain.toml)."""
     for p in (ROOT / "libs/cua/rust-toolchain.toml", ROOT / "libs/cua-driver/rust/rust-toolchain.toml"):
         if p.exists():
             m = re.search(r'^channel\s*=\s*"([^"]+)"', p.read_text(), re.M)
@@ -915,10 +915,18 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
         add(Check("read-overlap-tests", "action and read overlap example tests",
                   "python3 -m unittest discover -s libs/cua-driver/examples/action-read-overlap -p 'test_*.py' -q",
                   ci=(("ci-test-scripts.yml", "python3 -m unittest discover -s libs/cua-driver/examples/action-read-overlap"),)))
+    if changes.touches(r"^examples/python/(3_osworld_local\.py$|osworld-image/)"):
+        add(Check("osworld-example-tests", "OSWorld example MCP authentication tests",
+                  "python3 -m unittest discover -s examples/python/osworld-image -p 'test_*.py' -q",
+                  ci=(("ci-test-scripts.yml", "python3 -m unittest discover -s examples/python/osworld-image"),)))
     if changes.touches(r"^\.github/scripts/"):
         add(Check("gh-scripts-tests", ".github/scripts tests",
                   "cd .github/scripts && uv run --no-project -q --with pytest --with cryptography --with jsonschema --with pyyaml --with toml pytest tests/ -q",
                   tools=("uv",), tier="build", ci=(("ci-test-scripts.yml", "pytest tests/ -v"),)))
+    if changes.touches(r"^\.github/scripts/(fetch_static_spacesd|retry|tests/fetch_static_spacesd_test)\.sh$"):
+        add(Check("fetch-static-spacesd-tests", "static cua-spacesd signature checks",
+                  ".github/scripts/tests/fetch_static_spacesd_test.sh",
+                  ci=(("ci-test-scripts.yml", ".github/scripts/tests/fetch_static_spacesd_test.sh"),)))
     return checks
 
 

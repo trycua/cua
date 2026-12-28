@@ -3126,25 +3126,17 @@ mod tests {
         assert_eq!(attempts, [0]);
     }
 
-    #[test]
-    fn pending_termination_interrupts_receive_before_cleanup_barrier() {
-        use cua_driver_core::session::{self, SessionClientKind, SessionTransport};
-        let owner = "input-cancellation-owner";
-        let sid = "input-cancellation-runtime-id";
-        let guard = session::begin_session_dispatch(
-            sid,
-            None,
-            owner,
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
+    #[tokio::test]
+    async fn pending_termination_interrupts_receive_before_cleanup_barrier() {
+        use cua_driver_core::session;
+        let (_wire, id, guard) = crate::wayland::admitted_worker().await;
+        let sid = id.as_str();
         let (mut client, peer) = test_connection();
         client.owner = sid.into();
+        let end = id.clone();
         let terminator = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(50));
-            assert!(session::end_session_for_owner(sid, owner));
+            assert!(session::end_session(&end));
         });
         let start = Instant::now();
         assert!(client

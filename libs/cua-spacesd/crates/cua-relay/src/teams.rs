@@ -1769,6 +1769,7 @@ mod tests {
             email: Some(email.into()),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),
@@ -1778,6 +1779,7 @@ mod tests {
     fn record(id: &str, owner: &str) -> MachineRecord {
         MachineRecord {
             id: id.into(),
+            share_label: String::new(),
             name: id.into(),
             owner: Owner {
                 id: owner.into(),

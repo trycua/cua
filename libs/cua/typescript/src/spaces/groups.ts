@@ -275,13 +275,23 @@ export class GroupChatStore {
     return out
   }
 
-  /** Folds what members said since the last poll into the transcript, attributed. */
+  /**
+   * Folds what members said since the last poll into the transcript,
+   * attributed. A member that cannot be read does not hold back the others:
+   * their lines are added first, then this rejects with its error.
+   */
   async collectReplies(chatID: string): Promise<GroupMessage[]> {
     const chat = this.chat(chatID)
     if (!chat || !this.messenger) return []
     const added: GroupMessage[] = []
-    for (const botID of chat.memberIDs) {
-      const reply = (await this.messenger.latestReply(botID))?.trim()
+    const failures: unknown[] = []
+    for (const botID of [...chat.memberIDs]) {
+      let reply: string | undefined
+      try {
+        reply = (await this.messenger.latestReply(botID))?.trim()
+      } catch (error) {
+        failures.push(error)
+      }
       if (!reply) continue
       const seen = this.consumed.get(chatID) ?? new Map<string, string>()
       if (seen.get(botID) === reply) continue
@@ -292,6 +302,7 @@ export class GroupChatStore {
     }
     this.refreshWorking(chatID)
     if (added.length) this.changed()
+    if (failures.length) throw failures[0]
     return added
   }
 

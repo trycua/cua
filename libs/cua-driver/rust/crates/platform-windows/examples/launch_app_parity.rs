@@ -19,64 +19,29 @@
 //!
 //! Cleans up: terminates the launched pid before exit.
 
-#[cfg(target_os = "windows")]
-use std::io::{Read, Write};
-#[cfg(target_os = "windows")]
-use std::time::{Duration, Instant};
+#[cfg(windows)]
+pub mod support;
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 fn main() {
-    let mut pipe = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(r"\\.\pipe\cua-driver")
-        .expect("open pipe — start daemon first");
-
-    fn req(p: &mut std::fs::File, json: &str) -> String {
-        p.write_all(format!("{json}\n").as_bytes()).unwrap();
-        p.flush().ok();
-        let mut out = Vec::new();
-        let mut buf = [0u8; 65536];
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            if Instant::now() > deadline {
-                panic!("response timeout");
-            }
-            let n = p.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n]);
-            if out.contains(&b'\n') {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    }
+    use serde_json::json;
+    let mut client = support::Client::connect(4);
 
     // 1. Missing target error
-    let r0 = req(
-        &mut pipe,
-        r#"{"method":"call","name":"launch_app","args":{}}"#,
-    );
-    let v0: serde_json::Value = serde_json::from_str(r0.trim()).expect("parse");
+    let v0 = client.call("launch_app", json!({}));
     let err0 = v0
         .pointer("/result/content/0/text")
         .and_then(|t| t.as_str())
         .or_else(|| v0.pointer("/error").and_then(|e| e.as_str()))
         .unwrap_or("");
     assert!(
-        err0.contains("Provide either bundle_id or name to identify the app to launch"),
+        err0.contains("invalid_arguments"),
         "Missing-target error doesn't match Swift wording: {err0:?}"
     );
     println!("Missing-target err OK: {err0:?}");
 
     // 2. Launch Notepad
-    let resp = req(
-        &mut pipe,
-        r#"{"method":"call","name":"launch_app","args":{"name":"notepad.exe"}}"#,
-    );
-    let v: serde_json::Value = serde_json::from_str(resp.trim()).expect("parse");
+    let v = client.call("launch_app", json!({"name":"notepad.exe"}));
     let text = v
         .pointer("/result/content/0/text")
         .and_then(|t| t.as_str())
@@ -145,11 +110,7 @@ fn main() {
     // 3. AUMID path (Win11 only — skipped silently on Win10 since the
     //    AUMID won't be installed there).
     let aumid = "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App";
-    let resp_aumid = req(
-        &mut pipe,
-        &format!(r#"{{"method":"call","name":"launch_app","args":{{"bundle_id":"{aumid}"}}}}"#),
-    );
-    let v_aumid: serde_json::Value = serde_json::from_str(resp_aumid.trim()).expect("parse");
+    let v_aumid = client.call("launch_app", json!({"bundle_id":aumid}));
     let pid_aumid = v_aumid
         .pointer("/result/structuredContent/pid")
         .and_then(|n| n.as_u64());

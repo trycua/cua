@@ -168,3 +168,117 @@ async fn a_create_cut_off_after_the_clone_deletes_the_clone() {
         st.calls
     );
 }
+
+fn owned() -> cua_vmm::lume::OwnedVms {
+    cua_vmm::lume::OwnedVms::default()
+}
+
+/// Runs `fut` for a moment, drops it, and waits for the clean-up it left.
+async fn cut_off<T>(ms: u64, fut: impl Future<Output = T>) {
+    let cut = tokio::time::timeout(Duration::from_millis(ms), fut).await;
+    assert!(cut.is_err(), "it was cut off");
+    assert!(cua_vmm::cleanup::settle(Duration::from_secs(30)).await);
+}
+
+/// A clone that cannot be deleted after its create was cut off, while it was
+/// cloned or while it booted, stays recorded: it can be deleted later.
+#[tokio::test]
+async fn a_cancelled_clone_that_lume_does_not_delete_stays_recorded() {
+    temp_home();
+    for (name, clone) in [("stuck-clone", true), ("stuck-boot", false)] {
+        let (rt, state, _pref) = fake().await;
+        {
+            let mut st = state.lock().unwrap();
+            st.fail_delete = true;
+            st.hang_run = true;
+            st.slow = clone.then_some("/clone");
+        }
+        cut_off(if clone { 400 } else { 1500 }, rt.start(&spec(name))).await;
+        assert!(state.lock().unwrap().vms.contains_key(name), "{name}");
+        assert!(owned().owns(name), "{name} is still Cua's to delete");
+        {
+            let mut st = state.lock().unwrap();
+            assert!(st.calls.iter().any(|(m, _, _)| m == "DELETE"), "{name}");
+            st.fail_delete = false;
+        }
+        rt.delete(name).await.unwrap();
+        assert!(!state.lock().unwrap().vms.contains_key(name));
+        assert!(!owned().owns(name));
+    }
+}
+
+#[tokio::test]
+async fn a_create_cut_off_during_the_clone_leaves_nothing() {
+    temp_home();
+    let (rt, state, _pref) = fake().await;
+    state.lock().unwrap().slow = Some("/clone");
+    cut_off(400, rt.start(&spec("cut-clone"))).await;
+    assert!(!state.lock().unwrap().vms.contains_key("cut-clone"));
+    assert!(!owned().owns("cut-clone"));
+}
+
+/// The record went while the start was under way: the VM of that name may be
+/// anyone's by now, so the cut-off start does not delete it.
+#[tokio::test]
+async fn a_cut_off_create_deletes_no_vm_it_has_no_record_of() {
+    temp_home();
+    let (rt, state, _pref) = fake().await;
+    state.lock().unwrap().hang_run = true;
+    cut_off(1500, async {
+        let start = async { drop(rt.start(&spec("cut-foreign")).await) };
+        let lose_record = async {
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            assert!(owned().owns("cut-foreign"), "recorded before it boots");
+            owned().forget("cut-foreign");
+        };
+        tokio::join!(start, lose_record)
+    })
+    .await;
+    let st = state.lock().unwrap();
+    assert!(st.vms.contains_key("cut-foreign"));
+    assert!(st.calls.iter().all(|(m, _, _)| m != "DELETE"));
+}
+
+/// Preparing warm states replaces only this home's, and a clone it was
+/// cancelled in is recorded.
+#[tokio::test]
+async fn preparing_warm_states_keeps_foreign_vms_and_records_its_own() {
+    temp_home();
+    let (rt, state, _pref) = fake().await;
+    let mut image = spec("warm");
+    let reference = "ghcr.io/example/macos:warm-test";
+    image.image = ImageSource::Oci {
+        reference: reference.into(),
+    };
+    let base = base_vm_name(reference);
+    let [warm, _] = cua_vmm::lume::warm_vm_names(&base);
+    let building = format!("{warm}-new");
+    {
+        let mut st = state.lock().unwrap();
+        let vm = st.vms[&base_vm_name(REF)].clone();
+        for name in [&base, &building] {
+            let mut vm = vm.clone();
+            vm["name"] = json!(name);
+            st.vms.insert(name.clone(), vm);
+        }
+        st.slow = Some("/clone");
+    }
+    let r = rt.prepare_warm(&image, Duration::ZERO).await;
+    assert!(
+        matches!(&r, Err(VmmError::AlreadyExists(n)) if *n == building),
+        "{r:?}"
+    );
+    {
+        let mut st = state.lock().unwrap();
+        assert!(
+            st.calls.iter().all(|(m, _, _)| m == "GET"),
+            "{:?}",
+            st.calls
+        );
+        st.vms.remove(&building);
+    }
+
+    cut_off(400, rt.prepare_warm(&image, Duration::ZERO)).await;
+    assert!(state.lock().unwrap().vms.contains_key(&building));
+    assert!(owned().owns(&building));
+}

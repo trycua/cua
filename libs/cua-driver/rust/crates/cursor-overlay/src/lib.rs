@@ -89,35 +89,6 @@ impl Default for CursorConfig {
     }
 }
 
-impl CursorConfig {
-    /// Read this process's arguments and saved settings.
-    pub fn from_args() -> Self {
-        settings::load();
-        Self::parse(&std::env::args().skip(1).collect::<Vec<_>>())
-    }
-
-    pub fn parse(args: &[String]) -> Self {
-        let mut config = Self::default();
-        let mut args = args.iter();
-        while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--no-overlay" => config.enabled = false,
-                "--cursor-reduced-motion" => {
-                    config.reduced_motion = args.next().is_some_and(|value| value == "on");
-                }
-                "--idle-hide-ms" => {
-                    let value = args.next().and_then(|value| value.parse::<f64>().ok());
-                    if let Some(ms) = value.filter(|ms| ms.is_finite() && *ms >= 0.0) {
-                        config.idle_hide_ms = ms;
-                    }
-                }
-                _ => {}
-            }
-        }
-        config
-    }
-}
-
 /// What the tools know about one session's cursor without asking the overlay,
 /// which may be off.
 #[derive(Debug, Clone, PartialEq)]
@@ -229,20 +200,36 @@ impl CursorRegistry {
         duration_ms: u64,
         steps: usize,
     ) {
+        let path = cua_driver_core::drag_path::DragPath::new(from, to, steps);
+        self.drag_path(id, &path, duration_ms).await;
+    }
+
+    /// Follow a straight or multi-point drag path over `duration_ms`, with the
+    /// button held until it ends or its action is dropped.
+    pub async fn drag_path(
+        &self,
+        id: &str,
+        path: &cua_driver_core::drag_path::DragPath,
+        duration_ms: u64,
+    ) {
         if id.is_empty() {
             return;
         }
         let _held = PressedVisualGuard::new(|command| {
             OVERLAY.send(id, command);
         });
-        let steps = steps.max(1);
-        let pause = Duration::from_millis(duration_ms / steps as u64);
-        for step in 0..=steps {
-            let t = step as f64 / steps as f64;
-            let at = |from: f64, to: f64| from + (to - from) * t;
-            self.follow(id, at(from.0, to.0), at(from.1, to.1));
-            if step < steps && !pause.is_zero() {
+        let pause = path.pause(Duration::from_millis(duration_ms));
+        let start = path.start();
+        self.follow(id, start.0, start.1);
+        let points: Vec<_> = path.points().collect();
+        let last = points.len().saturating_sub(1);
+        for (idx, (x, y)) in points.into_iter().enumerate() {
+            if !pause.is_zero() {
                 tokio::time::sleep(pause).await;
+            }
+            self.follow(id, x, y);
+            if idx == last {
+                break;
             }
         }
     }
@@ -301,25 +288,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arguments_set_only_what_they_name() {
-        let parse = |line: &str| {
-            CursorConfig::parse(&line.split(' ').map(str::to_owned).collect::<Vec<_>>())
-        };
-        assert_eq!(parse("serve --port 1"), CursorConfig::default());
-        let config = parse("--no-overlay --cursor-reduced-motion on --idle-hide-ms 0");
-        assert!(!config.enabled && config.reduced_motion);
-        assert_eq!(config.idle_hide_ms, 0.0);
-        for ignored in [
-            "--idle-hide-ms soon",
-            "--idle-hide-ms -1",
-            "--idle-hide-ms NaN",
-        ] {
-            assert_eq!(parse(ignored), CursorConfig::default(), "{ignored}");
-        }
-        assert!(!parse("--cursor-reduced-motion auto").reduced_motion);
-    }
-
-    #[test]
     fn a_visual_press_releases_only_its_own_cursor() {
         let commands = std::cell::RefCell::new(Vec::new());
         let send = |key, command| commands.borrow_mut().push((key, command));
@@ -343,6 +311,15 @@ mod tests {
         assert_eq!(registry.position("drag"), Some((50.0, 20.0)));
         registry.drag("drag", (0.0, 0.0), (100.0, 40.0), 0, 0).await;
         assert_eq!(registry.position("drag"), Some((100.0, 40.0)));
+        let corner = cua_driver_core::drag_path::DragPath::through(
+            vec![(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)],
+            4,
+        );
+        let multi = registry.drag_path("multi", &corner, 400);
+        assert!(tokio::time::timeout(Duration::from_millis(250), multi)
+            .await
+            .is_err());
+        assert_eq!(registry.position("multi"), Some((100.0, 0.0)));
     }
 
     #[test]

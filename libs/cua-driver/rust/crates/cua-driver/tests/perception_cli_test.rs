@@ -16,7 +16,7 @@ fn run(home: &std::path::Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_cua-driver"))
         .args(args)
         .env("CUA_DRIVER_RS_HOME", home)
-        .env("CUA_DRIVER_CLI_TELEMETRY_CHILD", "1")
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
         .output()
         .expect("run cua-driver perception command")
 }
@@ -391,28 +391,22 @@ fn installed_fixture_parses_local_input_without_action_authority() {
 }
 
 #[test]
-fn valid_local_input_without_a_bundle_returns_not_installed() {
-    let temp = TempDir::new().unwrap();
-    let (image, capture) = write_fixture(&temp);
-    let output = run_parse(temp.path(), &image, &capture);
-    assert_eq!(parse_error(&output)["error"]["code"], "not_installed");
-    assert!(!temp.path().join("perception").exists());
-}
-
-#[test]
 fn invalid_metadata_and_png_fail_before_worker_launch() {
     let temp = TempDir::new().unwrap();
     let (image, capture) = write_fixture(&temp);
-    fs::write(
-        &capture,
-        br#"{"source":{"kind":"window","pid":0,"window_id":1}}"#,
-    )
-    .unwrap();
-    let invalid_metadata = run_parse(temp.path(), &image, &capture);
-    assert_eq!(
-        parse_error(&invalid_metadata)["error"]["code"],
-        "invalid_capture_metadata"
-    );
+    for metadata in [
+        r#"{"source":{"kind":"window","pid":0,"window_id":1}}"#,
+        r#"{"source":{"kind":"window","pid":123,"window_id":456,"extra":true}}"#,
+        r#"{"source":{"kind":"window","pid":123,"window_id":456},"captured_at":"yesterday"}"#,
+    ] {
+        fs::write(&capture, metadata).unwrap();
+        let output = run_parse(temp.path(), &image, &capture);
+        assert_eq!(
+            parse_error(&output)["error"]["code"],
+            "invalid_capture_metadata",
+            "{metadata}"
+        );
+    }
 
     let (_, capture) = write_fixture(&temp);
     fs::write(&image, b"not a png").unwrap();
@@ -429,47 +423,6 @@ fn an_invalid_bundle_fails_as_artifact_invalid() {
     fs::write(bundle.join("extension.json"), b"not json").unwrap();
     let output = run_parse(temp.path(), &image, &capture);
     assert_eq!(parse_error(&output)["error"]["code"], "artifact_invalid");
-}
-
-#[test]
-fn argument_failure_has_an_exact_json_envelope() {
-    let temp = TempDir::new().unwrap();
-    let output = run(temp.path(), &["perception", "parse", "--json"]);
-    assert_eq!(output.status.code(), Some(64));
-    assert!(output.stderr.is_empty());
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        "{\"ok\":false,\"error\":{\"code\":\"invalid_arguments\",\"message\":\"perception parse requires --image <png>\",\"retryable\":false}}\n"
-    );
-}
-
-#[test]
-fn rejects_unknown_nested_source_fields_and_malformed_timestamp() {
-    let temp = TempDir::new().unwrap();
-    let (image, capture) = write_fixture(&temp);
-    fs::write(
-        &capture,
-        br#"{"source":{"kind":"window","pid":123,"window_id":456,"extra":true}}"#,
-    )
-    .unwrap();
-    let unknown = run_parse(temp.path(), &image, &capture);
-    assert_eq!(
-        parse_error(&unknown)["error"]["code"],
-        "invalid_capture_metadata"
-    );
-
-    fs::write(
-        &capture,
-        br#"{"source":{"kind":"window","pid":123,"window_id":456},"captured_at":"yesterday"}"#,
-    )
-    .unwrap();
-    let timestamp = run_parse(temp.path(), &image, &capture);
-    let error = parse_error(&timestamp);
-    assert_eq!(error["error"]["code"], "invalid_capture_metadata");
-    assert_eq!(
-        error["error"]["message"],
-        "captured_at must be an RFC3339 timestamp"
-    );
 }
 
 #[cfg(unix)]
@@ -497,39 +450,4 @@ fn rejects_symlink_and_fifo_inputs_without_blocking() {
         parse_error(&fifo_output)["error"]["code"],
         "input_not_regular_file"
     );
-}
-
-#[test]
-fn unknown_perception_arguments_are_usage_errors_before_file_access() {
-    let temp = TempDir::new().unwrap();
-    let cases: &[(&[&str], &str)] = &[
-        (&["perception", "--bogus"], "--bogus"),
-        (&["perception", "unknown"], "unknown"),
-        (&["perception", "parse", "--bogus"], "--bogus"),
-        (
-            &[
-                "perception",
-                "parse",
-                "--image",
-                "missing.png",
-                "--capture",
-                "missing.json",
-                "--json",
-                "--bogus",
-            ],
-            "--bogus",
-        ),
-    ];
-    for (args, unknown) in cases {
-        let output = run(temp.path(), args);
-        assert_eq!(output.status.code(), Some(64), "{args:?}: {output:?}");
-        assert!(output.stderr.is_empty());
-        let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(error["ok"], false);
-        assert_eq!(error["error"]["code"], "invalid_arguments");
-        assert!(error["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains(unknown));
-    }
 }

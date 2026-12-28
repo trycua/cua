@@ -508,7 +508,7 @@ func httpReadOnlyEndpointsEmitZeroEvents() async throws {
   defer { try? FileManager.default.removeItem(at: home) }
   let recorder = TelemetryRequestRecorder()
   let client = makeTestClient(home: home, recorder: recorder)
-  let server = Server(port: 0, telemetryClient: client)
+  let server = Server(port: 0, apiToken: testAPIToken, telemetryClient: client)
 
   let paths = [
     "/lume/vms",
@@ -520,7 +520,7 @@ func httpReadOnlyEndpointsEmitZeroEvents() async throws {
     "/lume/logs",
   ]
   for path in paths {
-    _ = try await server.handleRequest(HTTPRequest(method: "GET", path: path, headers: [:], body: nil))
+    _ = try await server.handleRequest(HTTPRequest(method: "GET", path: path, headers: testAPIHeaders, body: nil))
   }
   #expect(await client.flush())
   #expect(await recorder.count() == 0)
@@ -535,7 +535,7 @@ func httpMutatingEndpointsDoNotDoubleCount() async throws {
 
   let recorder = TelemetryRequestRecorder()
   let client = makeTestClient(home: home, recorder: recorder)
-  let server = Server(port: 0, telemetryClient: client)
+  let server = Server(port: 0, apiToken: testAPIToken, telemetryClient: client)
   let missingVM = "nonexistent-\(UUID().uuidString)"
 
   let createBody = try JSONSerialization.data(withJSONObject: [
@@ -575,7 +575,7 @@ func httpMutatingEndpointsDoNotDoubleCount() async throws {
 
   for (method, path, body, _) in cases {
     let response = try await server.handleRequest(
-      HTTPRequest(method: method, path: path, headers: [:], body: body))
+      HTTPRequest(method: method, path: path, headers: testAPIHeaders, body: body))
     #expect(response.statusCode == .badRequest)
   }
   #expect(await client.flush())
@@ -615,7 +615,7 @@ func asyncHttpOperationsDoNotDoubleCount() async throws {
 
   let recorder = TelemetryRequestRecorder()
   let client = makeTestClient(home: home, recorder: recorder)
-  let server = Server(port: 0, telemetryClient: client)
+  let server = Server(port: 0, apiToken: testAPIToken, telemetryClient: client)
 
   // Joining an already-active pull returns 202 without starting a new operation.
   let activeVM = "active-pull-\(UUID().uuidString)"
@@ -625,7 +625,7 @@ func asyncHttpOperationsDoNotDoubleCount() async throws {
     "name": activeVM,
   ])
   let joinResponse = try await server.handleRequest(
-    HTTPRequest(method: "POST", path: "/lume/pull/start", headers: [:], body: joinBody))
+    HTTPRequest(method: "POST", path: "/lume/pull/start", headers: testAPIHeaders, body: joinBody))
   await PullProgressTracker.shared.finish(name: activeVM, token: token, outcome: .cancelled)
   #expect(joinResponse.statusCode == .accepted)
   #expect(await client.flush())
@@ -639,7 +639,7 @@ func asyncHttpOperationsDoNotDoubleCount() async throws {
     "storage": storage.path,
   ] as [String: Any])
   let pushResponse = try await server.handleRequest(
-    HTTPRequest(method: "POST", path: "/lume/vms/push", headers: [:], body: pushBody))
+    HTTPRequest(method: "POST", path: "/lume/vms/push", headers: testAPIHeaders, body: pushBody))
   #expect(pushResponse.statusCode == .accepted)
 
   let deadline = ContinuousClock().now.advanced(by: .seconds(5))

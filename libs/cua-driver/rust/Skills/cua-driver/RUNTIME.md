@@ -23,11 +23,11 @@ Use the advertised `tools/list` contract over MCP. Tool names are `snake_case`; 
 
 Use the CLI by default when a shell is available, or the existing MCP connection when the caller provides one. A multi-call CLI workflow must pass the same nonempty, non-`default` label on every call that accepts it. Tools without a public session parameter, particularly recording controls, need one persistent MCP connection for a coherent lifecycle.
 
-Bare MCP owns a runtime on Windows/Linux and upgrades through the signed `CuaDriver.app` service identity on macOS. Across all three OSes, bare `cua-driver mcp` serves the [packed tools](SKILL.md#packed-mcp-tools) (`apps`, `computer` and, when allowed, `browser`). `--legacy-mcp` serves the full tool list, including the individual recording controls. `cua-driver mcp --socket <endpoint>` explicitly selects a service (legacy tool list). One-shot CLI calls are service-backed. Starting a process that serves MCP is not the same as connecting a client: use the harness's MCP integration, not independent shell writes to a dead stdin.
+Bare MCP owns a runtime on Windows/Linux and upgrades through the signed `CuaDriver.app` service identity on macOS. Across all three OSes, bare `cua-driver mcp` and `cua-driver mcp --socket <endpoint>` serve the [packed tools](SKILL.md#packed-mcp-tools) (`apps`, `computer` and, when allowed, `browser`) by default. `--legacy-mcp`, `--text-only`, and embedded hosts serve the full tool list, including the individual recording controls. `cua-driver mcp --socket <endpoint>` explicitly selects a service; pass `--legacy-mcp` alongside `--socket` for the full tool list. One-shot CLI calls are service-backed. Starting a process that serves MCP is not the same as connecting a client: use the harness's MCP integration, not independent shell writes to a dead stdin.
 
-For missing software, use the installation instructions in [README.md](README.md) with user approval. `check-update` is read-only; `update --apply` installs software. After an approved update, check both the executable and daemon. Do not interpret a nonzero updater exit as proof that nothing changed. On macOS, [MACOS.md](MACOS.md#install-and-approve-permissions) covers approving Cua Driver's own Accessibility and Screen Recording prompts, including when an owner may authorize you to do it.
+For missing software, use the installation instructions in [README.md](README.md) with user approval. To update, run the installer again. After an approved update, check both the executable and daemon. Do not interpret a nonzero installer exit as proof that nothing changed. On macOS, [MACOS.md](MACOS.md#install-and-approve-permissions) covers approving Cua Driver's own Accessibility and Screen Recording prompts, including when an owner may authorize you to do it.
 
-`skills update` replaces the installed pack. Back up personal edits before refreshing. `skills install --from main` is for source validation, not proof of compatibility with a release binary. Other platform guides are installed only with `--all-platforms`.
+`cua connect setup --cua-driver --skills-only` replaces the installed pack. Back up personal edits before refreshing.
 
 ## Session lifecycle
 
@@ -107,5 +107,3 @@ Finish the owned recording, inspect its result, then end the run. Ending it also
 Do not stop a shared daemon or close the user's app merely because the task ended. Close an application only when requested, using its normal UI and handling unsaved-work prompts without discarding data.
 
 Preserve raw screenshots and action results in a run-specific directory. Report the observed postcondition, relevant version/platform, and any remaining limitation. Review captures for private content before attaching them to a public issue or PR.
-
-For a local MCP HTTP endpoint, the trusted host owns `CUA_DRIVER_RS_MCP_HTTP_PORT` and a host-generated token of at least 32 characters in `CUA_DRIVER_RS_MCP_HTTP_TOKEN`. The client authenticates with the bearer header. Never print credentials or treat a public session label as authentication.

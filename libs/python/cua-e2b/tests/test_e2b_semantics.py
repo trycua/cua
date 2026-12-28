@@ -902,8 +902,7 @@ async def test_mcp_starts_the_gateway_as_e2b_does_and_iam_is_refused(backend):
     sb = await _sandbox(backend, mcp={"github": {"x": 1}})
     m = backend.machines[sb.sandbox_id]
     started = [c for c in m.spawned if "mcp-gateway" in c["argv"][-1]][0]
-    assert started["user"] == "root" and started["env"]["GATEWAY_ACCESS_TOKEN"] == sb._mcp_token
-    assert started["argv"][-1].startswith("mcp-gateway --config ")
+    assert started["user"] == "root" and started["stdin"] is True
     assert sb.get_mcp_url().startswith("http://") and sb.get_mcp_url().endswith("/mcp")
     backend.permissive = False
     with pytest.raises(e2b.SandboxException, match="Failed to start MCP gateway"):

@@ -166,6 +166,27 @@ pub struct ProvidedSpace {
     /// loopback), not on the host's direct address.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub routed: bool,
+    /// The creator's role on this host then: `owner` or `shared` (empty: a
+    /// record from before it was kept).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub created_by_role: String,
+    /// The key of the create that made it: the same account asking again
+    /// with it gets this Space, not a second one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub create_key: String,
+    /// The network tree it is in (empty: its own).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree: String,
+    /// Which sandbox of its name it is, with `sandbox_created_at`: the
+    /// ownership id of the create that made the sandbox (`None`: it has none,
+    /// as a fork).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_create_id: Option<String>,
+    /// When its sandbox was created, as the sandbox's own state says (empty:
+    /// a record from before it was kept). A sandbox of the same name with
+    /// another identity is not this Space.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sandbox_created_at: String,
 }
 
 impl std::fmt::Debug for ProvidedSpace {
@@ -188,6 +209,11 @@ impl std::fmt::Debug for ProvidedSpace {
             .field("memory_mb", &self.memory_mb)
             .field("disk_gb", &self.disk_gb)
             .field("routed", &self.routed)
+            .field("created_by_role", &self.created_by_role)
+            .field("create_key", &self.create_key)
+            .field("tree", &self.tree)
+            .field("sandbox_create_id", &self.sandbox_create_id)
+            .field("sandbox_created_at", &self.sandbox_created_at)
             .finish()
     }
 }
@@ -432,9 +458,19 @@ fn read_chain(path: &Path) -> std::result::Result<(Vec<AuditLine>, Option<String
 /// Appends one event to the host's Spaces audit (hash-chained after the
 /// last verified line; a log that no longer verifies is refused rather
 /// than extended, so tampering stays visible).
+///
+/// One writer at a time, in every process (the daemon and the CLI both
+/// write): two that chained after the same line broke the chain, and with it
+/// every later entry.
 pub fn audit(host_dir: &Path, action: &str, who: &str, space: &str, detail: &str) -> Result<()> {
     std::fs::create_dir_all(host_dir)?;
     let path = audit_path(host_dir);
+    let lock = cua_home::open_private(
+        &host_dir.join("spaces-audit.lock"),
+        std::fs::File::options().create(true).append(true),
+    )?;
+    // Released when `lock` is closed, also if this process dies.
+    lock.lock()?;
     let (lines, error) = read_chain(&path)?;
     if let Some(e) = error {
         return Err(Error::Internal(format!(
@@ -457,7 +493,8 @@ pub fn audit(host_dir: &Path, action: &str, who: &str, space: &str, detail: &str
     };
     let hash = audit_hash(&body);
     let line = serde_json::to_string(&AuditLine { body, hash })
-        .map_err(|e| Error::Internal(e.to_string()))?;
+        .map_err(|e| Error::Internal(e.to_string()))?
+        + "\n";
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -466,7 +503,12 @@ pub fn audit(host_dir: &Path, action: &str, who: &str, space: &str, detail: &str
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut f = opts.open(&path)?;
-    writeln!(f, "{line}")?;
+    let before = f.metadata()?.len();
+    if let Err(e) = f.write_all(line.as_bytes()) {
+        // Half a line (a full disk) would break the chain for good.
+        let _ = f.set_len(before);
+        return Err(e.into());
+    }
     f.sync_all()?;
     Ok(())
 }
@@ -774,6 +816,26 @@ mod tests {
                 .contains("altered")
         );
         assert!(audit(dir.path(), "create", "x", "y", "").is_err());
+    }
+
+    /// Creates and deletes running at once each get their line, and the chain
+    /// still verifies.
+    #[test]
+    fn concurrent_audits_keep_one_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let dir = dir.path();
+                s.spawn(move || {
+                    for i in 0..10 {
+                        audit(dir, "create", "ada", &format!("space-{t}-{i}"), "").unwrap();
+                    }
+                });
+            }
+        });
+        let r = read_audit(dir.path(), 1000);
+        assert_eq!(r.error, None);
+        assert_eq!(r.recent.len(), 80);
     }
 
     #[test]

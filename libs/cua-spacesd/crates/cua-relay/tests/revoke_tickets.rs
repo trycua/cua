@@ -282,6 +282,111 @@ async fn revoking_a_direct_share_cuts_only_that_guest_and_its_tickets() {
     env.stop.cancel();
 }
 
+/// An agent's ticket names `<account>/<agent>`: it goes with its account.
+#[tokio::test]
+async fn revoking_an_account_cuts_its_agents_and_their_tickets() {
+    let env = Env::start().await;
+    let id = env.machine("ada").await;
+    let url = format!("/v1/machines/{id}");
+    let share = |body: Value| env.send(reqwest::Method::PATCH, &url, "ada", body);
+    share(json!({"allow": ["bob@example.com", "carol@example.com"]})).await;
+    for user in ["ada", "bob", "carol"] {
+        assert_eq!(env.call(&id, user).await, StatusCode::OK, "{user}");
+    }
+    let mut ada_ws = env.media(&id, &ticket("ada/a1", None)).await.unwrap();
+    let mut carol_ws = env.media(&id, &ticket("carol/a1", None)).await.unwrap();
+    let mut bob_ws = env.media(&id, &ticket("bob/a1", None)).await.unwrap();
+    assert!(alive(&mut bob_ws).await);
+    let old = Some(now_secs() - 1);
+    let held = ["bob/a1", "viewer:bob/a1", "bob/never-used"]
+        .into_iter()
+        .flat_map(|p| [ticket(p, None), ticket(p, old)])
+        .collect::<Vec<_>>();
+
+    share(json!({"allow": ["carol@example.com"]})).await;
+    assert!(
+        closed(&mut bob_ws, Duration::from_secs(3)).await,
+        "bob's agent cut"
+    );
+    for t in &held {
+        assert_eq!(env.media(&id, t).await.err(), Some(403), "{t}");
+    }
+    assert!(alive(&mut ada_ws).await, "the owner's agent stays");
+    assert!(alive(&mut carol_ws).await, "another guest's agent stays");
+    assert!(env.media(&id, &ticket("carol/a1", old)).await.is_ok());
+
+    // Shared again, to watch: only what was minted since works.
+    share(json!({"viewers": ["bob@example.com"]})).await;
+    assert_eq!(env.call(&id, "bob").await, StatusCode::OK);
+    for t in &held {
+        assert_eq!(env.media(&id, t).await.err(), Some(403), "{t}");
+    }
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let fresh = ticket("bob/a1", Some(now_secs()));
+    assert!(env.media(&id, &fresh).await.is_ok());
+    env.stop.cancel();
+}
+
+/// A signed file link is held to its account's access like a ticket. The
+/// fake machine answers any link, so a refusal is the relay's.
+#[tokio::test]
+async fn a_signed_file_link_is_refused_once_its_account_lost_access() {
+    let env = Env::start().await;
+    let id = env.machine("ada").await;
+    let url = format!("/v1/machines/{id}");
+    let share = |body: Value| env.send(reqwest::Method::PATCH, &url, "ada", body);
+    let open = |by: &'static str, bearer: Option<&'static str>| {
+        let (env, id) = (&env, &id);
+        async move {
+            let mut r = env.http.get(format!(
+                "{}/m/{id}/files?path=%2Fa&method=GET&exp=1&k=1{by}&sig=x",
+                env.base
+            ));
+            if let Some(user) = bearer {
+                r = r.bearer_auth(env.token(user));
+            }
+            r.send().await.unwrap().status()
+        }
+    };
+    let (ada, bob, carol) = ("&by=ada&iat=1", "&by=bob&iat=1", "&by=carol&iat=1");
+    // The machine's own token's links name no account. The owner's work
+    // before the relay saw them here; anyone else's do not.
+    assert_eq!(open("", None).await, StatusCode::OK);
+    assert_eq!(open(ada, None).await, StatusCode::OK);
+    share(json!({"allow": ["bob@example.com", "carol@example.com"]})).await;
+    assert_eq!(open(bob, None).await, StatusCode::FORBIDDEN);
+    for user in ["bob", "carol"] {
+        assert_eq!(env.call(&id, user).await, StatusCode::OK);
+    }
+    assert_eq!(open(bob, None).await, StatusCode::OK);
+    assert_eq!(open(carol, None).await, StatusCode::OK);
+    // No link is signed for an agent, so none passes as its account's.
+    let agent = "&by=bob%2Fa1&iat=99999999999";
+    assert_eq!(open(agent, None).await, StatusCode::FORBIDDEN);
+
+    share(json!({"allow": ["carol@example.com"]})).await;
+    assert_eq!(open(bob, None).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        open(bob, Some("ada")).await,
+        StatusCode::FORBIDDEN,
+        "someone else's sign-in does not carry it"
+    );
+    for by in ["", ada, carol] {
+        assert_eq!(open(by, None).await, StatusCode::OK, "{by}");
+    }
+    // Two answers to whose link it is are none.
+    assert_eq!(
+        open("&by=ada&by=bob&iat=1", None).await,
+        StatusCode::BAD_REQUEST
+    );
+    // Shared again: only a link signed since works.
+    share(json!({"allow": ["bob@example.com", "carol@example.com"]})).await;
+    assert_eq!(env.call(&id, "bob").await, StatusCode::OK);
+    assert_eq!(open(bob, None).await, StatusCode::FORBIDDEN);
+    assert_eq!(open("&by=bob&iat=99999999999", None).await, StatusCode::OK);
+    env.stop.cancel();
+}
+
 #[tokio::test]
 async fn an_editor_turned_viewer_loses_its_editor_sessions_only() {
     let env = Env::start().await;

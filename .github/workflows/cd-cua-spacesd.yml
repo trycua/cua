@@ -36,7 +36,12 @@ name: "CD: cua-spacesd"
 #
 # A manual dispatch is a dry run by default (artifacts only). With
 # dry_run=false it rebuilds an existing `cua-spacesd-v<version>` tag and
-# uploads to its release (recovery for a failed tag run).
+# uploads to its release (recovery for a failed tag run). It must then run AT
+# that tag, because the ref is part of the Sigstore identity consumers pin
+# (.github/scripts/fetch_static_spacesd.sh):
+#
+#   gh workflow run cd-cua-spacesd.yml --ref cua-spacesd-v<version> \
+#     -f version=<version> -f dry_run=false
 
 on:
   push:
@@ -48,7 +53,7 @@ on:
         description: "Version to build (without the cua-spacesd-v prefix)"
         required: true
       dry_run:
-        description: "Build only; set false to rebuild the existing tag and upload to its release"
+        description: "Build only; set false, running at the version's tag, to rebuild it and upload to its release"
         type: boolean
         default: true
 
@@ -90,22 +95,33 @@ jobs:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/cua-spacesd-v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/cua-spacesd-v}"
-            REF="$GITHUB_REF"
-            PUBLISH=true
-          else
-            VERSION="${INPUT_VERSION#v}"
-            if [[ "$INPUT_DRY_RUN" == "false" ]]; then
+          if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" || -n "${INPUT_VERSION:-}" ]]; then
+            VERSION="${INPUT_VERSION:-}"
+            VERSION="${VERSION#v}"
+            [ -n "$VERSION" ] || { echo "::error::workflow_dispatch requires a version input"; exit 1; }
+            if [[ "${INPUT_DRY_RUN:-}" == "false" ]]; then
               REF="refs/tags/cua-spacesd-v$VERSION"
               PUBLISH=true
             else
               REF="$GITHUB_SHA"
               PUBLISH=false
             fi
+          elif [[ "$GITHUB_REF" == refs/tags/cua-spacesd-v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/cua-spacesd-v}"
+            REF="$GITHUB_REF"
+            PUBLISH=true
+          else
+            echo "::error::unexpected ref $GITHUB_REF for event ${GITHUB_EVENT_NAME:-unknown}"
+            exit 1
           fi
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "invalid version $VERSION" >&2; exit 1
+          fi
+          # Assets signed from a branch, or from another version's tag, would
+          # carry a Sigstore identity that no consumer accepts.
+          if [[ "$PUBLISH" == true && "$GITHUB_REF" != "refs/tags/cua-spacesd-v$VERSION" ]]; then
+            echo "::error::publishing cua-spacesd $VERSION must run at its tag, not $GITHUB_REF: gh workflow run cd-cua-spacesd.yml --ref cua-spacesd-v$VERSION -f version=$VERSION -f dry_run=false"
+            exit 1
           fi
           PRERELEASE=false
           # Off trycua/cua every release is a prerelease (never "latest").
@@ -169,8 +185,9 @@ jobs:
         run: bash libs/cua-spacesd/packaging/release/debian-build-deps.sh
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: ${{ matrix.target }}
       - name: Build
         working-directory: libs/cua-spacesd
@@ -226,8 +243,9 @@ jobs:
           ref: ${{ needs.version.outputs.ref }}
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: aarch64-apple-darwin, x86_64-apple-darwin
       - name: Build arm64 and x86_64
         working-directory: libs/cua-spacesd
@@ -385,8 +403,9 @@ jobs:
           ref: ${{ needs.version.outputs.ref }}
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           targets: x86_64-pc-windows-msvc
       - uses: ./.github/actions/rust-cache
         with:
@@ -571,7 +590,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           sparse-checkout: |
             .github/scripts

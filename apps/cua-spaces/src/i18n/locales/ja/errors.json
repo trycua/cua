@@ -5,5 +5,8 @@
   "errors.spaces.create_failed": "Space を作成できませんでした",
   "errors.spaces.refresh_failed": "Spaces を更新できませんでした。以前に読み込んだ行は古い可能性があります。",
   "errors.spaces.load_failed": "Spaces を読み込めませんでした。もう一度更新してください。",
-  "errors.settings.sign_in_start_failed": "サインインを開始できませんでした"
+  "errors.settings.sign_in_start_failed": "サインインを開始できませんでした",
+  "errors.settings.sign_out_failed": "サインアウトできませんでした。もう一度お試しください。",
+  "errors.settings.sign_out_failed_reason": "サインアウトできませんでした: {reason}",
+  "errors.settings.sign_in_failed_reason": "サインインできませんでした: {reason}"
 }

@@ -22,6 +22,9 @@ struct Cp: AsyncParsableCommand {
 
             Directories are copied recursively automatically when the source is a
             host directory; pass --recursive for a recursive guest → host copy.
+
+            With --password-stdin the guest password is one line on standard input:
+              lume cp ./build.zip my-vm:/tmp/build.zip --password-stdin < password.txt
             """
     )
 
@@ -34,8 +37,7 @@ struct Cp: AsyncParsableCommand {
     @Option(name: [.short, .long], help: "SSH username (default: lume)")
     var user: String = "lume"
 
-    @Option(name: [.short, .long], help: "SSH password (default: lume)")
-    var password: String = "lume"
+    @OptionGroup var passwordOptions: GuestPasswordOptions
 
     @Option(name: .customLong("storage"), help: "Storage location name or path")
     var storage: String?
@@ -113,6 +115,7 @@ struct Cp: AsyncParsableCommand {
             throw SSHError.sshNotAvailable(vm)
         }
 
+        let password = try passwordOptions.resolve()
         let client = SystemSSHClient(
             host: ipAddress,
             port: 22,

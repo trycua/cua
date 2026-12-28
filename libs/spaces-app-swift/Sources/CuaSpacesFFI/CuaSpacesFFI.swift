@@ -6085,8 +6085,8 @@ public struct AppApproveSheetState: Equatable, Hashable {
      */
     public var error: String?
     /**
-     * The last code the relay saw expired: offers approving the waiting
-     * device of this name by id instead (see [`code_expired_fallback`]).
+     * The last code the relay saw expired: offers approving this
+     * waiting device by id instead (see [`code_expired_fallback`]).
      * Typing a new code clears it.
      */
     public var codeExpired: Bool
@@ -6113,8 +6113,8 @@ public struct AppApproveSheetState: Equatable, Hashable {
          * The last failure.
          */error: String?,
         /**
-         * The last code the relay saw expired: offers approving the waiting
-         * device of this name by id instead (see [`code_expired_fallback`]).
+         * The last code the relay saw expired: offers approving this
+         * waiting device by id instead (see [`code_expired_fallback`]).
          * Typing a new code clears it.
          */codeExpired: Bool) {
         self.deviceId = deviceId

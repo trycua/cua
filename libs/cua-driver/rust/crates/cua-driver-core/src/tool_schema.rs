@@ -137,7 +137,7 @@ pub fn desktop_metadata_schema() -> Value {
 
 /// Shared `get_desktop_state.max_image_dimension`: a long-edge cap whose
 /// downsizing is mapped back for later desktop-scope actions
-/// (`crate::desktop_capture_scale`) and by the capture's `capture_id`.
+/// (`crate::coordinate_space`) and by the capture's `capture_id`.
 pub fn desktop_max_image_dimension_schema() -> Value {
     json!({
         "type": "integer",
@@ -180,7 +180,7 @@ pub fn capture_timeout_ms_schema() -> Value {
             "Unified screenshot capture deadline in ms covering every capture backend \
              (default {CAPTURE_TIMEOUT_MS_DEFAULT}, allowed {CAPTURE_TIMEOUT_MS_MIN}-{CAPTURE_TIMEOUT_MS_MAX}). \
              On expiry the accessibility tree is returned without an image \
-             (screenshot_error.code \"px_capture_unavailable\", capture_timed_out: true)."
+             (screenshot_error.code \"capture_unavailable\", capture_timed_out: true)."
         )
     })
 }

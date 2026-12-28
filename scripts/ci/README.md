@@ -88,31 +88,6 @@ For the test layout and the distinction between unit tests, shared harnesses,
 and native harnesses, see
 `libs/cua-driver/docs/test-harnesses-guide.md`.
 
-## Native pacman update test
-
-The `Arch native pacman updates` job in `ci-rust-linux.yml` checks package
-ownership with real pacman in a disposable Arch container. It packages the
-candidate under `/usr/lib/cua-driver-pacman-test`, verifies CLI and MCP update
-guidance through the installed binary and a symlink, and checks that an
-unmanaged copy retains vendor updates and channel selection. A fake `pacman`
-on `PATH` must not change either result. The job removes only its fixture
-package and retains source, binary, toolchain, and test evidence.
-
-To reproduce it, build `cua-driver` and `release_channel_cli_test` with
-`--locked --features portal-input,portal-capture` in a disposable Arch
-guest/container. Run as root with Xvfb and a session bus:
-
-```bash
-CUA_E2E_SOURCE_SHA=FULL_COMMIT_SHA CUA_E2E_UNRESTRICTED_GUI=1 \
-  xvfb-run -a dbus-run-session -- env CUA_PACMAN_TEST_DISPOSABLE=1 \
-  bash scripts/ci/linux/test-pacman-updates.sh \
-    CANDIDATE_BINARY INTEGRATION_TEST_BINARY NEW_EVIDENCE_DIRECTORY
-```
-
-The runner rejects existing fixture packages and payload paths. Do not run it
-on a user's host. This is package-update validation, not a Hyprland or Omarchy
-desktop certification, and it does not replace the desktop matrix.
-
 ## Desktop runners
 
 ### Canonical and supporting runners
@@ -256,8 +231,8 @@ cannot establish AX/UIA, capture, permission, video, fixture, or browser behavio
 The canonical runner's strict environment preflight still proves those before
 any behavioral rows.
 If `CUA_E2E_SOURCE_SHA` is set, the lightweight check fails when it differs
-from the checked-out SHA. For a hosted Linux X11 lane, enter its `xvfb-run` and
-`dbus-run-session` environment before running this check.
+from the checked-out SHA. For a hosted Linux X11 lane, run this check through
+`scripts/ci/linux/x11-session.sh`, which starts the same desktop.
 
 For desktop behavior, use a diagnostic lane only to narrow a failure. The
 complete Linux, Windows, and macOS runs at the stable exact candidate SHA

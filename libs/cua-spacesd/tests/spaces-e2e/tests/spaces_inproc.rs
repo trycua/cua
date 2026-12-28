@@ -419,7 +419,7 @@ async fn hotspot_egress_goes_through_this_host() {
             socks_port: u32::from(socks),
             set_system_proxy: false,
             bypass: vec![],
-            dialer,
+            dialer: Some(dialer),
         })
         .await
         .unwrap();

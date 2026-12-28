@@ -16,10 +16,13 @@ from types import SimpleNamespace
 import pytest
 from cua_sandbox import Image, Sandbox, sandbox_state
 from cua_sandbox._sdk import Unsupported
+from cua_sandbox.builder import overlay
 from cua_sandbox.options import check_network
 from cua_sandbox.runtime import native as native_module
 from cua_sandbox.runtime import qemu as qemu_module
 from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime, _netdev
+
+from ._disks import fake_qemu_img_create
 
 sandbox_module = importlib.import_module("cua_sandbox.sandbox")
 
@@ -109,8 +112,12 @@ def _legacy_cmd(monkeypatch, tmp_path, **opts) -> list[str]:
 
     def _run(cmd, **_):
         seen.append(cmd)
+        if "create" in cmd:
+            fake_qemu_img_create(cmd)
         return SimpleNamespace(returncode=0, stderr="")
 
+    monkeypatch.setattr("platform.system", lambda: "Linux")
+    monkeypatch.setattr(overlay, "_qemu_img", lambda: "qemu-img")
     monkeypatch.setattr(qemu_module.subprocess, "run", _run)
     rt = QEMUBaremetalRuntime()
     rt._qemu_bin = lambda: "qemu-system-x86_64"  # type: ignore[method-assign]

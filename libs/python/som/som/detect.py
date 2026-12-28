@@ -2,9 +2,7 @@ import argparse
 import base64
 import io
 import logging
-import signal
 import time
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union, cast
 
@@ -32,26 +30,6 @@ from .ocr import OCRProcessor
 from .visualization import BoxAnnotator
 
 logger = logging.getLogger(__name__)
-
-
-class TimeoutException(Exception):
-    pass
-
-
-@contextmanager
-def timeout(seconds: int):
-    def timeout_handler(signum, frame):
-        raise TimeoutException("OCR process timed out")
-
-    # Register the signal handler
-    original_handler = signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(seconds)
-
-    try:
-        yield
-    finally:
-        signal.alarm(0)
-        signal.signal(signal.SIGALRM, original_handler)
 
 
 def process_text_box(box, image):
@@ -96,50 +74,39 @@ def check_ocr_box(image_path: Union[str, Path]) -> Tuple[List[str], List[List[fl
     if isinstance(image_path, str):
         image_path = Path(image_path)
 
+    # OpenCV decodes images of up to 2**30 pixels; Pillow refuses such a small file
+    # that takes gigabytes of memory when it only reads the header.
+    try:
+        with Image.open(image_path):
+            pass
+    except Image.DecompressionBombError as e:
+        logger.error(f"Refusing to decode {image_path}: {e}")
+        return [], []
+    except OSError:
+        pass  # Missing, or a format that only OpenCV reads
+
     # Read image into memory
     image_cv = cv2.imread(str(image_path))
     if image_cv is None:
         logger.error(f"Failed to read image: {image_path}")
         return [], []
 
-    # Get image dimensions
     img_height, img_width = image_cv.shape[:2]
     confidence_threshold = 0.5
 
-    # Use EasyOCR
-    import ssl
-
-    import easyocr
-
-    # Create unverified SSL context for development
-    ssl._create_default_https_context = ssl._create_unverified_context
-    try:
-        reader = easyocr.Reader(["en"])
-        with timeout(5):  # 5 second timeout for EasyOCR
-            results = reader.readtext(image_cv, paragraph=False, text_threshold=0.5)
-    except TimeoutException:
-        logger.warning("EasyOCR timed out, returning no results")
-        return [], []
-    except Exception as e:
-        logger.warning(f"EasyOCR failed: {str(e)}")
-        return [], []
-    finally:
-        # Restore default SSL context
-        ssl._create_default_https_context = ssl.create_default_context
+    # EasyOCR expects the BGR channel order that OpenCV reads.
+    detections = OCRProcessor().detect_text(
+        image=Image.fromarray(image_cv), confidence_threshold=confidence_threshold
+    )
 
     texts = []
     boxes = []
-
-    for box, text, conf in results:
-        # Convert box format to [x1, y1, x2, y2]
-        x1 = min(point[0] for point in box)
-        y1 = min(point[1] for point in box)
-        x2 = max(point[0] for point in box)
-        y2 = max(point[1] for point in box)
-
-        if float(conf) > 0.5:  # Only keep higher confidence detections
-            texts.append(text)
-            boxes.append([x1, y1, x2, y2])
+    for det in detections:
+        if float(det["confidence"]) > confidence_threshold:
+            x1, y1, x2, y2 = det["bbox"]
+            texts.append(det["content"])
+            # The processor gives coordinates relative to the image size.
+            boxes.append([x1 * img_width, y1 * img_height, x2 * img_width, y2 * img_height])
 
     return texts, boxes
 

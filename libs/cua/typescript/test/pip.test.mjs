@@ -224,3 +224,34 @@ test("no PiP at all is an error, not a silent no-op", async () => {
   const pip = new PictureInPicture({ window: { document: { ...fakeDocument(), pictureInPictureEnabled: false } } })
   await assert.rejects(pip.open(desktopSource, fakeCanvas()), /no picture-in-picture/)
 })
+
+test("a PiP closed before its video starts is not left as current", async () => {
+  const { host, windows } = documentPipWindow()
+  const pip = new PictureInPicture({ window: host })
+  const seen = []
+  pip.subscribe((s) => seen.push(s && pipKey(s)))
+  await pip.open(win1, fakeCanvas())
+  const opening = pip.open(desktopSource, fakeCanvas())
+  const { document } = windows[1]
+  const createElement = document.createElement
+  document.createElement = (tag) =>
+    Object.assign(createElement(tag), { play: async () => windows[1].close() })
+  await (await opening).closed
+  assert.equal(pip.current, null)
+  assert.deepEqual(seen, ["window:0x1a00003", null])
+  assert.notEqual(await pip.toggle(desktopSource, fakeCanvas()), null)
+})
+
+test("a canvas that cannot be captured leaves no empty PiP window", async () => {
+  const { host, windows } = documentPipWindow()
+  const pip = new PictureInPicture({ window: host })
+  const tainted = {
+    ...fakeCanvas(),
+    captureStream() {
+      throw new Error("tainted canvas")
+    },
+  }
+  await assert.rejects(pip.open(desktopSource, tainted), /tainted canvas/)
+  assert.equal(windows[0].closed, true)
+  assert.equal(pip.current, null)
+})

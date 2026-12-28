@@ -27,8 +27,9 @@ Use `cua-driver recording` to capture a trajectory. See the
 Each batch takes a single-use `view` and up to 12 ordered actions. A live
 window watch checks identity, geometry and surface safety before each action.
 
-`--legacy-mcp`, `--socket`, `--text-only` and embedded hosts advertise the
-full individual tool surface below.
+`cua-driver mcp --socket <path>` also serves the packed surface by default.
+`--legacy-mcp` (including with `--socket`), `--text-only` and embedded hosts
+advertise the full individual tool surface below.
 
 ## Observe: tree and pixels together
 
@@ -174,10 +175,8 @@ name and a cursor badge; the label is not a credential. One-shot
 share one screen, keyboard, and focus, and native input is admitted one action
 at a time.
 
-The optional HTTP MCP listener is off unless `CUA_DRIVER_RS_MCP_HTTP_PORT` is
-set, and then requires `CUA_DRIVER_RS_MCP_HTTP_TOKEN` (32 to 4096 characters,
-sent as a bearer token). Windows named pipes accept only the daemon owner's
-user.
+The daemon's socket or named pipe accepts only the daemon owner's user. Cua
+Driver opens no network port.
 
 ## Permissions sit below every transport
 

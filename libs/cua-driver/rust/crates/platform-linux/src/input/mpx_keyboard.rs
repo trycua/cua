@@ -23,10 +23,9 @@
 
 use super::*;
 use crate::x11_mpx_pool::UINPUT_KEYBOARD_SUFFIX;
+use cua_driver_core::action_record::ActionTransport;
 use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply};
 
-/// Structured `path` reported for a delivery through the virtual master keyboard.
-pub const MPX_UINPUT_PATH: &str = "mpx_uinput";
 /// evdev keycodes are X keycodes minus this offset (X reserves 0..=7).
 const X_KEYCODE_OFFSET: u16 = 8;
 /// Highest evdev key code the uinput keyboard advertises (KEY_* range below
@@ -194,94 +193,21 @@ pub struct KeyboardDeliveryReport {
     /// The target window still owned the virtual master keyboard's focus
     /// after the last key event.
     pub virtual_focus_held: bool,
-    /// `XGetInputFocus` (the user's core focus) was identical before and after.
-    pub core_focus_unchanged: bool,
     /// The server reported every emitted key transition as a raw event.
     pub delivery_confirmed: bool,
-    /// Key transitions emitted through the uinput slave.
-    pub key_events: usize,
     /// Characters that have no keycode in the current keymap and could not be
     /// hosted on a spare keycode either.
     pub skipped_characters: Vec<char>,
-    /// What the background focus guard observed and restored around the
-    /// delivery (attached by the tool layer; `None` when it did not run).
-    pub focus_guard: Option<super::FocusGuardReport>,
-    /// Stuck input the virtual master still held from an earlier aborted
-    /// action and that was released before this delivery (`button1`,
-    /// `modifiers(...)`); see `release_stuck_virtual_input`.
-    pub released_stuck: Vec<String>,
-    /// Route name: [`MPX_UINPUT_PATH`], or [`super::XTEST_CORE_GRAB_PATH`]
-    /// when the target's own popup held the keyboard grab and the keys went
-    /// through the core keyboard instead.
-    pub path: &'static str,
     /// The popup whose grab chose the core-keyboard route.
     pub grab_popup: Option<super::PopupWindow>,
 }
 
 impl KeyboardDeliveryReport {
-    pub fn to_json(&self) -> serde_json::Value {
-        let mut json = serde_json::json!({
-            "path": self.path,
-            "virtual_focus_held": self.virtual_focus_held,
-            "core_focus_unchanged": self.core_focus_unchanged,
-            "delivery_confirmed": self.delivery_confirmed,
-            "key_events": self.key_events,
-            "skipped_characters": self.skipped_characters.iter().collect::<String>(),
-        });
-        if let Some(guard) = &self.focus_guard {
-            for (key, value) in guard.to_json().as_object().into_iter().flatten() {
-                json[key] = value.clone();
-            }
-            if let Some(item) = guard.evidence_item() {
-                json["evidence"] = serde_json::json!([item]);
-            }
+    pub fn transport(&self) -> ActionTransport {
+        match self.grab_popup {
+            Some(_) => ActionTransport::LinuxXTest,
+            None => ActionTransport::LinuxX11MpxUinput,
         }
-        if !self.released_stuck.is_empty() {
-            json["released_stuck_input"] = serde_json::json!(self.released_stuck);
-        }
-        if let Some(popup) = &self.grab_popup {
-            json["grab_popup"] = popup.to_json();
-        }
-        json
-    }
-
-    /// How the keys travelled, for the tool text: the virtual master
-    /// keyboard, or the core keyboard under the target's own popup grab.
-    pub fn route_phrase(&self) -> String {
-        match &self.grab_popup {
-            Some(popup) => format!(
-                "on the core keyboard, which the target's own {} holds grabbed (path={}; \
-                 core focus and active window verified {})",
-                popup.describe(),
-                self.path,
-                if self.core_focus_unchanged {
-                    "unchanged"
-                } else {
-                    "CHANGED — check with a screenshot"
-                }
-            ),
-            None => format!(
-                "through a virtual master keyboard (path={}, focus untouched)",
-                self.path
-            ),
-        }
-    }
-
-    /// Sentences for the tool text: any focus change the guard saw, and any
-    /// stuck input released before delivery (empty when nothing to say).
-    pub fn delivery_notes(&self) -> String {
-        let mut notes = self
-            .focus_guard
-            .as_ref()
-            .map(|guard| guard.summary())
-            .unwrap_or_default();
-        if !self.released_stuck.is_empty() {
-            notes.push_str(&format!(
-                " Released stuck virtual input left by an earlier action before delivering: {}.",
-                self.released_stuck.join(", ")
-            ));
-        }
-        notes
     }
 }
 
@@ -462,7 +388,7 @@ fn warm_up_keyboard(
             evdev_code: WARM_UP_EVDEV_CODE,
             press,
         })?;
-        sleep(Duration::from_millis(KEY_DELAY_MS));
+        sleep(DEFAULT_KEY_GAP);
     }
     if !probe.read_all() {
         bail!(
@@ -490,13 +416,6 @@ fn xi_get_focus(display: *mut x11::xlib::Display, device_id: i32) -> Option<x11:
     let mut focus: x11::xlib::Window = 0;
     let rc = unsafe { x11::xinput2::XIGetFocus(display, device_id, &mut focus) };
     (rc == 0).then_some(focus)
-}
-
-fn core_focus(display: *mut x11::xlib::Display) -> x11::xlib::Window {
-    let mut focus: x11::xlib::Window = 0;
-    let mut revert_to = 0;
-    unsafe { x11::xlib::XGetInputFocus(display, &mut focus, &mut revert_to) };
-    focus
 }
 
 /// Select raw key events on the root window for `device_id` so the server's
@@ -699,7 +618,7 @@ impl StepPacing {
     /// Key chords: the fixed hold.
     fn keys() -> Self {
         Self {
-            step: Duration::from_millis(KEY_DELAY_MS),
+            step: DEFAULT_KEY_GAP,
             after_release: Duration::ZERO,
         }
     }
@@ -739,8 +658,7 @@ fn deliver(
         let master = session.master(req, display)?;
         let ids = master.ids;
         let window = target_window as x11::xlib::Window;
-        let core_before = core_focus(display);
-        let released_stuck = release_stuck_virtual_input(
+        release_stuck_virtual_input(
             &cursor_id,
             display,
             ids,
@@ -827,7 +745,6 @@ fn deliver(
         sleep(client.borrowed.idle_left().max(Duration::from_millis(30)));
         let _ = client.conn.get_input_focus()?.reply();
         let virtual_focus_held = xi_get_focus(display, ids.keyboard_id) == Some(window);
-        let core_focus_unchanged = core_focus(display) == core_before;
         if !delivery_confirmed {
             tracing::warn!(
                 cursor_id,
@@ -837,13 +754,8 @@ fn deliver(
         }
         Ok(KeyboardDeliveryReport {
             virtual_focus_held,
-            core_focus_unchanged,
             delivery_confirmed,
-            key_events: steps.len(),
             skipped_characters: Vec::new(),
-            focus_guard: None,
-            released_stuck,
-            path: MPX_UINPUT_PATH,
             grab_popup: None,
         })
     });
@@ -1324,28 +1236,6 @@ mod tests {
                 step(29, false),
             ]
         );
-    }
-
-    #[test]
-    fn report_json_names_the_route() {
-        let report = KeyboardDeliveryReport {
-            virtual_focus_held: true,
-            core_focus_unchanged: true,
-            delivery_confirmed: false,
-            key_events: 4,
-            skipped_characters: vec!['€'],
-            focus_guard: None,
-            released_stuck: vec!["button1".into()],
-            path: MPX_UINPUT_PATH,
-            grab_popup: None,
-        };
-        let json = report.to_json();
-        assert_eq!(json["path"], MPX_UINPUT_PATH);
-        assert_eq!(json["key_events"], 4);
-        assert_eq!(json["delivery_confirmed"], false);
-        assert_eq!(json["skipped_characters"], "€");
-        assert_eq!(json["released_stuck_input"][0], "button1");
-        assert!(report.delivery_notes().contains("button1"));
     }
 
     #[test]

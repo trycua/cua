@@ -455,7 +455,9 @@ mod tests {
             schedule: cua_spaces::routines::Schedule::EveryMinutes { minutes: 1 },
             is_enabled: true,
             created_at: chrono::Utc::now(),
+            timeout_seconds: None,
             last_fired_at: None,
+            last_claim_id: None,
             last_run_id: None,
             last_outcome: None,
         };

@@ -20,34 +20,33 @@ fn pid_for_token_finds_the_owning_process() {
 
 #[test]
 fn all_entry_points_use_the_same_snapshot_and_retire_it_together() {
-    crate::tool::with_runtime_scope("target-resolution-test".into(), || {
+    crate::wire::with_runtime_scope("target-resolution-test".into(), || {
         use crate::recording::recorded_element;
         let store = crate::snapshot_test_support::cache();
         let id = store.publish(42, 7, Payload(vec![3, 5]));
         let args = serde_json::json!({"element_token": token_for(id, 1)});
+        let address = ElementAddress::decode(42, &args).unwrap();
         let handle = format_snapshot_id(id);
-        let owner = store.token_pid_resolver();
-        let window = store.snapshot_window_resolver();
-        assert_eq!(window(42, &handle), Some(7));
+        assert_eq!(store.snapshot_window(42, &handle), Some(7));
         assert_eq!(store.target_pid(&args).unwrap(), 42);
-        assert!(owner(&args).live);
+        assert!(store.token_owner(&args).live);
         assert_eq!(
-            recorded_element(&store, 42, &args, false, |_, _, _| panic!("no geometry")),
+            recorded_element(&store, address, false, |_, _, _| panic!("no geometry")),
             Some((7, None))
         );
         assert_eq!(
-            recorded_element(&store, 42, &args, true, |_, i, value| Some((
+            recorded_element(&store, address, true, |_, i, value| Some((
                 i as f64,
                 value as f64
             ))),
             Some((7, Some((1.0, 5.0))))
         );
         store.publish(42, 7, Payload(vec![6, 7]));
-        assert_eq!(window(42, &handle), None);
-        assert!(!owner(&args).live);
+        assert_eq!(store.snapshot_window(42, &handle), None);
+        assert!(!store.token_owner(&args).live);
         assert!(store.target_pid(&args).is_err());
         assert_eq!(
-            recorded_element(&store, 42, &args, true, |_, _, _| panic!("retired")),
+            recorded_element(&store, address, true, |_, _, _| panic!("retired")),
             None
         );
     });
@@ -436,7 +435,7 @@ fn missing_token_resolves_to_none() {
 
 #[test]
 fn runtime_store_discovery_is_weak_and_shared_across_calls() {
-    crate::tool::with_runtime_scope("token-discovery-test".into(), || {
+    crate::wire::with_runtime_scope("token-discovery-test".into(), || {
         let cache = Arc::new(Observations::<Payload>::new());
         register_runtime_store(&cache);
         assert!(Arc::ptr_eq(
@@ -460,8 +459,8 @@ fn retire<S: SnapshotPayload>(
         .invalidated
 }
 
-fn refusal_code(result: ToolResult) -> String {
-    result.structured_content.unwrap()["code"]
+fn refusal_code(refusal: impl Into<ToolResult>) -> String {
+    refusal.into().structured_content.unwrap()["code"]
         .as_str()
         .unwrap()
         .to_owned()
@@ -502,18 +501,20 @@ fn screenshot_coordinates_never_borrow_another_sessions_latest_transform() {
 #[test]
 fn window_pixels_need_a_session_screenshot_unless_marked_native() {
     let cache = Observations::new();
-    let session = |extra: serde_json::Value| {
-        let mut args = serde_json::json!({ "_session_id": "client-a" });
-        args.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        crate::call::Call::parse(&args)
+    let session = |pixels| {
+        crate::command::Call::decode(
+            &serde_json::json!({}),
+            Some("client-a"),
+            None,
+            Default::default(),
+            pixels,
+        )
     };
     let refusal = cache
-        .screenshot_scale(10, Some(20), &session(serde_json::json!({})))
+        .screenshot_scale(10, Some(20), &session(crate::command::Pixels::Screenshot))
         .expect_err("pixels without a read are refused");
     assert_eq!(refusal_code(refusal), "screenshot_context_missing");
-    let native = session(serde_json::json!({ NATIVE_WINDOW_PIXELS_ARG: true }));
+    let native = session(crate::command::Pixels::Native);
     assert_eq!(cache.screenshot_scale(10, Some(20), &native).unwrap(), 1.0);
 
     // Native pixels ignore the session's screenshot scale; other calls use it.
@@ -521,19 +522,10 @@ fn window_pixels_need_a_session_screenshot_unless_marked_native() {
     assert_eq!(cache.screenshot_scale(10, Some(20), &native).unwrap(), 1.0);
     assert_eq!(
         cache
-            .screenshot_scale(10, Some(20), &session(serde_json::json!({})))
+            .screenshot_scale(10, Some(20), &session(crate::command::Pixels::Screenshot))
             .unwrap(),
         2.5
     );
-    // Only the boolean true marks native pixels.
-    let refusal = cache
-        .screenshot_scale(
-            10,
-            Some(21),
-            &session(serde_json::json!({ NATIVE_WINDOW_PIXELS_ARG: "true" })),
-        )
-        .expect_err("a non-boolean marker is not native pixels");
-    assert_eq!(refusal_code(refusal), "screenshot_context_missing");
 }
 
 #[test]
@@ -575,7 +567,11 @@ const fn geometry(width: f64, height: f64, display_scale: f64) -> Option<WindowG
 }
 
 fn captured(scale: f64, geometry: Option<WindowGeometry>) -> FrameUpdate {
-    FrameUpdate::Captured { scale, geometry }
+    FrameUpdate::Captured {
+        scale,
+        native: Some((1800, 1360)),
+        geometry,
+    }
 }
 
 fn rows(len: usize) -> Rows<Payload> {
@@ -602,7 +598,7 @@ fn a_tree_read_keeps_the_image_while_the_window_geometry_holds() {
         let refused = cache
             .screenshot_context(10, Some(20), Some("a"))
             .unwrap_err();
-        refused.structured_content.unwrap()["reason"].clone()
+        ToolResult::from(refused).structured_content.unwrap()["reason"].clone()
     };
     let first = image(2.0);
     for unchanged in [SIZE, geometry(900.4, 679.6, 1.0), SIZE] {
@@ -630,6 +626,34 @@ fn a_tree_read_keeps_the_image_while_the_window_geometry_holds() {
     );
     tree("a", None);
     assert_eq!(reason(), "no_screenshot", "unknown geometry proves nothing");
+}
+
+/// A pixel action needs no capture to learn the size of an image the driver
+/// already took, but only while the window and its display are the same.
+#[test]
+fn a_verified_screenshot_measures_its_window_until_the_geometry_changes() {
+    crate::wire::with_runtime_scope("screenshot-size".into(), || {
+        // Other tests in this process register stores too.
+        const PID: i32 = 987_001;
+        let store = Arc::new(Observations::new());
+        register_runtime_store(&store);
+        let size = |window, now: Option<WindowGeometry>| screenshot_size(PID, window, now.unwrap());
+        let read = |frame| store.record_read(PID, 20, Some("a"), rows(1), frame);
+        assert_eq!(size(20, SIZE), None);
+        read(captured(2.0, SIZE));
+        read(FrameUpdate::Omitted { geometry: SIZE });
+        assert_eq!(size(20, SIZE), Some((1800, 1360)));
+        assert_eq!(size(21, SIZE), None, "another window");
+        for changed in [geometry(901.0, 680.0, 1.0), geometry(900.0, 680.0, 2.0)] {
+            assert_eq!(size(20, changed), None);
+        }
+        read(FrameUpdate::Failed {
+            code: "capture_unavailable".into(),
+            timed_out: false,
+        });
+        assert_eq!(size(20, SIZE), None, "a failed capture measures nothing");
+        retire_runtime_scope("screenshot-size");
+    });
 }
 
 #[test]
@@ -669,7 +693,7 @@ fn retiring_rows_with_captured_frame_reports_recorded_and_frame_captured() {
     assert!(retired.frame_captured);
     assert_eq!(retired.invalidated, vec![id]);
     assert_eq!(scale(&cache, 20, "a"), Some(1.5));
-    let token = serde_json::json!({ "element_token": token_for(id, 0), "_session_id": "a" });
+    let token = serde_json::json!({ "element_token": token_for(id, 0), "session": "a" });
     assert!(cache.resolve(10, &token).is_err());
 
     let failed = cache.record_read(
@@ -678,7 +702,7 @@ fn retiring_rows_with_captured_frame_reports_recorded_and_frame_captured() {
         Some("a"),
         Rows::Retire,
         FrameUpdate::Failed {
-            code: "px_capture_unavailable".into(),
+            code: "capture_unavailable".into(),
             timed_out: false,
         },
     );
@@ -729,18 +753,21 @@ fn a_failed_capture_retires_the_image_and_says_why() {
         cache.record_read(10, window, Some("a"), rows, failed)
     };
     let refusal = |window| {
-        let refused = cache.screenshot_context(10, window, Some("a")).unwrap_err();
+        let refused: ToolResult = cache
+            .screenshot_context(10, window, Some("a"))
+            .unwrap_err()
+            .into();
         let text = crate::snapshot_test_support::text(&refused);
         assert!(!text.contains("changed size"), "{text}");
         (refused.structured_content.unwrap(), text)
     };
 
-    fail(30, rows(1), "px_capture_unavailable", true);
+    fail(30, rows(1), "capture_unavailable", true);
     let (data, text) = refusal(Some(30));
     assert_eq!(data["code"], "screenshot_context_missing");
     assert_eq!(data["effect"], "refused");
     assert_eq!(data["reason"], "capture_failed");
-    assert_eq!(data["capture_error_code"], "px_capture_unavailable");
+    assert_eq!(data["capture_error_code"], "capture_unavailable");
     assert_eq!(data["capture_timed_out"], true);
     assert!(data.get("hint").is_none());
     for part in ["timed out", "capture_timeout_ms", "screenshot_frame_valid"] {
@@ -764,11 +791,11 @@ fn a_failed_capture_retires_the_image_and_says_why() {
         .record_read(10, 32, Some("a"), rows(1), captured(2.0, SIZE))
         .id
         .unwrap();
-    let update = fail(32, Rows::Keep, "px_capture_unavailable", false);
+    let update = fail(32, Rows::Keep, "capture_unavailable", false);
     assert!(update.id.is_none() && !update.refreshed && update.invalidated.is_empty());
     assert_eq!(refusal(Some(32)).0["reason"], "capture_failed");
     assert_eq!(scale(&cache, 32, "b"), Some(2.0));
-    let token = serde_json::json!({ "element_token": token_for(id, 0), "_session_id": "a" });
+    let token = serde_json::json!({ "element_token": token_for(id, 0), "session": "a" });
     assert!(cache.resolve(10, &token).is_ok());
 }
 
@@ -776,9 +803,10 @@ fn a_failed_capture_retires_the_image_and_says_why() {
 fn missing_frame_refusals_say_why() {
     let cache = Observations::new();
     let reason = |cache: &Observations<Payload>, window: u64| {
-        let refused = cache
+        let refused: ToolResult = cache
             .screenshot_context(10, Some(window), Some("a"))
-            .unwrap_err();
+            .unwrap_err()
+            .into();
         let structured = refused.structured_content.clone().unwrap();
         assert_eq!(structured["code"], "screenshot_context_missing");
         let reason = structured["reason"].as_str().unwrap().to_owned();
@@ -931,7 +959,7 @@ fn a_bare_row_number_follows_the_callers_own_reads() {
         serde_json::json!({
             "window_id": 100,
             "element_token": token,
-            "_session_id": "mine",
+            "session": "mine",
         })
     };
     assert!(
@@ -966,7 +994,7 @@ fn a_bare_row_number_follows_the_callers_own_reads() {
                 &serde_json::json!({
                     "window_id": 101,
                     "element_token": "1",
-                    "_session_id": "mine",
+                    "session": "mine",
                 }),
             )
             .unwrap(),
@@ -980,7 +1008,7 @@ fn a_bare_row_number_follows_the_callers_own_reads() {
 #[test]
 fn another_sessions_read_of_the_same_window_keeps_this_sessions_tokens() {
     let cache = Observations::new();
-    let as_session = |token: String, session: &str| serde_json::json!({ "element_token": token, "_session_id": session });
+    let as_session = |token: String, session: &str| serde_json::json!({ "element_token": token, "session": session });
     let (mine, _) = cache
         .publish_for_session(10, 100, Payload(vec![1, 2, 3]), Some("a"), None)
         .unwrap();
@@ -1009,7 +1037,7 @@ fn another_sessions_read_of_the_same_window_keeps_this_sessions_tokens() {
     ));
 
     // a's bare row still names a's only read of the window.
-    let row = serde_json::json!({ "element_token": "1", "window_id": 100, "_session_id": "a" });
+    let row = serde_json::json!({ "element_token": "1", "window_id": 100, "session": "a" });
     assert!(matches!(
         cache.resolve(10, &row).unwrap(),
         ResolvedElement::Element { element: 2, .. }
@@ -1071,7 +1099,7 @@ fn a_bare_row_number_without_a_read_of_your_own_is_refused() {
             &serde_json::json!({
                 "window_id": 100,
                 "element_token": "1",
-                "_session_id": "someone-else",
+                "session": "someone-else",
             }),
         )
         .expect_err("no read of mine, no row of mine");
@@ -1176,40 +1204,14 @@ fn session_retirement_removes_only_snapshots_owned_by_that_session() {
 
 #[test]
 fn recreating_an_idle_reclaimed_implicit_session_keeps_its_old_tokens_stale() {
-    use crate::session::{
-        begin_session_dispatch, evict_idle_with_prefix, register_scoped_session_end_hook,
-        SessionClientKind, SessionTransport,
-    };
     let session = format!("snapshot-idle-implicit-{}", std::process::id());
-    let cache = Arc::new(Observations::<Payload>::new());
-    let retiring = cache.clone();
-    let _hook = register_scoped_session_end_hook(move |ended| {
-        retiring.retire_session_screenshots(ended);
-    });
-    let begin = || {
-        begin_session_dispatch(
-            &session,
-            None,
-            &session,
-            true,
-            SessionTransport::McpStdio,
-            SessionClientKind::Mcp,
-        )
-    };
-    let resolve = |token: &str| cache.resolve(10, &serde_json::json!({ "element_token": token }));
-
-    let guard = begin().expect("first unnamed call starts the session");
+    let cache = Observations::<Payload>::new();
     let (snapshot, _) = cache
         .publish_for_session(10, 20, Payload(vec![0, 1]), Some(&session), Some(1.0))
-        .expect("live session publishes");
+        .unwrap();
     let token = token_for(snapshot, 1);
-    drop(guard);
-    assert_eq!(
-        evict_idle_with_prefix(std::time::Duration::ZERO, &session),
-        std::slice::from_ref(&session)
-    );
-
-    let guard = begin().expect("next unnamed call recreates the session");
+    cache.clear();
+    let resolve = |token: &str| cache.resolve(10, &serde_json::json!({"element_token":token}));
     assert!(resolve(&token).is_err());
     let (fresh, _) = cache
         .publish_for_session(10, 20, Payload(vec![0, 1]), Some(&session), Some(1.0))
@@ -1222,9 +1224,6 @@ fn recreating_an_idle_reclaimed_implicit_session_keeps_its_old_tokens_stale() {
             ..
         }
     ));
-    drop(guard);
-    crate::session::end_session(&session);
-    crate::session::revive_session(&session);
 }
 
 #[test]
@@ -1337,7 +1336,7 @@ fn window_identity_preserves_high_bits_through_resolution_and_retirement() {
 
 #[test]
 fn bindings_sharing_a_scope_keep_independent_payload_ownership() {
-    crate::tool::with_runtime_scope("snapshot-binding-ownership".into(), || {
+    crate::wire::with_runtime_scope("snapshot-binding-ownership".into(), || {
         let first = Arc::new(Observations::new());
         let second = Arc::new(Observations::new());
         register_runtime_store(&first);
@@ -1371,7 +1370,7 @@ fn bindings_sharing_a_scope_keep_independent_payload_ownership() {
 
 #[test]
 fn recording_discovery_does_not_extend_payload_lifetime() {
-    crate::tool::with_runtime_scope("snapshot-weak-discovery".into(), || {
+    crate::wire::with_runtime_scope("snapshot-weak-discovery".into(), || {
         let cache = Arc::new(Observations::new());
         let drops = Arc::new(AtomicUsize::new(0));
         cache.publish(

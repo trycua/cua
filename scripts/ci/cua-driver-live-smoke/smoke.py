@@ -16,8 +16,7 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
     refused as option_not_found and leaves no popup behind,
   * display_only previews (and plain screenshot-only reads) keep the agent's
     element tokens valid,
-  * with --check-live, the live stdio host (`cua-driver mcp --pid`, or the
-    spelling --live-command names) serves only `computer`, can publish a
+  * with --check-live, the live stdio host (`cua-driver mcp --pid`) serves only `computer`, can publish a
     preview, interrupt a batch, revoke access and hover with the
     appropriate pointer. Bare `cua-driver mcp` switches `computer` between
     two more fixtures with `apps`; a view of one never acts on the other,
@@ -65,13 +64,13 @@ COMBO_HARD = WINDOWS or sys.platform.startswith("linux")
 class Mcp:
     """Line-delimited JSON-RPC over the stdio of `cua-driver mcp`."""
 
-    def __init__(self, driver, socket, env, log, *, live_pid=None, foreground=False, live_command=("mcp",), desktop=False):
+    def __init__(self, driver, socket, env, log, *, live_pid=None, foreground=False, desktop=False):
         if desktop:
             command = ["mcp"]
         elif live_pid is None:
             command = ["mcp", "--legacy-mcp", "--socket", socket]
         else:
-            command = [*live_command, "--pid", str(live_pid)]
+            command = ["mcp", "--pid", str(live_pid)]
         if foreground:
             command.append("--foreground")
         self.proc = subprocess.Popen(
@@ -238,7 +237,7 @@ def start_daemon(driver, socket, env, log):
         if daemon.poll() is not None:
             raise RuntimeError(f"daemon exited with {daemon.returncode} during startup")
         probe = subprocess.run(
-            [driver, "--socket", socket, "call", "get_config", "{}"],
+            [driver, "call", "--socket", socket, "get_config", "{}"],
             capture_output=True,
             env=env,
         )
@@ -884,13 +883,13 @@ def unknown_option_check(smoke):
     args = {"pid": smoke.pid, "element_token": token(state, combo), "value": "Purple"}
     result = smoke.call("set_value", args)
     fresh = smoke.read()
-    code = result.structured.get("code")
+    reason = result.structured.get("reason")
     if not result.is_error:
         status, evidence = "bug", f"set_value 'Purple' reported success: {result.first_line()}"
     elif shown and shown.group(0) not in tree(fresh):
         status, evidence = "bug", f"refused ({result.first_line()}) but the label changed"
-    elif code != "option_not_found":
-        status, evidence = "not_possible", f"refused with code {code!r}: {result.first_line()}"
+    elif reason != "option_not_found":
+        status, evidence = "not_possible", f"refused with reason {reason!r}: {result.first_line()}"
     else:
         status, evidence = "pass", f"option_not_found: {result.first_line()}"
     smoke.record(check, hard(status), evidence)
@@ -941,11 +940,11 @@ def limited_edit_check(smoke):
         return
     args = {"pid": smoke.pid, "element_token": token(state, row), "value": "abcdef"}
     result = smoke.call("set_value", args)
-    code = result.structured.get("code")
+    reason = result.structured.get("reason")
     if not result.is_error:
         status, evidence = "fail", f"reported success: {result.first_line()}"
-    elif code != "write_not_applied":
-        status, evidence = "fail", f"refused with code {code!r}: {result.first_line()}"
+    elif reason != "write_not_applied":
+        status, evidence = "fail", f"failed with reason {reason!r}: {result.first_line()}"
     else:
         status, evidence = "pass", f"write_not_applied: {result.first_line()}"
     smoke.record(check, status, evidence)
@@ -965,12 +964,12 @@ def empty_combo_check(smoke):
             "delivery_mode": "foreground"}
     result = smoke.call("set_value", args)
     fresh = smoke.read()
-    code = result.structured.get("code")
+    reason = result.structured.get("reason")
     problems = []
     if not result.is_error:
         problems.append(f"reported success: {result.first_line()}")
-    elif code != "option_not_found":
-        problems.append(f"refused with code {code!r}, expected 'option_not_found': "
+    elif reason != "option_not_found":
+        problems.append(f"refused with reason {reason!r}, expected 'option_not_found': "
                         f"{result.first_line()}")
     if "Empty: none" not in tree(fresh):
         problems.append("the Empty label changed")
@@ -1072,12 +1071,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--driver", required=True, help="path to the cua-driver binary")
     parser.add_argument("--check-live", action="store_true", help="also exercise the live MCP host")
-    parser.add_argument(
-        "--live-command",
-        default="mcp",
-        choices=["mcp", "mcp --live", "live"],
-        help="the spelling that starts the live host with --pid (the older two are aliases)",
-    )
     parser.add_argument("--out", required=True, help="artifact directory")
     options = parser.parse_args()
     # Tool text carries non-ASCII marks; a Windows console is cp1252.
@@ -1105,7 +1098,7 @@ def main():
 
     def open_session(*, live_pid=None, foreground=False, desktop=False):
         mcp = Mcp(driver, socket, env, mcp_log, live_pid=live_pid, foreground=foreground,
-                  live_command=options.live_command.split(), desktop=desktop)
+                  desktop=desktop)
         init = mcp.request("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "live-smoke", "version": "1"}})
         if "error" in init:
             mcp.close()

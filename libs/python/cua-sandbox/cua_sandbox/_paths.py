@@ -12,6 +12,7 @@ returns the patched value when one was set and the live path otherwise.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 
@@ -23,6 +24,14 @@ def cua_home() -> Path:
         return Path(home)
     base = os.environ.get("HOME") or os.environ.get("USERPROFILE") or "."
     return Path(base) / ".cua"
+
+
+def home_tag() -> str:
+    """This cua home's ``ai.cua.home`` tag, as the Rust core computes it:
+    12 hex digits of the SHA-256 of its path."""
+    # The variable's exact text: Path() would drop a trailing slash the core keeps.
+    home = os.environ.get("CUA_HOME") or str(cua_home())
+    return hashlib.sha256(home.encode("utf-8", "replace")).hexdigest()[:12]
 
 
 def _truthy(value: str | None) -> bool:

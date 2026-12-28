@@ -17,11 +17,7 @@
 //! page without the user's pointer, instead of recommending foreground.
 //! Points over no window, or over the frontmost app, are unchanged.
 
-use crate::{
-    delivery::{background_unavailable_result, DeliveryMode},
-    protocol::ToolResult,
-};
-use serde_json::json;
+use crate::{action_record::EscalationKind, command::DeliveryMode, os::Refusal};
 
 /// The window under a desktop point, as the guard needs it.
 #[derive(Clone, Debug, PartialEq)]
@@ -33,18 +29,18 @@ pub struct WindowUnderPoint {
     pub chromium: bool,
 }
 
-/// Like [`check`], returning `Ok(Some(windows))` with the captured window list
-/// when the guard ran and admitted every point, `Ok(None)` when the guard was
-/// skipped (`delivery.is_foreground()` or empty `points`) or its worker failed,
-/// or `Err(refusal)` when a point landed on a background app.
-pub async fn check_keeping_windows<W>(
+/// Guard a desktop-target pointer action whose events land at `points`
+/// (screen points): refuse the first point over a background app. `windows` is
+/// read once for all of them, on a blocking worker, and returned when every
+/// point may proceed; `None` when the guard was skipped or its worker failed.
+pub async fn check<W>(
     tool: &'static str,
     points: Vec<(f64, f64)>,
     delivery: DeliveryMode,
     frontmost: fn() -> Option<i32>,
     windows: impl FnOnce() -> W + Send + 'static,
     under: fn(&W, (f64, f64)) -> Option<WindowUnderPoint>,
-) -> Result<Option<W>, ToolResult>
+) -> Result<Option<W>, Refusal>
 where
     W: Send + 'static,
 {
@@ -69,110 +65,30 @@ where
     }
 }
 
-/// Guard a desktop-target pointer action whose events land at `points`
-/// (screen points): the refusal for the first point over a background app, or
-/// `None` when every point may proceed. `windows` is read once for all of them.
-/// The native reads run on a blocking worker.
-pub async fn check<W>(
-    tool: &'static str,
-    points: Vec<(f64, f64)>,
-    delivery: DeliveryMode,
-    frontmost: fn() -> Option<i32>,
-    windows: impl FnOnce() -> W + Send + 'static,
-    under: fn(&W, (f64, f64)) -> Option<WindowUnderPoint>,
-) -> Option<ToolResult>
-where
-    W: 'static,
-{
-    if delivery.is_foreground() || points.is_empty() {
-        return None;
-    }
-    tokio::task::spawn_blocking(move || {
-        let (frontmost, windows) = (frontmost(), windows());
-        points
-            .into_iter()
-            .find_map(|point| refusal(tool, point, &under(&windows, point)?, frontmost))
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
 fn refusal(
     tool: &str,
     (x, y): (f64, f64),
     under: &WindowUnderPoint,
     frontmost: Option<i32>,
-) -> Option<ToolResult> {
+) -> Option<Refusal> {
     if frontmost == Some(under.pid) {
         return None;
     }
-    let event_kind = match tool {
-        "hover" => "pointer_move",
-        "drag" => "drag",
-        "scroll" => "scroll",
-        _ => "click",
+    let app = &under.app_name;
+    let refusal = Refusal::background(format!(
+        "a desktop {tool} moves the user's pointer, and ({x:.0}, {y:.0}) is over {app}, which is \
+         behind the app in front; target that window instead"
+    ));
+    let way = if under.chromium {
+        EscalationKind::RetryWithPageAction
+    } else {
+        EscalationKind::RetryWithForegroundDelivery
     };
-    let lead = format!(
-        "{tool} with a desktop target moves the user's real pointer, and ({x:.0}, {y:.0}) is over \
-         {app} (pid {pid}, window {wid}), which is not the app in front, so this would do \
-         background work with the user's pointer. Nothing was sent.",
-        app = under.app_name,
-        pid = under.pid,
-        wid = under.window_id,
-    );
-    let window = json!({
-        "pid": under.pid,
-        "window_id": under.window_id,
-        "app_name": under.app_name,
-    });
-    if under.chromium {
-        let message = format!(
-            "{lead} {app} is a web browser: act on the page with the browser tools, which leave \
-             the user's pointer alone. Call get_browser_state with pid {pid} and window_id {wid}, \
-             then browser_cdp (Input.dispatchMouseEvent or Input.insertText) with its target_id and tab_id. If get_browser_state refuses, make the \
-             browser_prepare call in its detail.next_call. If browser_prepare refuses too, this \
-             page cannot be driven in the background right now: say so rather than taking the \
-             user's pointer.",
-            app = under.app_name,
-            pid = under.pid,
-            wid = under.window_id,
-        );
-        return Some(ToolResult::error(message).with_structured(json!({
-                "code": "background_unavailable",
-                "event_kind": event_kind,
-                "window": window,
-                "suggestion": "Use the browser tools: get_browser_state, then browser_cdp.",
-                "escalation": {
-                    "recommended": "page",
-                    "reason": "the point is on a background web browser page; the browser tools act on it without the user's pointer",
-                },
-                "next_call": {
-                    "tool": "get_browser_state",
-                    "arguments": { "pid": under.pid, "window_id": under.window_id },
-                },
-            })));
-    }
-    let message = format!(
-        "{lead} Use a window target instead: target {{kind:\"window\", pid:{pid}, \
-         window_id:{wid}}} with x,y in that window's screenshot pixels{move_note}. Retry with \
-         delivery_mode:\"foreground\" only when nobody is using this screen or the user agreed \
-         to hand over the pointer.",
-        pid = under.pid,
-        wid = under.window_id,
-        move_note = if tool == "hover" {
-            " (it moves only the agent cursor and hovers through a background route where one \
-             exists)"
-        } else {
-            ""
-        },
-    );
-    Some(background_unavailable_result(
-        message,
-        "background_unavailable",
-        "the desktop point is over a background app; a desktop-target pointer action would move the user's pointer",
-        json!({ "event_kind": event_kind, "window": window }),
-    ))
+    Some(
+        refusal
+            .escalate(way)
+            .target(under.pid as u32, under.window_id),
+    )
 }
 
 #[cfg(test)]
@@ -197,50 +113,27 @@ mod tests {
         }
     }
 
-    fn text(result: &ToolResult) -> String {
-        serde_json::to_value(result).unwrap()["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_owned()
-    }
-
     #[test]
     fn a_desktop_move_over_a_background_chrome_names_the_browser_route() {
         let refusal = refusal("hover", (384.0, 490.0), &chrome(), Some(1)).expect("refuses");
-        assert_eq!(refusal.is_error, Some(true));
-        let message = text(&refusal);
-        assert!(message.contains("Nothing was sent"));
-        assert!(message.contains("get_browser_state with pid 8601 and window_id 659"));
-        assert!(message.contains("browser_cdp (Input.dispatchMouseEvent"));
-        assert!(message.contains("detail.next_call"));
-        assert!(!message.contains("delivery_mode:\"foreground\""));
-        let structured = refusal.structured_content.unwrap();
+        let structured = refusal.fields();
         assert_eq!(structured["code"], "background_unavailable");
-        assert_eq!(structured["event_kind"], "pointer_move");
         assert_eq!(structured["escalation"]["recommended"], "page");
-        assert_eq!(structured["next_call"]["tool"], "get_browser_state");
-        assert_eq!(structured["next_call"]["arguments"]["window_id"], 659);
+        assert_eq!(structured["window_id"], 659);
+        assert!(!refusal.to_string().contains("delivery_mode"));
     }
 
     #[test]
     fn a_desktop_pointer_action_over_another_background_app_offers_a_window_target() {
-        for (tool, kind) in [
-            ("hover", "pointer_move"),
-            ("click", "click"),
-            ("drag", "drag"),
-            ("scroll", "scroll"),
-        ] {
-            let refusal = refusal(tool, (10.0, 10.0), &editor(), Some(1)).expect("refuses");
-            let message = text(&refusal);
-            assert!(message.starts_with(tool), "{message}");
-            assert!(message.contains("target {kind:\"window\", pid:4242, window_id:77}"));
-            assert!(message.contains("delivery_mode:\"foreground\" only when"));
-            let structured = refusal.structured_content.unwrap();
-            assert_eq!(structured["code"], "background_unavailable");
-            assert_eq!(structured["event_kind"], kind);
-            assert_eq!(structured["escalation"]["recommended"], "foreground");
-            assert_eq!(structured["window"]["pid"], 4242);
-        }
+        let refusal = refusal("drag", (10.0, 10.0), &editor(), Some(1)).expect("refuses");
+        let message = refusal.to_string();
+        assert!(message.contains("a desktop drag") && message.contains("over Editor"));
+        let structured = refusal.fields();
+        assert_eq!(structured["escalation"]["recommended"], "foreground");
+        assert_eq!(
+            (&structured["pid"], &structured["window_id"]),
+            (&4242.into(), &77.into())
+        );
     }
 
     #[test]
@@ -269,31 +162,31 @@ mod tests {
         let (own, other, bare) = ((1.0, 1.0), (200.0, 1.0), (1.0, 200.0));
         let background = DeliveryMode::BackgroundPreferred;
         // The app the user is in is ordinary foreground work.
-        assert!(run(&[own, bare], background).await.is_none());
+        assert!(run(&[own, bare], background).await.is_ok());
         // One point over another app is enough to refuse.
-        assert!(run(&[own, bare, other], background).await.is_some());
+        assert!(run(&[own, bare, other], background).await.is_err());
         // The caller explicitly accepted using the real pointer.
         let foreground = DeliveryMode::Foreground;
-        assert!(run(&[other], foreground).await.is_none());
+        assert!(run(&[other], foreground).await.is_ok());
         // Without a point, or with foreground delivery, nothing is read.
         let unread = || -> () { panic!("no window list needed") };
         for (points, delivery) in [(vec![], background), (vec![other], foreground)] {
             let refusal = check("hover", points, delivery, EDITOR_FRONT, unread, |(), _| {
                 None
             });
-            assert!(refusal.await.is_none());
+            assert!(refusal.await.is_ok());
         }
     }
 
     #[tokio::test]
-    async fn check_keeping_windows_returns_snapshot_none_or_refusal() {
+    async fn check_returns_snapshot_none_or_refusal() {
         const EDITOR_FRONT: fn() -> Option<i32> = || Some(4242);
         let under =
             |list: &Vec<WindowUnderPoint>, (x, _): (f64, f64)| (x < 100.0).then(|| list[0].clone());
         let background = DeliveryMode::BackgroundPreferred;
 
         // Admitted desktop point returns the captured window list.
-        let kept = check_keeping_windows(
+        let kept = check(
             "click",
             vec![(10.0, 10.0)],
             background,
@@ -307,7 +200,7 @@ mod tests {
         assert_eq!(kept, vec![editor()]);
 
         // Refused desktop point over another app returns Err(refusal).
-        let err = check_keeping_windows(
+        let err = check(
             "click",
             vec![(10.0, 10.0)],
             background,
@@ -317,17 +210,14 @@ mod tests {
         )
         .await
         .expect_err("background app must be refused");
-        assert_eq!(
-            err.structured_content.unwrap()["code"],
-            "background_unavailable"
-        );
+        assert_eq!(err.code(), "background_unavailable");
 
         // Foreground delivery and empty points return Ok(None) without reading.
         for (points, delivery) in [
             (vec![], background),
             (vec![(10.0, 10.0)], DeliveryMode::Foreground),
         ] {
-            let skipped = check_keeping_windows(
+            let skipped = check(
                 "click",
                 points,
                 delivery,

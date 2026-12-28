@@ -21,6 +21,7 @@ import { now as clockNow } from "../../ui/clock";
 import { Text } from "../../ui/Text";
 import { StatusBadge, toneColor } from "../home/parts";
 import { StreamView } from "../stream/StreamView";
+import { useDesktopControl } from "../stream/useDesktopControl";
 import { AuthorLine, Bubble, ChildSpaceRow, DayLine, LiveRow, PendingRow, SubagentRow, SystemNote, UnreadLine } from "./bubbles";
 import { ExportCard, PlainApproval, ToolGroup, exportCardView } from "./cards";
 import { Composer, type Mentionable, type SendHow } from "./Composer";
@@ -70,7 +71,7 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
   const { list } = useSpaceList();
   const space: SpaceSummary | undefined = list?.spaces.find((s) => s.id === spaceId);
   const [streamOpen, setStreamOpen] = useState(!!initialStreamOpen);
-  const [controlled, setControlled] = useState(false);
+  const { controlled, toggle: toggleControl } = useDesktopControl(spaceId);
   const [members, setMembersOpen] = useState(false);
   const [replyTo, setReplyTo] = useState<{ seq: number; author: string; text: string } | null>(null);
   const tools = useToolRows(spaceId);
@@ -173,14 +174,6 @@ export function ThreadScreen({ spaceId, onBack, onFullStream, hideHeaderStream, 
       setTimeout(() => listRef.current?.scrollToEnd({ animated: !reduceMotion }), 60);
     },
     [defaultTo, thread, replyTo, reduceMotion, runningAgent],
-  );
-
-  const toggleControl = useCallback(
-    async (on: boolean) => {
-      setControlled(on);
-      await backend.takeControl(spaceId, on).catch(() => setControlled(!on));
-    },
-    [backend, spaceId],
   );
 
   const onScroll = (e: NativeSyntheticEvent<NativeScrollEvent>) => {

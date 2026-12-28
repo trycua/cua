@@ -9,6 +9,7 @@
 use crate::wayland_display::IpcCompositor::Hyprland;
 use anyhow::{bail, Context, Result};
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::os;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
@@ -543,39 +544,34 @@ fn windows_from_clients(clients: Vec<Client>, active: &HashSet<i64>) -> Result<V
 /// list always describe the same layout. Sizes and positions are
 /// desktop-frame (logical) pixels; positions are `None` for monitors outside
 /// the frame (standby). Mirrors are omitted: they repeat another output.
-pub fn screen_report() -> Result<(DesktopFrame, serde_json::Value)> {
+pub fn screen_report() -> Result<(DesktopFrame, Vec<os::Monitor>)> {
     screen_report_from_monitors(query("j/monitors")?)
 }
 
 fn screen_report_from_monitors(
     monitors: Vec<DisplayMonitor>,
-) -> Result<(DesktopFrame, serde_json::Value)> {
+) -> Result<(DesktopFrame, Vec<os::Monitor>)> {
     let frame = desktop_frame_from_monitors(&monitors)?;
     let report = monitor_report_for(&monitors, &frame);
     Ok((frame, report))
 }
 
-fn monitor_report_for(monitors: &[DisplayMonitor], frame: &DesktopFrame) -> serde_json::Value {
-    serde_json::Value::Array(
-        monitors
-            .iter()
-            .filter(|m| m.in_layout())
-            .map(|m| {
-                let size = m.logical_size().ok();
-                let (fx, fy) = frame.from_layout(m.x, m.y);
-                let in_frame = frame.outputs.iter().any(|o| o.name == m.name);
-                serde_json::json!({
-                    "name": m.name,
-                    "width": size.map(|(width, _)| width),
-                    "height": size.map(|(_, height)| height),
-                    "scale": m.scale,
-                    "powered": m.powered(),
-                    "frame_x": in_frame.then_some(fx),
-                    "frame_y": in_frame.then_some(fy),
-                })
-            })
-            .collect(),
-    )
+fn monitor_report_for(monitors: &[DisplayMonitor], frame: &DesktopFrame) -> Vec<os::Monitor> {
+    monitors
+        .iter()
+        .filter(|m| m.in_layout())
+        .map(|m| {
+            let size = m.logical_size().ok();
+            let in_frame = frame.outputs.iter().any(|o| o.name == m.name);
+            os::Monitor {
+                name: m.name.clone(),
+                size,
+                scale: m.scale,
+                powered: m.powered(),
+                frame_origin: in_frame.then(|| frame.from_layout(m.x, m.y)),
+            }
+        })
+        .collect()
 }
 
 pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
@@ -965,6 +961,7 @@ pub(super) fn capture(address: u64, pid: Option<u32>) -> Result<RgbaFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_env;
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::{UnixDatagram, UnixListener};
     use std::process::{Child, Command, Stdio};
@@ -1699,18 +1696,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!((frame.x, frame.width, frame.height), (-1920, 3840, 1080));
-        let report = report.as_array().unwrap();
-        assert_eq!(report.len(), 3);
+        let placed: Vec<_> = report.iter().map(|m| (m.powered, m.frame_origin)).collect();
         assert_eq!(
-            (report[0]["frame_x"].as_i64(), report[1]["frame_x"].as_i64()),
-            (Some(0), Some(1920))
-        );
-        assert_eq!(
-            (
-                report[2]["powered"].as_bool(),
-                report[2]["frame_x"].as_i64()
-            ),
-            (Some(false), None)
+            placed,
+            [(true, Some((0, 0))), (true, Some((1920, 0))), (false, None)]
         );
         assert!(screen_report_from_monitors(vec![]).is_err());
     }
@@ -1948,33 +1937,14 @@ mod tests {
             pointer_layout_from_monitors(monitors.clone()).unwrap(),
             (-864, -200, 3864, 2020)
         );
-        let report = report.as_array().unwrap();
+        let placed: Vec<_> = report.iter().map(|m| (m.size, m.frame_origin)).collect();
         assert_eq!(
-            (
-                report[0]["width"].as_u64(),
-                report[0]["height"].as_u64(),
-                report[0]["frame_x"].as_i64(),
-                report[0]["frame_y"].as_i64(),
-            ),
-            (Some(864), Some(1536), Some(0), Some(0))
-        );
-        assert_eq!(
-            (
-                report[1]["width"].as_u64(),
-                report[1]["height"].as_u64(),
-                report[1]["frame_x"].as_i64(),
-                report[1]["frame_y"].as_i64(),
-            ),
-            (Some(1920), Some(1200), Some(864), Some(200))
-        );
-        assert_eq!(
-            (
-                report[2]["width"].as_u64(),
-                report[2]["height"].as_u64(),
-                report[2]["frame_x"].as_i64(),
-                report[2]["frame_y"].as_i64(),
-            ),
-            (Some(1080), Some(1920), Some(2784), Some(100))
+            placed,
+            [
+                (Some((864, 1536)), Some((0, 0))),
+                (Some((1920, 1200)), Some((864, 200))),
+                (Some((1080, 1920)), Some((2784, 100))),
+            ]
         );
 
         // Interior points on rotated portrait spans are included; gaps above/below are not.
@@ -2295,27 +2265,11 @@ mod tests {
     /// `test` run again in a child process, as `case` of the session in
     /// `runtime` and without the host's session variables.
     fn session_child(test: &str, case: &str, runtime: &Path) -> Command {
-        let mut child = Command::new(std::env::current_exe().unwrap());
+        let mut child = test_env::child(test, runtime);
         child
-            .args(["--exact", test, "--nocapture"])
-            .env_clear()
-            .env("HOME", runtime)
             .env(CASE_ENV, case)
-            .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
-            .env("XDG_RUNTIME_DIR", runtime);
-        if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
-            child.env("LD_LIBRARY_PATH", ld_library_path);
-        }
+            .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1");
         child
-    }
-
-    fn assert_child_passed(case: &str, child: &mut Command) {
-        let result = child.output().unwrap();
-        assert!(result.status.success(), "case={case}: {result:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-            "case={case}: {result:?}"
-        );
     }
 
     struct ChildGuard(Child);
@@ -2423,7 +2377,7 @@ mod tests {
             if let Some(socket) = socket {
                 child.env("CUA_TEST_HYPRLAND_SOCKET", socket);
             }
-            assert_child_passed(case, &mut child);
+            test_env::assert_passes(&mut child);
         };
 
         run(
@@ -2559,8 +2513,7 @@ mod tests {
             (dir, display, sockets)
         };
         let run = |case: &str, runtime: &Path, expected: &str, vars: &[(&str, &str)]| {
-            assert_child_passed(
-                &format!("{case} {expected} {vars:?}"),
+            test_env::assert_passes(
                 session_child(RECOVERY_TEST, case, runtime)
                     .env("WAYLAND_DISPLAY", runtime.join("wayland-7"))
                     .env(EXPECTED_ENV, expected)
@@ -2630,13 +2583,11 @@ mod tests {
     #[test]
     fn hyprland_list_windows_requires_valid_wayland_display_and_keeps_empty_desktop() {
         use std::os::unix::net::UnixListener;
-        use std::process::Command;
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             Arc,
         };
 
-        const CASE_ENV: &str = "CUA_TEST_HYPRLAND_LIST_CASE";
         const TEST_PATH: &str =
             "wayland::hyprland::tests::hyprland_list_windows_requires_valid_wayland_display_and_keeps_empty_desktop";
 
@@ -2689,32 +2640,12 @@ mod tests {
         let _live = UnixListener::bind(live_dir.join(".socket.sock")).unwrap();
 
         let run = |case: &str, display: Option<&str>, sig: &str, extra: &[(&str, &str)]| {
-            let mut child = Command::new(std::env::current_exe().unwrap());
-            child
-                .args(["--exact", TEST_PATH, "--nocapture"])
-                .env_clear()
-                .env("HOME", runtime)
-                .env(CASE_ENV, case)
-                .env("CUA_DRIVER_RS_ENABLE_WAYLAND", "1")
-                .env("XDG_RUNTIME_DIR", runtime)
-                .env("HYPRLAND_INSTANCE_SIGNATURE", sig);
+            let mut child = session_child(TEST_PATH, case, runtime);
+            child.env("HYPRLAND_INSTANCE_SIGNATURE", sig);
             if let Some(display) = display {
                 child.env("WAYLAND_DISPLAY", display);
             }
-            for (key, value) in extra {
-                child.env(key, value);
-            }
-            if let Some(ld_library_path) = std::env::var_os("LD_LIBRARY_PATH") {
-                child.env("LD_LIBRARY_PATH", ld_library_path);
-            }
-            child.output().unwrap()
-        };
-        let assert_passed = |case: &str, result: std::process::Output| {
-            assert!(result.status.success(), "case={case}: {result:?}");
-            assert!(
-                String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                "case={case}: {result:?}"
-            );
+            test_env::assert_passes(child.envs(extra.iter().copied()));
         };
 
         for (case, display, sig, extra) in [
@@ -2742,7 +2673,7 @@ mod tests {
                 &[("DISPLAY", ":9999999"), ("XDG_CURRENT_DESKTOP", "XFCE")][..],
             ),
         ] {
-            assert_passed(case, run(case, display, sig, extra));
+            run(case, display, sig, extra);
         }
 
         let empty_dir = runtime.join("hypr").join("empty");
@@ -2786,11 +2717,10 @@ mod tests {
                 }
             }
         });
-        let output = run("valid_empty_desktop", Some("wayland-7"), "empty", &[]);
+        run("valid_empty_desktop", Some("wayland-7"), "empty", &[]);
         done.store(true, Ordering::SeqCst);
         let _ = UnixStream::connect(&empty_socket);
         server.join().unwrap();
-        assert_passed("valid_empty_desktop", output);
     }
 
     #[test]

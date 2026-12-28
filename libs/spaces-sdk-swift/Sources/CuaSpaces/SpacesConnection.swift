@@ -119,7 +119,7 @@ public actor SpacesConnection {
         if let name { args["name"] = .string(name) }
         let d = try await transport.object("add_space", args)
         guard let raw = d["id"]?.stringValue, !raw.isEmpty else {
-            throw SpacesError.malformedResponse(tool: "add_space", detail: "no id in \(d)")
+            throw SpacesError.malformedResponse(tool: "add_space", detail: "no id in \(JSONValue.object(d).shape)")
         }
         return try await attach(to: SpaceID(raw))
     }
@@ -129,6 +129,7 @@ public actor SpacesConnection {
     public func remove(_ id: SpaceID) async throws {
         _ = try await transport.callTool("remove_space", ["space": .string(id.rawValue)])
         handles[id] = nil
+        endpointCache[id] = nil
     }
 
     /// The generated `CuaSDK.Space` handle for `id`, cached per connection.
@@ -137,13 +138,16 @@ public actor SpacesConnection {
         guard let native else { return nil }
         await dropCachesFromAnotherDaemon()
         if let cached = handles[id] { return cached }
+        let daemon = cachedFor
         let handle: CuaSDK.Space
         do {
             handle = try await native.space(space: id.rawValue)
         } catch let error as CuaError {
             throw SpacesError(cua: error, tool: "space")
         }
-        handles[id] = handle
+        // Another call may have found a new daemon meanwhile: this handle is
+        // the old one's, and must not be kept as the new one's.
+        if cachedFor == daemon { handles[id] = handle }
         return handle
     }
 
@@ -216,8 +220,9 @@ public actor SpacesConnection {
     private func resolveFresh(_ id: SpaceID) async throws -> CuaSDK.Space? {
         guard let native else { return nil }
         await dropCachesFromAnotherDaemon()
+        let daemon = cachedFor
         let handle = try await native.space(space: id.rawValue)
-        handles[id] = handle
+        if cachedFor == daemon { handles[id] = handle }
         return handle
     }
 
@@ -251,7 +256,7 @@ public actor SpacesConnection {
     public func createSpace(options: SpaceCreateOptions) async throws -> Space {
         let d = try await transport.object("create_space", options.arguments)
         guard let raw = d["id"]?.stringValue, !raw.isEmpty else {
-            throw SpacesError.malformedResponse(tool: "create_space", detail: "no id in \(d)")
+            throw SpacesError.malformedResponse(tool: "create_space", detail: "no id in \(JSONValue.object(d).shape)")
         }
         var row = d
         if row["provider"] == nil { row["provider"] = .string(options.on.rawValue) }

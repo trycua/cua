@@ -1,5 +1,6 @@
 //! `SpacesdClient`: the env module (cua-spacesd, `cua.env.v1`).
 
+use super::env_access::{EnvAccess, renewing, run_renewing};
 use super::run;
 use crate::json;
 use crate::types::*;
@@ -477,12 +478,23 @@ fn download_options(user: Option<String>, chunk_size: u32) -> cua_spacesd_client
 }
 
 /// One HTTP header (duplicates are kept in order).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SpacesdHttpHeader {
     /// Header name.
     pub name: String,
     /// Header value.
     pub value: String,
+}
+
+/// Hand-written so that the credential a header carries never reaches a log
+/// or an error text.
+impl std::fmt::Debug for SpacesdHttpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpacesdHttpHeader")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 /// A plain-HTTP request to the spacesd port (for example MCP at `/mcp`).
@@ -548,6 +560,8 @@ pub struct SpacesdClient {
     pub(crate) location: String,
     /// The Space's live route, for a client a Space handed out.
     pub(crate) route: Option<RouteSource>,
+    /// Renews the token of a client that goes through `cua daemon`.
+    pub(crate) access: Option<Arc<dyn EnvAccess>>,
 }
 
 impl SpacesdClient {
@@ -561,7 +575,14 @@ impl SpacesdClient {
             ws_refresh: None,
             location: "direct".into(),
             route: None,
+            access: None,
         }
+    }
+
+    /// A client whose token `access` renews.
+    pub(crate) fn with_access(mut self, access: Arc<dyn EnvAccess>) -> Self {
+        self.access = Some(access);
+        self
     }
 
     /// A client whose [`SpacesdClient::route`] asks `route` (the Space it
@@ -610,7 +631,7 @@ impl SpacesdClient {
 macro_rules! env_call {
     ($self:ident, |$c:ident| $body:expr) => {{
         let $c = $self.client.clone();
-        run(async move { $body }).await
+        run_renewing($self.access.clone(), async move { $body }).await
     }};
 }
 
@@ -855,13 +876,14 @@ impl SpacesdClient {
         chunk_size: Option<u32>,
         user: Option<String>,
     ) -> Result<Arc<SpacesdDownload>> {
-        let client = self.client.clone();
+        let (client, access) = (self.client.clone(), self.access.clone());
         let (tx, rx) = tokio::sync::mpsc::channel(DOWNLOAD_BUFFER_CHUNKS);
         let task = super::runtime().spawn(async move {
             let mut sink = ChannelSink(tx.clone());
             let options = download_options(user, chunk_size.unwrap_or(0));
-            if let Err(e) = client.download_with(&path, options, &mut sink).await {
-                let _ = tx.send(Err(e.into())).await;
+            let read = async { Ok(client.download_with(&path, options, &mut sink).await?) };
+            if let Err(e) = renewing(access, read).await {
+                let _ = tx.send(Err(e)).await;
             }
         });
         Ok(Arc::new(SpacesdDownload {
@@ -1200,7 +1222,10 @@ impl SpacesdClient {
     ) -> Result<Arc<super::MediaSession>> {
         let c = self.client.clone();
         let headers = self.current_ws_headers().await?;
-        run(async move { super::media::open(c, headers, options, frames, None).await }).await
+        run_renewing(self.access.clone(), async move {
+            super::media::open(c, headers, options, frames, None).await
+        })
+        .await
     }
 
     /// [`SpacesdClient::open_media`] that also delivers audio packets to
@@ -1216,7 +1241,10 @@ impl SpacesdClient {
     ) -> Result<Arc<super::MediaSession>> {
         let c = self.client.clone();
         let headers = self.current_ws_headers().await?;
-        run(async move { super::media::open(c, headers, options, frames, Some(audio)).await }).await
+        run_renewing(self.access.clone(), async move {
+            super::media::open(c, headers, options, frames, Some(audio)).await
+        })
+        .await
     }
 }
 

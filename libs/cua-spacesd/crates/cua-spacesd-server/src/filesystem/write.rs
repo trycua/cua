@@ -4,7 +4,7 @@
 //! Atomic, hashed file writes shared by `WriteFile`, resumable uploads, the
 //! `/files` PUT route and teleport file transfers.
 
-use std::io::SeekFrom;
+use std::io::{ErrorKind, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use cua_proto::env::v1::{EntryInfo, ErrorReason, WriteMode};
@@ -16,7 +16,7 @@ use crate::error::{io_status, status, StatusBuilder};
 use crate::util::{hex_digest, random_id};
 
 use super::offworker::OffWorker;
-use super::paths::entry_info;
+use super::paths::{entry_info, open_no_pipe};
 use super::xattr::{self, Attributes};
 
 /// Parameters of one write.
@@ -26,7 +26,8 @@ pub struct WriteTarget {
     pub dest: PathBuf,
     /// Existing-file policy.
     pub mode: WriteMode,
-    /// Permission bits for a new file (0 = 0o644, or the replaced file's).
+    /// Permission bits of the published file, less the umask (0 = 0o644, or
+    /// the replaced file's).
     pub permissions: u32,
     /// Create missing parent directories.
     pub create_parents: bool,
@@ -52,14 +53,158 @@ impl WriteTarget {
 }
 
 /// An in-progress write. Data goes to a temporary sibling (except in append
-/// mode) that is renamed into place by [`AtomicWriter::finish`].
+/// mode) that is renamed into place by [`AtomicWriter::finish`]. The sibling
+/// is readable by its owner only until then, and is removed when the writer is
+/// dropped unfinished.
 pub struct AtomicWriter {
     target: WriteTarget,
-    tmp: Option<PathBuf>,
     file: OffWorker<tokio::fs::File>,
+    tmp: Option<OffWorker<PartFile>>,
     hasher: Sha256,
     written: u64,
     needs_rewind: bool,
+}
+
+/// The name of a temporary file, removed on drop unless it was published.
+///
+/// Removing it can wait for this runtime, like closing it, so it is kept in an
+/// [`OffWorker`].
+struct PartFile(Option<PathBuf>);
+
+impl PartFile {
+    /// Gives the file its final name.
+    fn publish(&mut self, dest: &Path, mode: WriteMode) -> std::io::Result<()> {
+        let Some(path) = self.0.as_deref() else {
+            return Err(ErrorKind::NotFound.into());
+        };
+        if mode == WriteMode::CreateNew {
+            // link(2) fails if the destination appeared meanwhile.
+            let linked = std::fs::hard_link(path, dest);
+            self.remove();
+            return linked;
+        }
+        let renamed = std::fs::rename(path, dest);
+        if renamed.is_ok() {
+            self.0 = None;
+        } else {
+            self.remove();
+        }
+        renamed
+    }
+
+    fn remove(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
+
+type Opened = (OffWorker<tokio::fs::File>, Option<OffWorker<PartFile>>);
+
+/// Opens the file a writer fills and stores its attributes. Blocking.
+///
+/// Everything returned cleans up after itself, so a caller that is cancelled
+/// while this runs leaves nothing behind.
+fn open_output(target: &WriteTarget) -> Result<Opened, Status> {
+    let mut options = std::fs::OpenOptions::new();
+    let part = if target.mode == WriteMode::Append {
+        options.append(true).create(true);
+        None
+    } else {
+        let name = target
+            .dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".into());
+        options.write(true).create_new(true);
+        Some(parent_of(&target.dest).join(format!(".{name}.cua-{}.part", random_id(6))))
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(match (&part, target.permissions) {
+            // `finish` sets the final mode, once the content is complete.
+            (Some(_), _) => PART_MODE,
+            (None, 0) => DEFAULT_MODE,
+            (None, mode) => mode,
+        });
+    }
+    let path = part.as_deref().unwrap_or(&target.dest);
+    let file = open_no_pipe(&mut options, path)?;
+    let part = part.map(|path| OffWorker::new(PartFile(Some(path))));
+    if !target.attributes.values.is_empty() {
+        #[cfg(unix)]
+        let fd = std::os::fd::AsRawFd::as_raw_fd(&file);
+        #[cfg(not(unix))]
+        let fd = 0;
+        if let Err(error) = xattr::set_on_fd(fd, &target.attributes) {
+            drop(file);
+            if let Some(mut part) = part {
+                part.remove();
+            }
+            return Err(error);
+        }
+    }
+    Ok((OffWorker::new(tokio::fs::File::from_std(file)), part))
+}
+
+/// Mode of a temporary file: what it will replace may be private.
+#[cfg(unix)]
+const PART_MODE: u32 = 0o600;
+
+/// Mode of a new file when none is asked for, less the umask.
+#[cfg(unix)]
+const DEFAULT_MODE: u32 = 0o644;
+
+/// The umask of this process, which never changes it.
+#[cfg(unix)]
+fn umask() -> u32 {
+    static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *UMASK.get_or_init(|| {
+        let listed = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                let mask = status.lines().find_map(|l| l.strip_prefix("Umask:"))?;
+                u32::from_str_radix(mask.trim(), 8).ok()
+            });
+        listed.unwrap_or_else(|| {
+            // umask(2) can only be read by setting it. A file another thread
+            // makes in between is more private, never less.
+            // SAFETY: umask never fails and touches no memory.
+            let mask = unsafe {
+                let mask = libc::umask(0o077);
+                libc::umask(mask);
+                mask
+            };
+            #[allow(clippy::unnecessary_cast)] // `mode_t` is u16 on macOS.
+            {
+                mask as u32
+            }
+        })
+    })
+}
+
+/// The mode a finished file is published with.
+#[cfg(unix)]
+async fn final_mode(target: &WriteTarget) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    if target.permissions != 0 {
+        return target.permissions & !umask();
+    }
+    match tokio::fs::metadata(&target.dest).await {
+        // The replaced file's, without set-user-ID and the like: the new file
+        // belongs to this process (see `remote_mode`).
+        Ok(meta) => meta.permissions().mode() & 0o777,
+        Err(e) if e.kind() == ErrorKind::NotFound => DEFAULT_MODE & !umask(),
+        // What is replaced is unknown, so it may be private.
+        Err(_) => PART_MODE,
+    }
 }
 
 fn parent_of(dest: &Path) -> PathBuf {
@@ -145,55 +290,17 @@ impl AtomicWriter {
     /// Validates the target and opens the temporary file.
     pub async fn create(target: WriteTarget) -> Result<Self, Status> {
         prepare(&target).await?;
-        let mut options = tokio::fs::OpenOptions::new();
-        let (path, tmp) = if target.mode == WriteMode::Append {
-            options.append(true).create(true);
-            (target.dest.clone(), None)
-        } else {
-            let name = target
-                .dest
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "file".into());
-            let tmp = parent_of(&target.dest).join(format!(".{name}.cua-{}.part", random_id(6)));
-            options.write(true).create_new(true);
-            (tmp.clone(), Some(tmp))
-        };
-        #[cfg(unix)]
-        options.mode(if target.permissions == 0 {
-            0o644
-        } else {
-            target.permissions
-        });
-        let file = OffWorker::new(
-            options
-                .open(&path)
-                .await
-                .map_err(|e| io_status(&e, &path))?,
-        );
-        if !target.attributes.values.is_empty() {
-            #[cfg(unix)]
-            let stored = {
-                use std::os::fd::AsRawFd as _;
-                let (fd, attributes) = (file.as_raw_fd(), target.attributes.clone());
-                tokio::task::spawn_blocking(move || xattr::set_on_fd(fd, &attributes))
-                    .await
-                    .unwrap_or_else(|e| Err(crate::error::internal(e.to_string())))
-            };
-            #[cfg(not(unix))]
-            let stored = xattr::set_on_fd(0, &target.attributes);
-            if let Err(error) = stored {
-                file.close().await;
-                if let Some(tmp) = &tmp {
-                    let _ = tokio::fs::remove_file(tmp).await;
-                }
-                return Err(error);
-            }
-        }
+        let (target, opened) = tokio::task::spawn_blocking(move || {
+            let opened = open_output(&target);
+            (target, opened)
+        })
+        .await
+        .map_err(|e| crate::error::internal(e.to_string()))?;
+        let (file, tmp) = opened?;
         Ok(Self {
             target,
-            tmp,
             file,
+            tmp,
             hasher: Sha256::new(),
             written: 0,
             needs_rewind: false,
@@ -203,6 +310,36 @@ impl AtomicWriter {
     /// Bytes written so far.
     pub fn written(&self) -> u64 {
         self.written
+    }
+
+    /// The file being filled: the temporary one, or in append mode the
+    /// destination.
+    fn open_path(&self) -> &Path {
+        self.tmp
+            .as_deref()
+            .and_then(|part| part.0.as_deref())
+            .unwrap_or(&self.target.dest)
+    }
+
+    /// Gives the complete temporary file the mode it is published with.
+    #[cfg(unix)]
+    async fn set_final_mode(&self) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = final_mode(&self.target).await;
+        let permissions = std::fs::Permissions::from_mode(mode);
+        match self.file.set_permissions(permissions).await {
+            // A file system that keeps no modes (vfat, some network mounts).
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EPERM | libc::ENOTSUP | libc::ENOSYS)
+                ) =>
+            {
+                tracing::debug!(error = %e, "the file system does not set file modes");
+                Ok(())
+            }
+            other => other,
+        }
     }
 
     /// Appends bytes.
@@ -223,7 +360,7 @@ impl AtomicWriter {
     /// `self.written`. Append mode writes directly to a destination that
     /// already holds prior content and is never rewound.
     pub async fn write(&mut self, data: &[u8]) -> Result<(), Status> {
-        let shown = self.tmp.clone().unwrap_or_else(|| self.target.dest.clone());
+        let shown = self.open_path().to_path_buf();
         let is_atomic = self.tmp.is_some();
         if self.needs_rewind && is_atomic {
             self.restore_to_written()
@@ -294,7 +431,8 @@ impl AtomicWriter {
         // writes, verify the on-disk length matches the bytes counted and
         // hashed before publishing, and reuse the metadata as the fallback if
         // the destination cannot be looked up right after the rename.
-        let published_meta = if self.tmp.is_some() {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut published_meta = if self.tmp.is_some() {
             let meta = match self.file.metadata().await {
                 Ok(meta) => meta,
                 Err(e) => {
@@ -338,33 +476,25 @@ impl AtomicWriter {
             .meta("path", dest.display())
             .build());
         }
+        #[cfg(unix)]
+        if self.tmp.is_some() {
+            if let Err(e) = self.set_final_mode().await {
+                self.abort().await;
+                return Err(io_status(&e, &dest));
+            }
+            published_meta = self.file.metadata().await.ok().or(published_meta);
+        }
         // Closed on a blocking thread (the destination can be on the Cua
         // Volume), before the rename.
         self.file.close_in_place().await;
-        if let Some(tmp) = self.tmp.take() {
-            let published = match self.target.mode {
-                WriteMode::CreateNew => {
-                    // link(2) fails if the destination appeared meanwhile.
-                    let result = tokio::fs::hard_link(&tmp, &dest).await;
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                    result
-                }
-                _ => {
-                    #[cfg(unix)]
-                    if self.target.permissions == 0 {
-                        // Keep the replaced file's permissions.
-                        if let Ok(meta) = tokio::fs::metadata(&dest).await {
-                            let _ = tokio::fs::set_permissions(&tmp, meta.permissions()).await;
-                        }
-                    }
-                    let result = tokio::fs::rename(&tmp, &dest).await;
-                    if result.is_err() {
-                        let _ = tokio::fs::remove_file(&tmp).await;
-                    }
-                    result
-                }
-            };
-            published.map_err(|e| io_status(&e, &dest))?;
+        if let Some(mut part) = self.tmp.take() {
+            // One step that owns the temporary file: a caller cancelled here
+            // leaves it either published or removed.
+            let (to, mode) = (dest.clone(), self.target.mode);
+            tokio::task::spawn_blocking(move || part.publish(&to, mode))
+                .await
+                .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                .map_err(|e| io_status(&e, &dest))?;
         }
         let meta = stat_published(
             || tokio::fs::metadata(&dest),
@@ -386,8 +516,8 @@ impl AtomicWriter {
     /// Discards the temporary file.
     pub async fn abort(mut self) {
         self.file.close_in_place().await;
-        if let Some(tmp) = self.tmp {
-            let _ = tokio::fs::remove_file(tmp).await;
+        if let Some(part) = self.tmp.take() {
+            part.close().await;
         }
     }
 }
@@ -512,7 +642,8 @@ mod tests {
             .await
             .unwrap();
         w.write(data).await.unwrap();
-        let tmp = w.tmp.clone().expect("overwrite uses a temp file");
+        let tmp = w.open_path().to_path_buf();
+        assert_ne!(tmp, dest, "overwrite uses a temp file");
         let short = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
         short.set_len(1000).unwrap();
         drop(short);
@@ -545,7 +676,8 @@ mod tests {
             .await
             .unwrap();
         w.write(data).await.unwrap();
-        let tmp = w.tmp.clone().expect("overwrite uses a temp file");
+        let tmp = w.open_path().to_path_buf();
+        assert_ne!(tmp, dest, "overwrite uses a temp file");
         let long = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
         long.set_len(1100).unwrap();
         drop(long);
@@ -610,6 +742,185 @@ mod tests {
         assert_eq!(digest, sha);
         assert_eq!(entry.size, 5);
         assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Waits for a removal that a drop left to the blocking pool.
+    async fn assert_emptied(dir: &Path) {
+        for _ in 0..500 {
+            if std::fs::read_dir(dir).unwrap().next().is_none() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("a temporary file was left behind");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_private_file_stays_private_while_it_is_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("secret");
+        std::fs::write(&dest, b"old").unwrap();
+        set_mode(&dest, 0o600);
+        let mut w = AtomicWriter::create(target(dest.clone(), WriteMode::Overwrite))
+            .await
+            .unwrap();
+        let tmp = w.open_path().to_path_buf();
+        assert_ne!(tmp, dest);
+        assert_eq!(mode_of(&tmp), 0o600, "private before any content");
+        w.write(b"new secret").await.unwrap();
+        assert_eq!(mode_of(&tmp), 0o600, "private with content");
+        let (entry, _) = w.finish(0, "").await.unwrap();
+        assert_eq!(entry.mode & 0o7777, 0o600);
+        assert_eq!(mode_of(&dest), 0o600);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new secret");
+        assert!(!tmp.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_final_mode_is_set_only_when_published() {
+        let dir = tempfile::tempdir().unwrap();
+        // (mode of the replaced file, requested, published)
+        let cases = [
+            (None, 0, 0o644 & !umask()),
+            (None, 0o755, 0o755 & !umask()),
+            (None, 0o666, 0o666 & !umask()),
+            (Some(0o640), 0, 0o640),
+            (Some(0o666), 0, 0o666),
+            (Some(0o4755), 0, 0o755),
+            (Some(0o600), 0o644, 0o644 & !umask()),
+        ];
+        for (i, (old, requested, published)) in cases.into_iter().enumerate() {
+            for mode in [WriteMode::Overwrite, WriteMode::CreateNew] {
+                let dest = dir.path().join(format!("{i}-{mode:?}"));
+                if let Some(old) = old {
+                    if mode == WriteMode::CreateNew {
+                        continue;
+                    }
+                    std::fs::write(&dest, b"old").unwrap();
+                    set_mode(&dest, old);
+                }
+                let mut t = target(dest.clone(), mode);
+                t.permissions = requested;
+                let mut w = AtomicWriter::create(t).await.unwrap();
+                w.write(b"x").await.unwrap();
+                assert_eq!(mode_of(w.open_path()), 0o600, "case {i} {mode:?}");
+                w.finish(0, "").await.unwrap();
+                assert_eq!(mode_of(&dest), published, "case {i} {mode:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_writer_removes_its_temporary_file() {
+        for mode in [WriteMode::Overwrite, WriteMode::CreateNew] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut w = AtomicWriter::create(target(dir.path().join("f"), mode))
+                .await
+                .unwrap();
+            w.write(b"half").await.unwrap();
+            assert!(w.open_path().exists());
+            drop(w);
+            assert_emptied(dir.path()).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_upload_removes_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f");
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let upload = tokio::spawn(async move {
+            let mut w = AtomicWriter::create(target(dest, WriteMode::Overwrite))
+                .await
+                .unwrap();
+            w.write(b"half").await.unwrap();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        started.await.unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        upload.abort();
+        assert!(upload.await.unwrap_err().is_cancelled());
+        assert_emptied(dir.path()).await;
+    }
+
+    #[test]
+    fn a_writer_dropped_after_its_runtime_removes_its_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let w = runtime.block_on(async {
+            let mut w = AtomicWriter::create(target(dir.path().join("f"), WriteMode::Overwrite))
+                .await
+                .unwrap();
+            w.write(b"half").await.unwrap();
+            w
+        });
+        drop(runtime);
+        assert!(w.open_path().exists());
+        drop(w);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dropping_leaves_the_destination_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // Overwriting: the old content stays.
+        let dest = dir.path().join("f");
+        std::fs::write(&dest, b"old").unwrap();
+        let mut w = AtomicWriter::create(target(dest.clone(), WriteMode::Overwrite))
+            .await
+            .unwrap();
+        w.write(b"half").await.unwrap();
+        let tmp = w.open_path().to_path_buf();
+        drop(w);
+        for _ in 0..500 {
+            if !tmp.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(!tmp.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+        // Appending: there is no temporary file, so nothing is removed.
+        let mut w = AtomicWriter::create(target(dest.clone(), WriteMode::Append))
+            .await
+            .unwrap();
+        w.write(b"+").await.unwrap();
+        assert_eq!(w.open_path(), dest);
+        drop(w);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old+");
+    }
+
+    #[tokio::test]
+    async fn a_failed_publish_removes_the_temporary_file() {
+        for mode in [WriteMode::Overwrite, WriteMode::CreateNew] {
+            let dir = tempfile::tempdir().unwrap();
+            let dest = dir.path().join("f");
+            let mut w = AtomicWriter::create(target(dest.clone(), mode))
+                .await
+                .unwrap();
+            w.write(b"x").await.unwrap();
+            // Neither a rename nor a link replaces a folder.
+            std::fs::create_dir(&dest).unwrap();
+            assert!(w.finish(0, "").await.is_err());
+            assert!(dest.is_dir());
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
     }
 
     #[tokio::test]

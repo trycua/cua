@@ -214,22 +214,23 @@ pub trait Reg: Send + Sync {
     fn run(&self, args: &[String]) -> Option<String>;
 }
 
-/// The real `reg.exe`, without a console window.
+/// The real `reg.exe`, from the system directory, without a console window.
+#[cfg(windows)]
 pub struct RegExe;
 
+#[cfg(windows)]
 impl Reg for RegExe {
     fn run(&self, args: &[String]) -> Option<String> {
-        let mut c = std::process::Command::new("reg");
-        c.args(args)
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let reg = cua_spaces_app_core::installer::windows_system_program("reg.exe").ok()?;
+        let out = std::process::Command::new(reg)
+            .args(args)
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            c.creation_flags(CREATE_NO_WINDOW);
-        }
-        let out = c.output().ok()?;
+            .stderr(std::process::Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
         out.status
             .success()
             .then(|| String::from_utf8_lossy(&out.stdout).into_owned())

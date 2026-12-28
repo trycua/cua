@@ -6,6 +6,7 @@
 use super::geometry::Rect;
 use crate::routes::Backend;
 use anyhow::{bail, Context, Result};
+use cua_driver_core::os::Monitor;
 
 const MAX_LOGICAL_PIXELS: u64 = 64 * 1024 * 1024;
 
@@ -131,20 +132,19 @@ impl DesktopFrame {
         (self.x, self.y, self.width, self.height)
     }
 
-    pub(super) fn screen_report(self) -> (Self, serde_json::Value) {
+    pub(super) fn screen_report(self) -> (Self, Vec<Monitor>) {
         let monitors = self
             .outputs
             .iter()
-            .map(|output| {
-                let (frame_x, frame_y) = self.from_layout(output.x, output.y);
-                serde_json::json!({
-                    "name": output.name, "width": output.width, "height": output.height,
-                    "scale": output.scale, "powered": true,
-                    "frame_x": frame_x, "frame_y": frame_y,
-                })
+            .map(|output| Monitor {
+                name: output.name.clone(),
+                size: Some((output.width, output.height)),
+                scale: output.scale,
+                powered: true,
+                frame_origin: Some(self.from_layout(output.x, output.y)),
             })
             .collect();
-        (self, serde_json::Value::Array(monitors))
+        (self, monitors)
     }
 
     /// Place each output's capture at its logical rectangle inside the frame. A

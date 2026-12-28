@@ -29,6 +29,9 @@ use super::*;
 pub const DEFAULT_HOVER_DWELL_MS: u64 = 900;
 /// The longest dwell a caller may ask for.
 pub const MAX_HOVER_DWELL_MS: u64 = 5_000;
+/// The longest wait for the app to handle the enter before the motion that
+/// arms its tooltip.
+const ENTER_SETTLE: Duration = Duration::from_millis(50);
 /// After the first new popup is seen, the longest wait for it to paint before
 /// reading it.
 const POPUP_PAINT_SETTLE: Duration = Duration::from_millis(150);
@@ -38,11 +41,6 @@ const MAX_CROP_SIDE: u32 = 640;
 /// It is a separate pair from the click pair so a click never finds a master
 /// without the uinput slave it needs.
 const HOVER_KEY_SUFFIX: &str = ":hover";
-
-/// Result `path` for hovers delivered by the session's XI2 hover master.
-pub const MPX_HOVER_PATH: &str = "mpx_hover_pointer";
-/// Result `path` for a foreground hover that warped the user's real pointer.
-pub const REAL_HOVER_PATH: &str = "real_pointer_hover";
 
 #[derive(Clone, Debug)]
 pub struct VirtualPointerHover {
@@ -64,16 +62,9 @@ pub struct HoverPopup {
 pub struct HoverObservation {
     pub effect: PointerEffect,
     pub popups: Vec<HoverPopup>,
-    /// Milliseconds spent between the move and the read.
-    pub dwelled_ms: u64,
-    /// The user's core pointer, read before the move and after the read.
-    /// Informational: the driver sent the core pointer no input.
-    pub core_pointer_before: Option<(i32, i32)>,
-    pub core_pointer_after: Option<(i32, i32)>,
     /// Which pointer carried the hover: its XI2 device id, or None when the
     /// real pointer did.
     pub hover_device_id: Option<i32>,
-    pub path: &'static str,
 }
 
 pub fn hover_key(cursor_id: &str) -> String {
@@ -84,27 +75,6 @@ pub fn clamp_dwell(dwell_ms: Option<u64>) -> u64 {
     dwell_ms
         .unwrap_or(DEFAULT_HOVER_DWELL_MS)
         .clamp(50, MAX_HOVER_DWELL_MS)
-}
-
-fn core_pointer_position(display: *mut x11::xlib::Display) -> Option<(i32, i32)> {
-    let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
-    let (mut root_ret, mut child_ret) = (0, 0);
-    let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
-    let mut mask = 0u32;
-    let ok = unsafe {
-        x11::xlib::XQueryPointer(
-            display,
-            root,
-            &mut root_ret,
-            &mut child_ret,
-            &mut rx,
-            &mut ry,
-            &mut wx,
-            &mut wy,
-            &mut mask,
-        )
-    };
-    (ok != 0).then_some((rx, ry))
 }
 
 /// Take (or reuse) the session's hover master pair. No uinput slave.
@@ -187,9 +157,8 @@ fn dwell_and_observe(
     display: *mut x11::xlib::Display,
     before: PointerObservation<'_>,
     end: Instant,
-) -> (PointerEffect, Vec<HoverPopup>, u64) {
+) -> (PointerEffect, Vec<HoverPopup>) {
     use cua_driver_core::desktop_state::{desktop, DesktopMode};
-    let started = Instant::now();
     let popup = || {
         hover_popups(&before.popups, before.probe.popup_windows())
             .first()
@@ -219,7 +188,6 @@ fn dwell_and_observe(
             });
         }
     }
-    let dwelled_ms = started.elapsed().as_millis() as u64;
     let effect = before.finish(display);
     let popups = effect
         .popups
@@ -231,7 +199,7 @@ fn dwell_and_observe(
             popup,
         })
         .collect();
-    (effect, popups, dwelled_ms)
+    (effect, popups)
 }
 
 /// Hover the target window at a screen point through the session's XI2 hover
@@ -248,18 +216,11 @@ pub fn send_virtual_pointer_hover(
     with_display(|display| {
         let probe = probe_after_sync(display)?;
         check_point(&probe, hover.target_window, hover.x, hover.y)?;
-        let saved = probe.focus_pair();
         let ids =
             ensure_hover_master_for_session(display, &mut pool, &key, crate::desktop::kde_x11())?;
-        observe_hover(
-            req,
-            display,
-            &probe,
-            saved,
-            hover,
-            Some(ids.pointer_id),
-            |x, y| warp_master_pointer(req, display, ids, x, y),
-        )
+        observe_hover(req, display, &probe, hover, Some(ids.pointer_id), |x, y| {
+            warp_master_pointer(req, display, ids, x, y)
+        })
     })
 }
 
@@ -297,15 +258,9 @@ pub fn send_real_pointer_hover(
 ) -> Result<HoverObservation> {
     with_display(|display| {
         let probe = focus_guard::X::on(connect_x11_for_input(req)?)?;
-        observe_hover(
-            req,
-            display,
-            &probe,
-            probe.focus_pair(),
-            hover,
-            None,
-            |x, y| warp_real_pointer(req, &probe.conn, probe.root, x, y),
-        )
+        observe_hover(req, display, &probe, hover, None, |x, y| {
+            warp_real_pointer(req, &probe.conn, probe.root, x, y)
+        })
     })
 }
 
@@ -313,17 +268,14 @@ fn observe_hover(
     req: Request<'_>,
     display: *mut x11::xlib::Display,
     probe: &focus_guard::X,
-    saved: (Option<Window>, Window),
     hover: &VirtualPointerHover,
     hover_device_id: Option<i32>,
     warp: impl Fn(i32, i32) -> Result<()>,
 ) -> Result<HoverObservation> {
     // The approach can already reveal a hover-only control.
-    let core_before = core_pointer_position(display);
     let before = PointerObservation::read(
         display,
         probe,
-        saved,
         Some(hover.target_window),
         (hover.x, hover.y),
     );
@@ -333,12 +285,9 @@ fn observe_hover(
     );
     // GTK arms the tooltip timer on motion after the enter.
     warp(nx, ny)?;
-    sleep(Duration::from_millis(50));
+    settle_pointer(hover.target_window, ENTER_SETTLE);
     warp(hover.x, hover.y)?;
-    if hover_device_id.is_none() {
-        sleep(Duration::from_millis(50));
-    }
-    let (effect, popups, dwelled_ms) = dwell_and_observe(
+    let (effect, popups) = dwell_and_observe(
         display,
         before,
         req.deadline(Duration::from_millis(hover.dwell_ms)),
@@ -346,15 +295,7 @@ fn observe_hover(
     Ok(HoverObservation {
         effect,
         popups,
-        dwelled_ms,
-        core_pointer_before: core_before,
-        core_pointer_after: core_pointer_position(display),
         hover_device_id,
-        path: if hover_device_id.is_some() {
-            MPX_HOVER_PATH
-        } else {
-            REAL_HOVER_PATH
-        },
     })
 }
 

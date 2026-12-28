@@ -4,19 +4,33 @@ This server provides a REST API for managing a pool of Environment instances,
 enabling parallel environment execution for RL training.
 
 Usage:
-    OSGYM_ALLOWED_IPS=127.0.0.1 python -m cua_bench_rl.workers.worker_server --port 8001
+    python -m cua_bench_rl.workers.worker_server --port 8001 --task-root ./tasks
+
+Every endpoint except /health needs ``Authorization: Bearer <token>``. The token is
+random unless set, and CBEnvWorkerClient on the same machine finds it by itself.
+Requests from web pages (any request with an ``Origin`` header) are refused.
 
 Environment Variables:
+    OSGYM_WORKER_TOKEN: Bearer token (default: random, stored in the runtime directory)
+    OSGYM_TASK_ROOTS: Folders /reset may load tasks from, separated like PATH
+        (default: the working directory)
+    OSGYM_ALLOWED_HOSTS: Comma-separated Host names accepted besides loopback
     OSGYM_ALLOWED_IPS: Comma-separated list of allowed IP addresses (default: 127.0.0.1)
+    OSGYM_RUNTIME_DIR: Where token files are kept (default: ~/.cua-bench-rl/workers)
 """
 
 import argparse
 import asyncio
 import base64
+import logging
+import math
+import numbers
 import os
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 # Import cua_bench components
@@ -37,8 +51,12 @@ from cua_bench.types import (
     WaitAction,
 )
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+
+from . import worker_security as security
+
+logger = logging.getLogger(__name__)
 
 # Maximum number of environments per server
 MAX_ENVS = 2
@@ -72,39 +90,65 @@ _server_loop: Optional[asyncio.AbstractEventLoop] = None
 # Pending close() calls, kept referenced until they finish.
 _pending_closes: set = set()
 
-# FastAPI app
-app = FastAPI(title="CUA-Bench Worker Server", version="0.1.0")
-
-# Add CORS middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Serializes /reset: it releases every env, so an overlapping one (a client retrying
+# after a timeout) must wait until the first has stored its env, or that env leaks.
+_reset_lock = asyncio.Lock()
 
 
-# --- IP Filtering Middleware ---
-@app.middleware("http")
-async def ip_filter_middleware(request: Request, call_next):
-    """Filter requests by IP address."""
-    allowed_ips = os.environ.get("OSGYM_ALLOWED_IPS", "127.0.0.1").split(",")
-    allowed_ips = [ip.strip() for ip in allowed_ips if ip.strip()]
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
+    """Publish the token to local clients while the server runs."""
+    token = os.environ.get(security.TOKEN_ENV)
+    port = os.environ.get(security.PORT_ENV)
+    if not token or not port:
+        yield
+        return
+    path = security.store_token(int(port), token)
+    logger.info("Worker token stored in %s", path)
+    try:
+        yield
+    finally:
+        security.remove_token(int(port), token)
 
+
+# FastAPI app. No CORS middleware: browsers must not be able to read any response.
+app = FastAPI(title="CUA-Bench Worker Server", version="0.1.0", lifespan=_lifespan)
+
+
+# --- Access Control Middleware ---
+def _deny_reason(request: Request) -> Optional[tuple[int, str]]:
+    """Return the (status, detail) to refuse ``request`` with, or None to serve it."""
+    hosts = request.headers.getlist("host")
+    allowed_hosts = security.split_list(os.environ.get(security.ALLOWED_HOSTS_ENV, ""))
+    if len(hosts) != 1 or not security.is_allowed_host(hosts[0], allowed_hosts):
+        return 403, "Access denied: Host header not allowed"
+
+    if "origin" in request.headers:
+        return 403, "Access denied: requests from web pages are not allowed"
+
+    allowed_ips = security.split_list(os.environ.get(security.ALLOWED_IPS_ENV, "127.0.0.1"))
     client_ip = request.client.host if request.client else "unknown"
-
-    # Allow localhost variants (including "testclient" for FastAPI TestClient)
-    localhost_variants = ["127.0.0.1", "::1", "localhost", "testclient"]
-    if client_ip in localhost_variants:
+    if security.is_loopback(client_ip):
         client_ip = "127.0.0.1"
-
     if allowed_ips and client_ip not in allowed_ips:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Access denied: IP {client_ip} not in allowed list",
-        )
+        return 403, f"Access denied: IP {client_ip} not in allowed list"
 
+    # The raw path, not request.url.path, which is rebuilt from the Host header.
+    if request.scope["path"] != "/health" and not security.is_authorized(
+        request.headers.get("authorization"), os.environ.get(security.TOKEN_ENV)
+    ):
+        return 401, "Missing or invalid worker token"
+    return None
+
+
+@app.middleware("http")
+async def access_control_middleware(request: Request, call_next):
+    """Refuse requests that do not come from the worker's owner."""
+    denied = _deny_reason(request)
+    if denied is not None:
+        status, detail = denied
+        headers = {"WWW-Authenticate": "Bearer"} if status == 401 else None
+        return JSONResponse({"detail": detail}, status_code=status, headers=headers)
     return await call_next(request)
 
 
@@ -143,8 +187,9 @@ class StepResponse(BaseModel):
     """Response body for /step endpoint."""
 
     screenshot: str  # Base64-encoded screenshot
-    reward: float
+    reward: Optional[float]  # None when the grader failed: there is no valid reward
     done: bool
+    grader_error: Optional[str] = None
 
 
 class ScreenshotResponse(BaseModel):
@@ -309,6 +354,17 @@ def serialize_action(action: Action) -> Dict[str, Any]:
     return result
 
 
+def parse_reward(result: Any) -> float:
+    """Extract the reward from a grader result, or raise ValueError if it has none."""
+    if isinstance(result, list) and result:
+        result = result[0]
+    elif isinstance(result, dict) and "reward" in result:
+        result = result["reward"]
+    if not isinstance(result, numbers.Real) or not math.isfinite(result):
+        raise ValueError(f"The grader returned no finite reward: {result!r}")
+    return float(result)
+
+
 # --- Timeout Management ---
 def _timeout_checker():
     """Background thread that releases inactive environments."""
@@ -340,11 +396,24 @@ async def reset(request: ResetRequest):
     """Reset environment to a task.
 
     This endpoint:
-    1. Releases all active environments first
-    2. Gets an available environment slot from the pool
-    3. Creates/resets the environment to the specified task
-    4. Returns the initial screenshot and task instruction
+    1. Checks that the task is inside the allowed task roots
+    2. Releases all active environments
+    3. Gets an available environment slot from the pool
+    4. Creates/resets the environment to the specified task
+    5. Returns the initial screenshot and task instruction
     """
+    try:
+        task_dir = security.resolve_task_dir(request.env_path, security.task_roots_from_env())
+    except security.TaskPathError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    if not (task_dir / "main.py").is_file():
+        raise HTTPException(status_code=400, detail=f"No main.py in task {request.env_path}")
+
+    async with _reset_lock:
+        return await _reset_env(request, task_dir)
+
+
+async def _reset_env(request: ResetRequest, task_dir: Path) -> ResetResponse:
     global _server_loop
     _server_loop = asyncio.get_running_loop()
 
@@ -354,9 +423,10 @@ async def reset(request: ResetRequest):
     # Get available env from pool
     env_id = _get_available_env(request.timeout)
 
+    env = None
     try:
         # Create environment
-        env = make(request.env_path, split=request.split)
+        env = make(str(task_dir), split=request.split)
 
         # Reset to task
         screenshot, task_cfg = await env.reset(task_id=request.task_index)
@@ -390,8 +460,12 @@ async def reset(request: ResetRequest):
         )
 
     except Exception as e:
-        # Release env on error
+        # Release the slot; an env that was never stored in env_map is closed here.
+        with env_lock:
+            stored = env_id in env_map
         _release_env(env_id)
+        if env is not None and not stored:
+            _close_env_soon(env)
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -399,7 +473,9 @@ async def reset(request: ResetRequest):
 async def step(request: StepRequest):
     """Execute an action in the environment.
 
-    Returns the resulting screenshot, reward (if done), and done flag.
+    Returns the resulting screenshot, reward (if done), and done flag. If the grader
+    fails, ``reward`` is None and ``grader_error`` says why: a broken grader says
+    nothing about the model, so it must not look like a reward of 0.
     """
     state = _get_env(request.env_id)
 
@@ -412,21 +488,17 @@ async def step(request: StepRequest):
 
         # Check if done
         done = isinstance(action, DoneAction)
-        reward = 0.0
+        reward: Optional[float] = 0.0
+        grader_error = None
 
         if done:
             # Run evaluation
             try:
-                result = await state.env.evaluate()
-                if isinstance(result, (int, float)):
-                    reward = float(result)
-                elif isinstance(result, list) and len(result) > 0:
-                    reward = float(result[0])
-                elif isinstance(result, dict) and "reward" in result:
-                    reward = float(result["reward"])
-            except Exception:
-                # Evaluation may not be implemented
-                pass
+                reward = parse_reward(await state.env.evaluate())
+            except Exception as e:
+                logger.exception("Grader failed for task %s", state.env_path)
+                reward = None
+                grader_error = f"{type(e).__name__}: {e}"
 
             # Release environment
             _release_env(request.env_id)
@@ -438,6 +510,7 @@ async def step(request: StepRequest):
             screenshot=screenshot_b64,
             reward=reward,
             done=done,
+            grader_error=grader_error,
         )
 
     except Exception as e:
@@ -493,22 +566,75 @@ async def health():
 
 
 # --- CLI Entry Point ---
-def main():
+def main(argv: Optional[List[str]] = None):
     """Run the worker server."""
     parser = argparse.ArgumentParser(description="CUA-Bench Worker Server")
-    parser.add_argument("--host", default="0.0.0.0", help="Host to bind to")
+    parser.add_argument("--host", default="127.0.0.1", help="Host to bind to")
     parser.add_argument("--port", type=int, default=8001, help="Port to bind to")
     parser.add_argument("--reload", action="store_true", help="Enable auto-reload")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow a --host other machines can reach (the token is still required)",
+    )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=[],
+        help="Host name clients may use besides loopback and --host (repeatable)",
+    )
+    parser.add_argument(
+        "--task-root",
+        action="append",
+        default=[],
+        help="Folder /reset may load tasks from (repeatable; default: working directory)",
+    )
+    parser.add_argument(
+        "--token-file",
+        type=Path,
+        help=f"File holding the bearer token (default: ${security.TOKEN_ENV}, or random)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        security.check_bind_host(args.host, args.allow_remote)
+        if args.token_file is not None:
+            token = args.token_file.read_text().strip()
+        else:
+            token = os.environ.get(security.TOKEN_ENV) or security.generate_token()
+        security.check_token_strength(token)
+        if args.task_root:
+            roots = security.resolve_task_roots(args.task_root)
+        else:
+            roots = security.task_roots_from_env()
+    except (OSError, ValueError) as e:
+        parser.error(str(e))
+
+    allowed_hosts = security.split_list(os.environ.get(security.ALLOWED_HOSTS_ENV, ""))
+    allowed_hosts += args.allowed_host
+    if not security.is_wildcard(args.host):
+        allowed_hosts.append(args.host)
+
+    # uvicorn imports the app afresh (again on every reload), so the settings travel
+    # through the environment. The roots are resolved now, so a task that changes the
+    # working directory cannot move them.
+    os.environ[security.TOKEN_ENV] = token
+    os.environ[security.PORT_ENV] = str(args.port)
+    os.environ[security.ALLOWED_HOSTS_ENV] = ",".join(allowed_hosts)
+    os.environ[security.TASK_ROOTS_ENV] = os.pathsep.join(str(root) for root in roots)
 
     import uvicorn
 
-    uvicorn.run(
-        "cua_bench_rl.workers.worker_server:app",
-        host=args.host,
-        port=args.port,
-        reload=args.reload,
-    )
+    app_path = "cua_bench_rl.workers.worker_server:app"
+    if args.reload:
+        uvicorn.run(app_path, host=args.host, port=args.port, reload=True)
+        return
+    # Bind before the app starts: if the port is taken this exits here, before the app
+    # could overwrite the token file of the worker that holds the port.
+    config = uvicorn.Config(app_path, host=args.host, port=args.port)
+    sock = config.bind_socket()
+    os.environ[security.PORT_ENV] = str(sock.getsockname()[1])
+    uvicorn.Server(config).run(sockets=[sock])
 
 
 if __name__ == "__main__":

@@ -133,8 +133,6 @@ pub struct MicroVmReport {
     pub init: Option<PathBuf>,
     pub pasta: Option<PathBuf>,
     pub sqfstar: Option<PathBuf>,
-    #[serde(default)]
-    pub debugfs: Option<PathBuf>,
     /// The guest init is statically linked (a dynamic one cannot boot).
     #[serde(default)]
     pub init_static: bool,
@@ -168,7 +166,6 @@ impl MicroVmReport {
         }
         for (what, have) in [
             ("pasta (passt)", &self.pasta),
-            ("debugfs (e2fsprogs)", &self.debugfs),
             ("mkfs.ext4 (e2fsprogs)", &self.mkfs_ext4),
             ("iptables", &self.iptables),
             ("ip (iproute2)", &self.ip),
@@ -1309,12 +1306,13 @@ async fn hyperv_status(
     let hv = hyperv::probe().await;
     let pick = match setting {
         Backend::Hyperv => true,
-        _ => {
-            hyperv::provisioned()
-                || (!wsl::provisioned()
-                    && matches!(hv, Probe::Available { .. })
-                    && matches!(wsl::probe(&wsl::WslExe).await, wsl::Probe::Unavailable(_)))
-        }
+        _ => match managed::windows_runtime() {
+            Some(there) => there == Backend::Hyperv,
+            None => {
+                matches!(hv, Probe::Available { .. })
+                    && matches!(wsl::probe(&wsl::WslExe).await, wsl::Probe::Unavailable(_))
+            }
+        },
     };
     let picked = pick
         && (source == managed::LinuxSource::Builtin

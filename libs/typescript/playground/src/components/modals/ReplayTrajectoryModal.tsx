@@ -1,9 +1,14 @@
 import { Loader2, Play, X } from 'lucide-react';
-import { memo, useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import TrajectoryViewer from '../TrajectoryViewer';
 import { usePlaygroundTelemetry } from '../../telemetry';
+import { fetchBounded } from '../../utils/boundedFetch';
 import { inferRuns } from '../../utils/trajectory';
 import type { AgentMessage } from '../../types';
+
+const MIB = 1024 * 1024;
+// The server prepares the replay before it answers
+const REPLAY_IDLE_TIMEOUT_MS = 120_000;
 
 // Memoized wrapper to prevent TrajectoryViewer from re-rendering due to parent state changes
 const MemoizedTrajectoryViewer = memo(TrajectoryViewer);
@@ -39,8 +44,12 @@ interface ReplayResponse {
   turns: ReplayTurn[];
 }
 
-export default function ReplayTrajectoryModal({
-  isOpen,
+/** The key gives every chat and every opening its own state, so nothing carries over between them. */
+export default function ReplayTrajectoryModal(props: ReplayTrajectoryModalProps) {
+  return props.isOpen ? <ReplayTrajectory key={props.sessionId} {...props} /> : null;
+}
+
+function ReplayTrajectory({
   onClose,
   sessionId,
   chatTitle,
@@ -56,23 +65,24 @@ export default function ReplayTrajectoryModal({
   const [title, setTitle] = useState(chatTitle || 'Chat Replay');
   const { trackTrajectoryReplayed } = usePlaygroundTelemetry();
 
-  // Track if we've already initialized to prevent re-runs
-  const hasInitializedRef = useRef(false);
-  // Track the current loaded run to prevent re-generation
-  const loadedRunIndexRef = useRef<number | null>(null);
+  // Read once when the modal opens: a run in progress keeps adding messages
+  const initialMessagesRef = useRef(propMessages);
+  const trackReplayedRef = useRef(trackTrajectoryReplayed);
+  trackReplayedRef.current = trackTrajectoryReplayed;
 
-  // Fetch run information - only run once when modal opens
+  // Fetch run information
   useEffect(() => {
-    if (!isOpen || hasInitializedRef.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const messages = initialMessagesRef.current;
 
     const fetchRuns = async () => {
       setLoading(true);
-      hasInitializedRef.current = true;
 
       try {
         // If messages are passed directly, infer runs locally
-        if (propMessages && propMessages.length > 0) {
-          const inferredRuns = inferRuns(propMessages);
+        if (messages && messages.length > 0) {
+          const inferredRuns = inferRuns(messages);
           setRuns(
             inferredRuns.map((run) => ({
               index: run.index,
@@ -92,12 +102,16 @@ export default function ReplayTrajectoryModal({
           }
         } else {
           // Fetch from API
-          const response = await fetch(`/api/chat/${sessionId}/export`);
+          const { response, body } = await fetchBounded(`/api/chat/${sessionId}/export`, {
+            maxBytes: 10 * MIB,
+            signal,
+          });
           if (!response.ok) {
             throw new Error('Failed to fetch run information');
           }
 
-          const data = await response.json();
+          const data = JSON.parse(await body.text());
+          if (signal.aborted) return;
           setRuns(data.runs || []);
           setTitle(data.chatTitle || 'Chat Replay');
 
@@ -112,34 +126,31 @@ export default function ReplayTrajectoryModal({
           }
         }
       } catch (error) {
-        console.error('Failed to fetch runs:', error);
+        if (!signal.aborted) console.error('Failed to fetch runs:', error);
       } finally {
-        setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     };
 
     fetchRuns();
-  }, [isOpen, sessionId, propMessages]);
-
-  // Reset initialization when modal closes
-  useEffect(() => {
-    if (!isOpen) {
-      hasInitializedRef.current = false;
-      loadedRunIndexRef.current = null;
-    }
-  }, [isOpen]);
+    return () => controller.abort();
+  }, [sessionId]);
 
   // Generate trajectory files for the selected run
-  const generateTrajectoryForRun = useCallback(
-    async (runIndex: number) => {
-      // Prevent re-generating if already loaded for this run
-      if (loadedRunIndexRef.current === runIndex) return;
+  useEffect(() => {
+    if (selectedRunIndex === null || loading) return;
+    const controller = new AbortController();
+    const { signal } = controller;
 
+    const generateTrajectory = async (runIndex: number) => {
       setGeneratingTrajectory(true);
       setTrajectoryFiles(null);
 
       try {
-        const response = await fetch(`/api/chat/${sessionId}/export`, {
+        const { response, body } = await fetchBounded(`/api/chat/${sessionId}/export`, {
+          maxBytes: 100 * MIB,
+          idleTimeoutMs: REPLAY_IDLE_TIMEOUT_MS,
+          signal,
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ runIndices: [runIndex], format: 'replay' }),
@@ -149,7 +160,7 @@ export default function ReplayTrajectoryModal({
           throw new Error('Failed to generate trajectory');
         }
 
-        const data = await response.json();
+        const data = JSON.parse(await body.text());
         // withErrorHandling wraps in { result, _meta }
         const replay: ReplayResponse = data.result ?? data;
 
@@ -157,11 +168,15 @@ export default function ReplayTrajectoryModal({
         const screenshotResults = await Promise.allSettled(
           replay.turns.map(async (turn) => {
             if (!turn.screenshotSignedUrl) return null;
-            const imgResponse = await fetch(turn.screenshotSignedUrl);
-            if (!imgResponse.ok) return null;
-            return imgResponse.blob();
+            const { response: imgResponse, body: image } = await fetchBounded(
+              turn.screenshotSignedUrl,
+              { maxBytes: 50 * MIB, signal }
+            );
+            return imgResponse.ok ? image : null;
           })
         );
+
+        if (signal.aborted) return;
 
         // Build File[] array with proper webkitRelativePath
         const files: File[] = [];
@@ -195,27 +210,19 @@ export default function ReplayTrajectoryModal({
           files.push(jsonFile);
         }
 
-        loadedRunIndexRef.current = runIndex;
         setTrajectoryFiles(files);
         setTrajectoryKey((prev) => prev + 1);
-        trackTrajectoryReplayed({ runIndex });
+        trackReplayedRef.current({ runIndex });
       } catch (error) {
-        console.error('Failed to generate trajectory:', error);
+        if (!signal.aborted) console.error('Failed to generate trajectory:', error);
       } finally {
-        setGeneratingTrajectory(false);
+        if (!signal.aborted) setGeneratingTrajectory(false);
       }
-    },
-    [sessionId, trackTrajectoryReplayed]
-  );
+    };
 
-  // Load trajectory when run is selected
-  useEffect(() => {
-    if (selectedRunIndex !== null && !loading && loadedRunIndexRef.current !== selectedRunIndex) {
-      generateTrajectoryForRun(selectedRunIndex);
-    }
-  }, [selectedRunIndex, loading, generateTrajectoryForRun]);
-
-  if (!isOpen) return null;
+    generateTrajectory(selectedRunIndex);
+    return () => controller.abort();
+  }, [selectedRunIndex, loading, sessionId]);
 
   const selectedRun = runs.find((r) => r.index === selectedRunIndex);
 

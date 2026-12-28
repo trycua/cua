@@ -361,24 +361,23 @@ pub fn ensure_parent(p: &std::path::Path) -> Result<(), CuaError> {
     Ok(())
 }
 
-/// Writes a file readable only by the owner (0600 on Unix).
+/// Writes a file readable only by the owner (0600 on Unix): a new temporary
+/// file with a random name beside `p`, synced, then renamed over it. A
+/// symlink at `p` is replaced, not followed.
 pub fn write_private(p: &std::path::Path, data: &[u8]) -> Result<(), CuaError> {
     // A test must never write tokens or credentials into the real ~/.cua.
     cua_home::guard_write(p).map_err(internal)?;
     ensure_parent(p)?;
-    let tmp = p.with_extension("tmp");
-    {
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp).map_err(internal)?;
-        f.write_all(data).map_err(internal)?;
-    }
-    std::fs::rename(&tmp, p).map_err(internal)
+    let dir = p
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    // Created exclusively, and 0600 on Unix.
+    let mut f = tempfile::NamedTempFile::new_in(dir).map_err(internal)?;
+    f.write_all(data).map_err(internal)?;
+    f.as_file().sync_all().map_err(internal)?;
+    f.persist(p).map_err(|e| internal(e.error))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -908,6 +907,50 @@ pub fn exit_on_ctrl_c() {
             std::process::exit(130);
         }
     });
+}
+
+#[cfg(test)]
+mod write_private_tests {
+    use super::write_private;
+
+    #[test]
+    fn concurrent_writers_leave_one_whole_file() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("sub/state.json");
+        let whole = |i: u8| vec![b'a' + i; 64 * 1024];
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let (p, data) = (&p, whole(i));
+                s.spawn(move || {
+                    // Windows can refuse a rename while another one is under
+                    // way; the file must be whole all the same.
+                    let r = write_private(p, &data);
+                    assert!(r.is_ok() || cfg!(windows), "{r:?}");
+                });
+            }
+        });
+        let got = std::fs::read(&p).unwrap();
+        assert!((0..8).any(|i| got == whole(i)));
+        assert_eq!(std::fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_followed_and_the_file_is_owner_only() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let d = tempfile::tempdir().unwrap();
+        let other = d.path().join("other");
+        std::fs::write(&other, "kept").unwrap();
+        let p = d.path().join("state.json");
+        symlink(&other, &p).unwrap();
+        symlink(&other, d.path().join("state.tmp")).unwrap();
+        write_private(&p, b"new").unwrap();
+        assert_eq!(std::fs::read(&other).unwrap(), b"kept");
+        let m = std::fs::symlink_metadata(&p).unwrap();
+        assert!(m.is_file());
+        assert_eq!(m.permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read(&p).unwrap(), b"new");
+    }
 }
 
 #[cfg(test)]

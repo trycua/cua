@@ -69,7 +69,7 @@ const clock = () => {
   return { now: () => t, advance: (ms: number) => void (t += ms) };
 };
 const flush = async () => {
-  for (let i = 0; i < 10; i++) await Promise.resolve();
+  for (let i = 0; i < 60; i++) await Promise.resolve();
 };
 
 function driver(b: Backend, store = testStore(), c = clock()) {
@@ -186,6 +186,7 @@ describe("the outbox driver (the core's rules, run against a backend)", () => {
     const c = clock();
     const { d } = driver(b, testStore(), c);
     const first = await d.send({ space: "relay:a", text: "first" });
+    await flush(); // refused once before the second one is written
     const second = await d.send({ space: "relay:a", text: "second" });
     first.done.catch(() => {});
     for (let i = 0; i < 6; i++) {

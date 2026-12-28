@@ -8,7 +8,49 @@ use std::path::{Component, Path, PathBuf};
 
 use cua_proto::env::v1::{EntryInfo, FileType};
 
+use tonic::Status;
+
+use crate::error::io_status;
 use crate::util::timestamp;
+
+/// Opens a file that a caller names, without waiting on it: opening a named
+/// pipe blocks until something opens its other end, which would hold a
+/// blocking thread for as long as the caller likes. Pipes are refused.
+/// Blocking.
+pub fn open_no_pipe(
+    options: &mut std::fs::OpenOptions,
+    path: &Path,
+) -> Result<std::fs::File, Status> {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NONBLOCK);
+    let file = options.open(path).map_err(|e| io_status(&e, path))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        let meta = file.metadata().map_err(|e| io_status(&e, path))?;
+        if meta.file_type().is_fifo() {
+            return Err(crate::error::invalid(format!(
+                "{}: is a named pipe",
+                path.display()
+            )));
+        }
+    }
+    Ok(file)
+}
+
+/// [`open_no_pipe`] for reading. Blocking.
+pub fn open_for_read(path: &Path) -> Result<std::fs::File, Status> {
+    open_no_pipe(std::fs::OpenOptions::new().read(true), path)
+}
+
+/// [`open_for_read`] on a blocking thread.
+pub async fn open_for_read_async(path: &Path) -> Result<tokio::fs::File, Status> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || open_for_read(&path))
+        .await
+        .map_err(|e| crate::error::internal(e.to_string()))?
+        .map(tokio::fs::File::from_std)
+}
 
 /// Expands `~`, resolves relative paths against `workdir` (else `home`) and
 /// normalizes `.`/`..` lexically (symlinks are not resolved).

@@ -561,6 +561,10 @@ impl<L: Journal> Journal for SealedLog<L> {
         self.inner.replicated()
     }
 
+    fn term(&self) -> u64 {
+        self.inner.term()
+    }
+
     async fn append(&self, from: u64, entries: Vec<LogEntry>) -> Result<u64, JournalError> {
         let cached = {
             let last = self.last.lock().expect("last append");

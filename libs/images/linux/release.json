@@ -79,6 +79,10 @@
         "docker"
       ],
       "run": [
+        "{root}/scripts/images/with-spacesd-digest.sh",
+        "{spacesd_source}",
+        "{spacesd_version}",
+        "{arch}",
         "{cua}",
         "images",
         "build",
@@ -414,7 +418,7 @@
       "phase": "push",
       "per_arch": true,
       "requires": [
-        "docker"
+        "crane|docker"
       ],
       "run": [
         "{root}/scripts/images/release-push.sh",

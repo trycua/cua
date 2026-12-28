@@ -1,6 +1,7 @@
 """share-a-link: ``cua.share`` makes a link to a file and to a port that a
 real daemon owns and serves: private by default (only the owner opens it),
-public with a TTL, listed, checked, stopped, and refused for bad input.
+listed, checked, stopped, and refused for bad input. A public link needs the
+user's confirmation, which this daemon cannot ask for, so it is refused.
 
 hermetic: a real ``cua daemon`` that is a relay host; the relay and the
 host's cua-spacesd are fixtures/share_relay.py.
@@ -59,18 +60,23 @@ async def _flow(d: e2e.ShareDaemon, tmp_path, app_port: int) -> None:
     assert await c.stop_share("dash") == [p.id]
     assert d.get(p.url, "owner")[0] == 404
 
-    # A public share needs no sign-in, and a folder lists read-only.
-    pub = await c.share(str(tmp_path), access=cua.ShareAccess.PUBLIC, ttl_seconds=60)
-    assert "/share/pub/" in pub.url and pub.expires_at_unix is not None
-    code, body = d.get(pub.url)
+    # Nobody can confirm a public share here: refused, and nothing is shared.
+    with pytest.raises(cua.CuaError.PermissionDenied):
+        await c.share(str(tmp_path), access=cua.ShareAccess.PUBLIC, ttl_seconds=60)
+    assert {s.id for s in await c.shares()} == {f.id}
+
+    # A folder lists read-only, and a TTL works on a private share too.
+    site = await c.share(str(tmp_path), ttl_seconds=60)
+    assert site.expires_at_unix is not None
+    code, body = d.get(site.url, "owner")
     assert code == 200 and b"report.html" in body
-    assert d.get(pub.url + "../../etc/passwd")[0] in (400, 403, 404)
+    assert d.get(site.url + "../../etc/passwd", "owner")[0] in (400, 403, 404)
 
     # The daemon owns shares: another client sees them, a stop ends them.
     again = d.client()
-    assert {s.id for s in await again.shares()} == {f.id, pub.id}
-    assert set(await again.stop_all_shares()) == {f.id, pub.id}
-    assert d.get(pub.url)[0] == 404
+    assert {s.id for s in await again.shares()} == {f.id, site.id}
+    assert set(await again.stop_all_shares()) == {f.id, site.id}
+    assert d.get(site.url, "owner")[0] == 404
     assert await c.shares() == []
 
     # Bad input.

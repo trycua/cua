@@ -1,0 +1,16 @@
+{
+  "name": "cua-bubblewrap",
+  "private": true,
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "dependencies": {
+    "@bubblewrap/cli": "1.28.1",
+    "@bubblewrap/core": "1.28.1"
+  },
+  "overrides": {
+    "extract-zip": "npm:@electron-internal/extract-zip@1.0.10",
+    "file-type": "21.3.4",
+    "tar": "8.0.2"
+  }
+}

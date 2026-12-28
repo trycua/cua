@@ -79,8 +79,8 @@ pub struct ServerConfig {
     pub downloads_dir: Option<PathBuf>,
     /// Home directory app-session imports land in (default `$HOME`).
     pub teleport_home: Option<PathBuf>,
-    /// Where import ledgers live (default `/run/cua/teleport-ledger` when
-    /// `/run/cua` is writable, else `<data_dir>/teleport/ledger`).
+    /// Where import ledgers, and the files imports replaced, live (default
+    /// `<data_dir>/teleport/ledger`).
     pub teleport_ledger_dir: Option<PathBuf>,
     /// Force the polling filesystem watcher (for filesystems without inotify
     /// / FSEvents support, e.g. some gVisor and network mounts).
@@ -100,11 +100,15 @@ pub struct ServerConfig {
     /// never write into a real data dir; the `cua-spacesd` binary turns it
     /// on unless `--no-access-log`.
     pub access_log: bool,
-    /// The machine-id files `Init{new_machine}` rewrites. Empty by default
-    /// so embedders and tests never touch the machine they run on; the
-    /// `cua-spacesd` binary sets systemd's and dbus's
+    /// The machine-id files `Init{new_machine}` rewrites; the first is also
+    /// what this guest is called ([`crate::identity::os_identity`]). Empty by
+    /// default so embedders and tests never touch the machine they run on;
+    /// the `cua-spacesd` binary sets systemd's and dbus's
     /// ([`crate::identity::MACHINE_ID_PATHS`]) on Linux.
     pub machine_id_files: Vec<PathBuf>,
+    /// The platform UUID of a guest without machine-id files (macOS,
+    /// Windows). Set by the `cua-spacesd` binary.
+    pub platform_uuid: Option<String>,
     /// The cua-spacesd executable `FilesystemService` starts as
     /// `cua-spacesd fs-as --user NAME` to act as another user. `None`: this
     /// executable when it is cua-spacesd. Only for embedders and tests whose
@@ -162,6 +166,7 @@ impl Default for ServerConfig {
             cursor_probe: true,
             access_log: false,
             machine_id_files: Vec::new(),
+            platform_uuid: None,
             fs_helper_exe: None,
             fs_helper_for_self: false,
         }

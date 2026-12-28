@@ -166,7 +166,7 @@ enum UICapture {
             model.store.showFixture(Fixtures.thread(for: id))
         }
         model.store.showFixture(Thread(botID: "cos", messages: designThread))
-        _ = model.routines.create(botID: "inbox", title: "Morning inbox sweep",
+        _ = try? model.routines.create(botID: "inbox", title: "Morning inbox sweep",
                                   prompt: "Triage the inbox and draft replies.",
                                   schedule: .dailyAt(hour: 8, minute: 0))
         if model.groups.chats.isEmpty {
@@ -614,7 +614,7 @@ enum UICapture {
         // editor makes — so what is photographed is the populated panel and not
         // an empty state.
         model.open(.thread(botID))
-        _ = model.routines.create(botID: botID,
+        _ = try? model.routines.create(botID: botID,
                                   title: "Morning check",
                                   prompt: "Summarise anything new and stop.",
                                   schedule: .dailyAt(hour: 9, minute: 0))

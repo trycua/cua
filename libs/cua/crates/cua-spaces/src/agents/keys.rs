@@ -1536,6 +1536,10 @@ impl AgentKeys {
         if !todo.is_empty() {
             let client = reqwest::Client::builder()
                 .timeout(Duration::from_secs(6))
+                // A redirect would carry `x-api-key` / `x-goog-api-key` on to
+                // whatever host it names (only `Authorization` is dropped on
+                // the way), and that host's answer says nothing of the key.
+                .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .map_err(|e| Error::Agent(e.to_string()))?;
             let mut rejected: Vec<(String, u64)> = vec![];
@@ -3139,6 +3143,32 @@ mod tests {
             .unwrap()
             .is_err()
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A provider's redirect is no answer about the key, and the key goes to no other host.
+    #[tokio::test]
+    async fn a_key_check_never_follows_a_redirect_with_the_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (elsewhere, hits) = provider().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = CheckEndpoints::all_at(&format!("http://{}/", listener.local_addr().unwrap()));
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut vec![0u8; 4096]).await;
+                let answer = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: {elsewhere}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        let (keys, dir) = temp_keys();
+        keys.set("anthropic", None, "sk-ant-moved-4444-abcd")
+            .unwrap();
+        keys.set("google", None, "AIza-moved-5555-wxyz").unwrap();
+        let report = keys.recheck(&ep).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(report.keys.iter().all(|k| !k.expired), "nobody refused it");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

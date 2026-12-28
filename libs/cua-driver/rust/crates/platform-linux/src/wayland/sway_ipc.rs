@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use super::compositor::{focused_pid, tree_transaction, Body, Focused, Listing, WaylandCompositor};
+use super::compositor::{focus_in_tree, focused_pid, Focused, Listing, WaylandCompositor};
 use super::compositor_peer::declares_desktop;
 use super::foreign_toplevel::list_windows_with_sway;
 use super::windows::foreign_windows;
@@ -109,12 +109,19 @@ struct Rect {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+struct WindowProperties {
+    class: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 struct Node {
     id: u64,
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    app_id: String,
+    // Sway sends `null` for the name of an unnamed container and for the app
+    // id of an Xwayland window, whose class it then sends over
+    // foreign-toplevel as the app id.
+    name: Option<String>,
+    app_id: Option<String>,
+    window_properties: Option<WindowProperties>,
     pid: Option<u32>,
     #[serde(default)]
     rect: Rect,
@@ -140,9 +147,14 @@ fn default_visible() -> bool {
 
 use super::window_tree::{self, Surface, Window};
 
-fn collect(node: &Node, windows: &mut Vec<Window>) {
+fn collect(node: Node, windows: &mut Vec<Window>) {
     if let Some(pid) = node.pid {
-        if !node.name.is_empty() || !node.app_id.is_empty() {
+        let title = node.name.unwrap_or_default();
+        let app_id = node
+            .app_id
+            .or_else(|| node.window_properties?.class)
+            .unwrap_or_default();
+        if !title.is_empty() || !app_id.is_empty() {
             // Sway normally reports the client surface origin in
             // `window_rect`. Some server-decorated Wayland clients instead
             // leave that origin at zero and expose the title-bar inset only
@@ -166,8 +178,8 @@ fn collect(node: &Node, windows: &mut Vec<Window>) {
             windows.push(Window {
                 id: node.id,
                 pid,
-                title: node.name.clone(),
-                app_id: node.app_id.clone(),
+                title,
+                app_id,
                 x: node.rect.x,
                 y: node.rect.y,
                 width: node.rect.width.max(0) as u32,
@@ -181,7 +193,7 @@ fn collect(node: &Node, windows: &mut Vec<Window>) {
             });
         }
     }
-    for child in node.nodes.iter().chain(&node.floating_nodes) {
+    for child in node.nodes.into_iter().chain(node.floating_nodes) {
         collect(child, windows);
     }
 }
@@ -189,7 +201,7 @@ fn collect(node: &Node, windows: &mut Vec<Window>) {
 fn parse_tree(bytes: &[u8]) -> Option<Vec<Window>> {
     let root: Node = serde_json::from_slice(bytes).ok()?;
     let mut windows = Vec::new();
-    collect(&root, &mut windows);
+    collect(root, &mut windows);
     Some(windows)
 }
 
@@ -278,15 +290,14 @@ impl WaylandCompositor for Adapter {
         Outcome::when(configured(), || Ok(focused_pid(focused)))
     }
 
-    fn with_focus(
+    fn focus(
         &self,
         req: Request<'_>,
         target: cua_driver_core::desktop_state::Window,
-        body: &mut Body<'_>,
     ) -> Outcome<Focused> {
         match list_windows_checked() {
             Ok(None) => Outcome::NotApplicable,
-            Ok(Some(windows)) => tree_transaction(req, target, &windows, focused, focus, body),
+            Ok(Some(windows)) => focus_in_tree(req, target, &windows, focused, focus),
             Err(_) => Outcome::Done(Focused::NotListed),
         }
     }
@@ -393,5 +404,54 @@ mod tests {
         }"#;
         let windows = parse_tree(tree).expect("parse Sway tree with implicit decoration");
         assert_eq!(windows[0].surface, Surface::Sway { content: (0, 47) });
+    }
+
+    #[test]
+    fn parses_tree_with_null_app_id_name_and_xwayland_window_properties() {
+        let tree = br#"{
+          "id": 1,
+          "name": "root",
+          "nodes": [{
+            "id": 2,
+            "name": null,
+            "app_id": null,
+            "nodes": [
+              {
+                "id": 10,
+                "name": "Terminal",
+                "app_id": "foot",
+                "pid": 100,
+                "rect": {"x": 0, "y": 0, "width": 800, "height": 600},
+                "window_rect": {"x": 0, "y": 0, "width": 800, "height": 600},
+                "focused": true,
+                "visible": true
+              },
+              {
+                "id": 11,
+                "name": "XTerm",
+                "app_id": null,
+                "window_properties": {
+                  "class": "XTerm",
+                  "instance": "xterm",
+                  "title": "XTerm"
+                },
+                "pid": 200,
+                "rect": {"x": 800, "y": 0, "width": 640, "height": 480},
+                "window_rect": {"x": 0, "y": 24, "width": 640, "height": 456},
+                "focused": false,
+                "visible": true
+              }
+            ],
+            "floating_nodes": []
+          }]
+        }"#;
+        let windows = parse_tree(tree).expect("parse Sway tree containing null fields");
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].app_id, "foot");
+        assert_eq!(windows[0].pid, 100);
+        assert_eq!(windows[1].id, 11);
+        assert_eq!(windows[1].pid, 200);
+        assert_eq!(windows[1].title, "XTerm");
+        assert_eq!(windows[1].app_id, "XTerm");
     }
 }

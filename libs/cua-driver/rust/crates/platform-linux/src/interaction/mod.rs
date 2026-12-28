@@ -1,24 +1,28 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Binds Linux windows to the shared foreground transaction
-//! ([`cua_driver_core::desktop_state::foreground`]): which compositor adapter
-//! owns a target, and what each action gives focus back to there. Wayland
-//! adapters supply mechanical save, focus and restore steps; X11 supplies
-//! activate and report steps.
+//! The foreground on Linux: which compositor adapter owns a target, what each
+//! action gives the focus back to, and the one guard that holds it meanwhile.
 
-use std::cell::Cell;
-use std::time::Instant;
+use std::cell::{Cell, RefCell};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use crate::desktop::{Compositor, Desktop};
-use crate::input::{ForegroundOptions, ForegroundReport, Request};
-use crate::wayland::PointerButton;
-use cua_driver_core::desktop_state::foreground;
-use cua_driver_core::desktop_state::{DesktopMode, Window};
+use crate::input::action::Action;
+use crate::input::focus_guard::{self, FocusSnapshot};
+use crate::input::focus_report::with_foreground_report;
+use crate::input::foreground::{self as x11, Activated};
+use crate::input::handback::{popup_after, Borrowed};
+use crate::input::{ForegroundOptions, Request};
+use crate::wayland::{compositor, gate, PointerButton};
+use cua_driver_core::desktop_state::foreground::{hold, CLEANUP_CAP, POLL};
+use cua_driver_core::desktop_state::{DesktopMode, Window, Worker};
+use cua_driver_core::lanes::DesktopLease;
+use cua_driver_core::os::{AfterRelease, DeliveryOutcome};
 use cua_driver_core::screen_lock::{admit, LockScope};
-use cua_driver_core::tool::DesktopLease;
 
 pub mod lock_probe;
 
@@ -62,9 +66,6 @@ pub struct ForegroundPolicy {
     /// `invoke_menu` and `set_value`, whose action opens a menu or popup that
     /// giving focus back would close, as for `context_click`.
     pub menu: RestoreMode,
-    /// The browser setup and consent flows, which act for the driver rather
-    /// than the agent.
-    pub setup: RestoreMode,
 }
 
 impl ForegroundPolicy {
@@ -96,7 +97,6 @@ pub fn foreground_policy(desktop: Desktop) -> ForegroundPolicy {
             Restore
         },
         menu: if native { Leave } else { Restore },
-        setup: Restore,
     }
 }
 
@@ -105,153 +105,281 @@ pub fn session_policy() -> ForegroundPolicy {
     foreground_policy(crate::desktop::desktop().attested())
 }
 
-/// Run `body` with the exact `pid`/`window_id` pair focused. On Wayland a
-/// compositor adapter confirms the pair and restores the prior focus
-/// afterwards; on a generic wlroots compositor without a dedicated IPC
-/// adapter, `zwlr_foreign_toplevel_manager_v1` activates and confirms the
-/// verified toplevel on one live connection and restores any prior active
-/// toplevel afterwards. Global input is refused when no adapter can confirm
-/// it. On X11 [`with_x11_foreground`] activates the window and restores the
-/// prior focus afterwards. [`RestoreMode::KeepFocused`] skips that restore once
-/// `body` succeeded. [`RestoreMode::LeaveFocused`] runs `body` as it is: it
-/// activates the target itself and leaves it focused.
-pub fn with_target_foreground<T>(
-    req: Request<'_>,
-    pid: u32,
-    window_id: u64,
-    mode: RestoreMode,
-    body: impl FnOnce(Request<'_>) -> Result<T>,
-) -> Result<T> {
-    let req = Request {
-        target: Some(Window { pid, id: window_id }),
-        keep_focus: mode == RestoreMode::KeepFocused,
-        ..req
-    };
-    if let RestoreMode::LeaveFocused = mode {
-        // The body activates the target itself.
-        admit_lock(LockScope::TargetBoundInput, None)?;
-        return body(req);
-    }
-    if crate::desktop::desktop() == Desktop::X11 {
-        return with_x11_foreground(req, window_id, ForegroundOptions::pointer(), mode, body)
-            .map(|(value, _report)| value);
-    }
-    // Checked again once the target has focus.
-    admit_lock(LockScope::TargetBoundInput, None)?;
-    let target = Window { pid, id: window_id };
-    crate::wayland::compositor::with_focus(req, target, |req| {
-        if LockScope::WindowInput.needs_probe() {
-            let focused = crate::wayland::compositor::holds_keyboard(window_id);
-            admit_lock(LockScope::WindowInput, focused)?;
+/// What one foreground action takes to the front, and the call it serves.
+pub(crate) struct Front {
+    pub(crate) target: Window,
+    pub(crate) options: ForegroundOptions,
+    pub(crate) mode: RestoreMode,
+    pub(crate) action: Arc<Action>,
+}
+
+impl Front {
+    pub(crate) fn new(
+        target: Window,
+        options: ForegroundOptions,
+        mode: RestoreMode,
+        budget: Duration,
+    ) -> Self {
+        Self {
+            target,
+            options,
+            mode,
+            action: Action::new(budget),
         }
-        body(req)
+    }
+}
+
+/// How to give the prior focus back, by a deadline.
+pub(crate) struct GiveBack(Box<dyn FnOnce(Instant) -> Result<()>>);
+
+impl GiveBack {
+    pub(crate) fn now(self) -> Result<()> {
+        (self.0)(Instant::now() + CLEANUP_CAP)
+    }
+}
+
+/// Save the prior focus, focus the target and read it back. `save` returns
+/// `None` when the target already has the focus, which leaves nothing to give
+/// back. Once `focus` was asked, the focus may have moved even when the
+/// adapter could not confirm it, so a failure gives it back here. A direct
+/// host never reads a prior window: its focus step gets no saved state.
+pub(crate) fn take_focus<A: 'static, S: 'static>(
+    mut adapter: A,
+    save: impl FnOnce(&mut A) -> Result<Option<S>>,
+    focus: impl FnOnce(&mut A, Option<&S>) -> Result<()>,
+    restore: impl FnOnce(&mut A, S, Instant) -> Result<()> + 'static,
+) -> Result<Option<GiveBack>> {
+    if DesktopMode::foreground() {
+        return focus(&mut adapter, None).map(|()| None);
+    }
+    let Some(saved) = save(&mut adapter)? else {
+        return Ok(None);
+    };
+    let focused = focus(&mut adapter, Some(&saved));
+    let back = GiveBack(Box::new(move |until| restore(&mut adapter, saved, until)));
+    let Err(error) = focused else {
+        return Ok(Some(back));
+    };
+    Err(match back.now() {
+        Ok(()) => error,
+        Err(restore) => {
+            let note = format!("{error}; the prior focus also could not be restored: {restore:#}");
+            error.context(note)
+        }
     })
 }
 
-/// The X11 foreground transaction (`delivery_mode:"foreground"`): activate
-/// `xid` and read back that it holds the active window and input focus,
-/// admit the lock for window input, run `body`, then report where focus and
-/// the target process's windows ended up. [`RestoreMode::RestorePrevious`]
-/// then gives the focus back to the window that held it before, even when
-/// activation or the body failed, since focus may have moved either way,
-/// unless the body opened a menu: the target then keeps the focus and the
-/// report names the menu ([`ForegroundReport::menu_open`]).
-/// The other modes leave the target active.
-pub fn with_x11_foreground<T>(
-    req: Request<'_>,
-    xid: u64,
-    opts: ForegroundOptions,
+/// The exact target window in front, for one call at a time. Dropping it gives
+/// back the focus it took, then lets the next call in.
+pub(crate) struct ForegroundGuard {
+    held: Held,
+    lease: Option<DesktopLease>,
+    action: Option<Arc<Action>>,
+    target: Window,
     mode: RestoreMode,
-    body: impl FnOnce(Request<'_>) -> Result<T>,
-) -> Result<(T, ForegroundReport)> {
-    use crate::input::handback::{popup_after, Borrowed};
-    use crate::input::{focus_guard, foreground as x11};
-    use cua_driver_core::desktop_state::Worker;
-    if DesktopMode::foreground() {
-        let worker = Worker::direct()?;
-        let activated = x11::activate(req, xid, opts, true)?;
-        activated.validate(&worker)?;
-        return Ok((worker.run(|| body(req))?, activated.report(req)));
-    }
-    let lease = (mode == RestoreMode::RestorePrevious)
-        .then(|| hold_transaction(req))
-        .transpose()?;
-    let req = Request {
-        transaction: lease.as_ref().or(req.transaction),
-        ..req
-    };
-    // Checked again once the target is confirmed active.
-    admit_lock(LockScope::TargetBoundInput, None)?;
-    let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
-    let Borrowed {
-        worker,
-        saved,
-        may_activate,
-    } = focus_guard::borrow(xid, target_pid, mode)?;
-    let activated = x11::activate(req, xid, opts, may_activate);
-    // A revoked loan has no remaining probe budget. Surface its reason even
-    // when activation itself timed out or a notification races the probe.
-    worker.check()?;
-    let activated = activated?;
-    // Re-check after activation (in case the screen locked while waiting for
-    // focus). `LockState::Unknown` (an owned screensaver or live probe failed)
-    // still refuses even though `activate` confirmed X11 focus, while
-    // `LockState::Unavailable` (headless Xvfb) requires this confirmed focus.
-    let admission = admit_lock(LockScope::WindowInput, Some(true));
-    worker.check()?;
-    admission?;
-    activated.validate(&worker)?;
-    let value = worker.run(|| body(req))?;
-    let mut report = activated.report(req);
-    if let Some(saved) = saved {
-        let target = Window {
-            pid: target_pid.unwrap_or_default(),
-            id: xid,
+    /// The input went out, so [`RestoreMode::KeepFocused`] keeps the focus.
+    sent: Cell<bool>,
+    later: RefCell<Vec<AfterRelease>>,
+    /// Why the prior focus did not come back.
+    lost: Arc<OnceLock<String>>,
+}
+
+enum Held {
+    /// The input activates its target itself and leaves it focused.
+    Nothing,
+    X11(Box<X11Front>),
+    /// Focused and confirmed by the compositor's adapter, or, where the
+    /// compositor gates input, focused inside the gate by [`ForegroundGuard::run`].
+    Wayland(Option<GiveBack>),
+}
+
+impl ForegroundGuard {
+    /// Take `target` to the front and prove it is there. Refused before any
+    /// input when no adapter can confirm it, or the session is locked.
+    pub(crate) fn acquire(
+        req: Request<'_>,
+        target: Window,
+        options: ForegroundOptions,
+        mode: RestoreMode,
+    ) -> Result<Self> {
+        admit_lock(LockScope::TargetBoundInput, None)?;
+        let x11 = crate::desktop::desktop() == Desktop::X11;
+        let borrows = match mode {
+            RestoreMode::LeaveFocused => false,
+            RestoreMode::KeepFocused => !x11,
+            RestoreMode::RestorePrevious => true,
         };
-        report.menu_open = popup_after(&*saved, target);
+        let lease = (borrows && !DesktopMode::foreground())
+            .then(|| hold_lane(req))
+            .transpose()?;
+        let req = Request {
+            transaction: lease.as_ref().or(req.transaction),
+            target: Some(target),
+            ..req
+        };
+        let held = if mode == RestoreMode::LeaveFocused {
+            Held::Nothing
+        } else if x11 {
+            Held::X11(Box::new(X11Front::acquire(req, target.id, options, mode)?))
+        } else {
+            Held::Wayland(compositor::focus(req, target)?)
+        };
+        Ok(Self {
+            held,
+            action: req.action.cloned(),
+            lease,
+            target,
+            mode,
+            sent: Cell::new(false),
+            later: RefCell::default(),
+            lost: Arc::default(),
+        })
     }
-    Ok((value, report))
+
+    pub(crate) fn request(&self) -> Request<'_> {
+        Request {
+            action: self.action.as_ref(),
+            target: Some(self.target),
+            gate: None,
+            transaction: self.lease.as_ref(),
+        }
+    }
+
+    /// Send input to the window in front.
+    pub(crate) fn run<T>(&self, body: impl FnOnce(Request<'_>) -> Result<T>) -> Result<T> {
+        let Window { pid, id } = self.target;
+        let done = match &self.held {
+            Held::Nothing => body(self.request()),
+            Held::X11(front) => front.worker.run(|| body(self.request())),
+            Held::Wayland(_) => gate::bound(self.request(), Some(id), |req| {
+                if let Some(gate) = req.gate {
+                    gate.activate(req, Some(pid))?;
+                }
+                if LockScope::WindowInput.needs_probe() {
+                    admit_lock(LockScope::WindowInput, compositor::holds_keyboard(id))?;
+                }
+                body(req)
+            }),
+        };
+        self.sent.set(done.is_ok());
+        done
+    }
+
+    /// Judge the outcome once more after the focus was given back.
+    pub(crate) fn later(
+        &self,
+        judge: impl FnOnce(DeliveryOutcome) -> DeliveryOutcome + Send + 'static,
+    ) {
+        self.later.borrow_mut().push(Box::new(judge));
+    }
 }
 
-/// [`foreground::transaction`] for a Linux input request: it holds the desktop
-/// lane for the request's action, and the body's own requests borrow it. When
-/// the request keeps the focus, a body that succeeded skips `restore`.
-pub(crate) fn transaction<A, S, T>(
-    req: Request<'_>,
-    adapter: &mut A,
-    save: impl FnOnce(&mut A) -> Result<Option<S>>,
-    focus: impl FnOnce(&mut A, Option<&S>) -> Result<()>,
-    body: impl FnOnce(Request<'_>) -> Result<T>,
-    restore: impl FnOnce(&mut A, S, Instant) -> Result<()>,
-) -> Result<T> {
-    let kept = Cell::new(false);
-    foreground::transaction(
-        || hold_transaction(req),
-        adapter,
-        save,
-        focus,
-        |lease| {
-            let value = body(Request {
-                transaction: lease.or(req.transaction),
-                keep_focus: false,
-                ..req
-            })?;
-            kept.set(req.keep_focus);
-            Ok(value)
-        },
-        |adapter, saved, cleanup| {
-            if kept.get() {
-                return Ok(());
-            }
-            restore(adapter, saved, cleanup)
-        },
-    )
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        let Held::Wayland(back) = &mut self.held else {
+            return;
+        };
+        let keep = self.mode == RestoreMode::KeepFocused && self.sent.get();
+        let Some(back) = back.take().filter(|_| !keep) else {
+            return;
+        };
+        if let Err(error) = back.now() {
+            tracing::warn!("the prior focus could not be restored: {error:#}");
+            let _ = self.lost.set(format!(
+                "The window that had the focus did not get it back: {error}."
+            ));
+        }
+    }
 }
 
-fn hold_transaction(req: Request<'_>) -> Result<DesktopLease> {
-    foreground::hold(req.transaction, || {
+impl ForegroundGuard {
+    pub(crate) fn after(&self) -> AfterRelease {
+        let report = match &self.held {
+            Held::X11(front) => Some(front.report(self.request())),
+            _ => None,
+        };
+        let (later, lost) = (self.later.take(), self.lost.clone());
+        Box::new(move |sent| {
+            let sent = match &report {
+                Some(report) => with_foreground_report(sent, report),
+                None => sent,
+            };
+            let sent = later.into_iter().fold(sent, |sent, judge| judge(sent));
+            sent.noted(lost.get().cloned())
+        })
+    }
+}
+
+/// An X11 window that holds the active window and the input focus. Its worker
+/// gives the focus back.
+struct X11Front {
+    activated: Activated,
+    saved: Option<Arc<FocusSnapshot>>,
+    worker: Worker,
+    target: Window,
+}
+
+impl X11Front {
+    fn acquire(
+        req: Request<'_>,
+        xid: u64,
+        opts: ForegroundOptions,
+        mode: RestoreMode,
+    ) -> Result<Self> {
+        let front = |activated, saved, worker, pid: Option<u32>| Self {
+            activated,
+            saved,
+            worker,
+            target: Window {
+                pid: pid.unwrap_or_default(),
+                id: xid,
+            },
+        };
+        if DesktopMode::foreground() {
+            let worker = Worker::direct()?;
+            let activated = x11::activate(req, xid, opts, true)?;
+            activated.validate(&worker)?;
+            return Ok(front(activated, None, worker, None));
+        }
+        let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
+        let Borrowed {
+            worker,
+            saved,
+            may_activate,
+        } = focus_guard::borrow(xid, target_pid, mode)?;
+        let activated = x11::activate(req, xid, opts, may_activate);
+        // A revoked loan has no remaining probe budget. Surface its reason even
+        // when activation itself timed out or a notification races the probe.
+        worker.check()?;
+        let activated = activated?;
+        // Re-check after activation (in case the screen locked while waiting for
+        // focus). `LockState::Unknown` (an owned screensaver or live probe failed)
+        // still refuses even though `activate` confirmed X11 focus, while
+        // `LockState::Unavailable` (headless Xvfb) requires this confirmed focus.
+        let admission = admit_lock(LockScope::WindowInput, Some(true));
+        worker.check()?;
+        admission?;
+        activated.validate(&worker)?;
+        Ok(front(activated, saved, worker, target_pid))
+    }
+
+    /// Where the focus and the target's windows ended up. A menu that is open
+    /// keeps the focus.
+    fn report(&self, req: Request<'_>) -> x11::ForegroundReport {
+        let mut report = self.activated.report(req);
+        if let Some(saved) = &self.saved {
+            report.menu_open = popup_after(&**saved, self.target);
+        }
+        report
+    }
+}
+
+/// Hold the desktop lane for the request's action. A fresh confirmation inside
+/// a running one borrows the outer lease.
+pub(crate) fn hold_lane(req: Request<'_>) -> Result<DesktopLease> {
+    hold(req.transaction, || {
         req.admit(|| ())?;
-        req.pause(foreground::POLL);
+        req.pause(POLL);
         Ok(())
     })
 }
@@ -259,76 +387,18 @@ fn hold_transaction(req: Request<'_>) -> Result<DesktopLease> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::action::Action;
-    use std::time::Duration;
 
     #[test]
-    fn the_operation_deadline_never_passes_the_bound_action() {
-        let unbound = foreground::operation_deadline(Duration::from_secs(5));
+    fn a_direct_request_never_waits_past_its_action() {
+        let unbound = Request::default().deadline(Duration::from_secs(5));
         assert!(unbound > Instant::now() + Duration::from_secs(4));
         let action = Action::new(Duration::from_millis(20));
         assert!(Request::new(&action).deadline(Duration::from_secs(5)) <= action.deadline());
     }
 
     #[test]
-    fn a_native_wayland_right_click_keeps_the_focus_other_clicks_give_back() {
-        let compositors = [
-            Compositor::Injected,
-            Compositor::Hyprland,
-            Compositor::Niri,
-            Compositor::Other,
-        ];
-        let (left, middle, right) = (1, 2, 3);
-        for compositor in compositors {
-            let native = foreground_policy(Desktop::Wayland(compositor));
-            assert_eq!(native.click_of(right), RestoreMode::KeepFocused);
-            for desktop in [Desktop::XWayland(compositor), Desktop::X11] {
-                // The X11 restore looks for the menu itself.
-                let x11 = foreground_policy(desktop);
-                assert_eq!(x11.click_of(right), RestoreMode::RestorePrevious);
-            }
-            for button in [left, middle] {
-                assert_eq!(native.click_of(button), RestoreMode::RestorePrevious);
-            }
-        }
-    }
-
-    #[test]
-    fn a_kept_focus_is_given_back_only_when_the_body_failed() {
-        let run = |keep_focus, fails: bool| {
-            let mut events = Vec::new();
-            let sent = transaction(
-                Request {
-                    keep_focus,
-                    ..Request::default()
-                },
-                &mut events,
-                |_| Ok(Some("prior")),
-                |events, _| {
-                    events.push("focus");
-                    Ok(())
-                },
-                |req| {
-                    // A nested confirmation decides for itself.
-                    assert!(!req.keep_focus);
-                    anyhow::ensure!(!fails, "the press was refused");
-                    Ok(())
-                },
-                |events, _, _| {
-                    events.push("restore");
-                    Ok(())
-                },
-            );
-            assert_eq!(sent.is_err(), fails);
-            events
-        };
-        assert_eq!(run(true, false), ["focus"]);
-        assert_eq!(run(true, true), ["focus", "restore"]);
-        assert_eq!(run(false, false), ["focus", "restore"]);
-    }
-
-    #[test]
-    fn x11_restores_every_action_and_wayland_all_but_menus_and_gestures_off_niri() {
+    fn x11_gives_every_focus_back_and_wayland_leaves_what_a_popup_needs() {
+        use RestoreMode::{KeepFocused, LeaveFocused, RestorePrevious};
         let compositors = [
             Compositor::Injected,
             Compositor::Hyprland,
@@ -338,185 +408,98 @@ mod tests {
         let x11 = std::iter::once(Desktop::X11).chain(compositors.map(Desktop::XWayland));
         for desktop in x11 {
             let policy = foreground_policy(desktop);
-            let modes = [
-                policy.typing,
-                policy.key,
-                policy.click,
-                policy.context_click,
-                policy.gesture,
-                policy.menu,
-                policy.setup,
-            ];
-            for mode in modes {
-                assert_eq!(mode, RestoreMode::RestorePrevious, "{desktop:?}");
+            for mode in [policy.typing, policy.key, policy.gesture, policy.menu] {
+                assert_eq!(mode, RestorePrevious, "{desktop:?}");
+            }
+            // The X11 restore looks for the menu itself.
+            for button in [1, 2, 3] {
+                assert_eq!(policy.click_of(button), RestorePrevious, "{desktop:?}");
             }
         }
         for desktop in compositors.map(Desktop::Wayland) {
             let policy = foreground_policy(desktop);
-            for restored in [policy.typing, policy.key, policy.click, policy.setup] {
-                assert_eq!(restored, RestoreMode::RestorePrevious, "{desktop:?}");
+            for mode in [
+                policy.typing,
+                policy.key,
+                policy.click_of(1),
+                policy.click_of(2),
+            ] {
+                assert_eq!(mode, RestorePrevious, "{desktop:?}");
             }
-            assert_eq!(policy.menu, RestoreMode::LeaveFocused, "{desktop:?}");
-            let gesture = if desktop == Desktop::Wayland(Compositor::Niri) {
-                RestoreMode::RestorePrevious
-            } else {
-                RestoreMode::LeaveFocused
-            };
+            assert_eq!(policy.click_of(3), KeepFocused, "{desktop:?}");
+            assert_eq!(policy.menu, LeaveFocused, "{desktop:?}");
+            let niri = desktop == Desktop::Wayland(Compositor::Niri);
+            let gesture = if niri { RestorePrevious } else { LeaveFocused };
             assert_eq!(policy.gesture, gesture, "{desktop:?}");
         }
     }
 
-    #[test]
-    fn leave_focused_runs_the_body_without_a_compositor_transaction() {
-        let ran =
-            with_target_foreground(Request::default(), 1, 2, RestoreMode::LeaveFocused, |_| {
-                Ok("sent")
-            });
-        assert_eq!(ran.unwrap(), "sent");
-    }
-
-    #[test]
-    fn nested_focus_confirmation_reuses_the_outer_lease() {
-        let sent = transaction(
-            Request::default(),
-            &mut (),
-            |()| Ok(Some("prior")),
-            |(), _| Ok(()),
-            |outer| {
-                let action = Action::new(Duration::from_millis(200));
-                let req = Request {
-                    action: Some(&action),
-                    ..outer
-                };
-                transaction(
-                    req,
-                    &mut (),
-                    |()| Ok(Some("prior")),
-                    |(), _| Ok(()),
-                    |_| Ok("click sent"),
-                    |(), _, _| Ok(()),
-                )
-            },
-            |(), _, _| Ok(()),
-        );
-        assert_eq!(sent.unwrap(), "click sent");
-    }
-
-    #[test]
-    fn transaction_with_wlr_plan_activates_dispatches_and_restores_or_refuses() {
-        use crate::wlr_foreign_toplevel::{
-            check_activation, plan_restore, plan_save, ActivationState, LiveToplevel, RestorePlan,
-            SavePlan,
-        };
-        let browser = 0xff00_0000_u32;
-        let term = 0xff00_0001_u32;
-        let make = |b_act, t_act| {
-            vec![
-                LiveToplevel {
-                    protocol_id: browser,
-                    title: "New Tab".into(),
-                    app_id: "chromium".into(),
-                    activated: b_act,
-                    closed: false,
-                },
-                LiveToplevel {
-                    protocol_id: term,
-                    title: "foot".into(),
-                    app_id: "foot".into(),
-                    activated: t_act,
-                    closed: false,
-                },
-            ]
-        };
-
-        // type_text: unfocused target activates, runs body once, restores prior.
-        let mut typed = false;
-        let mut state = (make(false, true), Vec::new());
-        let outcome = transaction(
-            Request::default(),
-            &mut state,
-            |(s, _)| match plan_save(browser, s).unwrap() {
-                SavePlan::AlreadyFocused => Ok(None),
-                SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
-            },
-            |(s, events), _| {
-                events.push(("activate", browser));
-                s[0].activated = true;
-                s[1].activated = false;
-                anyhow::ensure!(
-                    check_activation(browser, s) == ActivationState::Confirmed,
-                    "foreground_unavailable: not activated"
-                );
+    /// The steps a guard over a fake adapter took, with `mode` and a body that
+    /// `sends` or fails.
+    fn steps(
+        mode: RestoreMode,
+        sends: bool,
+        restores: bool,
+    ) -> (Vec<&'static str>, Option<String>) {
+        let events = std::rc::Rc::new(RefCell::new(Vec::new()));
+        let log = events.clone();
+        let back = take_focus(
+            events.clone(),
+            |_| Ok(Some("prior")),
+            |events, saved| {
+                assert_eq!(saved, Some(&"prior"));
+                events.borrow_mut().push("focus");
                 Ok(())
             },
-            |_| {
-                typed = true;
-                Ok("typed")
-            },
-            |(s, events), prior, _| {
-                if let RestorePlan::Activate(id) = plan_restore(browser, prior, s) {
-                    events.push(("restore", id));
-                }
+            move |events, _, _| {
+                events.borrow_mut().push("restore");
+                anyhow::ensure!(restores, "it closed");
                 Ok(())
             },
         );
-        assert_eq!(outcome.unwrap(), "typed");
-        assert!(typed);
-        assert_eq!(state.1, vec![("activate", browser), ("restore", term)]);
+        let guard = ForegroundGuard {
+            held: Held::Wayland(back.unwrap()),
+            lease: None,
+            action: None,
+            target: Window { pid: 1, id: 2 },
+            mode,
+            sent: Cell::new(sends),
+            later: RefCell::default(),
+            lost: Arc::default(),
+        };
+        let after = guard.after();
+        drop(guard);
+        use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
+        let sent = DeliveryOutcome::sent(ActionTransport::LinuxLibei, ActualDelivery::Foreground);
+        let note = after(sent).notes.pop().map(|note| note.into_owned());
+        let steps = log.borrow().clone();
+        (steps, note)
+    }
 
-        // press_key: failed activation (wrong window stays active) never invokes body.
-        let mut pressed = false;
-        let mut stuck = make(false, true);
-        let err = transaction(
-            Request::default(),
-            &mut stuck,
-            |s| match plan_save(browser, s).unwrap() {
-                SavePlan::AlreadyFocused => Ok(None),
-                SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
-            },
-            |s, _| {
-                anyhow::ensure!(
-                    check_activation(browser, s) == ActivationState::Confirmed,
-                    "foreground_unavailable: compositor kept wrong window active; no input was sent"
-                );
+    #[test]
+    fn a_kept_focus_is_given_back_only_when_nothing_was_sent() {
+        use RestoreMode::{KeepFocused, RestorePrevious};
+        assert_eq!(steps(KeepFocused, true, true).0, ["focus"]);
+        for (mode, sends) in [(KeepFocused, false), (RestorePrevious, true)] {
+            assert_eq!(steps(mode, sends, true), (vec!["focus", "restore"], None));
+        }
+        let (_, note) = steps(RestorePrevious, true, false);
+        assert!(note.is_some_and(|note| note.contains("it closed")));
+    }
+
+    #[test]
+    fn a_focus_that_was_not_confirmed_is_given_back_at_once() {
+        let restored = std::rc::Rc::new(Cell::new(false));
+        let taken = take_focus(
+            restored.clone(),
+            |_| Ok(Some(())),
+            |_, _| anyhow::bail!("foreground_unavailable: not activated"),
+            |restored, (), _| {
+                restored.set(true);
                 Ok(())
             },
-            |_| {
-                pressed = true;
-                Ok("pressed")
-            },
-            |_, _, _| Ok(()),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(!pressed);
-        assert!(err.starts_with("foreground_unavailable:"));
-
-        // Restore failure after press_key ran reports that input was sent.
-        let mut pressed_once = false;
-        let mut after_ok = make(false, true);
-        let err = transaction(
-            Request::default(),
-            &mut after_ok,
-            |s| match plan_save(browser, s).unwrap() {
-                SavePlan::AlreadyFocused => Ok(None),
-                SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
-            },
-            |s, _| {
-                s[0].activated = true;
-                s[1].activated = false;
-                Ok(())
-            },
-            |_| {
-                pressed_once = true;
-                Ok("pressed")
-            },
-            |_, _, _| anyhow::bail!("prior toplevel timed out"),
-        )
-        .unwrap_err();
-        assert!(pressed_once);
-        assert!(err
-            .to_string()
-            .contains("the input was sent, but the prior focus could not be restored"));
+        );
+        let error = taken.err().expect("refused").to_string();
+        assert!(restored.get() && error.starts_with("foreground_unavailable:"));
     }
 }

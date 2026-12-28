@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto"
 import { appendFileSync, mkdirSync, mkdtempSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { sh } from "../../dist/spacesd.js"
+import { probe } from "../../dist/spacesd.js"
 import { BACKEND, backend } from "./backend.mjs"
 import { committedMessages, seeded, tally } from "./common.mjs"
 import { implied, isInterrupted, listing } from "./plan.mjs"
@@ -57,7 +57,7 @@ export async function spaceListing(chosen, name, work) {
   // A fresh connection: the worker may have replaced the Space (restore).
   chosen.spaces.invalidate?.(name)
   const spacesd = await chosen.spaces.spacesd(name)
-  const result = await sh(spacesd, `cd ${work} && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum`)
+  const result = await probe(spacesd, `cd ${work} && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum`)
   if (result.code !== 0) throw new Error(`listing failed: ${result.stderr}`)
   return result.stdout.trim()
 }

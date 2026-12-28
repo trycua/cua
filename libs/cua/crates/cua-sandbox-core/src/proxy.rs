@@ -6,7 +6,8 @@
 //!   a loopback listener whose requests go to the port's service through the
 //!   provider's URL with the provider's access headers attached, so any
 //!   HTTP client (and WebSocket upgrades) reach the guest port with no
-//!   credentials of its own;
+//!   credentials of its own. Web pages must not borrow those credentials, so
+//!   this proxy answers [`Callers::Local`] only;
 //! - local public URLs (the cua daemon's share proxy): a per-URL token in the
 //!   path, checked (with its expiry) on every request before anything is
 //!   forwarded to the sandbox's loopback port.
@@ -17,15 +18,21 @@
 
 use crate::{Error, Result};
 use bytes::Bytes;
+use cua_spacesd_client::accept::{Listener, accept};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::body::Incoming;
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::sync::CancellationToken;
+
+/// How long a connection may take to send a request head, and how long it may
+/// idle between requests, so that stalled clients do not hold sockets for good.
+const HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Where one proxied request goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -66,45 +73,125 @@ where
     }
 }
 
+/// Whose requests an [`HttpProxy`] answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Callers {
+    /// Programs on this computer, and the pages the proxy itself serves. For
+    /// a proxy that adds credentials: a loopback port authenticates nobody,
+    /// because any web page open in a browser can send requests to it.
+    ///
+    /// - `Host` must be `localhost`, `127.0.0.1` or `[::1]`, with or without
+    ///   a port. A page whose name was made to resolve to 127.0.0.1 (DNS
+    ///   rebinding) still sends its own name there.
+    /// - `Origin`, which browsers add to cross-origin requests, POSTs and
+    ///   WebSockets, must be the proxy's own. HTTP clients and SDKs send
+    ///   none. A web app opened through the forward sends the forward's own
+    ///   origin (`http://127.0.0.1:<port>`) and keeps working; every other
+    ///   origin is refused, other loopback ports included.
+    /// - A reverse proxy on this computer (the share gateway) names the
+    ///   address its visitor used in `X-Forwarded-Host`, so that origin
+    ///   counts as the proxy's own too. A page cannot use this: a browser
+    ///   sends that header cross-origin only after a preflight, which has the
+    ///   page's `Origin` and is refused.
+    Local,
+    /// Anyone the [`ProxyRouter`] lets through: it checks a credential in the
+    /// request itself (a share's token), and the proxy adds none.
+    RouterChecked,
+}
+
+impl Callers {
+    /// Why a request is refused, if it is.
+    fn refusal(self, uri: &http::Uri, headers: &HeaderMap) -> Option<&'static str> {
+        if self == Callers::RouterChecked {
+            return None;
+        }
+        let Some(host) = only(headers, header::HOST).filter(|h| is_loopback_host(h)) else {
+            return Some("the Host header must name localhost, 127.0.0.1 or [::1]");
+        };
+        // An absolute request target overrides Host.
+        if uri
+            .authority()
+            .is_some_and(|a| !is_loopback_host(a.as_str()))
+        {
+            return Some("the request target must name localhost, 127.0.0.1 or [::1]");
+        }
+        if !headers.contains_key(header::ORIGIN) {
+            return None;
+        }
+        let own = only(headers, header::ORIGIN)
+            .and_then(|o| o.split_once("://"))
+            .is_some_and(|(scheme, authority)| {
+                scheme == "http" && authority.eq_ignore_ascii_case(host)
+                    || matches!(scheme, "http" | "https")
+                        && only(headers, HeaderName::from_static("x-forwarded-host"))
+                            .is_some_and(|h| authority.eq_ignore_ascii_case(h))
+            });
+        (!own).then_some("requests from other web pages are refused")
+    }
+}
+
+/// The value of header `name` when it is sent exactly once.
+fn only(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    let mut values = headers.get_all(name).iter();
+    match (values.next(), values.next()) {
+        (Some(v), None) => v.to_str().ok(),
+        _ => None,
+    }
+}
+
+/// Whether `authority` is `localhost`, `127.0.0.1` or `[::1]`, with or
+/// without a port.
+fn is_loopback_host(authority: &str) -> bool {
+    ["localhost", "127.0.0.1", "[::1]"].iter().any(|name| {
+        let Some((host, rest)) = authority.split_at_checked(name.len()) else {
+            return false;
+        };
+        let port_ok = rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok());
+        host.eq_ignore_ascii_case(name) && port_ok
+    })
+}
+
 /// Body type of proxied responses.
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type Https = hyper_rustls::HttpsConnector<HttpConnector>;
 
 /// A running proxy. Dropping it (or [`HttpProxy::close`]) stops the
-/// listener; connections in flight finish on their own.
+/// listener. Requests in flight (and spliced upgrades) finish on their own;
+/// a connection kept alive gets no further request through.
 #[derive(Debug)]
 pub struct HttpProxy {
     local_addr: SocketAddr,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// Tells the open connections that the proxy is closed.
+    closed: CancellationToken,
 }
 
 impl HttpProxy {
-    /// Binds `bind` (use a loopback address) and serves `router`.
-    pub async fn start(bind: SocketAddr, router: Arc<dyn ProxyRouter>) -> Result<Self> {
+    /// Binds `bind` (use a loopback address) and serves `router` to
+    /// `callers`.
+    pub async fn start(
+        bind: SocketAddr,
+        callers: Callers,
+        router: Arc<dyn ProxyRouter>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind(bind).await?;
         let local_addr = listener.local_addr()?;
-        let client = client();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let (router, client) = (router.clone(), client.clone());
-                tokio::spawn(async move {
-                    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
-                        let (router, client) = (router.clone(), client.clone());
-                        async move {
-                            Ok::<_, std::convert::Infallible>(handle(req, &*router, &client).await)
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .with_upgrades()
-                        .await;
-                });
-            }
-        });
+        let closed = CancellationToken::new();
+        let task = tokio::spawn(serve(listener, callers, router, closed.clone()));
         Ok(Self {
             local_addr,
             task: Some(task),
+            closed,
         })
+    }
+
+    /// Whether the proxy still accepts connections. `false` once its task
+    /// ended, for example with the Tokio runtime that started it.
+    pub fn is_running(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     /// The loopback address accepting connections.
@@ -117,19 +204,63 @@ impl HttpProxy {
         format!("http://{}", self.local_addr)
     }
 
-    /// Stops accepting connections.
-    pub fn close(mut self) {
+    /// Stops accepting connections and requests.
+    pub fn close(self) {}
+}
+
+impl Drop for HttpProxy {
+    fn drop(&mut self) {
+        self.closed.cancel();
         if let Some(t) = self.task.take() {
             t.abort();
         }
     }
 }
 
-impl Drop for HttpProxy {
-    fn drop(&mut self) {
-        if let Some(t) = self.task.take() {
-            t.abort();
-        }
+/// Serves the connections of `listener` until the task is aborted, and their
+/// requests until `closed`.
+async fn serve<L>(
+    listener: L,
+    callers: Callers,
+    router: Arc<dyn ProxyRouter>,
+    closed: CancellationToken,
+) where
+    L: Listener<Conn = TcpStream> + Sync,
+{
+    let client = client();
+    loop {
+        let stream = accept(&listener, "local HTTP proxy").await;
+        let (router, client) = (router.clone(), client.clone());
+        let closed = closed.clone();
+        tokio::spawn(async move {
+            let gate = closed.clone();
+            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                let (router, client) = (router.clone(), client.clone());
+                // A connection that has sent nothing yet survives the graceful
+                // shutdown below with one request to go.
+                let refused = gate.is_cancelled();
+                async move {
+                    Ok::<_, std::convert::Infallible>(if refused {
+                        plain(503, "this proxy is closed".into())
+                    } else {
+                        handle(req, callers, &*router, &client).await
+                    })
+                }
+            });
+            let conn = hyper::server::conn::http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEAD_TIMEOUT)
+                .serve_connection(TokioIo::new(stream), svc)
+                .with_upgrades();
+            tokio::pin!(conn);
+            tokio::select! {
+                _ = conn.as_mut() => {}
+                () = closed.cancelled() => {
+                    conn.as_mut().graceful_shutdown();
+                    let _ = conn.await;
+                }
+            }
+        });
     }
 }
 
@@ -207,9 +338,14 @@ fn plain(status: u16, msg: String) -> Response<ProxyBody> {
 
 async fn handle(
     req: Request<Incoming>,
+    callers: Callers,
     router: &dyn ProxyRouter,
     client: &Client<Https, ProxyBody>,
 ) -> Response<ProxyBody> {
+    if let Some(reason) = callers.refusal(req.uri(), req.headers()) {
+        tracing::debug!(reason, "local HTTP proxy refused a request");
+        return plain(403, reason.into());
+    }
     let pq = req
         .uri()
         .path_and_query()
@@ -287,9 +423,14 @@ async fn forward_with(
         Ok(r) => r,
         Err(e) => return plain(502, format!("upstream unreachable: {e}")),
     };
-    if resp.status() == StatusCode::SWITCHING_PROTOCOLS
-        && let Some(client_upgrade) = client_upgrade
-    {
+    if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+        let Some(client_upgrade) = client_upgrade else {
+            // Passed on, the client would read what follows as another protocol.
+            return plain(
+                502,
+                "upstream switched protocols without being asked".into(),
+            );
+        };
         let upstream_upgrade = hyper::upgrade::on(&mut resp);
         tokio::spawn(async move {
             if let (Ok(a), Ok(b)) = (client_upgrade.await, upstream_upgrade.await) {
@@ -322,7 +463,8 @@ pub fn join_url(base: &str, path_and_query: &str) -> String {
     }
 }
 
-/// A proxy to one upstream base URL with fixed extra headers (no routing).
+/// A proxy to one upstream base URL that adds fixed headers (credentials) to
+/// the requests of [`Callers::Local`].
 pub async fn forward_to(base: String, headers: Vec<(String, String)>) -> Result<HttpProxy> {
     let router = move |pq: &str| -> RouteFuture {
         let r = RouteDecision::Forward(ProxyRoute {
@@ -331,7 +473,12 @@ pub async fn forward_to(base: String, headers: Vec<(String, String)>) -> Result<
         });
         Box::pin(async move { r })
     };
-    HttpProxy::start(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::new(router)).await
+    HttpProxy::start(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Callers::Local,
+        Arc::new(router),
+    )
+    .await
 }
 
 /// Validates that `url` is a plain-HTTP loopback URL (what a local public
@@ -355,6 +502,7 @@ pub fn require_loopback_http(url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_spacesd_client::accept::FailFirst;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Answers each request with its method, path and `x-test`/`authorization`
@@ -433,7 +581,7 @@ mod tests {
         .unwrap();
         let r = raw(
             p.local_addr(),
-            "POST /mcp?x=1 HTTP/1.1\r\nhost: a\r\nx-test: yes\r\nauthorization: Bearer mine\r\n\
+            "POST /mcp?x=1 HTTP/1.1\r\nhost: 127.0.0.1\r\nx-test: yes\r\nauthorization: Bearer mine\r\n\
              content-length: 5\r\nconnection: close\r\n\r\nhello",
         )
         .await;
@@ -451,9 +599,11 @@ mod tests {
         let mut s = tokio::net::TcpStream::connect(p.local_addr())
             .await
             .unwrap();
-        s.write_all(b"GET /ws HTTP/1.1\r\nhost: a\r\nconnection: upgrade\r\nupgrade: echo\r\n\r\n")
-            .await
-            .unwrap();
+        s.write_all(
+            b"GET /ws HTTP/1.1\r\nhost: localhost\r\nconnection: upgrade\r\nupgrade: echo\r\n\r\n",
+        )
+        .await
+        .unwrap();
         let mut buf = vec![0u8; 1024];
         let n = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf))
             .await
@@ -469,6 +619,99 @@ mod tests {
         assert_eq!(&buf[..n], b"ping");
     }
 
+    /// One keep-alive request on `s`; what came back within 5 s.
+    async fn keep_alive_get(s: &mut TcpStream) -> String {
+        let _ = s
+            .write_all(b"GET /x HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await;
+        let mut buf = vec![0u8; 4096];
+        match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await {
+            Ok(Ok(n)) => String::from_utf8_lossy(&buf[..n]).into_owned(),
+            _ => String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closed_proxy_lends_its_token_to_no_open_connection() {
+        let p = with_token().await;
+        let mut used = TcpStream::connect(p.local_addr()).await.unwrap();
+        let first = keep_alive_get(&mut used).await;
+        assert!(first.contains("auth=Bearer token"), "{first}");
+        // Accepted, but nothing sent on it before the close.
+        let mut fresh = TcpStream::connect(p.local_addr()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        p.close();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for s in [&mut used, &mut fresh] {
+            let r = keep_alive_get(s).await;
+            assert!(!r.contains("auth=Bearer token"), "{r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_in_flight_finishes_after_the_close() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = l.local_addr().unwrap();
+        let p = forward_to(format!("http://{up}"), vec![]).await.unwrap();
+        let mut s = TcpStream::connect(p.local_addr()).await.unwrap();
+        s.write_all(b"GET /x HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let (mut at_upstream, _) = l.accept().await.unwrap();
+        let mut head = [0u8; 1024];
+        assert!(at_upstream.read(&mut head).await.unwrap() > 0);
+        p.close();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        at_upstream
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\ndone")
+            .await
+            .unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), s.read_to_end(&mut out))
+            .await
+            .expect("the connection closes after the response")
+            .unwrap();
+        assert!(out.ends_with(b"done"), "{}", String::from_utf8_lossy(&out));
+    }
+
+    /// Time is simulated: it moves on when everything here waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_never_finishes_its_request_is_hung_up_on() {
+        let p = forward_to("http://127.0.0.1:1".into(), vec![])
+            .await
+            .unwrap();
+        let mut s = TcpStream::connect(p.local_addr()).await.unwrap();
+        s.write_all(b"GET / HTTP/1.1\r\nhost: local").await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(600), s.read_to_end(&mut out))
+            .await
+            .expect("the stalled connection is closed")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_101_nobody_asked_for_is_a_bad_gateway() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut head = [0u8; 1024];
+            let _ = s.read(&mut head).await;
+            let _ = s
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\n\
+                      upgrade: echo\r\n\r\n",
+                )
+                .await;
+            // Open until the proxy lets go.
+            let _ = s.read(&mut head).await;
+        });
+        let p = forward_to(format!("http://{up}"), vec![]).await.unwrap();
+        let mut s = TcpStream::connect(p.local_addr()).await.unwrap();
+        let r = keep_alive_get(&mut s).await;
+        assert!(r.starts_with("HTTP/1.1 502"), "{r}");
+    }
+
     #[tokio::test]
     async fn refusals_and_unreachable_upstreams() {
         let router = |pq: &str| -> RouteFuture {
@@ -482,9 +725,13 @@ mod tests {
             };
             Box::pin(async move { d })
         };
-        let p = HttpProxy::start(SocketAddr::from(([127, 0, 0, 1], 0)), Arc::new(router))
-            .await
-            .unwrap();
+        let p = HttpProxy::start(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Callers::RouterChecked,
+            Arc::new(router),
+        )
+        .await
+        .unwrap();
         let r = raw(
             p.local_addr(),
             "GET /nope HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n",
@@ -500,6 +747,193 @@ mod tests {
         )
         .await;
         assert!(r.starts_with("HTTP/1.1 502"), "{r}");
+    }
+
+    /// The status of `GET /` with `headers` through a proxy that adds a
+    /// token, and whether the request reached the upstream.
+    async fn ask(p: &HttpProxy, target: &str, headers: &[(&str, &str)]) -> (u16, bool) {
+        let mut req = format!("GET {target} HTTP/1.1\r\nconnection: close\r\n");
+        for (k, v) in headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let r = raw(p.local_addr(), &format!("{req}\r\n")).await;
+        let status = r.split(' ').nth(1).and_then(|s| s.parse().ok());
+        (status.unwrap_or(0), r.contains("auth=Bearer token"))
+    }
+
+    async fn with_token() -> HttpProxy {
+        let up = upstream().await;
+        forward_to(
+            format!("http://{up}"),
+            vec![("authorization".into(), "Bearer token".into())],
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_token_is_lent_to_loopback_hosts_only() {
+        let p = with_token().await;
+        let port = p.local_addr().port();
+        for ok in [
+            "localhost".to_string(),
+            "LocalHost".into(),
+            "127.0.0.1".into(),
+            "[::1]".into(),
+            format!("localhost:{port}"),
+            format!("127.0.0.1:{port}"),
+            format!("[::1]:{port}"),
+        ] {
+            assert_eq!(ask(&p, "/", &[("host", &ok)]).await, (200, true), "{ok}");
+        }
+        for bad in [
+            "",
+            "attacker.example",
+            &format!("attacker.example:{port}"),
+            "localhost.attacker.example",
+            "127.0.0.1.attacker.example",
+            "localhost@attacker.example",
+            "0.0.0.0",
+            "127.0.0.2",
+            "10.0.0.5",
+            "::1",
+            "[::2]",
+            "localhost:",
+            "localhost:+80",
+            "localhost:99999",
+        ] {
+            assert_eq!(ask(&p, "/", &[("host", bad)]).await, (403, false), "{bad}");
+        }
+        // No Host, two of them, and a request target that overrides it.
+        assert_eq!(ask(&p, "/", &[]).await, (403, false));
+        let two = [("host", "localhost"), ("host", "attacker.example")];
+        assert_eq!(ask(&p, "/", &two).await, (403, false));
+        let target = "http://attacker.example/";
+        assert_eq!(
+            ask(&p, target, &[("host", "localhost")]).await,
+            (403, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_token_is_not_lent_to_other_web_pages() {
+        let p = with_token().await;
+        let host = p.local_addr().to_string();
+        let own = format!("http://{host}");
+        // The forwarded web app itself.
+        let same = [("host", host.as_str()), ("origin", &own)];
+        assert_eq!(ask(&p, "/", &same).await, (200, true));
+        for bad in [
+            "https://attacker.example",
+            "http://localhost.attacker.example",
+            "null",
+            "",
+            // Another local server's page, and this port under another name.
+            "http://127.0.0.1:1",
+            &format!("http://localhost:{}", p.local_addr().port()),
+            &format!("https://{host}"),
+            &format!("{own}/"),
+            &format!("{own}@attacker.example"),
+            "chrome-extension://abc",
+        ] {
+            let h = [("host", host.as_str()), ("origin", bad)];
+            assert_eq!(ask(&p, "/", &h).await, (403, false), "{bad}");
+        }
+        let two = [
+            ("host", host.as_str()),
+            ("origin", &own),
+            ("origin", "https://attacker.example"),
+        ];
+        assert_eq!(ask(&p, "/", &two).await, (403, false));
+        // A rebound page is its own origin; its Host gives it away.
+        let rebound = [
+            ("host", "attacker.example"),
+            ("origin", "http://attacker.example"),
+        ];
+        assert_eq!(ask(&p, "/", &rebound).await, (403, false));
+    }
+
+    /// What the share gateway sends for a visitor of a shared web app.
+    #[tokio::test]
+    async fn a_local_reverse_proxy_vouches_for_its_visitors_origin() {
+        let p = with_token().await;
+        let host = p.local_addr().to_string();
+        let ask_with = async |origin: &str, forwarded: &str| {
+            let h = [
+                ("host", host.as_str()),
+                ("origin", origin),
+                ("x-forwarded-host", forwarded),
+            ];
+            ask(&p, "/", &h).await
+        };
+        let public = "app.share.example";
+        assert_eq!(
+            ask_with("https://app.share.example", public).await,
+            (200, true)
+        );
+        assert_eq!(
+            ask_with("https://attacker.example", public).await,
+            (403, false)
+        );
+        // Host is still checked.
+        let rebound = [
+            ("host", "attacker.example"),
+            ("origin", "http://attacker.example"),
+            ("x-forwarded-host", "attacker.example"),
+        ];
+        assert_eq!(ask(&p, "/", &rebound).await, (403, false));
+    }
+
+    #[tokio::test]
+    async fn web_pages_get_no_preflight_and_no_websocket() {
+        let p = with_token().await;
+        let host = p.local_addr();
+        for request in [
+            format!(
+                "OPTIONS / HTTP/1.1\r\nhost: {host}\r\norigin: https://attacker.example\r\n\
+                 access-control-request-method: POST\r\n\
+                 access-control-request-headers: x-forwarded-host\r\nconnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET /ws HTTP/1.1\r\nhost: {host}\r\norigin: https://attacker.example\r\n\
+                 connection: upgrade, close\r\nupgrade: echo\r\n\r\n"
+            ),
+        ] {
+            let r = raw(host, &request).await;
+            assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+            assert!(!r.to_lowercase().contains("access-control-allow"), "{r}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_accepts_do_not_stop_the_proxy() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let l = FailFirst::new(
+            l,
+            [
+                std::io::ErrorKind::ConnectionAborted.into(),
+                std::io::Error::other("too many open files"),
+            ],
+        );
+        let router = |_: &str| -> RouteFuture {
+            Box::pin(async { RouteDecision::Refuse(404, "alive".into()) })
+        };
+        let task = tokio::spawn(serve(
+            l,
+            Callers::RouterChecked,
+            Arc::new(router),
+            CancellationToken::new(),
+        ));
+        for _ in 0..2 {
+            let r = raw(
+                addr,
+                "GET / HTTP/1.1\r\nhost: a\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+            assert!(r.ends_with("alive"), "{r}");
+        }
+        task.abort();
     }
 
     #[test]

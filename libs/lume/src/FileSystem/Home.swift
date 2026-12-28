@@ -4,24 +4,10 @@ import Foundation
 /// Manages the application's home directory and virtual machine directories.
 /// Responsible for creating, accessing, and validating the application's directory structure.
 final class Home {
-    // MARK: - Constants
-
-    private enum Constants {
-        static let defaultDirectoryName = ".lume"
-        static let homeDirPath = "~/\(defaultDirectoryName)"
-    }
-
     // MARK: - Properties
 
-    private var _homeDir: Path
     private let settingsManager: SettingsManager
     private let fileManager: FileManager
-    private var locations: [String: VMLocation] = [:]
-
-    // Current home directory based on default location
-    var homeDir: Path {
-        return _homeDir
-    }
 
     // MARK: - Initialization
 
@@ -31,19 +17,6 @@ final class Home {
     ) {
         self.settingsManager = settingsManager
         self.fileManager = fileManager
-
-        // Get home directory path from settings or use default
-        let settings = settingsManager.getSettings()
-        guard let defaultLocation = settings.defaultLocation else {
-            fatalError("No default VM location found")
-        }
-
-        self._homeDir = Path(defaultLocation.path)
-
-        // Cache all locations
-        for location in settings.vmLocations {
-            locations[location.name] = location
-        }
     }
 
     // MARK: - VM Directory Management
@@ -53,7 +26,7 @@ final class Home {
     /// - Throws: HomeError if directory creation fails
     func createTempVMDirectory() throws -> VMDirectory {
         let uuid = UUID().uuidString
-        let tempDir = homeDir.directory(uuid)
+        let tempDir = Path(try getDefaultLocation().expandedPath).directory(uuid)
 
         Logger.info("Creating temporary directory", metadata: ["path": tempDir.path])
 
@@ -86,38 +59,23 @@ final class Home {
             }
             
             let baseDir = Path(cleanPath)
-            return VMDirectory(baseDir.directory(name))
+            return try VMStorage.directory(named: name, in: baseDir)
         }
 
         // Check if storage is a direct path
         if let storage = storage, (storage.contains("/") || storage.contains("\\")) {
-            let cleanPath = storage.hasSuffix("/") ? String(storage.dropLast()) : storage
-            let baseDir = Path(cleanPath)
-            return VMDirectory(baseDir.directory(name))
+            return try VMStorage.directory(named: name, in: Path(storage))
         }
 
-        let location: VMLocation
-
-        if let storage = storage {
-            // Get a specific location
-            guard let loc = locations[storage] else {
-                throw VMLocationError.locationNotFound(name: storage)
-            }
-            location = loc
-        } else {
-            // Use default location
-            let settings = settingsManager.getSettings()
-            guard let defaultLocation = settings.defaultLocation else {
-                throw HomeError.invalidHomeDirectory
-            }
-            location = defaultLocation
-        }
-
+        // Read each time: another Lume process can change the locations.
+        let location =
+            try storage.map(settingsManager.getLocation(name:)) ?? getDefaultLocation()
         let baseDir = Path(location.expandedPath)
-        return VMDirectory(baseDir.directory(name))
+        return try VMStorage.directory(named: name, in: baseDir)
     }
     
-    /// Gets a VM directory from a direct file path
+    /// Gets a VM directory from a direct file path. Creates nothing: whatever
+    /// makes a VM there creates the storage directory too.
     ///
     /// - Parameters:
     ///   - name: Name of the VM directory
@@ -126,17 +84,10 @@ final class Home {
     /// - Throws: HomeError if path is invalid
     func getVMDirectoryFromPath(_ name: String, storagePath: String) throws -> VMDirectory {
         let baseDir = Path(storagePath)
-        
-        // Create the directory if it doesn't exist
-        if !fileExists(at: storagePath) {
-            Logger.info("Creating storage directory", metadata: ["path": storagePath])
-            try createVMLocation(at: storagePath)
-        } else if !isValidDirectory(at: storagePath) {
-            // Path exists but isn't a valid directory
+        guard !baseDir.exists() || isValidDirectory(at: baseDir.path) else {
             throw HomeError.invalidHomeDirectory
         }
-        
-        return VMDirectory(baseDir.directory(name))
+        return try VMStorage.directory(named: name, in: baseDir)
     }
 
     /// Returns all initialized VM directories across all locations
@@ -169,14 +120,15 @@ final class Home {
 
                 let folders =
                     allFolders
-                    .compactMap { url in
-                        let sanitizedName = sanitizeFileName(url.lastPathComponent)
-                        let dir = VMDirectory(locationPath.directory(sanitizedName))
-                        let dirWithLoc =
+                    .compactMap { url -> VMDirectoryWithLocation? in
+                        // Throws for a symbolic link and for content still being staged.
+                        guard
+                            let dir = try? VMStorage.directory(
+                                named: url.lastPathComponent, in: locationPath),
                             dir.initialized()
-                            ? VMDirectoryWithLocation(directory: dir, locationName: location.name)
-                            : nil
-                        return dirWithLoc
+                        else { return nil }
+                        return VMDirectoryWithLocation(
+                            directory: dir, locationName: location.name)
                     }
 
                 results.append(contentsOf: folders)
@@ -194,49 +146,25 @@ final class Home {
         return results
     }
 
-    /// Copies a VM directory to a new location with a new name
+    /// Clones a VM, and its saved machine state when `includeSavedState`, copy-on-write
+    /// where the volume can. macOS disk and auxiliary storage must remain paired because
+    /// boot policy state spans both files.
+    /// Only the files that make up the VM are copied: what a run, a push or a resize
+    /// left in the directory (sessions, owner records, locks, caches, backups) is not.
     /// - Parameters:
     ///   - sourceName: Name of the source VM
     ///   - destName: Name for the destination VM
     ///   - sourceLocation: Optional name of the source location
     ///   - destLocation: Optional name of the destination location
-    /// - Throws: HomeError if the copy operation fails
-    func copyVMDirectory(
-        from sourceName: String,
-        to destName: String,
-        sourceLocation: String? = nil,
-        destLocation: String? = nil
-    ) throws {
-        let sourceDir = try getVMDirectory(sourceName, storage: sourceLocation)
-        let destDir = try getVMDirectory(destName, storage: destLocation)
-
-        // Check if destination directory exists at all
-        if destDir.exists() {
-            throw HomeError.directoryAlreadyExists(path: destDir.dir.path)
-        }
-
-        do {
-            try fileManager.copyItem(atPath: sourceDir.dir.path, toPath: destDir.dir.path)
-        } catch {
-            throw HomeError.directoryCreationFailed(path: destDir.dir.path)
-        }
-    }
-
-    /// Clones a complete VM state using APFS clonefile for disk.img (and a saved machine
-    /// state, when `includeSavedState`) and regular copies for auxiliary files. macOS disk
-    /// and auxiliary storage must remain paired because boot policy state spans both files.
-    /// - Parameters:
-    ///   - sourceName: Name of the source VM
-    ///   - destName: Name for the destination VM
-    ///   - sourceLocation: Optional name of the source location
-    ///   - destLocation: Optional name of the destination location
+    ///   - prepare: Finishes the copy before it appears at the destination
     /// - Throws: HomeError if the clone operation fails
     func cloneVMDirectory(
         from sourceName: String,
         to destName: String,
         sourceLocation: String? = nil,
         destLocation: String? = nil,
-        includeSavedState: Bool = false
+        includeSavedState: Bool = false,
+        prepare: (VMDirectory) throws -> Void = { _ in }
     ) throws {
         let sourceDir = try getVMDirectory(sourceName, storage: sourceLocation)
         let destDir = try getVMDirectory(destName, storage: destLocation)
@@ -246,71 +174,49 @@ final class Home {
             throw HomeError.directoryAlreadyExists(path: destDir.dir.path)
         }
 
-        // Create the destination directory
-        do {
-            try fileManager.createDirectory(
-                atPath: destDir.dir.path,
-                withIntermediateDirectories: true
-            )
-        } catch {
-            throw HomeError.directoryCreationFailed(path: destDir.dir.path)
+        // Built aside and moved into place when complete: a clone that fails
+        // leaves nothing at the destination, and never touches a VM there.
+        let destURL = try VMStorage.createStaging(for: destDir)
+        defer { try? fileManager.removeItem(at: destURL) }
+
+        let staged = VMDirectory(Path(destURL))
+
+        var files = [
+            (sourceDir.diskPath, staged.diskPath), (sourceDir.nvramPath, staged.nvramPath),
+            (sourceDir.configPath, staged.configPath),
+            (sourceDir.manifestDigestPath, staged.manifestDigestPath),
+        ]
+        // A saved machine state is cloned only when asked for (the clone then
+        // keeps the source's MAC address and machine identifier, which the
+        // state is bound to), together with its device marker.
+        if includeSavedState {
+            files += [
+                (sourceDir.statePath, staged.statePath),
+                (sourceDir.stateVsockPath, staged.stateVsockPath),
+            ]
         }
-
-        // Enumerate files in the source directory and copy/clone each one
-        let sourceURL = sourceDir.dir.url
-        let destURL = destDir.dir.url
-        let contents: [URL]
-        do {
-            contents = try fileManager.contentsOfDirectory(
-                at: sourceURL,
-                includingPropertiesForKeys: nil
-            )
-        } catch {
-            throw HomeError.directoryCreationFailed(path: sourceDir.dir.path)
+        for (source, destination) in files {
+            try cloneVMFile(source, to: destination)
         }
+        try prepare(staged)
+        try VMStorage.install(destURL, at: destDir)
+    }
 
-        for fileURL in contents {
-            let fileName = fileURL.lastPathComponent
-            let destFileURL = destURL.appendingPathComponent(fileName)
-
-            // A saved machine state is cloned only when asked for (the clone
-            // then keeps the source's MAC address and machine identifier,
-            // which the state is bound to); a half-written one never.
-            if fileName.hasPrefix(sourceDir.statePath.name) {
-                guard includeSavedState, fileName == sourceDir.statePath.name else { continue }
-            }
-            // The state's device marker goes with the state; a running VM's
-            // forwards never go to a clone.
-            if fileName == sourceDir.stateVsockPath.name && !includeSavedState { continue }
-            if fileName == sourceDir.vsockSessionPath.name { continue }
-
-            if fileName == "disk.img" || fileName == sourceDir.statePath.name {
-                // Use clonefile(2) for disk.img (instant APFS copy-on-write)
-                let result = Darwin.clonefile(
-                    fileURL.path,
-                    destFileURL.path,
-                    0
-                )
-                if result != 0 {
-                    // Fallback to regular copy if clonefile fails (e.g., cross-volume)
-                    Logger.info(
-                        "clonefile failed for disk.img, falling back to regular copy",
-                        metadata: ["errno": "\(errno)"]
-                    )
-                    do {
-                        try fileManager.copyItem(at: fileURL, to: destFileURL)
-                    } catch {
-                        throw HomeError.directoryCreationFailed(path: destDir.dir.path)
-                    }
-                }
-            } else {
-                // Regular copy for small files (config.json, nvram.bin, etc.)
-                do {
-                    try fileManager.copyItem(at: fileURL, to: destFileURL)
-                } catch {
-                    throw HomeError.directoryCreationFailed(path: destDir.dir.path)
-                }
-            }
+    /// Copies one file of a VM, if the VM has it (copy-on-write on APFS).
+    private func cloneVMFile(_ source: Path, to destination: Path) throws {
+        guard let attributes = try? fileManager.attributesOfItem(atPath: source.path) else { return }
+        // A copied link would make both VMs write to one file.
+        guard attributes[.type] as? FileAttributeType == .typeRegular else {
+            throw HomeError.unsupportedVMFile(path: source.path)
+        }
+        if Darwin.clonefile(source.path, destination.path, 0) == 0 { return }
+        Logger.info(
+            "clonefile failed, falling back to regular copy",
+            metadata: ["file": source.name, "errno": "\(errno)"])
+        do {
+            try fileManager.copyItem(at: source.url, to: destination.url)
+        } catch {
+            throw HomeError.directoryCreationFailed(path: destination.path)
         }
     }
 
@@ -322,11 +228,7 @@ final class Home {
     ///   - path: Location path
     /// - Throws: Error if location cannot be added
     func addLocation(name: String, path: String) throws {
-        let location = VMLocation(name: name, path: path)
-        try settingsManager.addLocation(location)
-
-        // Update cache
-        locations[name] = location
+        try settingsManager.addLocation(VMLocation(name: name, path: path))
     }
 
     /// Removes a VM location
@@ -334,9 +236,6 @@ final class Home {
     /// - Throws: Error if location cannot be removed
     func removeLocation(name: String) throws {
         try settingsManager.removeLocation(name: name)
-
-        // Update cache
-        locations.removeValue(forKey: name)
     }
 
     /// Sets the default VM location
@@ -344,14 +243,11 @@ final class Home {
     /// - Throws: Error if location cannot be set as default
     func setDefaultLocation(name: String) throws {
         try settingsManager.setDefaultLocation(name: name)
+    }
 
-        // Update home directory
-        guard let location = locations[name] else {
-            throw VMLocationError.locationNotFound(name: name)
-        }
-
-        // Update homeDir to reflect the new default
-        self._homeDir = Path(location.path)
+    /// Makes `path` the "home" location, and that the default one
+    func setHomeDirectory(path: String) throws {
+        try settingsManager.setHomeDirectory(path: path)
     }
 
     /// Gets all available VM locations
@@ -362,29 +258,13 @@ final class Home {
 
     /// Gets the default VM location
     /// - Returns: Default VM location
-    /// - Throws: HomeError if no default location
+    /// - Throws: VMLocationError when the settings name a default that is not a location
     func getDefaultLocation() throws -> VMLocation {
-        guard let location = settingsManager.getSettings().defaultLocation else {
-            throw HomeError.invalidHomeDirectory
+        let settings = settingsManager.getSettings()
+        guard let location = settings.defaultLocation else {
+            throw VMLocationError.locationNotFound(name: settings.defaultLocationName)
         }
         return location
-    }
-
-    // MARK: - Directory Validation
-
-    /// Validates and ensures the existence of all VM locations
-    /// - Throws: HomeError if validation fails or directory creation fails
-    func validateHomeDirectory() throws {
-        let settings = settingsManager.getSettings()
-
-        for location in settings.vmLocations {
-            let path = location.expandedPath
-            if !fileExists(at: path) {
-                try createVMLocation(at: path)
-            } else if !isValidDirectory(at: path) {
-                throw HomeError.invalidHomeDirectory
-            }
-        }
     }
 
     // MARK: - Private Helpers
@@ -417,11 +297,6 @@ final class Home {
     private func fileExists(at path: String) -> Bool {
         return fileManager.fileExists(atPath: path)
     }
-
-    private func sanitizeFileName(_ name: String) -> String {
-        // Only decode percent encoding (e.g., %20 for spaces)
-        return name.removingPercentEncoding ?? name
-    }
 }
 
 // MARK: - VM Directory with Location
@@ -436,6 +311,6 @@ struct VMDirectoryWithLocation {
 
 extension Home: CustomStringConvertible {
     var description: String {
-        "Home(path: \(homeDir.path))"
+        "Home(path: \(settingsManager.getSettings().homeDirectory))"
     }
 }

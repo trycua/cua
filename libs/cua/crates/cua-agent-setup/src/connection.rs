@@ -21,15 +21,15 @@
 use crate::{
     AgentSetup, HostEnv, McpServer, edit, is_cua_command, read_text, registry,
     signin::{self, SignedIn},
-    state::State,
+    state::{State, StateTx},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::{Mutex, OnceLock},
+    process::{Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -331,18 +331,105 @@ pub(crate) fn run_with_timeout(
 /// execs, so a short retry gets past it instead of reading "can't start".
 fn spawn_retrying_text_busy(
     mut spawn: impl FnMut() -> std::io::Result<std::process::Child>,
-) -> Option<std::process::Child> {
+) -> std::io::Result<std::process::Child> {
     const ETXTBSY: i32 = 26;
-    for attempt in 0..50 {
+    let mut attempt = 0;
+    loop {
         match spawn() {
-            Ok(child) => return Some(child),
             Err(e) if e.raw_os_error() == Some(ETXTBSY) && attempt < 49 => {
+                attempt += 1;
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => return None,
+            r => return r,
         }
     }
-    None
+}
+
+/// The most of one output stream [`run_bounded`] keeps.
+const OUTPUT_MAX: usize = 1024 * 1024;
+
+/// How long [`run_bounded`] waits for the end of a stream once the command
+/// itself has exited.
+const OUTPUT_GRACE: Duration = Duration::from_secs(1);
+
+/// A stream being read on its own thread, so a full pipe never blocks the
+/// command.
+struct Drain {
+    got: Arc<Mutex<Vec<u8>>>,
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drain {
+    fn start(mut pipe: impl std::io::Read + Send + 'static) -> Drain {
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (tx, ended) = std::sync::mpsc::channel();
+        let into = got.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            loop {
+                match pipe.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Ok(mut g) = into.lock() {
+                            let room = OUTPUT_MAX.saturating_sub(g.len());
+                            g.extend_from_slice(&buf[..n.min(room)]);
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(());
+        });
+        Drain { got, ended }
+    }
+
+    /// What was read. A process the command left behind can hold the stream
+    /// open for as long as it lives, so the end is not waited for past `until`.
+    fn finish(self, until: Instant) -> Vec<u8> {
+        let _ = self
+            .ended
+            .recv_timeout(until.saturating_duration_since(Instant::now()));
+        self.got
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+}
+
+/// Runs `cmd` with stdin closed, for at most `timeout`: its status, stdout
+/// and stderr (each only when `cmd` pipes it, up to [`OUTPUT_MAX`]). One that
+/// outlives `timeout` is killed and reaped, and is a `TimedOut` error.
+pub(crate) fn run_bounded(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    cmd.stdin(Stdio::null());
+    let mut child = spawn_retrying_text_busy(|| cmd.spawn())?;
+    let stdout = child.stdout.take().map(Drain::start);
+    let stderr = child.stderr.take().map(Drain::start);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(other.err().unwrap_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("it didn't finish within {} s", timeout.as_secs_f32()),
+                    )
+                }));
+            }
+        }
+    };
+    let until = Instant::now() + OUTPUT_GRACE;
+    let read = |d: Option<Drain>| d.map(|d| d.finish(until)).unwrap_or_default();
+    Ok((status, read(stdout), read(stderr)))
 }
 
 /// Runs `program args` with stdin closed; its exit code and stdout, or
@@ -354,35 +441,10 @@ pub(crate) fn run_capture(
     args: &[&str],
     timeout: Duration,
 ) -> Option<(Option<i32>, String)> {
-    let mut child = spawn_retrying_text_busy(|| {
-        base_command(env, program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-    })?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut stdout, &mut s);
-        String::from_utf8_lossy(&s).into_owned()
-    });
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let out = reader.join().unwrap_or_default();
-                return Some((status.code(), out));
-            }
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
+    let mut cmd = base_command(env, program);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
+    let (status, stdout, _) = run_bounded(&mut cmd, timeout).ok()?;
+    Some((status.code(), String::from_utf8_lossy(&stdout).into_owned()))
 }
 
 /// A probed command and its arguments.
@@ -966,14 +1028,14 @@ impl AgentSetup {
         let saved = vault
             .save(copy)
             .map_err(|e| signin::CopyRefusal::Failed(format!("Couldn't save the sign-in: {e}")))?;
-        if let Ok(mut state) = State::load(&self.state_path) {
+        if let Ok(mut state) = StateTx::begin(&self.state_path) {
             let r = state.connections.entry(agent.to_string()).or_default();
             r.sign_in = Some(crate::state::SignInRecord {
                 env: saved.env.clone(),
                 label: saved.label.clone(),
                 copied_at: crate::state::now(),
             });
-            let _ = state.save(&self.state_path);
+            let _ = state.save();
         }
         invalidate();
         Ok(saved)
@@ -1030,11 +1092,11 @@ impl AgentSetup {
     ) -> crate::Result<Vec<String>> {
         let a = registry::find(agent).ok_or_else(|| signin::unknown(agent))?;
         let removed = vault.remove(a.id).map_err(crate::Error::Internal)?;
-        if let Ok(mut state) = State::load(&self.state_path)
+        if let Ok(mut state) = StateTx::begin(&self.state_path)
             && let Some(r) = state.connections.get_mut(a.id)
         {
             r.sign_in = None;
-            let _ = state.save(&self.state_path);
+            let _ = state.save();
         }
         invalidate();
         Ok(removed)
@@ -1411,5 +1473,28 @@ mod tests {
         );
         assert_eq!(parse_version("no version here"), None);
         assert_eq!(parse_version(""), None);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn a_process_left_behind_does_not_hold_up_the_answer() {
+        let d = tempfile::tempdir().unwrap();
+        let start = Instant::now();
+        let got = run_capture(
+            &HostEnv::isolated(d.path()),
+            Path::new("/bin/sh"),
+            &["-c", "echo 1.2.3; /bin/sleep 12 & exit 0"],
+            Duration::from_secs(5),
+        );
+        assert_eq!(got, Some((Some(0), "1.2.3\n".into())));
+        assert!(
+            start.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            start.elapsed()
+        );
     }
 }

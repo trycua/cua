@@ -328,7 +328,7 @@ pub trait DesktopBackend: Send + Sync + 'static {
 
     /// The cua-driver this backend drives, shared with the
     /// server's Driver service and `/mcp`.
-    fn driver(&self) -> Option<std::sync::Arc<cua_driver_core::driver_surface::DriverSurface>> {
+    fn driver(&self) -> Option<std::sync::Arc<cua_driver_core::wire::Wire>> {
         None
     }
 

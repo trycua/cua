@@ -12,22 +12,32 @@
 //! - **the firing**: delegated to the runner, so the store never sees a Space.
 //!
 //! A scheduler that was asleep fires a due routine **once** on waking, never
-//! once per missed slot, and a refused firing still uses its slot.
+//! once per missed slot, and a refused firing still uses its slot. The slot is
+//! saved as used before the runner is called, so a crash part-way never fires
+//! the routine twice.
+//!
+//! The saved list may hold entries this version cannot read (a newer SDK wrote
+//! them). They are not listed and never fire, but every save writes them back
+//! unchanged. A list that cannot be read at all is never written over: every
+//! change fails with [`RoutineStoreError::Unreadable`] until it is repaired.
 //!
 //! ```
 //! use cua_spaces::routines::{MemoryStorage, RoutineStore, Schedule};
 //! let mut store = RoutineStore::new(Box::new(MemoryStorage::default()));
 //! let r = store.create("inbox", "Morning sweep", "Triage the inbox",
-//!                      Schedule::DailyAt { hour: 8, minute: 0 }, true, chrono::Utc::now());
+//!                      Schedule::DailyAt { hour: 8, minute: 0 }, true, chrono::Utc::now())?;
 //! assert_eq!(r.schedule.label(), "Every day at 8:00 AM");
+//! # Ok::<(), cua_spaces::routines::RoutineStoreError>(())
 //! ```
 
 use chrono::{
     DateTime, Datelike, Duration as ChronoDuration, Local, LocalResult, NaiveDate, TimeZone, Utc,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 /// The three recurrence shapes. `weekday` is 1 = Sunday … 7 = Saturday.
@@ -206,6 +216,14 @@ pub struct Routine {
     pub is_enabled: bool,
     #[serde(rename = "createdAt", with = "iso")]
     pub created_at: DateTime<Utc>,
+    /// Seconds the runner gets to start the Bot's turn; `None` or 0 is the
+    /// store's [`RoutineStore::fire_timeout`].
+    #[serde(
+        rename = "timeoutSeconds",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub timeout_seconds: Option<u64>,
     /// When the scheduler last started a firing.
     #[serde(
         rename = "lastFiredAt",
@@ -214,6 +232,14 @@ pub struct Routine {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_fired_at: Option<DateTime<Utc>>,
+    /// Names the last firing: unique, and saved before the runner is called.
+    /// A runner can use it to recognise a firing it already has.
+    #[serde(
+        rename = "lastClaimID",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_claim_id: Option<String>,
     /// The agent run the last firing produced.
     #[serde(rename = "lastRunID", default, skip_serializing_if = "Option::is_none")]
     pub last_run_id: Option<String>,
@@ -289,19 +315,37 @@ impl RoutineFiring {
 }
 
 /// Gives a Bot its routine turn. Never errors: a refusal is a result.
+///
+/// The future is dropped when the routine's time limit passes. Work that must
+/// not stop part-way belongs in a task of its own.
 #[async_trait::async_trait]
 pub trait RoutineRunner: Send + Sync {
     async fn fire(&self, routine: &Routine) -> RoutineFiring;
 }
 
+/// A change to the routines that did not happen.
+#[derive(Debug, thiserror::Error)]
+pub enum RoutineStoreError {
+    /// The saved list exists but cannot be read. It was left as it is.
+    #[error("the saved routines could not be read and were left as they are ({0})")]
+    Unreadable(#[source] std::io::Error),
+    /// The list could not be written. The change was not made.
+    #[error("could not save the routines ({0})")]
+    Save(#[source] std::io::Error),
+}
+
 /// Where the routine list lives.
 pub trait RoutineStorage: Send + Sync {
-    /// `None` when nothing was saved yet.
+    /// `None` only when nothing was saved yet; anything else that keeps it
+    /// from the text is an error, or the next save would replace a list
+    /// nobody read.
     fn load(&self) -> std::io::Result<Option<String>>;
     fn save(&self, json: &str) -> std::io::Result<()>;
 }
 
-/// A JSON file (written atomically).
+/// A JSON file. A save replaces it whole, so a crash leaves the old list or
+/// the new one. The file is readable by its owner only (0600), as is a
+/// directory made for it (0700); an existing directory keeps its mode.
 pub struct FileStorage(pub PathBuf);
 
 impl RoutineStorage for FileStorage {
@@ -313,12 +357,22 @@ impl RoutineStorage for FileStorage {
         }
     }
     fn save(&self, json: &str) -> std::io::Result<()> {
-        if let Some(dir) = self.0.parent() {
-            std::fs::create_dir_all(dir)?;
+        cua_home::guard_write(&self.0)?;
+        let dir = self.0.parent().filter(|d| !d.as_os_str().is_empty());
+        if let Some(dir) = dir {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(dir)?;
         }
-        let tmp = self.0.with_extension("json.tmp");
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &self.0)
+        cua_home::write_private(&self.0, json.as_bytes())?;
+        // The rename must outlive a power cut too: a lost claim fires twice.
+        // Some file systems cannot sync a directory; the list is saved.
+        #[cfg(unix)]
+        let _ = std::fs::File::open(dir.unwrap_or(std::path::Path::new(".")))
+            .and_then(|d| d.sync_all());
+        Ok(())
     }
 }
 
@@ -328,12 +382,14 @@ pub struct MemoryStorage(pub std::sync::Mutex<Option<String>>);
 
 impl RoutineStorage for MemoryStorage {
     fn load(&self) -> std::io::Result<Option<String>> {
-        Ok(self.0.lock().map(|g| g.clone()).unwrap_or_default())
+        Ok(self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone())
     }
     fn save(&self, json: &str) -> std::io::Result<()> {
-        if let Ok(mut g) = self.0.lock() {
-            *g = Some(json.to_string());
-        }
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(json.to_string());
         Ok(())
     }
 }
@@ -365,13 +421,97 @@ pub fn new_id() -> String {
     )
 }
 
+/// Every key of a saved routine this version reads and writes.
+const KNOWN_KEYS: [&str; 12] = [
+    "id",
+    "botID",
+    "title",
+    "prompt",
+    "schedule",
+    "isEnabled",
+    "createdAt",
+    "timeoutSeconds",
+    "lastFiredAt",
+    "lastClaimID",
+    "lastRunID",
+    "lastOutcome",
+];
+
+/// An object's members, each value as its source text: that keeps what a
+/// parsed value would lose, such as integers over 64 bits.
+type Members = BTreeMap<String, Box<RawValue>>;
+
+/// A saved entry: its text, and the id of the routine read from it (`None`
+/// when it was not read).
+#[derive(Clone)]
+struct SavedEntry {
+    id: Option<String>,
+    raw: String,
+}
+
+/// Reads a saved list entry by entry. Fails when it is not a JSON array.
+fn read_list(json: &str) -> serde_json::Result<(Vec<Routine>, Vec<SavedEntry>)> {
+    let (mut routines, mut saved, mut ids) = (vec![], vec![], HashSet::new());
+    if json.trim().is_empty() {
+        return Ok((routines, saved));
+    }
+    for raw in serde_json::from_str::<Vec<Box<RawValue>>>(json)? {
+        let raw = raw.get().to_string();
+        // serde also reads a struct from an array; only an object is an entry.
+        let routine = Some(&raw)
+            .filter(|raw| raw.starts_with('{'))
+            .and_then(|raw| serde_json::from_str::<Routine>(raw).ok())
+            // A second entry with the same id cannot be addressed, so it is only kept.
+            .filter(|r| ids.insert(r.id.clone()));
+        saved.push(SavedEntry {
+            id: routine.as_ref().map(|r| r.id.clone()),
+            raw,
+        });
+        routines.extend(routine);
+    }
+    Ok((routines, saved))
+}
+
+/// `routine` as saved, over the entry it was read from, whose other fields stay.
+fn render_entry(routine: &Routine, raw: Option<&str>) -> serde_json::Result<String> {
+    let mut fields: Members = raw.map_or(Ok(Members::new()), serde_json::from_str)?;
+    let old_schedule = fields
+        .get("schedule")
+        .and_then(|s| serde_json::from_str::<Members>(s.get()).ok());
+    fields.retain(|k, _| !KNOWN_KEYS.contains(&k.as_str()));
+    fields.append(&mut serde_json::from_str(&serde_json::to_string(routine)?)?);
+    if let Some(mut merged) = old_schedule {
+        let mut new: Members = serde_json::from_str(&serde_json::to_string(&routine.schedule)?)?;
+        let kind = |m: &Members| m.get("kind").map(|k| k.get().to_string());
+        if kind(&merged) == kind(&new) {
+            merged.append(&mut new);
+            fields.insert("schedule".into(), serde_json::value::to_raw_value(&merged)?);
+        }
+    }
+    let mut lines = vec![];
+    for (k, v) in &fields {
+        lines.push(format!("{}: {}", serde_json::to_string(k)?, v.get()));
+    }
+    Ok(format!("{{\n    {}\n  }}", lines.join(",\n    ")))
+}
+
 /// Routines: storage, editing, and the clock that fires them.
 pub struct RoutineStore {
+    /// The saved routines this version can read. Change them through the
+    /// methods, which save.
     pub routines: Vec<Routine>,
     /// What the scheduler did, newest first (at most 50).
     pub log: Vec<FiringRecord>,
+    /// How long a runner gets to start a Bot's turn, for routines without
+    /// their own [`Routine::timeout_seconds`].
+    pub fire_timeout: Duration,
     storage: Box<dyn RoutineStorage>,
     runner: Option<Arc<dyn RoutineRunner>>,
+    /// The list as this store last read or wrote it.
+    saved: Vec<SavedEntry>,
+    saved_text: Option<String>,
+    /// The newest [`spawn_scheduler`] loop; an older one sees it and ends.
+    scheduler: u64,
 }
 
 impl RoutineStore {
@@ -379,10 +519,15 @@ impl RoutineStore {
         let mut s = Self {
             routines: vec![],
             log: vec![],
+            fire_timeout: Duration::from_secs(120),
             storage,
             runner: None,
+            saved: vec![],
+            saved_text: None,
+            scheduler: 0,
         };
-        s.load();
+        // The log has the reason, and every change reports it again.
+        let _ = s.load();
         s
     }
 
@@ -390,41 +535,106 @@ impl RoutineStore {
         self.runner = Some(runner);
     }
 
-    pub fn runner(&self) -> Option<Arc<dyn RoutineRunner>> {
-        self.runner.clone()
-    }
-
-    /// Reads the list back. A corrupt file starts empty, with a logged complaint.
-    pub fn load(&mut self) {
-        self.routines = match self.storage.load() {
-            Ok(Some(s)) if !s.trim().is_empty() => match serde_json::from_str(&s) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.note(format!(
-                        "routines file could not be read ({e}); starting empty"
-                    ));
-                    vec![]
-                }
-            },
-            Ok(_) => vec![],
-            Err(e) => {
-                self.note(format!(
-                    "routines file could not be read ({e}); starting empty"
-                ));
-                vec![]
+    /// Reads the list back. When it cannot be read, `routines` stays as it
+    /// was, the log says why, and every change fails until it can be.
+    pub fn load(&mut self) -> Result<(), RoutineStoreError> {
+        let read = self.read().and_then(|text| match text {
+            Some(text) => self.adopt(text),
+            None => {
+                self.routines.clear();
+                self.saved.clear();
+                self.saved_text = None;
+                Ok(())
             }
-        };
+        });
+        if let Err(e) = &read {
+            self.note(e.to_string());
+        }
+        read
     }
 
-    pub fn save(&mut self) -> bool {
-        let json = serde_json::to_string_pretty(&self.routines).unwrap_or_else(|_| "[]".into());
-        match self.storage.save(&json) {
-            Ok(()) => true,
-            Err(e) => {
-                self.note(format!("could not save routines: {e}"));
-                false
+    fn read(&self) -> Result<Option<String>, RoutineStoreError> {
+        self.storage.load().map_err(RoutineStoreError::Unreadable)
+    }
+
+    fn adopt(&mut self, text: String) -> Result<(), RoutineStoreError> {
+        let (routines, saved) =
+            read_list(&text).map_err(|e| RoutineStoreError::Unreadable(e.into()))?;
+        self.routines = routines;
+        self.saved = saved;
+        self.saved_text = Some(text);
+        let kept = self.saved.iter().filter(|s| s.id.is_none()).count();
+        if kept > 0 {
+            let entries = if kept == 1 { "entry" } else { "entries" };
+            self.note(format!(
+                "{kept} saved {entries} this version cannot read will not run (kept in the file)"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Applies `change` to the list as it is saved now, then writes it.
+    /// Another process's changes are read first. `change` returns `None` for
+    /// "nothing to do"; on an error nothing changed, here or in storage.
+    fn commit<T>(
+        &mut self,
+        change: impl FnOnce(&mut Vec<Routine>) -> Option<T>,
+    ) -> Result<Option<T>, RoutineStoreError> {
+        // A list that has gone missing is written again from memory.
+        if let Some(text) = self.read()?
+            && self.saved_text.as_ref() != Some(&text)
+        {
+            self.adopt(text)?;
+        }
+        let mut next = self.routines.clone();
+        let Some(out) = change(&mut next) else {
+            return Ok(None);
+        };
+        let saved = self
+            .render(&next)
+            .map_err(|e| RoutineStoreError::Save(e.into()))?;
+        let text = if saved.is_empty() {
+            "[]".to_string()
+        } else {
+            let raw: Vec<&str> = saved.iter().map(|s| s.raw.as_str()).collect();
+            format!("[\n  {}\n]", raw.join(",\n  "))
+        };
+        self.storage.save(&text).map_err(RoutineStoreError::Save)?;
+        self.routines = next;
+        self.saved = saved;
+        self.saved_text = Some(text);
+        Ok(Some(out))
+    }
+
+    /// The saved entries in their order with `next`'s values, then the new ones.
+    fn render(&self, next: &[Routine]) -> serde_json::Result<Vec<SavedEntry>> {
+        let mut saved = vec![];
+        let mut old = HashSet::new();
+        for entry in &self.saved {
+            let Some(id) = &entry.id else {
+                saved.push(entry.clone());
+                continue;
+            };
+            old.insert(id);
+            if let Some(r) = next.iter().find(|r| r.id == *id) {
+                saved.push(SavedEntry {
+                    id: entry.id.clone(),
+                    raw: render_entry(r, Some(&entry.raw))?,
+                });
             }
         }
+        for r in next.iter().filter(|r| !old.contains(&r.id)) {
+            saved.push(SavedEntry {
+                id: Some(r.id.clone()),
+                raw: render_entry(r, None)?,
+            });
+        }
+        Ok(saved)
+    }
+
+    /// Writes the list. Every method that changes it already does.
+    pub fn save(&mut self) -> Result<(), RoutineStoreError> {
+        self.commit(|_| Some(())).map(|_| ())
     }
 
     pub fn routines_for(&self, bot_id: &str) -> Vec<Routine> {
@@ -442,6 +652,7 @@ impl RoutineStore {
         self.routines.iter().find(|r| r.id == id)
     }
 
+    /// Adds a routine. On an error it was neither saved nor added.
     pub fn create(
         &mut self,
         bot_id: &str,
@@ -450,7 +661,7 @@ impl RoutineStore {
         schedule: Schedule,
         enabled: bool,
         now: DateTime<Utc>,
-    ) -> Routine {
+    ) -> Result<Routine, RoutineStoreError> {
         let r = Routine {
             id: new_id(),
             bot_id: bot_id.into(),
@@ -459,33 +670,52 @@ impl RoutineStore {
             schedule,
             is_enabled: enabled,
             created_at: whole_seconds(now),
+            timeout_seconds: None,
             last_fired_at: None,
+            last_claim_id: None,
             last_run_id: None,
             last_outcome: None,
         };
-        self.routines.push(r.clone());
-        self.save();
-        r
+        self.commit(|all| {
+            all.push(r.clone());
+            Some(())
+        })?;
+        Ok(r)
     }
 
-    pub fn update(&mut self, routine: Routine) {
-        if let Some(r) = self.routines.iter_mut().find(|r| r.id == routine.id) {
-            *r = routine;
-            self.save();
-        }
+    /// Replaces the routine with the same id. Its firing history only moves
+    /// forward, so saving a copy taken before a firing does not fire it again.
+    pub fn update(&mut self, mut routine: Routine) -> Result<(), RoutineStoreError> {
+        self.commit(|all| {
+            let saved = all.iter_mut().find(|r| r.id == routine.id)?;
+            if saved.last_fired_at >= routine.last_fired_at {
+                routine.last_fired_at = saved.last_fired_at;
+                routine.last_claim_id = saved.last_claim_id.take();
+                routine.last_run_id = saved.last_run_id.take();
+                routine.last_outcome = saved.last_outcome.take();
+            }
+            *saved = routine;
+            Some(())
+        })
+        .map(|_| ())
     }
 
-    pub fn delete(&mut self, id: &str) {
-        self.routines.retain(|r| r.id != id);
-        self.save();
+    pub fn delete(&mut self, id: &str) -> Result<(), RoutineStoreError> {
+        self.commit(|all| {
+            let at = all.iter().position(|r| r.id == id)?;
+            all.remove(at);
+            Some(())
+        })
+        .map(|_| ())
     }
 
     /// Enable or disable without deleting; the firing history is kept.
-    pub fn set_enabled(&mut self, id: &str, enabled: bool) {
-        if let Some(r) = self.routines.iter_mut().find(|r| r.id == id) {
-            r.is_enabled = enabled;
-            self.save();
-        }
+    pub fn set_enabled(&mut self, id: &str, enabled: bool) -> Result<(), RoutineStoreError> {
+        self.commit(|all| {
+            all.iter_mut().find(|r| r.id == id)?.is_enabled = enabled;
+            Some(())
+        })
+        .map(|_| ())
     }
 
     pub fn due(&self, now: DateTime<Utc>) -> Vec<Routine> {
@@ -496,98 +726,252 @@ impl RoutineStore {
             .collect()
     }
 
-    /// Records a firing: the slot is used even on a refusal (otherwise a busy
-    /// Bot is hammered every tick).
-    pub fn record(
+    /// Saves that `routine`'s slot is used, before anything runs. `None` when
+    /// there is nothing to fire: it is gone, or (`if_due`) no longer due.
+    fn claim(
+        &mut self,
+        routine: &Routine,
+        now: DateTime<Utc>,
+        if_due: bool,
+    ) -> Option<Result<Claimed, FiringRecord>> {
+        let claimed = self.commit(|all| {
+            let saved = all.iter_mut().find(|r| r.id == routine.id)?;
+            if if_due && !saved.is_due(now) {
+                return None;
+            }
+            saved.last_fired_at = Some(whole_seconds(now));
+            saved.last_claim_id = Some(new_id());
+            saved.last_outcome = Some("starting".into());
+            // A scheduled firing takes the routine as it is saved now.
+            let mut fired = if if_due {
+                saved.clone()
+            } else {
+                routine.clone()
+            };
+            fired.last_fired_at = saved.last_fired_at;
+            fired.last_claim_id = saved.last_claim_id.clone();
+            fired.last_outcome = saved.last_outcome.clone();
+            Some(fired)
+        });
+        match claimed {
+            Ok(routine) => routine.map(|routine| {
+                Ok(Claimed {
+                    limit: routine
+                        .timeout_seconds
+                        .filter(|s| *s > 0)
+                        .map_or(self.fire_timeout, Duration::from_secs),
+                    runner: self.runner.clone(),
+                    routine,
+                })
+            }),
+            Err(e) => {
+                let reason = format!("not started: {e}");
+                Some(Err(self.record(
+                    routine,
+                    RoutineFiring::Failed { reason },
+                    now,
+                )))
+            }
+        }
+    }
+
+    /// Saves the outcome of the firing `claimed` names, unless a newer one has
+    /// replaced it.
+    fn settle(
+        &mut self,
+        claimed: &Routine,
+        firing: RoutineFiring,
+        now: DateTime<Utc>,
+    ) -> FiringRecord {
+        let saved = self.commit(|all| {
+            let r = all
+                .iter_mut()
+                .find(|r| r.id == claimed.id && r.last_claim_id == claimed.last_claim_id)?;
+            if let Some(run) = firing.run_id() {
+                r.last_run_id = Some(run.to_string());
+            }
+            r.last_outcome = Some(firing.summary());
+            Some(())
+        });
+        if let Err(e) = saved {
+            self.note(format!(
+                "the outcome of \"{}\" was not saved: {e}",
+                claimed.title
+            ));
+        }
+        self.record(claimed, firing, now)
+    }
+
+    fn record(
         &mut self,
         routine: &Routine,
         firing: RoutineFiring,
         now: DateTime<Utc>,
     ) -> FiringRecord {
-        let now = whole_seconds(now);
-        if let Some(r) = self.routines.iter_mut().find(|r| r.id == routine.id) {
-            r.last_fired_at = Some(now);
-            if let Some(run) = firing.run_id() {
-                r.last_run_id = Some(run.to_string());
-            }
-            r.last_outcome = Some(firing.summary());
-            self.save();
-        }
         let rec = FiringRecord {
             routine_id: routine.id.clone(),
             title: routine.title.clone(),
-            at: now,
+            at: whole_seconds(now),
             firing,
         };
-        self.log.insert(0, rec.clone());
-        self.log.truncate(50);
+        self.push(rec.clone());
         rec
     }
 
-    /// Fires one routine now, whatever the clock says ("Run now").
-    pub async fn fire(&mut self, routine: &Routine, now: DateTime<Utc>) -> FiringRecord {
-        let firing = fire_with(self.runner.clone(), routine).await;
-        self.record(routine, firing, now)
+    fn no_such_routine(&mut self, routine: &Routine, now: DateTime<Utc>) -> FiringRecord {
+        let reason = "there is no such routine".into();
+        self.record(routine, RoutineFiring::Failed { reason }, now)
     }
 
-    /// Evaluates the clock once and fires whatever is due.
+    async fn run(
+        &mut self,
+        routine: &Routine,
+        now: DateTime<Utc>,
+        if_due: bool,
+    ) -> Option<FiringRecord> {
+        Some(match self.claim(routine, now, if_due)? {
+            Ok(claimed) => {
+                let firing = claimed.start().await;
+                self.settle(&claimed.routine, firing, now)
+            }
+            Err(failed) => failed,
+        })
+    }
+
+    /// Fires one routine now, whatever the clock says ("Run now").
+    /// [`fire_shared`] does it without holding the store meanwhile.
+    pub async fn fire(&mut self, routine: &Routine, now: DateTime<Utc>) -> FiringRecord {
+        match self.run(routine, now, false).await {
+            Some(record) => record,
+            None => self.no_such_routine(routine, now),
+        }
+    }
+
+    /// Evaluates the clock once and fires whatever is due, one at a time.
+    /// [`tick_shared`] serves Bots side by side.
     pub async fn tick(&mut self, now: DateTime<Utc>) -> Vec<FiringRecord> {
         let mut out = vec![];
         for r in self.due(now) {
-            out.push(self.fire(&r, now).await);
+            out.extend(self.run(&r, now, true).await);
         }
         out
     }
 
+    fn push(&mut self, record: FiringRecord) {
+        self.log.insert(0, record);
+        self.log.truncate(50);
+    }
+
     fn note(&mut self, text: String) {
-        self.log.insert(
-            0,
-            FiringRecord {
-                routine_id: String::new(),
-                title: "Routines".into(),
-                at: whole_seconds(Utc::now()),
-                firing: RoutineFiring::Failed { reason: text },
-            },
-        );
+        self.push(FiringRecord {
+            routine_id: String::new(),
+            title: "Routines".into(),
+            at: whole_seconds(Utc::now()),
+            firing: RoutineFiring::Failed { reason: text },
+        });
     }
 }
 
-async fn fire_with(runner: Option<Arc<dyn RoutineRunner>>, routine: &Routine) -> RoutineFiring {
-    match runner {
-        Some(r) => r.fire(routine).await,
-        None => RoutineFiring::Failed {
-            reason: "no runner attached: not connected to a Space".into(),
-        },
+/// A firing whose slot is saved as used.
+struct Claimed {
+    routine: Routine,
+    runner: Option<Arc<dyn RoutineRunner>>,
+    limit: Duration,
+}
+
+impl Claimed {
+    async fn start(&self) -> RoutineFiring {
+        let Some(runner) = &self.runner else {
+            return RoutineFiring::Failed {
+                reason: "no runner attached: not connected to a Space".into(),
+            };
+        };
+        tokio::time::timeout(self.limit, runner.fire(&self.routine))
+            .await
+            .unwrap_or_else(|_| RoutineFiring::Failed {
+                reason: format!("timed out after {} s", self.limit.as_secs_f64()),
+            })
+    }
+}
+
+async fn run_shared(
+    store: &tokio::sync::Mutex<RoutineStore>,
+    routine: &Routine,
+    now: DateTime<Utc>,
+    if_due: bool,
+) -> Option<FiringRecord> {
+    let claimed = store.lock().await.claim(routine, now, if_due)?;
+    Some(match claimed {
+        Ok(claimed) => {
+            let firing = claimed.start().await;
+            store.lock().await.settle(&claimed.routine, firing, now)
+        }
+        Err(failed) => failed,
+    })
+}
+
+/// [`RoutineStore::fire`] on a shared store, without holding its lock while
+/// the Bot is being started.
+pub async fn fire_shared(
+    store: &tokio::sync::Mutex<RoutineStore>,
+    routine: &Routine,
+    now: DateTime<Utc>,
+) -> FiringRecord {
+    match run_shared(store, routine, now, false).await {
+        Some(record) => record,
+        None => store.lock().await.no_such_routine(routine, now),
     }
 }
 
 /// One tick against a shared store, without holding its lock while a Bot is
-/// being started (so readers are never blocked by a firing).
+/// being started (so readers are never blocked by a firing). Bots are served
+/// side by side, and one Bot's routines in turn.
 pub async fn tick_shared(
     store: &tokio::sync::Mutex<RoutineStore>,
     now: DateTime<Utc>,
 ) -> Vec<FiringRecord> {
-    let (due, runner) = {
-        let s = store.lock().await;
-        (s.due(now), s.runner())
-    };
-    let mut out = vec![];
-    for r in due {
-        let firing = fire_with(runner.clone(), &r).await;
-        out.push(store.lock().await.record(&r, firing, now));
-    }
-    out
+    tick_loop(store, now, None).await
 }
 
-/// The background loop: one for every routine, ticking every `every`.
-/// Abort the handle to stop it.
+/// [`tick_shared`] for the scheduler loop `mine`, which starts nothing more
+/// once a newer loop has replaced it.
+async fn tick_loop(
+    store: &tokio::sync::Mutex<RoutineStore>,
+    now: DateTime<Utc>,
+    mine: Option<u64>,
+) -> Vec<FiringRecord> {
+    let mut by_bot: BTreeMap<String, Vec<Routine>> = BTreeMap::new();
+    for r in store.lock().await.due(now) {
+        by_bot.entry(r.bot_id.clone()).or_default().push(r);
+    }
+    let bots = by_bot.into_values().map(|routines| async move {
+        let mut out = vec![];
+        for r in routines {
+            if mine.is_some() && mine != Some(store.lock().await.scheduler) {
+                break;
+            }
+            out.extend(run_shared(store, &r, now, true).await);
+        }
+        out
+    });
+    futures_util::future::join_all(bots).await.concat()
+}
+
+/// The background loop: one for every routine, ticking every `every`. Abort
+/// the handle to stop it. A store has one loop: spawning another ends the
+/// first.
 pub fn spawn_scheduler(
     store: Arc<tokio::sync::Mutex<RoutineStore>>,
     every: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        loop {
-            tick_shared(&store, Utc::now()).await;
+        let mine = {
+            let mut s = store.lock().await;
+            s.scheduler += 1;
+            s.scheduler
+        };
+        while store.lock().await.scheduler == mine {
+            tick_loop(&store, Utc::now(), Some(mine)).await;
             tokio::time::sleep(every).await;
         }
     })
@@ -727,14 +1111,16 @@ mod tests {
         let runner = Arc::new(Runner::default());
         let mut s = RoutineStore::new(Box::new(Shared(storage.clone())));
         s.attach(runner.clone());
-        let r = s.create(
-            "inbox",
-            "Sweep",
-            "Triage",
-            Schedule::EveryMinutes { minutes: 1 },
-            true,
-            t0(),
-        );
+        let r = s
+            .create(
+                "inbox",
+                "Sweep",
+                "Triage",
+                Schedule::EveryMinutes { minutes: 1 },
+                true,
+                t0(),
+            )
+            .unwrap();
         assert!(s.tick(t0() + ChronoDuration::seconds(30)).await.is_empty());
         let wake = t0() + ChronoDuration::hours(12);
         let fired = s.tick(wake).await;
@@ -758,6 +1144,7 @@ mod tests {
                 "createdAt",
                 "id",
                 "isEnabled",
+                "lastClaimID",
                 "lastFiredAt",
                 "lastOutcome",
                 "lastRunID",
@@ -780,14 +1167,16 @@ mod tests {
             refuse: true,
             ..Default::default()
         }));
-        let r = s.create(
-            "b",
-            "T",
-            "p",
-            Schedule::EveryMinutes { minutes: 1 },
-            true,
-            t0(),
-        );
+        let r = s
+            .create(
+                "b",
+                "T",
+                "p",
+                Schedule::EveryMinutes { minutes: 1 },
+                true,
+                t0(),
+            )
+            .unwrap();
         let at = t0() + ChronoDuration::seconds(61);
         let rec = s.tick(at).await;
         assert_eq!(rec[0].firing.summary(), "refused: mid-turn");
@@ -797,14 +1186,16 @@ mod tests {
             Some("refused: mid-turn")
         );
         let mut bare = RoutineStore::new(Box::new(MemoryStorage::default()));
-        let r2 = bare.create(
-            "b",
-            "T",
-            "p",
-            Schedule::EveryMinutes { minutes: 1 },
-            true,
-            t0(),
-        );
+        let r2 = bare
+            .create(
+                "b",
+                "T",
+                "p",
+                Schedule::EveryMinutes { minutes: 1 },
+                true,
+                t0(),
+            )
+            .unwrap();
         assert!(matches!(
             bare.fire(&r2, t0()).await.firing,
             RoutineFiring::Failed { .. }
@@ -838,7 +1229,8 @@ mod tests {
             Schedule::EveryMinutes { minutes: 1 },
             true,
             Utc::now() - ChronoDuration::seconds(61),
-        );
+        )
+        .unwrap();
         let store = Arc::new(tokio::sync::Mutex::new(s));
         let h = spawn_scheduler(store.clone(), Duration::from_millis(20));
         for _ in 0..100 {
@@ -851,5 +1243,321 @@ mod tests {
         h.abort();
         assert_eq!(runner.fired.lock().unwrap().len(), 1);
         assert!(store.lock().await.routines[0].last_fired_at.is_some());
+    }
+
+    // --- what a save must never lose ------------------------------------
+
+    /// The list all three SDKs are tested with: two routines (one with fields
+    /// of a newer SDK) and one entry whose schedule this version does not know.
+    const PRESERVATION: &str = include_str!("../assets/routines-preservation.json");
+
+    fn add(s: &mut RoutineStore, bot: &str, title: &str) -> Result<Routine, RoutineStoreError> {
+        let every = Schedule::EveryMinutes { minutes: 1 };
+        s.create(bot, title, "p", every, true, t0())
+    }
+
+    fn open(file: &std::path::Path) -> RoutineStore {
+        RoutineStore::new(Box::new(FileStorage(file.into())))
+    }
+
+    fn values(text: &str) -> Vec<serde_json::Value> {
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// Storage the test keeps a handle on, whose saves can be made to fail.
+    #[derive(Clone, Default)]
+    struct Shared(Arc<(MemoryStorage, std::sync::atomic::AtomicBool)>);
+    impl Shared {
+        fn text(&self) -> String {
+            self.0.0.load().unwrap().unwrap_or_default()
+        }
+        fn fail_saves(&self, fail: bool) {
+            self.0.1.store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    impl RoutineStorage for Shared {
+        fn load(&self) -> std::io::Result<Option<String>> {
+            self.0.0.load()
+        }
+        fn save(&self, json: &str) -> std::io::Result<()> {
+            if self.0.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("disk full"));
+            }
+            self.0.0.save(json)
+        }
+    }
+
+    #[tokio::test]
+    async fn every_change_keeps_the_entries_and_fields_this_version_does_not_know() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("routines.json");
+        std::fs::write(&file, PRESERVATION).unwrap();
+        let read = || std::fs::read_to_string(&file).unwrap();
+        // The source text, integers past 64 bits included.
+        let unknown = &PRESERVATION
+            [PRESERVATION.rfind("{\n    \"id\"").unwrap()..=PRESERVATION.rfind('}').unwrap()];
+        let mut before = values(PRESERVATION);
+        let mut s = open(&file);
+        s.attach(Arc::new(Runner::default()));
+        assert_eq!(s.routines.len(), 2);
+        assert!(
+            s.log[0]
+                .firing
+                .summary()
+                .contains("1 saved entry this version cannot read")
+        );
+
+        let added = add(&mut s, "inbox", "New").unwrap();
+        let saved = values(&read());
+        assert_eq!(saved[..3], before[..]);
+        assert_eq!(saved[3]["id"], added.id);
+        assert!(read().contains(unknown), "{}", read());
+
+        let (sweep, report) = (s.routines[0].clone(), s.routines[1].clone());
+        s.set_enabled(&report.id, true).unwrap();
+        s.update(Routine {
+            title: "Sweep".into(),
+            schedule: Schedule::DailyAt { hour: 7, minute: 5 },
+            ..sweep.clone()
+        })
+        .unwrap();
+        s.fire(&added, t0()).await;
+        s.delete(&added.id).unwrap();
+        before[0]["title"] = "Sweep".into();
+        before[0]["schedule"]["hour"] = 7.into();
+        before[0]["schedule"]["minute"] = 5.into();
+        before[1]["isEnabled"] = true.into();
+        assert_eq!(values(&read()), before);
+        assert!(read().contains(unknown) && read().contains("9007199254740993"));
+        // A different kind of schedule leaves nothing of the old one.
+        s.update(Routine {
+            schedule: Schedule::EveryMinutes { minutes: 1 },
+            ..sweep
+        })
+        .unwrap();
+        assert_eq!(
+            values(&read())[0]["schedule"],
+            serde_json::json!({"kind": "everyMinutes", "minutes": 1})
+        );
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_refuses_every_change_and_is_left_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("routines.json");
+        let known: Routine = serde_json::from_value(values(PRESERVATION).swap_remove(0)).unwrap();
+        let refuses = |s: &mut RoutineStore, bytes: &[u8]| {
+            for r in [
+                add(s, "b", "T").map(|_| ()),
+                s.update(known.clone()),
+                s.set_enabled(&known.id, false),
+                s.delete(&known.id),
+                s.save(),
+            ] {
+                assert!(matches!(r, Err(RoutineStoreError::Unreadable(_))), "{r:?}");
+            }
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        };
+        for bytes in [
+            &PRESERVATION.as_bytes()[..PRESERVATION.len() - 20],
+            br#"{"version":2,"routines":[]}"#,
+            b"[\"\xff\"]",
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            let mut s = open(&file);
+            assert!(s.log[0].firing.summary().contains("could not be read"));
+            assert!(s.load().is_err());
+            refuses(&mut s, bytes);
+            assert!(s.routines.is_empty());
+            // Repaired: the same store works again.
+            std::fs::write(&file, PRESERVATION).unwrap();
+            add(&mut s, "b", "T").unwrap();
+            assert_eq!(values(&std::fs::read_to_string(&file).unwrap()).len(), 4);
+            // Damaged after it was read: still not written over.
+            std::fs::write(&file, bytes).unwrap();
+            refuses(&mut s, bytes);
+        }
+        // Any read error but "no such file": a directory is in its place.
+        let mut s = open(dir.path());
+        assert!(matches!(
+            add(&mut s, "b", "T"),
+            Err(RoutineStoreError::Unreadable(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_written_whole_and_private_and_a_missing_one_is_a_first_run() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("new/deep");
+        let file = dir.join("routines.json");
+        let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        let mut s = open(&file);
+        assert!(s.routines.is_empty() && s.log.is_empty());
+        add(&mut s, "b", "A").unwrap();
+        assert_eq!((mode(&file), mode(&dir)), (0o600, 0o700));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        add(&mut s, "b", "B").unwrap();
+        assert_eq!(mode(&file), 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temp file");
+    }
+
+    #[test]
+    fn a_failed_save_is_returned_and_changes_nothing_and_another_writer_is_kept() {
+        let storage = Shared::default();
+        let mut s = RoutineStore::new(Box::new(storage.clone()));
+        let r = add(&mut s, "b", "Mine").unwrap();
+        let text = storage.text();
+        storage.fail_saves(true);
+        for failed in [
+            add(&mut s, "b", "T").map(|_| ()),
+            s.update(Routine {
+                title: "x".into(),
+                ..r.clone()
+            }),
+            s.set_enabled(&r.id, false),
+            s.delete(&r.id),
+        ] {
+            let e = failed.unwrap_err();
+            assert!(matches!(e, RoutineStoreError::Save(_)), "{e:?}");
+            assert!(e.to_string().contains("disk full"));
+        }
+        assert_eq!(s.routines, [r]);
+        assert_eq!(storage.text(), text);
+        storage.fail_saves(false);
+        let mut other = RoutineStore::new(Box::new(storage.clone()));
+        add(&mut other, "b", "Other process").unwrap();
+        add(&mut s, "b", "Mine too").unwrap();
+        let titles: Vec<_> = s.routines.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["Mine", "Other process", "Mine too"]);
+        assert_eq!(values(&storage.text()).len(), 3);
+    }
+
+    // --- one firing per slot --------------------------------------------
+
+    /// Never answers for titles starting with "Stuck"; checks every claim is
+    /// saved by the time it is called.
+    struct Checked(Shared, Mutex<Vec<String>>);
+    #[async_trait::async_trait]
+    impl RoutineRunner for Checked {
+        async fn fire(&self, r: &Routine) -> RoutineFiring {
+            let saved = values(&self.0.text())
+                .into_iter()
+                .find(|v| v["id"] == r.id)
+                .unwrap();
+            assert_eq!(saved["lastClaimID"], *r.last_claim_id.as_ref().unwrap());
+            assert_eq!(saved["lastOutcome"], "starting");
+            self.1.lock().unwrap().push(r.title.clone());
+            if r.title.starts_with("Stuck") {
+                std::future::pending::<()>().await;
+            }
+            RoutineFiring::Started {
+                run_id: format!("run-{}", r.title),
+            }
+        }
+    }
+
+    fn checked(storage: &Shared) -> (RoutineStore, Arc<Checked>) {
+        let runner = Arc::new(Checked(storage.clone(), Mutex::default()));
+        let mut s = RoutineStore::new(Box::new(storage.clone()));
+        s.attach(runner.clone());
+        (s, runner)
+    }
+
+    #[tokio::test]
+    async fn the_claim_is_saved_first_so_a_crash_never_fires_twice() {
+        let storage = Shared::default();
+        let (mut s, runner) = checked(&storage);
+        let r = add(&mut s, "b", "Stuck").unwrap();
+        let at = t0() + ChronoDuration::seconds(61);
+        // The process dies while the runner is at work.
+        let died = tokio::time::timeout(Duration::from_millis(20), s.tick(at)).await;
+        assert!(died.is_err());
+        assert_eq!(runner.1.lock().unwrap().len(), 1);
+        let (mut s, runner) = checked(&storage);
+        assert_eq!(s.routines[0].last_outcome.as_deref(), Some("starting"));
+        assert!(s.tick(at).await.is_empty());
+        // Saving a copy from before the firing does not bring the slot back.
+        s.update(Routine {
+            title: "Edited".into(),
+            ..r.clone()
+        })
+        .unwrap();
+        assert_eq!(s.routines[0].title, "Edited");
+        assert!(s.tick(at).await.is_empty());
+        // Two stores that both think it is due: one fires.
+        let later = at + ChronoDuration::seconds(61);
+        let (mut twin, _) = checked(&storage);
+        assert_eq!((s.due(later).len(), twin.due(later).len()), (1, 1));
+        assert_eq!(s.tick(later).await.len(), 1);
+        assert!(twin.tick(later).await.is_empty());
+        // No claim, no firing.
+        storage.fail_saves(true);
+        let failed = s.tick(later + ChronoDuration::seconds(61)).await;
+        assert!(failed[0].firing.summary().contains("not started: "));
+        assert_eq!(runner.1.lock().unwrap().len(), 1);
+        storage.fail_saves(false);
+        s.delete(&r.id).unwrap();
+        assert_eq!(
+            s.fire(&r, later).await.firing.summary(),
+            "failed: there is no such routine"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stuck_routine_times_out_and_holds_up_no_other_bot() {
+        let storage = Shared::default();
+        let (mut s, runner) = checked(&storage);
+        s.fire_timeout = Duration::from_secs(60);
+        let mut stuck = add(&mut s, "a", "Stuck").unwrap();
+        stuck.timeout_seconds = Some(5);
+        s.update(stuck.clone()).unwrap();
+        assert_eq!(values(&storage.text())[0]["timeoutSeconds"], 5);
+        add(&mut s, "a", "Same Bot").unwrap();
+        let other = add(&mut s, "b", "Other").unwrap();
+        let store = Arc::new(tokio::sync::Mutex::new(s));
+        let at = t0() + ChronoDuration::seconds(61);
+        let began = tokio::time::Instant::now();
+        let tick = tokio::spawn({
+            let store = store.clone();
+            async move { tick_shared(&store, at).await }
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(*runner.1.lock().unwrap(), ["Stuck", "Other"]);
+        let run = |s: &RoutineStore, id: &str| s.routine(id).unwrap().last_run_id.clone();
+        assert_eq!(
+            run(&*store.lock().await, &other.id).as_deref(),
+            Some("run-Other")
+        );
+        let fired = tick.await.unwrap();
+        assert_eq!(began.elapsed().as_secs(), 5);
+        let summaries: Vec<_> = fired.iter().map(|f| f.firing.summary()).collect();
+        assert_eq!(
+            summaries,
+            [
+                "failed: timed out after 5 s",
+                "started run run-Same Bot",
+                "started run run-Other"
+            ]
+        );
+        assert!(store.lock().await.due(at).is_empty(), "the slot is used");
+        // Without its own limit, the store's.
+        stuck.timeout_seconds = None;
+        store.lock().await.update(stuck.clone()).unwrap();
+        let rec = fire_shared(&store, &stuck, at).await;
+        assert_eq!(rec.firing.summary(), "failed: timed out after 60 s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_second_scheduler_replaces_the_first() {
+        let (s, _) = checked(&Shared::default());
+        let store = Arc::new(tokio::sync::Mutex::new(s));
+        let first = spawn_scheduler(store.clone(), Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let second = spawn_scheduler(store.clone(), Duration::from_secs(1));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(first.is_finished() && !second.is_finished());
+        second.abort();
     }
 }

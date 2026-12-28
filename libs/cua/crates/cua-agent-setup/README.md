@@ -13,7 +13,9 @@ server (`cua mcp`) in their MCP configs. Used by `cua agents ...`,
 - **Skills**: each bundled skill is copied to `<skills dir>/<name>/`. Agents
   that read the cross-agent `~/.agents/skills` share one copy. A folder cua
   did not write, or one edited since, is skipped unless forced (the old folder
-  is then kept as `<name>.cua-backup-<time>`).
+  is then kept as `<name>.cua-backup-<time>`). A new copy is written in full to
+  a hidden folder next to the old one and then swapped in, so a failed or killed
+  run leaves the old copy or the new one, and the next run cleans up after it.
 - **MCP**: the config is parsed and edited structurally. JSON, JSONC and
   JSON5-style files go through a concrete syntax tree (comments, trailing
   commas and formatting kept); TOML through `toml_edit`; YAML (Goose,
@@ -22,8 +24,13 @@ server (`cua mcp`) in their MCP configs. Used by `cua agents ...`,
   back to exactly the expected document; other layouts are edited only when
   the file has no comments to lose). Other servers are never touched. A
   malformed file is reported and left as is. The first write to each file
-  takes `<file>.cua-backup-<time>`; writes are atomic, keep the file mode
-  (new files are 0600) and go through symlinks.
+  takes `<file>.cua-backup-<time>` (0600), kept across later writes and taken
+  again if it is no longer there; writes are atomic, keep the file mode
+  (new files are 0600) and go through symlinks. Removing cua's last entry from
+  a file leaves the backup on disk but stops tracking it, so the next setup
+  backs up the file as it is then. A config the user or the agent saves while
+  cua is editing it is read and edited again, never overwritten; one that keeps
+  changing is reported and left as is.
 - **State**: `~/.cua/agent-setup.json` (or `$CUA_HOME`) records each entry and
   skill folder cua wrote. `remove` deletes only entries that still hold the
   value cua wrote (restoring a pre-existing non-cua entry of the same name)
@@ -32,7 +39,9 @@ server (`cua mcp`) in their MCP configs. Used by `cua agents ...`,
   Driver's `cua-driver` server and skill (`cua-driver-local` for Local) stay
   unless `remove_with` is given `include_cua_driver`, and `dry_run` returns
   the rows a real run would produce without writing. `update` refreshes skill
-  folders cua owns and re-points managed MCP entries.
+  folders cua owns and re-points managed MCP entries. Every run that changes
+  the state holds `agent-setup.json.lock` from before it reads the state until
+  it has saved it, so runs at the same time follow one another.
 - **Host safety**: everything resolves from a `HostEnv` (HOME, XDG and agent
   override variables, PATH, app folders). `HostEnv::isolated(home)` is fully
   hermetic; all tests use it with a temporary home.

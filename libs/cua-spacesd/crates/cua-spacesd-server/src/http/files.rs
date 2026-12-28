@@ -6,9 +6,19 @@
 //!
 //! The signature is HMAC-SHA256 (key derived from the root token) over the
 //! method, absolute path, expiry and the optional response overrides, the
-//! user to act as and the create-parents flag, so none of them can be
-//! altered. Expiry is mandatory. A full disk answers `507 Insufficient
+//! user to act as, the create-parents flag and the account the URL was signed
+//! for, so none of them can be altered. Each field is signed with its length, so text cannot move from one
+//! to another, and control characters are refused. Expiry is mandatory. A full disk answers `507 Insufficient
 //! Storage`.
+//!
+//! Whoever holds a URL can use it, but a URL signed for an account (`by`, `iat`,
+//! `dev`, `g`) ends with that account's access: this server checks the host
+//! policy on every use ([`crate::auth::Auth::link_grant_live`]) and the relay
+//! checks its own revocations. A URL of the root token carries none of these
+//! and ends when the token is rotated.
+//!
+//! The key changes every [`LINK_KEY_PERIOD`]; `k` numbers the period. The
+//! current and the previous key verify, so a URL lives out its lifetime.
 //!
 //! A URL signed for `PUT` takes the raw body with `PUT`, or the first file
 //! part of a `POST multipart/form-data` body (the upload form of other
@@ -17,7 +27,6 @@
 //! `run_as` user reads and writes as that user through the file helper (see
 //! [`crate::filesystem::runas`]).
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,15 +39,19 @@ use cua_proto::env::v1::read_file_response::Message as ReadMessage;
 use cua_proto::env::v1::write_file_request::Message as WriteMessage;
 use cua_proto::env::v1::{
     ErrorReason, FileType, ReadFileRequest, ReadFileResponse, StatRequest, WriteFileHeader,
-    WriteFileRequest, WriteFileResponse, WriteMode,
+    WriteFileRequest, WriteMode,
 };
+use cua_relay::grants::{LINK_DEVICE, LINK_ISSUED, LINK_USER};
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use sha2::Sha256;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use crate::auth::{RelayCaller, LINK_KEY_PERIOD};
 use crate::context::ServerContext;
+use crate::filesystem::paths::open_for_read_async;
+use crate::filesystem::relay_write::RelayedWrite;
 use crate::filesystem::runas::Acting;
 use crate::filesystem::write::{AtomicWriter, WriteTarget};
 use crate::filesystem::FsState;
@@ -74,58 +87,149 @@ pub struct Extras {
     pub create_parents: bool,
 }
 
-fn signature(ctx: &ServerContext, method: &str, path: &str, exp: u64, extras: &Extras) -> Vec<u8> {
-    let key = ctx.auth().derive_key("files-v1");
-    let mut mac = Hmac::<Sha256>::new_from_slice(&key).expect("hmac key");
-    for part in [
-        method,
-        path,
-        &exp.to_string(),
-        &extras.content_type,
-        &extras.download_name,
-    ] {
-        mac.update(part.as_bytes());
-        mac.update(b"\n");
+/// The account a URL was signed for, as the URL carries it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Holder {
+    /// User id the relay revokes by (`by`). Empty without a relay.
+    user: String,
+    /// When the relay vouched for the signing call (`iat`).
+    issued: u64,
+    /// The enrolled device behind it (`dev`), or empty.
+    device: String,
+    /// The grant that must still be live here (`g`).
+    grant: String,
+}
+
+/// Parameter naming the key period.
+const KEY_PERIOD_PARAM: &str = "k";
+/// Parameter naming the [`Holder::grant`].
+const GRANT_PARAM: &str = "g";
+
+/// Key purpose of the signature. The version names the byte encoding of
+/// [`signature`]: changing the encoding needs a new one, so a signature over
+/// the old bytes never verifies as one over the new.
+const KEY_PURPOSE: &str = "files-v3";
+
+/// The number of the key that signs at `now` (seconds since the epoch).
+fn key_period(now: u64) -> u64 {
+    now / LINK_KEY_PERIOD.as_secs()
+}
+
+/// Appends one field so that no other list of fields has the same bytes:
+/// whether it is set, its length, then its bytes. Text in one field can never
+/// be read as the start of another.
+fn sign_field(mac: &mut Hmac<Sha256>, value: Option<&[u8]>) {
+    let bytes = value.unwrap_or_default();
+    mac.update(&[u8::from(value.is_some())]);
+    mac.update(&(bytes.len() as u64).to_be_bytes());
+    mac.update(bytes);
+}
+
+/// The signature. Every field is always written, in this order, set or not.
+fn signature(
+    ctx: &ServerContext,
+    period: u64,
+    method: &str,
+    path: &str,
+    exp: u64,
+    extras: &Extras,
+    holder: Option<&Holder>,
+) -> Vec<u8> {
+    fn optional(text: &str) -> Option<&[u8]> {
+        (!text.is_empty()).then_some(text.as_bytes())
     }
-    // Optional parts are appended only when set, so URLs signed before they
-    // existed (and URLs without them) keep their signatures.
-    if !extras.run_as.is_empty() {
-        mac.update(b"run_as=");
-        mac.update(extras.run_as.as_bytes());
-        mac.update(b"\n");
-    }
-    if extras.create_parents {
-        mac.update(b"create_parents=1\n");
-    }
+    let key = ctx.auth().derive_key(&format!("{KEY_PURPOSE}/{period}"));
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_slice()).expect("hmac key");
+    sign_field(&mut mac, Some(method.as_bytes()));
+    sign_field(&mut mac, Some(path.as_bytes()));
+    sign_field(&mut mac, Some(&exp.to_be_bytes()));
+    sign_field(&mut mac, optional(&extras.content_type));
+    sign_field(&mut mac, optional(&extras.download_name));
+    sign_field(&mut mac, optional(&extras.run_as));
+    sign_field(&mut mac, Some(&[u8::from(extras.create_parents)]));
+    sign_field(&mut mac, holder.and_then(|h| optional(&h.user)));
+    sign_field(
+        &mut mac,
+        holder
+            .map(|h| h.issued.to_be_bytes())
+            .as_ref()
+            .map(|b| &b[..]),
+    );
+    sign_field(&mut mac, holder.and_then(|h| optional(&h.device)));
+    sign_field(&mut mac, holder.and_then(|h| optional(&h.grant)));
     mac.finalize().into_bytes().to_vec()
 }
 
-/// Mints a signed URL for `method` on the absolute `path`.
-#[allow(clippy::too_many_arguments)]
+/// Refuses ASCII control characters in any text field. None has a use for
+/// them, and the content type and download name become response headers.
+fn check_text(method: &str, path: &str, extras: &Extras) -> Result<(), &'static str> {
+    for (value, refusal) in [
+        (method, "control character in method"),
+        (path, "control character in path"),
+        (&extras.content_type, "control character in content type"),
+        (&extras.download_name, "control character in download name"),
+        (&extras.run_as, "control character in run_as"),
+    ] {
+        if value.bytes().any(|b| b.is_ascii_control()) {
+            return Err(refusal);
+        }
+    }
+    Ok(())
+}
+
+/// Mints a signed URL for `method` on the absolute `path`, bound to the
+/// account `caller` (`None`: the root token). Fails when a field holds a
+/// control character.
 pub fn sign(
     ctx: &ServerContext,
     method: &str,
     path: &str,
     expires_at: SystemTime,
-    content_type: &str,
-    download_name: &str,
-    run_as: &str,
-    create_parents: bool,
-) -> SignedUrl {
+    extras: Extras,
+    caller: Option<&RelayCaller>,
+) -> Result<SignedUrl, &'static str> {
+    let now = crate::util::unix_now();
+    sign_at(ctx, method, path, expires_at, extras, caller, now)
+}
+
+fn sign_at(
+    ctx: &ServerContext,
+    method: &str,
+    path: &str,
+    expires_at: SystemTime,
+    extras: Extras,
+    caller: Option<&RelayCaller>,
+    now: u64,
+) -> Result<SignedUrl, &'static str> {
     let exp = expires_at
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let extras = Extras {
-        content_type: content_type.to_owned(),
-        download_name: download_name.to_owned(),
-        run_as: run_as.to_owned(),
+    check_text(method, path, &extras)?;
+    let holder = caller.map(|c| Holder {
+        user: c.user.clone(),
+        issued: c.issued_at,
+        device: c.device.clone().unwrap_or_default(),
+        grant: ctx.auth().link_grant(c, expires_at),
+    });
+    let period = key_period(now);
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature(
+        ctx,
+        period,
+        method,
+        path,
+        exp,
+        &extras,
+        holder.as_ref(),
+    ));
+    let Extras {
+        content_type,
+        download_name,
+        run_as,
         create_parents,
-    };
-    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(signature(ctx, method, path, exp, &extras));
+    } = &extras;
     let mut url = format!(
-        "{}?path={}&method={method}&exp={exp}",
+        "{}?path={}&method={method}&exp={exp}&{KEY_PERIOD_PARAM}={period}",
         cua_proto::metadata::FILES_PATH,
         utf8_percent_encode(path, QUERY)
     );
@@ -141,14 +245,26 @@ pub fn sign(
     if !run_as.is_empty() {
         url.push_str(&format!("&ru={}", utf8_percent_encode(run_as, QUERY)));
     }
-    if create_parents {
+    if *create_parents {
         url.push_str("&pp=1");
     }
+    if let Some(h) = &holder {
+        for (name, value) in [
+            (LINK_USER, h.user.as_str()),
+            (LINK_ISSUED, &h.issued.to_string()),
+            (LINK_DEVICE, &h.device),
+            (GRANT_PARAM, &h.grant),
+        ] {
+            if !value.is_empty() {
+                url.push_str(&format!("&{name}={}", utf8_percent_encode(value, QUERY)));
+            }
+        }
+    }
     url.push_str(&format!("&sig={sig}"));
-    SignedUrl {
+    Ok(SignedUrl {
         url_path: url,
         expires_at: UNIX_EPOCH + Duration::from_secs(exp),
-    }
+    })
 }
 
 /// Why a signed request was refused.
@@ -160,6 +276,8 @@ pub enum Refusal {
     Expired,
     /// Wrong signature or method.
     Forbidden,
+    /// The account it was signed for may no longer use this computer's files.
+    Revoked,
 }
 
 /// Verified parameters of a signed request.
@@ -177,24 +295,20 @@ pub struct Verified {
     pub create_parents: bool,
 }
 
-fn parse_query(uri: &Uri) -> HashMap<String, String> {
-    uri.query()
-        .unwrap_or("")
-        .split('&')
-        .filter_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            let v = percent_encoding::percent_decode_str(&v.replace('+', "%20"))
-                .decode_utf8()
-                .ok()?
-                .into_owned();
-            Some((k.to_owned(), v))
-        })
-        .collect()
+/// Verifies signature, method, expiry and that the account the URL was
+/// signed for still has access.
+pub fn verify(ctx: &ServerContext, method: &Method, uri: &Uri) -> Result<Verified, Refusal> {
+    verify_at(ctx, method, uri, crate::util::unix_now())
 }
 
-/// Verifies method, expiry and signature.
-pub fn verify(ctx: &ServerContext, method: &Method, uri: &Uri) -> Result<Verified, Refusal> {
-    let q = parse_query(uri);
+fn verify_at(
+    ctx: &ServerContext,
+    method: &Method,
+    uri: &Uri,
+    now: u64,
+) -> Result<Verified, Refusal> {
+    let q =
+        cua_relay::grants::link_params(uri.query().unwrap_or("")).map_err(Refusal::BadRequest)?;
     let path = q.get("path").ok_or(Refusal::BadRequest("missing path"))?;
     let signed_method = q
         .get("method")
@@ -214,7 +328,33 @@ pub fn verify(ctx: &ServerContext, method: &Method, uri: &Uri) -> Result<Verifie
         run_as: q.get("ru").cloned().unwrap_or_default(),
         create_parents: q.get("pp").is_some_and(|v| v == "1"),
     };
-    let expected = signature(ctx, signed_method, path, exp, &extras);
+    check_text(signed_method, path, &extras).map_err(Refusal::BadRequest)?;
+    let number = |name: &str| match q.get(name) {
+        Some(n) => n.parse::<u64>().map(Some).map_err(|_| Refusal::Forbidden),
+        None => Ok(None),
+    };
+    // An earlier format names no key.
+    let period = number(KEY_PERIOD_PARAM)?.ok_or(Refusal::Forbidden)?;
+    let current = key_period(now);
+    if period != current && Some(period) != current.checked_sub(1) {
+        return Err(Refusal::Expired);
+    }
+    let text = |name: &str| q.get(name).cloned().unwrap_or_default();
+    let holder = number(LINK_ISSUED)?.map(|issued| Holder {
+        user: text(LINK_USER),
+        issued,
+        device: text(LINK_DEVICE),
+        grant: text(GRANT_PARAM),
+    });
+    let expected = signature(
+        ctx,
+        period,
+        signed_method,
+        path,
+        exp,
+        &extras,
+        holder.as_ref(),
+    );
     if !crate::util::constant_time_eq(&sig, &expected) {
         return Err(Refusal::Forbidden);
     }
@@ -227,8 +367,11 @@ pub fn verify(ctx: &ServerContext, method: &Method, uri: &Uri) -> Result<Verifie
     if !allowed {
         return Err(Refusal::Forbidden);
     }
-    if crate::util::unix_now() >= exp {
+    if now >= exp {
         return Err(Refusal::Expired);
+    }
+    if holder.is_some_and(|h| !ctx.auth().link_grant_live(&h.grant)) {
+        return Err(Refusal::Revoked);
     }
     Ok(Verified {
         path: path.clone(),
@@ -317,6 +460,9 @@ async fn serve(
         Err(Refusal::BadRequest(m)) => return text(StatusCode::BAD_REQUEST, m),
         Err(Refusal::Expired) => return text(StatusCode::FORBIDDEN, "signed URL expired"),
         Err(Refusal::Forbidden) => return text(StatusCode::FORBIDDEN, "invalid signature"),
+        Err(Refusal::Revoked) => {
+            return text(StatusCode::FORBIDDEN, cua_relay::grants::LINK_REVOKED)
+        }
     };
     let acting = match state.fs.runas().acting(&verified.run_as).await {
         Ok(acting) => acting,
@@ -335,13 +481,11 @@ async fn serve(
 }
 
 /// Where an upload's bytes go: an atomic writer in this process, or a
-/// `WriteFile` call to the helper of the user the URL acts as.
+/// `WriteFile` call to the helper of the user the URL acts as. Dropping
+/// either unfinished discards the partial file.
 enum Sink {
     Local(Box<AtomicWriter>),
-    Remote {
-        tx: tokio::sync::mpsc::Sender<WriteFileRequest>,
-        call: tokio::task::JoinHandle<Result<WriteFileResponse, tonic::Status>>,
-    },
+    Remote(RelayedWrite),
 }
 
 /// A refusal ready to send (boxed: a response is large).
@@ -364,57 +508,31 @@ impl Sink {
                 AtomicWriter::create(target)
                     .await
                     .map(|w| Sink::Local(Box::new(w)))
-                    .map_err(|e| failure(&e))
             }
-            Acting::Other(_, mut client) => {
-                let (tx, rx) = tokio::sync::mpsc::channel::<WriteFileRequest>(8);
-                tx.send(WriteFileRequest {
-                    message: Some(WriteMessage::Header(WriteFileHeader {
-                        path: path.display().to_string(),
-                        mode: WriteMode::Overwrite as i32,
-                        create_parents: verified.create_parents,
-                        ..Default::default()
-                    })),
-                })
-                .await
-                .map_err(|_| {
-                    Box::new(text(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "file helper is gone",
-                    ))
-                })?;
-                let call = tokio::spawn(async move {
-                    client
-                        .write_file(tokio_stream::wrappers::ReceiverStream::new(rx))
-                        .await
-                        .map(tonic::Response::into_inner)
-                });
-                Ok(Sink::Remote { tx, call })
+            Acting::Other(_, client) => {
+                let header = WriteFileHeader {
+                    path: path.display().to_string(),
+                    mode: WriteMode::Overwrite as i32,
+                    create_parents: verified.create_parents,
+                    ..Default::default()
+                };
+                RelayedWrite::start(client, header).await.map(Sink::Remote)
             }
         }
+        .map_err(|e| failure(&e))
     }
 
     async fn write(&mut self, bytes: &[u8]) -> Result<(), Failure> {
         match self {
             Sink::Local(writer) => writer.write(bytes).await.map_err(|e| failure(&e)),
-            Sink::Remote { tx, call } => {
+            Sink::Remote(write) => {
                 for piece in bytes.chunks(crate::config::MAX_CHUNK_BYTES as usize) {
-                    let sent = tx
+                    write
                         .send(WriteFileRequest {
                             message: Some(WriteMessage::Data(piece.to_vec())),
                         })
-                        .await;
-                    if sent.is_err() {
-                        // The helper ended the call early: its status is
-                        // the real reason.
-                        return Err(match call.await {
-                            Ok(Err(status)) => failure(&status),
-                            _ => Box::new(text(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "file helper is gone",
-                            )),
-                        });
-                    }
+                        .await
+                        .map_err(|e| failure(&e))?;
                 }
                 Ok(())
             }
@@ -424,38 +542,21 @@ impl Sink {
     /// Publishes the file: its entry and digest.
     async fn finish(self) -> Result<(String, u64, String), Failure> {
         match self {
-            Sink::Local(writer) => writer
-                .finish(0, "")
-                .await
-                .map(|(entry, sha256)| (entry.path, entry.size, sha256))
-                .map_err(|e| failure(&e)),
-            Sink::Remote { tx, call } => {
-                drop(tx);
-                match call.await {
-                    Ok(Ok(response)) => {
-                        let entry = response.entry.unwrap_or_default();
-                        Ok((entry.path, entry.size, response.sha256))
-                    }
-                    Ok(Err(status)) => Err(failure(&status)),
-                    Err(_) => Err(Box::new(text(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "file helper is gone",
-                    ))),
-                }
-            }
+            Sink::Local(writer) => writer.finish(0, "").await,
+            Sink::Remote(write) => write.finish().await.map(|response| {
+                let response = response.into_inner();
+                (response.entry.unwrap_or_default(), response.sha256)
+            }),
         }
+        .map(|(entry, sha256)| (entry.path, entry.size, sha256))
+        .map_err(|e| failure(&e))
     }
 
     /// Discards the partial file.
     async fn abort(self) {
         match self {
             Sink::Local(writer) => writer.abort().await,
-            // Cancelling the call (not ending it) makes the helper drop the
-            // partial file.
-            Sink::Remote { tx, call } => {
-                call.abort();
-                drop(tx);
-            }
+            Sink::Remote(write) => drop(write),
         }
     }
 }
@@ -727,9 +828,9 @@ async fn get(
         });
         return builder.body(Body::from_stream(bytes)).expect("response");
     }
-    let mut file = match tokio::fs::File::open(&path).await {
+    let mut file = match open_for_read_async(&path).await {
         Ok(f) => f,
-        Err(e) => return *failure(&crate::error::io_status(&e, &path)),
+        Err(e) => return *failure(&e),
     };
     if start > 0 && file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
         return text(StatusCode::INTERNAL_SERVER_ERROR, "seek failed");
@@ -751,6 +852,193 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// Signs as the root token.
+    #[allow(clippy::too_many_arguments)]
+    fn sign(
+        ctx: &ServerContext,
+        method: &str,
+        path: &str,
+        expires_at: SystemTime,
+        content_type: &str,
+        download_name: &str,
+        run_as: &str,
+        create_parents: bool,
+    ) -> Result<SignedUrl, &'static str> {
+        let extras = Extras {
+            content_type: content_type.into(),
+            download_name: download_name.into(),
+            run_as: run_as.into(),
+            create_parents,
+        };
+        super::sign(ctx, method, path, expires_at, extras, None)
+    }
+
+    /// Accounts in the list may use the computer; `None`: it cannot be told.
+    struct Allowed(std::sync::Mutex<Option<Vec<&'static str>>>);
+
+    impl crate::auth::ExternalAuthenticator for Allowed {
+        fn authenticate(
+            &self,
+            _: &HeaderMap,
+        ) -> Option<Result<crate::auth::ExternalGrant, String>> {
+            None
+        }
+        fn link_still_allowed(&self, caller: &RelayCaller) -> Result<bool, String> {
+            match &*self.0.lock().unwrap() {
+                Some(list) => Ok(list.contains(&caller.account.as_str())),
+                None => Err("unreadable policy".into()),
+            }
+        }
+    }
+
+    fn allow(ctx: &ServerContext, accounts: &[&'static str]) -> Arc<Allowed> {
+        let allowed = Arc::new(Allowed(std::sync::Mutex::new(Some(accounts.to_vec()))));
+        ctx.auth().set_external(allowed.clone());
+        allowed
+    }
+
+    fn account(name: &str) -> RelayCaller {
+        RelayCaller {
+            account: name.into(),
+            user: name.into(),
+            issued_at: 42,
+            device: Some(format!("dev_{name}")),
+            ..Default::default()
+        }
+    }
+
+    fn link_of(ctx: &ServerContext, name: &str) -> String {
+        super::sign(
+            ctx,
+            "GET",
+            "/tmp/a",
+            later(),
+            Extras::default(),
+            Some(&account(name)),
+        )
+        .unwrap()
+        .url_path
+    }
+
+    fn check(ctx: &ServerContext, url: &str) -> Result<(), Refusal> {
+        verify(ctx, &Method::GET, &uri(url)).map(|_| ())
+    }
+
+    #[test]
+    fn a_link_ends_with_the_access_of_the_account_that_signed_it() {
+        let ctx = ctx();
+        let allowed = allow(&ctx, &["ada", "bob"]);
+        let (ada, bob) = (link_of(&ctx, "ada"), link_of(&ctx, "bob"));
+        let root = sign(&ctx, "GET", "/tmp/a", later(), "", "", "", false)
+            .unwrap()
+            .url_path;
+        assert!(bob.contains("&by=bob&iat=42&dev=dev_bob&g="), "{bob}");
+        for url in [&ada, &bob, &root] {
+            assert_eq!(check(&ctx, url), Ok(()), "{url}");
+        }
+        // Not known for the moment: refused, and works again after.
+        *allowed.0.lock().unwrap() = None;
+        assert_eq!(check(&ctx, &bob), Err(Refusal::Revoked));
+        *allowed.0.lock().unwrap() = Some(vec!["ada", "bob"]);
+        assert_eq!(check(&ctx, &bob), Ok(()));
+        // Bob is removed: his link ends at once, and only his.
+        *allowed.0.lock().unwrap() = Some(vec!["ada"]);
+        assert_eq!(check(&ctx, &bob), Err(Refusal::Revoked));
+        assert_eq!(check(&ctx, &ada), Ok(()));
+        assert_eq!(check(&ctx, &root), Ok(()));
+        // Allowed again: the old link stays dead, a new one works.
+        *allowed.0.lock().unwrap() = Some(vec!["ada", "bob"]);
+        assert_eq!(check(&ctx, &bob), Err(Refusal::Revoked));
+        assert_eq!(check(&ctx, &link_of(&ctx, "bob")), Ok(()));
+        // The relay is detached: no account's link is left.
+        ctx.auth().clear_external();
+        assert_eq!(check(&ctx, &ada), Err(Refusal::Revoked));
+        assert_eq!(check(&ctx, &root), Ok(()));
+    }
+
+    #[test]
+    fn the_account_in_a_link_cannot_be_changed_or_dropped() {
+        let ctx = ctx();
+        allow(&ctx, &["ada", "bob"]);
+        let (ada, bob) = (link_of(&ctx, "ada"), link_of(&ctx, "bob"));
+        let grant = |url: &str| {
+            let rest = url.split("&g=").nth(1).unwrap();
+            rest.split('&').next().unwrap().to_owned()
+        };
+        let bobs = format!("&g={}", grant(&bob));
+        for (from, to) in [
+            ("&by=bob", "&by=ada"),
+            ("&by=bob", ""),
+            ("&iat=42", "&iat=43"),
+            ("&iat=42", ""),
+            ("&dev=dev_bob", "&dev=dev_ada"),
+            ("&dev=dev_bob", ""),
+            (bobs.as_str(), format!("&g={}", grant(&ada)).as_str()),
+            (bobs.as_str(), ""),
+            ("path=%2Ftmp%2Fa", "path=%2Ftmp%2Fb"),
+        ] {
+            let tampered = bob.replace(from, to);
+            assert_ne!(tampered, bob);
+            assert_eq!(
+                check(&ctx, &tampered),
+                Err(Refusal::Forbidden),
+                "{tampered}"
+            );
+        }
+        // One parameter given twice is never read as either.
+        for extra in ["&by=ada", "&exp=99999999999", "&path=%2Fetc"] {
+            assert!(matches!(
+                check(&ctx, &format!("{bob}{extra}")),
+                Err(Refusal::BadRequest(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_change_of_key_keeps_links_in_flight_and_ends_older_ones() {
+        let ctx = ctx();
+        let day = LINK_KEY_PERIOD.as_secs();
+        // Signed a second before the key changes.
+        let now = 20_000 * day - 1;
+        let at = |now: u64| {
+            let end = UNIX_EPOCH + Duration::from_secs(now + day);
+            sign_at(&ctx, "GET", "/a", end, Extras::default(), None, now)
+                .unwrap()
+                .url_path
+        };
+        let check = |url: &str, now: u64| verify_at(&ctx, &Method::GET, &uri(url), now).map(|_| ());
+        let old = at(now);
+        assert!(old.contains("&k=19999&"), "{old}");
+        assert_eq!(check(&old, now), Ok(()));
+        assert_eq!(check(&old, now + 1), Ok(()), "the previous key verifies");
+        assert_eq!(check(&old, now + day - 1), Ok(()), "to the link's end");
+        assert_eq!(check(&old, now + day), Err(Refusal::Expired));
+        // The new key signs, and is another key.
+        let new = at(now + 1);
+        assert!(new.contains("&k=20000&"), "{new}");
+        assert_eq!(check(&new, now + 1), Ok(()));
+        let relabelled = old.replace("&k=19999&", "&k=20000&");
+        assert_eq!(check(&relabelled, now + 1), Err(Refusal::Forbidden));
+        // Two changes later the key is gone, whatever the link's expiry.
+        let long = sign_at(
+            &ctx,
+            "GET",
+            "/a",
+            UNIX_EPOCH + Duration::from_secs(now + 10 * day),
+            Extras::default(),
+            None,
+            now,
+        )
+        .unwrap()
+        .url_path;
+        assert_eq!(check(&long, now + 1), Ok(()));
+        assert_eq!(check(&long, now + 1 + day), Err(Refusal::Expired));
+        // A new token ends every link at once; new ones work.
+        assert!(ctx.auth().set_token("another"));
+        assert_eq!(check(&new, now + 1), Err(Refusal::Forbidden));
+        assert_eq!(check(&at(now + 1), now + 1), Ok(()));
+    }
+
     #[test]
     fn signed_url_verifies_and_rejects_tampering() {
         let ctx = ctx();
@@ -763,7 +1051,8 @@ mod tests {
             "x.png",
             "",
             false,
-        );
+        )
+        .unwrap();
         let ok = verify(&ctx, &Method::GET, &uri(&signed.url_path)).unwrap();
         assert_eq!(ok.path, "/tmp/a b.png");
         assert_eq!(ok.download_name, "x.png");
@@ -807,7 +1096,8 @@ mod tests {
             "",
             "",
             false,
-        );
+        )
+        .unwrap();
         assert_eq!(
             verify(&ctx, &Method::PUT, &uri(&signed.url_path)).unwrap_err(),
             Refusal::Expired
@@ -823,7 +1113,7 @@ mod tests {
     fn the_user_and_create_parents_are_signed_and_post_uses_a_put_url() {
         let ctx = ctx();
         let exp = SystemTime::now() + Duration::from_secs(60);
-        let signed = sign(&ctx, "PUT", "/tmp/u", exp, "", "", "bob", true);
+        let signed = sign(&ctx, "PUT", "/tmp/u", exp, "", "", "bob", true).unwrap();
         assert!(signed.url_path.contains("&ru=bob") && signed.url_path.contains("&pp=1"));
         let ok = verify(&ctx, &Method::PUT, &uri(&signed.url_path)).unwrap();
         assert_eq!((ok.run_as.as_str(), ok.create_parents), ("bob", true));
@@ -845,7 +1135,7 @@ mod tests {
                 "{tampered}"
             );
         }
-        let plain = sign(&ctx, "PUT", "/tmp/u", exp, "", "", "", false);
+        let plain = sign(&ctx, "PUT", "/tmp/u", exp, "", "", "", false).unwrap();
         let added = format!("{}&ru=root", plain.url_path.replace("&sig=", "&x=1&sig="));
         assert_eq!(
             verify(&ctx, &Method::PUT, &uri(&added)).unwrap_err(),
@@ -853,31 +1143,201 @@ mod tests {
             "a user cannot be added to a URL signed without one"
         );
         // A POST never works on a URL signed for GET.
-        let get = sign(&ctx, "GET", "/tmp/u", exp, "", "", "", false);
+        let get = sign(&ctx, "GET", "/tmp/u", exp, "", "", "", false).unwrap();
         assert_eq!(
             verify(&ctx, &Method::POST, &uri(&get.url_path)).unwrap_err(),
             Refusal::Forbidden
         );
     }
 
-    #[test]
-    fn urls_signed_without_the_new_parts_keep_their_signatures() {
-        // The signature of a URL with no user and no create-parents flag is
-        // the original one (method, path, expiry, content type, name), so
-        // outstanding URLs stay valid across an upgrade.
-        let ctx = ctx();
-        let key = ctx.auth().derive_key("files-v1");
-        let exp = 1_900_000_000u64;
-        let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
-        for part in ["GET", "/tmp/a", &exp.to_string(), "", ""] {
-            mac.update(part.as_bytes());
+    fn later() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(60)
+    }
+
+    fn encode(sig: impl AsRef<[u8]>) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sig)
+    }
+
+    /// The signature of the first format: fields ended by a newline, the
+    /// optional ones left out when unset.
+    fn v1_signature(ctx: &ServerContext, purpose: &str, fields: &[&str]) -> String {
+        let key = ctx.auth().derive_key(purpose);
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_slice()).unwrap();
+        for field in fields {
+            mac.update(field.as_bytes());
             mac.update(b"\n");
         }
-        let legacy = mac.finalize().into_bytes().to_vec();
+        encode(mac.finalize().into_bytes())
+    }
+
+    #[test]
+    fn a_user_cannot_be_moved_into_the_download_name() {
+        let ctx = ctx();
+        let signed = sign(&ctx, "GET", "/tmp/a", later(), "", "", "bob", false).unwrap();
+        assert!(verify(&ctx, &Method::GET, &uri(&signed.url_path)).is_ok());
+        // The same bytes under the first format: `run_as=bob` as text of the
+        // name, and no user.
+        for dn in ["%0Arun_as%3Dbob", "%0Arun_as=bob", "run_as%3Dbob", "bob"] {
+            let moved = signed.url_path.replace("&ru=bob", &format!("&dn={dn}"));
+            assert_ne!(moved, signed.url_path);
+            assert!(verify(&ctx, &Method::GET, &uri(&moved)).is_err(), "{moved}");
+        }
+        let stripped = signed.url_path.replace("&ru=bob", "");
         assert_eq!(
-            legacy,
-            signature(&ctx, "GET", "/tmp/a", exp, &Extras::default())
+            verify(&ctx, &Method::GET, &uri(&stripped)).unwrap_err(),
+            Refusal::Forbidden
         );
+        let emptied = signed.url_path.replace("&ru=bob", "&ru=");
+        assert_eq!(
+            verify(&ctx, &Method::GET, &uri(&emptied)).unwrap_err(),
+            Refusal::Forbidden
+        );
+    }
+
+    #[test]
+    fn a_download_name_cannot_add_a_user_or_a_flag() {
+        let ctx = ctx();
+        for name in ["x\nrun_as=root", "\nrun_as=root", "x\ncreate_parents=1"] {
+            assert!(sign(&ctx, "GET", "/tmp/a", later(), "", name, "", false).is_err());
+        }
+        // Without the newline the name can be signed, and stays a name.
+        let name = "xrun_as=root";
+        let signed = sign(&ctx, "GET", "/tmp/a", later(), "", name, "", false).unwrap();
+        let ok = verify(&ctx, &Method::GET, &uri(&signed.url_path)).unwrap();
+        assert_eq!((ok.download_name.as_str(), ok.run_as.as_str()), (name, ""));
+        let split = signed.url_path.replace("dn=xrun_as%3Droot", "dn=x&ru=root");
+        assert_ne!(split, signed.url_path);
+        assert_eq!(
+            verify(&ctx, &Method::GET, &uri(&split)).unwrap_err(),
+            Refusal::Forbidden
+        );
+    }
+
+    #[test]
+    fn no_two_field_lists_share_a_signature() {
+        // The same text split differently over neighbouring fields.
+        let ctx = ctx();
+        let extras = |ct: &str, dn: &str, ru: &str, pp: bool| Extras {
+            content_type: ct.into(),
+            download_name: dn.into(),
+            run_as: ru.into(),
+            create_parents: pp,
+        };
+        let cases = [
+            ("GET", "/a", extras("", "", "", false)),
+            ("GET", "/a", extras("", "", "", true)),
+            ("GET", "/a", extras("ab", "", "", false)),
+            ("GET", "/a", extras("a", "b", "", false)),
+            ("GET", "/a", extras("", "ab", "", false)),
+            ("GET", "/a", extras("", "a", "b", false)),
+            ("GET", "/a", extras("", "", "ab", false)),
+            ("GET", "/a", extras("", "\nrun_as=ab", "", false)),
+            ("GET", "/aab", extras("", "", "", false)),
+            ("GET/a", "", extras("", "", "", false)),
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for (method, path, extras) in &cases {
+            assert!(
+                seen.insert(signature(&ctx, 0, method, path, 7, extras, None)),
+                "{method} {path} {extras:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_characters_are_refused_when_signing_and_when_verifying() {
+        let ctx = ctx();
+        for byte in (0u8..=0x1f).chain([0x7f]) {
+            let bad = format!("a{}b", char::from(byte));
+            for (path, ct, dn, ru) in [
+                (format!("/tmp/{bad}"), "", "", ""),
+                ("/tmp/a".into(), bad.as_str(), "", ""),
+                ("/tmp/a".into(), "", bad.as_str(), ""),
+                ("/tmp/a".into(), "", "", bad.as_str()),
+            ] {
+                assert!(
+                    sign(&ctx, "GET", &path, later(), ct, dn, ru, false).is_err(),
+                    "{byte:#x}"
+                );
+                // Even under a signature that is right for these fields.
+                let extras = Extras {
+                    content_type: ct.into(),
+                    download_name: dn.into(),
+                    run_as: ru.into(),
+                    create_parents: false,
+                };
+                let exp = crate::util::unix_now() + 60;
+                let period = key_period(crate::util::unix_now());
+                let encoded = |text: &str| utf8_percent_encode(text, QUERY).to_string();
+                let url = format!(
+                    "/files?path={}&method=GET&exp={exp}&k={period}&ct={}&dn={}&ru={}&sig={}",
+                    encoded(&path),
+                    encoded(ct),
+                    encoded(dn),
+                    encoded(ru),
+                    encode(signature(&ctx, period, "GET", &path, exp, &extras, None)),
+                );
+                assert!(
+                    matches!(
+                        verify(&ctx, &Method::GET, &uri(&url)),
+                        Err(Refusal::BadRequest(_))
+                    ),
+                    "{url}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn signatures_of_the_first_format_are_refused() {
+        let ctx = ctx();
+        let exp = (crate::util::unix_now() + 60).to_string();
+        // Neither under the first key nor under the current one.
+        for purpose in ["files-v1", KEY_PURPOSE] {
+            let plain = v1_signature(&ctx, purpose, &["GET", "/tmp/a", &exp, "", ""]);
+            let url = format!("/files?path=%2Ftmp%2Fa&method=GET&exp={exp}&sig={plain}");
+            assert_eq!(
+                verify(&ctx, &Method::GET, &uri(&url)).unwrap_err(),
+                Refusal::Forbidden
+            );
+            let user = v1_signature(
+                &ctx,
+                purpose,
+                &["GET", "/tmp/a", &exp, "", "", "run_as=bob"],
+            );
+            for rest in ["&ru=bob", "&dn=%0Arun_as%3Dbob"] {
+                let url = format!("/files?path=%2Ftmp%2Fa&method=GET&exp={exp}{rest}&sig={user}");
+                assert!(verify(&ctx, &Method::GET, &uri(&url)).is_err(), "{url}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_field_survives_the_round_trip() {
+        let ctx = ctx();
+        let get = sign(
+            &ctx,
+            "GET",
+            "/tmp/r\u{e9}sum\u{e9} &=%.pdf",
+            later(),
+            "text/plain; charset=utf-8",
+            "r\u{e9}sum\u{e9} \"1\".pdf",
+            "bob",
+            false,
+        )
+        .unwrap();
+        for method in [Method::GET, Method::HEAD] {
+            let ok = verify(&ctx, &method, &uri(&get.url_path)).unwrap();
+            assert_eq!(ok.path, "/tmp/r\u{e9}sum\u{e9} &=%.pdf");
+            assert_eq!(ok.content_type, "text/plain; charset=utf-8");
+            assert_eq!(ok.download_name, "r\u{e9}sum\u{e9} \"1\".pdf");
+            assert_eq!((ok.run_as.as_str(), ok.create_parents), ("bob", false));
+        }
+        let put = sign(&ctx, "PUT", "/tmp/up", later(), "", "", "", true).unwrap();
+        for method in [Method::PUT, Method::POST] {
+            let ok = verify(&ctx, &method, &uri(&put.url_path)).unwrap();
+            assert_eq!((ok.path.as_str(), ok.create_parents), ("/tmp/up", true));
+        }
     }
 
     #[test]
@@ -888,5 +1348,61 @@ mod tests {
         assert_eq!(parse_range("bytes=50-500", 100), Some((50, 99)));
         assert_eq!(parse_range("bytes=100-", 100), None);
         assert_eq!(parse_range("bytes=0-1,5-6", 100), None);
+    }
+
+    #[tokio::test]
+    async fn an_upload_through_a_helper_that_is_cut_off_changes_nothing() {
+        use crate::filesystem::tests::{partial_files, served};
+        let client = served(ServerConfig::default()).await;
+        let user = crate::process::spawn::UserInfo {
+            name: "other".into(),
+            ..crate::process::spawn::lookup_user(&crate::process::spawn::current_user_name())
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("f");
+        std::fs::write(&dest, "old").unwrap();
+        let verified = Verified {
+            path: dest.display().to_string(),
+            content_type: String::new(),
+            download_name: String::new(),
+            run_as: "other".into(),
+            create_parents: false,
+        };
+        let upload = |body: Body| {
+            let acting = Acting::Other(user.clone(), client.clone());
+            let (dest, verified) = (dest.clone(), &verified);
+            async move { put(acting, dest, verified, &mut body.into_data_stream()).await }
+        };
+        type Chunk = Result<&'static str, std::io::Error>;
+
+        // The uploader disconnects: the request is dropped where it is.
+        let half =
+            futures_util::stream::iter([Chunk::Ok("half")]).chain(futures_util::stream::pending());
+        {
+            let upload = upload(Body::from_stream(half));
+            tokio::pin!(upload);
+            tokio::select! {
+                _ = &mut upload => panic!("the body never ends"),
+                () = partial_files(dir.path(), 1) => {}
+            }
+        }
+        partial_files(dir.path(), 0).await;
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+
+        // Or its connection breaks.
+        let broken = futures_util::stream::iter([
+            Chunk::Ok("half"),
+            Chunk::Err(std::io::ErrorKind::ConnectionReset.into()),
+        ]);
+        let refused = upload(Body::from_stream(broken)).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        partial_files(dir.path(), 0).await;
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old");
+
+        let whole = futures_util::stream::iter([Chunk::Ok("new "), Chunk::Ok("content")]);
+        let created = upload(Body::from_stream(whole)).await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new content");
     }
 }

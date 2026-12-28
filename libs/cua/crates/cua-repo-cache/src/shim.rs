@@ -27,13 +27,7 @@ pub fn write_helper(root: &Path) -> std::io::Result<()> {
     if std::fs::read_to_string(&p).is_ok_and(|t| t == HELPER) {
         return Ok(());
     }
-    store::write_atomic(&p, HELPER.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
+    store::write_atomic_mode(&p, HELPER.as_bytes(), 0o755)
 }
 
 /// The system git config a Space includes: one rewrite per verified mirror.

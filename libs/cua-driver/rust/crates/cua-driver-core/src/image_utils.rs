@@ -205,6 +205,83 @@ impl CapturedImage {
         Ok(frame)
     }
 
+    /// Downscale so neither edge exceeds `max_dim` (`0`: no cap), returning
+    /// `Ok(None)` when the image already fits. When resized, returns the
+    /// downscaled image alongside its prior `(width, height)`.
+    pub fn downscaled_to(&self, max_dim: u32) -> Result<Option<(Self, (u32, u32))>> {
+        if max_dim == 0 {
+            return Ok(None);
+        }
+        match self {
+            Self::Png(bytes) => {
+                let (w, h) = png_dimensions(bytes)?;
+                if !needs_resize(w, h, max_dim) {
+                    return Ok(None);
+                }
+                let png = resize_png_if_needed(bytes, max_dim)?;
+                Ok(Some((Self::Png(png), (w, h))))
+            }
+            Self::Rgba(frame) => {
+                let (w, h) = (frame.width, frame.height);
+                if !needs_resize(w, h, max_dim) {
+                    return Ok(None);
+                }
+                ensure_rgba_len(frame.rgba.len(), w, h, "CapturedImage::downscaled_to")?;
+                if w == 0 || h == 0 {
+                    bail!("CapturedImage::downscaled_to: invalid dimensions w={w} h={h}");
+                }
+                let (out_w, out_h) = resized_dimensions(w, h, max_dim);
+                let rgba = resize_rgba8(&frame.rgba, w, h, out_w, out_h);
+                Ok(Some((
+                    Self::Rgba(RgbaFrame {
+                        width: out_w,
+                        height: out_h,
+                        rgba,
+                    }),
+                    (w, h),
+                )))
+            }
+        }
+    }
+
+    /// Refuse a capture that the desktop action frame would distort, even
+    /// when retaining its full resolution for a crop.
+    pub(crate) fn density(&self, frame: (u32, u32)) -> Result<f64> {
+        let (to_w, to_h) = frame;
+        if to_w == 0 || to_h == 0 {
+            bail!("desktop action frame is empty: {to_w}x{to_h}");
+        }
+        let (w, h) = self.dimensions()?;
+        let (scale, scale_y) = (
+            f64::from(w) / f64::from(to_w),
+            f64::from(h) / f64::from(to_h),
+        );
+        if (scale - scale_y).abs() > 0.01 {
+            bail!(
+                "desktop capture {w}x{h} cannot be mapped uniformly to action frame {to_w}x{to_h} \
+                 (scale {scale:.4}x{scale_y:.4})"
+            );
+        }
+        Ok(scale)
+    }
+
+    /// Resize to the desktop action frame and report the original density.
+    pub fn fit(self, frame: (u32, u32)) -> Result<(Self, f64)> {
+        let scale = self.density(frame)?;
+        let (w, h) = self.dimensions()?;
+        let (to_w, to_h) = frame;
+        if (w, h) == frame {
+            return Ok((self, scale));
+        }
+        let rgba = resize_rgba8(&self.into_rgba()?.rgba, w, h, to_w, to_h);
+        let resized = RgbaFrame {
+            width: to_w,
+            height: to_h,
+            rgba,
+        };
+        Ok((Self::Rgba(resized), scale))
+    }
+
     /// Downscale so neither edge exceeds `max_dim` (`0`: no cap) and encode.
     /// Returns the bytes and their dimensions.
     ///
@@ -1129,5 +1206,27 @@ mod tests {
                 assert_eq!(sum, LANCZOS_WEIGHT_SCALE, "{src_len}->{dst_len}");
             }
         }
+    }
+
+    #[test]
+    fn downscaled_to_resizes_only_when_exceeding_max_dim() {
+        let rgba = CapturedImage::Rgba(RgbaFrame {
+            width: 160,
+            height: 120,
+            rgba: vec![42; 160 * 120 * 4],
+        });
+        assert!(rgba.downscaled_to(0).unwrap().is_none());
+        assert!(rgba.downscaled_to(160).unwrap().is_none());
+        assert!(rgba.downscaled_to(200).unwrap().is_none());
+        let (resized, orig) = rgba.downscaled_to(80).unwrap().expect("resized");
+        assert_eq!(orig, (160, 120));
+        assert_eq!(resized.dimensions().unwrap(), (80, 60));
+
+        let png_bytes = encode_rgba_to_png(&vec![7; 160 * 120 * 4], 160, 120).unwrap();
+        let png = CapturedImage::Png(png_bytes);
+        assert!(png.downscaled_to(160).unwrap().is_none());
+        let (resized_png, orig_png) = png.downscaled_to(80).unwrap().expect("resized png");
+        assert_eq!(orig_png, (160, 120));
+        assert_eq!(resized_png.dimensions().unwrap(), (80, 60));
     }
 }

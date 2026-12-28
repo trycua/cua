@@ -4,90 +4,22 @@
 //! Parity check for `click` tool text format.
 //!
 //! Drives the daemon and asserts:
-//! - Missing target returns Swift's wording.
-//! - Pixel click against a Chrome window returns
-//!   `"✅ Posted click to pid X."`.
-//! - Element-indexed click returns `"✅ Performed Invoke on [N] ..."`.
+//! - A missing target is refused with the reason.
+//! - Pixel clicks say what was done, where, and in which mode.
 //!
 //! Hard 4-second timeout per call.
 
-#[cfg(target_os = "windows")]
-use std::io::{Read, Write};
-#[cfg(target_os = "windows")]
-use std::time::{Duration, Instant};
+#[cfg(windows)]
+pub mod support;
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 fn main() {
-    let mut pipe = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(r"\\.\pipe\cua-driver")
-        .expect("open pipe — start daemon first");
+    use serde_json::json;
+    let mut client = support::Client::connect(4);
 
-    fn req(p: &mut std::fs::File, json: &str) -> String {
-        p.write_all(format!("{json}\n").as_bytes()).unwrap();
-        p.flush().ok();
-        let mut out = Vec::new();
-        let mut buf = [0u8; 65536];
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            if Instant::now() > deadline {
-                panic!("response timeout");
-            }
-            let n = p.read(&mut buf).unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            out.extend_from_slice(&buf[..n]);
-            if out.contains(&b'\n') {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&out).into_owned()
-    }
-
-    // Helper: extract the user-visible text from either daemon error
-    // wrapper or the MCP isError tool-result shape.
-    fn extract_text(v: &serde_json::Value) -> String {
-        if let Some(t) = v.pointer("/result/content/0/text").and_then(|t| t.as_str()) {
-            return t.to_owned();
-        }
-        if let Some(e) = v.pointer("/error").and_then(|e| e.as_str()) {
-            return e.to_owned();
-        }
-        format!("(no text in response: {v})")
-    }
-
-    // 1. Missing-target error wording. Need a real pid + window_id so the
-    //    early "no window" guard passes; we'll fetch a real one below first.
-    // (moved after list_windows)
-
-    // 2. Pixel click — pick the first window we can find belonging to our own
-    //    daemon (cua-driver.exe doesn't have one, so use the foreground app).
-    //    Use list_windows to get a real pid + hwnd, then click on it.
-    let lw = req(
-        &mut pipe,
-        r#"{"method":"call","name":"list_windows","args":{}}"#,
-    );
-    let lwv: serde_json::Value = serde_json::from_str(lw.trim()).expect("parse");
-    let wins = lwv
-        .pointer("/result/structuredContent/windows")
-        .and_then(|w| w.as_array())
-        .expect("no windows array");
-    // Prefer Chrome — we already verified it accepts PostMessage clicks
-    // earlier in the session.  Skip windows that reject PostMessage
-    // (e.g. parsecd, system processes).
+    let wins = client.windows();
     let preferred = ["chrome.exe", "msedge.exe", "firefox.exe", "notepad.exe"];
-    let target = wins
-        .iter()
-        .find(|w| {
-            let name = w
-                .pointer("/app_name")
-                .and_then(|s| s.as_str())
-                .unwrap_or("")
-                .to_lowercase();
-            preferred.iter().any(|p| name.contains(p))
-        })
+    let target = support::find(&wins, &preferred)
         .or_else(|| {
             wins.iter().find(|w| {
                 let name = w
@@ -101,11 +33,7 @@ fn main() {
             })
         })
         .expect("no suitable target window");
-    let pid = target.pointer("/pid").and_then(|n| n.as_u64()).unwrap();
-    let wid = target
-        .pointer("/window_id")
-        .and_then(|n| n.as_u64())
-        .unwrap();
+    let (pid, wid) = support::ids(target);
     println!(
         "Clicking pid={pid} window_id={wid} app={}",
         target
@@ -115,44 +43,40 @@ fn main() {
     );
 
     // 1. Missing-target wording (now that we have a real pid + window_id).
-    let missing_req =
-        format!(r#"{{"method":"call","name":"click","args":{{"pid":{pid},"window_id":{wid}}}}}"#);
-    let r_m = req(&mut pipe, &missing_req);
-    let v_m: serde_json::Value = serde_json::from_str(r_m.trim()).expect("parse");
-    let err1 = extract_text(&v_m);
+    let v_m = client.call("click", json!({"pid":pid,"window_id":wid}));
+    let err1 = support::text(&v_m);
     assert!(
-        err1.contains("Provide element_token or (x, y) to address the click target"),
-        "Expected Swift-style missing-target wording, got: {err1:?}"
+        err1.contains("no element_token and no x/y were given"),
+        "Expected the missing-target wording, got: {err1:?}"
     );
     println!("Missing-target err OK: {err1:?}");
 
-    // Pixel click at (100, 100) window-local — innocuous enough.
-    let click_req = format!(
-        r#"{{"method":"call","name":"click","args":{{"pid":{pid},"window_id":{wid},"x":100,"y":100}}}}"#
+    // The following two clicks use pixels in this session's native window image.
+    let capture_id = client.native_capture(pid, wid);
+    let v2 = client.call(
+        "click",
+        json!({"pid":pid,"window_id":wid,"capture_id":capture_id,"x":100,"y":100}),
     );
-    let r2 = req(&mut pipe, &click_req);
-    let v2: serde_json::Value = serde_json::from_str(r2.trim()).expect("parse");
-    let text2 = extract_text(&v2);
+    let text2 = support::text(&v2);
     println!("Pixel-click resp: {text2:?}");
     assert!(
-        text2.starts_with("✅ Posted click to pid "),
-        "Expected `✅ Posted click to pid X.` Swift format, got: {text2:?}"
+        text2.contains("clicked at (100, 100)") && text2.contains(&format!("of pid {pid}")),
+        "Click text format wrong: {text2:?}"
     );
 
-    // 3. Double-click should produce `Posted double-click`.
-    let click2 = format!(
-        r#"{{"method":"call","name":"click","args":{{"pid":{pid},"window_id":{wid},"x":100,"y":100,"count":2}}}}"#
+    // 3. A double-click is called one.
+    let v3 = client.call(
+        "click",
+        json!({"pid":pid,"window_id":wid,"x":100,"y":100,"count":2}),
     );
-    let r3 = req(&mut pipe, &click2);
-    let v3: serde_json::Value = serde_json::from_str(r3.trim()).expect("parse");
-    let text3 = extract_text(&v3);
+    let text3 = support::text(&v3);
     println!("Double-click resp: {text3:?}");
     assert!(
-        text3.starts_with("✅ Posted double-click to pid "),
-        "Expected `✅ Posted double-click to pid X.`, got: {text3:?}"
+        text3.contains("double-clicked at (100, 100)"),
+        "Double-click text format wrong: {text3:?}"
     );
 
-    println!("\n✅ PASS: click error wording + click/double-click text format match Swift");
+    println!("\n✅ PASS: click error wording + click/double-click text format verified");
 }
 
 #[cfg(not(target_os = "windows"))]

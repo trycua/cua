@@ -111,9 +111,14 @@ async fn permissions_leases_and_sync_hold_on_s3() {
     let src = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(src.path().join("mem")).unwrap();
     std::fs::write(src.path().join("mem/MEMORY.md"), "tea").unwrap();
-    let r = cua_volume::sync::push_dir(&rs, "agents/researcher/home/", src.path())
-        .await
-        .unwrap();
+    let r = cua_volume::sync::push_dir(
+        &rs,
+        "agents/researcher/home/",
+        src.path(),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.uploaded, ["mem/MEMORY.md"]);
     let dst = tempfile::tempdir().unwrap();
     cua_volume::sync::pull_dir(&rs, "agents/researcher/home/", dst.path())
@@ -205,6 +210,18 @@ async fn ranged_reads_multipart_listings_and_copies_on_s3() {
     let c = b.copy("media/b.txt", "media/copy.txt").await.unwrap();
     assert_eq!(c.size, 1);
     assert_eq!(b.get("media/copy.txt", None).await.unwrap().0, b"2");
+    // One that may only create, too large to pass through this machine.
+    b.put_file("media/big.bin", &path, Condition::None)
+        .await
+        .unwrap();
+    let c = b.copy_new("media/big.bin", "media/new.bin").await.unwrap();
+    assert_eq!(c.size, big.len() as u64);
+    assert!(b.get("media/new.bin", None).await.unwrap().0 == big);
+    for to in ["media/new.bin", "media/b.txt"] {
+        let e = b.copy_new("media/big.bin", to).await.unwrap_err();
+        assert_eq!(e.tag(), "precondition_failed", "{to}");
+    }
+    assert_eq!(b.get("media/b.txt", None).await.unwrap().0, b"2");
 }
 
 #[tokio::test]

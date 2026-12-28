@@ -35,6 +35,7 @@
 //! | [`stream`] | ranged reads of a pinned version with sequential read-ahead |
 //! | [`feed`] | the change feed in the bucket: devices learn each other's changes in seconds |
 //! | [`vfs`] | the drive as a filesystem (inodes, spooled writes, conflict copies) |
+//! | `mountpoint` | mount points taken from a less trusted caller (Linux) |
 //! | `nfs` | the localhost NFSv3 server macOS mounts (feature `nfs`) |
 //! | `fuse` | the FUSE mount on Linux (feature `fuse`) |
 //! | [`service`] | what a runtime runs: storage switching, the mount, sync status, cache stats |
@@ -60,8 +61,14 @@ pub mod fuse;
 pub mod guest;
 pub mod journal;
 pub mod lease;
+mod loopback;
+// Used on Linux; its path handling is tested on any Unix.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub mod mountpoint;
 #[cfg(feature = "nfs")]
 pub mod nfs;
+#[cfg(feature = "nfs")]
+mod nfs_gate;
 pub mod path;
 pub mod remote;
 pub mod replica;
@@ -69,6 +76,8 @@ pub mod replica;
 pub mod s3;
 pub mod scan;
 pub mod service;
+#[cfg(test)]
+mod shelf;
 pub mod stream;
 pub mod sync;
 pub mod vfs;
@@ -147,7 +156,6 @@ impl From<serde_json::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Unix milliseconds now.
 /// The volume's state directory under a cua home.
 pub const STATE_DIR: &str = "volume";
 
@@ -175,6 +183,17 @@ pub fn state_dir(cua_home: &std::path::Path) -> std::path::PathBuf {
     dir
 }
 
+/// Makes `dir`, and what is missing of the way to it, for its owner only:
+/// everyone's files, the grants and the audit log are in there.
+pub(crate) fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Unix milliseconds now.
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -186,6 +205,24 @@ pub fn now_ms() -> u64 {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     hex::encode(sha2::Sha256::digest(bytes))
+}
+
+/// The lowercase hex SHA-256 and the length of what `from` holds, read a
+/// piece at a time.
+pub(crate) fn sha256_of(mut from: impl std::io::Read) -> std::io::Result<(String, u64)> {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut size = 0;
+    loop {
+        match from.read(&mut buf)? {
+            0 => return Ok((hex::encode(hasher.finalize()), size)),
+            n => {
+                hasher.update(&buf[..n]);
+                size += n as u64;
+            }
+        }
+    }
 }
 
 /// A short random id (grants, requests, versions).

@@ -23,6 +23,7 @@ use cua_media_protocol::v2::{
     self, close_code, decode_client_text, encode_server_text, ErrorCode, ServerMessage,
 };
 use cua_spacesd_session::media::{Outbound, Viewer};
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt as _, StreamExt as _};
 
 use super::DesktopState;
@@ -132,6 +133,22 @@ fn close(code: u16, reason: &str) -> Message {
     }))
 }
 
+/// How long a client may leave one message unread before its socket is
+/// dropped. While a send waits nothing else runs, the idle check included.
+const STALLED: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(v2::IDLE_TIMEOUT_SECS)
+};
+
+/// Sends `message`; `false` when the client is gone or stopped reading.
+async fn send(sink: &mut SplitSink<WebSocket, Message>, message: Message) -> bool {
+    matches!(
+        tokio::time::timeout(STALLED, sink.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn serve(socket: WebSocket, mut viewer: Viewer) {
     let (mut sink, mut source) = socket.split();
     let mut ping = tokio::time::interval(Duration::from_secs(v2::PING_INTERVAL_SECS));
@@ -146,11 +163,11 @@ async fn serve(socket: WebSocket, mut viewer: Viewer) {
                     Outbound::Audio(packet) => Message::Binary(packet.to_vec().into()),
                     Outbound::Video(packet) => Message::Binary(packet.encode().into()),
                     Outbound::Close(code) => {
-                        let _ = sink.send(close(code, "")).await;
+                        send(&mut sink, close(code, "")).await;
                         break;
                     }
                 };
-                if sink.send(message).await.is_err() {
+                if !send(&mut sink, message).await {
                     break;
                 }
             }
@@ -161,12 +178,10 @@ async fn serve(socket: WebSocket, mut viewer: Viewer) {
                     Message::Text(text) => match decode_client_text(&text) {
                         Ok(message) => viewer.handle(message).await,
                         Err(error) => {
-                            let _ = sink
-                                .send(Message::Text(
-                                    encode_server_text(&ServerMessage::error(ErrorCode::InvalidMessage, error)).into(),
-                                ))
-                                .await;
-                            let _ = sink.send(close(close_code::PROTOCOL_VIOLATION, "malformed control message")).await;
+                            let error = ServerMessage::error(ErrorCode::InvalidMessage, error);
+                            if send(&mut sink, Message::Text(encode_server_text(&error).into())).await {
+                                send(&mut sink, close(close_code::PROTOCOL_VIOLATION, "malformed control message")).await;
+                            }
                             break;
                         }
                     },
@@ -177,10 +192,10 @@ async fn serve(socket: WebSocket, mut viewer: Viewer) {
             }
             _ = ping.tick() => {
                 if last_heard.elapsed() > Duration::from_secs(v2::IDLE_TIMEOUT_SECS) {
-                    let _ = sink.send(close(close_code::IDLE_TIMEOUT, "idle")).await;
+                    send(&mut sink, close(close_code::IDLE_TIMEOUT, "idle")).await;
                     break;
                 }
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if !send(&mut sink, Message::Ping(Vec::new().into())).await {
                     break;
                 }
             }

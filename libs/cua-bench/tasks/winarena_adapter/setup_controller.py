@@ -8,33 +8,26 @@ import logging
 import os
 import shutil
 import sqlite3
-import tempfile
-import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-import requests
+from . import run_files
+from .downloads import cached_reference
 
 logger = logging.getLogger("winarena.setup")
-
-# Cache directory for downloaded files
-CACHE_DIR = Path(tempfile.gettempdir()) / "waa_cache"
 
 
 class WAASetupController:
     """Execute WAA config[] setup operations via cua-bench session."""
 
-    def __init__(self, session, cache_dir: Optional[str] = None):
+    def __init__(self, session):
         """Initialize setup controller.
 
         Args:
             session: cua-bench DesktopSession (typically RemoteDesktopSession)
-            cache_dir: Directory for caching downloaded files
         """
         self.session = session
-        self.cache_dir = Path(cache_dir) if cache_dir else CACHE_DIR
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     async def setup(self, config: List[Dict[str, Any]]):
         """Execute setup config operations.
@@ -75,33 +68,11 @@ class WAASetupController:
             if not url or not path:
                 raise Exception(f"Setup Download - Invalid URL ({url}) or path ({path}).")
 
-            # Generate cache path
-            cache_path = (
-                self.cache_dir / f"{uuid.uuid5(uuid.NAMESPACE_URL, url)}_{os.path.basename(path)}"
-            )
-
-            # Download if not cached
-            if not cache_path.exists():
-                max_retries = 3
-                for i in range(max_retries):
-                    try:
-                        response = requests.get(url, stream=True, timeout=60)
-                        response.raise_for_status()
-
-                        with open(cache_path, "wb") as f_out:
-                            for chunk in response.iter_content(chunk_size=8192):
-                                if chunk:
-                                    f_out.write(chunk)
-                        logger.info("Downloaded: %s", url)
-                        break
-                    except requests.RequestException as e:
-                        logger.error(f"Download failed ({max_retries - i - 1} retries left): {e}")
-                        if i == max_retries - 1:
-                            raise
+            local_path = await asyncio.to_thread(cached_reference, url)
 
             # Upload to VM
             try:
-                content = cache_path.read_bytes()
+                content = local_path.read_bytes()
                 await self.session.write_bytes(path, content)
                 logger.info("Uploaded to VM: %s", path)
             except Exception as e:
@@ -199,6 +170,8 @@ class WAASetupController:
         until = until or {}
         terminates = False
         nb_failings = 0
+        stdout_file = run_files.new_file(self.session, stdout) if stdout else None
+        stderr_file = run_files.new_file(self.session, stderr) if stderr else None
 
         # Build command string
         cmd_str = " ".join(command) if isinstance(command, list) else command
@@ -221,10 +194,10 @@ class WAASetupController:
                         "returncode": result.exit_code if hasattr(result, "exit_code") else 0,
                     }
 
-                if stdout:
-                    (self.cache_dir / stdout).write_text(results["output"])
-                if stderr:
-                    (self.cache_dir / stderr).write_text(results["error"])
+                if stdout_file:
+                    stdout_file.write_text(results["output"])
+                if stderr_file:
+                    stderr_file.write_text(results["error"])
 
                 logger.info("Executed: %s -> %s", cmd_str[:50], results["output"][:100])
 
@@ -399,7 +372,7 @@ public class Wallpaper {{
             logger.warning("History template not found, skipping")
             return
 
-        cache_path = self.cache_dir / "history_new.sqlite"
+        cache_path = run_files.new_file(self.session, "history_new.sqlite")
         shutil.copyfile(db_template, cache_path)
 
         for history_item in history:

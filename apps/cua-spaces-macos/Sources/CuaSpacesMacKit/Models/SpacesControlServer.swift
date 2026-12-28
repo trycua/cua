@@ -55,6 +55,8 @@ public final class SpacesControlServer: @unchecked Sendable {
     private let token: String
     private let queue = DispatchQueue(label: "com.trycua.spaces.control")
     private var listener: NWListener?
+    /// How long a client may take to send its request.
+    private let requestTimeout: TimeInterval = 10
 
     /// `file` is `<cua home>/spaces-control.json`; `token` is the bearer
     /// (random per launch unless a test passes one).
@@ -96,6 +98,9 @@ public final class SpacesControlServer: @unchecked Sendable {
         queue.sync {
             listener?.cancel()
             listener = nil
+            // Another copy of the app that started since wrote its own: that
+            // one is still running, and clients find it by this file.
+            guard Self.controlFileToken(at: file) == token else { return }
             try? FileManager.default.removeItem(at: file)
         }
     }
@@ -124,16 +129,20 @@ public final class SpacesControlServer: @unchecked Sendable {
 
     private func accept(_ connection: NWConnection) {
         connection.start(queue: queue)
-        receive(on: connection, buffered: Data())
+        // A client that connects and never finishes its request keeps nothing.
+        let deadline = DispatchWorkItem { connection.cancel() }
+        queue.asyncAfter(deadline: .now() + requestTimeout, execute: deadline)
+        receive(on: connection, buffered: Data(), deadline: deadline)
     }
 
-    private func receive(on connection: NWConnection, buffered: Data) {
+    private func receive(on connection: NWConnection, buffered: Data, deadline: DispatchWorkItem) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16 * 1024) { [weak self] data, _, isComplete, error in
             guard let self else { return connection.cancel() }
             var buffer = buffered
             if let data { buffer.append(data) }
             switch Self.parse(buffer) {
             case let .complete(request):
+                deadline.cancel()
                 Task {
                     let reply = await self.route(request)
                     self.send(reply, on: connection)
@@ -142,7 +151,7 @@ public final class SpacesControlServer: @unchecked Sendable {
                 if error != nil || isComplete {
                     connection.cancel()
                 } else {
-                    self.receive(on: connection, buffered: buffer)
+                    self.receive(on: connection, buffered: buffer, deadline: deadline)
                 }
             case let .invalid(reason):
                 self.send(Reply(status: 400, body: Self.errorJSON(reason)), on: connection)
@@ -281,6 +290,12 @@ public final class SpacesControlServer: @unchecked Sendable {
             try? fileManager.removeItem(at: temporary)
             throw error
         }
+    }
+
+    /// The token a control file carries (nil: no file, or not one).
+    static func controlFileToken(at url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["token"] as? String
     }
 
     /// The control file of the cua home this app runs in: `CUA_HOME`, else

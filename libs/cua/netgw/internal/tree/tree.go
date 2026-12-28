@@ -210,7 +210,7 @@ func (p *Peers) Socket(addr netip.Addr) (string, bool) {
 }
 
 // Dial opens member sock's ingress and asks for port, as from. It returns
-// once the member's guest accepted.
+// once the member's guest accepted, or when ctx ends.
 func Dial(ctx context.Context, sock string, from netip.Addr, port uint16) (net.Conn, error) {
 	var d net.Dialer
 	c, err := d.DialContext(ctx, "unix", sock)
@@ -220,6 +220,9 @@ func Dial(ctx context.Context, sock string, from netip.Addr, port uint16) (net.C
 	if dl, ok := ctx.Deadline(); ok {
 		_ = c.SetDeadline(dl)
 	}
+	// Cancelling ctx ends the exchange below, not only the dial.
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
 	if _, err := fmt.Fprintf(c, "CUATREE 1 %s %d\n", from, port); err != nil {
 		c.Close()
 		return nil, err
@@ -232,6 +235,10 @@ func Dial(ctx context.Context, sock string, from netip.Addr, port uint16) (net.C
 	if line != "OK" {
 		c.Close()
 		return nil, fmt.Errorf("tree member refused: %s", strings.TrimPrefix(line, "NO "))
+	}
+	if !stop() {
+		c.Close()
+		return nil, ctx.Err()
 	}
 	_ = c.SetDeadline(time.Time{})
 	return c, nil

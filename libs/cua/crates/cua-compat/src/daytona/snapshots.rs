@@ -328,7 +328,7 @@ async fn prepare(d: Arc<Daytona>, key: crate::auth::KeyEntry, e: SnapshotEntry) 
         if let Some(b) = &e.build {
             update(&d, &e.id, |s| s.state = "building".into()).await;
             log.line(&format!("Building snapshot {}", e.name)).await;
-            let built = super::build::resolve(&d, &b.dockerfile, &b.context_hashes)
+            let built = super::build::resolve(&d, &key.id(), &b.dockerfile, &b.context_hashes)
                 .await
                 .map_err(|m| (m, "build_failed"))?;
             log.line(&format!("Base image {}", built.from)).await;
@@ -352,6 +352,7 @@ async fn prepare(d: Arc<Daytona>, key: crate::auth::KeyEntry, e: SnapshotEntry) 
                 };
                 let extras = CreateExtras {
                     build: built.build.clone(),
+                    build_files: built.stage.clone(),
                     command: built.command.clone(),
                     ..Default::default()
                 };

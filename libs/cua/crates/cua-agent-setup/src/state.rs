@@ -46,6 +46,18 @@ pub struct SkillRecord {
     pub agents: BTreeSet<String>,
     /// RFC 3339.
     pub installed_at: String,
+    /// Tree hash of cua's copy that `hash` is replacing. Saved before the
+    /// folder is touched and cleared after, so a run that dies in between
+    /// leaves a folder still known as cua's, whichever copy it holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacing: Option<String>,
+}
+
+impl SkillRecord {
+    /// Whether a folder with tree hash `hash` is a copy cua wrote, unedited.
+    pub fn wrote(&self, hash: &str) -> bool {
+        self.hash == hash || self.replacing.as_deref() == Some(hash)
+    }
 }
 
 /// An agent Cua connected (what the connection status compares against).
@@ -90,6 +102,8 @@ pub struct State {
     #[serde(default)]
     pub skills: BTreeMap<PathBuf, SkillRecord>,
     /// Config file path → the backup taken before cua first wrote it.
+    /// Kept only while cua has an entry in the file: what the user does to it
+    /// after that needs a new backup before cua writes it again.
     #[serde(default)]
     pub backups: BTreeMap<PathBuf, PathBuf>,
     /// Agent id → what Cua connected (version, sign-in copy).
@@ -101,10 +115,18 @@ impl State {
     /// Loads `path`; a missing file is an empty state.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(s) => serde_json::from_str(&s).map_err(|e| Error::Malformed {
-                path: path.to_path_buf(),
-                detail: format!("invalid state file: {e}"),
-            }),
+            Ok(s) => {
+                let mut state: State = serde_json::from_str(&s).map_err(|e| Error::Malformed {
+                    path: path.to_path_buf(),
+                    detail: format!("invalid state file: {e}"),
+                })?;
+                // Older versions kept the backup of a file after removing
+                // their last entry from it.
+                let mut backups = std::mem::take(&mut state.backups);
+                backups.retain(|file, _| !state.names_in(file).is_empty());
+                state.backups = backups;
+                Ok(state)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State {
                 version: STATE_VERSION,
                 ..Default::default()
@@ -136,11 +158,32 @@ impl State {
         }
     }
 
-    /// Forgets server `name`'s record in `file`.
+    /// Makes sure a backup of `file` is on disk before cua writes to it.
+    /// Returns the backup when it took one: the first time, or again when the
+    /// recorded one is gone or is not a backup of this file.
+    pub fn ensure_backup(&mut self, file: &Path) -> Result<Option<PathBuf>> {
+        if let Some(b) = self.backups.get(file) {
+            if fsutil::is_backup_of(file, b) {
+                return Ok(None);
+            }
+            self.backups.remove(file);
+        }
+        let taken = fsutil::backup(file)?;
+        if let Some(b) = &taken {
+            self.backups.insert(file.to_path_buf(), b.clone());
+        }
+        Ok(taken)
+    }
+
+    /// Forgets server `name`'s record in `file`, and the file's backup with
+    /// its last record (the backup itself stays on disk).
     pub fn forget(&mut self, name: &str, file: &Path) {
         self.records_mut(name).remove(file);
         if name != crate::MCP_SERVER_NAME && self.servers.get(name).is_some_and(|r| r.is_empty()) {
             self.servers.remove(name);
+        }
+        if self.names_in(file).is_empty() {
+            self.backups.remove(file);
         }
     }
 
@@ -158,13 +201,66 @@ impl State {
         out
     }
 
-    /// Saves atomically.
-    pub fn save(&mut self, path: &Path) -> Result<()> {
+    /// Saves atomically. Only through [`StateTx`], which holds the lock.
+    fn save(&mut self, path: &Path) -> Result<()> {
         self.version = STATE_VERSION;
         let mut s =
             serde_json::to_string_pretty(self).map_err(|e| Error::Internal(e.to_string()))?;
         s.push('\n');
         fsutil::atomic_write(path, s.as_bytes())
+    }
+}
+
+/// The state, loaded to be changed: locked from before it is read until this
+/// is dropped, so runs at the same time each see what the others saved.
+#[derive(Debug)]
+pub struct StateTx {
+    state: State,
+    path: PathBuf,
+    /// `None` for a preview.
+    lock: Option<fsutil::FileLock>,
+}
+
+impl StateTx {
+    /// Waits for other runs to finish with the state file, then loads it.
+    pub fn begin(path: &Path) -> Result<Self> {
+        let lock = Some(fsutil::FileLock::acquire(path)?);
+        Ok(StateTx {
+            state: State::load(path)?,
+            path: path.to_path_buf(),
+            lock,
+        })
+    }
+
+    /// The state to try changes on: nothing is locked and [`Self::save`]
+    /// writes nothing.
+    pub fn preview(path: &Path) -> Result<Self> {
+        Ok(StateTx {
+            state: State::load(path)?,
+            path: path.to_path_buf(),
+            lock: None,
+        })
+    }
+
+    /// Saves what changed so far; the lock stays.
+    pub fn save(&mut self) -> Result<()> {
+        if self.lock.is_none() {
+            return Ok(());
+        }
+        self.state.save(&self.path)
+    }
+}
+
+impl std::ops::Deref for StateTx {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for StateTx {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
     }
 }
 

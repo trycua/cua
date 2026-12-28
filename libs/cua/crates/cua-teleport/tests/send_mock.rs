@@ -31,6 +31,37 @@ fn teleporter(home: &std::path::Path) -> (Arc<FakeHost>, Teleporter) {
     (host, Teleporter::with_registry(registry))
 }
 
+/// Points `CUA_HOME` (the sender's machine-seal pin store) at one temporary
+/// directory for this whole test binary. Every relay test calls it before it
+/// sends, and has a machine id of its own, so none sees another's pins.
+fn isolated_cua_home() {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap();
+        unsafe { std::env::set_var("CUA_HOME", home.path()) };
+        home
+    });
+}
+
+/// A connection to `mock` as relay machine `id` (its `MockAuth::prefix`).
+async fn relay_client(mock: &MockServer, id: &str) -> SpacesdClient {
+    let env = SpacesdClient::connect(
+        ConnectOptions::parse(&format!("{}/m/{id}", mock.url()))
+            .unwrap()
+            .token("t")
+            .transport(TransportPreference::Native),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        env.endpoint().kind(),
+        &cua_spacesd_client::EndpointKind::Relay {
+            machine_id: id.into(),
+        }
+    );
+    env
+}
+
 fn fake_chrome() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     let profile = home
@@ -174,28 +205,16 @@ async fn an_app_the_guest_cannot_import_is_refused_before_consent() {
 #[allow(clippy::assertions_on_constants)]
 async fn a_relay_destination_without_a_key_is_refused_unless_acked() {
     assert!(cua_teleport::RELAY_SEALING_ENFORCED);
+    isolated_cua_home();
     let mock = MockServer::start(MockAuth {
         token: Some("t".into()),
-        prefix: Some("/m/fake-machine".into()),
+        prefix: Some("/m/keyless".into()),
         ..Default::default()
     })
     .await;
     let home = fake_chrome();
     let (_host, t) = teleporter(home.path());
-    let env = SpacesdClient::connect(
-        ConnectOptions::parse(&format!("{}/m/fake-machine", mock.url()))
-            .unwrap()
-            .token("t")
-            .transport(TransportPreference::Native),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        env.endpoint().kind(),
-        &cua_spacesd_client::EndpointKind::Relay {
-            machine_id: "fake-machine".into(),
-        }
-    );
+    let env = relay_client(&mock, "keyless").await;
 
     // No ack, and this mock reports no machine_seal_public_key (it never
     // sets one), so the gate refuses after the manifest check, right
@@ -243,39 +262,23 @@ async fn a_relay_destination_without_a_key_is_refused_unless_acked() {
 /// envelope, never the plaintext bundle, and the guest's own key opens it
 /// back to the real bundle.
 ///
-/// The only test in this file that touches `CUA_HOME` (the sender's
-/// machine-seal pin store): isolated to a temp dir for the duration: keep
-/// it that way if you add another such test here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_relay_delivery_is_sealed_and_the_relay_sees_no_plaintext() {
-    let cua_home = tempfile::tempdir().unwrap();
-    unsafe { std::env::set_var("CUA_HOME", cua_home.path()) };
+    isolated_cua_home();
 
     let mock = MockServer::start(MockAuth {
         token: Some("t".into()),
-        prefix: Some("/m/fake-machine".into()),
+        prefix: Some("/m/sealing".into()),
         ..Default::default()
     })
     .await;
     let guest = cua_machine_seal::MachineKeypair::generate();
-    mock.state.set_machine_seal_public_key(guest.public().0);
+    mock.state
+        .set_machine_seal_public_key(guest.public().to_bytes());
 
     let home = fake_chrome();
     let (_host, t) = teleporter(home.path());
-    let env = SpacesdClient::connect(
-        ConnectOptions::parse(&format!("{}/m/fake-machine", mock.url()))
-            .unwrap()
-            .token("t")
-            .transport(TransportPreference::Native),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        env.endpoint().kind(),
-        &cua_spacesd_client::EndpointKind::Relay {
-            machine_id: "fake-machine".into(),
-        }
-    );
+    let env = relay_client(&mock, "sealing").await;
 
     let outcome = t
         .send(
@@ -334,6 +337,50 @@ async fn a_relay_delivery_is_sealed_and_the_relay_sees_no_plaintext() {
         )
         .is_err()
     );
+}
 
-    unsafe { std::env::remove_var("CUA_HOME") };
+/// Once a Space has sealed, a relay that drops its key gets nothing, whatever
+/// the user agreed to: the consent is for images that never had a key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_key_is_refused_even_with_the_plaintext_ack() {
+    isolated_cua_home();
+    let mock = MockServer::start(MockAuth {
+        token: Some("t".into()),
+        prefix: Some("/m/downgraded".into()),
+        ..Default::default()
+    })
+    .await;
+    let guest = cua_machine_seal::MachineKeypair::generate();
+    mock.state
+        .set_machine_seal_public_key(guest.public().to_bytes());
+    let home = fake_chrome();
+    let (_host, t) = teleporter(home.path());
+    let t = t.options(SendOptions {
+        relay_plaintext_ack: true,
+        ..Default::default()
+    });
+    let send = async || {
+        // A new connection: the capabilities are read again.
+        let env = relay_client(&mock, "downgraded").await;
+        t.send(
+            &env,
+            &chrome(),
+            TransferScope::FullProfile,
+            Selection::Default,
+            Arc::new(AutoApprove),
+        )
+        .await
+    };
+    send().await.unwrap();
+    assert_eq!(mock.state.teleport_imports().len(), 1);
+
+    mock.state.set_machine_seal_public_key([]);
+    let e = send().await.unwrap_err();
+    assert!(!matches!(e, Error::RelayUnsealed), "{e}");
+    assert!(e.to_string().contains("no longer reports"), "{e}");
+
+    mock.state.set_machine_seal_public_key([7; 16]);
+    let e = send().await.unwrap_err();
+    assert!(e.to_string().contains("16 bytes, not 32"), "{e}");
+    assert_eq!(mock.state.teleport_imports().len(), 1, "nothing uploaded");
 }

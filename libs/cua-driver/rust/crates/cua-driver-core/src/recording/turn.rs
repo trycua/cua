@@ -47,10 +47,8 @@ pub(super) enum DispatchClickCapture {
     Failed(&'static str),
 }
 
-/// The click a recorded turn is about to dispatch. The registry hands it to
-/// the tool ([`Tool::invoke_recorded`](crate::tool::Tool::invoke_recorded)),
-/// so a backend that moves the aim while it prepares the target can record
-/// where the input really lands. Unrecorded and private calls have none.
+/// A backend that moves the aim while preparing the target can record where
+/// the input really lands. Unrecorded and private calls have no dispatch click.
 pub struct DispatchClick {
     pub(super) window_id: u64,
     pub(super) pid: i64,
@@ -102,9 +100,11 @@ pub(super) fn point_in_image(png: &[u8], x: f64, y: f64) -> bool {
 }
 
 /// A reserved recording turn captured immediately before tool dispatch.
-/// `ToolRegistry` passes this token back after dispatch so both phases share
+/// The session passes this token back after dispatch so both phases share
 /// one stable `turn-NNNNN` directory even when calls complete out of order.
 pub struct PendingTurn {
+    /// Both phases use the same bound backend, even for overlapping sessions.
+    pub(super) source: Option<Arc<dyn EvidenceSource>>,
     pub(super) generation: u64,
     pub(super) turn_dir: PathBuf,
     pub(super) tool_name: String,
@@ -206,7 +206,6 @@ fn refused_before_any_dispatch(
 /// (it is cheap and keeps the visual trajectory continuous); the state walk is
 /// skipped when the call was refused before dispatch.
 pub(super) fn capture_after(
-    source: Option<&Arc<dyn EvidenceSource>>,
     pending: &PendingTurn,
     action_record: Option<&ActionExecutionRecord>,
     result_is_error: bool,
@@ -221,22 +220,30 @@ pub(super) fn capture_after(
         }
         Some(budget) => StatePlan::Capture(budget),
     };
-    capture_turn(source, pending.window_id, pending.pid, plan, false)
+    capture_turn(
+        pending.source.as_ref(),
+        pending.window_id,
+        pending.pid,
+        plan,
+        false,
+    )
 }
 
 /// Where a click is aimed, in the pixels of the recorded image.
 pub(super) fn resolve_click_point(
-    source: Option<&Arc<dyn EvidenceSource>>,
+    source: Option<&dyn EvidenceSource>,
     args: &Value,
+    native_point: Option<(f64, f64)>,
     element_point: Option<(f64, f64)>,
     window_id: Option<u64>,
     pid: Option<i64>,
 ) -> Option<(f64, f64)> {
     use crate::tool_args::ArgsExt;
-    match (args.opt_f64("x"), args.opt_f64("y"), source) {
-        (Some(x), Some(y), Some(source)) => source.pixel_point(args, window_id, pid, x, y),
-        (Some(x), Some(y), None) => Some((x, y)),
-        _ => element_point,
+    let point = native_point.or_else(|| args.opt_f64("x").zip(args.opt_f64("y")));
+    match (point, source) {
+        (Some((x, y)), Some(source)) => source.pixel_point(window_id, pid, x, y),
+        (Some(point), None) => Some(point),
+        (None, _) => element_point,
     }
 }
 
@@ -445,6 +452,7 @@ pub(super) fn write_turn(
     result_is_error: bool,
 ) -> anyhow::Result<()> {
     let PendingTurn {
+        source: _,
         generation: _,
         turn_dir,
         tool_name,

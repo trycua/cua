@@ -83,13 +83,15 @@ on:
       - ".github/CONTRIBUTING.md"
       - "docs/content/docs/reference/cua-driver/**"
       - "libs/cua-driver/examples/action-read-overlap/**"
+      - "examples/python/3_osworld_local.py"
+      - "examples/python/osworld-image/**"
       - "libs/cua-driver/examples/agent-sdks/**"
       - "libs/cua-driver/rust/Cargo.lock"
       - "libs/cua-driver/rust/VERSION"
       - "libs/cua-driver/rust/Skills/cua-driver/**"
       - "libs/cua-driver/rust/crates/cua-driver/src/cli.rs"
+      - "libs/cua-driver/rust/crates/cua-driver/src/cli/**"
       - "libs/cua-driver/rust/crates/cua-driver/src/main.rs"
-      - "libs/cua-driver/rust/crates/cua-driver/src/skills.rs"
       - "libs/cua-driver/rust/crates/cua-driver/src/telemetry.rs"
       - "libs/cua-driver/rust/crates/cua-perception/VERSION"
       - "libs/cua-driver/rust/scripts/CuaDriverBundle/**"
@@ -134,10 +136,10 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
       - name: Install test dependency
@@ -160,7 +162,7 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Test Windows release uninstall reporting
@@ -178,10 +180,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
 
@@ -205,6 +207,9 @@ jobs:
           cd .github/scripts
           pytest tests/ -v
 
+      - name: Test the static cua-spacesd signature checks
+        run: .github/scripts/tests/fetch_static_spacesd_test.sh
+
       # bin/ci mirrors workflow commands; this fails when a workflow stops
       # running one of them, so local and hosted checks cannot drift apart.
       - name: Test bin/ci and its sync with the workflows
@@ -224,7 +229,11 @@ jobs:
         if: needs.driver-release.outputs.metadata_only != 'true'
         run: python3 -m unittest discover -s libs/cua-driver/examples/action-read-overlap -p 'test_*.py' -v
 
-      - uses: actions/setup-node@v4
+      - name: Test the OSWorld example's MCP authentication
+        if: needs.driver-release.outputs.metadata_only != 'true'
+        run: python3 -m unittest discover -s examples/python/osworld-image -p 'test_*.py' -v
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 

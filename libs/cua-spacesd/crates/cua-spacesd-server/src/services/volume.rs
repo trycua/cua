@@ -539,11 +539,14 @@ async fn mount(session: &Arc<Session>) -> Result<(), String> {
         *session.windows.lock().expect("windows") = Some(m);
         return Ok(());
     }
-    let dir = path.clone();
-    off_runtime(move || {
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
-    })
-    .await??;
+    // As root, `volume-mount` makes the folder itself, following no link.
+    if !(cfg!(target_os = "linux") && running_as_root()) {
+        let dir = path.clone();
+        off_runtime(move || {
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
+        })
+        .await??;
+    }
     let p = path.to_string_lossy().to_string();
     match session.backend {
         "nfs" => {

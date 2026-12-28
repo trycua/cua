@@ -143,6 +143,11 @@
    "flags": [
     {
      "default_value": false,
+     "help": "Read the registry password as one line from standard input; prompts without echo on a terminal. Requires --username",
+     "name": "password-stdin"
+    },
+    {
+     "default_value": false,
      "help": "Download again even if the image is cached",
      "name": "force"
     },
@@ -181,7 +186,7 @@
      "type": "String"
     },
     {
-     "help": "Registry password for authentication",
+     "help": "Registry password for authentication. Deprecated: other local users can read it; use --password-stdin",
      "is_optional": true,
      "name": "password",
      "type": "String"
@@ -723,10 +728,21 @@
      "type": "Int"
     },
     {
-     "help": "Password for the VNC server (default: a random passphrase)",
+     "help": "Password for the VNC server (default: a random password). Other local users can read command arguments: prefer the LUME_VNC_PASSWORD environment variable. VNC uses only the first 8 characters",
      "is_optional": true,
      "name": "vnc-password",
      "type": "String"
+    },
+    {
+     "default_value": "loopback",
+     "help": "Who can reach the VNC server: loopback (this Mac only) or all (every network interface, including the guest, the LAN and VPNs)",
+     "is_optional": true,
+     "name": "vnc-listen",
+     "possible_values": [
+      "loopback",
+      "all"
+     ],
+     "type": "VNCListen"
     },
     {
      "default_value": "false",
@@ -891,7 +907,13 @@
      "description": "With another SSH user and a longer timeout"
     }
    ],
-   "flags": [],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Read the guest password as one line from standard input; prompts without echo on a terminal",
+     "name": "password-stdin"
+    }
+   ],
    "name": "shutdown",
    "options": [
     {
@@ -904,7 +926,7 @@
     },
     {
      "default_value": "lume",
-     "help": "SSH and sudo password",
+     "help": "SSH and sudo password. Deprecated: other local users can read it; use --password-stdin",
      "is_optional": true,
      "name": "password",
      "short_name": "p",
@@ -947,7 +969,13 @@
      "description": "With another SSH user and a longer timeout"
     }
    ],
-   "flags": [],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Read the guest password as one line from standard input; prompts without echo on a terminal",
+     "name": "password-stdin"
+    }
+   ],
    "name": "restart",
    "options": [
     {
@@ -960,7 +988,7 @@
     },
     {
      "default_value": "lume",
-     "help": "SSH and sudo password",
+     "help": "SSH and sudo password. Deprecated: other local users can read it; use --password-stdin",
      "is_optional": true,
      "name": "password",
      "short_name": "p",
@@ -1014,7 +1042,13 @@
      "description": "A long-running command with no timeout"
     }
    ],
-   "flags": [],
+   "flags": [
+    {
+     "default_value": false,
+     "help": "Read the guest password as one line from standard input; prompts without echo on a terminal",
+     "name": "password-stdin"
+    }
+   ],
    "name": "ssh",
    "options": [
     {
@@ -1027,7 +1061,7 @@
     },
     {
      "default_value": "lume",
-     "help": "SSH password",
+     "help": "SSH password. Deprecated: other local users can read it; use --password-stdin",
      "is_optional": true,
      "name": "password",
      "short_name": "p",
@@ -1084,6 +1118,11 @@
    "flags": [
     {
      "default_value": false,
+     "help": "Read the guest password as one line from standard input; prompts without echo on a terminal",
+     "name": "password-stdin"
+    },
+    {
+     "default_value": false,
      "help": "Copy directories recursively",
      "name": "recursive",
      "short_name": "r"
@@ -1101,7 +1140,7 @@
     },
     {
      "default_value": "lume",
-     "help": "SSH password",
+     "help": "SSH password. Deprecated: other local users can read it; use --password-stdin",
      "is_optional": true,
      "name": "password",
      "short_name": "p",

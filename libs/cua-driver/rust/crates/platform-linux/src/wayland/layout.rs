@@ -7,6 +7,7 @@
 use super::compositor::{owner, owner_route};
 use super::frame::{DesktopFrame, DesktopSnapshot};
 use super::{is_wayland, logical_layout};
+use cua_driver_core::os::Monitor;
 
 /// How one desktop-scope action is addressed: desktop-frame points (from
 /// `get_desktop_state`) convert to layout coordinates, and the virtual pointer
@@ -95,7 +96,7 @@ pub(super) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::
     logical_layout::desktop_layout()
 }
 
-pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
+pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, Vec<Monitor>)>> {
     match owner() {
         Some(owner) => owner.screen_report().map(Some),
         None if is_wayland() => logical_layout::screen_report(),

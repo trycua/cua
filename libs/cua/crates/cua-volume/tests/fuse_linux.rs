@@ -12,6 +12,28 @@ use std::time::Duration;
 use cua_volume::vfs::Vfs;
 use cua_volume::{Condition, Context, Drive};
 
+fn renameat2(from: &std::path::Path, to: &std::path::Path, flags: u32) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let c = |p: &std::path::Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    let (from, to) = (c(from), c(to));
+    // SAFETY: two valid C strings, and flags the call checks itself.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            flags,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_drive_works_through_the_kernel() {
     if std::env::var("CUA_DRIVE_FUSE_TEST").as_deref() != Ok("1") {
@@ -67,6 +89,32 @@ async fn the_drive_works_through_the_kernel() {
             "hello from fuse"
         );
         assert!(std::fs::metadata(p.join("public/notes/a.md")).is_err());
+        // renameat2: NOREPLACE refuses a taken name, and what the store
+        // cannot do is refused rather than done as a plain rename.
+        let (one, two) = (p.join("public/notes/one"), p.join("public/notes/two"));
+        std::fs::write(&one, b"1").unwrap();
+        std::fs::write(&two, b"2").unwrap();
+        for (flags, want) in [
+            (libc::RENAME_NOREPLACE, libc::EEXIST),
+            (libc::RENAME_EXCHANGE, libc::EINVAL),
+            (libc::RENAME_WHITEOUT, libc::EINVAL),
+        ] {
+            let e = renameat2(&one, &two, flags).unwrap_err();
+            // The kernel itself wants a capability for WHITEOUT.
+            let refused = e.raw_os_error();
+            assert!(
+                refused == Some(want)
+                    || flags == libc::RENAME_WHITEOUT && refused == Some(libc::EPERM),
+                "{flags}: {e}"
+            );
+            assert_eq!(std::fs::read(&one).unwrap(), b"1");
+            assert_eq!(std::fs::read(&two).unwrap(), b"2");
+        }
+        let three = p.join("public/notes/three");
+        renameat2(&one, &three, libc::RENAME_NOREPLACE).unwrap();
+        std::fs::rename(&three, &two).unwrap();
+        assert_eq!(std::fs::read(&two).unwrap(), b"1");
+        assert!(!one.exists() && !three.exists());
         std::fs::write(p.join("public/gone.txt"), b"x").unwrap();
         std::fs::remove_file(p.join("public/gone.txt")).unwrap();
         assert!(std::fs::create_dir(p.join("public/.cua-x")).is_err());
@@ -155,8 +203,15 @@ async fn a_space_mounts_its_view_through_the_host() {
     // user; unprivileged it is the caller's own.
     // SAFETY: geteuid never fails.
     let root = unsafe { libc::geteuid() } == 0;
-    let m =
-        cua_volume::fuse::FuseMount::mount_with(remote, &mnt, root, "cua-volume", None).unwrap();
+    let m = if root {
+        // As the helper mounts: on the folder it opened.
+        let mnt = mnt.canonicalize().unwrap();
+        let at = cua_volume::mountpoint::walk(&mnt).unwrap();
+        let at = Arc::new(at.create(None).unwrap());
+        cua_volume::fuse::FuseMount::mount_at(remote, at, "cua-volume", None).unwrap()
+    } else {
+        cua_volume::fuse::FuseMount::mount(remote, &mnt).unwrap()
+    };
     let p = mnt.clone();
     let t0 = std::time::Instant::now();
     tokio::task::spawn_blocking(move || {
@@ -190,4 +245,5 @@ async fn a_space_mounts_its_view_through_the_host() {
         b"written in the Space"
     );
     m.unmount().await.unwrap();
+    assert!(!cua_volume::fuse::is_mounted(&mnt.canonicalize().unwrap()));
 }

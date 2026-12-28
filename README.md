@@ -271,7 +271,7 @@ Cua no longer maintains these. They will not receive updates or fixes, their CI/
 
 | Package                                                  | Registry | Use instead                                                                                                                                      |
 | -------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [cuabot](libs/cuabot/README.md)                          | npm      | **Do not run it:** it has known security issues. Stop it and uninstall it ([how](libs/cuabot/README.md)), then use Cua Driver or the `cua` CLI. |
+| `cuabot`                                                 | npm, Docker Hub | **Do not run it:** it has known security issues and its source has been removed. Stop it and uninstall it ([how](https://cua.ai/docs/cua-sdk/guides/cua-cloud-ended#cuabot)), then use Cua Driver or the `cua` CLI. |
 | `cua-computer`                                           | PyPI     | The [`cua` SDK](#cua-sdk-and-cli) for sandboxes, [Cua Driver](#cua-driver) for the computer you are on                                           |
 | `cua-computer-server`                                    | PyPI     | Images that ship [cua-spacesd](libs/cua-spacesd/README.md), or [Cua Driver](#cua-driver)                                                         |
 | `cua-agent`                                              | PyPI     | A coding agent with the [Cua Driver MCP](https://cua.ai/docs/cua-driver/guides/connect-your-agent), or `sandbox.agents()` in the `cua` SDK       |
@@ -281,7 +281,7 @@ Cua no longer maintains these. They will not receive updates or fixes, their CI/
 | [cua-sandbox-apps](libs/python/cua-sandbox-apps/README.md) | PyPI | The [`cua` SDK](#cua-sdk-and-cli) |
 | [@trycua/core](libs/typescript/core/README.md), `@trycua/playground` | npm | [`@trycua/cua`](libs/cua/typescript/README.md) |
 | [lumier](libs/lumier/README.md) | Docker Hub | [Lume](https://cua.ai/docs/lume/reference/cli), or a sandbox from the [`cua` SDK](#cua-sdk-and-cli) |
-| [xfce](libs/xfce/README.md), [xfce-cua](libs/xfce-cua/README.md), [kasm](libs/kasm/README.md), [qemu-docker](libs/qemu-docker/README.md) images | Docker Hub | The images in [libs/images](libs/images/README.md) (`ghcr.io/trycua/linux`, `windows`, `macos`) through the [`cua` SDK](#cua-sdk-and-cli) |
+| `cua-xfce`, `xfce-cua` and `cua-ubuntu` (Kasm) images (sources removed), [qemu-docker](libs/qemu-docker/README.md) images | Docker Hub | The images in [libs/images](libs/images/README.md) (`ghcr.io/trycua/linux`, `windows`, `macos`) through the [`cua` SDK](#cua-sdk-and-cli) |
 
 ---
 
@@ -323,7 +323,6 @@ Offering Spaces, or Cua Driver Bench, as a hosted or managed service? See [COMME
 
 Third-party components have their own licenses:
 
-- [Kasm](libs/kasm/LICENSE) (MIT)
 - [`cua-som`](libs/python/som) is an optional package licensed under
   AGPL-3.0-or-later. Its Ultralytics dependency retains its own license; inspect
   the resolved dependency version and its notices before redistribution.

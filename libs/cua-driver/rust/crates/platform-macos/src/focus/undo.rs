@@ -131,27 +131,36 @@ impl FocusState {
         SuppressionLease { focus: self, id }
     }
 
-    /// The native observer saw `pid` become active. Only this calls `restore`.
-    pub(super) fn activation_changed(
-        &self,
+    pub(super) fn activation_changed<'a>(
+        &'a self,
         pid: i32,
-        user_switched: impl Fn() -> bool,
-        restore: impl Fn(i32),
-    ) {
+        user_switched: impl Fn() -> bool + 'a,
+        frontmost: impl Fn() -> Option<i32> + 'a,
+        restore: impl Fn(i32) + 'a,
+    ) -> Option<impl Fn() + 'a> {
         let now = Instant::now();
         let due: Vec<_> = {
             let suppressions = &mut self.lock().rights.suppressions;
             suppressions.retain(|s| s.until > now);
             let covering = suppressions.iter().filter(|s| s.covers(pid));
-            covering.map(|s| (s.prior, s.undo.clone())).collect()
+            covering.map(|s| (s.id, s.prior, s.undo.clone())).collect()
         };
-        // One restore can trigger another activation. Ask each right again,
-        // outside the lock and after any earlier callback.
-        for (prior, undo) in due {
-            if undo.may_undo(&user_switched) {
-                restore(prior);
+        (!due.is_empty()).then_some(move || {
+            for (id, prior, undo) in &due {
+                if frontmost() != Some(pid) || !undo.may_undo(&user_switched) {
+                    continue;
+                }
+                let live = self
+                    .lock()
+                    .rights
+                    .suppressions
+                    .iter()
+                    .any(|s| s.id == *id && s.until > Instant::now());
+                if live && undo.is_armed() {
+                    restore(*prior);
+                }
             }
-        }
+        })
     }
 }
 
@@ -468,7 +477,12 @@ mod tests {
     fn undone(guard: KeyFocus, pid: i32) -> Vec<i32> {
         let restored = RefCell::new(Vec::new());
         let restore = |prior| restored.borrow_mut().push(prior);
-        guard.state().activation_changed(pid, || false, restore);
+        if let Some(work) = guard
+            .state()
+            .activation_changed(pid, || false, || Some(pid), restore)
+        {
+            work();
+        }
         restored.into_inner()
     }
 
@@ -570,7 +584,10 @@ mod tests {
             // Native callbacks can re-enter the machine.
             guard.desktop().note_activation();
         };
-        guard.state().activation_changed(42, || false, restore);
+        guard
+            .state()
+            .activation_changed(42, || false, || Some(42), restore)
+            .unwrap()();
         assert_eq!(restored.get(), 1);
     }
 

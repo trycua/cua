@@ -651,6 +651,14 @@ struct Inner {
     build_blocked: Mutex<HashMap<String, Instant>>,
     /// Serialises changes of the index of saved filesystems.
     index_lock: Mutex<()>,
+    /// Serialises changes of the named pools.
+    named_lock: Mutex<()>,
+    /// Members a create is claiming now (in no shape any more).
+    claiming: Mutex<HashSet<String>>,
+    /// Members that are to go and could not be deleted: tried again at every
+    /// maintenance pass ([`WarmPool::retry_doomed`]). Their lease is this
+    /// daemon's, so no reaper takes them while it runs.
+    doomed: Mutex<HashMap<String, Arc<dyn VmmRuntime>>>,
 }
 
 /// How long the policy starts no member after other work took capacity back.
@@ -802,7 +810,7 @@ fn has_desktop(spec: &StartSpec) -> bool {
 }
 
 /// `spec` without what is particular to one Space: its name, token, the
-/// ephemeral label, pull details and credentials.
+/// ephemeral, pool and create-id labels, pull details and credentials.
 fn template_of(spec: &StartSpec) -> StartSpec {
     let mut t = spec.clone();
     t.name = String::new();
@@ -811,6 +819,7 @@ fn template_of(spec: &StartSpec) -> StartSpec {
     }
     t.labels.remove(cua_vmm::container::LABEL_EPHEMERAL);
     t.labels.remove(cua_vmm::container::LABEL_POOL);
+    t.labels.remove(cua_vmm::LABEL_CREATE);
     t.pull_layers.clear();
     t.registry_auth = None;
     t.pool_member = false;
@@ -925,6 +934,9 @@ impl WarmPool {
                 building: Mutex::new(HashSet::new()),
                 build_blocked: Mutex::new(HashMap::new()),
                 index_lock: Mutex::new(()),
+                named_lock: Mutex::new(()),
+                claiming: Mutex::new(HashSet::new()),
+                doomed: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -1042,6 +1054,8 @@ impl WarmPool {
     /// Claims a ready member of `spec`'s shape for the Space `spec`
     /// describes (its name and token). `None`: no member was ready (or the
     /// claim failed and was cleaned up); the caller starts the Space cold.
+    /// A claim the caller stops waiting for still ends, and what it claimed
+    /// is deleted.
     pub async fn claim(
         &self,
         spec: &StartSpec,
@@ -1065,12 +1079,37 @@ impl WarmPool {
             tracing::debug!(space = %spec.name, shapes_known, "warm pool: no member for this create");
             return None;
         };
+        let (pool, spec, of) = (self.clone(), spec.clone(), key.clone());
+        let (mut claimed, refill) = ToTheEnd::new(async move {
+            let name = member.name.clone();
+            let (inst, refill) = pool
+                .finish_claim(member, &rt, of, &spec, backend, token, arrived)
+                .await;
+            pool.inner.claiming.lock().unwrap().remove(&name);
+            (Claimed { rt, spec, inst }, refill)
+        })
+        .await;
+        if let Some(delay) = refill {
+            self.refill_later(&key, delay);
+        }
+        claimed.inst.take()
+    }
+
+    /// The rest of [`WarmPool::claim`], once it took `member`: the Space, and
+    /// when the shape is to be refilled.
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_claim(
+        &self,
+        member: Member,
+        rt: &Arc<dyn VmmRuntime>,
+        key: String,
+        spec: &StartSpec,
+        backend: BackendKind,
+        token: String,
+        arrived: f64,
+    ) -> (Option<Instance>, Option<Duration>) {
         let started = Instant::now();
-        let create_id = spec
-            .labels
-            .get(cua_vmm::LABEL_CREATE)
-            .filter(|v| !v.is_empty())
-            .cloned();
+        let create_id = create_id_of(spec);
         let identity = ClaimIdentity {
             token: Some(token.clone()),
             hostname: Some(spec.name.clone()),
@@ -1084,8 +1123,7 @@ impl WarmPool {
                 tracing::warn!(member = %member.name, error = %e, "warm-pool claim failed; starting cold");
                 // The member may still have its own name (or be gone).
                 self.discard(rt.clone(), member.name.clone());
-                self.refill_later(&key, Duration::ZERO);
-                return None;
+                return (None, Some(Duration::ZERO));
             }
         };
         self.forget_member(&member.name);
@@ -1098,19 +1136,11 @@ impl WarmPool {
             tracing::warn!(space = %spec.name, error = %e, "a claimed warm-pool member did not take its token; starting cold");
             // Renamed to the Space: delete it under that name before the
             // cold start takes the name.
-            let removed = match create_id.as_deref() {
-                Some(cid) => rt.delete_if_owned(&spec.name, cid).await.map(|_| ()),
-                None => rt.delete(&spec.name).await,
-            };
-            match removed {
-                Ok(()) | Err(VmmError::NotFound(_)) => {}
-                Err(e) => {
-                    tracing::warn!(space = %spec.name, error = %e, "could not remove a failed claim");
-                    return None;
-                }
+            if let Err(e) = remove_claimed(rt.as_ref(), spec).await {
+                tracing::warn!(space = %spec.name, error = %e, "could not remove a failed claim");
+                return (None, None);
             }
-            self.refill_later(&key, Duration::ZERO);
-            return None;
+            return (None, Some(Duration::ZERO));
         }
         let ready_s = started.elapsed().as_secs_f64();
         tracing::info!(
@@ -1137,8 +1167,8 @@ impl WarmPool {
             .unwrap()
             .get(&key)
             .is_some_and(|s| s.is_warm_source());
-        self.refill_later(&key, if warm { Duration::ZERO } else { REFILL_DELAY });
-        Some(inst)
+        let refill = if warm { Duration::ZERO } else { REFILL_DELAY };
+        (Some(inst), Some(refill))
     }
 
     /// Takes a ready member of shape `key`. A shape kept warm for the
@@ -1192,6 +1222,7 @@ impl WarmPool {
                         .rposition(|m| m.prepared)
                         .or(shape.members.len().checked_sub(1));
                     if let Some(m) = at.map(|i| shape.members.remove(i)) {
+                        self.inner.claiming.lock().unwrap().insert(m.name.clone());
                         if waited {
                             tracing::info!(
                                 shape = key.as_str(),
@@ -1435,19 +1466,22 @@ impl WarmPool {
 
     /// The named pool `name`.
     pub fn named(&self, name: &str) -> Option<named::NamedPool> {
-        named::load(&self.inner.dir)
-            .into_iter()
-            .find(|p| p.name == name)
+        self.named_pools().into_iter().find(|p| p.name == name)
     }
 
     /// Every named pool.
     pub fn named_pools(&self) -> Vec<named::NamedPool> {
-        named::load(&self.inner.dir)
+        named::load(&self.inner.dir).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "could not read the named pools");
+            Vec::new()
+        })
     }
 
     /// Stores named pool `np` (replacing one of its name).
     pub fn save_named(&self, np: named::NamedPool) -> std::io::Result<()> {
-        let mut all = named::load(&self.inner.dir);
+        let _one = self.inner.named_lock.lock().unwrap();
+        // One that does not read is not written over: it holds the others.
+        let mut all = named::load(&self.inner.dir)?;
         all.retain(|p| p.name != np.name);
         all.push(np);
         all.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1456,7 +1490,8 @@ impl WarmPool {
 
     /// Removes named pool `name`; its ready Spaces drain at the next tick.
     pub fn remove_named(&self, name: &str) -> std::io::Result<bool> {
-        let mut all = named::load(&self.inner.dir);
+        let _one = self.inner.named_lock.lock().unwrap();
+        let mut all = named::load(&self.inner.dir)?;
         let before = all.len();
         all.retain(|p| p.name != name);
         if all.len() == before {
@@ -2225,16 +2260,14 @@ impl WarmPool {
         match ready {
             Ok(_) => {}
             Err(e) => {
-                let _ = rt.delete(&name).await;
-                self.forget_member(&name);
+                self.remove(&rt, &name).await;
                 self.inner.starting.lock().unwrap().remove(&name);
                 return Err(e);
             }
         };
         if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
             // Drained while it was being made (or prepared): it is not kept.
-            let _ = rt.delete(&name).await;
-            self.forget_member(&name);
+            self.remove(&rt, &name).await;
             self.inner.starting.lock().unwrap().remove(&name);
             return Err("the pool closed".to_string());
         }
@@ -2354,6 +2387,7 @@ impl WarmPool {
             .ticks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if n.is_multiple_of(MAINTAIN_EVERY) {
+            self.retry_doomed().await;
             self.forget_vanished().await;
             self.sweep_strays().await;
             self.shrink_under_pressure().await;
@@ -2418,6 +2452,7 @@ impl WarmPool {
                     .flat_map(|s| s.members.iter().map(|m| m.name.clone()))
                     .collect();
                 k.extend(self.inner.starting.lock().unwrap().iter().cloned());
+                k.extend(self.inner.claiming.lock().unwrap().iter().cloned());
                 k
             };
             for name in present.into_iter().filter(|n| !known.contains(n)) {
@@ -2598,12 +2633,8 @@ impl WarmPool {
                 break;
             };
             tracing::info!(member = %m.name, "warm pool: giving a member back to other work");
-            match rt.delete(&m.name).await {
-                Ok(()) | Err(VmmError::NotFound(_)) => self.forget_member(&m.name),
-                Err(e) => {
-                    tracing::warn!(member = %m.name, error = %e, "could not remove a warm-pool member");
-                    continue;
-                }
+            if !self.remove(&rt, &m.name).await {
+                continue;
             }
             removed += 1;
             cpu -= i64::from(cpus) * 1000;
@@ -2685,26 +2716,43 @@ impl WarmPool {
         // ([`prepared_tag`]) instead of preparing a member for minutes.
         drop(saved);
         for (rt, m) in all {
-            match rt.delete(&m.name).await {
-                Ok(()) | Err(VmmError::NotFound(_)) => self.forget_member(&m.name),
-                Err(e) => {
-                    tracing::warn!(member = %m.name, error = %e, "could not remove a warm-pool member")
-                }
+            self.remove(&rt, &m.name).await;
+        }
+    }
+
+    /// Deletes member `name` and forgets it once gone (`true`). One that
+    /// could not be deleted keeps its record and lease, and is tried again.
+    async fn remove(&self, rt: &Arc<dyn VmmRuntime>, name: &str) -> bool {
+        match rt.delete(name).await {
+            Ok(()) | Err(VmmError::NotFound(_)) => {
+                self.forget_member(name);
+                true
+            }
+            Err(e) => {
+                tracing::warn!(member = %name, error = %e, "could not remove a warm-pool member; trying again later");
+                self.inner
+                    .doomed
+                    .lock()
+                    .unwrap()
+                    .insert(name.to_owned(), rt.clone());
+                false
             }
         }
     }
 
-    /// Deletes member `name` in the background and forgets it once gone.
+    /// Deletes what could not be deleted before.
+    async fn retry_doomed(&self) {
+        let doomed = std::mem::take(&mut *self.inner.doomed.lock().unwrap());
+        for (name, rt) in doomed {
+            self.remove(&rt, &name).await;
+        }
+    }
+
+    /// [`WarmPool::remove`] in the background.
     fn discard(&self, rt: Arc<dyn VmmRuntime>, name: String) {
         let pool = self.clone();
         let go = async move {
-            match rt.delete(&name).await {
-                Ok(()) | Err(VmmError::NotFound(_)) => pool.forget_member(&name),
-                // The lease stays: the reaper retries.
-                Err(e) => {
-                    tracing::warn!(member = %name, error = %e, "could not remove a warm-pool member")
-                }
-            }
+            pool.remove(&rt, &name).await;
         };
         if let Ok(h) = tokio::runtime::Handle::try_current() {
             h.spawn(go);
@@ -2767,6 +2815,91 @@ impl WarmPool {
     }
 }
 
+/// Work that must not stop half way: when whoever waits for it goes away, the
+/// rest of it runs in a task of its own.
+struct ToTheEnd<T: 'static>(Option<std::pin::Pin<Box<dyn Future<Output = T> + Send>>>);
+
+impl<T> ToTheEnd<T> {
+    fn new(work: impl Future<Output = T> + Send + 'static) -> Self {
+        Self(Some(Box::pin(work)))
+    }
+}
+
+impl<T> Future for ToTheEnd<T> {
+    type Output = T;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<T> {
+        let work = self.0.as_mut().expect("polled after it ended");
+        let polled = work.as_mut().poll(cx);
+        if polled.is_ready() {
+            self.0 = None;
+        }
+        polled
+    }
+}
+
+impl<T> Drop for ToTheEnd<T> {
+    fn drop(&mut self) {
+        if let Some(work) = self.0.take()
+            && let Ok(h) = tokio::runtime::Handle::try_current()
+        {
+            h.spawn(async move {
+                work.await;
+            });
+        }
+    }
+}
+
+/// A claimed Space on its way to the create that asked for it. When that
+/// create went away nobody takes it, and it is deleted.
+struct Claimed {
+    rt: Arc<dyn VmmRuntime>,
+    spec: StartSpec,
+    inst: Option<Instance>,
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        if self.inst.take().is_none() {
+            return;
+        }
+        let Ok(h) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (rt, spec) = (self.rt.clone(), self.spec.clone());
+        h.spawn(async move {
+            tracing::info!(space = %spec.name, "the create of a claimed warm Space went away; removing it");
+            if let Err(e) = remove_claimed(rt.as_ref(), &spec).await {
+                tracing::warn!(space = %spec.name, error = %e, "could not remove a warm Space nobody waits for");
+            }
+        });
+    }
+}
+
+/// The create a Space belongs to, when its spec says.
+fn create_id_of(spec: &StartSpec) -> Option<String> {
+    spec.labels
+        .get(cua_vmm::LABEL_CREATE)
+        .filter(|v| !v.is_empty())
+        .cloned()
+}
+
+/// Deletes the Space `spec` a member was claimed as, only while it is that
+/// create's when the create has an id.
+async fn remove_claimed(rt: &dyn VmmRuntime, spec: &StartSpec) -> Result<(), VmmError> {
+    let removed = match create_id_of(spec) {
+        Some(id) => rt.delete_if_owned(&spec.name, &id).await.map(|_| ()),
+        None => rt.delete(&spec.name).await,
+    };
+    match removed {
+        Err(VmmError::NotFound(_)) => Ok(()),
+        other => other,
+    }
+}
+
 /// Whether the policy may give a backend's shapes members. A Lume member
 /// is a running macOS guest, and a Mac runs at most two: macOS shapes pool
 /// only when `pool.warm` names them.
@@ -2783,8 +2916,8 @@ fn same_memory(a: BackendKind, b: BackendKind) -> bool {
 /// Whether a member estimated at `estimate_mb` fits next to `held_mb` of
 /// members: within `percent` of the memory, and above the free floor.
 pub fn fits(mem: Memory, percent: u64, held_mb: u64, estimate_mb: u64) -> bool {
-    let budget = mem.total_mb * percent / 100;
-    held_mb + estimate_mb <= budget
+    let budget = mem.total_mb.saturating_mul(percent) / 100;
+    held_mb.saturating_add(estimate_mb) <= budget
         && mem.available_mb.saturating_sub(estimate_mb) >= memory_floor_mb(mem.total_mb)
 }
 
@@ -2804,6 +2937,7 @@ mod tests {
         no_claims: bool,
         starts: AtomicU32,
         fail_starts: AtomicBool,
+        fail_deletes: AtomicBool,
         /// How long a start takes, in ms (a booting member).
         start_ms: std::sync::atomic::AtomicU64,
         /// Whether `save_prepared` keeps a filesystem, and the tags kept
@@ -2813,6 +2947,8 @@ mod tests {
         dropped: Mutex<Vec<String>>,
         /// The image of every start, in order.
         images: Mutex<Vec<String>>,
+        /// Accepted claims as `(new_name, identity)`, in order.
+        claims: Mutex<Vec<(String, ClaimIdentity)>>,
     }
 
     fn instance(name: &str) -> Instance {
@@ -2879,6 +3015,10 @@ mod tests {
             if all.contains_key(new_name) {
                 return Err(VmmError::AlreadyExists(new_name.into()));
             }
+            self.claims
+                .lock()
+                .unwrap()
+                .push((new_name.into(), identity.clone()));
             spec.name = new_name.into();
             spec.env.insert(
                 "CUA_ENV_TOKEN".into(),
@@ -2928,6 +3068,9 @@ mod tests {
                 .ok_or_else(|| VmmError::NotFound(name.into()))
         }
         async fn delete(&self, name: &str) -> VResult<()> {
+            if self.fail_deletes.load(SeqCst) {
+                return Err(VmmError::other("busy"));
+            }
             self.instances
                 .lock()
                 .unwrap()
@@ -2962,6 +3105,8 @@ mod tests {
         memory: Mutex<Memory>,
         rotations: Mutex<Vec<(String, String)>>,
         fail_rotate: AtomicBool,
+        /// Rotations hold until this is set.
+        hold_rotate: AtomicBool,
         ready: AtomicBool,
         busy: AtomicBool,
         /// Whether members can be prepared, what was prepared (harnesses
@@ -2986,6 +3131,7 @@ mod tests {
                 cache_changes: Mutex::default(),
                 rotations: Mutex::new(vec![]),
                 fail_rotate: AtomicBool::new(false),
+                hold_rotate: AtomicBool::new(false),
                 ready: AtomicBool::new(true),
                 busy: AtomicBool::new(false),
                 can_prepare: AtomicBool::new(true),
@@ -3025,6 +3171,9 @@ mod tests {
             secret: &str,
             token: &str,
         ) -> Result<(), String> {
+            while self.hold_rotate.load(SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             if self.fail_rotate.load(SeqCst) {
                 return Err("refused".into());
             }
@@ -3161,6 +3310,145 @@ mod tests {
         let mut img = spec("a", "t");
         img.image = ImageSource::oci("ghcr.io/trycua/linux@sha256:fedcba9876543210");
         assert_ne!(k(&a), k(&img), "another digest is another shape");
+    }
+
+    #[test]
+    fn template_and_shape_key_ignore_label_create_without_mutating_spec() {
+        let a = spec("a", "t1")
+            .label(cua_vmm::LABEL_CREATE, "create-1")
+            .label("role", "worker");
+        let b = spec("a", "t1")
+            .label(cua_vmm::LABEL_CREATE, "create-2")
+            .label("role", "worker");
+        let plain = spec("a", "t1").label("role", "worker");
+        let ta = template_of(&a);
+        let tb = template_of(&b);
+        let tp = template_of(&plain);
+        assert_eq!(
+            serde_json::to_value(&ta).unwrap(),
+            serde_json::to_value(&tb).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&ta).unwrap(),
+            serde_json::to_value(&tp).unwrap()
+        );
+        assert!(ta.registry_auth.is_none() && tb.registry_auth.is_none());
+        assert!(!ta.labels.contains_key(cua_vmm::LABEL_CREATE));
+        assert_eq!(ta.labels.get("role").map(String::as_str), Some("worker"));
+        assert_eq!(
+            a.labels.get(cua_vmm::LABEL_CREATE).map(String::as_str),
+            Some("create-1")
+        );
+        assert_eq!(
+            b.labels.get(cua_vmm::LABEL_CREATE).map(String::as_str),
+            Some("create-2")
+        );
+        let ka = shape_key(&a, BackendKind::Container, true);
+        let kb = shape_key(&b, BackendKind::Container, true);
+        let kp = shape_key(&plain, BackendKind::Container, true);
+        assert!(ka.is_some());
+        assert_eq!(ka, kb);
+        assert_eq!(ka, kp);
+        assert!(serves(&tp, &ta, BackendKind::Container));
+        let other = spec("a", "t1")
+            .label(cua_vmm::LABEL_CREATE, "create-1")
+            .label("role", "other");
+        assert_ne!(ka, shape_key(&other, BackendKind::Container, true));
+    }
+
+    #[tokio::test]
+    async fn claim_with_fresh_label_create_hits_warm_pool_and_forwards_create_id() {
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        warm(&f, &spec("warm", "token-warm")).await;
+        assert_eq!(f.rt.members().len(), 1);
+        let starts_before = f.rt.starts.load(SeqCst);
+        let req = spec("two", "token-two").label(cua_vmm::LABEL_CREATE, "create-fresh-1");
+        let inst = f
+            .pool
+            .claim(&req, BackendKind::Container, true)
+            .await
+            .expect("warm pool hit");
+        assert_eq!(inst.name, "two");
+        assert_eq!(f.rt.starts.load(SeqCst), starts_before);
+        assert!(f.rt.members().is_empty());
+        assert_eq!(
+            req.labels.get(cua_vmm::LABEL_CREATE).map(String::as_str),
+            Some("create-fresh-1")
+        );
+        assert_eq!(
+            f.rt.claims.lock().unwrap().clone(),
+            vec![(
+                "two".to_string(),
+                ClaimIdentity {
+                    token: Some("token-two".to_string()),
+                    hostname: Some("two".to_string()),
+                    create_id: Some("create-fresh-1".to_string()),
+                },
+            )]
+        );
+
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        let seed = spec("seed", "token-seed").label(cua_vmm::LABEL_CREATE, "create-seed");
+        warm(&f, &seed).await;
+        let member = f.rt.members()[0].clone();
+        assert!(
+            !f.rt.instances.lock().unwrap()[&member]
+                .labels
+                .contains_key(cua_vmm::LABEL_CREATE),
+            "warm member must not inherit the seeding create id"
+        );
+        let starts_before = f.rt.starts.load(SeqCst);
+        let req = spec("three", "token-three").label(cua_vmm::LABEL_CREATE, "create-fresh-2");
+        let inst = f
+            .pool
+            .claim(&req, BackendKind::Container, true)
+            .await
+            .expect("warm pool hit with distinct create id");
+        assert_eq!(inst.name, "three");
+        assert_eq!(f.rt.starts.load(SeqCst), starts_before);
+        assert_eq!(
+            f.rt.claims.lock().unwrap()[0].1.create_id.as_deref(),
+            Some("create-fresh-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_pool_groups_repeated_creates_with_distinct_label_create() {
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        for i in 0..5 {
+            let s = spec(&format!("s{i}"), &format!("t{i}"))
+                .label(cua_vmm::LABEL_CREATE, format!("create-{i}"));
+            create(&f, &s, 4.0);
+        }
+        assert_eq!(f.pool.inner.shapes.lock().unwrap().len(), 1);
+        let st = f.pool.status();
+        assert!(st.reason.starts_with("burst:"), "{st:?}");
+        let probe = spec("probe", "tp").label(cua_vmm::LABEL_CREATE, "create-other");
+        let key = shape_key(&probe, BackendKind::Container, true).unwrap();
+        f.pool.refill(&key).await;
+        assert!(
+            f.rt.starts.load(SeqCst) >= 1,
+            "repeat traffic warms a member"
+        );
+        assert!(f.pool.status().members >= 1);
+        assert!(
+            f.rt.instances
+                .lock()
+                .unwrap()
+                .values()
+                .all(|s| !s.labels.contains_key(cua_vmm::LABEL_CREATE))
+        );
+        let req = spec("s5", "t5").label(cua_vmm::LABEL_CREATE, "create-5");
+        let inst = f
+            .pool
+            .claim(&req, BackendKind::Container, true)
+            .await
+            .expect("auto-warmed member claimed");
+        assert_eq!(inst.name, "s5");
+        assert_eq!(
+            f.rt.claims.lock().unwrap()[0].1.create_id.as_deref(),
+            Some("create-5")
+        );
     }
 
     /// A member is made with the machine's default for `files`; a Space that
@@ -3408,6 +3696,82 @@ mod tests {
         // Deleted under the Space's name, so a cold create can take it.
         assert!(f.rt.status("two").await.is_err());
         assert!(f.rt.members().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_claim_nobody_waits_for_leaves_no_space() {
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        warm(&f, &spec("one", "t")).await;
+        f.host.hold_rotate.store(true, SeqCst);
+        let two = spec("two", "t2");
+        // The create goes away while the member takes its token.
+        let claim = f.pool.claim(&two, BackendKind::Container, true);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), claim)
+                .await
+                .is_err()
+        );
+        f.host.hold_rotate.store(false, SeqCst);
+        for _ in 0..200 {
+            if f.rt.status("two").await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(f.rt.status("two").await.is_err(), "nobody has this Space");
+    }
+
+    #[tokio::test]
+    async fn a_member_that_could_not_be_deleted_is_deleted_later() {
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        warm(&f, &spec("one", "t")).await;
+        let stuck = f.rt.members()[0].clone();
+        f.rt.fail_deletes.store(true, SeqCst);
+        let need = cua_sandbox_core::Shortfall {
+            millicpus: 1000,
+            memory_mb: 1,
+        };
+        assert_eq!(f.pool.reclaim(need).await, 0);
+        f.rt.fail_deletes.store(false, SeqCst);
+        for _ in 0..=MAINTAIN_EVERY {
+            f.pool.tick().await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!f.rt.members().contains(&stuck));
+        assert!(!f.pool.record_path(&stuck).exists());
+    }
+
+    #[test]
+    fn named_pools_saved_at_once_are_all_kept_and_never_lost_to_a_bad_file() {
+        let f = fixture(PoolSettings::default(), FakeRuntime::default());
+        let np = |name: &str| {
+            let spec = crate::CreateRequest {
+                image: "img:1".into(),
+                ..Default::default()
+            };
+            named::NamedPool::new(name, spec, 1, 1, None).unwrap()
+        };
+        std::thread::scope(|s| {
+            for i in 0..16 {
+                let (pool, np) = (&f.pool, np(&format!("p{i}")));
+                s.spawn(move || pool.save_named(np).unwrap());
+            }
+        });
+        assert_eq!(f.pool.named_pools().len(), 16);
+        let file = named::file(&f.pool.inner.dir);
+        std::fs::write(&file, b"[{\"name\"").unwrap();
+        assert!(f.pool.save_named(np("one-more")).is_err());
+        assert!(f.pool.remove_named("p1").is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"[{\"name\"");
+    }
+
+    #[test]
+    fn an_absurd_size_never_fits() {
+        let mem = Memory {
+            total_mb: 96 * 1024,
+            available_mb: 80 * 1024,
+        };
+        assert!(!fits(mem, 25, 1, u64::MAX));
     }
 
     #[tokio::test]

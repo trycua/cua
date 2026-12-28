@@ -92,7 +92,7 @@ pub fn unique_key(kind: ItemKind, domain: Option<&str>, key: &str, path: Option<
 
 /// Domains whose session unlocks other apps (red-team F7): such an item
 /// can never be unlocked for unattended use and gets a short delivery
-/// lifetime.
+/// lifetime. Takes a cookie domain, a host or an origin.
 pub fn is_identity_provider(domain: &str) -> bool {
     const IDPS: [&str; 12] = [
         "google.com",
@@ -108,7 +108,7 @@ pub fn is_identity_provider(domain: &str) -> bool {
         "onelogin.com",
         "duosecurity.com",
     ];
-    let d = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let d = crate::record::host_of(domain);
     IDPS.iter()
         .any(|i| d == *i || d.ends_with(&format!(".{i}")))
 }
@@ -211,6 +211,12 @@ pub struct ItemMeta {
     /// Policy. `policy.unattended` is the unlock: the lock icon's open
     /// state. A locked item needs the user's approval for every use.
     pub policy: ItemPolicy,
+    /// For an unlocked item with named `policy.allowed_targets`: the
+    /// instance id each name had when the user allowed it. The item goes
+    /// there unattended only while the name is still that Space; otherwise
+    /// it asks. Kept by the broker, never taken from a caller.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub target_ids: BTreeMap<String, String>,
     /// Created, Unix ms.
     pub created_ms: u64,
     /// Last saved (upserted), Unix ms.
@@ -258,6 +264,7 @@ impl ItemMeta {
         m.path = None;
         m.source = String::new();
         m.blob = None;
+        m.target_ids.clear();
         m
     }
 
@@ -286,6 +293,7 @@ impl ItemMeta {
             blob: None,
             identity_provider: false,
             policy: ItemPolicy::default(),
+            target_ids: BTreeMap::new(),
             created_ms: 0,
             updated_ms: 0,
             rev: 0,
@@ -446,7 +454,7 @@ pub struct Grant {
     pub items: Vec<String>,
     /// Targets.
     pub targets: Vec<String>,
-    /// The immutable id each target name resolved to when the grant was made
+    /// The instance id each target name resolved to when the grant was made
     /// (red-team F1). Delivery re-resolves the name and refuses if the id has
     /// changed, so a Space renamed or re-created under the same name cannot
     /// silently receive the session.
@@ -499,9 +507,9 @@ pub struct UnattendedRule {
     pub items: Vec<String>,
     /// Targets (Space names); `*` is any target.
     pub targets: Vec<String>,
-    /// The immutable id each concretely-named target resolved to when the rule
-    /// was authored (red-team F1). Delivery refuses if a named target's id has
-    /// changed. `*` cannot be pinned, so a `*` rule remains an explicit
+    /// The instance id each concretely-named target resolved to when the rule
+    /// was authored (red-team F1). A named target without the id it has now
+    /// is not covered. `*` cannot be pinned, so a `*` rule remains an explicit
     /// "any Space" opt-in with its own UI warning.
     #[serde(default)]
     pub target_ids: BTreeMap<String, String>,
@@ -527,9 +535,33 @@ pub const DEFAULT_GRANT_SECS: u64 = 15 * 60;
 /// Maximum third-party grant lifetime ("until revoked" is capped here).
 pub const MAX_GRANT_SECS: u64 = 30 * 24 * 3600;
 
+/// Whether `id` can tell one Space from the next one under the same `name`.
+/// A Space's name or address (`local:dev`, `direct:<host:port>`) can't: the
+/// next Space there has it too, so nothing is ever bound to one.
+pub fn is_instance_id(name: &str, id: &str) -> bool {
+    const REUSABLE: [&str; 5] = ["local:", "direct:", "relay:", "cloud:", "space:"];
+    !id.trim().is_empty() && id != name && !REUSABLE.iter().any(|p| id.starts_with(p))
+}
+
 impl UnattendedRule {
-    /// Whether this rule lets `caller_fp` teleport `item` to `target` now.
-    pub fn matches(&self, caller_fp: &str, item: &str, target: &str, now_ms: u64) -> bool {
+    /// Whether this rule lets `caller_fp` teleport `item` to the Space
+    /// `target` names now, whose instance id is `target_id`.
+    pub fn matches(
+        &self,
+        caller_fp: &str,
+        item: &str,
+        target: &str,
+        target_id: &str,
+        now_ms: u64,
+    ) -> bool {
+        self.names(caller_fp, item, target, now_ms)
+            && (self.targets.iter().any(|t| t == "*")
+                || self.target_ids.get(target).is_some_and(|p| p == target_id))
+    }
+
+    /// Whether this rule names all of these, whichever Space `target` is
+    /// now ([`Self::matches`] decides).
+    pub fn names(&self, caller_fp: &str, item: &str, target: &str, now_ms: u64) -> bool {
         self.enabled
             && now_ms < self.not_after_ms
             && self.items.iter().any(|i| i == item)
@@ -545,10 +577,19 @@ pub struct Delivery {
     pub import_id: String,
     /// Target Space.
     pub target: String,
+    /// The instance id `target` had: the Space the copy is in. `None` in a
+    /// record from before it was kept, which says nothing about the Space
+    /// that has the name now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
     /// Provider id.
     pub provider_id: String,
     /// Items in this import.
     pub items: Vec<String>,
+    /// The payload revision ([`ItemMeta::rev`]) of each item in it. An item
+    /// without one (a record from before it was kept) counts as changed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub revs: BTreeMap<String, u64>,
     /// Who caused it.
     pub caller_fp: String,
     /// Delivered, Unix ms.
@@ -688,7 +729,7 @@ mod tests {
             id: "r".into(),
             items: vec!["i".into()],
             targets: vec!["s".into()],
-            target_ids: Default::default(),
+            target_ids: [("s".to_string(), "id1".to_string())].into(),
             callers: vec![RuleCaller {
                 fp: "fp".into(),
                 display: "x".into(),
@@ -698,11 +739,23 @@ mod tests {
             enabled: true,
             note: String::new(),
         };
-        assert!(r.matches("fp", "i", "s", 99));
-        assert!(!r.matches("fp", "i", "s", 100));
-        assert!(!r.matches("other", "i", "s", 1));
-        assert!(!r.matches("fp", "j", "s", 1));
-        assert!(!r.matches("fp", "i", "t", 1));
+        assert!(r.matches("fp", "i", "s", "id1", 99));
+        assert!(!r.matches("fp", "i", "s", "id1", 100));
+        assert!(!r.matches("other", "i", "s", "id1", 1));
+        assert!(!r.matches("fp", "j", "s", "id1", 1));
+        assert!(!r.matches("fp", "i", "t", "id1", 1));
+        // Another Space under the name, and a rule that was never pinned.
+        assert!(!r.matches("fp", "i", "s", "id2", 1));
+        let unpinned = UnattendedRule {
+            target_ids: Default::default(),
+            ..r.clone()
+        };
+        assert!(!unpinned.matches("fp", "i", "s", "id1", 1));
+        let any = UnattendedRule {
+            targets: vec!["*".into()],
+            ..unpinned
+        };
+        assert!(any.matches("fp", "i", "s", "id2", 1));
         let g = Grant {
             id: "g".into(),
             request_id: String::new(),
@@ -732,6 +785,23 @@ mod tests {
     }
 
     #[test]
+    fn a_name_or_an_address_is_not_an_instance_id() {
+        for id in [
+            "",
+            " ",
+            "dev",
+            "local:dev",
+            "direct:10.0.0.1:8765",
+            "relay:m",
+            "cloud:x",
+        ] {
+            assert!(!is_instance_id("dev", id), "{id:?}");
+        }
+        assert!(!is_instance_id("dev", "space://local/dev"));
+        assert!(is_instance_id("dev", "0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
     fn payload_debug_redacts_data() {
         let e = PayloadEntry {
             rel_path: "Cookies".into(),
@@ -758,6 +828,7 @@ mod tests {
             blob: None,
             identity_provider: false,
             policy: ItemPolicy::default(),
+            target_ids: BTreeMap::new(),
             created_ms: 0,
             updated_ms: 0,
             rev: 1,
@@ -849,6 +920,10 @@ mod tests {
         assert!(is_identity_provider("accounts.google.com"));
         assert!(is_identity_provider(".login.microsoftonline.com"));
         assert!(is_identity_provider("okta.com"));
+        assert!(is_identity_provider("https://okta.com"));
+        assert!(is_identity_provider("https://accounts.google.com:8443"));
+        assert!(is_identity_provider("accounts.google.com."));
+        assert!(!is_identity_provider("https://notokta.com"));
         assert!(!is_identity_provider("notgoogle.com"));
         assert!(!is_identity_provider("github.com"));
     }

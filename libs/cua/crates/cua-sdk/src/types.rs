@@ -342,9 +342,11 @@ impl From<pb::EntryInfo> for FileEntry {
             kind: kind.into(),
             size: e.size,
             mode: e.mode,
-            modified_ms: e
-                .modified_at
-                .map(|t| t.seconds * 1000 + i64::from(t.nanos) / 1_000_000),
+            modified_ms: e.modified_at.map(|t| {
+                t.seconds
+                    .saturating_mul(1000)
+                    .saturating_add(i64::from(t.nanos) / 1_000_000)
+            }),
             symlink_target: (!e.symlink_target.is_empty()).then_some(e.symlink_target),
             owner: (!e.owner.is_empty()).then_some(e.owner),
             group: (!e.group.is_empty()).then_some(e.group),

@@ -395,7 +395,7 @@ def start_driver(
 def cua_health(binary: Path, socket: str, home: Path) -> dict:
     try:
         done = subprocess.run(
-            [str(binary), "--socket", socket, "call", "health_report", "{}"],
+            [str(binary), "call", "--socket", socket, "health_report", "{}"],
             env=desktop_env(home),
             capture_output=True,
             text=True,

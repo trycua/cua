@@ -10,24 +10,84 @@
 //! streams, files) lives in the SDK. Binds `127.0.0.1:<ephemeral>`, writes
 //! `{port, token}` to `<cua home>/spaces-control.json` (mode 0600) and
 //! requires `Bearer <token>` on every request.
+//!
+//! A failure to bind, write that file or accept (out of file descriptors,
+//! say) is retried with a growing, bounded wait. [`ControlServer::shutdown`]
+//! ends it at any point, with its connections and the file.
 
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::convert::Infallible;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use cua_spaces::reattach::{Backoff, Policy};
 use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::core::AppCore;
 
-/// Spawn the control server on Tauri's async runtime (best-effort; a bind
-/// failure only disables MCP-driven presentation, never the app).
-pub fn spawn(app: AppHandle, core: Arc<AppCore>) {
-    tauri::async_runtime::spawn(async move {
-        if let Err(error) = serve(app, core).await {
-            eprintln!("[cua-spaces] control server disabled: {error}");
+/// The wait after a first failure; it doubles up to [`RETRY_MAX`].
+const RETRY_FIRST: Duration = Duration::from_millis(50);
+const RETRY_MAX: Duration = Duration::from_secs(5);
+/// A client that has not sent its request by then is dropped, so idle
+/// connections cannot use up the app's file descriptors.
+const REQUEST_BUDGET: Duration = Duration::from_secs(10);
+/// How long the app's exit waits for the server to end.
+const SHUTDOWN_BUDGET: Duration = Duration::from_millis(500);
+
+fn backoff() -> Backoff {
+    Backoff::new(&Policy {
+        initial_backoff: RETRY_FIRST,
+        max_backoff: RETRY_MAX,
+        ..Policy::default()
+    })
+}
+
+/// The running control server (Tauri-managed). Dropping it ends it too.
+pub struct ControlServer {
+    stop: watch::Sender<bool>,
+    task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+}
+
+impl ControlServer {
+    /// Ends the server and waits for it, briefly. Not for async code.
+    pub fn shutdown(&self) {
+        self.stop.send_replace(true);
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            let _ = tauri::async_runtime::block_on(async {
+                tokio::time::timeout(SHUTDOWN_BUDGET, task).await
+            });
         }
+    }
+}
+
+/// Spawn the control server on Tauri's async runtime (best-effort: while it
+/// cannot start, only MCP-driven presentation is missing, never the app).
+pub fn spawn(app: AppHandle, core: Arc<AppCore>) -> ControlServer {
+    let (stop, stopped) = watch::channel(false);
+    let file = control_file(core.home());
+    let task = tauri::async_runtime::spawn(async move {
+        serve(&file, stopped, move |stream, token| {
+            let (app, core) = (app.clone(), core.clone());
+            async move {
+                let _ = handle(stream, app, core, token).await;
+            }
+        })
+        .await;
     });
+    ControlServer {
+        stop,
+        task: Mutex::new(Some(task)),
+    }
 }
 
 /// `<cua home>/spaces-control.json`, where `ControlServerDisplay` looks.
@@ -42,24 +102,92 @@ pub fn write_control_file(path: &std::path::Path, port: u16, token: &str) -> Res
     cua_daemon::write_private(path, (json + "\n").as_bytes()).map_err(|e| e.to_string())
 }
 
-async fn serve(app: AppHandle, core: Arc<AppCore>) -> Result<(), String> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|e| e.to_string())?;
-    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+/// Removes the control file, unless another app instance has replaced it.
+fn remove_control_file(path: &Path, token: &str) {
+    let ours = std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .is_some_and(|v| v["token"] == token);
+    if ours {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Serves until `stop` turns true or its sender is gone.
+async fn serve<H, F>(file: &Path, mut stop: watch::Receiver<bool>, handler: H)
+where
+    H: Fn(TcpStream, String) -> F,
+    F: Future<Output = ()> + Send + 'static,
+{
     let token = cua_daemon::random_token();
-    write_control_file(&control_file(core.home()), port, &token)?;
+    let run = async {
+        let listener = listen(file, &token).await;
+        let connection = |stream| handler(stream, token.clone());
+        accept_loop(|| async { Ok(listener.accept().await?.0) }, connection).await
+    };
+    // Dropping `run` cancels its waits, its listener and its connections.
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|stop| *stop) => {}
+        never = run => match never {},
+    }
+    remove_control_file(file, &token);
+}
+
+/// Binds and writes the control file, retrying until both work.
+async fn listen(file: &Path, token: &str) -> TcpListener {
+    let mut backoff = backoff();
+    let mut failing = false;
     loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(_) => continue,
+        let bound = async {
+            let listener = TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .map_err(|e| e.to_string())?;
+            let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+            write_control_file(file, port, token)?;
+            Ok::<_, String>(listener)
         };
-        let app = app.clone();
-        let core = core.clone();
-        let token = token.clone();
-        tauri::async_runtime::spawn(async move {
-            let _ = handle(stream, app, core, token).await;
-        });
+        match bound.await {
+            Ok(listener) => return listener,
+            Err(error) => {
+                if !std::mem::replace(&mut failing, true) {
+                    eprintln!("[cua-spaces] control server cannot start, retrying: {error}");
+                }
+                tokio::time::sleep(backoff.fail()).await;
+            }
+        }
+    }
+}
+
+/// Hands every accepted connection to `handler`, which runs on its own task
+/// for as long as this future lives.
+async fn accept_loop<S, A, AF, H, HF>(accept: A, handler: H) -> Infallible
+where
+    A: Fn() -> AF,
+    AF: Future<Output = std::io::Result<S>>,
+    H: Fn(S) -> HF,
+    HF: Future<Output = ()> + Send + 'static,
+{
+    let mut connections = JoinSet::new();
+    let mut backoff = backoff();
+    let mut failing = false;
+    loop {
+        tokio::select! {
+            Some(_) = connections.join_next() => {}
+            accepted = accept() => match accepted {
+                Ok(stream) => {
+                    backoff.reset();
+                    failing = false;
+                    connections.spawn(handler(stream));
+                }
+                Err(error) => {
+                    if !std::mem::replace(&mut failing, true) {
+                        eprintln!("[cua-spaces] control server cannot accept, retrying: {error}");
+                    }
+                    tokio::time::sleep(backoff.fail()).await;
+                }
+            },
+        }
     }
 }
 
@@ -163,7 +291,9 @@ async fn handle(
     core: Arc<AppCore>,
     token: String,
 ) -> Result<(), String> {
-    let request = read_request(&mut stream, &token).await?;
+    let request = tokio::time::timeout(REQUEST_BUDGET, read_request(&mut stream, &token))
+        .await
+        .map_err(|_| "no request in time")??;
     if !request.authorized {
         return respond(&mut stream, 401, "{\"error\":\"unauthorized\"}").await;
     }
@@ -352,5 +482,124 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    use std::cell::RefCell;
+    use tokio::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn failing_accepts_wait_longer_up_to_a_cap_and_start_over() {
+        let calls = RefCell::new(vec![]);
+        let accept = || async {
+            calls.borrow_mut().push(Instant::now());
+            let n = calls.borrow().len();
+            match n {
+                // One connection between two failure streaks.
+                11 => Ok(()),
+                13.. => std::future::pending().await,
+                _ => Err(std::io::Error::other("too many open files")),
+            }
+        };
+        let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let handler = |()| {
+            let served = served.clone();
+            async move {
+                served.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let r = tokio::time::timeout(Duration::from_secs(60), accept_loop(accept, handler)).await;
+        assert!(r.is_err(), "it never gives up");
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let calls = calls.borrow();
+        let waits: Vec<u128> = calls
+            .windows(2)
+            .map(|w| (w[1] - w[0]).as_millis())
+            // A finished connection polls accept again, without a wait.
+            .filter(|ms| *ms > 0)
+            .collect();
+        assert_eq!(
+            waits[..11],
+            [50, 100, 200, 400, 800, 1600, 3200, 5000, 5000, 5000, 50]
+        );
+    }
+
+    async fn until(what: &str, ready: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out: {what}");
+    }
+
+    fn serve_pending(file: PathBuf) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            serve(&file, stopped, |stream, _| async move {
+                let _held = stream;
+                std::future::pending::<()>().await
+            })
+            .await
+        });
+        (stop, task)
+    }
+
+    #[tokio::test]
+    async fn stopping_ends_open_connections_and_removes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = control_file(dir.path());
+        let (stop, task) = serve_pending(file.clone());
+        until("control file", || file.exists()).await;
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let port = v["port"].as_u64().unwrap() as u16;
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("stops promptly")
+            .unwrap();
+        assert!(!file.exists());
+        let read = tokio::time::timeout(Duration::from_secs(5), client.read(&mut [0u8; 1]))
+            .await
+            .expect("the connection is closed");
+        assert!(matches!(read, Ok(0) | Err(_)));
+        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_start_recovers_or_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        // The home is a file: the control file cannot be written.
+        std::fs::write(&home, "").unwrap();
+        let file = control_file(&home);
+
+        let (stop, task) = serve_pending(file.clone());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!task.is_finished(), "it retries");
+        drop(stop);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("stops while it waits")
+            .unwrap();
+
+        let (_stop, _task) = serve_pending(file.clone());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        std::fs::remove_file(&home).unwrap();
+        std::fs::create_dir(&home).unwrap();
+        until("control file", || file.exists()).await;
+    }
+
+    #[test]
+    fn another_instances_control_file_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = control_file(dir.path());
+        write_control_file(&path, 1, "theirs").unwrap();
+        remove_control_file(&path, "ours");
+        assert!(path.exists());
+        remove_control_file(&path, "theirs");
+        assert!(!path.exists());
     }
 }

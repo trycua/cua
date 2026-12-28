@@ -205,11 +205,23 @@ impl ExportProvider for ElectronProvider {
                 if disk.is_dir() {
                     let bytes = dir_len(&disk);
                     total += bytes;
-                    items.push(item(pretty(name), &rel(name), bytes, false, true));
+                    items.push(item(
+                        pretty(name),
+                        &rel(name),
+                        bytes,
+                        holds_sign_in(name),
+                        true,
+                    ));
                 } else if disk.is_file() {
                     let bytes = file_len(&disk);
                     total += bytes;
-                    items.push(item(pretty(name), &rel(name), bytes, false, true));
+                    items.push(item(
+                        pretty(name),
+                        &rel(name),
+                        bytes,
+                        holds_sign_in(name),
+                        true,
+                    ));
                 }
             }
         }
@@ -457,6 +469,12 @@ impl ElectronProvider {
     }
 }
 
+/// Whether an [`ElectronApp::extra`] file is a sign-in: Unity Hub's account
+/// database and its sidecars. Sensitive items need the user's authorization.
+fn holds_sign_in(extra: &str) -> bool {
+    extra.starts_with("accounts.db")
+}
+
 fn pretty(name: &str) -> &str {
     match name {
         "Cookies" => "Cookies and session",
@@ -578,6 +596,12 @@ mod tests {
             .expect("UVCS credentials listed in the manifest");
         assert!(creds.sensitive, "UVCS credentials must be marked sensitive");
         assert_eq!(creds.label, "Unity Version Control sign-in token");
+        let account = m
+            .items
+            .iter()
+            .find(|i| i.rel_path == "electron/accounts.db")
+            .expect("the account database is listed");
+        assert!(account.sensitive, "the signed-in account is a secret");
 
         let mut bundle = Vec::new();
         provider

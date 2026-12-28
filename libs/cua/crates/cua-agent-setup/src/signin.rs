@@ -74,7 +74,9 @@ fn jwt_exp_ms(token: &str) -> Option<u64> {
         .decode(payload.trim_end_matches('='))
         .ok()?;
     let v: Value = serde_json::from_slice(&bytes).ok()?;
-    v.get("exp").and_then(Value::as_u64).map(|s| s * 1000)
+    v.get("exp")
+        .and_then(Value::as_u64)
+        .map(|s| s.saturating_mul(1000))
 }
 
 // ---------------------------------------------------------------- Codex
@@ -839,7 +841,16 @@ pub fn start_device_sign_in(
         ));
     }
     let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir)
+    // Codex writes the sign-in (`auth.json`) here: nobody else may look in.
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        private.mode(0o700);
+    }
+    private
+        .create(dir)
         .map_err(|e| CopyRefusal::Failed(format!("Couldn't make {}: {e}", dir.display())))?;
     let mut child = crate::connection::base_command(env, &bin)
         .args(["login", "--device-auth"])
@@ -1105,5 +1116,44 @@ mod tests {
                 ("ANTHROPIC_API_KEY".to_string(), "sk-ant-2".to_string()),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn a_token_with_an_absurd_expiry_does_not_overflow() {
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(format!("{{\"exp\": {}}}", u64::MAX));
+        assert_eq!(jwt_exp_ms(&format!("h.{payload}.s")), Some(u64::MAX));
+    }
+
+    /// Codex saves `auth.json` in this folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_device_sign_in_folder_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tmp = bin.join("codex.new");
+        std::fs::write(
+            &tmp,
+            "#!/bin/sh\necho 'https://auth.openai.com/codex/device'\necho 'ABCD-12345'\nexec sleep 5\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::rename(&tmp, bin.join("codex")).unwrap();
+        let mut env = HostEnv::isolated(d.path());
+        env.run_agent_clis = true;
+        env.path = vec![bin, "/usr/bin".into(), "/bin".into()];
+        let dir = d.path().join("signin");
+        let login = start_device_sign_in(&env, &dir, "codex").unwrap();
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        drop(login);
+        assert_eq!(mode & 0o777, 0o700);
     }
 }

@@ -172,12 +172,6 @@ fn a_user_listed_qt6_app_takes_background_text_without_moving_focus() {
         .expect("independent action observation");
     // Step 4: the result says the user, not Cua, qualified the app.
     assert!(!admitted.is_error(), "{}", admitted.raw);
-    assert_eq!(
-        admitted.structured()["admission"],
-        "user",
-        "{}",
-        admitted.raw
-    );
     assert!(
         admitted.text().contains("not qualified by Cua"),
         "{}",

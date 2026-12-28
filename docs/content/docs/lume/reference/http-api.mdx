@@ -21,6 +21,20 @@ http://localhost:7777
 
 Start the server with `lume serve` or specify a custom port with `lume serve --port <port>`.
 
+## Authentication
+
+Every request needs the API token in an `Authorization: Bearer <token>` header. `lume serve` creates the token in `~/.lume/server.token` (`$LUME_HOME/server.token` when `LUME_HOME` is set), which only your user can read. The examples below read it into `LUME_API_TOKEN`:
+
+```bash
+export LUME_API_TOKEN="$(cat ~/.lume/server.token)"
+```
+
+The server refuses a request before it reaches an endpoint with:
+
+- `401`: The token is missing or wrong.
+- `403`: The `Host` header is not `localhost`, `127.0.0.1` or `[::1]`, or the request has an `Origin` header, as requests from web pages do.
+- `415`: A `POST`, `PUT` or `PATCH` body is not sent as `application/json`.
+
 ## VM Management
 
 ### List all virtual machines
@@ -40,20 +54,25 @@ GET /lume/vms
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl "http://localhost:7777/lume/vms"
+curl "http://localhost:7777/lume/vms" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.get("http://localhost:7777/lume/vms")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.get("http://localhost:7777/lume/vms", headers=headers)
 print(response.json())
 ```
   </Tab>
   <Tab value="TypeScript">
 ```typescript
-const response = await fetch(`http://localhost:7777/lume/vms`);
+const response = await fetch(`http://localhost:7777/lume/vms`, {
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+});
 const data = await response.json();
 ```
   </Tab>
@@ -82,20 +101,25 @@ GET /lume/vms/:name
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl "http://localhost:7777/lume/vms/my-vm"
+curl "http://localhost:7777/lume/vms/my-vm" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.get("http://localhost:7777/lume/vms/my-vm")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.get("http://localhost:7777/lume/vms/my-vm", headers=headers)
 print(response.json())
 ```
   </Tab>
   <Tab value="TypeScript">
 ```typescript
-const response = await fetch(`http://localhost:7777/lume/vms/my-vm`);
+const response = await fetch(`http://localhost:7777/lume/vms/my-vm`, {
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+});
 const data = await response.json();
 ```
   </Tab>
@@ -131,6 +155,7 @@ POST /lume/vms
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/vms" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
   "name": "my-vm",
@@ -144,8 +169,10 @@ curl -X POST "http://localhost:7777/lume/vms" \
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
     "name": "my-vm",
     "os": "macOS",
@@ -155,7 +182,7 @@ data = {
     "display": "1024x768",
 }
 
-response = requests.post("http://localhost:7777/lume/vms", json=data)
+response = requests.post("http://localhost:7777/lume/vms", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -163,7 +190,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/vms`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
     name: "my-vm",
     os: "macOS",
@@ -201,14 +228,17 @@ DELETE /lume/vms/:name
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl -X DELETE "http://localhost:7777/lume/vms/my-vm"
+curl -X DELETE "http://localhost:7777/lume/vms/my-vm" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.delete("http://localhost:7777/lume/vms/my-vm")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.delete("http://localhost:7777/lume/vms/my-vm", headers=headers)
 print(response.json())
 ```
   </Tab>
@@ -216,6 +246,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/vms/my-vm`, {
   method: "DELETE",
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
 });
 const data = await response.json();
 ```
@@ -249,6 +280,7 @@ POST /lume/vms/clone
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/vms/clone" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
   "name": "my-vm",
@@ -258,14 +290,16 @@ curl -X POST "http://localhost:7777/lume/vms/clone" \
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
     "name": "my-vm",
     "newName": "example",
 }
 
-response = requests.post("http://localhost:7777/lume/vms/clone", json=data)
+response = requests.post("http://localhost:7777/lume/vms/clone", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -273,7 +307,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/vms/clone`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
     name: "my-vm",
     newName: "example",
@@ -320,18 +354,21 @@ PATCH /lume/vms/:name
   <Tab value="Curl">
 ```bash
 curl -X PATCH "http://localhost:7777/lume/vms/my-vm" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{}'
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
 }
 
-response = requests.patch("http://localhost:7777/lume/vms/my-vm", json=data)
+response = requests.patch("http://localhost:7777/lume/vms/my-vm", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -339,7 +376,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/vms/my-vm`, {
   method: "PATCH",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
   }),
 });
@@ -375,6 +412,7 @@ POST /lume/vms/:name/run
 | `storage` | `string` |  | VM storage location. |
 | `clipboard` | `boolean` | `false` | Enable bidirectional clipboard sync via SSH (experimental). |
 | `vnc` | `string` | `enabled` | VNC server policy: 'enabled' or 'disabled'. 'disabled' requires noDisplay=true, starts no VNC listener, and reports a null vncUrl. |
+| `vncListen` | `string` | `loopback` | Who can reach the VNC server: 'loopback' (this host only) or 'all' (every network interface, including the guest, the LAN and VPNs). |
 | `forwards` | `array` |  | Guest ports to publish on host loopback ports over a virtio socket device, through Cua's guest vsock agent. GET reports the host ports under 'forwards' once the agent answers; these connections are not subject to macOS Local Network privacy or VPN routes. |
 | `audioDevice` | `string` | `host` | Sound device for the guest: 'host' (host audio input and output), 'null-output' (an output-only device that discards the sound: guest apps can play audio, nothing reaches the host speakers, and there is no microphone), or 'none' (no sound device). |
 | `noAudioDevice` | `boolean` | `false` | Alias for audioDevice='none': leave the virtio sound device out of the VM, so the guest has no audio device. Cannot be combined with audioDevice. |
@@ -387,18 +425,21 @@ POST /lume/vms/:name/run
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/vms/my-vm/run" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{}'
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
 }
 
-response = requests.post("http://localhost:7777/lume/vms/my-vm/run", json=data)
+response = requests.post("http://localhost:7777/lume/vms/my-vm/run", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -406,7 +447,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/vms/my-vm/run`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
   }),
 });
@@ -445,18 +486,21 @@ POST /lume/vms/:name/stop
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/vms/my-vm/stop" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{}'
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
 }
 
-response = requests.post("http://localhost:7777/lume/vms/my-vm/stop", json=data)
+response = requests.post("http://localhost:7777/lume/vms/my-vm/stop", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -464,7 +508,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/vms/my-vm/stop`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
   }),
 });
@@ -495,20 +539,26 @@ POST /lume/vms/:name/suspend
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl -X POST "http://localhost:7777/lume/vms/my-vm/suspend"
+curl -X POST "http://localhost:7777/lume/vms/my-vm/suspend" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.post("http://localhost:7777/lume/vms/my-vm/suspend")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.post("http://localhost:7777/lume/vms/my-vm/suspend", headers=headers)
 print(response.json())
 ```
   </Tab>
   <Tab value="TypeScript">
 ```typescript
-const response = await fetch(`http://localhost:7777/lume/vms/my-vm/suspend`);
+const response = await fetch(`http://localhost:7777/lume/vms/my-vm/suspend`, {
+  method: "POST",
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+});
 const data = await response.json();
 ```
   </Tab>
@@ -544,6 +594,7 @@ POST /lume/vms/:name/rename
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/vms/my-vm/rename" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
   "newName": "example"
@@ -552,13 +603,15 @@ curl -X POST "http://localhost:7777/lume/vms/my-vm/rename" \
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
     "newName": "example",
 }
 
-response = requests.post("http://localhost:7777/lume/vms/my-vm/rename", json=data)
+response = requests.post("http://localhost:7777/lume/vms/my-vm/rename", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -566,7 +619,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/vms/my-vm/rename`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
     newName: "example",
   }),
@@ -600,20 +653,25 @@ GET /lume/images
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl "http://localhost:7777/lume/images"
+curl "http://localhost:7777/lume/images" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.get("http://localhost:7777/lume/images")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.get("http://localhost:7777/lume/images", headers=headers)
 print(response.json())
 ```
   </Tab>
   <Tab value="TypeScript">
 ```typescript
-const response = await fetch(`http://localhost:7777/lume/images`);
+const response = await fetch(`http://localhost:7777/lume/images`, {
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+});
 const data = await response.json();
 ```
   </Tab>
@@ -635,20 +693,25 @@ GET /lume/ipsw
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl "http://localhost:7777/lume/ipsw"
+curl "http://localhost:7777/lume/ipsw" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.get("http://localhost:7777/lume/ipsw")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.get("http://localhost:7777/lume/ipsw", headers=headers)
 print(response.json())
 ```
   </Tab>
   <Tab value="TypeScript">
 ```typescript
-const response = await fetch(`http://localhost:7777/lume/ipsw`);
+const response = await fetch(`http://localhost:7777/lume/ipsw`, {
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+});
 const data = await response.json();
 ```
   </Tab>
@@ -681,6 +744,7 @@ POST /lume/pull
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/pull" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
   "image": "macos-tahoe-vanilla:latest"
@@ -689,13 +753,15 @@ curl -X POST "http://localhost:7777/lume/pull" \
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
     "image": "macos-tahoe-vanilla:latest",
 }
 
-response = requests.post("http://localhost:7777/lume/pull", json=data)
+response = requests.post("http://localhost:7777/lume/pull", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -703,7 +769,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/pull`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
     image: "macos-tahoe-vanilla:latest",
   }),
@@ -740,6 +806,7 @@ POST /lume/pull/start
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/pull/start" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
   "image": "macos-tahoe-vanilla:latest"
@@ -748,13 +815,15 @@ curl -X POST "http://localhost:7777/lume/pull/start" \
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
     "image": "macos-tahoe-vanilla:latest",
 }
 
-response = requests.post("http://localhost:7777/lume/pull/start", json=data)
+response = requests.post("http://localhost:7777/lume/pull/start", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -762,7 +831,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/pull/start`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
     image: "macos-tahoe-vanilla:latest",
   }),
@@ -795,6 +864,7 @@ POST /lume/pull/cancel
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/pull/cancel" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
   "name": "my-vm"
@@ -803,13 +873,15 @@ curl -X POST "http://localhost:7777/lume/pull/cancel" \
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
     "name": "my-vm",
 }
 
-response = requests.post("http://localhost:7777/lume/pull/cancel", json=data)
+response = requests.post("http://localhost:7777/lume/pull/cancel", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -817,7 +889,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/pull/cancel`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
     name: "my-vm",
   }),
@@ -858,6 +930,7 @@ POST /lume/vms/push
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/vms/push" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
   "name": "my-vm",
@@ -870,15 +943,17 @@ curl -X POST "http://localhost:7777/lume/vms/push" \
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
     "name": "my-vm",
     "imageName": "example",
     "tags": ["latest"],
 }
 
-response = requests.post("http://localhost:7777/lume/vms/push", json=data)
+response = requests.post("http://localhost:7777/lume/vms/push", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -886,7 +961,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/vms/push`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
     name: "my-vm",
     imageName: "example",
@@ -914,20 +989,26 @@ POST /lume/prune
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl -X POST "http://localhost:7777/lume/prune"
+curl -X POST "http://localhost:7777/lume/prune" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.post("http://localhost:7777/lume/prune")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.post("http://localhost:7777/lume/prune", headers=headers)
 print(response.json())
 ```
   </Tab>
   <Tab value="TypeScript">
 ```typescript
-const response = await fetch(`http://localhost:7777/lume/prune`);
+const response = await fetch(`http://localhost:7777/lume/prune`, {
+  method: "POST",
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+});
 const data = await response.json();
 ```
   </Tab>
@@ -951,20 +1032,25 @@ GET /lume/config
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl "http://localhost:7777/lume/config"
+curl "http://localhost:7777/lume/config" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.get("http://localhost:7777/lume/config")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.get("http://localhost:7777/lume/config", headers=headers)
 print(response.json())
 ```
   </Tab>
   <Tab value="TypeScript">
 ```typescript
-const response = await fetch(`http://localhost:7777/lume/config`);
+const response = await fetch(`http://localhost:7777/lume/config`, {
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+});
 const data = await response.json();
 ```
   </Tab>
@@ -995,18 +1081,21 @@ POST /lume/config
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/config" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{}'
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
 }
 
-response = requests.post("http://localhost:7777/lume/config", json=data)
+response = requests.post("http://localhost:7777/lume/config", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -1014,7 +1103,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/config`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
   }),
 });
@@ -1039,20 +1128,25 @@ GET /lume/config/locations
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl "http://localhost:7777/lume/config/locations"
+curl "http://localhost:7777/lume/config/locations" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.get("http://localhost:7777/lume/config/locations")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.get("http://localhost:7777/lume/config/locations", headers=headers)
 print(response.json())
 ```
   </Tab>
   <Tab value="TypeScript">
 ```typescript
-const response = await fetch(`http://localhost:7777/lume/config/locations`);
+const response = await fetch(`http://localhost:7777/lume/config/locations`, {
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+});
 const data = await response.json();
 ```
   </Tab>
@@ -1082,6 +1176,7 @@ POST /lume/config/locations
   <Tab value="Curl">
 ```bash
 curl -X POST "http://localhost:7777/lume/config/locations" \
+  -H "Authorization: Bearer $LUME_API_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
   "name": "my-vm",
@@ -1091,14 +1186,16 @@ curl -X POST "http://localhost:7777/lume/config/locations" \
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
 data = {
     "name": "my-vm",
     "path": "/path/to/storage",
 }
 
-response = requests.post("http://localhost:7777/lume/config/locations", json=data)
+response = requests.post("http://localhost:7777/lume/config/locations", headers=headers, json=data)
 print(response.json())
 ```
   </Tab>
@@ -1106,7 +1203,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/config/locations`, {
   method: "POST",
-  headers: { "Content-Type": "application/json" },
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}`, "Content-Type": "application/json" },
   body: JSON.stringify({
     name: "my-vm",
     path: "/path/to/storage",
@@ -1139,14 +1236,17 @@ DELETE /lume/config/locations/:name
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl -X DELETE "http://localhost:7777/lume/config/locations/my-vm"
+curl -X DELETE "http://localhost:7777/lume/config/locations/my-vm" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.delete("http://localhost:7777/lume/config/locations/my-vm")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.delete("http://localhost:7777/lume/config/locations/my-vm", headers=headers)
 print(response.json())
 ```
   </Tab>
@@ -1154,6 +1254,7 @@ print(response.json())
 ```typescript
 const response = await fetch(`http://localhost:7777/lume/config/locations/my-vm`, {
   method: "DELETE",
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
 });
 const data = await response.json();
 ```
@@ -1182,20 +1283,26 @@ POST /lume/config/locations/default/:name
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl -X POST "http://localhost:7777/lume/config/locations/default/my-vm"
+curl -X POST "http://localhost:7777/lume/config/locations/default/my-vm" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.post("http://localhost:7777/lume/config/locations/default/my-vm")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.post("http://localhost:7777/lume/config/locations/default/my-vm", headers=headers)
 print(response.json())
 ```
   </Tab>
   <Tab value="TypeScript">
 ```typescript
-const response = await fetch(`http://localhost:7777/lume/config/locations/default/my-vm`);
+const response = await fetch(`http://localhost:7777/lume/config/locations/default/my-vm`, {
+  method: "POST",
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+});
 const data = await response.json();
 ```
   </Tab>
@@ -1226,20 +1333,25 @@ GET /lume/logs
 <Tabs groupId="language" persist items={['Curl', 'Python', 'TypeScript']}>
   <Tab value="Curl">
 ```bash
-curl "http://localhost:7777/lume/logs"
+curl "http://localhost:7777/lume/logs" \
+  -H "Authorization: Bearer $LUME_API_TOKEN"
 ```
   </Tab>
   <Tab value="Python">
 ```python
+import os
 import requests
 
-response = requests.get("http://localhost:7777/lume/logs")
+headers = {"Authorization": f"Bearer {os.environ['LUME_API_TOKEN']}"}
+response = requests.get("http://localhost:7777/lume/logs", headers=headers)
 print(response.json())
 ```
   </Tab>
   <Tab value="TypeScript">
 ```typescript
-const response = await fetch(`http://localhost:7777/lume/logs`);
+const response = await fetch(`http://localhost:7777/lume/logs`, {
+  headers: { Authorization: `Bearer ${process.env.LUME_API_TOKEN}` },
+});
 const data = await response.json();
 ```
   </Tab>

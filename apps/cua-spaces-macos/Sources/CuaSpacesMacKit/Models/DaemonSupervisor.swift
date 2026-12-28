@@ -515,10 +515,10 @@ public final class DaemonSupervisor: @unchecked Sendable {
             env[Self.keepEnv] = keep
         }
         process.environment = env
-        let output = Pipe()
+        let output = PipeDrain()
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = output
-        process.standardError = output
+        process.standardOutput = output.pipe
+        process.standardError = output.pipe
         do { try process.run() } catch { return "could not run \(cua): \(error.localizedDescription)" }
         let pid = process.processIdentifier
         let active = ActiveProcess(
@@ -550,6 +550,8 @@ public final class DaemonSupervisor: @unchecked Sendable {
                 if process.isRunning { process.waitUntilExit() }
                 return isStopping ? "Cua Spaces is quitting" : "cancelled"
             }
+            // A full pipe would block it until the timeout.
+            output.drain()
             Thread.sleep(forTimeInterval: 0.05)
         }
         if process.isRunning {
@@ -558,11 +560,12 @@ public final class DaemonSupervisor: @unchecked Sendable {
             if process.isRunning { process.waitUntilExit() }
             return "`cua \(args.joined(separator: " "))` did not finish in \(Int(timeout)) s"
         }
-        // Clear before draining output so a grandchild holding stdout/stderr
-        // open cannot expose a reaped child's PID to `withExclusive`.
+        // A reaped child's PID is never exposed to `withExclusive`.
         clearActive()
-        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // What it wrote, not the pipe's end: the daemon it started may hold
+        // the pipe open for as long as it runs.
+        output.drain()
+        let text = output.text.trimmingCharacters(in: .whitespacesAndNewlines)
         if process.terminationStatus == 0 {
             NSLog("Cua Spaces: %@", text)
             return nil

@@ -44,7 +44,8 @@ public struct TerminalEmulator: Sendable {
     private var scrollBottom: Int
     private var autowrap = true
     private var pendingWrap = false
-    private var tabStops: Set<Int>
+    /// Whether each column is a tab stop.
+    private var tabStops: [Bool]
 
     // Alternate screen storage.
     private var savedPrimary: ScreenBuffer?
@@ -68,8 +69,8 @@ public struct TerminalEmulator: Sendable {
 
     public init(columns: Int, rows: Int) {
         self.screen = ScreenBuffer(columns: columns, rows: rows)
-        self.scrollBottom = max(0, rows - 1)
-        self.tabStops = Set(stride(from: 8, to: max(9, columns), by: 8))
+        self.scrollBottom = screen.rows - 1
+        self.tabStops = (0..<screen.columns).map { $0 > 0 && $0 % 8 == 0 }
     }
 
     private var blankCell: ScreenCell {
@@ -213,10 +214,12 @@ public struct TerminalEmulator: Sendable {
 
     private var isPrivate: Bool { parameterBytes.first == 0x3f }
 
+    /// A count or a one-based position. No screen is larger than `maxSide`, so
+    /// anything past it means "to the edge" and is safe to add to a position.
     private func parameter(_ index: Int, default value: Int) -> Int {
         let list = parameters
-        guard index < list.count else { return value }
-        return list[index] == 0 ? value : list[index]
+        guard index < list.count, list[index] != 0 else { return value }
+        return min(list[index], ScreenBuffer.maxSide)
     }
 
     private mutating func dispatchCSI(final: UInt8) {
@@ -242,7 +245,7 @@ public struct TerminalEmulator: Sendable {
             screen.cursorRow = clampRow(parameter(0, default: 1) - 1)
             screen.cursorColumn = clampColumn(parameter(1, default: 1) - 1)
         case 0x49: // I — CHT
-            for _ in 0..<parameter(0, default: 1) { tab() }
+            tab(parameter(0, default: 1))
         case 0x4a: // J — ED
             eraseInDisplay(parameters.first ?? 0)
         case 0x4b: // K — EL
@@ -272,8 +275,11 @@ public struct TerminalEmulator: Sendable {
         case 0x64: // d — VPA
             screen.cursorRow = clampRow(parameter(0, default: 1) - 1)
         case 0x67: // g — TBC
-            if (parameters.first ?? 0) == 3 { tabStops.removeAll() }
-            else { tabStops.remove(screen.cursorColumn) }
+            if (parameters.first ?? 0) == 3 {
+                tabStops = Array(repeating: false, count: screen.columns)
+            } else {
+                tabStops[screen.cursorColumn] = false
+            }
         case 0x68: // h — SM / DECSET
             setModes(true)
         case 0x6c: // l — RM / DECRST
@@ -444,10 +450,7 @@ public struct TerminalEmulator: Sendable {
         let width = character.terminalWidth
         if width == 0 {
             // A combining mark belongs to the cell that was just written.
-            let target = max(0, screen.cursorColumn - 1)
-            var cell = screen[screen.cursorRow, target]
-            cell.character = Character(String(cell.character) + String(character))
-            screen[screen.cursorRow, target] = cell
+            screen.append(character, row: screen.cursorRow, column: max(0, screen.cursorColumn - 1))
             return
         }
         if screen.cursorColumn + width > screen.columns {
@@ -455,7 +458,8 @@ public struct TerminalEmulator: Sendable {
                 screen.cursorColumn = 0
                 lineFeed()
             } else {
-                screen.cursorColumn = screen.columns - width
+                // A one-column screen has no room for a wide character.
+                screen.cursorColumn = max(0, screen.columns - width)
             }
         }
         screen[screen.cursorRow, screen.cursorColumn] =
@@ -491,15 +495,21 @@ public struct TerminalEmulator: Sendable {
         }
     }
 
-    private mutating func tab() {
-        let next = tabStops.filter { $0 > screen.cursorColumn }.min() ?? (screen.columns - 1)
-        screen.cursorColumn = clampColumn(next)
+    /// Moves right past `count` tab stops, or to the last column.
+    private mutating func tab(_ count: Int = 1) {
+        var left = count
+        while left > 0, screen.cursorColumn < screen.columns - 1 {
+            screen.cursorColumn += 1
+            if tabStops[screen.cursorColumn] { left -= 1 }
+        }
     }
 
+    /// Moves left past `count` tab stops, or to the first column.
     private mutating func backTab(_ count: Int) {
-        for _ in 0..<max(1, count) {
-            let previous = tabStops.filter { $0 < screen.cursorColumn }.max() ?? 0
-            screen.cursorColumn = clampColumn(previous)
+        var left = count
+        while left > 0, screen.cursorColumn > 0 {
+            screen.cursorColumn -= 1
+            if tabStops[screen.cursorColumn] { left -= 1 }
         }
     }
 

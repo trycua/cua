@@ -36,6 +36,12 @@
 # PATH a GUI-launched app gets.
 set -uo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=_verify.sh
+. "$HERE/_verify.sh"
+# shellcheck source=golden-pins.env
+. "$HERE/golden-pins.env"
+
 CLI="$HOME/.unity/bin/unity"
 DEST=/usr/local/bin
 HUB_CLI_STATE="$HOME/Library/Application Support/UnityHub/cli-install.json"
@@ -67,6 +73,9 @@ if [ ! -x "$CLI" ]; then
     exit 1
   fi
 fi
+
+# Whoever placed it: only Unity's own binary goes on the GUI PATH.
+verify_apple_signature "$CLI" "$UNITY_TEAM" "$UNITY_CLI_IDENTIFIER" || exit 1
 
 VERSION="$("$CLI" --version 2>/dev/null | tail -1 | tr -d '[:space:]')"
 say "Unity CLI $VERSION at $CLI"

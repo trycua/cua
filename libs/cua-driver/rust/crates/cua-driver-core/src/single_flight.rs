@@ -36,6 +36,17 @@ enum Gate {
     Cooling { until: Instant },
 }
 
+/// Result of waiting for a healthy [`SingleFlight`] holder to leave the gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusyWait {
+    /// The gate opened, switched to a different worker ticket, or entered cooldown.
+    Changed,
+    /// The active worker's deadline expired and the gate is now stalled.
+    Stalled,
+    /// The wait deadline elapsed while the same healthy worker still held the gate.
+    TimedOut,
+}
+
 /// What kept a [`SingleFlight`] gate from admitting a worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -115,6 +126,8 @@ impl Claim {
 #[derive(Debug)]
 pub struct SingleFlight {
     gate: Mutex<Gate>,
+    /// Signalled when a worker returns or stalls.
+    turn: Condvar,
     tickets: AtomicU64,
     cooldown: Duration,
 }
@@ -125,6 +138,7 @@ impl SingleFlight {
     pub const fn new(cooldown: Duration) -> Self {
         Self {
             gate: Mutex::new(Gate::Open),
+            turn: Condvar::new(),
             tickets: AtomicU64::new(0),
             cooldown,
         }
@@ -140,24 +154,108 @@ impl SingleFlight {
     /// [`Self::try_acquire`] for work on `target`. A refusal names the target
     /// of the worker that holds the gate, if one does.
     pub fn try_acquire_for(self: &Arc<Self>, target: u64) -> Result<SingleFlightPermit, Refusal> {
-        self.try_acquire_for_with_flag(target, Arc::new(AtomicBool::new(false)))
+        self.acquire(target, None)
     }
 
     /// Like [`Self::try_acquire_for`], reusing a caller-supplied cancellation
     /// flag so the caller can signal the worker synchronously before or after
-    /// acquisition without marking the gate stalled.
-    pub fn try_acquire_for_with_flag(
+    /// acquisition without marking the gate stalled, and returning the active
+    /// worker's ticket on a healthy (non-stalled) `Busy` refusal so callers can
+    /// wait for that specific flight via [`Self::wait_while_busy_until`].
+    pub fn try_acquire_for_with_flag_or_ticket(
         self: &Arc<Self>,
         target: u64,
         timed_out: Arc<AtomicBool>,
-    ) -> Result<SingleFlightPermit, Refusal> {
+    ) -> Result<SingleFlightPermit, (Refusal, Option<u64>)> {
+        self.acquire_with_flag(target, None, timed_out)
+    }
+
+    /// Wait until the gate is no longer held by a healthy (non-stalled) worker
+    /// matching `expected_ticket` (or any healthy worker when `None`), or until
+    /// `until` elapses.
+    pub fn wait_while_busy_until(&self, expected_ticket: Option<u64>, until: Instant) -> BusyWait {
         let mut gate = self.lock();
-        match *gate {
-            Gate::Busy {
-                target, stalled, ..
-            } => return Err(Refusal::Busy { target, stalled }),
-            Gate::Cooling { until } if Instant::now() < until => return Err(Refusal::Cooling),
-            Gate::Open | Gate::Cooling { .. } => {}
+        loop {
+            match *gate {
+                Gate::Busy {
+                    ticket,
+                    stalled: None,
+                    ..
+                } if expected_ticket.is_none_or(|expected| ticket == expected) => {}
+                Gate::Busy {
+                    stalled: Some(_), ..
+                } => return BusyWait::Stalled,
+                Gate::Open | Gate::Busy { .. } | Gate::Cooling { .. } => {
+                    return BusyWait::Changed;
+                }
+            }
+            let Some(remaining) = until.checked_duration_since(Instant::now()) else {
+                return BusyWait::TimedOut;
+            };
+            let (guard, timeout) = self
+                .turn
+                .wait_timeout(gate, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            gate = guard;
+            if timeout.timed_out() {
+                return match *gate {
+                    Gate::Busy {
+                        ticket,
+                        stalled: None,
+                        ..
+                    } if expected_ticket.is_none_or(|expected| ticket == expected) => {
+                        BusyWait::TimedOut
+                    }
+                    Gate::Busy {
+                        stalled: Some(_), ..
+                    } => BusyWait::Stalled,
+                    Gate::Open | Gate::Busy { .. } | Gate::Cooling { .. } => BusyWait::Changed,
+                };
+            }
+        }
+    }
+
+    /// Admit a worker, behind the one that holds the gate if `until` allows.
+    /// One that stalled is not waited for: nobody knows when it returns.
+    fn acquire(
+        self: &Arc<Self>,
+        target: u64,
+        until: Option<Instant>,
+    ) -> Result<SingleFlightPermit, Refusal> {
+        self.acquire_with_flag(target, until, Arc::default())
+            .map_err(|(refusal, _)| refusal)
+    }
+
+    fn acquire_with_flag(
+        self: &Arc<Self>,
+        target: u64,
+        until: Option<Instant>,
+        timed_out: Arc<AtomicBool>,
+    ) -> Result<SingleFlightPermit, (Refusal, Option<u64>)> {
+        let mut gate = self.lock();
+        loop {
+            match *gate {
+                Gate::Busy {
+                    ticket,
+                    target,
+                    stalled,
+                } => {
+                    let Some(left) = until
+                        .filter(|_| stalled.is_none())
+                        .and_then(|until| until.checked_duration_since(Instant::now()))
+                        .filter(|left| !left.is_zero())
+                    else {
+                        let busy_ticket = stalled.is_none().then_some(ticket);
+                        return Err((Refusal::Busy { target, stalled }, busy_ticket));
+                    };
+                    let woken = self.turn.wait_timeout(gate, left);
+                    gate = woken.unwrap_or_else(|poisoned| poisoned.into_inner()).0;
+                }
+                Gate::Cooling { until } if Instant::now() < until => {
+                    return Err((Refusal::Cooling, None));
+                }
+                Gate::Open | Gate::Cooling { .. } => break,
+            }
         }
         let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
         *gate = Gate::Busy {
@@ -184,67 +282,6 @@ impl SingleFlight {
         self.run_for(0, thread_name, timeout, work)
     }
 
-    /// Start `work` on its own thread under this gate and send its outcome
-    /// (`Some(value)` on return, `None` if `work` unwinds) through `sender`
-    /// after the gate permit is released.
-    ///
-    /// Unlike [`Self::run`], the caller controls the receiving channel and can
-    /// keep waiting past a hedge point or multiplex multiple flights on one
-    /// channel. Call [`SingleFlightFlight::complete`] once a message from this
-    /// flight is observed; dropping the handle beforehand expires its deadline.
-    pub fn spawn<T, E>(
-        self: &Arc<Self>,
-        thread_name: &str,
-        sender: mpsc::Sender<E>,
-        wrap: impl FnOnce(Option<T>) -> E + Send + 'static,
-        work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
-    ) -> Result<SingleFlightFlight, Unanswered>
-    where
-        T: Send + 'static,
-        E: Send + 'static,
-    {
-        self.spawn_for(0, thread_name, sender, wrap, work)
-    }
-
-    /// [`Self::spawn`] for work on `target`, which a refusal names.
-    pub fn spawn_for<T, E>(
-        self: &Arc<Self>,
-        target: u64,
-        thread_name: &str,
-        sender: mpsc::Sender<E>,
-        wrap: impl FnOnce(Option<T>) -> E + Send + 'static,
-        work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
-    ) -> Result<SingleFlightFlight, Unanswered>
-    where
-        T: Send + 'static,
-        E: Send + 'static,
-    {
-        let permit = self.try_acquire_for(target).map_err(Unanswered::Refused)?;
-        let deadline = permit.deadline();
-        // A thread that does not start drops the closure and the permit with
-        // it, reopening the gate without expiring the deadline.
-        std::thread::Builder::new()
-            .name(thread_name.into())
-            .spawn(move || {
-                // Reverse declaration order ensures `permit` drops (releasing
-                // the gate) before `notify` sends `wrap(None)` when `work`
-                // unwinds.
-                let mut notify = NotifyOnDrop {
-                    sender,
-                    wrap: Some(wrap),
-                    value: None,
-                };
-                let permit = permit;
-                let result = work(permit.timeout_flag());
-                drop(permit);
-                notify.value = Some(result);
-            })
-            .map_err(Unanswered::NotStarted)?;
-        Ok(SingleFlightFlight {
-            deadline: Some(deadline),
-        })
-    }
-
     /// [`Self::run`] for work on `target`, which a refusal names.
     pub fn run_for<T: Send + 'static>(
         self: &Arc<Self>,
@@ -253,22 +290,23 @@ impl SingleFlight {
         timeout: Duration,
         work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
     ) -> Result<T, Unanswered> {
-        let (sender, receiver) = mpsc::channel();
-        let mut flight = self.spawn_for(target, thread_name, sender, |value| value, work)?;
-        match receiver.recv_timeout(timeout) {
-            Ok(Some(value)) => {
-                flight.complete();
-                Ok(value)
-            }
-            Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                flight.complete();
-                Err(Unanswered::Lost)
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                drop(flight);
-                Err(Unanswered::TimedOut)
-            }
-        }
+        let permit = self.acquire(target, None).map_err(Unanswered::Refused)?;
+        permit.run(thread_name, timeout, work)
+    }
+
+    /// [`Self::run`], behind the worker that holds the gate. The turn and the
+    /// work both have to come before `deadline`.
+    pub fn run_next<T: Send + 'static>(
+        self: &Arc<Self>,
+        thread_name: &str,
+        deadline: Instant,
+        work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+    ) -> Result<T, Unanswered> {
+        let permit = self
+            .acquire(0, Some(deadline))
+            .map_err(Unanswered::Refused)?;
+        let left = deadline.saturating_duration_since(Instant::now());
+        permit.run(thread_name, left, work)
     }
 
     /// Whether a worker currently holds the gate.
@@ -315,6 +353,26 @@ impl SingleFlightPermit {
         self.timed_out.load(Ordering::Acquire)
     }
 
+    /// Run `work` on its own thread and wait at most `timeout` for it.
+    fn run<T: Send + 'static>(
+        self,
+        thread_name: &str,
+        timeout: Duration,
+        work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
+    ) -> Result<T, Unanswered> {
+        let deadline = self.deadline();
+        let answer = run_within(thread_name, timeout, move || {
+            // Dropped here even if `work` unwinds: the gate is open again
+            // before the caller hears of the result.
+            let permit = self;
+            work(permit.timeout_flag())
+        });
+        if matches!(answer, Err(Unanswered::TimedOut)) {
+            deadline.expire();
+        }
+        answer
+    }
+
     /// The caller's handle for giving up on this worker. Take it before
     /// moving the permit into the worker.
     pub fn deadline(&self) -> SingleFlightDeadline {
@@ -340,6 +398,8 @@ impl Drop for SingleFlightPermit {
         } else {
             Gate::Open
         };
+        drop(gate);
+        self.gate.turn.notify_all();
     }
 }
 
@@ -359,64 +419,25 @@ impl SingleFlightDeadline {
     pub fn expire(&self) {
         self.timed_out.store(true, Ordering::Release);
         let mut gate = self.gate.lock();
-        match &mut *gate {
+        let notify = match &mut *gate {
             Gate::Busy {
                 ticket, stalled, ..
             } => {
-                if *ticket == self.ticket {
-                    stalled.get_or_insert_with(Instant::now);
+                if *ticket == self.ticket && stalled.is_none() {
+                    *stalled = Some(Instant::now());
+                    true
+                } else {
+                    false
                 }
             }
-            Gate::Open | Gate::Cooling { .. } => *gate = self.gate.after_timeout(),
-        }
-    }
-}
-
-struct NotifyOnDrop<T, E, W: FnOnce(Option<T>) -> E> {
-    sender: mpsc::Sender<E>,
-    wrap: Option<W>,
-    value: Option<T>,
-}
-
-impl<T, E, W: FnOnce(Option<T>) -> E> Drop for NotifyOnDrop<T, E, W> {
-    fn drop(&mut self) {
-        if let Some(wrap) = self.wrap.take() {
-            let _ = self.sender.send(wrap(self.value.take()));
-        }
-    }
-}
-
-/// Caller handle for a worker launched via [`SingleFlight::spawn`] or
-/// [`SingleFlight::spawn_for`].
-///
-/// Dropping the handle without calling [`Self::complete`] expires its
-/// [`SingleFlightDeadline`], setting the worker's timeout flag and marking the
-/// gate stalled until the worker releases its permit.
-#[derive(Debug)]
-pub struct SingleFlightFlight {
-    deadline: Option<SingleFlightDeadline>,
-}
-
-impl SingleFlightFlight {
-    /// Record that the worker's completion was observed so dropping this
-    /// handle does not mark the gate stalled or start a cooldown.
-    pub fn complete(&mut self) {
-        self.deadline = None;
-    }
-
-    /// Signal the worker's timeout flag and mark the gate stalled if the
-    /// worker has not yet returned.
-    pub fn expire(mut self) {
-        if let Some(deadline) = self.deadline.take() {
-            deadline.expire();
-        }
-    }
-}
-
-impl Drop for SingleFlightFlight {
-    fn drop(&mut self) {
-        if let Some(deadline) = self.deadline.take() {
-            deadline.expire();
+            Gate::Open | Gate::Cooling { .. } => {
+                *gate = self.gate.after_timeout();
+                true
+            }
+        };
+        drop(gate);
+        if notify {
+            self.gate.turn.notify_all();
         }
     }
 }
@@ -688,76 +709,35 @@ mod tests {
     }
 
     #[test]
-    fn spawned_flight_notifies_on_return_and_panic_and_expires_on_drop() {
-        let gate = Arc::new(SingleFlight::new(Duration::from_secs(60)));
-        let (tx, rx) = mpsc::channel::<(&str, Option<u8>)>();
+    fn the_next_run_waits_for_a_working_worker_but_not_for_a_stalled_one() {
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let soon = || Instant::now() + Duration::from_secs(5);
+        let held = gate.try_acquire().unwrap();
+        let next = gate.clone();
+        let next = std::thread::spawn(move || next.run_next("test-next", soon(), |_| 5));
+        drop(held);
+        assert_eq!(next.join().unwrap().unwrap(), 5);
 
-        let mut flight = gate
-            .spawn("test-spawn-ok", tx.clone(), |v| ("ok", v), |_| 9)
-            .expect("spawn succeeds");
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            ("ok", Some(9))
-        );
-        // Gate is already open before notification arrives.
-        assert_eq!(state(&gate), Gate::Open);
-        flight.complete();
-        drop(flight);
-        assert_eq!(state(&gate), Gate::Open);
-
-        // Even with another sender clone alive, a panicking worker sends None
-        // after releasing the gate.
-        let mut panic_flight = gate
-            .spawn(
-                "test-spawn-panic",
-                tx.clone(),
-                |v| ("panic", v),
-                |_| -> u8 { panic!("worker died") },
-            )
-            .expect("spawn after complete");
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            ("panic", None)
-        );
-        assert_eq!(state(&gate), Gate::Open);
-        panic_flight.complete();
-        drop(panic_flight);
-        assert_eq!(state(&gate), Gate::Open);
-
-        // Dropping a flight before completion marks the gate stalled and sets
-        // the worker's timeout flag while holding the gate until it exits.
-        let zero_gate = Arc::new(SingleFlight::new(Duration::ZERO));
-        let (release, blocked) = mpsc::channel::<()>();
-        let (flag_tx, flag_rx) = mpsc::channel::<bool>();
-        let slow_flight = zero_gate
-            .spawn(
-                "test-spawn-slow",
-                tx,
-                |v| ("slow", v),
-                move |timed_out| {
-                    let _ = blocked.recv();
-                    let _ = flag_tx.send(timed_out.load(Ordering::Acquire));
-                    4
-                },
-            )
-            .expect("spawn slow");
-        assert!(zero_gate.is_in_flight());
-        drop(slow_flight);
-        drop(rx);
-        assert!(matches!(
-            zero_gate.try_acquire_for(1),
-            Err(Refusal::Busy {
-                stalled: Some(_),
-                ..
-            })
-        ));
-        release.send(()).unwrap();
-        assert!(flag_rx.recv_timeout(Duration::from_secs(5)).unwrap());
-        let end = Instant::now() + Duration::from_secs(5);
-        while zero_gate.is_in_flight() && Instant::now() < end {
-            std::thread::yield_now();
-        }
-        assert_eq!(state(&zero_gate), Gate::Open);
+        let refused = |deadline| {
+            let answer = gate.run_next("test-refused", deadline, |_| {
+                panic!("a refused worker must not start")
+            });
+            match answer {
+                Err(Unanswered::Refused(Refusal::Busy { stalled, .. })) => stalled.is_some(),
+                other => panic!("{other:?}"),
+            }
+        };
+        let held = gate.try_acquire().unwrap();
+        assert!(!refused(Instant::now() + Duration::from_millis(5)));
+        let stall = held.deadline();
+        let waiting = gate.clone();
+        let waiting = std::thread::spawn(move || {
+            let answer = waiting.run_next("test-stalled", soon(), |_| ());
+            matches!(answer, Err(Unanswered::Refused(_)))
+        });
+        stall.expire();
+        assert!(waiting.join().unwrap());
+        assert!(refused(soon()));
     }
 
     #[test]
@@ -808,27 +788,6 @@ mod tests {
     }
 
     #[test]
-    fn try_acquire_for_with_flag_shares_cancel_flag_without_marking_stalled() {
-        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
-        let flag = Arc::new(AtomicBool::new(false));
-        let permit = gate
-            .try_acquire_for_with_flag(7, Arc::clone(&flag))
-            .expect("open gate admits");
-        flag.store(true, Ordering::Release);
-        assert!(permit.timed_out());
-        assert!(matches!(
-            state(&gate),
-            Gate::Busy {
-                target: 7,
-                stalled: None,
-                ..
-            }
-        ));
-        drop(permit);
-        assert_eq!(state(&gate), Gate::Open);
-    }
-
-    #[test]
     fn repeated_expire_preserves_initial_stalled_timestamp() {
         let gate = Arc::new(SingleFlight::new(Duration::ZERO));
         let permit = gate.try_acquire_for(7).expect("open gate admits");
@@ -855,5 +814,65 @@ mod tests {
         assert_eq!(second, first);
         drop(permit);
         assert_eq!(state(&gate), Gate::Open);
+    }
+
+    #[test]
+    fn wait_while_busy_wakes_on_release_ticket_change_stall_and_timeout() {
+        let gate = Arc::new(SingleFlight::new(Duration::ZERO));
+        let permit = gate.try_acquire_for(1).expect("first acquires");
+        let (refusal, ticket) = gate
+            .try_acquire_for_with_flag_or_ticket(2, Arc::new(AtomicBool::new(false)))
+            .expect_err("second refused");
+        assert_eq!(
+            refusal,
+            Refusal::Busy {
+                target: 1,
+                stalled: None
+            }
+        );
+        let ticket = ticket.expect("healthy busy returns ticket");
+
+        // Timeout when the same healthy holder remains past `until`.
+        assert_eq!(
+            gate.wait_while_busy_until(Some(ticket), Instant::now() + Duration::from_millis(10)),
+            BusyWait::TimedOut
+        );
+
+        // Stale ticket returns Changed immediately even while another healthy holder is active.
+        assert_eq!(
+            gate.wait_while_busy_until(
+                Some(ticket.wrapping_add(1)),
+                Instant::now() + Duration::from_secs(5),
+            ),
+            BusyWait::Changed
+        );
+
+        // Dropping the permit wakes a waiter with Changed.
+        let gate_rel = Arc::clone(&gate);
+        let (started_tx, started_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            gate_rel.wait_while_busy_until(Some(ticket), Instant::now() + Duration::from_secs(5))
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(permit);
+        assert_eq!(waiter.join().unwrap(), BusyWait::Changed);
+
+        // Expiring the active deadline wakes a waiter immediately with Stalled.
+        let permit2 = gate.try_acquire_for(3).expect("reacquires");
+        let deadline2 = permit2.deadline();
+        let (_, ticket2) = gate
+            .try_acquire_for_with_flag_or_ticket(4, Arc::new(AtomicBool::new(false)))
+            .expect_err("busy");
+        let gate_stall = Arc::clone(&gate);
+        let (started2_tx, started2_rx) = mpsc::channel();
+        let waiter2 = std::thread::spawn(move || {
+            started2_tx.send(()).unwrap();
+            gate_stall.wait_while_busy_until(ticket2, Instant::now() + Duration::from_secs(5))
+        });
+        started2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        deadline2.expire();
+        assert_eq!(waiter2.join().unwrap(), BusyWait::Stalled);
+        drop(permit2);
     }
 }

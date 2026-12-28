@@ -529,7 +529,7 @@ unsafe fn run_window(machine: GuideMachine, hooks: PanelHooks) -> Option<PanelOu
 
     let bundle = app_bundle_path();
     let drops = guide::lists_accept_drops(
-        crate::tools::health_report::sw_vers_product_version()
+        crate::health_report::sw_vers_product_version()
             .as_deref()
             .and_then(guide::macos_major),
     );

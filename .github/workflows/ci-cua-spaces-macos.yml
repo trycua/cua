@@ -46,6 +46,8 @@ on:
       - "libs/cua/crates/cua-sdk-native/**"
       # The channel names the Local bundle is stamped from (CuaChannel).
       - "libs/cua/crates/cua-home/**"
+      # The volume state folder names the uninstaller keeps (STATE_DIR).
+      - "libs/cua/crates/cua-volume/**"
       - "libs/cua/scripts/generate-app-core-ffi.py"
       - "libs/cua/swift/**"
       - "libs/spaces-sdk-swift/**"
@@ -80,6 +82,8 @@ on:
       - "libs/cua/crates/cua-sdk-native/**"
       # The channel names the Local bundle is stamped from (CuaChannel).
       - "libs/cua/crates/cua-home/**"
+      # The volume state folder names the uninstaller keeps (STATE_DIR).
+      - "libs/cua/crates/cua-volume/**"
       - "libs/cua/scripts/generate-app-core-ffi.py"
       - "libs/cua/swift/**"
       - "libs/spaces-sdk-swift/**"
@@ -156,7 +160,8 @@ jobs:
               packaging=false
             fi
             # install-local-test.sh copies the real scripts and two web build
-            # pins into its fixture, checks channel.rs and stubs the build.
+            # pins into its fixture, checks channel.rs and cua-volume's lib.rs,
+            # and stubs the build.
             external=(
               libs/cua-driver/scripts/_local-signing.sh
               apps/cua-spaces-web/scripts/build-core-wasm.mjs
@@ -164,7 +169,8 @@ jobs:
             )
             if git diff --quiet --no-renames "$BASE" HEAD -- \
                 apps/cua-spaces-macos/scripts/{install-local.sh,uninstall-local.sh,_local-common.sh,tests/install-local-test.sh} \
-                libs/cua/crates/cua-home/src/channel.rs .github/workflows/ci-cua-spaces-macos.yml "${external[@]}"; then
+                libs/cua/crates/cua-home/src/channel.rs libs/cua/crates/cua-volume/src/lib.rs \
+                .github/workflows/ci-cua-spaces-macos.yml "${external[@]}"; then
               install_local=false
             # The external files trigger this workflow only for install-local.
             # If anything else changed, keep all the usual app checks.
@@ -193,7 +199,7 @@ jobs:
       run:
         working-directory: libs/cua
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust (toolchain from rust-toolchain.toml)
         run: rustup show active-toolchain || rustup toolchain install
       - uses: ./.github/actions/rust-cache
@@ -208,7 +214,7 @@ jobs:
       - name: Generate release GitHub App token
         id: app-token
         if: ${{ env.AUTOFIX == 'true' }}
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -268,7 +274,7 @@ jobs:
       # The slice cache key names the repository (same value as the producer).
       CUA_RELEASE_REPOSITORY: ${{ github.repository }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       # One definition of the build, shared with the producer on main
       # (ci-cua-spaces-rust-slice.yml). Exact key hit (the pull request leaves
       # the Rust inputs as they are on main): main's compiled library, seconds.
@@ -294,7 +300,7 @@ jobs:
           mkdir -p libs/cua/target/release
           cp libs/cua/target/aarch64-apple-darwin/release/libcua_spaces_ffi.dylib libs/cua/target/release/
       - name: Upload the library for the Swift jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cua-spaces-ffi-dylib
           path: libs/cua/target/release/libcua_spaces_ffi.dylib
@@ -314,10 +320,10 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download the Cua Spaces app library
         if: needs.ffi.result == 'success'
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: cua-spaces-ffi-dylib
           path: libs/cua/target/release
@@ -348,6 +354,12 @@ jobs:
         if: needs.ffi.result == 'success'
         working-directory: apps/cua-spaces-macos
         run: scripts/tests/fetch-cua-driver-test.sh
+      # The bundled cua-spacesd is checked against the Cua team's signature and
+      # the pinned version, never against a checksum from its own release.
+      - name: fetch-spacesd.sh refuses a download that isn't Cua's pinned release
+        if: needs.ffi.result == 'success'
+        working-directory: apps/cua-spaces-macos
+        run: scripts/tests/fetch-spacesd-test.sh
       # install-local.sh and uninstall-local.sh against a fake HOME and a fake
       # build: a Stable install stays byte-identical, a wrong bundle id is
       # refused. Needs no build, certificate or network.
@@ -364,7 +376,7 @@ jobs:
         if: needs.ffi.result == 'success'
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         if: needs.ffi.result == 'success'
         with:
           node-version: 22
@@ -381,7 +393,7 @@ jobs:
           suite: spaces-swift
       - name: Upload snapshot differences
         if: failure() && needs.ffi.result == 'success'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cua-spaces-macos-snapshot-diffs
           path: apps/cua-spaces-macos/Tests/CuaSpacesMacTests/Snapshots/*.actual.png
@@ -402,7 +414,7 @@ jobs:
       CARGO_TERM_COLOR: always
       AUTOFIX: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'true' || 'false' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install Rust (toolchain from rust-toolchain.toml)
         working-directory: libs/cua
         run: rustup show active-toolchain || rustup toolchain install
@@ -415,7 +427,7 @@ jobs:
           shared-key: libs-cua-sdk-release-macos
           save-if: "false"
       - name: Download the Cua Spaces app library
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: cua-spaces-ffi-dylib
           path: libs/cua/target/release
@@ -428,7 +440,7 @@ jobs:
       - name: Generate release GitHub App token
         id: app-token
         if: ${{ env.AUTOFIX == 'true' }}
-        uses: actions/create-github-app-token@v1
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1
         with:
           app-id: ${{ secrets.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
@@ -445,7 +457,7 @@ jobs:
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       # The Electron shell's TypeScript binding of the same library
@@ -480,9 +492,9 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Download the Cua Spaces app library
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: cua-spaces-ffi-dylib
           path: libs/cua/target/release

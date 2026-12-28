@@ -69,6 +69,8 @@ interface Joined {
   session: PresenceSessionLike;
   window: unknown;
   left: boolean;
+  /** Stops listening for the window's end. */
+  unwatch: () => void;
 }
 
 /** The live sessions by handle, and the pumps that forward their events. */
@@ -83,12 +85,27 @@ export class PresenceSessions {
   ) {}
 
   async open(spaceId: string, identity: PresenceIdentity, window: unknown) {
-    const session = await this.join(spaceId, identity);
-    const [me, members] = await Promise.all([session.me(), session.roster()]);
     const handle = `p${++this.next}`;
-    const joined: Joined = { session, window, left: false };
+    // Watched before the join, which can take seconds: a window that goes meanwhile never asks to leave.
+    let gone = false;
+    const unwatch = onGone(window, () => {
+      gone = true;
+      this.leave(handle);
+    });
+    let session: PresenceSessionLike | null = null;
+    let me: PresenceParticipant;
+    let members: PresenceMember[];
+    try {
+      session = await this.join(spaceId, identity);
+      [me, members] = await Promise.all([session.me(), session.roster()]);
+      if (gone) throw Failure.failed("the window closed while it joined");
+    } catch (error) {
+      unwatch();
+      await session?.leave().catch(() => {});
+      throw error;
+    }
+    const joined: Joined = { session, window, left: false, unwatch };
     this.live.set(handle, joined);
-    onGone(window, () => this.leave(handle));
     void this.pump(handle, joined);
     const datagrams = session.usesDatagrams();
     return { handle, me, members, delayMs: datagrams ? DATAGRAM_DELAY_MS : STREAM_DELAY_MS, datagrams };
@@ -116,6 +133,7 @@ export class PresenceSessions {
     if (!joined) return;
     this.live.delete(handle);
     joined.left = true;
+    joined.unwatch();
   }
 
   /** Live handles (tests). */
@@ -144,10 +162,10 @@ export class PresenceSessions {
   }
 }
 
-type Once = { once?: (event: string, f: () => void) => void };
+type Once = { once?: (event: string, f: () => void) => void; off?: (event: string, f: () => void) => void };
 
-/** Calls `f` when an Electron window closes or loads a new page, whose own sessions are gone (no Electron here: duck-typed). */
-function onGone(window: unknown, f: () => void): void {
+/** Calls `f` when an Electron window closes or loads a new page, whose own sessions are gone (no Electron here: duck-typed). Returns the unsubscribe. */
+function onGone(window: unknown, f: () => void): () => void {
   let done = false;
   const once = () => {
     if (done) return;
@@ -155,8 +173,15 @@ function onGone(window: unknown, f: () => void): void {
     f();
   };
   const w = window as (Once & { webContents?: Once }) | null;
+  // Kept: a closed window no longer gives its contents.
+  const contents = w?.webContents;
   w?.once?.("closed", once);
-  w?.webContents?.once?.("did-navigate", once);
+  contents?.once?.("did-navigate", once);
+  return () => {
+    done = true;
+    w?.off?.("closed", once);
+    contents?.off?.("did-navigate", once);
+  };
 }
 
 const finite = (args: BridgeArgs, key: string): number => {

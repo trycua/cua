@@ -81,16 +81,13 @@ public enum LaunchAgentRegistration {
         return step
     }
 
+    /// How long `launchctl` may take: `kickstart -k` waits for the old
+    /// process to end, which launchd forces after 20 seconds.
+    static let launchctlTimeout: TimeInterval = 30
+
     /// Whether launchd has `gui/<uid>/<label>` loaded (`launchctl print`
     /// succeeds), running or not. Blocks: call off the main thread.
     public static func isLoaded(label: String) -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-        p.arguments = ["print", "gui/\(getuid())/\(label)"]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        guard (try? p.run()) != nil else { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+        BoundedProcess.run("/bin/launchctl", ["print", "gui/\(getuid())/\(label)"], timeout: launchctlTimeout).status == 0
     }
 }

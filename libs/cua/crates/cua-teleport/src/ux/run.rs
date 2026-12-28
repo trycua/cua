@@ -41,6 +41,15 @@ pub struct RunEvent {
     pub total_bytes: u64,
 }
 
+/// One host item the Space confirmed it received.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentItem {
+    /// Host path (the consent item's key).
+    pub source: String,
+    /// Guest path it landed at, after any conflict renaming.
+    pub dest: String,
+}
+
 /// What a run did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunReport {
@@ -48,8 +57,8 @@ pub struct RunReport {
     pub app_id: String,
     /// Installed (or already present) installable ids.
     pub installed: Vec<String>,
-    /// Guest paths of sent files and folders.
-    pub sent: Vec<String>,
+    /// Sent files and folders, and where each landed.
+    pub sent: Vec<SentItem>,
     /// State items the Space imported.
     pub imported: Vec<String>,
     /// State items it skipped, with reasons.

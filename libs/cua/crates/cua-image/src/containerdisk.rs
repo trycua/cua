@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use cua_vmm::VmmError;
+use cua_vmm::disk_image::{AdmittedDisk, DiskFormat};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -62,8 +64,83 @@ fn is_disk_entry(path: &Path) -> bool {
     s == CONTAINER_DISK_PATH
 }
 
+/// What admitted the disk of a cache entry (`admission.json` beside it): the
+/// file that was checked, so a later pull notices another one in its place.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Admission {
+    version: u32,
+    format: DiskFormat,
+    size: u64,
+    mtime_ns: u128,
+}
+
+impl Admission {
+    const VERSION: u32 = 1;
+    const FILE: &str = "admission.json";
+
+    /// Checks `disk`'s header and describes the file.
+    fn of(disk: &Path) -> Result<Self> {
+        let admitted = AdmittedDisk::admit(disk)?;
+        let meta = std::fs::metadata(admitted.path())?;
+        Ok(Self {
+            version: Self::VERSION,
+            format: admitted.format(),
+            size: meta.len(),
+            mtime_ns: meta
+                .modified()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        })
+    }
+
+    fn recorded(dir: &Path) -> Option<Self> {
+        serde_json::from_slice(&std::fs::read(dir.join(Self::FILE)).ok()?).ok()
+    }
+
+    fn record(&self, dir: &Path) -> Result<()> {
+        let tmp = dir.join("admission.json.partial");
+        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        std::fs::rename(tmp, dir.join(Self::FILE))?;
+        Ok(())
+    }
+}
+
+/// Whether the cached disk in `dir` can be used as it is: its header is
+/// checked again on every use (the record alone proves nothing), and it is
+/// the file that was admitted.
+fn cached(dir: &Path, disk: &Path) -> bool {
+    Admission::recorded(dir).is_some_and(|was| Admission::of(disk).is_ok_and(|now| now == was))
+}
+
+/// [`cached`], settling an entry that is not, under its lock: a disk from
+/// before admissions were recorded is admitted now, one that is refused is
+/// deleted, and one that is not the file recorded is pulled again (over it).
+fn settle(dir: &Path, disk: &Path) -> Result<bool> {
+    if !disk.exists() {
+        return Ok(false);
+    }
+    match Admission::of(disk) {
+        Ok(now) if !dir.join(Admission::FILE).exists() => {
+            now.record(dir)?;
+            Ok(true)
+        }
+        Ok(now) => Ok(Admission::recorded(dir) == Some(now)),
+        Err(e @ ImageError::Vmm(VmmError::Refused(_))) => {
+            tracing::warn!(disk = %disk.display(), error = %e, "removing an unsafe disk from the image cache");
+            std::fs::remove_file(disk)?;
+            // Its record too: the next pull may fail and leave nothing.
+            let _ = std::fs::remove_file(dir.join(Admission::FILE));
+            Ok(false)
+        }
+        // Unreadable now says nothing about what it is.
+        Err(e) => Err(e),
+    }
+}
+
 /// Extract `disk/disk.img` from a (possibly gzipped) layer tar into `dest`.
-/// Returns `false` when the layer does not contain it.
+/// Returns `false` when the layer does not contain it. The disk is admitted
+/// ([`AdmittedDisk::admit`]) before it gets its name: one that refers to
+/// other files, or is no qcow2 or raw disk, is an error and leaves nothing.
 pub fn extract_disk(layer: &Path, dest: &Path) -> Result<bool> {
     extract_disk_counting(layer, dest, Arc::default())
 }
@@ -80,6 +157,10 @@ fn extract_disk_counting(layer: &Path, dest: &Path, read: Arc<AtomicU64>) -> Res
                     std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
                 std::io::copy(&mut entry, &mut out)?;
                 out.flush()?;
+            }
+            if let Err(e) = AdmittedDisk::admit(&tmp) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
             }
             std::fs::rename(tmp, dest)?;
             return Ok(true);
@@ -154,7 +235,8 @@ pub fn pack(disk: &Path, arch: &str, out_dir: &Path) -> Result<PackedImage> {
 /// Pull a containerDisk for `linux/<arch>` and return the cached qcow2.
 ///
 /// Cached per platform-manifest digest at `~/.cua/images/disks/<hex>/disk.qcow2`
-/// (so a moving tag re-pulls only when it changes).
+/// (so a moving tag re-pulls only when it changes). A disk is returned only
+/// once admitted, from the cache too ([`Admission`]).
 pub async fn pull(
     client: &RegistryClient,
     cache: &ImageCache,
@@ -164,16 +246,16 @@ pub async fn pull(
     let (pinned, manifest, digest) = client.resolve_platform(reference, arch).await?;
     let dir = cache.disk_dir(&digest)?;
     let disk = dir.join("disk.qcow2");
-    if disk.exists() {
+    if cached(&dir, &disk) {
         cache.record_ref(reference, &digest)?;
         cua_vmm::disk::mark_used(&dir);
         return Ok(disk);
     }
     let lock_path = dir.join(".lock");
-    let disk_done = disk.clone();
+    let (dir_done, disk_done) = (dir.clone(), disk.clone());
     let Some(_lock) = CacheLock::acquire(
         &lock_path,
-        move || disk_done.exists(),
+        move || cached(&dir_done, &disk_done),
         Duration::from_secs(6 * 3600),
     )
     .await?
@@ -181,7 +263,7 @@ pub async fn pull(
         cua_vmm::disk::mark_used(&dir);
         return Ok(disk);
     };
-    if disk.exists() {
+    if settle(&dir, &disk)? {
         cua_vmm::disk::mark_used(&dir);
         return Ok(disk);
     }
@@ -230,9 +312,15 @@ pub async fn pull(
         .map_err(|e| ImageError::Registry(e.to_string()));
         let _ = std::fs::remove_file(&blob);
         let _ = std::fs::remove_file(disk.with_extension("partial"));
-        let found = found??;
+        let found = found?.map_err(|e| match e {
+            ImageError::Vmm(VmmError::Refused(why)) => {
+                VmmError::Refused(format!("{reference}: {why}")).into()
+            }
+            e => e,
+        })?;
         progress.extract_done(layer.size);
         if found {
+            Admission::of(&disk)?.record(&dir)?;
             cache.record_ref(reference, &digest)?;
             cua_vmm::disk::mark_used(&dir);
             return Ok(disk);
@@ -366,7 +454,7 @@ impl cua_vmm::DiskResolver for ContainerDiskResolver {
         match creds {
             None => self.resolve(reference, arch).await,
             Some(c) => {
-                let client = RegistryClient::with_credentials(c.clone());
+                let client = RegistryClient::with_credentials(c, reference);
                 Ok(pull(&client, &self.cache, reference, arch.oci()).await?)
             }
         }
@@ -486,6 +574,29 @@ mod tests {
         // Deterministic: packing again yields the same digest.
         let again = pack(&disk, "arm64", &d.path().join("out2")).unwrap();
         assert_eq!(again.layers[0].0.digest, desc.digest);
+    }
+
+    /// Whatever a layer holds is checked before it gets a name a later step
+    /// would open, and nothing of a refused disk is left.
+    #[test]
+    fn extract_refuses_a_disk_that_refers_to_other_files() {
+        let d = tempfile::tempdir().unwrap();
+        for (i, text) in ["# Disk DescriptorFile\nversion=1\n", "KDMV"]
+            .iter()
+            .enumerate()
+        {
+            let disk = d.path().join(format!("in-{i}"));
+            std::fs::write(&disk, text).unwrap();
+            let out = d.path().join(format!("out-{i}"));
+            let img = pack(&disk, "arm64", &out).unwrap();
+            let dest = out.join("disk.qcow2");
+            let err = extract_disk(&img.layers[0].1, &dest).unwrap_err();
+            assert!(
+                matches!(err, ImageError::Vmm(VmmError::Refused(_))),
+                "{err:?}"
+            );
+            assert!(!dest.exists() && !dest.with_extension("partial").exists());
+        }
     }
 
     #[test]

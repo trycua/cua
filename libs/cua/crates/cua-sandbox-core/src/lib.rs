@@ -81,6 +81,7 @@ pub use sandbox::{
     ENV_PORT, Forward, ForwardVia, ImageLayer, LocalExpiry, MISSING, NetworkMode, PortTarget,
     Probe, ProviderKind, RegistryCredentials, SPACESD_READY_TIMEOUT, Sandbox, SandboxInfo,
     Sandboxes, SandboxesBuilder, Service, Sidecar, Status, Tunnel, placement_of_backend,
+    strip_backend_prefix,
 };
 /// The one "Cua Cloud has ended" message: every Cua Cloud (`on="cloud"`,
 /// `cloud:` refs, `pool:<name>` images) entry point in the SDKs, the CLI, the

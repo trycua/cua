@@ -8,7 +8,7 @@ use core_graphics::{
     event::{CGEvent, CGEventFlags},
     event_source::CGEventSource,
 };
-use cua_driver_core::{desktop_state::Dispatch, security_prompt::PromptInput};
+use cua_driver_core::{desktop_state::Dispatch, os::Refusal, security_prompt::PromptInput};
 use foreign_types::ForeignType;
 use std::sync::{Arc, Mutex};
 
@@ -36,19 +36,31 @@ pub fn is_screen_sharing_pid(pid: i32) -> bool {
     key_forwarder_for_pid(pid) == Some(KeyForwarder::ScreenSharing)
 }
 
-/// An app that is an input forwarder rather than a text consumer: it relays
-/// physical virtual-key transitions to a guest and ignores the Unicode string
-/// attached to a synthetic keycode-0 event, so ordinary PID-routed text
-/// arrives as repeated A keys. Keep these special cases explicit so ordinary
-/// PID-routed text input retains its layout-independent Unicode path.
+/// An app that sends physical keycodes on to another system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyForwarder {
     ScreenSharing,
-    /// Xcode's Simulator: every character typed into an iOS app arrived as
-    /// the A key (`abc` became `Aaa`, or `ㅁㅁㅁ` on a Korean guest keyboard).
     IosSimulator,
 }
 
+impl KeyForwarder {
+    /// Background events carry no physical keycodes.
+    pub(crate) fn refusal(self) -> Refusal {
+        let (app, reason) = match self {
+            Self::ScreenSharing => ("Screen Sharing", "SCREEN_SHARING_REQUIRES_FOREGROUND_HID"),
+            Self::IosSimulator => ("the iOS Simulator", "IOS_SIMULATOR_REQUIRES_FOREGROUND_HID"),
+        };
+        Refusal::background(format!(
+            "{app} forwards physical keycodes, which background events do not carry"
+        ))
+        .reason(reason)
+    }
+}
+
+/// The apps that send physical keycodes on to another system. A Unicode string
+/// is attached to a synthetic keycode-0 event, so ordinary PID-routed text
+/// arrives there as repeated A keys: `abc` typed into an iOS app in Xcode's
+/// Simulator became `Aaa`, or `ㅁㅁㅁ` on a Korean guest keyboard.
 fn key_forwarder_for_bundle_id(bundle_id: &str) -> Option<KeyForwarder> {
     match bundle_id {
         SCREEN_SHARING_BUNDLE_ID => Some(KeyForwarder::ScreenSharing),
@@ -484,7 +496,7 @@ pub fn type_text_global(
 /// transitions.
 ///
 /// This is reserved for a caller that has guarded the exact target with
-/// `with_foreground_hid_activation`. Remote-input clients such as Screen
+/// `ForegroundHold`. Remote-input clients such as Screen
 /// Sharing forward virtual keycodes and modifier transitions, not the Unicode
 /// payload carried by keycode 0, so the ordinary text synthesis path cannot be
 /// used for them.
@@ -1371,7 +1383,8 @@ mod tests {
     /// named by keycode-free names ("return") so the layout is not consulted.
     #[test]
     fn hid_key_primitives_send_nothing_to_a_security_prompt() {
-        use crate::security_prompt::{fixture::PromptShown, PromptProtected};
+        use crate::security_prompt::fixture::PromptShown;
+        use cua_driver_core::os::{Refusal, RefusalCode};
         type Primitive = fn(PromptInput) -> anyhow::Result<()>;
         let primitives: [(&str, Primitive); 4] = [
             ("press_key_global", |prompt| {
@@ -1391,12 +1404,10 @@ mod tests {
         for (name, primitive) in primitives {
             let capture = hid_sink::Capture::start();
             let error = primitive(PromptInput::Refuse).expect_err(name);
-            assert_eq!(
-                error
-                    .downcast_ref::<PromptProtected>()
-                    .map(|p| p.owner.as_str()),
-                Some("SecurityAgent"),
-                "{name}: {error}"
+            let refusal = Refusal::from(error);
+            assert!(
+                refusal.is(RefusalCode::SecurityPromptProtected),
+                "{name}: {refusal}"
             );
             assert_eq!(capture.posted(), 0, "{name} typed into the prompt");
             drop(capture);

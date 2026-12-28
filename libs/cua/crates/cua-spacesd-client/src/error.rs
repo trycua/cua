@@ -51,6 +51,20 @@ impl std::fmt::Display for ErrorDetails {
     }
 }
 
+/// `text` from the guest, safe to print: control characters other than line
+/// breaks and tabs (terminal escape sequences start with one) and
+/// bidirectional overrides become U+FFFD.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => '\u{fffd}',
+            c if c.is_control() => '\u{fffd}',
+            c => c,
+        })
+        .collect()
+}
+
 /// Every error the env client can return.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -263,11 +277,11 @@ pub fn error_info(status: &tonic::Status) -> Option<ErrorInfo> {
 /// client-side transport failure, the innermost cause (`broken pipe`,
 /// `connection refused`). Never the `Debug` dump of the source chain.
 pub fn status_text(status: &tonic::Status) -> String {
-    let message = status.message().trim();
+    let message = printable(status.message().trim());
     let message = if message.is_empty() {
         format!("{:?}", status.code())
     } else {
-        message.to_string()
+        message
     };
     match transport_cause(status) {
         Some(cause) if !message.contains(&cause) => format!("{message} ({cause})"),
@@ -352,7 +366,7 @@ pub fn from_status(status: &tonic::Status) -> Error {
     let Some(info) = info else {
         let details = ErrorDetails {
             code,
-            message: status.message().to_string(),
+            message: printable(status.message()),
             metadata: HashMap::new(),
         };
         return match status.code() {
@@ -362,14 +376,20 @@ pub fn from_status(status: &tonic::Status) -> Error {
         };
     };
     let message = if info.message.is_empty() {
-        status.message().to_string()
+        printable(status.message())
     } else {
-        info.message.clone()
+        printable(&info.message)
     };
     let details = ErrorDetails {
         code,
         message,
         metadata: info.metadata.clone(),
+    };
+    let meta_text = |k: &str| {
+        info.metadata
+            .get(k)
+            .map(|v| printable(v))
+            .unwrap_or_default()
     };
     let meta_u64 = |k: &str| info.metadata.get(k).and_then(|v| v.parse::<u64>().ok());
     match ErrorReason::try_from(info.reason).unwrap_or(ErrorReason::Unspecified) {
@@ -392,16 +412,8 @@ pub fn from_status(status: &tonic::Status) -> Error {
         ErrorReason::IsADirectory => Error::IsADirectory(details),
         ErrorReason::DiskFull => Error::DiskFull(details),
         ErrorReason::ChecksumMismatch => Error::ChecksumMismatch {
-            expected: info
-                .metadata
-                .get("expected_sha256")
-                .cloned()
-                .unwrap_or_default(),
-            actual: info
-                .metadata
-                .get("actual_sha256")
-                .cloned()
-                .unwrap_or_default(),
+            expected: meta_text("expected_sha256"),
+            actual: meta_text("actual_sha256"),
         },
         ErrorReason::SessionNotFound => Error::SessionNotFound(details),
         ErrorReason::OffsetMismatch => Error::OffsetMismatch {
@@ -515,6 +527,29 @@ mod tests {
         );
         assert!(!is_h2_flood_goaway(&with_info));
         assert!(!Error::from(with_info).is_retryable());
+    }
+
+    #[test]
+    fn a_guests_message_cannot_drive_the_terminal() {
+        let evil = "no\u{1b}]52;c;cm0=\u{7}\u{9b}2J\rok\u{202e}\n\tnext";
+        let clean = "no\u{fffd}]52;c;cm0=\u{fffd}\u{fffd}2J\u{fffd}ok\u{fffd}\n\tnext";
+        let plain = Error::from(tonic::Status::not_found(evil));
+        assert_eq!(plain.details().unwrap().message, clean);
+        let typed = Error::from(status_with_reason(
+            tonic::Code::NotFound,
+            ErrorReason::PathNotFound,
+            evil,
+            [],
+        ));
+        assert_eq!(typed.details().unwrap().message, clean);
+        let sums = Error::from(status_with_reason(
+            tonic::Code::DataLoss,
+            ErrorReason::ChecksumMismatch,
+            "",
+            [("expected_sha256".to_string(), evil.to_string())],
+        ));
+        assert!(!sums.to_string().contains('\u{1b}'));
+        assert_eq!(status_text(&tonic::Status::not_found(evil)), clean);
     }
 
     #[test]

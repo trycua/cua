@@ -4,7 +4,7 @@ Simple cua-bench task that installs the open-source [KiCad](https://www.kicad.or
 
 ## Task
 
-- **Setup**: KiCad is launched (use env image `cua-xfce-kicad:latest` so KiCad is pre-installed).
+- **Setup**: KiCad is installed in the default Linux image (`ghcr.io/trycua/linux:24.04`), then launched.
 - **Goal**: Create schematics and export netlists in KiCad format to `~/output.net`. Variant 0: specific circuit; variant 1: empty project.
 - **Verification**: Parses the .net file: variant 0 checks component counts; variant 1 passes if a valid KiCad .net file was produced.
 

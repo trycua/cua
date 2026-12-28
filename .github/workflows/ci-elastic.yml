@@ -76,8 +76,9 @@ jobs:
             pkg-config libssl-dev libx11-dev libxkbcommon-dev libxcb1-dev libx11-xcb-dev libxkbcommon-x11-dev libxrandr-dev libxi-dev libudev-dev libxext-dev libxtst-dev libdbus-1-dev
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: 1.97.1
           components: clippy, rustfmt
       - uses: ./.github/actions/rust-cache
         with:

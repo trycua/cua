@@ -17,7 +17,7 @@ default = []
 keyvault-client = ["dep:cua-keyvault", "dep:async-trait", "dep:tokio"]
 # The first-run "Command line" step (put the bundled `cua` on PATH) both
 # shells run: file writes and `cua --version`, so not for wasm.
-installer = ["dep:tokio", "tokio/process", "tokio/time", "tokio/fs"]
+installer = ["dep:tokio", "tokio/process", "tokio/time", "tokio/fs", "tokio/io-util"]
 # Sends the core's telemetry signals (`telemetry::record`) on a
 # cua-telemetry client: both shells enable it, the wasm build does not.
 telemetry = ["dep:cua-telemetry"]

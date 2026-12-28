@@ -265,11 +265,6 @@ impl PerceptionClient {
         self.config.is_some()
     }
 
-    /// The verified worker configuration, when an extension is installed.
-    pub fn worker_config(&self) -> Option<&PerceptionWorkerConfig> {
-        self.config.as_deref()
-    }
-
     /// Cancel any in-flight request and synchronously drop an idle worker.
     pub fn shutdown_now(&self) {
         self.state.shutdown_now();
@@ -1150,13 +1145,38 @@ fn fixture_python_config_from(
     ];
     #[cfg(not(target_os = "macos"))]
     let candidates = ["/usr/bin/python3", "/usr/local/bin/python3"];
+    // The selected Command Line Tools can live outside /Library. Execute
+    // the interpreter directly because the system shim needs xcrun.
+    #[cfg(target_os = "macos")]
+    let selected = std::process::Command::new("/usr/bin/xcode-select")
+        .arg("-p")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+        .filter(|p| p.is_absolute() && p.join("usr/bin/python3").is_file());
+    #[cfg(target_os = "macos")]
+    let mut candidates = selected
+        .iter()
+        .map(|root| root.join("usr/bin/python3"))
+        .chain(candidates.into_iter().map(PathBuf::from));
+    #[cfg(not(target_os = "macos"))]
+    let mut candidates = candidates.into_iter().map(PathBuf::from);
     let interpreter = candidates
-        .into_iter()
-        .map(PathBuf::from)
         .find(|candidate| validate_fixture_path(candidate, true).is_ok())
         .ok_or_else(|| "no trusted fixture python interpreter is installed".to_owned())?;
     let resolved_interpreter = validate_fixture_path(&interpreter, true)?;
     let readable_roots = host_python_readable_roots();
+    #[cfg(target_os = "macos")]
+    let readable_roots = readable_roots
+        .into_iter()
+        .chain(
+            selected
+                .iter()
+                .map(|root| root.join("Library/Frameworks/Python3.framework"))
+                .filter(|p| p.is_dir()),
+        )
+        .collect();
     #[cfg(target_os = "macos")]
     let executable_paths = {
         let mut paths: Vec<_> = macos_fixture_executable_candidates(&interpreter)
@@ -1179,7 +1199,7 @@ fn fixture_python_config_from(
 
 #[cfg(all(test, unix, target_os = "macos"))]
 fn macos_fixture_executable_candidates(interpreter: &std::path::Path) -> Vec<PathBuf> {
-    vec![
+    let mut paths=vec![
         interpreter.to_path_buf(),
         PathBuf::from("/usr/bin/env"),
         PathBuf::from("/usr/bin/python3"),
@@ -1192,7 +1212,14 @@ fn macos_fixture_executable_candidates(interpreter: &std::path::Path) -> Vec<Pat
         PathBuf::from("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/bin/python3.9"),
         PathBuf::from("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Python3"),
         PathBuf::from("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python"),
-    ]
+    ];
+    if let Some(root) = interpreter.ancestors().nth(3) {
+        let framework = root.join("Library/Frameworks/Python3.framework/Versions/Current");
+        for name in ["Python3", "Resources/Python.app/Contents/MacOS/Python"] {
+            paths.push(framework.join(name));
+        }
+    }
+    paths
 }
 
 #[cfg(all(test, unix))]

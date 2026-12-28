@@ -417,6 +417,7 @@ async fn register(
         version: String::new(),
         connected_at: None,
         url: format!("{}/m/{id}", st.public_url),
+        share_label: None,
         allow,
         viewers: vec![],
         clients: vec![],

@@ -40,6 +40,8 @@ use cua_sandbox_core::Error;
 use cua_sandbox_core::byoc::{CloudConnected, CloudNext, CloudProvider, ConnectRequest, status};
 
 use crate::api::{CloudApi, Result, Tested};
+#[cfg(feature = "federation")]
+use crate::bootstrap::sh_word;
 use crate::manager::Clouds;
 use crate::model::{self, Connection, MaxSize};
 
@@ -389,7 +391,7 @@ async fn connect_sealed(
     let line = |budget: Option<f64>| {
         let mut s = format!("cua cloud connect {name} --sealed --token-stdin");
         if !candidate.region.is_empty() {
-            s.push_str(&format!(" --region {}", candidate.region));
+            s.push_str(&format!(" --region {}", sh_word(&candidate.region)));
         }
         match budget {
             Some(b) => s.push_str(&format!(" --budget {b}")),
@@ -1003,7 +1005,7 @@ impl Fed {
     /// run; `holes`: placeholders for what a person still has to give.
     fn flags(self, ids: &Ids, project: Option<&str>, holes: bool) -> String {
         let flag = |name: &str, key: &str, hole: &str| match ids.get(key) {
-            Some(v) => format!(" --{name} {v}"),
+            Some(v) => format!(" --{name} {}", sh_word(v)),
             None if holes && !hole.is_empty() => format!(" --{name} {hole}"),
             None => String::new(),
         };
@@ -1014,13 +1016,13 @@ impl Fed {
                 if let (Some(a), Some(r)) = (ids.get("account_id"), ids.get("role_arn"))
                     && *r != crate::federation::aws_role_arn(a)
                 {
-                    s.push_str(&format!(" --role-arn {r}"));
+                    s.push_str(&format!(" --role-arn {}", sh_word(r)));
                 }
                 s
             }
             Fed::Gcp => {
                 let project = project
-                    .map(|p| format!(" --project {p}"))
+                    .map(|p| format!(" --project {}", sh_word(p)))
                     .unwrap_or_default();
                 format!(
                     "{project}{}{}",
@@ -1079,7 +1081,7 @@ impl Command<'_> {
         let mut s = format!(
             "cua cloud connect {}{oidc} --region {}",
             self.fed.name(),
-            self.region
+            sh_word(self.region)
         );
         match self.budget {
             Some(b) => s.push_str(&format!(" --budget {b}")),
@@ -1127,9 +1129,10 @@ fn aws_trust_step(region: &str, issuer_base: &str, acct: &str, then: String) -> 
                 "https://{region}.console.aws.amazon.com/cloudshell/home?region={region}"
             )),
             paste: Some(format!(
-                "curl -fsSL '{base}/v1/templates/aws.yaml?acct={acct}' -o cua-spaces.yaml && \
+                "curl -fsSL {} -o cua-spaces.yaml && \
                  aws cloudformation deploy --stack-name {} --template-file cua-spaces.yaml \
                  --capabilities CAPABILITY_NAMED_IAM --region {region}",
+                sh_word(&format!("{base}/v1/templates/aws.yaml?acct={acct}")),
                 aws::STACK_NAME
             )),
             why: format!(
@@ -1375,8 +1378,19 @@ async fn connect_oidc(
         .filter(|r| !r.trim().is_empty())
         .or_else(|| server.as_ref().and_then(|s| s.region.clone()))
         .or_else(|| carried.map(|l| l.region.clone()))
+        .map(|r| r.trim().to_string())
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| fed.default_region().into());
+    // It names a host in the links a person opens.
+    if !region
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(Error::InvalidArgument(format!(
+            "{region:?} is not a {} region",
+            p.title()
+        )));
+    }
     let budget = limits
         .budget
         .or_else(|| server.as_ref().and_then(|s| s.limits.budget_usd_month))

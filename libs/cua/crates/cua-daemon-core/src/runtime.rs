@@ -337,9 +337,11 @@ struct Handle {
 
 /// What the persisted state says about the sandbox behind a handle key.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Incarnation {
+pub(crate) enum Incarnation {
     /// The state file of this very ref: its creation time and ports, which
-    /// are written once, when the sandbox is created.
+    /// say which sandbox it is (up to the first `|`, written once, when it
+    /// is created) and where its current run listens (the rest, written on
+    /// every boot).
     Is(String),
     /// No state file (an ephemeral sandbox, an orphan the local runtime
     /// lists, a direct connection kept in memory).
@@ -356,11 +358,29 @@ impl Incarnation {
     /// was before handles carried one.
     fn replaced_by(&self, now: &Incarnation) -> bool {
         match (self, now) {
-            (Incarnation::Is(was), Incarnation::Is(is)) => was != is,
+            (Incarnation::Is(was), Incarnation::Is(is)) => {
+                was.split('|').next() != is.split('|').next()
+            }
             (Incarnation::Is(_), Incarnation::Absent) => true,
             _ => false,
         }
     }
+
+    /// Whether a handle made for `self` dials an earlier run of the same
+    /// sandbox: it booted again behind this runtime, on another address.
+    fn moved_to(&self, now: &Incarnation) -> bool {
+        !self.replaced_by(now)
+            && matches!((self, now), (Incarnation::Is(was), Incarnation::Is(is)) if was != is)
+    }
+}
+
+/// The run of a Space a share's port forward leads to
+/// ([`Runtime::share_run`]).
+#[cfg(feature = "spaces")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShareRun {
+    incarnation: Incarnation,
+    off: bool,
 }
 
 struct Inner {
@@ -369,10 +389,13 @@ struct Inner {
     env_probe_timeout: Duration,
     handles: Mutex<HashMap<String, Handle>>,
     envs: tokio::sync::Mutex<HashMap<String, SpacesdAttachment>>,
-    forwards: Mutex<HashMap<String, Forward>>,
+    /// Open forwards by id, each with the ref of the sandbox it goes to.
+    forwards: Mutex<HashMap<String, (String, Forward)>>,
     /// Local public URLs this runtime hosts (the daemon's; an embedded
     /// runtime's only when no daemon can be reached).
     shares: crate::shares::Shares,
+    /// Service credentials the daemon's passthrough accepts.
+    service_grants: crate::service_grants::ServiceGrants,
     /// This runtime is the daemon's: it hosts local public URLs itself.
     share_host: std::sync::atomic::AtomicBool,
     /// `cua share` records and gateway, once the daemon serves.
@@ -490,6 +513,7 @@ impl Runtime {
                 envs: tokio::sync::Mutex::new(HashMap::new()),
                 forwards: Mutex::new(HashMap::new()),
                 shares: Default::default(),
+                service_grants: Default::default(),
                 share_host: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "spaces")]
                 share_hub: std::sync::OnceLock::new(),
@@ -795,10 +819,52 @@ impl Runtime {
         }
         Incarnation::Is(match &state {
             cua_sandbox_core::SandboxState::Local(l) => {
-                format!("{}|{}|{:?}", l.created_at, l.api_port, l.exposed_ports)
+                format!(
+                    "{}|{}|{}|{:?}",
+                    l.created_at, l.host, l.api_port, l.exposed_ports
+                )
             }
             _ => state.name().to_string(),
         })
+    }
+
+    /// Which run of `key` this is ([`crate::service_grants::RunMark`]).
+    fn run_mark(&self, key: &str) -> crate::service_grants::RunMark {
+        crate::service_grants::RunMark {
+            incarnation: self.incarnation(key),
+            stops: self
+                .inner
+                .sandboxes
+                .state()
+                .load(&Self::state_name(key))
+                .map_or(0, |s| s.stops()),
+            #[cfg(feature = "spaces")]
+            ends: self.inner.spaces.run_ends(key),
+            #[cfg(not(feature = "spaces"))]
+            ends: 0,
+        }
+    }
+
+    /// The qualified ref a service route names a sandbox by: a bare name
+    /// could mean another sandbox later.
+    pub async fn route_key(&self, name: &str) -> Result<String> {
+        self.key(name).await
+    }
+
+    /// The credential of the passthrough route `prefix` (one service of the
+    /// Space `key`), good for that route only and until the Space stops, is
+    /// suspended or is deleted.
+    pub fn grant_service(&self, prefix: &str, key: &str) -> String {
+        self.inner
+            .service_grants
+            .issue(prefix, key, self.run_mark(key))
+    }
+
+    /// Whether `token` is the live credential of the route `prefix`.
+    pub fn service_granted(&self, prefix: &str, token: &str) -> bool {
+        self.inner
+            .service_grants
+            .admits(prefix, token, |key| self.run_mark(key))
     }
 
     /// Drops what is cached for `key` (the handle, its env connection and its
@@ -813,7 +879,19 @@ impl Runtime {
             Some(h) => h.incarnation.clone(),
             None => return false,
         };
-        if !held.replaced_by(&self.incarnation(key)) {
+        let now = self.incarnation(key);
+        if held.moved_to(&now) {
+            // The same sandbox: its shares stay, and only what reached the
+            // earlier run goes.
+            self.refresh_handle(key).await;
+            let mut handles = self.inner.handles.lock().unwrap();
+            if handles.get(key).is_some_and(|h| h.incarnation == held) {
+                // It could not be connected to at its new address.
+                handles.remove(key);
+            }
+            return true;
+        }
+        if !held.replaced_by(&now) {
             return false;
         }
         tracing::debug!(
@@ -830,6 +908,52 @@ impl Runtime {
         for key in keys {
             self.evict_if_stale(&key).await;
         }
+    }
+
+    /// The run of the Space `key` a port forward made now goes to: the
+    /// sandbox, where it listens and whether it is on. Read from its state,
+    /// so it changes whoever stops or starts it: this runtime, the Spaces
+    /// runtime or another process.
+    #[cfg(feature = "spaces")]
+    pub(crate) fn share_run(&self, key: &str) -> ShareRun {
+        ShareRun {
+            incarnation: self.incarnation(key),
+            off: self.owns_state(key)
+                && self
+                    .inner
+                    .sandboxes
+                    .power_state(&Self::state_name(key))
+                    .is_some_and(cua_sandbox_core::PowerState::is_off),
+        }
+    }
+
+    /// [`Self::share_run`] of a Space that is on, or why nothing of it can
+    /// be reached: the ports of one that is off may be another program's by
+    /// now. A record that says off is checked with the engine first.
+    #[cfg(feature = "spaces")]
+    pub(crate) async fn share_run_on(&self, key: &str) -> Result<ShareRun> {
+        let mut run = self.share_run(key);
+        if run.off {
+            let _ = self.inner.sandboxes.get(&Self::state_name(key)).await;
+            run = self.share_run(key);
+        }
+        if run.off {
+            return Err(Error::InvalidArgument(format!(
+                "{key} is not running; start it to share its ports"
+            )));
+        }
+        Ok(run)
+    }
+
+    /// Closes the forwards the share gateway holds into the Space `key`: they
+    /// lead to a run that ended. Its shares stay and reach the next run.
+    fn close_share_forwards(&self, key: &str) {
+        #[cfg(feature = "spaces")]
+        if let Some(hub) = self.inner.share_hub.get() {
+            hub.close_forwards(self, key);
+        }
+        #[cfg(not(feature = "spaces"))]
+        let _ = key;
     }
 
     /// Drops everything this runtime caches for `key`.
@@ -1180,6 +1304,12 @@ impl Runtime {
         let key = self.key(name).await?;
         let ended = self.delete_sandbox(&key).await;
         if ended.is_ok() {
+            // A port the sandbox had may be another one's next.
+            self.inner
+                .forwards
+                .lock()
+                .unwrap()
+                .retain(|_, (of, _)| *of != key);
             self.forget_space(&key).await;
         }
         ended
@@ -1561,6 +1691,7 @@ impl Runtime {
     /// Suspends.
     pub async fn suspend(&self, name: &str) -> Result<()> {
         let key = self.key(name).await?;
+        self.inner.service_grants.revoke(&key);
         let sandbox = match self.handle(&key).await {
             Ok(s) => s,
             // Already suspended (nothing to attach to): nothing to do but go
@@ -1570,6 +1701,7 @@ impl Runtime {
                 if !self.owns_state(&key) {
                     return Err(e);
                 }
+                self.close_share_forwards(&key);
                 return Ok(self
                     .inner
                     .sandboxes
@@ -1577,7 +1709,9 @@ impl Runtime {
                     .await?);
             }
         };
-        Ok(sandbox.suspend().await?)
+        let suspended = sandbox.suspend().await;
+        self.close_share_forwards(&key);
+        Ok(suspended?)
     }
 
     /// Resumes.
@@ -1640,6 +1774,7 @@ impl Runtime {
     /// do not wait on a `DetachVolume` RPC against a frozen guest.
     #[cfg(feature = "spaces")]
     async fn prepare_space_boot(&self, key: &str, paused: bool) {
+        self.close_share_forwards(key);
         if paused {
             let _ = self.spaces().forget_connection(key).await;
         } else {
@@ -1651,6 +1786,7 @@ impl Runtime {
     /// or microVM picks them on every boot): point its cached handle and env
     /// connection at the endpoints its record now holds.
     async fn refresh_handle(&self, key: &str) {
+        self.close_share_forwards(key);
         // Direct handles keep their bearer token only in memory (the state file
         // records only the URL) and never have local container/VM ports to
         // re-read; never replace or evict them here.
@@ -1675,6 +1811,14 @@ impl Runtime {
             Err(_) => None,
         };
         let mut handles = self.inner.handles.lock().unwrap();
+        if handles
+            .get(key)
+            .is_some_and(|h| h.incarnation.moved_to(&incarnation))
+        {
+            // Local public URLs name the host port of the run they were made
+            // for.
+            self.inner.shares.revoke_sandbox(key);
+        }
         match fresh {
             Some(fresh) => {
                 if let Some(h) = handles.get_mut(key) {
@@ -1738,6 +1882,7 @@ impl Runtime {
     }
 
     async fn forget(&self, name: &str) {
+        self.inner.service_grants.revoke(name);
         self.inner.envs.lock().await.remove(name);
         self.inner.handles.lock().unwrap().remove(name);
     }
@@ -2006,7 +2151,8 @@ impl Runtime {
 
     /// Forwards a loopback port to guest `port`.
     pub async fn forward(&self, name: &str, port: u16) -> Result<ForwardInfo> {
-        let fwd = self.handle(name).await?.tunnel().forward(port).await?;
+        let key = self.key(name).await?;
+        let fwd = self.handle(&key).await?.tunnel().forward(port).await?;
         let info = ForwardInfo {
             id: String::new(),
             guest_port: fwd.guest_port,
@@ -2017,7 +2163,11 @@ impl Runtime {
             return Ok(info);
         }
         let id = format!("fwd-{:016x}", rand::random::<u64>());
-        self.inner.forwards.lock().unwrap().insert(id.clone(), fwd);
+        self.inner
+            .forwards
+            .lock()
+            .unwrap()
+            .insert(id.clone(), (key, fwd));
         Ok(ForwardInfo { id, ..info })
     }
 

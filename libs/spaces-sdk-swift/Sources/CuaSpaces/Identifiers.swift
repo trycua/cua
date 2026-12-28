@@ -55,6 +55,21 @@ public struct RunID: SpacesIdentifier {
     /// `FRICTION.md` §8 records that cleanup otherwise forces every caller to
     /// hard-code this path; `AgentRun.delete()` is the supported way to use it.
     public var directory: String { "~/.cua/agents/\(rawValue)" }
+
+    /// Whether the harness could have minted this id: 1 to 64 ASCII letters,
+    /// digits, `-` and `_`, the rule cua-agents applies before an id reaches a
+    /// shell. An empty id names the directory that holds every run, and `..`
+    /// or a quote names something else entirely, so no path or command is
+    /// built from an id that fails this.
+    var isWellFormed: Bool {
+        (1...64).contains(rawValue.utf8.count) && rawValue.utf8.allSatisfy {
+            switch $0 {
+            case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"),
+                 UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "-"), UInt8(ascii: "_"): true
+            default: false
+            }
+        }
+    }
 }
 
 /// An rcdp capture target, e.g. `target-172aad9a-…`.

@@ -7,12 +7,10 @@
 use super::mock_cdp::{MockCdpServer, MockEvent, MockReply};
 use super::platform::*;
 use super::session::BrowserEngine;
-use super::tools::{BrowserTool, Kind};
-use crate::consent::{
-    ApprovalBroker, ConsentAction, ConsentRequest, ProtectedConsentProvider, ProviderDecision,
-};
+use super::tools::Kind;
 use crate::protocol::ToolResult;
-use crate::tool::{ProtectedResourceOwnership, Tool};
+use crate::wire::{ConsentAction, ConsentRequest, ProtectedConsentProvider, ProviderDecision};
+
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -101,6 +99,31 @@ fn answer(browser: &Mutex<Browser>, method: &str, session: Option<&str>, p: &Val
             MockReply::ok(json!({}))
                 .with_events(vec![event("Page.javascriptDialogClosed", json!({}))])
         }
+        "Runtime.evaluate" if super::is_internal_view_params(p) => {
+            MockReply::ok(json!({"result":{"value":{"bounds":[
+                {"role":"button","name":"Save","rect":[1,2,30,14],"ref":"#save"}
+            ]}}}))
+        }
+        "Page.getLayoutMetrics" => MockReply::ok(
+            json!({"cssVisualViewport":{"clientWidth":80,"clientHeight":50,"pageX":3,"pageY":70}}),
+        ),
+        "Page.captureScreenshot" => {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            let side = |key: &str, full| p["clip"][key].as_f64().unwrap_or(full) as u32 * 2;
+            let (w, h) = (side("width", 80.), side("height", 50.));
+            let png =
+                crate::image_utils::encode_rgba_to_png(&vec![127; (w * h * 4) as usize], w, h)
+                    .unwrap();
+            let reply = MockReply::ok(json!({"data":STANDARD.encode(png)}));
+            if b.url.ends_with("/navigating") {
+                reply.with_events(vec![event(
+                    "Page.frameNavigated",
+                    json!({"frame":{"id":"next"}}),
+                )])
+            } else {
+                reply
+            }
+        }
         "Runtime.evaluate" => match p["expression"].as_str().unwrap() {
             "document.visibilityState === 'visible'" => {
                 let target = session.and_then(|s| s.strip_prefix("s-"));
@@ -129,9 +152,15 @@ fn answer(browser: &Mutex<Browser>, method: &str, session: Option<&str>, p: &Val
         "Accessibility.getFullAXTree" if session == Some("viewer") => {
             MockReply::ok(json!({"nodes":[{"name":{"value":"Page 1"}}]}))
         }
-        "Accessibility.getFullAXTree" => {
+        "Accessibility.getFullAXTree" if b.pdf => {
             MockReply::ok(json!({"nodes":[{"role":{"value":"Iframe"}}]}))
         }
+        "Accessibility.getFullAXTree" => MockReply::ok(json!({"nodes":[
+            {"role":{"value":"Iframe"},"nodeId":"1","childIds":["2","3"]},
+            {"role":{"value":"button"},"name":{"value":"Ignore"},"ignored":true,"nodeId":"2","childIds":["4"]},
+            {"role":{"value":"link"},"name":{"value":"Help"},"nodeId":"3","parentId":"1"},
+            {"role":{"value":"button"},"name":{"value":"Save"},"nodeId":"4","parentId":"2","backendDOMNodeId":42}
+        ]})),
         "Target.setAutoAttach" if p["autoAttach"] == true => {
             let frame = |url: &str| json!({"sessionId":"viewer", "targetInfo":{"type":"iframe", "url":url}});
             let page = event(
@@ -274,17 +303,66 @@ impl ProtectedConsentProvider for Host {
 }
 
 struct Fixture {
-    engine: Arc<BrowserEngine>,
+    engine: Arc<TestBrowser>,
     browser: Arc<Mutex<Browser>>,
     os: Arc<Os>,
     host: Arc<Host>,
     server: MockCdpServer,
 }
 
-fn engine(os: Arc<Os>, host: Option<Arc<Host>>) -> Arc<BrowserEngine> {
-    let host = host.map(|host| host as Arc<dyn ProtectedConsentProvider>);
-    let broker = Arc::new(ApprovalBroker::new(host));
-    BrowserEngine::new_with_runtime_services(os, broker, Arc::default())
+use crate::wire::Wire;
+struct TestBrowser {
+    inner: Arc<BrowserEngine>,
+    wire: Wire,
+}
+impl std::ops::Deref for TestBrowser {
+    type Target = BrowserEngine;
+    fn deref(&self) -> &BrowserEngine {
+        &self.inner
+    }
+}
+impl TestBrowser {
+    fn new(
+        inner: Arc<BrowserEngine>,
+        host: Option<Arc<dyn ProtectedConsentProvider>>,
+    ) -> Arc<Self> {
+        let wire = Wire::for_browser(inner.clone(), host, true);
+        Arc::new(Self { inner, wire })
+    }
+    fn new_with_grants(
+        os: Arc<Os>,
+        host: Option<Arc<dyn ProtectedConsentProvider>>,
+        grants: Arc<crate::restrictions::TestGrantRegistry>,
+    ) -> Arc<Self> {
+        Self::new(BrowserEngine::new_with_grants(os, None, grants), host)
+    }
+    fn fresh(&self) -> Wire {
+        Wire::for_browser(self.inner.clone(), self.wire.provider.clone(), false)
+    }
+}
+struct Probe(Kind, Arc<TestBrowser>);
+impl Probe {
+    fn new(kind: Kind, os: Arc<TestBrowser>) -> Self {
+        Self(kind, os)
+    }
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let tool = match self.0 {
+            Kind::State => "get_browser_state",
+            Kind::Prepare => "browser_prepare",
+            Kind::Cdp => "browser_cdp",
+        };
+        let owner = args["_transport_session_id"].as_str().map(str::to_owned);
+        self.1
+            .wire
+            .invoke_transport(tool, args, owner.as_deref())
+            .await
+    }
+}
+fn engine(os: Arc<Os>, host: Option<Arc<Host>>) -> Arc<TestBrowser> {
+    TestBrowser::new(
+        BrowserEngine::new(os),
+        host.map(|h| h as Arc<dyn ProtectedConsentProvider>),
+    )
 }
 
 async fn fixture(identity: &'static str, set: impl FnOnce(&mut Os, &mut Host)) -> Fixture {
@@ -357,7 +435,7 @@ impl Fixture {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         data(
-            &BrowserTool::new(Kind::Prepare, self.engine.clone())
+            &Probe::new(Kind::Prepare, self.engine.clone())
                 .invoke(args)
                 .await,
         )
@@ -375,7 +453,7 @@ impl Fixture {
     async fn state(&self, session: &str) -> Value {
         let args = json!({"pid":PID, "window_id":7, "session":session});
         data(
-            &BrowserTool::new(Kind::State, self.engine.clone())
+            &Probe::new(Kind::State, self.engine.clone())
                 .invoke(args)
                 .await,
         )
@@ -394,7 +472,7 @@ impl Fixture {
         let mut args = tab.clone();
         args["method"] = json!(method);
         args["params"] = params;
-        let result = BrowserTool::new(Kind::Cdp, self.engine.clone())
+        let result = Probe::new(Kind::Cdp, self.engine.clone())
             .invoke(args)
             .await;
         (result.is_error != Some(true), data(&result))
@@ -507,7 +585,7 @@ async fn a_host_that_declines_keeps_the_browser_untouched() {
 async fn a_standard_runtime_without_a_grant_or_host_refuses_first() {
     let f = fixture(CHROME, |_, _| {}).await;
     let engine = engine(f.os.clone(), None);
-    let result = BrowserTool::new(Kind::Prepare, engine)
+    let result = Probe::new(Kind::Prepare, engine)
         .invoke(json!({"pid":PID, "window_id":7, "session":session("grant"),
             "strategy":{"kind":"existing_profile"}}))
         .await;
@@ -587,7 +665,7 @@ async fn sessions_share_one_connection_and_cannot_end_each_other_s() {
 
     crate::session::fire_session_end(&first);
     let (_, ended) = f.eval(&one, "1").await;
-    assert_eq!(ended["refusal"]["code"], "browser_binding_stale");
+    assert_eq!(ended["refusal"]["code"], "session_ended");
     assert!(f.eval(&two, "1").await.0);
     crate::session::fire_session_end(&second);
     // Nothing keeps the approved connection after its last session.
@@ -673,15 +751,6 @@ async fn an_electron_app_without_an_endpoint_names_the_isolated_copy() {
 async fn an_isolated_browser_and_its_profile_end_with_the_session() {
     let f = fixture(CHROME, |_, _| {}).await;
     let (run, transport) = (session("isolated"), session("transport"));
-    crate::session::activate_session(
-        &run,
-        None,
-        &transport,
-        false,
-        crate::session::SessionTransport::McpStdio,
-        crate::session::SessionClientKind::Mcp,
-    )
-    .unwrap();
     let request = json!({"allow_launch":true, "profile":{"mode":"isolated_new"},
         "_transport_session_id":transport});
     let prepared = f.prepare(&run, request).await;
@@ -700,20 +769,12 @@ async fn an_isolated_browser_and_its_profile_end_with_the_session() {
     );
     assert_eq!(f.os.running.load(Ordering::SeqCst), 1);
 
-    let owned = |session: &str| {
-        let args = json!({"session":session, "pid":pid, "window_id":7});
-        let tool = BrowserTool::new(Kind::State, f.engine.clone());
-        async move {
-            tool.protected_resource_ownership("private_observation", &args)
-                .await
-        }
-    };
-    assert_eq!(owned(&run).await, ProtectedResourceOwnership::DriverOwned);
-    assert_eq!(owned("other").await, ProtectedResourceOwnership::UserOwned);
-
+    let owned = |id: &str| f.engine.owns_browser(id, pid);
+    assert!(owned(&run));
+    assert!(!owned("other"));
     crate::session::end_session(&run);
     assert_eq!(f.os.running.load(Ordering::SeqCst), 0);
-    assert_eq!(owned(&run).await, ProtectedResourceOwnership::UserOwned);
+    assert!(!owned(&run));
 }
 
 #[tokio::test]
@@ -770,7 +831,7 @@ async fn binding_again_keeps_ids_and_drops_closed_tabs() {
     ];
     let refresh = json!({"pid":PID, "window_id":7, "session":run,
         "refresh_target_id":before["target_id"]});
-    let state = BrowserTool::new(Kind::State, f.engine.clone());
+    let state = Probe::new(Kind::State, f.engine.clone());
     let after = data(&state.invoke(refresh.clone()).await);
     assert_eq!(after["target_id"], before["target_id"]);
     let tabs = after["tabs"].as_array().unwrap();
@@ -800,14 +861,18 @@ async fn a_window_the_process_does_not_own_is_refused() {
 #[tokio::test]
 async fn binding_needs_a_session_and_a_whole_window_anchor() {
     let f = fixture(CHROME, |_, _| {}).await;
-    let tool = BrowserTool::new(Kind::State, f.engine.clone());
+    let tool = Probe::new(Kind::State, f.engine.clone());
     for args in [
         json!({"pid":PID, "session":"s"}),
         json!({"window_id":7, "session":"s"}),
         json!({"pid":PID, "window_id":7, "session":"s", "refresh_target_id":""}),
-        json!({"pid":PID, "window_id":7, "session":"s", "include_screenshot":true}),
+        json!({"pid":PID, "window_id":7, "session":"s", "include_screenshot":"maybe"}),
+        json!({"pid":PID, "window_id":7, "session":"s", "region":{"x":1,"y":2,"width":1,"height":1}}),
+        json!({"pid":PID, "window_id":7, "session":"s", "query":"a".repeat(257)}),
+        json!({"pid":PID, "window_id":7, "session":"s", "expression":"document.cookie"}),
     ] {
-        assert_eq!(data(&tool.invoke(args).await)["code"], "invalid_arguments");
+        let reply = data(&tool.invoke(args.clone()).await);
+        assert_eq!(reply["code"], "invalid_arguments", "{args}: {reply}");
     }
     for args in [
         json!({"pid":PID, "window_id":7}),
@@ -820,8 +885,7 @@ async fn binding_needs_a_session_and_a_whole_window_anchor() {
 #[tokio::test]
 async fn no_browser_tool_waits_in_the_desktop_lane() {
     let f = fixture(CHROME, |_, _| {}).await;
-    let mut registry = crate::tool::ToolRegistry::new();
-    super::tools::register_browser_tools(&f.engine, &mut registry);
+    let registry = f.engine.fresh();
     let mut names: Vec<_> = registry.tool_names().collect();
     names.sort_unstable();
     assert_eq!(
@@ -834,8 +898,10 @@ async fn no_browser_tool_waits_in_the_desktop_lane() {
             json!({"pid":10, "window_id":20, "scope":"desktop"}),
             json!({"pid":10, "delivery_mode":"foreground"}),
         ] {
-            assert!(!crate::tool::requires_desktop_coordination(
-                name, &args, false
+            assert!(!crate::lanes::requires_desktop_coordination(
+                name,
+                &crate::command::Target::from_args(&args),
+                false
             ));
         }
     }
@@ -971,7 +1037,7 @@ async fn a_closed_browser_makes_its_targets_stale() {
     let mut args = tab.clone();
     args["method"] = json!("Runtime.evaluate");
     args["params"] = json!({"expression":"1"});
-    let tool = BrowserTool::new(Kind::Cdp, engine);
+    let tool = Probe::new(Kind::Cdp, engine);
     let mut reply = data(&tool.invoke(args.clone()).await);
     if reply["refusal"].is_null() {
         reply = data(&tool.invoke(args).await);
@@ -985,32 +1051,35 @@ async fn a_closed_browser_makes_its_targets_stale() {
 async fn an_approval_covers_one_tab_and_origin_without_its_address() {
     let f = fixture(CHROME, |_, _| {}).await;
     let mut args = f.tab(&session("scope")).await;
-    let tool = BrowserTool::new(Kind::Cdp, f.engine.clone());
     args["method"] = json!("Page.navigate");
     args["params"] = json!({"url":"https://b.test/next?token=secret"});
-    let adapter = "browser_bound_input";
-    let scope = tool.protected_resource_scope(adapter, &args).await;
-    let scope = scope.unwrap().unwrap();
-    assert_eq!(scope["live_origin"], "https://a.test");
-    assert_eq!(scope["requested_origin"], "https://b.test");
-    assert_eq!(scope["action_class"], "navigation");
-    assert!(!scope.to_string().contains("secret"), "{scope}");
+    let scope = |args: Value| {
+        let engine = f.engine.clone();
+        async move {
+            super::TabTarget::for_host(&args)
+                .origins(args["session"].as_str().unwrap(), &engine)
+                .await
+        }
+    };
+    let scope_value = scope(args.clone()).await.unwrap();
+    assert_eq!(scope_value.0, "https://a.test");
+    assert_eq!(scope_value.1.as_deref(), Some("https://b.test"));
+    assert!(!format!("{scope_value:?}").contains("secret"));
 
     // A dialog blocks the page, so the browser names its address.
     f.eval(&args, "confirm('?')").await;
     let frame_trees = f.calls("Page.getFrameTree");
-    let blocked = tool.protected_resource_scope(adapter, &args).await;
-    assert_eq!(blocked.unwrap().unwrap()["live_origin"], "https://a.test");
+    let blocked = scope(args.clone()).await;
+    assert_eq!(blocked.unwrap().0, "https://a.test");
     assert_eq!(f.calls("Page.getFrameTree"), frame_trees);
 
     args["target_id"] = json!("bt-gone");
-    assert!(tool.protected_resource_scope(adapter, &args).await.is_err());
+    assert!(scope(args).await.is_err());
 }
 
 /// Browser calls through the dispatcher of a runtime with a manifest.
 struct Bounded {
-    registry: crate::tool::ToolRegistry,
-    context: Arc<crate::session_authorization::EffectiveAuthorizationContext>,
+    registry: crate::wire::Wire,
     session: String,
 }
 
@@ -1033,31 +1102,22 @@ allow:
     }
 
     fn with_manifest(f: &Fixture, manifest: &str) -> Self {
-        use crate::authorization::PermissionMode::Bounded;
-        use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
-        use std::time::Duration;
+        use crate::restrictions::PermissionMode::Bounded;
         let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
         std::fs::write(file.path(), manifest).unwrap();
-        let manifest = crate::session_manifest::load_manifest(file.path()).unwrap();
-        let (hour, idle) = (Duration::from_secs(3600), Duration::from_secs(300));
-        let ceiling =
-            SessionModeCeiling::for_trusted_sessions([Bounded], false, hour, idle).unwrap();
-        let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
-            .compatibility_context(Bounded, Some(Arc::new(manifest)))
-            .unwrap();
-        let mut registry = crate::tool::ToolRegistry::new();
-        super::tools::register_browser_tools(&f.engine, &mut registry);
+        let manifest = crate::restrictions::load_manifest(file.path()).unwrap();
+        let mut registry = f.engine.fresh();
+        registry.mode = Bounded;
+        registry.narrow(&manifest);
         Self {
             registry,
-            context,
             session: session("manifest"),
         }
     }
 
     async fn call(&self, tool: &str, mut args: Value) -> Value {
         args["session"] = json!(self.session);
-        let context = self.context.clone();
-        data(&self.registry.invoke_with_context(tool, args, context).await)
+        data(&self.registry.invoke(tool, args).await)
     }
 
     /// Attach, bind, and return a read of the first tab.
@@ -1109,7 +1169,7 @@ async fn a_tab_that_left_its_origins_while_a_command_waited_is_refused() {
     let bounded = Bounded::new(&f);
     let read = bounded.read().await;
     let id = |name: &str| read[name].as_str().unwrap().to_owned();
-    let run = bounded.context.runtime_session_key(&bounded.session);
+    let run = bounded.registry.runtime_session_key(&bounded.session);
     let (target, tab) = f.engine.tab(&run, &id("target_id"), &id("tab_id")).unwrap();
     let page = target.cdp.page(&tab.target).await.unwrap();
     let turn = page.turn.lock().await;
@@ -1146,9 +1206,17 @@ async fn malformed_existing_profile_arguments_return_invalid_arguments() {
         args.as_object_mut()
             .unwrap()
             .extend(request.as_object().unwrap().clone());
-        let raw = BrowserTool::new(Kind::Prepare, f.engine.clone())
-            .invoke(args)
-            .await;
+        let raw = super::tools::BrowserCommand::decode(
+            "browser_prepare",
+            &args,
+            "test",
+            "test",
+            crate::restrictions::PermissionMode::Standard,
+            Default::default(),
+            true,
+        )
+        .err()
+        .expect("malformed typed input");
         assert_eq!(raw.is_error, Some(true), "{request}");
         let reply = data(&raw);
         assert_eq!(reply["code"], "invalid_arguments", "{request}: {reply}");
@@ -1163,7 +1231,7 @@ async fn not_attached_without_grant_is_gate_aware_and_omits_existing_profile_nex
     let engine = engine(f.os.clone(), None);
     let run = session("no-grant");
     let refused = data(
-        &BrowserTool::new(Kind::State, engine)
+        &Probe::new(Kind::State, engine)
             .invoke(json!({"pid":PID, "window_id":7, "session":run}))
             .await,
     );
@@ -1346,30 +1414,18 @@ async fn bounded_manifest_skips_visibility_probing_on_same_bounds_windows() {
 
 #[tokio::test]
 async fn browser_prepare_returns_additive_target_and_tabs_when_ready() {
-    use crate::authorization::PermissionMode::Unrestricted;
-    use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
-    use std::time::Duration;
+    use crate::restrictions::PermissionMode::Unrestricted;
 
     let f = fixture(CHROME, |_, _| {}).await;
     // 1. Without a consent broker (unrestricted, no manifest), attaching an
     //    existing browser emits additive target_id and tabs.
     let engine = engine(f.os.clone(), None);
-    let mut registry = crate::tool::ToolRegistry::new();
-    super::tools::register_browser_tools(&engine, &mut registry);
-    let ceiling = SessionModeCeiling::for_trusted_sessions(
-        [Unrestricted],
-        true,
-        Duration::from_secs(3600),
-        Duration::from_secs(300),
-    )
-    .unwrap();
-    let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
-        .compatibility_context(Unrestricted, None)
-        .unwrap();
+    let mut registry = engine.fresh();
+    registry.mode = Unrestricted;
     let run = session("prepare-ready");
     let attached = data(
         &registry
-            .invoke_with_context(
+            .invoke(
                 "browser_prepare",
                 json!({
                     "session": run,
@@ -1377,7 +1433,6 @@ async fn browser_prepare_returns_additive_target_and_tabs_when_ready() {
                     "window_id": 7,
                     "strategy": {"kind": "existing_profile"},
                 }),
-                context.clone(),
             )
             .await,
     );
@@ -1394,10 +1449,9 @@ async fn browser_prepare_returns_additive_target_and_tabs_when_ready() {
     // Follow-up get_browser_state remains compatible and retains the same target_id.
     let state = data(
         &registry
-            .invoke_with_context(
+            .invoke(
                 "get_browser_state",
                 json!({"session": run, "pid": PID, "window_id": 7}),
-                context,
             )
             .await,
     );
@@ -1438,29 +1492,17 @@ async fn browser_prepare_returns_additive_target_and_tabs_when_ready() {
 
 #[tokio::test]
 async fn browser_prepare_omits_target_under_consent_broker_without_manifest() {
-    use crate::authorization::PermissionMode::Standard;
-    use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
-    use std::time::Duration;
+    use crate::restrictions::PermissionMode::Standard;
 
     let f = fixture(CHROME, |_, _| {}).await;
-    let ceiling = SessionModeCeiling::for_trusted_sessions(
-        [Standard],
-        false,
-        Duration::from_secs(3600),
-        Duration::from_secs(300),
-    )
-    .unwrap();
-    let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
-        .compatibility_context(Standard, None)
-        .unwrap();
-    let mut registry = crate::tool::ToolRegistry::new();
-    super::tools::register_browser_tools(&f.engine, &mut registry);
+    let mut registry = f.engine.fresh();
+    registry.mode = Standard;
     let run = session("broker-no-manifest");
 
     // Fresh attach_existing must not bind or emit target_id/tabs under a broker.
     let attached = data(
         &registry
-            .invoke_with_context(
+            .invoke(
                 "browser_prepare",
                 json!({
                     "session": run,
@@ -1468,7 +1510,6 @@ async fn browser_prepare_omits_target_under_consent_broker_without_manifest() {
                     "window_id": 7,
                     "strategy": {"kind": "existing_profile"},
                 }),
-                context.clone(),
             )
             .await,
     );
@@ -1481,7 +1522,7 @@ async fn browser_prepare_omits_target_under_consent_broker_without_manifest() {
     // get_browser_state still omits target_id/tabs.
     let repeat = data(
         &registry
-            .invoke_with_context(
+            .invoke(
                 "browser_prepare",
                 json!({
                     "session": run,
@@ -1489,7 +1530,6 @@ async fn browser_prepare_omits_target_under_consent_broker_without_manifest() {
                     "window_id": 7,
                     "strategy": {"kind": "existing_profile"},
                 }),
-                context.clone(),
             )
             .await,
     );
@@ -1499,11 +1539,7 @@ async fn browser_prepare_omits_target_under_consent_broker_without_manifest() {
 
     let already = data(
         &registry
-            .invoke_with_context(
-                "browser_prepare",
-                json!({"session": run, "pid": PID}),
-                context.clone(),
-            )
+            .invoke("browser_prepare", json!({"session": run, "pid": PID}))
             .await,
     );
     assert_eq!(already["action"], "already_prepared", "{already}");
@@ -1514,21 +1550,16 @@ async fn browser_prepare_omits_target_under_consent_broker_without_manifest() {
     // Once get_browser_state binds the window, already-prepared echoes that target.
     let state = data(
         &registry
-            .invoke_with_context(
+            .invoke(
                 "get_browser_state",
                 json!({"session": run, "pid": PID, "window_id": 7}),
-                context.clone(),
             )
             .await,
     );
     let target_id = state["target_id"].as_str().expect("bound target_id");
     let echoed = data(
         &registry
-            .invoke_with_context(
-                "browser_prepare",
-                json!({"session": run, "pid": PID}),
-                context,
-            )
+            .invoke("browser_prepare", json!({"session": run, "pid": PID}))
             .await,
     );
     assert_eq!(echoed["action"], "already_prepared", "{echoed}");
@@ -1561,8 +1592,24 @@ allow:
 
     // Even if a target is already present for this runtime session, already-prepared
     // and repeat attach_existing must not emit target_id/tabs.
-    let runtime_session = no_state.context.runtime_session_key(&no_state.session);
-    assert_eq!(f.state(&runtime_session).await["status"], "ok");
+    let runtime_session = no_state.registry.runtime_session_key(&no_state.session);
+    assert!(f
+        .engine
+        .bind(
+            &super::session::Caller {
+                session: runtime_session,
+                transport: None,
+                mode: crate::restrictions::PermissionMode::Standard,
+                restrictions: Default::default(),
+                approved: false,
+                host: false
+            },
+            PID,
+            7,
+            None
+        )
+        .await
+        .is_ok());
     let already = no_state.call("browser_prepare", json!({"pid": PID})).await;
     assert_eq!(already["action"], "already_prepared", "{already}");
     assert!(already.get("target_id").is_none(), "{already}");
@@ -1591,15 +1638,31 @@ allow:
     assert_eq!(attached["status"], "ok", "{attached}");
     assert!(attached.get("target_id").is_none(), "{attached}");
     assert!(attached.get("tabs").is_none(), "{attached}");
-    let runtime_session = no_obs.context.runtime_session_key(&no_obs.session);
-    assert_eq!(f.state(&runtime_session).await["status"], "ok");
+    let runtime_session = no_obs.registry.runtime_session_key(&no_obs.session);
+    assert!(f
+        .engine
+        .bind(
+            &super::session::Caller {
+                session: runtime_session,
+                transport: None,
+                mode: crate::restrictions::PermissionMode::Standard,
+                restrictions: Default::default(),
+                approved: false,
+                host: false
+            },
+            PID,
+            7,
+            None
+        )
+        .await
+        .is_ok());
     let already = no_obs.call("browser_prepare", json!({"pid": PID})).await;
     assert_eq!(already["action"], "already_prepared", "{already}");
     assert!(already.get("target_id").is_none(), "{already}");
     assert!(already.get("tabs").is_none(), "{already}");
 
     // 3. Driver-owned isolated launch under a manifest also enforces
-    //    private_observation (matching ToolRegistry).
+    //    private_observation (matching Wire).
     let iso_no_obs = Bounded::with_manifest(
         &f,
         r#"
@@ -1633,7 +1696,7 @@ allow:
     assert_eq!(iso_already["action"], "already_prepared", "{iso_already}");
     assert!(iso_already.get("target_id").is_none(), "{iso_already}");
     assert!(iso_already.get("tabs").is_none(), "{iso_already}");
-    crate::session::fire_session_end(&iso_no_obs.context.runtime_session_key(&iso_no_obs.session));
+    crate::session::fire_session_end(&iso_no_obs.registry.runtime_session_key(&iso_no_obs.session));
 
     // 4. When the manifest grants both get_browser_state and private_observation
     //    for the launched pid/window, the driver-owned isolated launch emits target/tabs.
@@ -1675,7 +1738,7 @@ allow:
     );
     crate::session::fire_session_end(
         &iso_with_obs
-            .context
+            .registry
             .runtime_session_key(&iso_with_obs.session),
     );
 }
@@ -1752,7 +1815,7 @@ allow:
         )
         .await;
     assert_eq!(denied["refusal"]["code"], "permission_denied", "{denied}");
-    crate::session::fire_session_end(&new_only.context.runtime_session_key(&new_only.session));
+    crate::session::fire_session_end(&new_only.registry.runtime_session_key(&new_only.session));
     assert_eq!(f.os.running.load(Ordering::SeqCst), 0);
 
     // `isolated_named` denies isolated_new and permits isolated_named.
@@ -1784,7 +1847,7 @@ allow:
         )
         .await;
     assert_eq!(ok["action"], "launched_isolated_browser", "{ok}");
-    crate::session::fire_session_end(&named_only.context.runtime_session_key(&named_only.session));
+    crate::session::fire_session_end(&named_only.registry.runtime_session_key(&named_only.session));
     assert_eq!(f.os.running.load(Ordering::SeqCst), 0);
 
     // `isolated` permits both isolated_new and isolated_named.
@@ -1819,7 +1882,7 @@ allow:
         ok_named["action"], "launched_isolated_browser",
         "{ok_named}"
     );
-    crate::session::fire_session_end(&both.context.runtime_session_key(&both.session));
+    crate::session::fire_session_end(&both.registry.runtime_session_key(&both.session));
     assert_eq!(f.os.running.load(Ordering::SeqCst), 0);
 
     for name in [named_only_profile, named_both] {
@@ -1861,12 +1924,10 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
     assert_eq!(f.calls("Runtime.evaluate"), 0);
 
     // 2. Trusted internal view succeeds on the approved origin (https://a.test).
-    let evidence = crate::tool::TrustedInvocationEvidence::default().with_internal_browser_view();
     let ok = data(
         &bounded
             .registry
-            .invoke_with_context_and_evidence(
-                "browser_cdp",
+            .invoke_browser_view(
                 json!({
                     "session": bounded.session,
                     "target_id": target_id,
@@ -1874,8 +1935,7 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
                     "method": "Runtime.evaluate",
                     "params": view.clone(),
                 }),
-                bounded.context.clone(),
-                evidence.clone(),
+                None,
             )
             .await,
     );
@@ -1889,8 +1949,7 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
     let bad_expr = data(
         &bounded
             .registry
-            .invoke_with_context_and_evidence(
-                "browser_cdp",
+            .invoke_browser_view(
                 json!({
                     "session": bounded.session,
                     "target_id": target_id,
@@ -1898,8 +1957,7 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
                     "method": "Runtime.evaluate",
                     "params": {"expression": "document.cookie", "returnByValue": true},
                 }),
-                bounded.context.clone(),
-                evidence.clone(),
+                None,
             )
             .await,
     );
@@ -1911,8 +1969,7 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
     let wrong_origin = data(
         &bounded
             .registry
-            .invoke_with_context_and_evidence(
-                "browser_cdp",
+            .invoke_browser_view(
                 json!({
                     "session": bounded.session,
                     "target_id": target_id,
@@ -1920,8 +1977,7 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
                     "method": "Runtime.evaluate",
                     "params": view,
                 }),
-                bounded.context.clone(),
-                evidence,
+                None,
             )
             .await,
     );
@@ -1934,15 +1990,15 @@ async fn manifest_allows_trusted_internal_view_on_approved_origin_but_blocks_cal
 
 #[tokio::test]
 async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately() {
-    use crate::authorization::{GrantScope, TestGrantRegistry};
+    use crate::restrictions::{GrantScope, TestGrantRegistry};
     use std::collections::BTreeSet;
 
     let grants = TestGrantRegistry::new();
     let chrome = fixture(CHROME, |_, _| {}).await;
     let edge = fixture("Microsoft Edge com.microsoft.edgemac", |_, _| {}).await;
 
-    let chrome_engine = BrowserEngine::new_with_grants(chrome.os.clone(), None, grants.clone());
-    let edge_engine = BrowserEngine::new_with_grants(edge.os.clone(), None, grants.clone());
+    let chrome_engine = TestBrowser::new_with_grants(chrome.os.clone(), None, grants.clone());
+    let edge_engine = TestBrowser::new_with_grants(edge.os.clone(), None, grants.clone());
 
     let chrome_set = BTreeSet::from([BrowserProduct::GoogleChrome]);
     grants
@@ -1956,7 +2012,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
     // Edge is refused by both browser_prepare and get_browser_state (not_attached).
     let edge_run = session("edge");
     let edge_refused = data(
-        &BrowserTool::new(Kind::Prepare, edge_engine.clone())
+        &Probe::new(Kind::Prepare, edge_engine.clone())
             .invoke(json!({
                 "pid": PID,
                 "window_id": 7,
@@ -1979,7 +2035,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
         "{edge_refused}"
     );
     let edge_not_attached = data(
-        &BrowserTool::new(Kind::State, edge_engine)
+        &Probe::new(Kind::State, edge_engine)
             .invoke(json!({"pid": PID, "window_id": 7, "session": edge_run}))
             .await,
     );
@@ -1995,7 +2051,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
     // Chrome attaches and binds cleanly.
     let chrome_run = session("chrome");
     let prepared = data(
-        &BrowserTool::new(Kind::Prepare, chrome_engine.clone())
+        &Probe::new(Kind::Prepare, chrome_engine.clone())
             .invoke(json!({
                 "pid": PID,
                 "window_id": 7,
@@ -2006,7 +2062,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
     );
     assert_eq!(prepared["status"], "ok", "{prepared}");
     let state = data(
-        &BrowserTool::new(Kind::State, chrome_engine.clone())
+        &Probe::new(Kind::State, chrome_engine.clone())
             .invoke(json!({"pid": PID, "window_id": 7, "session": chrome_run}))
             .await,
     );
@@ -2018,7 +2074,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
     // A separate DriverOwned isolated browser on the same engine stays alive on revoke.
     let iso_run = session("iso");
     let iso = data(
-        &BrowserTool::new(Kind::Prepare, chrome_engine.clone())
+        &Probe::new(Kind::Prepare, chrome_engine.clone())
             .invoke(json!({
                 "session": iso_run,
                 "allow_launch": true,
@@ -2029,7 +2085,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
     assert_eq!(iso["action"], "launched_isolated_browser", "{iso}");
     let iso_pid = iso["prepared_pid"].as_i64().unwrap();
     let iso_state = data(
-        &BrowserTool::new(Kind::State, chrome_engine.clone())
+        &Probe::new(Kind::State, chrome_engine.clone())
             .invoke(json!({"pid": iso_pid, "window_id": 7, "session": iso_run}))
             .await,
     );
@@ -2043,7 +2099,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
         0
     );
     let ok_cdp = data(
-        &BrowserTool::new(Kind::Cdp, chrome_engine.clone())
+        &Probe::new(Kind::Cdp, chrome_engine.clone())
             .invoke(json!({
                 "session": chrome_run,
                 "target_id": target_id,
@@ -2063,7 +2119,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
         1
     );
     let stale = data(
-        &BrowserTool::new(Kind::Cdp, chrome_engine.clone())
+        &Probe::new(Kind::Cdp, chrome_engine.clone())
             .invoke(json!({
                 "session": chrome_run,
                 "target_id": target_id,
@@ -2075,7 +2131,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
     );
     assert_eq!(stale["refusal"]["code"], "browser_binding_stale", "{stale}");
     let rebind = data(
-        &BrowserTool::new(Kind::State, chrome_engine.clone())
+        &Probe::new(Kind::State, chrome_engine.clone())
             .invoke(json!({"pid": PID, "window_id": 7, "session": chrome_run}))
             .await,
     );
@@ -2088,7 +2144,7 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
     // after verifying it stayed alive through the revoke.
     assert_eq!(chrome.os.running.load(Ordering::SeqCst), 1);
     let iso_cdp = data(
-        &BrowserTool::new(Kind::Cdp, chrome_engine.clone())
+        &Probe::new(Kind::Cdp, chrome_engine.clone())
             .invoke(json!({
                 "session": iso_run,
                 "target_id": iso_state["target_id"],
@@ -2111,17 +2167,17 @@ async fn scoped_grant_allows_only_matching_browser_and_revoke_evicts_immediately
 
 #[tokio::test]
 async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_expires_lazily() {
-    use crate::authorization::{GrantScope, TestGrantRegistry};
+    use crate::restrictions::{GrantScope, TestGrantRegistry};
 
     let grants = TestGrantRegistry::new();
     let f = fixture(CHROME, |_, _| {}).await;
     let host_engine =
-        BrowserEngine::new_with_grants(f.os.clone(), Some(f.host.clone()), grants.clone());
+        TestBrowser::new_with_grants(f.os.clone(), Some(f.host.clone()), grants.clone());
 
     // 1. Attach via ApprovalHost while no grant is active.
     let host_run = session("host");
     let host_prep = data(
-        &BrowserTool::new(Kind::Prepare, host_engine.clone())
+        &Probe::new(Kind::Prepare, host_engine.clone())
             .invoke(json!({
                 "pid": PID,
                 "window_id": 7,
@@ -2132,7 +2188,7 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
     );
     assert_eq!(host_prep["status"], "ok", "{host_prep}");
     let host_state = data(
-        &BrowserTool::new(Kind::State, host_engine.clone())
+        &Probe::new(Kind::State, host_engine.clone())
             .invoke(json!({"pid": PID, "window_id": 7, "session": host_run}))
             .await,
     );
@@ -2142,14 +2198,14 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
 
     // 2. Grant live `all` on a separate grant-only engine (distinct mock server so WS count is isolated).
     let g = fixture(CHROME, |_, _| {}).await;
-    let grant_engine = BrowserEngine::new_with_grants(g.os.clone(), None, grants.clone());
+    let grant_engine = TestBrowser::new_with_grants(g.os.clone(), None, grants.clone());
     grants
         .grant_live("existing-profile", GrantScope::All, None)
         .unwrap();
     let grant_run = session("grant");
     assert_eq!(
         data(
-            &BrowserTool::new(Kind::Prepare, grant_engine.clone())
+            &Probe::new(Kind::Prepare, grant_engine.clone())
                 .invoke(json!({
                     "pid": PID,
                     "window_id": 7,
@@ -2176,7 +2232,7 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
         "revoking grant must close its WebSocket immediately"
     );
     let host_cdp = data(
-        &BrowserTool::new(Kind::Cdp, host_engine)
+        &Probe::new(Kind::Cdp, host_engine)
             .invoke(json!({
                 "session": host_run,
                 "target_id": host_target,
@@ -2197,7 +2253,7 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
     grants.insert_with_expiry("existing_profile", GrantScope::All, Some(expiry));
     assert_eq!(
         data(
-            &BrowserTool::new(Kind::Prepare, grant_engine.clone())
+            &Probe::new(Kind::Prepare, grant_engine.clone())
                 .invoke(json!({
                     "pid": PID,
                     "window_id": 7,
@@ -2209,7 +2265,7 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
         "ok"
     );
     let exp_state = data(
-        &BrowserTool::new(Kind::State, grant_engine.clone())
+        &Probe::new(Kind::State, grant_engine.clone())
             .invoke(json!({"pid": PID, "window_id": 7, "session": exp_run}))
             .await,
     );
@@ -2219,7 +2275,7 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
     ))
     .await;
     let expired_cdp = data(
-        &BrowserTool::new(Kind::Cdp, grant_engine.clone())
+        &Probe::new(Kind::Cdp, grant_engine.clone())
             .invoke(json!({
                 "session": exp_run,
                 "target_id": exp_state["target_id"],
@@ -2234,7 +2290,7 @@ async fn revoke_closes_grant_websocket_without_touching_approval_host_or_ttl_exp
         "{expired_cdp}"
     );
     let expired_prepare = data(
-        &BrowserTool::new(Kind::Prepare, grant_engine)
+        &Probe::new(Kind::Prepare, grant_engine)
             .invoke(json!({
                 "pid": PID,
                 "window_id": 7,
@@ -2262,18 +2318,22 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
     use super::session::{
         BrowserRefusalCode, Caller, EndpointAccessClass, ExistingProfileAuthSource,
     };
-    use crate::authorization::{GrantScope, TestGrantRegistry};
+    use crate::restrictions::{GrantScope, TestGrantRegistry};
     use futures_util::StreamExt;
     use std::sync::Barrier;
 
     // 1. Direct try_add guard rejects a revoked grant and drops/closes the WebSocket.
     let grants = TestGrantRegistry::new();
     let f = fixture(CHROME, |_, _| {}).await;
-    let engine = BrowserEngine::new_with_grants(f.os.clone(), None, grants.clone());
+    let engine = TestBrowser::new_with_grants(f.os.clone(), None, grants.clone());
     let run = session("toctou-direct");
     let caller = Caller {
         session: run.clone(),
         transport: None,
+        mode: crate::restrictions::PermissionMode::Standard,
+        restrictions: Default::default(),
+        approved: false,
+        host: false,
     };
     grants
         .grant_live("existing-profile", GrantScope::All, None)
@@ -2311,7 +2371,7 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
         "rejected connection must be dropped and closed"
     );
     let not_attached = data(
-        &BrowserTool::new(Kind::State, engine.clone())
+        &Probe::new(Kind::State, engine.clone())
             .invoke(json!({"pid": PID, "window_id": 7, "session": run}))
             .await,
     );
@@ -2336,6 +2396,10 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
         let round_caller = Caller {
             session: round_session.clone(),
             transport: None,
+            mode: crate::restrictions::PermissionMode::Standard,
+            restrictions: Default::default(),
+            approved: false,
+            host: false,
         };
         let add_task = tokio::task::spawn_blocking(move || {
             b1.wait();
@@ -2359,7 +2423,7 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
             assert_eq!(refusal.code, BrowserRefusalCode::BrowserConsentRevoked);
         }
         let state = data(
-            &BrowserTool::new(Kind::State, engine.clone())
+            &Probe::new(Kind::State, engine.clone())
                 .invoke(json!({"pid": PID, "window_id": 7, "session": round_session}))
                 .await,
         );
@@ -2405,11 +2469,10 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
         write_active_port(os.profile.path(), &ws_url);
     })
     .await;
-    let e2e_engine =
-        BrowserEngine::new_with_grants(f_e2e.os.clone(), None, grants_handshake.clone());
+    let e2e_engine = TestBrowser::new_with_grants(f_e2e.os.clone(), None, grants_handshake.clone());
     let e2e_run = session("toctou-e2e");
     let prepared = data(
-        &BrowserTool::new(Kind::Prepare, e2e_engine.clone())
+        &Probe::new(Kind::Prepare, e2e_engine.clone())
             .invoke(json!({
                 "pid": PID,
                 "window_id": 7,
@@ -2427,7 +2490,7 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
         .expect("rejected attach_existing connection must close cleanly");
     server_task.await.unwrap();
     let after = data(
-        &BrowserTool::new(Kind::State, e2e_engine)
+        &Probe::new(Kind::State, e2e_engine)
             .invoke(json!({"pid": PID, "window_id": 7, "session": e2e_run}))
             .await,
     );
@@ -2439,9 +2502,7 @@ async fn attach_existing_post_connect_revocation_rejects_route_and_closes_socket
 
 #[tokio::test]
 async fn standard_mode_manifest_with_active_grant_refuses_out_of_manifest_window() {
-    use crate::authorization::{GrantScope, PermissionMode, TestGrantRegistry};
-    use crate::session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling};
-    use std::time::Duration;
+    use crate::restrictions::{GrantScope, TestGrantRegistry};
 
     let f = fixture(CHROME, |os, _| {
         os.windows.lock().unwrap().push(NativeWindow {
@@ -2455,7 +2516,7 @@ async fn standard_mode_manifest_with_active_grant_refuses_out_of_manifest_window
     grants
         .grant_live("existing-profile", GrantScope::All, None)
         .unwrap();
-    let engine = BrowserEngine::new_with_grants(f.os.clone(), None, grants);
+    let engine = TestBrowser::new_with_grants(f.os.clone(), None, grants);
 
     let file = tempfile::Builder::new().suffix(".yaml").tempfile().unwrap();
     std::fs::write(
@@ -2474,27 +2535,18 @@ allow:
 "#,
     )
     .unwrap();
-    let manifest = crate::session_manifest::load_manifest(file.path()).unwrap();
-    let (hour, idle) = (Duration::from_secs(3600), Duration::from_secs(300));
-    let ceiling =
-        SessionModeCeiling::for_trusted_sessions([PermissionMode::Standard], false, hour, idle)
-            .unwrap();
-    let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
-        .compatibility_context(PermissionMode::Standard, Some(Arc::new(manifest)))
-        .unwrap();
-
-    let mut registry = crate::tool::ToolRegistry::new();
-    super::tools::register_browser_tools(&engine, &mut registry);
+    let manifest = crate::restrictions::load_manifest(file.path()).unwrap();
+    let mut registry = engine.fresh();
+    registry.narrow(&manifest);
     let run = session("std-manifest");
 
     // Out-of-manifest window 8 must not receive detail.next_call: browser_prepare even
     // when an active Standard-mode live grant covers existing_profile.
     let refused_state = data(
         &registry
-            .invoke_with_context(
+            .invoke(
                 "get_browser_state",
                 json!({"pid": PID, "window_id": 8, "session": run}),
-                context.clone(),
             )
             .await,
     );
@@ -2511,7 +2563,7 @@ allow:
 
     let refused_prepare = data(
         &registry
-            .invoke_with_context(
+            .invoke(
                 "browser_prepare",
                 json!({
                     "pid": PID,
@@ -2519,7 +2571,6 @@ allow:
                     "session": run,
                     "strategy": {"kind": "existing_profile"}
                 }),
-                context.clone(),
             )
             .await,
     );
@@ -2529,10 +2580,9 @@ allow:
     // In-manifest window 7 still gets detail.next_call because both manifest and grant allow it.
     let allowed_state = data(
         &registry
-            .invoke_with_context(
+            .invoke(
                 "get_browser_state",
                 json!({"pid": PID, "window_id": 7, "session": run}),
-                context,
             )
             .await,
     );
@@ -2545,4 +2595,151 @@ allow:
         7
     );
     assert_eq!(f.server.accepted_connections(), 0);
+}
+
+#[tokio::test]
+async fn browser_observation_is_opt_in_and_binds_the_exact_tab_and_clip() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    let run = session("observe");
+    f.attach(&run).await;
+    let binding = f.state(&run).await;
+    for field in ["snapshot", "capture_id", "coordinate_space", "tab_id"] {
+        assert!(binding.get(field).is_none());
+    }
+    assert_eq!(f.calls("Accessibility.getFullAXTree"), 0);
+    assert_eq!(f.calls("Page.captureScreenshot"), 0);
+    let tool = Probe::new(Kind::State, f.engine.clone());
+    let mut args = json!({"session":run,"pid":PID,"window_id":7,"include_snapshot":true,"include_screenshot":true,
+        "region":{"x":10,"y":15,"width":20,"height":12}});
+    let result = tool.invoke(args.clone()).await;
+    let state = data(&result);
+    assert_eq!(state["tab_id"], binding["tabs"][1]["tab_id"], "{result:?}");
+    let snapshot = state["snapshot"].as_str().unwrap();
+    assert_eq!(
+        snapshot,
+        r##"[0] Iframe ""
+  [1] button "Save" backendDOMNodeId=42 bounds=[1,2,30,14] ref="#save"
+  [2] link "Help""##
+    );
+    assert!(matches!(
+        result.content.last(),
+        Some(crate::protocol::Content::Image { .. })
+    ));
+    assert!(state["capture_id"].as_str().is_some());
+    assert_eq!(state["coordinate_space"], json!({"width":40,"height":24}));
+    let calls = f.browser.lock().unwrap().calls.clone();
+    let (_, page, params) = calls
+        .iter()
+        .find(|c| c.0 == "Page.captureScreenshot")
+        .unwrap();
+    assert_eq!(page.as_deref(), Some("s-b"));
+    assert_eq!(
+        params["clip"],
+        json!({"x":13.0,"y":85.0,"width":20.0,"height":12.0,"scale":1})
+    );
+    assert_eq!(params["captureBeyondViewport"], false);
+    args["region"]["height"] = json!(36);
+    assert_eq!(
+        data(&tool.invoke(args.clone()).await)["code"],
+        "invalid_arguments"
+    );
+    assert_eq!(f.calls("Page.captureScreenshot"), 1);
+    let mut query = json!({"session":run,"pid":PID,"window_id":7,"tab_id":binding["tabs"][0]["tab_id"],"query":"saVe|Missing"});
+    let filtered = data(&tool.invoke(query.clone()).await);
+    let tree = filtered["snapshot"].as_str().unwrap();
+    assert!(tree.starts_with("[0] button") && !tree.contains("Help"));
+    assert!(filtered["capture_id"].is_null());
+    assert!(f
+        .browser
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|(method, page, params)| method == "Runtime.evaluate"
+            && page.as_deref() == Some("s-a")
+            && params == &super::view_params(Some("saVe|Missing"))));
+    query["tab_id"] = json!("another-window");
+    let wrong = data(&tool.invoke(query).await);
+    assert_eq!(wrong["refusal"]["code"], "browser_tab_not_found");
+}
+
+#[tokio::test]
+async fn manifest_checks_the_live_origin_before_reading_and_rejects_interrupted_images() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    let bounded = Bounded::new(&f);
+    let tab = bounded.read().await;
+    let args = json!({"pid":PID,"window_id":7,"tab_id":tab["tab_id"],"query":"\");document.cookie;//","include_screenshot":true});
+    let read = || bounded.call("get_browser_state", args.clone());
+    let image = read().await;
+    assert_eq!(
+        image["coordinate_space"],
+        json!({"width":160,"height":100}),
+        "{image}"
+    );
+    assert!(f
+        .browser
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|c| c.0 == "Runtime.evaluate")
+        .all(|c| super::is_internal_view_params(&c.2)));
+    f.browser.lock().unwrap().url = "https://other.test/".into();
+    let denied = read().await;
+    assert_eq!(
+        denied["refusal"]["code"], "browser_origin_outside_scope",
+        "{denied}"
+    );
+    for method in [
+        "Runtime.evaluate",
+        "Accessibility.getFullAXTree",
+        "Page.captureScreenshot",
+    ] {
+        assert_eq!(f.calls(method), 1);
+    }
+    f.browser.lock().unwrap().url = "https://a.test/navigating".into();
+    let changed = read().await;
+    assert_eq!(
+        changed["refusal"]["code"], "browser_binding_stale",
+        "{changed}"
+    );
+    assert!(changed["capture_id"].is_null());
+}
+
+#[tokio::test]
+async fn a_tab_image_maps_to_the_viewport_and_never_to_native_input() {
+    use crate::capture_runtime::{CaptureService, CaptureTarget};
+    let f = fixture(CHROME, |_, _| {}).await;
+    let run = session("tab-image");
+    f.attach(&run).await;
+    let captures = CaptureService::new(Default::default()).unwrap();
+    let request = json!({"pid":PID,"window_id":7,"include_screenshot":true,"region":{"x":10,"y":5,"width":40,"height":20}});
+    let command = super::BrowserCommand::decode(
+        "get_browser_state",
+        &request,
+        &run,
+        &run,
+        crate::restrictions::PermissionMode::Standard,
+        Default::default(),
+        true,
+    )
+    .unwrap();
+    let result = data(&f.engine.inner.run(command, &captures).await);
+    let id = result["capture_id"].as_str().unwrap().parse().unwrap();
+    let read = |session: &str| {
+        captures.read_for_perception(id, &captures.current_binding(session).unwrap())
+    };
+    let shot = read(&run).unwrap();
+    assert_eq!(
+        shot.target(),
+        &CaptureTarget::BrowserTab {
+            target_id: result["target_id"].as_str().unwrap().into(),
+            tab_id: result["tab_id"].as_str().unwrap().into()
+        }
+    );
+    assert_eq!(shot.screenshot_to_action().apply(20., 10.), (20., 10.));
+    assert_eq!(shot.screenshot_to_action().apply(0., 0.), (10., 5.));
+    assert!(read("unrelated").is_err());
+    assert_eq!(captures.retire_session_id(&run), 1);
+    assert!(read(&run).is_err());
 }

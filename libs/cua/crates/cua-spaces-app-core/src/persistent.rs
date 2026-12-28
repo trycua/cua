@@ -433,6 +433,20 @@ fn start(s: &mut AgentsState, r: AgentsRequest) {
     s.request = Some(r);
 }
 
+/// Ends the running request. The selection can move while an agent loads:
+/// what arrived is then not the selected agent's, so its own load starts
+/// now, and the shell runs the returned request.
+fn finish(s: &mut AgentsState, error: Option<String>) {
+    let ended = s.request.take();
+    s.busy = false;
+    s.error = error;
+    if let (Some(AgentsRequest::Load { name }), Some(selected)) = (ended, s.selected.clone())
+        && name != selected
+    {
+        start(s, AgentsRequest::Load { name: selected });
+    }
+}
+
 /// Advances the page.
 pub fn agents_reduce(
     input: &AgentsInput,
@@ -509,7 +523,9 @@ pub fn agents_reduce(
                 );
             }
         }
-        AgentsAction::RemoveRoutine { id } if !s.busy => {
+        AgentsAction::RemoveRoutine { id }
+            if !s.busy && input.routines.iter().any(|r| &r.id == id) =>
+        {
             start(&mut s, AgentsRequest::RemoveRoutine { id: id.clone() })
         }
         AgentsAction::AllowComputer { machine } if !s.busy => {
@@ -541,14 +557,9 @@ pub fn agents_reduce(
             if matches!(s.request, Some(AgentsRequest::Restore { .. })) {
                 s.open_path = None;
             }
-            s.busy = false;
-            s.request = None;
+            finish(&mut s, None);
         }
-        AgentsAction::Failed { error } => {
-            s.busy = false;
-            s.request = None;
-            s.error = Some(error.clone());
-        }
+        AgentsAction::Failed { error } => finish(&mut s, Some(error.clone())),
         _ => {}
     }
     s
@@ -632,7 +643,7 @@ fn detail_view(
     let memory = input
         .home
         .iter()
-        .filter(|e| !e.folder)
+        .filter(|e| !e.folder && e.path.starts_with(&prefix))
         .map(|e| {
             let rel = e.path.strip_prefix(&prefix).unwrap_or(&e.path).to_string();
             line(&e.path, rel, size(e.size), None, None)
@@ -909,5 +920,74 @@ mod tests {
                 machine: "relay:0123".into()
             })
         );
+    }
+
+    fn select(i: &AgentsInput, s: &AgentsState, name: &str) -> AgentsState {
+        agents_reduce(i, s, &AgentsAction::Select { name: name.into() })
+    }
+
+    #[test]
+    fn an_agent_selected_while_another_loads_gets_its_own_load() {
+        let i = input();
+        let load = |name: &str| Some(AgentsRequest::Load { name: name.into() });
+        for ended in [
+            AgentsAction::Done,
+            AgentsAction::Failed {
+                error: "ada's home could not be read".into(),
+            },
+        ] {
+            let s = select(&i, &agents_initial(), "ada");
+            let s = select(&i, &s, "bob");
+            assert_eq!((s.selected.as_deref(), s.busy), (Some("bob"), true));
+            assert_eq!(s.request, load("ada"), "ada's load still runs");
+            let s = agents_reduce(&i, &s, &ended);
+            assert_eq!((s.request.clone(), s.busy), (load("bob"), true));
+            assert_eq!(s.error, None, "ada's failure is not bob's");
+            let s = agents_reduce(&i, &s, &AgentsAction::Done);
+            assert_eq!((s.request, s.busy), (None, false));
+        }
+    }
+
+    #[test]
+    fn coming_back_to_the_loading_agent_needs_no_second_load() {
+        let i = input();
+        let s = select(&i, &agents_initial(), "ada");
+        let s = select(&i, &select(&i, &s, "bob"), "ada");
+        let s = agents_reduce(&i, &s, &AgentsAction::Done);
+        assert_eq!((s.request, s.busy), (None, false));
+    }
+
+    #[test]
+    fn a_failed_load_of_the_selected_agent_says_why() {
+        let i = input();
+        let s = select(&i, &agents_initial(), "ada");
+        let failed = AgentsAction::Failed {
+            error: "offline".into(),
+        };
+        let s = agents_reduce(&i, &s, &failed);
+        assert_eq!((s.error.as_deref(), s.busy), (Some("offline"), false));
+    }
+
+    #[test]
+    fn only_the_selected_agents_files_show_and_only_listed_routines_go() {
+        let file = |path: &str| DriveEntryInput {
+            path: path.into(),
+            ..Default::default()
+        };
+        let mut i = input();
+        i.home = vec![file("agents/ada/MEMORY.md"), file("agents/bob/MEMORY.md")];
+        let s = select(&i, &agents_initial(), "bob");
+        let s = agents_reduce(&i, &s, &AgentsAction::Done);
+        let memory = agents_view(&i, &s, 0).detail.unwrap().memory;
+        let ids: Vec<&str> = memory.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, ["agents/bob/MEMORY.md"]);
+
+        let remove = AgentsAction::RemoveRoutine { id: "R1".into() };
+        assert_eq!(
+            agents_reduce(&i, &s, &remove).request,
+            Some(AgentsRequest::RemoveRoutine { id: "R1".into() })
+        );
+        i.routines.clear();
+        assert_eq!(agents_reduce(&i, &s, &remove).request, None);
     }
 }

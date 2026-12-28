@@ -24,7 +24,7 @@
 //! that and the next packet sent carries the `discontinuity` flag.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -45,6 +45,8 @@ use cua_media_transport::audio::{
 use cua_spacesd_provider_api::{ActionInvocation, ProviderError, ProviderErrorCode};
 use tokio::sync::Notify;
 
+use crate::service::{MAX_WINDOW_DIMENSION_POINTS, MIN_WINDOW_DIMENSION_POINTS};
+
 use super::audio::AudioFrame;
 use super::leases::{LeaseConflict, LeaseGrant};
 use super::session::{MediaSession, VideoPacket};
@@ -57,6 +59,8 @@ const ACK_WINDOW_SECONDS: f64 = 2.0;
 const MIN_ACK_WINDOW_FRAMES: usize = 8;
 const STALL_AFTER: Duration = Duration::from_secs(4);
 const STALL_PROBE_EVERY: Duration = Duration::from_secs(2);
+/// Actions of one socket performed at once; more are refused.
+const MAX_ACTIONS_IN_FLIGHT: usize = 64;
 const ACTION_FRAME_WAIT: Duration = Duration::from_millis(250);
 const MAX_QUEUED_AUDIO_US: u64 = v2::MAX_QUEUED_AUDIO_MS * 1_000;
 
@@ -155,6 +159,7 @@ pub struct ViewerShared {
     codec: VideoCodec,
     queues: Mutex<Queues>,
     notify: Notify,
+    actions_in_flight: AtomicUsize,
 }
 
 impl ViewerShared {
@@ -186,6 +191,7 @@ impl ViewerShared {
                 actions_dispatched: 0,
             }),
             notify: Notify::new(),
+            actions_in_flight: AtomicUsize::new(0),
         }
     }
 
@@ -640,6 +646,27 @@ async fn run_input_job(
     }
 }
 
+/// One of a socket's [`MAX_ACTIONS_IN_FLIGHT`], given back on drop.
+struct ActionSlot(Arc<ViewerShared>);
+
+impl ActionSlot {
+    fn take(viewer: &Arc<ViewerShared>) -> Option<Self> {
+        viewer
+            .actions_in_flight
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+                (running < MAX_ACTIONS_IN_FLIGHT).then_some(running + 1)
+            })
+            .ok()?;
+        Some(Self(viewer.clone()))
+    }
+}
+
+impl Drop for ActionSlot {
+    fn drop(&mut self) {
+        self.0.actions_in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 impl std::fmt::Debug for Viewer {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -960,10 +987,14 @@ impl Viewer {
         let session_id = self.session_id();
         let shared = self.shared.clone();
         let dispatched = self.input_events_dispatched.clone();
+        let workers = self.session.input_workers.clone();
         self.input_jobs.get_or_insert_with(|| {
             let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<InputJob>();
+            workers.fetch_add(1, Ordering::AcqRel);
             tokio::spawn(async move {
+                let mut used = None;
                 while let Some(job) = queue.recv().await {
+                    used = Some(job.lease.clone());
                     let ack = run_input_job(
                         &session_id,
                         job.lease,
@@ -975,6 +1006,13 @@ impl Viewer {
                     .await;
                     shared.push_control(ack);
                     let _ = job.done.send(());
+                }
+                // The socket is gone and its last batch is delivered. A key
+                // or button it held has nobody left to let go of it, unless
+                // another socket of the session is still driving.
+                let last = workers.fetch_sub(1, Ordering::AcqRel) == 1;
+                if let Some(lease) = used.filter(|_| last) {
+                    let _ = tokio::task::spawn_blocking(move || lease.release_all()).await;
                 }
             });
             jobs
@@ -1042,6 +1080,14 @@ impl Viewer {
         let Some(providers) = self.session.providers() else {
             return;
         };
+        let Some(slot) = ActionSlot::take(&self.shared) else {
+            self.reply(fail(
+                ActionErrorCode::RateLimited,
+                "too many actions are still being performed",
+                None,
+            ));
+            return;
+        };
         let boundary = self.session.video.lock().unwrap().next_sequence;
         {
             let mut queues = self.shared.lock();
@@ -1068,6 +1114,7 @@ impl Viewer {
         let policy = self.session.policy();
         let shared = self.shared.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let outcome = providers.actions.perform(&target, invocation, policy).await;
             let mut queues = shared.lock();
             let action_id = action.action_id.clone();
@@ -1175,6 +1222,18 @@ impl Viewer {
                 0,
                 0,
                 Some("this session observes geometry only".into()),
+            ));
+            return;
+        }
+        let points = MIN_WINDOW_DIMENSION_POINTS..=MAX_WINDOW_DIMENSION_POINTS;
+        if !points.contains(&request.width_points) || !points.contains(&request.height_points) {
+            self.reply(result(
+                false,
+                0,
+                0,
+                Some(format!(
+                    "window dimensions must be between {MIN_WINDOW_DIMENSION_POINTS} and {MAX_WINDOW_DIMENSION_POINTS} points"
+                )),
             ));
             return;
         }

@@ -105,8 +105,9 @@ pub fn render(step: &BuildStep, sudo: &str) -> Result<Option<String>> {
         }
         BuildStep::Layer(ImageLayer::UvInstall { packages }) => format!(
             "export PATH=\"/usr/local/bin:$HOME/.local/bin:$PATH\"; \
-             command -v uv >/dev/null 2>&1 || (curl -LsSf https://astral.sh/uv/install.sh | {sudo}env UV_INSTALL_DIR=/usr/local/bin sh) && \
+             {} && \
              {sudo}env PATH=\"$PATH\" uv pip install --system --break-system-packages {}",
+            crate::pinned::install_uv(sudo),
             quote_all(packages)
         ),
         BuildStep::Layer(ImageLayer::AppInstall { app_id }) => {
@@ -341,7 +342,7 @@ pub async fn build_vm(
         let st = qemu.load(&name)?;
         let disk = opts.out_dir.join(format!("disk-{}.qcow2", opts.arch.oci()));
         let _ = std::fs::remove_file(&disk);
-        cua_vmm::qemu::img::convert(&st.disk, &disk, true, None).await?;
+        cua_vmm::qemu::img::convert(&qemu.admitted_disk(&st.disk)?, &disk, true, None).await?;
         clock.lap("flatten + compress (qemu-img convert -c)");
         let (d, arch, out) = (disk.clone(), opts.arch.oci().to_string(), opts.out_dir.join(format!("containerdisk-{}", opts.arch.oci())));
         let image = tokio::task::spawn_blocking(move || crate::containerdisk::pack(&d, &arch, &out))
@@ -671,6 +672,18 @@ mod tests {
             .unwrap();
         assert!(s.starts_with("if command -v bash"));
         assert!(!s.contains("sudo"));
+        let s = render(
+            &BuildStep::Layer(ImageLayer::UvInstall {
+                packages: vec!["requests".into()],
+            }),
+            "sudo -n ",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(s.contains(&crate::pinned::install_uv("sudo -n ")));
+        assert!(s.ends_with(
+            "fi && sudo -n env PATH=\"$PATH\" uv pip install --system --break-system-packages 'requests'"
+        ));
         let mut env = BTreeMap::new();
         env.insert("BAD-NAME".to_string(), "x".to_string());
         assert!(render(&BuildStep::Env(env), "").is_err());

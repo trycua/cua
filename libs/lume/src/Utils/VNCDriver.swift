@@ -229,6 +229,30 @@ enum VNCOCRGeometry {
         return nil
     }
 
+    /// vncdotool reads the password from here since 2.0. Older versions take it
+    /// only in their arguments, which every local user can read.
+    static let passwordEnvironmentVariable = "VNCDOTOOL_PASSWORD"
+
+    static func requirePasswordEnvironment(vncdo: String) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: vncdo)
+        process.arguments = ["--version"]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        try process.run()
+        let data = try output.fileHandleForReading.readToEnd() ?? Data()
+        process.waitUntilExit()
+        let version = String(decoding: data, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        // "vncdo 2.0.0"; the program name can differ.
+        let major = version.split(separator: " ").last?.split(separator: ".").first.flatMap { Int($0) }
+        guard process.terminationStatus == 0, let major, major >= 2 else {
+            throw VNCDriverError.unsupportedVersion(path: vncdo, version: version)
+        }
+    }
+
     private static func whichPath(_ name: String) -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/which")
@@ -455,7 +479,9 @@ enum VNCOCRGeometry {
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: vncdo)
-        p.arguments = ["-s", target, "-p", password, "-t", "30"] + args
+        p.arguments = ["-s", target, "-t", "30"] + args
+        p.environment = ProcessInfo.processInfo.environment.merging(
+            [Self.passwordEnvironmentVariable: password]) { $1 }
         p.standardOutput = outputHandle
         p.standardError = outputHandle
         let input = standardInput.map { _ in Pipe() }
@@ -581,6 +607,7 @@ enum VNCDriverError: Error, CustomStringConvertible {
     case invalidSensitiveText
     case outputCaptureFailed
     case unreadableFramebuffer(String)
+    case unsupportedVersion(path: String, version: String)
 
     var description: String {
         switch self {
@@ -593,6 +620,10 @@ enum VNCDriverError: Error, CustomStringConvertible {
         case .outputCaptureFailed: return "Could not create a private vncdotool output log"
         case .unreadableFramebuffer(let path):
             return "Could not decode captured VNC framebuffer image at '\(path)'"
+        case .unsupportedVersion(let path, let version):
+            let found = version.isEmpty ? "an unknown version" : "'\(version)'"
+            return "'\(path)' is \(found), which takes the VNC password only as a process argument that other "
+                + "users can read. Install version 2 or newer: pip3 install 'vncdotool>=2' (needs Python 3.11 or newer)"
         }
     }
 }

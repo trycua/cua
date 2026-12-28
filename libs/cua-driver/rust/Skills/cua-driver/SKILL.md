@@ -20,12 +20,6 @@ metadata:
       - name: CUA_DRIVER_RS_ENABLE_WAYLAND
         required: false
         description: Native Wayland is on by default on Hyprland, GNOME, KDE, Sway, niri and the Cua compositors. Set to 0 to turn it off, or to 1 to turn it on for any compositor.
-      - name: CUA_DRIVER_RS_MCP_HTTP_PORT
-        required: false
-        description: Optional port for the local MCP HTTP endpoint.
-      - name: CUA_DRIVER_RS_MCP_HTTP_TOKEN
-        required: false
-        description: Required host-generated bearer token when the local MCP HTTP endpoint is enabled.
     homepage: https://cua.ai/docs/cua-driver
 ---
 
@@ -43,7 +37,7 @@ Default MCP exposes `apps`, `computer` and, when allowed, `browser`.
 | `computer` | `{}` returns a screenshot, numbered controls and a single-use `view`. Batch up to 12 actions with `{"view":N,"actions":[...]}`. Use `{"format":"jpeg","quality":80,"max_width":800}` for a smaller image. `{"stop":true}` clears the selection and browser attachment. |
 | `browser` | Check `browser.cdp` in `apps` first. For `grant_required` or `unavailable`, use `computer`. For `endpoint_required`, only the user can turn on remote debugging if it is off. With access, `{}` shows tabs and page changes. Pass `pid` or the exact `app` name to select and act in one call. Use `query` for full-page search, `image` for a screenshot, or `steps` for page `eval`, `cdp` and `tab`. See [Browser](BROWSER.md). |
 
-`cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses. For [recording](RECORDING.md), use `cua-driver recording` or the individual tools on one full-registry connection.
+`cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `cua-driver mcp --socket <endpoint>` also serves the packed surface by default. `--legacy-mcp` (including with `--socket`), `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses. For [recording](RECORDING.md), use `cua-driver recording` or the individual tools on one full-registry connection.
 
 ## Efficient loop
 
@@ -60,7 +54,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 | Goal                                      | Tool or command                                                                                       | Read when needed                                      |
 | ----------------------------------------- | ----------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | Check installation and capabilities       | `cua-driver --version`, `status`, `doctor`, `describe <tool>`; MCP `tools/list`                       | [Runtime](RUNTIME.md)                                 |
-| Install, update, or grant macOS permissions | `update --apply`, `permissions status`; MDM, authorized VNC approval, or ask the user               | [macOS](MACOS.md#install-and-approve-permissions)     |
+| Install, update, or grant macOS permissions | the installer, `permissions status`; MDM, authorized VNC approval, or ask the user                   | [macOS](MACOS.md#install-and-approve-permissions)     |
 | Find or open the requested app            | `list_apps`, `list_windows`, `launch_app`                                                             | Current platform guide below                          |
 | View a local file in the GUI              | `launch_app({bundle_id, urls:["file:///…"]})` opens it in that app                                    | Current platform guide below                          |
 | Observe one window                        | `get_window_state({pid, window_id, query})`                                                           | [Workflow](WORKFLOW.md)                               |

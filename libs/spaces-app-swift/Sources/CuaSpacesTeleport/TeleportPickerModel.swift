@@ -43,6 +43,7 @@ public final class TeleportPickerModel: ObservableObject {
     /// every load, never kept across loads).
     @Published public private(set) var icons: [String: Data] = [:]
     private var errorBack: Step = .pick
+    private var planTurn = 0
 
     public init(host: TeleportAppHost, spaceName: String) {
         self.host = host
@@ -177,18 +178,22 @@ public final class TeleportPickerModel: ObservableObject {
         if step == .options { files.removeAll { $0 == path } }
     }
 
-    /// Builds the plan (sizes, installs, consent items).
+    /// Builds the plan (sizes, installs, consent items). Only the latest
+    /// one's answer is used: another app may be opened meanwhile.
     public func makePlan() async {
         guard step == .options, canPlan, let entry, let move else { return }
         step = .planning
+        planTurn += 1
+        let turn = planTurn
         do {
             let p = try await host.plan(entry, TeleportPlanOptions(moves: move, files: files,
                                                                      stateItems: nil, scope: nil, launch: nil))
-            guard step == .planning else { return }
+            guard turn == planTurn, step == .planning else { return }
             plan = p
             acknowledged = false
             step = .consent
         } catch {
+            guard turn == planTurn, step == .planning else { return }
             fail(error, back: .options)
         }
     }

@@ -16,8 +16,9 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use core_graphics::display::CGDisplay;
 use cua_driver_core::agent_cursor::OverlayUnavailableReason;
@@ -54,9 +55,45 @@ pub fn init(config: cursor_overlay::CursorConfig) {
     OVERLAY.init(config);
 }
 
+/// Monotonic counter bumped on `NSWorkspaceActiveSpaceDidChangeNotification` so
+/// Space switches invalidate confirmed overlay pins even when `DesktopState`
+/// window or focus epochs do not advance.
+static SPACE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Monotonic counter bumped on `NSWorkspace` lifecycle notifications
+/// (activate, deactivate, hide, unhide, terminate, session active/resign).
+static WORKSPACE_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Set after [`observe_desktop`] finishes registering every `NSWorkspace`
+/// observer and advancing the startup epochs so a confirmation cannot straddle
+/// startup observer registration.
+static WORKSPACE_OBSERVERS_INSTALLED: AtomicBool = AtomicBool::new(false);
+/// Monotonic counter bumped on every [`request_repin`] call (including when
+/// `Dispatch::draw_cursor()` is false) and on global mouse-down events so an
+/// in-flight window-list lookup cannot record a stale confirmation afterward.
+static REPIN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Bounded safety TTL for a confirmed overlay pin (matching
+/// `FRONTMOST_PID_CACHE_TTL` and `PRIMED_KEY_WINDOWS_TTL`), so an
+/// already-frontmost target that self-raises under targeted event delivery
+/// without emitting an AX, workspace, or mouse-down notification is re-verified
+/// on the next frame.
+const CONFIRMED_STACK_TTL: Duration = Duration::from_secs(10);
+
+const WORKSPACE_LIFECYCLE_INVALIDATION_NOTIFICATIONS: &[&str] = &[
+    "NSWorkspaceDidDeactivateApplicationNotification",
+    "NSWorkspaceDidHideApplicationNotification",
+    "NSWorkspaceDidUnhideApplicationNotification",
+    "NSWorkspaceDidTerminateApplicationNotification",
+    "NSWorkspaceSessionDidBecomeActiveNotification",
+    "NSWorkspaceSessionDidResignActiveNotification",
+];
+
 /// Put the overlay back above its pinned window. Call after raising a window
 /// for input: the raise covers the overlay, whose host thread may be parked.
 pub(crate) fn request_repin() {
+    // Always advance `REPIN_EPOCH` before checking `draw_cursor`: a foreground
+    // call can raise a window over an already-visible overlay from another
+    // session or an explicit cursor.
+    REPIN_EPOCH.fetch_add(1, Ordering::AcqRel);
     if cua_driver_core::desktop_state::Dispatch::draw_cursor() {
         #[cfg(test)]
         REPINS.set(REPINS.get() + 1);
@@ -77,6 +114,35 @@ fn windows_changed() {
     crate::apps::invalidate_frontmost_pid_cache();
     crate::input::skylight::invalidate_primed_key_windows();
     request_repin();
+}
+
+fn on_application_activated() {
+    WORKSPACE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    windows_changed();
+}
+
+fn on_active_space_changed() {
+    SPACE_EPOCH.fetch_add(1, Ordering::AcqRel);
+    windows_changed();
+}
+
+fn on_workspace_lifecycle_changed() {
+    // Invalidate `frontmost_pid_cache` first because `apps` listens on its own
+    // serial `NSOperationQueue` and may run after this callback.
+    crate::apps::invalidate_frontmost_pid_cache();
+    WORKSPACE_EPOCH.fetch_add(1, Ordering::AcqRel);
+}
+
+fn mark_workspace_observers_installed_in(
+    installed: &AtomicBool,
+    space_epoch: &AtomicU64,
+    workspace_epoch: &AtomicU64,
+    repin_epoch: &AtomicU64,
+) {
+    space_epoch.fetch_add(1, Ordering::AcqRel);
+    workspace_epoch.fetch_add(1, Ordering::AcqRel);
+    repin_epoch.fetch_add(1, Ordering::AcqRel);
+    installed.store(true, Ordering::Release);
 }
 
 /// Run the main thread's event loop, with the overlay when the process has
@@ -113,10 +179,10 @@ unsafe fn run_appkit() {
     let _: bool = msg_send![app, setActivationPolicy: 2i64];
     let _: () = msg_send![app, finishLaunching];
 
-    crate::capture::ensure_display_reconfiguration_callback();
+    crate::os::screen::watch_displays();
     OVERLAY.start(AppKitSurface::open);
     observe_desktop();
-    let _main_loop = crate::ax::main_thread::enter_main_loop();
+    let _main_loop = crate::ax::main_thread::enter_appkit_main_loop();
     let _: () = msg_send![app, run];
 }
 
@@ -124,7 +190,7 @@ unsafe fn run_appkit() {
 /// displays change: each can cover, uncover or misplace a resting cursor. The
 /// events arrive after the change, so no timer has to look for it.
 unsafe fn observe_desktop() {
-    use objc2_app_kit::NSWorkspace;
+    use objc2_app_kit::{NSEvent, NSEventMask, NSWorkspace};
     use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue, NSString};
 
     // A queue of its own, so the events need no running main run loop.
@@ -145,13 +211,16 @@ unsafe fn observe_desktop() {
     observe(
         &workspace,
         "NSWorkspaceDidActivateApplicationNotification",
-        windows_changed,
+        on_application_activated,
     );
     observe(
         &workspace,
         "NSWorkspaceActiveSpaceDidChangeNotification",
-        windows_changed,
+        on_active_space_changed,
     );
+    for &name in WORKSPACE_LIFECYCLE_INVALIDATION_NOTIFICATIONS {
+        observe(&workspace, name, on_workspace_lifecycle_changed);
+    }
     // Not CoreGraphics' own callback: AppKit places windows by its list of
     // screens, which is up to date only once it says so.
     observe(
@@ -160,6 +229,25 @@ unsafe fn observe_desktop() {
         || OVERLAY.displays_changed(),
     );
     std::mem::forget(queue);
+    // Clicking an already-frontmost, already-focused window raises it above the
+    // normal-level overlay without emitting AX or workspace notifications.
+    // Advance `REPIN_EPOCH` without waking an idle overlay host.
+    let mouse_down =
+        NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown | NSEventMask::OtherMouseDown;
+    let block = block2::RcBlock::new(|_: NonNull<NSEvent>| {
+        REPIN_EPOCH.fetch_add(1, Ordering::AcqRel);
+    });
+    if let Some(monitor) =
+        NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mouse_down, &block)
+    {
+        std::mem::forget(monitor);
+    }
+    mark_workspace_observers_installed_in(
+        &WORKSPACE_OBSERVERS_INSTALLED,
+        &SPACE_EPOCH,
+        &WORKSPACE_EPOCH,
+        &REPIN_EPOCH,
+    );
 }
 
 /// Every display that shows its own part of the desktop, the main one first.
@@ -173,7 +261,7 @@ fn displays() -> Vec<Display> {
         .map(crate::virtual_display::bounds_of)
         .filter(|bounds| bounds.width > 0.0 && bounds.height > 0.0)
         .map(|bounds| {
-            let scale = crate::tools::get_desktop_state::get_backing_scale(bounds.display_id);
+            let scale = crate::os::screen::backing_scale(bounds.display_id);
             Display {
                 x: bounds.x,
                 y: bounds.y,
@@ -211,17 +299,286 @@ struct CursorLayers {
     serial: u64,
 }
 
+/// Observer, structural, and lifecycle epochs that must remain unchanged for a
+/// confirmed overlay pin to stay valid without re-scanning
+/// `CGWindowListCopyWindowInfo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StackEpochs {
+    target_pid: u32,
+    observer_generation: u64,
+    windows_epoch: u64,
+    focus_epoch: u64,
+    space_epoch: u64,
+    workspace_epoch: u64,
+    repin_epoch: u64,
+    display_generation: u64,
+    surface_generation: u64,
+    order_epoch: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConfirmedStack {
+    target_wid: u64,
+    epochs: StackEpochs,
+    confirmed_at: Instant,
+}
+
+fn sample_stack_epochs(
+    target_pid: u32,
+    surface_generation: u64,
+    order_epoch: u64,
+) -> Option<StackEpochs> {
+    if target_pid == 0 || !WORKSPACE_OBSERVERS_INSTALLED.load(Ordering::Acquire) {
+        return None;
+    }
+    // `active_primed_observer_generation` requires the attached `AXObserver`
+    // for `target_pid` to register `AXWindowCreated`, `AXUIElementDestroyed`,
+    // `AXFocusedWindowChanged`, `AXMainWindowChanged`, `AXWindowMiniaturized`,
+    // `AXWindowDeminiaturized`, `AXSheetCreated`, `AXApplicationDeactivated`,
+    // and menu notifications.
+    let observer_generation = crate::events::active_primed_observer_generation(target_pid)?;
+    let snap = cua_driver_core::desktop_state::desktop().snapshot();
+    if !snap.connected {
+        return None;
+    }
+    Some(StackEpochs {
+        target_pid,
+        observer_generation,
+        windows_epoch: snap.windows_epoch,
+        focus_epoch: snap.focus_epoch,
+        space_epoch: SPACE_EPOCH.load(Ordering::Acquire),
+        workspace_epoch: WORKSPACE_EPOCH.load(Ordering::Acquire),
+        repin_epoch: REPIN_EPOCH.load(Ordering::Acquire),
+        display_generation: crate::os::screen::display_changes(),
+        surface_generation,
+        order_epoch,
+    })
+}
+
+/// Best-effort zero-IPC PID hint for a pinned window before querying
+/// `CGWindowListCopyWindowInfo`. Uses the connected `DesktopState` focus
+/// snapshot because `windows` keeps no cross-call description cache; subsequent
+/// probes reuse `RestackState::last_target`, and misses or mismatches fail
+/// closed against the live window-list owner.
+fn hint_pid_for_window(window_id: u64) -> Option<u32> {
+    hint_pid_from_snapshot(
+        window_id,
+        cua_driver_core::desktop_state::desktop().snapshot(),
+    )
+}
+
+fn hint_pid_from_snapshot(
+    window_id: u64,
+    snap: cua_driver_core::desktop_state::DesktopSnapshot,
+) -> Option<u32> {
+    let wid = u32::try_from(window_id).ok().filter(|&id| id != 0)?;
+    snap.connected
+        .then_some(snap.focus)
+        .flatten()
+        .filter(|window| window.id == u64::from(wid) && window.pid != 0)
+        .map(|window| window.pid)
+}
+
+/// Cursor `(session, pin)` entries ordered by most recent action first,
+/// matching [`place`]'s tie-breaking.
+fn stacking_order(tiles: &[Tile]) -> Vec<(SessionKey, Option<u64>)> {
+    let mut indices: Vec<usize> = (0..tiles.len()).collect();
+    indices.sort_by_key(|&i| std::cmp::Reverse(tiles[i].pose.acted));
+    indices
+        .into_iter()
+        .map(|i| (tiles[i].session.clone(), tiles[i].pin))
+        .collect()
+}
+
+struct RestackProbe<N, E, H, O, W, F, S> {
+    now: N,
+    sample_epochs: E,
+    hint_pid: H,
+    own_windows: O,
+    fetch_windows: W,
+    frontmost_pid: F,
+    on_another_space: S,
+}
+
+#[derive(Default)]
+struct RestackState {
+    /// Stacking-priority order from the last restack check.
+    order: Vec<(SessionKey, Option<u64>)>,
+    /// When the last window-list lookup completed (not when it started).
+    last_completed: Option<Instant>,
+    /// Last resolved `(target_wid, target_pid)` for a direct `Above` pin so the
+    /// next probe can sample `target_pid`'s observer state before IPC.
+    last_target: Option<(u64, u32)>,
+    /// Last direct `Above` placement confirmed in place by WindowServer while
+    /// all tracked stacking epochs remain unchanged.
+    confirmed: Option<ConfirmedStack>,
+}
+
+impl RestackState {
+    fn reset(&mut self) {
+        self.order.clear();
+        self.last_completed = None;
+        self.last_target = None;
+        self.confirmed = None;
+    }
+
+    fn invalidate_confirmed(&mut self) {
+        self.confirmed = None;
+    }
+
+    fn plan<N, E, H, O, W, F, S>(
+        &mut self,
+        tiles: &[Tile],
+        shown: bool,
+        elsewhere: &mut Vec<u64>,
+        mut probe: RestackProbe<N, E, H, O, W, F, S>,
+    ) -> Option<Place>
+    where
+        N: FnMut() -> Instant,
+        E: FnMut(u32) -> Option<StackEpochs>,
+        H: FnMut(u64) -> Option<u32>,
+        O: FnOnce() -> Vec<u32>,
+        W: FnOnce() -> Vec<WindowInfo>,
+        F: FnOnce() -> Option<i32>,
+        S: FnMut(u64) -> bool,
+    {
+        let order = stacking_order(tiles);
+        let same_order = self.order == order;
+        self.order = order;
+
+        if tiles.is_empty() {
+            elsewhere.clear();
+            self.confirmed = None;
+            return None;
+        }
+
+        let primary_pin = self.order.first().and_then(|(_, pin)| *pin);
+        let started = (probe.now)();
+
+        if same_order {
+            if shown {
+                if let Some(confirmed) = self.confirmed {
+                    let within_ttl = started
+                        .checked_duration_since(confirmed.confirmed_at)
+                        .is_some_and(|age| age < CONFIRMED_STACK_TTL);
+                    if within_ttl
+                        && primary_pin == Some(confirmed.target_wid)
+                        && elsewhere.is_empty()
+                        && (probe.sample_epochs)(confirmed.epochs.target_pid)
+                            == Some(confirmed.epochs)
+                    {
+                        return None;
+                    }
+                    self.confirmed = None;
+                }
+            } else {
+                self.confirmed = None;
+            }
+            if self
+                .last_completed
+                .is_some_and(|at| started.saturating_duration_since(at) < RESTACK_EVERY)
+            {
+                return None;
+            }
+        } else {
+            self.confirmed = None;
+        }
+
+        // Sample the target pid's observer and structural epochs before issuing
+        // WindowServer IPC so a transition or observer attach that lands
+        // mid-fetch cannot record a stale confirmation afterward.
+        let before_target_pid = primary_pin.and_then(|wid| {
+            self.last_target
+                .filter(|&(last_wid, _)| last_wid == wid)
+                .map(|(_, pid)| pid)
+                .or_else(|| (probe.hint_pid)(wid))
+        });
+        let epochs_before = before_target_pid.and_then(&mut probe.sample_epochs);
+
+        let own = (probe.own_windows)();
+        let windows = (probe.fetch_windows)();
+        let others: Vec<WindowInfo> = windows
+            .iter()
+            .filter(|window| !own.contains(&window.window_id))
+            .cloned()
+            .collect();
+        *elsewhere = tiles
+            .iter()
+            .filter_map(|tile| tile.pin)
+            .filter(|pin| !in_stack(*pin, &others) && (probe.on_another_space)(*pin))
+            .collect();
+        let here: Vec<&Tile> = tiles
+            .iter()
+            .filter(|tile| !tile.pin.is_some_and(|pin| elsewhere.contains(&pin)))
+            .collect();
+        let desired = place(&here, (probe.frontmost_pid)(), &others);
+
+        // Stamp cooldown after the WindowServer probe completes so a slow reply
+        // (>= `RESTACK_EVERY`) never triggers back-to-back retries on the next
+        // animation frame.
+        self.last_completed = Some((probe.now)());
+
+        // Only confirm direct `PinOrder::Above` pins for the primary requested
+        // window: `PinOrder::Below` is anchored to an unwatched frontmost app,
+        // and unpinned `Place::Front` has no watched target app.
+        let resolved_target = match desired {
+            Some(Place::Pinned(PinOrder::Above { target_wid, .. }))
+                if target_wid != 0 && primary_pin == Some(target_wid) =>
+            {
+                others
+                    .iter()
+                    .find(|w| u64::from(w.window_id) == target_wid)
+                    .and_then(|w| u32::try_from(w.pid).ok())
+                    .filter(|&pid| pid != 0)
+                    .map(|pid| (target_wid, pid))
+            }
+            _ => None,
+        };
+        self.last_target = resolved_target;
+
+        match desired {
+            Some(desired_place) if shown && in_place(desired_place, &own, &windows) => {
+                self.confirmed = None;
+                if elsewhere.is_empty() {
+                    if let Some((target_wid, target_pid)) = resolved_target {
+                        let epochs_after = (epochs_before.is_some()
+                            && before_target_pid == Some(target_pid))
+                        .then(|| (probe.sample_epochs)(target_pid))
+                        .flatten();
+                        if let Some(epochs) =
+                            epochs_after.filter(|after| Some(*after) == epochs_before)
+                        {
+                            self.confirmed = Some(ConfirmedStack {
+                                target_wid,
+                                epochs,
+                                confirmed_at: started,
+                            });
+                        }
+                    }
+                }
+                None
+            }
+            other => {
+                self.confirmed = None;
+                other
+            }
+        }
+    }
+}
+
 struct AppKitSurface {
     screens: Vec<Screen>,
     /// The display reconfiguration the screens were made after.
     generation: u64,
+    /// Incremented whenever the overlay windows are ordered in, ordered out, or rebuilt.
+    order_epoch: u64,
     cursors: HashMap<SessionKey, CursorLayers>,
     /// The cursors as they were last drawn: session, place and artwork.
     drawn: Vec<(SessionKey, f64, f64, u64)>,
     /// The windows are on screen.
     shown: bool,
-    /// The cursors and pins of the last restack, and when it was.
-    stacked: (Vec<(SessionKey, Option<u64>)>, Instant),
+    /// Post-completion cooldown and observer-gated stack confirmation state.
+    restack: RestackState,
     /// Pinned windows on a Space the user is not looking at. The overlay is on
     /// every Space, so it must not draw their cursors on this one.
     elsewhere: Vec<u64>,
@@ -229,7 +586,7 @@ struct AppKitSurface {
 
 impl AppKitSurface {
     fn open() -> Opened {
-        let generation = crate::capture::display_reconfig_generation();
+        let generation = crate::os::screen::display_changes();
         let displays = displays();
         if displays.is_empty() {
             return Err(OverlayUnavailableReason::NoDisplay);
@@ -237,10 +594,11 @@ impl AppKitSurface {
         let mut surface = Self {
             screens: Vec::new(),
             generation,
+            order_epoch: 0,
             cursors: HashMap::new(),
             drawn: Vec::new(),
             shown: false,
-            stacked: (Vec::new(), Instant::now()),
+            restack: RestackState::default(),
             elsewhere: Vec::new(),
         };
         on_appkit(|| unsafe { surface.rebuild(&displays) })
@@ -278,7 +636,9 @@ impl AppKitSurface {
         }
         self.shown = false;
         self.drawn.clear();
-        self.stacked.0.clear();
+        self.elsewhere.clear();
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.restack.reset();
         true
     }
 
@@ -289,32 +649,30 @@ impl AppKitSurface {
     }
 
     /// Look at the other windows, and return where the overlay has to go.
-    /// `None` when it is there already or it is too early to look again.
+    /// `None` when it is confirmed in place, there already, or within the
+    /// post-completion restack cooldown.
     ///
     /// These lookups wait for the WindowServer. They run on the host thread,
     /// because activation and accessibility work is queued on the main one.
     fn restack(&mut self, tiles: &[Tile]) -> Option<Place> {
-        let order: Vec<_> = tiles.iter().map(|t| (t.session.clone(), t.pin)).collect();
-        let recent = self.stacked.0 == order && self.stacked.1.elapsed() < RESTACK_EVERY;
-        self.stacked.0 = order;
-        if tiles.is_empty() || recent {
-            return None;
-        }
-        self.stacked.1 = Instant::now();
-        let own = window_ids();
-        let windows = crate::windows::visible_windows_without_spaces();
-        let others: Vec<WindowInfo> = windows
-            .iter()
-            .filter(|window| !own.contains(&window.window_id))
-            .cloned()
-            .collect();
-        self.elsewhere = tiles
-            .iter()
-            .filter_map(|tile| tile.pin)
-            .filter(|pin| !in_stack(*pin, &others) && on_another_space(*pin))
-            .collect();
-        place(&self.here(tiles), crate::apps::frontmost_pid(), &others)
-            .filter(|place| !(self.shown && in_place(*place, &own, &windows)))
+        let surface_generation = self.generation;
+        let order_epoch = self.order_epoch;
+        self.restack.plan(
+            tiles,
+            self.shown,
+            &mut self.elsewhere,
+            RestackProbe {
+                now: Instant::now,
+                sample_epochs: |target_pid| {
+                    sample_stack_epochs(target_pid, surface_generation, order_epoch)
+                },
+                hint_pid: hint_pid_for_window,
+                own_windows: window_ids,
+                fetch_windows: crate::windows::visible_windows,
+                frontmost_pid: crate::apps::frontmost_pid,
+                on_another_space,
+            },
+        )
     }
 
     unsafe fn show(&mut self, tiles: &[&Tile], place: Option<Place>) {
@@ -416,10 +774,14 @@ impl AppKitSurface {
             }
         }
         self.shown = true;
+        self.order_epoch = self.order_epoch.wrapping_add(1);
+        self.restack.invalidate_confirmed();
     }
 
     unsafe fn order_out(&mut self) {
         if std::mem::take(&mut self.shown) {
+            self.order_epoch = self.order_epoch.wrapping_add(1);
+            self.restack.invalidate_confirmed();
             for screen in &self.screens {
                 let window = screen.window as *mut AnyObject;
                 let _: () = msg_send![window, orderOut: std::ptr::null::<AnyObject>()];
@@ -430,7 +792,7 @@ impl AppKitSurface {
 
 impl OverlaySurface for AppKitSurface {
     fn sync_displays(&mut self) -> Result<Vec<Display>, SurfaceLost> {
-        let generation = crate::capture::display_reconfig_generation();
+        let generation = crate::os::screen::display_changes();
         let current = displays();
         let known = |surface: &Self| {
             surface
@@ -611,51 +973,26 @@ fn on_another_space(window: u64) -> bool {
     space == Some(false)
 }
 
-/// Whether window `target_wid` is the frontmost visible window of the
-/// frontmost app: on screen at the normal level, its app frontmost, no other
-/// app's window over it, and its app's topmost window. Also used by scroll to
-/// decide whether a wheel event reaches the window.
-pub(crate) fn target_is_frontmost_visible_window(
+/// Whether nothing covers the pinned window of the frontmost app. NSWorkspace can report that app
+/// active while its window stays behind another app's (a background click's prologue does that), so
+/// the live stack decides whether a raised overlay would paint over a window in between.
+fn target_is_frontmost_visible_window(
     target_wid: u64,
     frontmost_pid: Option<i32>,
     windows: &[crate::windows::WindowInfo],
 ) -> bool {
-    let Some(target) = windows
+    let shown = windows
         .iter()
-        .find(|window| u64::from(window.window_id) == target_wid)
-    else {
-        return false;
-    };
-    if !target.is_on_screen || target.layer != 0 || frontmost_pid != Some(target.pid) {
-        return false;
-    }
-
-    // NSWorkspace can report the target app active while its window stays
-    // behind another app's: a background click's focus-without-raise prologue
-    // does exactly that. Only the live stack says whether the overlay would
-    // paint over a window covering the target.
-    let covered = windows.iter().any(|window| {
-        window.pid != target.pid
-            && window.is_on_screen
-            && window.layer == 0
-            && window.z_index > target.z_index
-            && crate::windows::overlap_area(&window.bounds, &target.bounds) > 0.0
-    });
-    if covered {
-        return false;
-    }
-
-    windows
+        .filter(|window| window.is_on_screen && window.layer == 0);
+    let mut shown: Vec<_> = shown.collect();
+    shown.sort_by_key(|window| std::cmp::Reverse(window.z_index));
+    let shown = shown
         .iter()
-        .filter(|window| {
-            window.is_on_screen
-                && window.layer == 0
-                && window.pid == target.pid
-                && window.bounds.width > 1.0
-                && window.bounds.height > 1.0
-        })
-        .max_by_key(|window| window.z_index)
-        .is_some_and(|window| u64::from(window.window_id) == target_wid)
+        .map(|window| (window.window_id, window.pid, &window.bounds));
+    u32::try_from(target_wid)
+        .ok()
+        .zip(frontmost_pid)
+        .is_some_and(|(target, front)| crate::windows::is_front_window(shown, target, front))
 }
 
 const NS_WINDOW_BELOW: i64 = -1;
@@ -999,7 +1336,16 @@ mod tests {
         // A different foreground app blocks the fallback raise.
         assert!(!target_is_frontmost_visible_window(10, Some(200), &windows,));
 
-        // So does another visible window belonging to the active target app.
+        // So does another visible window belonging to the active target app,
+        // unless it is a helper of one point.
+        let mut helper = window(12, target_pid, 40);
+        (helper.bounds.width, helper.bounds.height) = (1.0, 1.0);
+        windows.push(helper);
+        assert!(target_is_frontmost_visible_window(
+            10,
+            Some(target_pid),
+            &windows,
+        ));
         windows.push(window(13, target_pid, 40));
         assert!(!target_is_frontmost_visible_window(
             10,
@@ -1131,6 +1477,569 @@ mod tests {
                 target_wid: 10,
                 raise_front: false,
             })
+        );
+    }
+
+    fn base_epochs() -> StackEpochs {
+        StackEpochs {
+            target_pid: 100,
+            observer_generation: 7,
+            windows_epoch: 1,
+            focus_epoch: 2,
+            space_epoch: 3,
+            workspace_epoch: 4,
+            repin_epoch: 5,
+            display_generation: 6,
+            surface_generation: 8,
+            order_epoch: 9,
+        }
+    }
+
+    #[test]
+    fn slow_window_list_fetch_respects_post_completion_cooldown() {
+        use std::cell::Cell;
+
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let fetches = Cell::new(0usize);
+        let tiles = [tile("s", Some(10), 1)];
+        let mut state = RestackState::default();
+        let mut elsewhere = Vec::new();
+
+        let mut run = |shown: bool, fetch_latency: Duration| {
+            state.plan(
+                &tiles,
+                shown,
+                &mut elsewhere,
+                RestackProbe {
+                    now: || clock.get(),
+                    sample_epochs: |_| None,
+                    hint_pid: |_| Some(100),
+                    own_windows: || vec![1],
+                    fetch_windows: || {
+                        fetches.set(fetches.get() + 1);
+                        clock.set(clock.get() + fetch_latency);
+                        vec![window(10, 100, 10), window(1, 7, 11)]
+                    },
+                    frontmost_pid: || Some(100),
+                    on_another_space: |_| false,
+                },
+            )
+        };
+
+        // Initial fetch starts at t0 and stalls in WindowServer for 150 ms
+        // (>= RESTACK_EVERY = 100 ms), completing at t0 + 150 ms.
+        let slow = RESTACK_EVERY + Duration::from_millis(50);
+        assert!(run(false, slow).is_some());
+        assert_eq!(fetches.get(), 1);
+        assert_eq!(clock.get(), t0 + slow);
+
+        // Immediately following 16 ms animation frame and every tick before
+        // `completed + RESTACK_EVERY` must not re-trigger WindowServer IPC.
+        clock.set(t0 + slow + Duration::from_millis(16));
+        assert_eq!(run(true, slow), None);
+        clock.set(t0 + slow + RESTACK_EVERY - Duration::from_millis(1));
+        assert_eq!(run(true, slow), None);
+        assert_eq!(fetches.get(), 1);
+
+        // Once the full cooldown elapses after completion, the next fetch runs.
+        clock.set(t0 + slow + RESTACK_EVERY);
+        assert_eq!(run(true, Duration::from_millis(1)), None);
+        assert_eq!(fetches.get(), 2);
+    }
+
+    #[test]
+    fn confirmed_pin_skips_window_list_ipcs_until_epoch_change_or_ttl() {
+        use std::cell::Cell;
+
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let fetches = Cell::new(0usize);
+        let epochs = Cell::new(Some(base_epochs()));
+        let tiles = [tile("s", Some(10), 1)];
+        let mut state = RestackState::default();
+        let mut elsewhere = Vec::new();
+
+        let run = |state: &mut RestackState, elsewhere: &mut Vec<u64>, tiles: &[Tile]| {
+            state.plan(
+                tiles,
+                true,
+                elsewhere,
+                RestackProbe {
+                    now: || clock.get(),
+                    sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                    hint_pid: |wid| (wid == 10).then_some(100),
+                    own_windows: || vec![1],
+                    fetch_windows: || {
+                        fetches.set(fetches.get() + 1);
+                        vec![window(10, 100, 10), window(1, 7, 11)]
+                    },
+                    frontmost_pid: || Some(100),
+                    on_another_space: |_| false,
+                },
+            )
+        };
+
+        // First shown in-place check confirms the pin in one IPC.
+        assert_eq!(run(&mut state, &mut elsewhere, &tiles), None);
+        assert_eq!(fetches.get(), 1);
+
+        // Repeated 16 ms animation frames and 200 ms restack ticks well past
+        // RESTACK_EVERY (even as `acted` increments for the same cursor) issue
+        // zero additional window-list IPCs while epochs are unchanged.
+        for step in 1..=20u64 {
+            clock.set(clock.get() + Duration::from_millis(if step <= 15 { 16 } else { 200 }));
+            let moved = [tile("s", Some(10), step)];
+            assert_eq!(run(&mut state, &mut elsewhere, &moved), None);
+        }
+        assert_eq!(fetches.get(), 1);
+
+        // Every single epoch field bump invalidates confirmation and triggers a
+        // clean re-verification once past the post-completion cooldown.
+        let mut current = base_epochs();
+        let bumps: [fn(&mut StackEpochs); 10] = [
+            |e| e.observer_generation += 1,
+            |e| e.windows_epoch += 1,
+            |e| e.focus_epoch += 1,
+            |e| e.space_epoch += 1,
+            |e| e.workspace_epoch += 1,
+            |e| e.repin_epoch += 1,
+            |e| e.display_generation += 1,
+            |e| e.surface_generation += 1,
+            |e| e.order_epoch += 1,
+            |e| e.target_pid += 1,
+        ];
+        for (idx, bump) in bumps.into_iter().enumerate() {
+            let before = fetches.get();
+            bump(&mut current);
+            epochs.set(Some(current));
+            clock.set(clock.get() + RESTACK_EVERY);
+            assert_eq!(run(&mut state, &mut elsewhere, &tiles), None);
+            assert_eq!(fetches.get(), before + 1, "bump index {idx}");
+            if current.target_pid != 100 {
+                // Restore matching target pid and confirm again for TTL check.
+                current.target_pid = 100;
+                epochs.set(Some(current));
+                clock.set(clock.get() + RESTACK_EVERY);
+                assert_eq!(run(&mut state, &mut elsewhere, &tiles), None);
+            }
+        }
+
+        // Disconnected observer (`None`) invalidates confirmation and re-checks.
+        let before = fetches.get();
+        epochs.set(None);
+        clock.set(clock.get() + RESTACK_EVERY);
+        assert_eq!(run(&mut state, &mut elsewhere, &tiles), None);
+        assert_eq!(fetches.get(), before + 1);
+
+        // Reconnect and confirm again; verify TTL boundary.
+        epochs.set(Some(current));
+        let confirmed_at = clock.get() + RESTACK_EVERY;
+        clock.set(confirmed_at);
+        let before = fetches.get();
+        assert_eq!(run(&mut state, &mut elsewhere, &tiles), None);
+        assert_eq!(fetches.get(), before + 1);
+
+        clock.set(confirmed_at + CONFIRMED_STACK_TTL - Duration::from_millis(1));
+        assert_eq!(run(&mut state, &mut elsewhere, &tiles), None);
+        assert_eq!(fetches.get(), before + 1);
+
+        clock.set(confirmed_at + CONFIRMED_STACK_TTL);
+        assert_eq!(run(&mut state, &mut elsewhere, &tiles), None);
+        assert_eq!(fetches.get(), before + 2);
+
+        // An epoch bump *within* `RESTACK_EVERY` clears confirmation without
+        // storming, then re-verifies and returns `Some(Place)` when covered.
+        current.repin_epoch += 1;
+        epochs.set(Some(current));
+        let bumped_at = clock.get() + Duration::from_millis(16);
+        clock.set(bumped_at);
+        let before = fetches.get();
+        assert_eq!(run(&mut state, &mut elsewhere, &tiles), None);
+        assert!(state.confirmed.is_none());
+        assert_eq!(fetches.get(), before);
+
+        clock.set(confirmed_at + CONFIRMED_STACK_TTL + RESTACK_EVERY);
+        let covered = state.plan(
+            &tiles,
+            true,
+            &mut elsewhere,
+            RestackProbe {
+                now: || clock.get(),
+                sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                hint_pid: |_| Some(100),
+                own_windows: || vec![1],
+                fetch_windows: || {
+                    fetches.set(fetches.get() + 1);
+                    // Another window (20) slipped between target (10) and overlay (1).
+                    vec![window(10, 100, 10), window(20, 200, 11), window(1, 7, 12)]
+                },
+                frontmost_pid: || Some(200),
+                on_another_space: |_| false,
+            },
+        );
+        assert_eq!(
+            covered,
+            Some(Place::Pinned(PinOrder::Above {
+                target_wid: 10,
+                raise_front: false,
+            }))
+        );
+        assert!(state.confirmed.is_none());
+        assert_eq!(fetches.get(), before + 1);
+    }
+
+    #[test]
+    fn unconfirmed_mid_fetch_and_priority_changes_fail_closed() {
+        use std::cell::Cell;
+
+        let t0 = Instant::now();
+        let clock = Cell::new(t0);
+        let fetches = Cell::new(0usize);
+        let epochs = Cell::new(Some(base_epochs()));
+        let bump_mid_fetch = Cell::new(false);
+        let mut state = RestackState::default();
+        let mut elsewhere = Vec::new();
+        let single = [tile("a", Some(10), 1)];
+
+        // 0. `shown == false` never confirms, even if `in_place` is true and
+        //    observer epochs match; a subsequent fetch with a missing target
+        //    still obeys the post-completion `RESTACK_EVERY` cooldown.
+        assert!(state
+            .plan(
+                &single,
+                false,
+                &mut elsewhere,
+                RestackProbe {
+                    now: || clock.get(),
+                    sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                    hint_pid: |_| Some(100),
+                    own_windows: || vec![1],
+                    fetch_windows: || {
+                        fetches.set(fetches.get() + 1);
+                        vec![window(10, 100, 10), window(1, 7, 11)]
+                    },
+                    frontmost_pid: || Some(100),
+                    on_another_space: |_| false,
+                },
+            )
+            .is_some());
+        assert!(state.confirmed.is_none());
+        let before = fetches.get();
+        clock.set(clock.get() + Duration::from_millis(16));
+        assert_eq!(
+            state.plan(
+                &single,
+                false,
+                &mut elsewhere,
+                RestackProbe {
+                    now: || clock.get(),
+                    sample_epochs: |_| None,
+                    hint_pid: |_| None,
+                    own_windows: || vec![1],
+                    fetch_windows: || {
+                        fetches.set(fetches.get() + 1);
+                        Vec::new()
+                    },
+                    frontmost_pid: || None,
+                    on_another_space: |_| false,
+                },
+            ),
+            None
+        );
+        assert_eq!(fetches.get(), before);
+        state.reset();
+
+        // 1. Mid-fetch epoch bump must not confirm the pin.
+        bump_mid_fetch.set(true);
+        state.plan(
+            &single,
+            true,
+            &mut elsewhere,
+            RestackProbe {
+                now: || clock.get(),
+                sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                hint_pid: |_| Some(100),
+                own_windows: || vec![1],
+                fetch_windows: || {
+                    fetches.set(fetches.get() + 1);
+                    if bump_mid_fetch.replace(false) {
+                        let mut next = epochs.get().unwrap();
+                        next.windows_epoch += 1;
+                        epochs.set(Some(next));
+                    }
+                    vec![window(10, 100, 10), window(1, 7, 11)]
+                },
+                frontmost_pid: || Some(100),
+                on_another_space: |_| false,
+            },
+        );
+        assert!(state.confirmed.is_none());
+
+        // 2. Without a pre-fetch pid hint on a fresh state, first fetch does not
+        //    confirm, records `last_target`, and the second fetch confirms.
+        state.reset();
+        clock.set(clock.get() + RESTACK_EVERY);
+        state.plan(
+            &single,
+            true,
+            &mut elsewhere,
+            RestackProbe {
+                now: || clock.get(),
+                sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                hint_pid: |_| None,
+                own_windows: || vec![1],
+                fetch_windows: || {
+                    fetches.set(fetches.get() + 1);
+                    vec![window(10, 100, 10), window(1, 7, 11)]
+                },
+                frontmost_pid: || Some(100),
+                on_another_space: |_| false,
+            },
+        );
+        assert!(state.confirmed.is_none());
+        clock.set(clock.get() + RESTACK_EVERY);
+        state.plan(
+            &single,
+            true,
+            &mut elsewhere,
+            RestackProbe {
+                now: || clock.get(),
+                sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                hint_pid: |_| None,
+                own_windows: || vec![1],
+                fetch_windows: || {
+                    fetches.set(fetches.get() + 1);
+                    vec![window(10, 100, 10), window(1, 7, 11)]
+                },
+                frontmost_pid: || Some(100),
+                on_another_space: |_| false,
+            },
+        );
+        assert!(state.confirmed.is_some());
+
+        // 3. `PinOrder::Below` and unpinned `Place::Front` never confirm.
+        state.reset();
+        state.plan(
+            &single,
+            true,
+            &mut elsewhere,
+            RestackProbe {
+                now: || clock.get(),
+                sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                hint_pid: |_| Some(100),
+                own_windows: || vec![1],
+                fetch_windows: || vec![window(11, 200, 20), window(1, 7, 19), window(10, 100, 30)],
+                frontmost_pid: || Some(200),
+                on_another_space: |_| false,
+            },
+        );
+        assert!(state.confirmed.is_none());
+
+        state.reset();
+        let unpinned = [tile("a", None, 1)];
+        state.plan(
+            &unpinned,
+            true,
+            &mut elsewhere,
+            RestackProbe {
+                now: || clock.get(),
+                sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                hint_pid: |_| Some(100),
+                own_windows: || vec![1],
+                fetch_windows: || vec![window(10, 100, 10), window(1, 7, 11)],
+                frontmost_pid: || Some(100),
+                on_another_space: |_| false,
+            },
+        );
+        assert!(state.confirmed.is_none());
+
+        // 4. Non-empty `elsewhere` does not confirm, and empty tiles clear it.
+        state.reset();
+        let pair = [tile("a", Some(10), 2), tile("b", Some(20), 1)];
+        state.plan(
+            &pair,
+            true,
+            &mut elsewhere,
+            RestackProbe {
+                now: || clock.get(),
+                sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                hint_pid: |_| Some(100),
+                own_windows: || vec![1],
+                fetch_windows: || vec![window(10, 100, 10), window(1, 7, 11)],
+                frontmost_pid: || Some(100),
+                on_another_space: |wid| wid == 20,
+            },
+        );
+        assert_eq!(elsewhere, vec![20]);
+        assert!(state.confirmed.is_none());
+
+        // 5. Empty tiles clear both `elsewhere` and `confirmed`.
+        state.confirmed = Some(ConfirmedStack {
+            target_wid: 10,
+            epochs: base_epochs(),
+            confirmed_at: clock.get(),
+        });
+        assert_eq!(
+            state.plan(
+                &[],
+                false,
+                &mut elsewhere,
+                RestackProbe {
+                    now: || clock.get(),
+                    sample_epochs: |_| None,
+                    hint_pid: |_| None,
+                    own_windows: || vec![1],
+                    fetch_windows: || panic!("empty tiles must not fetch windows"),
+                    frontmost_pid: || None,
+                    on_another_space: |_| false,
+                },
+            ),
+            None
+        );
+        assert!(elsewhere.is_empty());
+        assert!(state.confirmed.is_none());
+
+        // 6. When two cursors flip `acted` priority, restack re-fetches even
+        //    within `RESTACK_EVERY`.
+        let pair_a_first = [tile("a", Some(10), 2), tile("b", Some(20), 1)];
+        let pair_b_first = [tile("a", Some(10), 2), tile("b", Some(20), 3)];
+        let before = fetches.get();
+        state.plan(
+            &pair_a_first,
+            true,
+            &mut elsewhere,
+            RestackProbe {
+                now: || clock.get(),
+                sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                hint_pid: |_| Some(100),
+                own_windows: || vec![1],
+                fetch_windows: || {
+                    fetches.set(fetches.get() + 1);
+                    vec![window(10, 100, 10), window(1, 7, 11), window(20, 200, 20)]
+                },
+                frontmost_pid: || Some(100),
+                on_another_space: |_| false,
+            },
+        );
+        assert_eq!(fetches.get(), before + 1);
+        clock.set(clock.get() + Duration::from_millis(16));
+        state.plan(
+            &pair_b_first,
+            true,
+            &mut elsewhere,
+            RestackProbe {
+                now: || clock.get(),
+                sample_epochs: |pid| epochs.get().filter(|e| e.target_pid == pid),
+                hint_pid: |_| Some(200),
+                own_windows: || vec![1],
+                fetch_windows: || {
+                    fetches.set(fetches.get() + 1);
+                    vec![window(10, 100, 10), window(20, 200, 20), window(1, 7, 21)]
+                },
+                frontmost_pid: || Some(200),
+                on_another_space: |_| false,
+            },
+        );
+        assert_eq!(fetches.get(), before + 2);
+    }
+
+    #[test]
+    fn workspace_callbacks_and_startup_install_advance_stack_epochs() {
+        for name in [
+            "NSWorkspaceDidDeactivateApplicationNotification",
+            "NSWorkspaceDidHideApplicationNotification",
+            "NSWorkspaceDidUnhideApplicationNotification",
+            "NSWorkspaceDidTerminateApplicationNotification",
+            "NSWorkspaceSessionDidBecomeActiveNotification",
+            "NSWorkspaceSessionDidResignActiveNotification",
+        ] {
+            assert!(
+                WORKSPACE_LIFECYCLE_INVALIDATION_NOTIFICATIONS.contains(&name),
+                "missing lifecycle notification {name}"
+            );
+        }
+
+        let ws0 = WORKSPACE_EPOCH.load(Ordering::Acquire);
+        let rep0 = REPIN_EPOCH.load(Ordering::Acquire);
+        on_application_activated();
+        assert!(WORKSPACE_EPOCH.load(Ordering::Acquire) > ws0);
+        assert!(REPIN_EPOCH.load(Ordering::Acquire) > rep0);
+
+        let sp0 = SPACE_EPOCH.load(Ordering::Acquire);
+        let rep1 = REPIN_EPOCH.load(Ordering::Acquire);
+        on_active_space_changed();
+        assert!(SPACE_EPOCH.load(Ordering::Acquire) > sp0);
+        assert!(REPIN_EPOCH.load(Ordering::Acquire) > rep1);
+
+        // Lifecycle notifications invalidate `frontmost_pid_cache` and bump
+        // `WORKSPACE_EPOCH` without waking an idle overlay host.
+        let ws1 = WORKSPACE_EPOCH.load(Ordering::Acquire);
+        let fg0 = crate::apps::frontmost_pid_cache_generation();
+        let repins0 = REPINS.get();
+        on_workspace_lifecycle_changed();
+        assert!(WORKSPACE_EPOCH.load(Ordering::Acquire) > ws1);
+        assert!(crate::apps::frontmost_pid_cache_generation() > fg0);
+        assert_eq!(REPINS.get(), repins0);
+
+        let installed = AtomicBool::new(false);
+        let sp = AtomicU64::new(0);
+        let ws = AtomicU64::new(0);
+        let rep = AtomicU64::new(0);
+        mark_workspace_observers_installed_in(&installed, &sp, &ws, &rep);
+        assert!(installed.load(Ordering::Acquire));
+        assert_eq!(sp.load(Ordering::Acquire), 1);
+        assert_eq!(ws.load(Ordering::Acquire), 1);
+        assert_eq!(rep.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn hint_pid_from_snapshot_requires_connected_matching_nonzero_focus() {
+        use cua_driver_core::desktop_state::{DesktopSnapshot, Window};
+
+        let connected = DesktopSnapshot {
+            connected: true,
+            focus: Some(Window { pid: 100, id: 10 }),
+            ..Default::default()
+        };
+        assert_eq!(hint_pid_from_snapshot(10, connected), Some(100));
+        assert_eq!(hint_pid_from_snapshot(0, connected), None);
+        assert_eq!(
+            hint_pid_from_snapshot(u64::from(u32::MAX) + 1, connected),
+            None
+        );
+        assert_eq!(hint_pid_from_snapshot(11, connected), None);
+        assert_eq!(
+            hint_pid_from_snapshot(
+                10,
+                DesktopSnapshot {
+                    connected: false,
+                    ..connected
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            hint_pid_from_snapshot(
+                10,
+                DesktopSnapshot {
+                    connected: true,
+                    focus: Some(Window { pid: 0, id: 10 }),
+                    ..Default::default()
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            hint_pid_from_snapshot(
+                10,
+                DesktopSnapshot {
+                    connected: true,
+                    focus: None,
+                    ..Default::default()
+                }
+            ),
+            None
         );
     }
 }

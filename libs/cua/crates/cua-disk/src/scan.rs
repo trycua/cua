@@ -106,6 +106,12 @@ pub enum Target {
     None,
     /// A file or directory.
     Path(PathBuf),
+    /// A frozen QEMU layer: removed by `cua-vmm`'s own layer collection
+    /// only, which judges it again under the lock disks are made under.
+    QemuLayer(PathBuf),
+    /// A golden QEMU snapshot: removed by `cua-vmm`, under the same lock,
+    /// unless something uses it.
+    QemuGolden(PathBuf),
     /// An engine image by reference or id (never forced).
     DockerImage(String),
     /// A cached image left in Docker Desktop after switching to the VM.
@@ -219,6 +225,16 @@ fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// What the QEMU entries use.
+#[derive(Default)]
+struct QemuUse {
+    /// Every file some entry's disk chain uses, with the entries' names.
+    files: HashMap<PathBuf, Vec<String>>,
+    /// Entries that could not be read: what they use is unknown, so nothing
+    /// a VM's disk can sit on may be called unused.
+    unread: Vec<String>,
 }
 
 /// Collects a [`Report`].
@@ -338,8 +354,15 @@ impl Scanner {
             .chain(self.lume_note.iter())
             .cloned()
             .collect();
-        let refs = self.scan_qemu(&mut items);
-        self.scan_images(&refs, now, &mut items);
+        let used = self.scan_qemu(&mut items);
+        if !used.unread.is_empty() {
+            notes.push(format!(
+                "cached VM disks are kept: cannot tell which are in use: {}",
+                used.unread.join("; ")
+            ));
+        }
+        self.scan_layers(&used, &mut items, &mut notes);
+        self.scan_images(&used, now, &mut items);
         self.scan_builds(&mut items);
         self.scan_installables(now, &mut items);
         self.scan_icons(&mut items);
@@ -400,18 +423,38 @@ impl Scanner {
         self.scan_at(SystemTime::now()).await
     }
 
-    /// QEMU entries; returns every file some entry's disk chain uses, with
-    /// the entry names using it.
-    fn scan_qemu(&self, items: &mut Vec<Item>) -> HashMap<PathBuf, Vec<String>> {
+    /// The QEMU runtime over this layout's state root.
+    pub(crate) fn qemu(&self) -> cua_vmm::qemu::QemuRuntime {
+        cua_vmm::qemu::QemuRuntime::new(cua_vmm::qemu::QemuConfig {
+            root: self.layout.qemu(),
+            ..Default::default()
+        })
+    }
+
+    /// QEMU entries and golden snapshots; returns what the entries use.
+    fn scan_qemu(&self, items: &mut Vec<Item>) -> QemuUse {
         use cua_vmm::qemu::{EntryKind, QemuState};
         let root = self.layout.qemu();
-        let mut used: HashMap<PathBuf, Vec<String>> = HashMap::new();
-        let Ok(rd) = std::fs::read_dir(&root) else {
-            return used;
+        let mut used = QemuUse::default();
+        let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+        let rd = match std::fs::read_dir(&root) {
+            Ok(rd) => rd,
+            Err(e) => {
+                if !gone(&e) {
+                    used.unread.push(format!("{}: {e}", root.display()));
+                }
+                return used;
+            }
         };
-        let mut layer_files = Vec::new();
         let mut goldens = Vec::new();
-        for e in rd.flatten() {
+        for e in rd {
+            let e = match e {
+                Ok(e) => e,
+                Err(e) => {
+                    used.unread.push(format!("{}: {e}", root.display()));
+                    continue;
+                }
+            };
             let name = e.file_name().to_string_lossy().to_string();
             let dir = e.path();
             if name == "_golden" {
@@ -424,22 +467,38 @@ impl Scanner {
                 continue;
             }
             if name == "_layers" {
-                if let Ok(l) = std::fs::read_dir(&dir) {
-                    layer_files.extend(l.flatten().map(|f| f.path()));
-                }
                 continue;
             }
-            let Ok(raw) = std::fs::read(dir.join("state.json")) else {
-                continue;
+            match std::fs::metadata(&dir) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => continue,
+                // Deleted meanwhile.
+                Err(e) if gone(&e) && std::fs::symlink_metadata(&dir).is_err() => continue,
+                // An entry moved to a volume that is not there now, say.
+                Err(e) => {
+                    used.unread.push(format!("{}: {e}", dir.display()));
+                    continue;
+                }
+            }
+            let file = dir.join("state.json");
+            let st = match std::fs::read(&file) {
+                // A create that did not finish, or no entry (`_run`).
+                Err(e) if gone(&e) => continue,
+                Err(e) => Err(e.to_string()),
+                Ok(raw) => serde_json::from_slice::<QemuState>(&raw).map_err(|e| e.to_string()),
             };
-            let Ok(st) = serde_json::from_slice::<QemuState>(&raw) else {
-                continue;
+            let st = match st {
+                Ok(st) => st,
+                Err(e) => {
+                    used.unread.push(format!("{}: {e}", file.display()));
+                    continue;
+                }
             };
             for f in crate::qcow2::chain(&st.disk) {
                 let f = std::fs::canonicalize(&f).unwrap_or(f);
-                used.entry(f).or_default().push(st.name.clone());
+                used.files.entry(f).or_default().push(st.name.clone());
             }
-            let running = st.pid.is_some_and(cua_vmm::host::pid_alive);
+            let running = st.process(&root).running();
             let (category, kind) = match st.kind {
                 EntryKind::Instance if name.starts_with("cua-build-") => {
                     (Category::Builds, "build-vm")
@@ -467,7 +526,7 @@ impl Scanner {
             if let Ok(files) = std::fs::read_dir(&g) {
                 for f in files.flatten() {
                     let canon = std::fs::canonicalize(f.path()).unwrap_or_else(|_| f.path());
-                    for n in used.get(&canon).into_iter().flatten() {
+                    for n in used.files.get(&canon).into_iter().flatten() {
                         if !by.contains(n) {
                             by.push(n.clone());
                         }
@@ -488,14 +547,30 @@ impl Scanner {
                 bytes: disk::allocated_size(&g),
                 last_used: disk::last_used(&g).map(unix),
                 referenced_by: by,
-                evictable: true,
-                target: Target::Path(g.clone()),
+                evictable: used.unread.is_empty(),
+                target: Target::QemuGolden(g.clone()),
                 ..Default::default()
             });
         }
-        for f in layer_files {
+        used
+    }
+
+    /// The frozen QEMU layers. `cua-vmm` says which are unused; when it
+    /// cannot tell, none is an orphan.
+    fn scan_layers(&self, used: &QemuUse, items: &mut Vec<Item>, notes: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(self.layout.qemu().join("_layers")) else {
+            return;
+        };
+        let files: Vec<PathBuf> = rd.flatten().map(|f| f.path()).collect();
+        if files.is_empty() {
+            return;
+        }
+        let unused = self.qemu().unused_layers().unwrap_or_else(|e| {
+            notes.push(format!("QEMU disk layers are kept: {e}"));
+            vec![]
+        });
+        for f in files {
             let canon = std::fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
-            let by = used.get(&canon).cloned().unwrap_or_default();
             items.push(Item {
                 category: Category::Checkpoints,
                 kind: "qemu-layer".into(),
@@ -506,21 +581,15 @@ impl Scanner {
                 location: f.display().to_string(),
                 bytes: disk::allocated_size(&f),
                 last_used: disk::last_used(&f).map(unix),
-                orphan: by.is_empty(),
-                referenced_by: by,
-                target: Target::Path(f.clone()),
+                orphan: unused.contains(&f),
+                referenced_by: used.files.get(&canon).cloned().unwrap_or_default(),
+                target: Target::QemuLayer(f),
                 ..Default::default()
             });
         }
-        used
     }
 
-    fn scan_images(
-        &self,
-        used: &HashMap<PathBuf, Vec<String>>,
-        now: SystemTime,
-        items: &mut Vec<Item>,
-    ) {
+    fn scan_images(&self, used: &QemuUse, now: SystemTime, items: &mut Vec<Item>) {
         let root = self.layout.images();
         let refs = cua_image::ImageCache::new(&root).refs();
         let names_for = |hex: &str| -> String {
@@ -538,7 +607,7 @@ impl Scanner {
         let users_of = |dir: &Path| -> Vec<String> {
             let canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
             let mut by: BTreeSet<String> = BTreeSet::new();
-            for (f, names) in used {
+            for (f, names) in &used.files {
                 if f.starts_with(&canon) || f.starts_with(dir) {
                     by.extend(names.iter().cloned());
                 }
@@ -569,7 +638,8 @@ impl Scanner {
                     location: dir.display().to_string(),
                     bytes: disk::allocated_size(&dir),
                     last_used: disk::last_used(&dir).map(unix),
-                    evictable: true,
+                    // Only VMs' disks sit on a containerDisk.
+                    evictable: kind != "containerdisk" || used.unread.is_empty(),
                     // An abandoned extraction (no lock, never completed).
                     orphan: stale && by.is_empty(),
                     in_progress: in_progress && !stale,
@@ -985,10 +1055,9 @@ impl Scanner {
                 .unwrap_or_default()
         };
         let mut files: Vec<PathBuf> = files_in(&self.layout.logs());
-        // The Lume installer's /tmp logs, tracked when cua installed Lume.
+        // The Lume installer's daemon logs, tracked when cua installed Lume.
         if self.layout.lume().join("installed-by-cua").exists() {
-            for p in cua_vmm::lume::LUME_DAEMON_LOGS {
-                let p = PathBuf::from(p);
+            for p in cua_vmm::lume::lume_daemon_logs() {
                 files.extend(disk::logs::rotated(&p, 9));
                 if p.exists() {
                     files.push(p);

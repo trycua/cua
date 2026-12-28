@@ -133,6 +133,16 @@ export class PendingSpacesBackend implements SpacesBackend {
     if (!b.setAccess) throw new Error("these settings are not available in this build");
     await b.setAccess(id, clipboard, volume);
   };
+  clipboardSetting = async (id: string) => {
+    const b = await this.b();
+    if (!b.clipboardSetting) return "off";
+    return b.clipboardSetting(id);
+  };
+  setClipboard = async (id: string, text: string) => {
+    const b = await this.b();
+    if (!b.setClipboard) throw new Error("clipboard sync is not available in this build");
+    await b.setClipboard(id, text);
+  };
   machineHealth = async (machine: string | null) => (await this.b()).machineHealth(machine);
   setPower = async (id: string, on: boolean) => (await this.b()).setPower(id, on);
   localRuntimes = async () => (await this.b()).localRuntimes();

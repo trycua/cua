@@ -23,6 +23,9 @@ struct RunVMRequest: Codable {
     /// "enabled" (default) or "disabled". Absent keeps the historic behavior of
     /// always starting a VNC server.
     let vnc: String?
+    /// Who can reach the VNC server: "loopback" (default; this host only) or
+    /// "all" (every interface, including the guest and the LAN).
+    var vncListen: String? = nil
     /// Guest ports to publish on host loopback ports over vsock (the VM
     /// gets a virtio socket device; the guest needs Cua's vsock agent).
     /// `get` reports the host ports under `forwards` once the agent answers.
@@ -112,6 +115,14 @@ struct RunVMRequest: Codable {
         return timeVsockPort
     }
 
+    func parsedVNCListen() throws -> VNCListen {
+        guard let vncListen else { return .loopback }
+        guard let listen = VNCListen(rawValue: vncListen) else {
+            throw ValidationError("Invalid vncListen '\(vncListen)'. Expected 'loopback' or 'all'.")
+        }
+        return listen
+    }
+
     func validatedVNCPolicy(noDisplayDefault: Bool) throws -> VNCPolicy {
         let policy = try parseVNCPolicy()
         let noDisplay = self.noDisplay ?? noDisplayDefault
@@ -119,7 +130,8 @@ struct RunVMRequest: Codable {
             policy: policy,
             displayMode: noDisplay ? .none : .vnc,
             vncPort: 0,
-            vncPassword: nil
+            vncPassword: nil,
+            vncListen: try parsedVNCListen()
         ) {
             throw VMError.vncDisabledConflict(option)
         }
@@ -150,6 +162,8 @@ struct PullRequest: Codable {
 
 struct PullCancelRequest: Codable {
     let name: String
+    /// Tells apart pulls into VMs that share a name.
+    let storage: String?
 }
 
 struct CreateVMRequest: Codable {
@@ -215,6 +229,13 @@ struct CloneRequest: Codable {
     let destLocation: String?
     /// Clone the source's saved machine state too (`POST /lume/vms/:name/suspend`).
     let withSavedState: Bool?
+}
+
+struct StopVMRequest: Codable {
+    var storage: String? = nil
+    var force: Bool? = nil
+    /// Seconds to wait for a graceful shutdown.
+    var timeout: Double? = nil
 }
 
 struct RenameVMRequest: Codable {

@@ -33,6 +33,16 @@ describe("endpoint", () => {
     expect(again.ticket).toBe("v1.a.b");
   });
 
+  it("reads the recorder options of `cua skills record` from the fragment", () => {
+    // What the CLI appends; `record_url` holds the session token, so it must
+    // arrive unchanged and stay out of the query.
+    const hash = "#ticket=v1.a.b&autorecord=true&record_format=mp4&record_url=ws%3A%2F%2F127.0.0.1%3A4321%2F%3Ftoken%3DaB-_9";
+    const e = endpointFromLocation({ href: `https://viewer.test/viewer/${hash}`, hash, search: "" }, store());
+    expect(e.params.get("autorecord")).toBe("true");
+    expect(e.params.get("record_format")).toBe("mp4");
+    expect(e.params.get("record_url")).toBe("ws://127.0.0.1:4321/?token=aB-_9");
+  });
+
   it("resolves the media socket and file URLs against the base", () => {
     expect(mediaSocketUrl("https://gw.example/gw/tok/", "/media?ticket=abc")).toBe("wss://gw.example/gw/tok/media?ticket=abc");
     expect(mediaSocketUrl("http://127.0.0.1:3211/", "/media?ticket=abc")).toBe("ws://127.0.0.1:3211/media?ticket=abc");

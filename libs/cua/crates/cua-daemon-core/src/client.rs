@@ -113,6 +113,182 @@ impl std::fmt::Debug for DaemonClient {
     }
 }
 
+/// Interval between HTTP/2 PING probes on an idle [`DaemonWatch`] connection.
+const WATCH_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// How long [`DaemonWatch`] waits for an HTTP/2 PING reply before closing.
+const WATCH_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long [`DaemonClient::connect_watched`] waits for the initial `GetInfo`.
+const WATCH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A live connection to a `cua daemon` paired with the identity returned by
+/// `GetInfo`.
+///
+/// Created by [`DaemonClient::connect_watched`]. Keeps the underlying HTTP/2
+/// connection open with idle keep-alive pings and resolves [`Self::closed`] as
+/// soon as the peer closes the socket or stops answering pings, without issuing
+/// periodic RPCs.
+#[derive(Debug)]
+pub struct DaemonWatch {
+    /// Identity returned by `GetInfo` when the connection was established.
+    pub info: pb::GetInfoResponse,
+    closed: tokio::sync::watch::Receiver<bool>,
+    client: DaemonClient,
+}
+
+impl DaemonWatch {
+    /// Whether the underlying daemon connection has already closed.
+    pub fn is_closed(&self) -> bool {
+        *self.closed.borrow()
+    }
+
+    /// Waits until the underlying daemon connection closes. Cancellation-safe.
+    pub async fn closed(&mut self) {
+        while !*self.closed.borrow_and_update() {
+            if self.closed.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// The daemon client backing this watch.
+    pub fn client(&self) -> &DaemonClient {
+        &self.client
+    }
+}
+
+/// Parses an `http://` daemon URL into `(host, port)` with IPv6 brackets
+/// stripped so it can be passed directly to `TcpStream::connect`.
+fn url_host_port(url: &str) -> Result<(String, u16)> {
+    let parsed = url::Url::parse(url)
+        .map_err(|e| Error::InvalidArgument(format!("daemon url {url:?}: {e}")))?;
+    if parsed.scheme() != "http" {
+        return Err(Error::Unsupported(format!(
+            "unsupported daemon URL scheme {:?} (only http:// is supported)",
+            parsed.scheme()
+        )));
+    }
+    let host = match parsed.host() {
+        Some(url::Host::Domain(d)) => d.to_string(),
+        Some(url::Host::Ipv4(ip)) => ip.to_string(),
+        Some(url::Host::Ipv6(ip)) => ip.to_string(),
+        None => {
+            return Err(Error::InvalidArgument(format!(
+                "daemon url {url:?} has no host"
+            )));
+        }
+    };
+    let port = parsed
+        .port_or_known_default()
+        .ok_or_else(|| Error::InvalidArgument(format!("daemon url {url:?} has no port")))?;
+    Ok((host, port))
+}
+
+/// Wraps a stream and signals `closed` once on EOF, I/O error, or drop.
+struct TrackedIo<S> {
+    inner: S,
+    closed: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl<S> TrackedIo<S> {
+    fn new(inner: S, closed: tokio::sync::watch::Sender<bool>) -> Self {
+        Self {
+            inner,
+            closed: Some(closed),
+        }
+    }
+
+    fn signal_closed(&mut self) {
+        if let Some(tx) = self.closed.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
+impl<S> Drop for TrackedIo<S> {
+    fn drop(&mut self) {
+        self.signal_closed();
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TrackedIo<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let remaining = buf.remaining();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        match &poll {
+            std::task::Poll::Ready(Ok(())) if remaining > 0 && buf.filled().len() == before => {
+                this.signal_closed();
+            }
+            std::task::Poll::Ready(Err(_)) => {
+                this.signal_closed();
+            }
+            _ => {}
+        }
+        poll
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for TrackedIo<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        if matches!(&poll, std::task::Poll::Ready(Err(_))) {
+            this.signal_closed();
+        }
+        poll
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_flush(cx);
+        if matches!(&poll, std::task::Poll::Ready(Err(_))) {
+            this.signal_closed();
+        }
+        poll
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_shutdown(cx);
+        if matches!(&poll, std::task::Poll::Ready(Err(_))) {
+            this.signal_closed();
+        }
+        poll
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let poll = std::pin::Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+        if matches!(&poll, std::task::Poll::Ready(Err(_))) {
+            this.signal_closed();
+        }
+        poll
+    }
+}
+
 /// Result of a service request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpResult {
@@ -169,6 +345,99 @@ impl DaemonClient {
     /// The address.
     pub fn address(&self) -> &DaemonAddress {
         &self.address
+    }
+
+    /// Connects to `address` over a tracked HTTP/2 stream with idle keep-alive
+    /// probes, issues `GetInfo` to confirm the daemon is answering, and returns
+    /// a [`DaemonWatch`] that signals as soon as that underlying connection
+    /// closes or stops answering keep-alive pings.
+    pub async fn connect_watched(address: DaemonAddress) -> Result<DaemonWatch> {
+        Self::connect_watched_with(
+            address,
+            WATCH_KEEPALIVE_INTERVAL,
+            WATCH_KEEPALIVE_TIMEOUT,
+            WATCH_PROBE_TIMEOUT,
+        )
+        .await
+    }
+
+    /// [`connect_watched`](Self::connect_watched) with explicit HTTP/2
+    /// keep-alive and initial `GetInfo` probe timeouts.
+    pub async fn connect_watched_with(
+        address: DaemonAddress,
+        keepalive_interval: Duration,
+        keepalive_timeout: Duration,
+        probe_timeout: Duration,
+    ) -> Result<DaemonWatch> {
+        cua_spacesd_client::transport::ensure_crypto_provider();
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        let (channel, token) = match &address {
+            DaemonAddress::Url { url, token } => {
+                let (host, port) = url_host_port(url)?;
+                let tx = closed_tx.clone();
+                let ch = Endpoint::from_shared(url.clone())
+                    .map_err(|e| Error::InvalidArgument(e.to_string()))?
+                    .connect_timeout(Duration::from_secs(5))
+                    .http2_keep_alive_interval(keepalive_interval)
+                    .keep_alive_timeout(keepalive_timeout)
+                    .keep_alive_while_idle(true)
+                    .tcp_keepalive(Some(keepalive_interval))
+                    .connect_with_connector_lazy(tower::service_fn(move |_: http::Uri| {
+                        let host = host.clone();
+                        let tx = tx.clone();
+                        async move {
+                            let s = tokio::net::TcpStream::connect((host.as_str(), port)).await?;
+                            let _ = s.set_nodelay(true);
+                            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(TrackedIo::new(
+                                s, tx,
+                            )))
+                        }
+                    }));
+                let v = HeaderValue::from_str(&format!("Bearer {token}"))
+                    .map_err(|_| Error::InvalidArgument("token".into()))?;
+                (ch, Some(v))
+            }
+            #[cfg(unix)]
+            DaemonAddress::Socket(path) => {
+                let path = path.clone();
+                let tx = closed_tx.clone();
+                let ch = Endpoint::from_static("http://cua-daemon.invalid")
+                    .connect_timeout(Duration::from_secs(5))
+                    .http2_keep_alive_interval(keepalive_interval)
+                    .keep_alive_timeout(keepalive_timeout)
+                    .keep_alive_while_idle(true)
+                    .connect_with_connector_lazy(tower::service_fn(move |_: http::Uri| {
+                        let path = path.clone();
+                        let tx = tx.clone();
+                        async move {
+                            let s = tokio::net::UnixStream::connect(path).await?;
+                            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(TrackedIo::new(
+                                s, tx,
+                            )))
+                        }
+                    }));
+                (ch, None)
+            }
+            #[cfg(not(unix))]
+            DaemonAddress::Socket(p) => {
+                return Err(Error::Unsupported(format!(
+                    "Unix sockets are not available on this platform ({}); connect by URL",
+                    p.display()
+                )));
+            }
+        };
+        let client = Self {
+            channel: tonic::service::interceptor::InterceptedService::new(channel, Auth(token)),
+            address,
+        };
+        let info = tokio::time::timeout(probe_timeout, client.info())
+            .await
+            .map_err(|_| Error::Transport("the cua daemon did not answer".into()))??;
+        Ok(DaemonWatch {
+            info,
+            closed: closed_rx,
+            client,
+        })
     }
 
     fn sandboxes(&self) -> SandboxServiceClient<Chan> {
@@ -1335,11 +1604,42 @@ pub fn spawn_channel() -> Option<DaemonAddress> {
     let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     m::spawn_dirs(uid, xdg.as_deref(), &std::env::temp_dir())
         .into_iter()
+        .filter(|dir| ours_alone(dir, uid))
         .find_map(|dir| {
             let url = read(&dir.join(m::SPAWN_ADDRESS_FILE))?;
             let token = read(&dir.join(m::SPAWN_TOKEN_FILE))?;
             Some(DaemonAddress::Url { url, token })
         })
+}
+
+/// Whether nobody but this user (or root) can have put `dir` and what is in
+/// it there. Some of the spawn directories are in shared places (`/dev/shm`,
+/// `/tmp`) under a name anyone can guess: without this, another user of the
+/// computer could name their own server there, and get every create this user
+/// sends, credentials included.
+#[cfg(unix)]
+fn ours_alone(dir: &std::path::Path, uid: Option<u32>) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let private = |m: &std::fs::Metadata| m.is_dir() && m.mode() & 0o022 == 0;
+    // Not followed: a link in a shared place is anyone's.
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    private(&meta)
+        && (meta.uid() == 0
+            || Some(meta.uid()) == uid
+            // `/run/cua` of a driver that is another user: only root could
+            // have let it be made there.
+            || dir
+                .parent()
+                .and_then(|p| std::fs::symlink_metadata(p).ok())
+                .is_some_and(|p| private(&p) && p.uid() == 0))
+}
+
+/// Windows keeps them in the user's own temp directory.
+#[cfg(not(unix))]
+fn ours_alone(_: &std::path::Path, _: Option<u32>) -> bool {
+    true
 }
 
 /// The address of the daemon this machine runs when one accepts
@@ -1911,5 +2211,84 @@ mod takeover_tests {
         let started = Instant::now();
         wait_for_daemon_transition(&discovery, &lock_path, Duration::from_secs(5)).await;
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::{DaemonAddress, DaemonClient, url_host_port};
+    use crate::Error;
+    use std::time::Duration;
+
+    #[test]
+    fn url_host_port_parses_ipv4_ipv6_and_domain_and_rejects_https() {
+        assert_eq!(
+            url_host_port("http://127.0.0.1:4123").unwrap(),
+            ("127.0.0.1".into(), 4123)
+        );
+        assert_eq!(
+            url_host_port("http://[::1]:4123").unwrap(),
+            ("::1".into(), 4123)
+        );
+        assert_eq!(
+            url_host_port("http://localhost").unwrap(),
+            ("localhost".into(), 80)
+        );
+        assert!(matches!(
+            url_host_port("https://127.0.0.1:4123"),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn connect_watched_times_out_when_peer_does_not_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        let err = DaemonClient::connect_watched_with(
+            DaemonAddress::Url {
+                url: format!("http://{addr}"),
+                token: "tok".into(),
+            },
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_millis(150),
+        )
+        .await
+        .unwrap_err();
+        accept.abort();
+        assert!(matches!(err, Error::Transport(_)), "{err:?}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod spawn_dir_tests {
+    use super::ours_alone;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn a_spawn_directory_somebody_else_could_have_made_is_not_read() {
+        // SAFETY: getuid has no preconditions.
+        let me = unsafe { libc::getuid() };
+        let shared = tempfile::tempdir().unwrap();
+        let dir = shared.path().join("cua-spawn-1");
+        std::fs::create_dir(&dir).unwrap();
+        let mode = |p: &std::path::Path, m| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        mode(&dir, 0o700);
+        assert!(ours_alone(&dir, Some(me)));
+        if me != 0 {
+            assert!(!ours_alone(&dir, Some(me + 1)), "another user's");
+        }
+        let link = shared.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!ours_alone(&link, Some(me)), "a link");
+        mode(&dir, 0o777);
+        assert!(!ours_alone(&dir, Some(me)), "anyone writes in it");
+        assert!(!ours_alone(&shared.path().join("none"), Some(me)));
     }
 }

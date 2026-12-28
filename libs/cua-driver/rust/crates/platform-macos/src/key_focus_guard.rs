@@ -110,7 +110,7 @@ impl KeyFocusNative for WindowServer {
         /// CGWindowLevel of popup menus (`kCGPopUpMenuWindowLevel`).
         const POPUP_MENU_LAYER: i32 = 101;
         // A menu is above the layer-zero windows in the regular list.
-        crate::windows::on_screen_descriptions_shared()
+        crate::windows::on_screen_descriptions()
             .iter()
             .any(|w| w.pid == pid && w.layer >= POPUP_MENU_LAYER && w.is_on_screen)
     }
@@ -128,11 +128,10 @@ impl KeyFocusNative for WindowServer {
     /// Under cooperative activation the system may ignore the daemon's
     /// request.
     fn activate(&self, pid: i32, all_windows: bool) -> bool {
-        let options = if all_windows {
-            NSApplicationActivationOptions::NSApplicationActivateAllWindows
-        } else {
-            NSApplicationActivationOptions(0)
-        };
+        if !all_windows {
+            return crate::apps::reactivate_app(pid);
+        }
+        let options = NSApplicationActivationOptions::NSApplicationActivateAllWindows;
         skylight::invalidate_primed_key_windows();
         let activated =
             unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }

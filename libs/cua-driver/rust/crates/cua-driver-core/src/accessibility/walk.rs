@@ -4,6 +4,7 @@
 //! Depth-first walks share admission, indexing and rendering. A reader asks
 //! for the next child only while this branch can still yield a usable node.
 
+use super::{RowText, TreeText};
 use crate::walk_budget::WalkBudget;
 
 /// Raw depth bounds recursion even when transparent layout containers spend
@@ -13,7 +14,7 @@ pub struct Walk<'a, N, const RAW_LIMIT: usize = { usize::MAX }> {
     max_depth: usize,
     pub complete: bool,
     pub nodes: Vec<N>,
-    pub lines: Vec<(usize, String)>,
+    pub lines: Vec<(usize, RowText)>,
     pub indexed: usize,
     echo_parents: Option<ParentChain>,
     pending_echo: bool,
@@ -75,7 +76,7 @@ impl<'a, N, const RAW_LIMIT: usize> Walk<'a, N, RAW_LIMIT> {
 
     /// Keep the full index space, including rows a query or echo pruning
     /// hides. A native-only topology read need not format any rows.
-    pub fn push(&mut self, node: N, depth: usize, index: Option<usize>, line: Option<String>) {
+    pub fn push(&mut self, node: N, depth: usize, index: Option<usize>, line: Option<RowText>) {
         if let Some(index) = index {
             debug_assert_eq!(index, self.indexed);
             self.indexed += 1;
@@ -110,13 +111,14 @@ impl<'a, N, const RAW_LIMIT: usize> Walk<'a, N, RAW_LIMIT> {
         self.nodes.push(node);
     }
 
-    pub fn render(&mut self, query: Option<&str>) -> String {
+    /// The rows as text, or the ones `query` keeps.
+    pub fn text(&mut self, query: Option<&str>) -> TreeText {
         if std::mem::take(&mut self.pending_echo) {
             self.lines.pop();
         }
         match query {
             Some(q) => self.budget.filter_query_rows(&self.lines, q),
-            None => render_lines(&self.lines),
+            None => TreeText::of(&self.lines),
         }
     }
 }
@@ -135,7 +137,7 @@ pub fn anonymous_wrapper<'a>(
     layout && text.into_iter().flatten().all(|v| v.trim().is_empty()) && !has_actions()
 }
 
-pub fn render_lines(lines: &[(usize, String)]) -> String {
+pub(super) fn render_lines(lines: &[(usize, RowText)]) -> String {
     let mut out = String::new();
     for (depth, line) in lines {
         for _ in 0..*depth {
@@ -600,15 +602,15 @@ mod sibling_reservation_tests {
 
 #[cfg(test)]
 mod lean_row_tests {
-    use super::{echo_text_of, Walk, WalkBudget};
+    use super::{echo_text_of, RowText, Walk, WalkBudget};
 
-    fn rows(lines: &[(usize, &str)]) -> Vec<(usize, String)> {
+    fn rows(lines: &[(usize, &str)]) -> Vec<(usize, RowText)> {
         let mut budget = WalkBudget::nodes_only(lines.len());
         let mut walk = Walk::<()>::new(&mut budget, 16).prune_echoes();
         for &(depth, line) in lines {
-            walk.push((), depth, None, Some(line.to_owned()));
+            walk.push((), depth, None, Some(RowText(line.to_owned())));
         }
-        walk.render(None);
+        walk.text(None);
         walk.lines
     }
 
@@ -624,10 +626,10 @@ mod lean_row_tests {
             (1, "- [1] AXButton \"Save As\""),
         ] {
             assert!(walk.enter(depth, depth));
-            walk.push((), depth, None, Some(text.to_owned()));
+            walk.push((), depth, None, Some(RowText(text.to_owned())));
         }
         assert!(!walk.enter(1, 1));
-        assert_eq!(walk.render(Some("Save")).lines().count(), 3);
+        assert_eq!(walk.text(Some("Save")).lines().count(), 3);
         assert_eq!(walk.nodes.len(), 4);
     }
 
@@ -642,11 +644,11 @@ mod lean_row_tests {
             (2, "- AXStaticText = \"Save draft\""),
         ] {
             assert!(walk.enter(depth, depth));
-            walk.push((), depth, None, Some(text.to_owned()));
+            walk.push((), depth, None, Some(RowText(text.to_owned())));
         }
         // Two more matches were confirmed by one admission. The filter
         // honors the cap even with no further node to refuse.
-        assert_eq!(walk.render(Some("Save")).lines().count(), 2);
+        assert_eq!(walk.text(Some("Save")).lines().count(), 2);
         assert!(walk.exhausted());
     }
 
@@ -664,7 +666,7 @@ mod lean_row_tests {
             (2, "- [12] AXStaticText = \"Inbox\""),
             (1, "- [13] AXStaticText = \"Mail\""),
         ]);
-        let kept: Vec<&str> = lines.iter().map(|(_, l)| l.as_str()).collect();
+        let kept: Vec<&str> = lines.iter().map(|(_, l)| &**l).collect();
         assert_eq!(
             kept,
             [

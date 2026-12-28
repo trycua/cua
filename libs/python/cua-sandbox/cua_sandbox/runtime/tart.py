@@ -19,16 +19,27 @@ Usage::
     ) as sb:
         await sb.shell.run("uname -a")
         screenshot = await sb.screenshot()
+
+A VM belongs to Cua only when its directory holds the ownership record that
+:meth:`TartRuntime.start` writes. The record moves with ``tart rename``, is not
+copied by ``tart clone`` and goes with ``tart delete``, so it never outlives the
+VM. Only a VM that has one is ever stopped or deleted.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import re
 import shutil
+import uuid
+from pathlib import Path
 from typing import Optional
 
+from cua_sandbox._names import validate_sandbox_name
+from cua_sandbox._paths import home_tag
 from cua_sandbox.image import Image
 from cua_sandbox.runtime.base import Runtime, RuntimeInfo
 
@@ -42,10 +53,81 @@ def _has_tart() -> bool:
     return shutil.which("tart") is not None
 
 
+#: The ownership record in the directory of each VM this runtime creates.
+OWNER_FILE = ".cua-sandbox.json"
+#: The VM's pinned SSH host key. It is next to the record, so it lives exactly
+#: as long as the VM: a new VM of the same name gets a new pin.
+HOST_KEY_FILE = ".cua-sandbox-host-key"
+
+
+def _vm_dir(name: str) -> Path:
+    """Where Tart keeps the local VM ``name``."""
+    home = os.environ.get("TART_HOME")
+    return (Path(home) if home else Path.home() / ".tart") / "vms" / validate_sandbox_name(name)
+
+
+def owner_record(name: str) -> Optional[dict]:
+    """The ownership record of the VM ``name``, or None when there is no such
+    VM or this cua home did not create it under that name."""
+    try:
+        record = json.loads((_vm_dir(name) / OWNER_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    return record if (record.get("name"), record.get("home")) == (name, home_tag()) else None
+
+
+async def _tart(*args: str) -> tuple[int, str, str]:
+    """Run ``tart`` to completion; it does not outlive a cancelled caller."""
+    proc = await asyncio.create_subprocess_exec(
+        "tart", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+    )
+    try:
+        stdout, stderr = await proc.communicate()
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        raise
+    return proc.returncode or 0, stdout.decode(), stderr.decode()
+
+
+async def _vm_exists(name: str) -> bool:
+    if os.path.lexists(_vm_dir(name)):
+        return True
+    code, stdout, stderr = await _tart("list", "--source", "local", "--quiet")
+    if code != 0:
+        raise RuntimeError(f"tart list failed: {stderr.strip()}")
+    # VM names are directory names, on a file system that ignores case.
+    return name.casefold() in (line.strip().casefold() for line in stdout.splitlines())
+
+
+async def _refuse_existing(name: str) -> None:
+    if not await _vm_exists(name):
+        return
+    if owner_record(name):
+        hint = f"delete it first with Sandbox.delete({name!r}), or use another name"
+    else:
+        hint = "cua did not create it, so use another name"
+    raise RuntimeError(f"A Tart VM named {name!r} already exists; {hint}")
+
+
+def _not_owned(name: str) -> RuntimeError:
+    return RuntimeError(
+        f"Refusing to stop or delete Tart VM {name!r}: this cua home did not create it. "
+        f"If you do want it gone, run `tart delete {name}`"
+    )
+
+
 class TartRuntime(Runtime):
     """Apple Virtualization.framework runtime via Tart CLI.
 
     Uses VNC (host-side, random port) for screenshots and SSH for shell commands.
+
+    ``start()`` always creates a new VM and refuses a name that is taken.
+    ``stop()`` deletes an ephemeral VM and only stops a persistent one. The VM
+    is persistent when either this runtime or the sandbox is not ephemeral.
     """
 
     def __init__(
@@ -73,6 +155,7 @@ class TartRuntime(Runtime):
         self.vnc_password: Optional[str] = None
 
     async def start(self, image: Image, name: str, **opts) -> RuntimeInfo:
+        validate_sandbox_name(name)
         if not _has_tart():
             raise RuntimeError("Tart CLI not found. Install via: brew install cirruslabs/cli/tart")
 
@@ -82,64 +165,68 @@ class TartRuntime(Runtime):
                 "TartRuntime requires an OCI registry image. "
                 "Use Image.from_registry('ghcr.io/...') to specify one."
             )
+        # Before the pull, which can take minutes. `tart rename` checks again.
+        await _refuse_existing(name)
 
-        # Pull the image
         logger.info(f"Pulling {registry_ref} ...")
-        pull = await asyncio.create_subprocess_exec(
-            "tart",
-            "pull",
-            registry_ref,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await pull.communicate()
-        if pull.returncode != 0:
-            raise RuntimeError(f"tart pull failed: {stderr.decode()}")
+        code, _, stderr = await _tart("pull", registry_ref)
+        if code != 0:
+            raise RuntimeError(f"tart pull failed: {stderr}")
 
-        # Clone for ephemeral use
+        await self._create_vm(registry_ref, name, ephemeral=self._is_ephemeral(opts))
+        try:
+            return await self._run_vm(registry_ref, name)
+        except BaseException:
+            # Nobody has used the new VM yet, so a failed start leaves none.
+            try:
+                await self.remove(name)
+            except Exception as error:  # noqa: BLE001 - keep the start error
+                logger.warning(f"Failed to remove Tart VM {name} after a failed start: {error}")
+            raise
+
+    def _is_ephemeral(self, opts: dict) -> bool:
+        requested = opts.get("ephemeral")
+        return self.ephemeral and (requested is None or bool(requested))
+
+    async def _create_vm(self, registry_ref: str, name: str, *, ephemeral: bool) -> None:
+        """Clone and configure under a temporary name, then take ``name``.
+
+        ``tart rename`` refuses a name that is taken, so no failure here can
+        touch a VM other than the temporary one.
+        """
+        temp = f"cua-tmp-{uuid.uuid4().hex}"
+        try:
+            code, _, stderr = await _tart("clone", registry_ref, temp)
+            if code != 0:
+                raise RuntimeError(f"tart clone failed: {stderr}")
+
+            set_args = []
+            if self.cpu_count:
+                set_args += ["--cpu", str(self.cpu_count)]
+            if self.memory_mb:
+                set_args += ["--memory", str(self.memory_mb)]
+            if self.disk_gb:
+                set_args += ["--disk-size", str(self.disk_gb)]
+            if self.display:
+                set_args += ["--display", self.display]
+            if set_args:
+                code, _, stderr = await _tart("set", temp, *set_args)
+                if code != 0:
+                    logger.warning(f"tart set failed: {stderr}")
+
+            record = {"id": temp, "name": name, "home": home_tag(), "ephemeral": ephemeral}
+            (_vm_dir(temp) / OWNER_FILE).write_text(json.dumps(record))
+
+            code, _, stderr = await _tart("rename", temp, name)
+            if code != 0:
+                raise RuntimeError(f"tart rename failed: {stderr}")
+        except BaseException:
+            await _tart("delete", temp)
+            raise
+
+    async def _run_vm(self, registry_ref: str, name: str) -> RuntimeInfo:
         self._vm_name = name
-        if self.ephemeral:
-            del_proc = await asyncio.create_subprocess_exec(
-                "tart",
-                "delete",
-                name,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await del_proc.communicate()
-
-            clone = await asyncio.create_subprocess_exec(
-                "tart",
-                "clone",
-                registry_ref,
-                name,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            _, stderr = await clone.communicate()
-            if clone.returncode != 0:
-                raise RuntimeError(f"tart clone failed: {stderr.decode()}")
-
-        # Configure VM resources
-        set_args = []
-        if self.cpu_count:
-            set_args += ["--cpu", str(self.cpu_count)]
-        if self.memory_mb:
-            set_args += ["--memory", str(self.memory_mb)]
-        if self.disk_gb:
-            set_args += ["--disk-size", str(self.disk_gb)]
-        if self.display:
-            set_args += ["--display", self.display]
-        if set_args:
-            set_proc = await asyncio.create_subprocess_exec(
-                "tart",
-                "set",
-                name,
-                *set_args,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            await set_proc.communicate()
+        self.vnc_host = self.vnc_port = self.vnc_password = None
 
         # Start VM headless with VNC
         run_cmd = ["tart", "run", name, "--no-graphics", "--vnc-experimental"]
@@ -184,6 +271,7 @@ class TartRuntime(Runtime):
             ssh_port=22,
             ssh_username=self.ssh_username,
             ssh_password=self.ssh_password,
+            ssh_host_key_file=str(_vm_dir(name) / HOST_KEY_FILE),
             name=name,
             environment=env,
         )
@@ -199,6 +287,8 @@ class TartRuntime(Runtime):
                     self._proc.stdout.readline(),
                     timeout=max(0.1, deadline - asyncio.get_event_loop().time()),
                 )
+                if not line:  # tart exited
+                    return None
                 text = line.decode().strip()
                 if "vnc://" in text.lower():
                     return text
@@ -243,16 +333,29 @@ class TartRuntime(Runtime):
         raise TimeoutError(f"Tart VM {info.name} SSH not ready within {timeout}s")
 
     async def stop(self, name: str) -> None:
-        stop = await asyncio.create_subprocess_exec(
-            "tart",
-            "stop",
-            name,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        await stop.communicate()
+        """Stop the VM, and delete it when it is ephemeral.
 
-        if self._proc and self._proc.returncode is None:
+        Raises ``RuntimeError`` for a VM that Cua did not create.
+        """
+        await self._stop(name, delete=False)
+
+    async def remove(self, name: str) -> None:
+        """Stop and delete the VM, ephemeral or not.
+
+        Raises ``RuntimeError`` for a VM that Cua did not create.
+        """
+        await self._stop(name, delete=True)
+
+    async def _stop(self, name: str, *, delete: bool) -> None:
+        validate_sandbox_name(name)
+        record = owner_record(name)
+        if record is None:
+            if await _vm_exists(name):
+                raise _not_owned(name)
+            return
+        await _tart("stop", name)
+
+        if self._vm_name == name and self._proc and self._proc.returncode is None:
             self._proc.terminate()
             try:
                 await asyncio.wait_for(self._proc.communicate(), timeout=10)
@@ -260,12 +363,11 @@ class TartRuntime(Runtime):
                 self._proc.kill()
             self._proc = None
 
-        if self.ephemeral:
-            await asyncio.create_subprocess_exec(
-                "tart",
-                "delete",
-                name,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            logger.info(f"Deleted ephemeral VM: {name}")
+        if delete or record.get("ephemeral") is True:
+            # Stopping takes a while: the name may be another VM's by now.
+            if owner_record(name) != record:
+                raise _not_owned(name)
+            code, _, stderr = await _tart("delete", name)
+            if code != 0:
+                raise RuntimeError(f"tart delete failed: {stderr}")
+            logger.info(f"Deleted Tart VM: {name}")

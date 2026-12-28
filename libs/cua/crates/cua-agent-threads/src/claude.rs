@@ -203,5 +203,6 @@ fn find(root: &Path, id: &str) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .map(|p| p.path().join(&name))
-        .find(|p| p.is_file())
+        // As the listing reads them: a link to a file elsewhere is no chat.
+        .find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
 }

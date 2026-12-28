@@ -140,8 +140,6 @@ impl<X: OverlayCaptureExcluder> Drop for RestoreOnDrop<'_, X> {
     }
 }
 
-pub use cua_driver_core::os_backend::append_summary_note;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,20 +327,5 @@ mod tests {
         assert_eq!(fake.counters.excluded.load(Ordering::SeqCst), 200);
         assert_eq!(fake.counters.restored.load(Ordering::SeqCst), 200);
         assert_eq!(fake.counters.max_hidden.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn summary_note_is_added_only_when_overlay_pixels_may_remain() {
-        let mut clean = String::from("desktop screenshot");
-        append_summary_note(&mut clean, &AgentOverlayCapture::excluded("m"));
-        append_summary_note(&mut clean, &AgentOverlayCapture::not_present());
-        assert_eq!(clean, "desktop screenshot");
-
-        let mut caveat = String::from("desktop screenshot");
-        append_summary_note(&mut caveat, &AgentOverlayCapture::not_excluded("no API"));
-        assert_eq!(
-            caveat,
-            "desktop screenshot; the Driver's agent cursor overlay may appear in this image (no API)"
-        );
     }
 }

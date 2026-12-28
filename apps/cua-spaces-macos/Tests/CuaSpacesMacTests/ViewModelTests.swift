@@ -159,6 +159,7 @@ struct ViewModelTests {
                         settingsPath: dir.appendingPathComponent("settings.json").path,
                         host: host, account: account, telemetry: telemetry, agentSetup: agents,
                         loginItem: loginItem)
+            .withTestDeadline()
     }
 
     @Test func liveKeyvaultSharingShowsInTheNotchAndTheMenu() async throws {
@@ -218,6 +219,7 @@ struct ViewModelTests {
         // Saved: a relaunch keeps it dismissed.
         let again = AppModel(backend: FixtureSpacesBackend(), keyvault: KeyvaultModel(client: fake, clock: { fixtureNow }),
                              onboarding: OnboardingModel(statePath: nil), settingsPath: model.settingsPath)
+            .withTestDeadline()
         await again.refresh()
         await again.keyvault.refresh()
         #expect(again.notch.state.keyvault == nil)
@@ -271,6 +273,7 @@ struct ViewModelTests {
         m.send(.planned(plan: try appTeleportPlanFromJson(json: json(flow["plan"]))))
         m.send(.acknowledge(value: true))
         m.send(.acknowledgeRelayPlaintext(value: true))
+        m.send(.domainsFailed)
         m.send(.confirm)
         #expect(m.state.step == .running)
         #expect(m.status == nil, "no step yet")
@@ -900,7 +903,7 @@ struct ViewModelTests {
             }
         }
         let rec = Recorder()
-        let cloud = CloudModel(tools: rec)
+        let cloud = CloudModel(tools: rec).withTestDeadline()
         cloud.open()
         await cloud.refresh()
         #expect(cloud.view.rows.first?.detail == "Needs an API token")
@@ -925,8 +928,11 @@ struct ViewModelTests {
 
     /// "Connect a cloud" tests (creating nothing), connects, and the open
     /// wizard can create there, with its machine, cost and lifetime.
-    @Test func connectACloudThenCreateThere() async {
+    @Test(.timeLimit(.minutes(2))) func connectACloudThenCreateThere() async throws {
         let backend = FixtureSpacesBackend()
+        let created = ListPushTests.CountGate()
+        backend.onCreate = { _ in created.increment() }
+        defer { created.open() }
         let model = makeModel(backend)
         await model.openNewSpace()
         let w = model.wizard
@@ -951,7 +957,7 @@ struct ViewModelTests {
         w.send(.next)
         w.send(.next)
         model.create(w.view.plan)
-        for _ in 0..<50 where backend.created.isEmpty { try? await Task.sleep(for: .milliseconds(20)) }
+        try await created.wait(for: 1)
         #expect(backend.created.first?.on == "aws")
     }
 

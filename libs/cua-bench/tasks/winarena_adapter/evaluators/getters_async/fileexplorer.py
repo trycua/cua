@@ -1,11 +1,8 @@
 """Async File Explorer getters."""
 
-import logging
 from typing import Any, Dict, Optional
 
-from .base import run_powershell, run_python
-
-logger = logging.getLogger("winarena.getters_async.fileexplorer")
+from .base import parse_bool, require, run_powershell, run_python
 
 
 async def get_vm_folder_exists_in_documents(session, config: Dict[str, Any]) -> bool:
@@ -17,15 +14,13 @@ async def get_vm_folder_exists_in_documents(session, config: Dict[str, Any]) -> 
     Returns:
         True if folder exists
     """
-    folder_name = config.get("folder_name")
-    if not folder_name:
-        return False
+    folder_name = require(config, "folder_name")
 
     result = await run_powershell(
         session, f'Test-Path -Path "$env:USERPROFILE\\Documents\\{folder_name}"'
     )
 
-    return result["stdout"].strip().lower() == "true"
+    return parse_bool(result)
 
 
 async def get_vm_file_exists_in_desktop(session, config: Dict[str, Any]) -> bool:
@@ -37,15 +32,13 @@ async def get_vm_file_exists_in_desktop(session, config: Dict[str, Any]) -> bool
     Returns:
         True if file exists
     """
-    file_name = config.get("file_name")
-    if not file_name:
-        return False
+    file_name = require(config, "file_name")
 
     result = await run_powershell(
         session, f'Test-Path -Path "$env:USERPROFILE\\Desktop\\{file_name}"'
     )
 
-    return result["stdout"].strip().lower() == "true"
+    return parse_bool(result)
 
 
 async def get_vm_active_window_title(session, config: Dict[str, Any]) -> Optional[str]:
@@ -54,15 +47,7 @@ async def get_vm_active_window_title(session, config: Dict[str, Any]) -> Optiona
     Returns:
         Window title or None
     """
-    try:
-        window_id = await session.get_current_window_id()
-        if window_id:
-            name = await session.get_window_name(window_id)
-            return name
-    except Exception as e:
-        logger.error(f"Failed to get active window title: {e}")
-
-    return None
+    raise NotImplementedError("vm_active_window_title is not available through the session")
 
 
 async def get_is_file_hidden(session, config: Dict[str, Any]) -> int:
@@ -74,9 +59,7 @@ async def get_is_file_hidden(session, config: Dict[str, Any]) -> int:
     Returns:
         1 if hidden, 0 otherwise
     """
-    path = config.get("path")
-    if not path:
-        return 0
+    path = require(config, "path")
 
     result = await run_powershell(
         session,
@@ -99,9 +82,7 @@ async def get_are_files_sorted_by_modified_time(session, config: Dict[str, Any])
     Returns:
         True if sorted correctly
     """
-    directory = config.get("directory")
-    if not directory:
-        return False
+    directory = require(config, "directory")
 
     result = await run_python(
         session,
@@ -115,7 +96,7 @@ print('true' if files == sorted_files else 'false')
 """,
     )
 
-    return result["stdout"].strip().lower() == "true"
+    return parse_bool(result)
 
 
 async def get_is_details_view(session, config: Dict[str, Any]) -> bool:
@@ -126,8 +107,7 @@ async def get_is_details_view(session, config: Dict[str, Any]) -> bool:
     Returns:
         True if in details view (simplified check)
     """
-    logger.warning("get_is_details_view not fully implemented for async")
-    return False
+    raise NotImplementedError("is_details_view needs UI automation")
 
 
 async def get_all_png_file_names(session, config: Dict[str, Any]) -> list:
@@ -139,9 +119,7 @@ async def get_all_png_file_names(session, config: Dict[str, Any]) -> list:
     Returns:
         List of PNG filenames
     """
-    directory = config.get("directory")
-    if not directory:
-        return []
+    directory = require(config, "directory")
 
     result = await run_powershell(
         session,
@@ -179,11 +157,8 @@ async def get_is_all_docx_in_archive(session, config: Dict[str, Any]) -> bool:
     Returns:
         True if all .docx files are in the archive
     """
-    directory = config.get("directory")
-    archive_name = config.get("archive_name")
-
-    if not directory or not archive_name:
-        return False
+    directory = require(config, "directory")
+    archive_name = require(config, "archive_name")
 
     result = await run_powershell(
         session,
@@ -202,7 +177,7 @@ Write-Output $allInArchive
 """,
     )
 
-    return result["stdout"].strip().lower() == "true"
+    return parse_bool(result)
 
 
 async def get_is_directory_read_only_for_user(session, config: Dict[str, Any]) -> bool:
@@ -215,11 +190,8 @@ async def get_is_directory_read_only_for_user(session, config: Dict[str, Any]) -
     Returns:
         True if read-only
     """
-    directory = config.get("directory")
-    user = config.get("user")
-
-    if not directory or not user:
-        return False
+    directory = require(config, "directory")
+    user = require(config, "user")
 
     result = await run_powershell(
         session,
@@ -242,8 +214,7 @@ async def get_are_all_images_tagged(session, config: Dict[str, Any]) -> bool:
     Returns:
         True if all images are tagged
     """
-    logger.warning("get_are_all_images_tagged not fully implemented for async")
-    return False
+    raise NotImplementedError("are_all_images_tagged")
 
 
 async def get_is_file_desktop(session, config: Dict[str, Any]) -> bool:
@@ -267,9 +238,7 @@ async def get_vm_library_folders(session, config: Dict[str, Any]) -> Optional[li
     Returns:
         List of folder paths in library
     """
-    library_name = config.get("library_name")
-    if not library_name:
-        return None
+    library_name = require(config, "library_name")
 
     result = await run_powershell(
         session,
@@ -296,15 +265,13 @@ async def get_is_files_moved_downloads(session, config: Dict[str, Any]) -> bool:
     Returns:
         True if all files are in Downloads
     """
-    file_names = config.get("file_names", [])
-    if not file_names:
-        return False
+    file_names = require(config, "file_names")
 
     for file_name in file_names:
         result = await run_powershell(
             session, f'Test-Path -Path "$env:USERPROFILE\\Downloads\\{file_name}"'
         )
-        if result["stdout"].strip().lower() != "true":
+        if not parse_bool(result):
             return False
 
     return True

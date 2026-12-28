@@ -16,8 +16,17 @@ qemu = ["dep:cua-spacesd-client"]
 # `container` CLI, cua's own pinned copy.
 containerization = ["dep:reqwest"]
 # Memory checkpoints of gVisor containers give a restored Space its identity
-# through cua-spacesd's `Init`.
-container = ["dep:bollard", "dep:bytes", "dep:tar", "dep:cua-spacesd-client", "dep:pbjson-types"]
+# through cua-spacesd's `Init`. hyper: the Windows engine pipe, whose server is
+# verified on every connection.
+container = [
+    "dep:bollard",
+    "dep:bytes",
+    "dep:tar",
+    "dep:cua-spacesd-client",
+    "dep:pbjson-types",
+    "dep:hyper",
+    "dep:hyper-util",
+]
 # microVMs: Firecracker on Linux/KVM (pasta networking, snapshots over the
 # Firecracker API) and Virtualization.framework on macOS (the cua-vz monitor,
 # gvproxy networking, saved machine states); OCI rootfs as squashfs, the
@@ -59,12 +68,19 @@ futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"], optional = true }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+# The host's CA certificates for the built-in Linux runtime (`managed::ca`):
+# macOS trust settings are a property list keyed by SHA-1 fingerprint.
+sha1 = "0.10"
+plist = "1"
+x509-parser = "0.18"
 toml_edit = "0.25"
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 filetime = "0.2"
+# The OS's cryptographic generator (`host::random_bytes`), on every host.
+rand.workspace = true
 # RFB client for `vnc::capture_png` (MIT OR Apache-2.0).
 vnc = { package = "vnc-rs", version = "0.6", optional = true }
 png = { version = "0.18", optional = true }
@@ -73,13 +89,13 @@ png = { version = "0.18", optional = true }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Wdk_System_Threading", "Win32_Foundation", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 # Opt-in QEMU test: the SDK client checks the guest accepts the delivered token.
 cua-spacesd-client.workspace = true
 tempfile = "3"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 # Reads Local's `config.yaml` back with a real YAML parser (same version as cua-agent-setup).
 serde_yaml_ng = "0.10"
 # Property tests of the network model (fail closed, tree intersection).

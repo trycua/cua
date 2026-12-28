@@ -57,8 +57,9 @@ runs:
         LABEL: ${{ inputs.label }}
       run: echo "native ${LABEL} cache hit = ${HIT}"
     - if: steps.cache.outputs.cache-hit != 'true'
-      uses: dtolnay/rust-toolchain@1.97.1
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
       with:
+        toolchain: 1.97.1
         targets: ${{ inputs.target }}
     - if: steps.cache.outputs.cache-hit != 'true'
       name: Install protoc
@@ -82,7 +83,7 @@ runs:
       with:
         package_json_file: apps/cua-spaces-desktop/package.json
     - if: steps.cache.outputs.cache-hit != 'true'
-      uses: actions/setup-node@v4
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
       with:
         node-version: 22
     # Windows bundles cua-netgw.exe (Go, CGO_ENABLED=0; libs/cua/netgw) beside

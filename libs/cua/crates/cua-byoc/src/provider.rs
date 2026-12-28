@@ -192,9 +192,23 @@ impl CloudSandboxes {
     async fn rollback(&self, conn: &Connection, owner: &str, made: &[Resource], machine: &str) {
         for r in made {
             if r.id.is_empty() {
-                let listed = self.api.list_owned(conn, owner).await.unwrap_or_default();
-                if !listed.iter().any(|x| x.name == r.name) {
-                    let _ = self.store.forget(r);
+                // An error can hide a machine that was made: unless the
+                // cloud says there is none, the record stays, marked for the
+                // sweeper.
+                let ended = match self.api.list_owned(&conn.at(r), owner).await {
+                    Ok(listed) if !listed.iter().any(|x| x.name == r.name) => {
+                        self.store.forget_unchanged(r)
+                    }
+                    _ => self.store.modify(r, |x| x.state = "failed".into()),
+                };
+                match ended {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::warn!(name = %r.name, "failed create: its record changed meanwhile and is left alone")
+                    }
+                    Err(e) => {
+                        tracing::warn!(name = %r.name, "failed create still recorded as pending: {e}")
+                    }
                 }
                 continue;
             }
@@ -220,9 +234,7 @@ impl CloudSandboxes {
                     // Kept, marked: the sweeper deletes it at once (no grace
                     // period for a create that already failed).
                     tracing::warn!(resource = %r.id, "rollback left it for the sweeper: {e}");
-                    let mut failed = r.clone();
-                    failed.state = "failed".into();
-                    let _ = self.store.record(failed);
+                    let _ = self.store.modify(r, |x| x.state = "failed".into());
                 }
             }
         }
@@ -450,7 +462,12 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             Some(t) => t.as_secs(),
             None => u64::from(conn.ttl_hours) * 3600,
         };
-        let expires = if ttl_secs == 0 { 0 } else { created + ttl_secs };
+        let expires = if ttl_secs == 0 {
+            0
+        } else {
+            created.saturating_add(ttl_secs)
+        };
+        let runtime = runtime_word(self.api.as_ref(), &spec.runtime)?;
         let suffix = format!("{:016x}", rand::random::<u64>());
         let machine = format!("cloud-{suffix}");
         let resource_name = format!("cua-{}-{}", self.api.name(), &suffix[..12]);
@@ -516,7 +533,10 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             format!("{:.4}", offer.usd_per_hour),
         );
         // 2. Recorded before the cloud call.
-        self.store.record(rec.clone()).map_err(Self::io)?;
+        if let Err(e) = self.store.record(rec.clone()) {
+            self.forget_machine(&machine).await;
+            return Err(Self::io(e));
+        }
         self.store.audit(audit::of_resource(
             "resource_recorded",
             &rec,
@@ -536,7 +556,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             tags: rec.tags.clone(),
             ttl_secs,
             arch: spec.image.arch.clone(),
-            runtime: runtime_word(self.api.as_ref(), &spec.runtime)?,
+            runtime,
             network,
             ..Default::default()
         };
@@ -577,6 +597,7 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 return Err(e);
             }
         };
+        let pending = rec.clone();
         let mut all = Vec::new();
         for (i, r) in made.into_iter().enumerate() {
             let r = if i == 0 {
@@ -587,15 +608,31 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             } else {
                 r
             };
-            self.store.record(r.clone()).map_err(Self::io)?;
+            all.push(r);
+        }
+        if let Err(e) = self.store.commit(&pending, all.clone()) {
             self.store.audit(audit::of_resource(
                 "resource_created",
-                &r,
+                &rec,
+                "user",
+                "failed",
+                &e.to_string(),
+            ));
+            return Err(Error::Cloud(format!(
+                "{} created {}, but cua could not save its record ({e}). It is running and still \
+                 recorded as being created: `cua cloud sweep` lists it",
+                self.api.title(),
+                rec.id
+            )));
+        }
+        for r in &all {
+            self.store.audit(audit::of_resource(
+                "resource_created",
+                r,
                 "user",
                 "ok",
                 "the cloud created it",
             ));
-            all.push(r);
         }
         // 4. The guest boots and joins the relay.
         let budget = spec.timeout.max(ONLINE_WAIT);
@@ -613,7 +650,10 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
             return Err(with_evidence(e, evidence));
         }
         rec.state = "running".into();
-        self.store.record(rec.clone()).map_err(Self::io)?;
+        // Not `record`: a Space deleted while it booted is not brought back.
+        self.store
+            .modify(&rec, |x| x.state = "running".into())
+            .map_err(Self::io)?;
         self.store.audit(audit::of_resource(
             "resource_confirmed",
             &rec,
@@ -733,12 +773,14 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
     async fn stop(&self, id: &str) -> Result<()> {
         let conn = self.connection()?;
         let owner = self.store.owner_id().map_err(Self::io)?;
-        let mut rec = self
+        let rec = self
             .record_of(id)?
             .ok_or_else(|| Error::NotFound(format!("{}:{id}", self.api.name())))?;
         self.api.stop(&conn, &rec, &owner).await?;
-        rec.state = "stopped".into();
-        self.store.record(rec).map_err(Self::io)
+        self.store
+            .modify(&rec, |x| x.state = "stopped".into())
+            .map(|_| ())
+            .map_err(Self::io)
     }
 
     async fn start(&self, id: &str) -> Result<ProviderInstance> {
@@ -754,7 +796,9 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
                 .await?;
         }
         rec.state = "running".into();
-        self.store.record(rec.clone()).map_err(Self::io)?;
+        self.store
+            .modify(&rec, |x| x.state = "running".into())
+            .map_err(Self::io)?;
         Ok(self.instance(&rec, Status::Running, &conn))
     }
 }

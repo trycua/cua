@@ -423,6 +423,7 @@ fn foreground_window_hotkey_selects_all_behind_another_app() {
             &format!("held the seed {seed:?}"),
         );
 
+        ensure_frontmost(TEXTEDIT_BUNDLE);
         ensure_frontmost(FINDER_BUNDLE);
         driver.start_behavior_recording();
         let hotkey = driver.call(

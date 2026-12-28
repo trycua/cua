@@ -40,6 +40,12 @@ pub struct DaemonMetadata {
     /// Duration of the startup capture warm-up probe in milliseconds, when run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_warmup_ms: Option<u64>,
+    /// Whether this daemon accepts an optional `display_frame_path` on
+    /// `get_window_state` calls pointing at a verified, pre-captured display
+    /// PNG beneath the socket directory. Omitted on default sockets, other
+    /// platforms, and older daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_frame_handoff: Option<bool>,
 }
 
 pub fn current_daemon_metadata() -> DaemonMetadata {
@@ -58,6 +64,7 @@ pub fn current_daemon_metadata() -> DaemonMetadata {
         capture_ready: None,
         capture_ready_reason: None,
         capture_warmup_ms: None,
+        display_frame_handoff: None,
     }
 }
 
@@ -100,6 +107,13 @@ pub struct DaemonRequest {
     /// are never accepted here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_kind: Option<DaemonClientKind>,
+    /// Optional path to a caller-staged, pre-captured main-display PNG for a
+    /// `get_window_state` call. Ignored unless the daemon explicitly enables
+    /// display-frame handoff on a custom socket and the file passes ownership,
+    /// containment, and window-eligibility checks. Older peers ignore this
+    /// additive field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_frame_path: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -114,30 +128,38 @@ pub struct DaemonResponse {
 }
 
 impl DaemonRequest {
-    /// Asks a daemon who it is: the smallest exchange that proves one serves
-    /// the socket.
-    pub fn metadata() -> Self {
+    /// A bare request; set further fields with struct update syntax.
+    pub fn new(method: impl Into<String>) -> Self {
         Self {
-            method: "metadata".into(),
+            method: method.into(),
             name: None,
             args: None,
             session_id: None,
             observation_origin: None,
             client_kind: None,
+            display_frame_path: None,
+        }
+    }
+
+    /// Asks a daemon who it is: the smallest exchange that proves one serves
+    /// the socket.
+    pub fn metadata() -> Self {
+        Self::new("metadata")
+    }
+
+    /// An operator command answered by the daemon itself, without a session.
+    pub fn direct(method: impl Into<String>, args: Option<serde_json::Value>) -> Self {
+        Self {
+            args,
+            observation_origin: Some(ToolObservationOrigin::Direct),
+            ..Self::new(method)
         }
     }
 
     /// Asks a daemon for its read-only, content-free authorization state
     /// (including permission mode and active launch grants).
     pub fn authorization_status() -> Self {
-        Self {
-            method: "authorization_status".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: Some(ToolObservationOrigin::Direct),
-            client_kind: None,
-        }
+        Self::direct("authorization_status", None)
     }
 }
 
@@ -194,14 +216,7 @@ pub fn is_daemon_listening(socket_path: &str) -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let request = DaemonRequest {
-            method: "list".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        };
+        let request = DaemonRequest::new("list");
         send_request(socket_path, &request)
             .ok()
             .is_some_and(|response| response.ok)
@@ -445,6 +460,7 @@ mod tests {
             session_id: None,
             observation_origin: Some(ToolObservationOrigin::Direct),
             client_kind: Some(DaemonClientKind::TypescriptSdk),
+            display_frame_path: None,
         };
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["client_kind"], "typescript_sdk");
@@ -469,6 +485,27 @@ mod tests {
         assert_eq!(metadata.capture_ready, None);
         assert_eq!(metadata.capture_ready_reason, None);
         assert_eq!(metadata.capture_warmup_ms, None);
+        assert_eq!(metadata.display_frame_handoff, None);
+    }
+
+    #[test]
+    fn display_frame_path_is_additive_and_omitted_when_none() {
+        let bare = serde_json::to_value(DaemonRequest::new("call")).unwrap();
+        assert!(bare.get("display_frame_path").is_none());
+        let with_frame = DaemonRequest {
+            display_frame_path: Some("/var/tmp/sock/stage/frame.png".into()),
+            ..DaemonRequest::new("call")
+        };
+        let encoded = serde_json::to_value(&with_frame).unwrap();
+        assert_eq!(
+            encoded["display_frame_path"],
+            "/var/tmp/sock/stage/frame.png"
+        );
+        let decoded: DaemonRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(
+            decoded.display_frame_path.as_deref(),
+            Some("/var/tmp/sock/stage/frame.png")
+        );
     }
 
     #[cfg(unix)]
@@ -494,14 +531,7 @@ mod tests {
             let _ = released.recv();
         });
 
-        let request = DaemonRequest {
-            method: "metadata".into(),
-            name: None,
-            args: None,
-            session_id: None,
-            observation_origin: None,
-            client_kind: None,
-        };
+        let request = DaemonRequest::new("metadata");
         let error = super::exchange(path.to_str().unwrap(), &request, Duration::from_millis(300))
             .unwrap_err();
         assert_eq!(
@@ -537,14 +567,7 @@ mod tests {
 
         let reply_deadline = Duration::from_millis(300);
         let error = tokio::task::spawn_blocking(move || {
-            let request = DaemonRequest {
-                method: "metadata".into(),
-                name: None,
-                args: None,
-                session_id: None,
-                observation_origin: None,
-                client_kind: None,
-            };
+            let request = DaemonRequest::new("metadata");
             super::exchange(&name, &request, reply_deadline).unwrap_err()
         })
         .await

@@ -58,10 +58,7 @@ app.connect("activate", activate)
 raise SystemExit(app.run([]))
 "#;
 
-fn entry_tokens(
-    registry: &cua_driver_core::tool::ToolRegistry,
-    fixture: &Fixture,
-) -> (Value, Value) {
+fn entry_tokens(registry: &cua_driver_core::wire::Wire, fixture: &Fixture) -> (Value, Value) {
     let state = runtime().block_on(registry.invoke(
         "get_window_state",
         json!({"pid": fixture.pid(), "window_id": fixture.window, "tree_format": "elements"}),
@@ -86,7 +83,7 @@ fn entry_tokens(
 }
 
 fn type_text(
-    registry: &cua_driver_core::tool::ToolRegistry,
+    registry: &cua_driver_core::wire::Wire,
     fixture: &Fixture,
     token: &Value,
     text: &str,
@@ -113,7 +110,7 @@ fn wait_until_b_is_read_only(fixture: &Fixture) {
 #[ignore = "needs an X11 session with a window manager, AT-SPI, xdotool and GTK 4"]
 fn background_type_text_into_a_read_only_entry_refuses_without_touching_focus() {
     let dir = tempfile::tempdir().unwrap();
-    let registry = platform_linux::tools::build_registry();
+    let registry = platform_linux::registry::build_registry();
 
     for mode in ["readonly", "toggle"] {
         let fixture = Fixture::start(
@@ -151,7 +148,7 @@ fn background_type_text_into_an_editable_entry_writes_only_the_named_entry() {
         dir.path(),
         "cua-gtk4-editable",
     );
-    let registry = platform_linux::tools::build_registry();
+    let registry = platform_linux::registry::build_registry();
     fixture.activate();
     let (_, entry_b) = entry_tokens(&registry, &fixture);
 

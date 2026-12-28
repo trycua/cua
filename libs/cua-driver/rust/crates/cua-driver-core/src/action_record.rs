@@ -238,16 +238,6 @@ impl ActionExecutionRecord {
         ActionExecutionRecordBuilder::new(effect, transport, requested_delivery)
     }
 
-    /// A `hover` record. A cursor move gives an app nothing to confirm,
-    /// so the effect is unverifiable and no app delivery applies, whether the
-    /// user's real pointer or only the drawn agent cursor moved.
-    pub fn cursor_move(transport: ActionTransport, call: &crate::call::Call) -> Self {
-        let requested = call.requested_delivery();
-        let mut record = Self::new(ActionEffect::Unverifiable, transport, requested);
-        record.actual_delivery = Some(ActualDelivery::NotApplicable);
-        record
-    }
-
     pub fn validate(&self) -> Result<(), ActionRecordValidationError> {
         use ActionRecordValidationError::*;
         let undelivered = self.actual_delivery.is_none();
@@ -266,6 +256,15 @@ impl ActionExecutionRecord {
 
     fn has_published_evidence(&self) -> bool {
         self.evidence.iter().any(|e| e.kind.published().is_some())
+    }
+
+    /// Only evidence the public contract accepts can confirm an effect.
+    pub(crate) fn supported_effect(&self) -> ActionEffect {
+        if self.effect == ActionEffect::Confirmed && !self.has_published_evidence() {
+            ActionEffect::Unverifiable
+        } else {
+            self.effect
+        }
     }
 
     /// Build the closed public action contract from the validated internal
@@ -404,11 +403,7 @@ impl ActionExecutionRecord {
         if effect == ActionEffect::Refused {
             record.refusal = legacy_refusal(structured);
         }
-        if effect == ActionEffect::Confirmed && !record.has_published_evidence() {
-            // A legacy string claiming "confirmed" without a trusted readback
-            // is not enough to preserve that stronger statement.
-            record.effect = ActionEffect::Unverifiable;
-        }
+        record.effect = record.supported_effect();
         record.validate().ok()?;
         Some(record)
     }
@@ -508,41 +503,13 @@ fn transport_from_legacy(tool_name: &str, args: &Value, path: &str) -> Option<Ac
         native(MacosCgEventPid, WindowsTargetedInjection, LinuxXTest)
     };
     Some(match path {
-        "ax" | "ax_fg" if matches!(tool_name, "type_text" | "set_value") => value,
-        "ax" | "ax_fg" => native(MacosAxAction, WindowsUiaInvoke, LinuxAtSpiAction),
-        "uia" if tool_name == "scroll" => WindowsUiaScroll,
-        "uia" => WindowsUiaInvoke,
-        "uia_expand_collapse" => WindowsUiaExpandCollapse,
-        "uia_selection" => WindowsUiaSelection,
-        "msaa" => WindowsMsaaAction,
-        "post_message" | "PostMessage" => WindowsPostMessage,
-        "SendInput" => WindowsSendInput,
-        "atspi" | "wayland_atspi" | "x11_atspi" => LinuxAtSpiAction,
-        "pty" => LinuxPty,
-        // set_value's keyboard fallback on Linux: the field (or combo box)
-        // is clicked open with the session's MPX pointer, or with XTest in
-        // the foreground, and typed into or picked from.
-        "mpx_uinput" | "mpx_pointer" | "click_type_mpx" | "click_select_mpx" => LinuxX11MpxUinput,
-        "click_type_fg" | "click_select_fg" => LinuxXTest,
-        "x11_xsendevent" => LinuxXSendEvent,
-        "x11_pixel" | "x11_pixel_fg" | "x11_xtest_fg" | "xtest" | "xtest_desktop"
-        | "xtest_core_grab" => LinuxXTest,
-        "wayland_activate" | "wayland_focused" => LinuxLibei,
-        "wayland_desktop" => LinuxWaylandVirtualPointer,
-        "cua_compositor_inject" | "wayland_cua_compositor" => LinuxCuaCompositorInject,
-        "hid" | "cgevent_hid" | "cgevent_fg" => MacosCgEventHid,
-        // A GTK 3 app held AppKit-active by the activation event, with the
-        // click posted to its pid as NSEvent-built events.
-        "appkit_activated" => MacosCgEventPid,
-        // macOS Electron `drag` through Chromium trusted input in the app's
-        // main process (CDP Input or sendInputEvent).
-        "trusted" => BrowserCdpInputMouse,
-        "cgevent" if foreground => MacosCgEventHid,
-        "cgevent" => MacosCgEventPid,
+        "ax" if matches!(tool_name, "type_text" | "set_value") => value,
+        "ax" => native(MacosAxAction, WindowsUiaInvoke, LinuxAtSpiAction),
+        "mpx_uinput" | "mpx_pointer" => LinuxX11MpxUinput,
+        "hid" => MacosCgEventHid,
         "key_events_fg" => global,
         "key_events" if foreground => global,
         "key_events" => native(MacosCgEventPid, WindowsPostMessage, LinuxXSendEvent),
-        "pixel" => pointer,
         // Only hover refusals reach here: an agent-cursor or window
         // move was aimed at the overlay.
         "" if tool_name == "hover" && !desktop => AgentCursorOverlay,
@@ -584,10 +551,7 @@ fn actual_delivery_from_legacy(
         match (produced.or(args["delivery_mode"].as_str()), raw_path) {
             (Some("foreground"), _) => ActualDelivery::Foreground,
             (Some("background"), _) if produced.is_some() => ActualDelivery::Background,
-            (
-                _,
-                Some("hid" | "cgevent_hid" | "SendInput" | "wayland_activate" | "wayland_focused"),
-            ) => ActualDelivery::Foreground,
+            (_, Some("hid")) => ActualDelivery::Foreground,
             (_, Some(path)) if path.ends_with("_fg") => ActualDelivery::Foreground,
             (_, Some(_)) => ActualDelivery::Background,
             (_, None) => ActualDelivery::Unknown,
@@ -935,7 +899,7 @@ mod tests {
             (ActionTransport::AgentCursorOverlay, "synthetic_events"),
         ];
         for (transport, route) in cases {
-            let record = ActionExecutionRecord::cursor_move(transport, &Default::default());
+            let record = crate::os::DeliveryOutcome::untargeted(transport).record;
             assert_eq!(
                 serde_json::to_value(record.public_result().unwrap()).unwrap(),
                 projection(route),
@@ -972,7 +936,6 @@ mod tests {
                 "status": "refused",
                 "refusal": {
                     "code": "facility_unavailable",
-                    "facility": "macos_cursor_overlay",
                     "message": "macOS agent cursor overlay is unavailable",
                 }
             }),
@@ -980,34 +943,6 @@ mod tests {
         .expect("a hover refusal normalizes");
         assert_eq!(record.effect, ActionEffect::Refused);
         assert_eq!(record.transport, ActionTransport::AgentCursorOverlay);
-    }
-
-    /// The macOS Electron background `drag` result, exactly as
-    /// `platform-macos` returns it, keeps its trusted-input projection.
-    #[test]
-    fn electron_trusted_drag_keeps_its_trusted_input_projection() {
-        let record = ActionExecutionRecord::from_legacy(
-            "drag",
-            &serde_json::json!({"pid": 42, "window_id": 7}),
-            &serde_json::json!({
-                "path": "trusted",
-                "electron_route": "cdp",
-                "drag_intercepted": false,
-                "html5_drop": false,
-                "delivery_mode": "background",
-                "verified": false,
-                "effect": "unverifiable",
-            }),
-        )
-        .expect("an Electron trusted drag normalizes");
-        assert_eq!(
-            serde_json::to_value(record.public_result().unwrap()).unwrap(),
-            serde_json::json!({
-                "effect": "unverifiable",
-                "route": "trusted_input",
-                "delivery": {"mode": "background"},
-            })
-        );
     }
 
     #[test]
@@ -1123,48 +1058,6 @@ mod tests {
     }
 
     #[test]
-    fn linux_set_value_keyboard_fallback_paths_normalize() {
-        // A successful set_value fallback must carry an execution record;
-        // without a transport the registry reports action_outcome_mismatch.
-        for (path, mode, transport, delivery) in [
-            (
-                "click_type_fg",
-                "foreground",
-                ActionTransport::LinuxXTest,
-                ActualDelivery::Foreground,
-            ),
-            (
-                "click_select_fg",
-                "foreground",
-                ActionTransport::LinuxXTest,
-                ActualDelivery::Foreground,
-            ),
-            (
-                "click_type_mpx",
-                "background",
-                ActionTransport::LinuxX11MpxUinput,
-                ActualDelivery::Background,
-            ),
-            (
-                "click_select_mpx",
-                "background",
-                ActionTransport::LinuxX11MpxUinput,
-                ActualDelivery::Background,
-            ),
-        ] {
-            let record = ActionExecutionRecord::from_legacy(
-                "set_value",
-                &serde_json::json!({ "delivery_mode": mode }),
-                &serde_json::json!({ "path": path, "verified": false, "effect": "unverifiable" }),
-            )
-            .unwrap_or_else(|| panic!("{path} should normalize"));
-            assert_eq!(record.transport, transport, "{path}");
-            assert_eq!(record.actual_delivery, Some(delivery), "{path}");
-            record.public_result().expect("public result");
-        }
-    }
-
-    #[test]
     fn mpx_pointer_window_change_evidence_publishes_confirmed_effect() {
         // Linux MPX real-pointer click that opened a context menu: the popup
         // appearing is window-change evidence, so `confirmed` survives.
@@ -1206,103 +1099,15 @@ mod tests {
         .expect("mpx pointer click should normalize");
         assert_eq!(record.effect, ActionEffect::Unverifiable);
         assert_eq!(record.evidence.len(), 1);
-        assert_eq!(
-            ActionExecutionRecord::from_legacy(
-                "drag",
-                &serde_json::json!({"delivery_mode": "background"}),
-                &serde_json::json!({"path": "x11_xsendevent", "verified": false, "effect": "unverifiable"}),
-            )
-            .expect("legacy xsendevent drag should normalize")
-            .transport,
-            ActionTransport::LinuxXSendEvent
-        );
-    }
-
-    #[test]
-    fn click_selection_readback_preserves_confirmed_effect() {
-        let record = ActionExecutionRecord::from_legacy(
-            "click",
-            &serde_json::json!({"delivery_mode": "background"}),
-            &serde_json::json!({
-                "path": "cgevent",
-                "verified": true,
-                "effect": "confirmed",
-                "evidence": [{"kind": "accessibility_readback"}],
-            }),
-        )
-        .expect("verified selection click should normalize");
-
-        assert_eq!(record.effect, ActionEffect::Confirmed);
-        assert_eq!(record.evidence.len(), 1);
-        assert_eq!(record.evidence[0].kind, EvidenceKind::AccessibilityReadback);
-        assert_eq!(
-            serde_json::to_value(record.public_result().expect("public result")).unwrap(),
-            serde_json::json!({
-                "effect": "confirmed",
-                "route": "synthetic_events",
-                "delivery": {"mode": "background"},
-                "evidence": [{"kind": "value_readback"}],
-            })
-        );
-    }
-
-    #[test]
-    fn successful_foreground_pixel_branch_reports_actual_global_delivery() {
-        let record = ActionExecutionRecord::from_legacy(
-            "click",
-            &serde_json::json!({"delivery_mode": "foreground"}),
-            &serde_json::json!({
-                "path": "pixel",
-                "verified": false,
-                "effect": "unverifiable",
-            }),
-        )
-        .expect("foreground pixel action should normalize");
-        assert_eq!(record.actual_delivery, Some(ActualDelivery::Foreground));
-        assert_eq!(record.transport.route(), ActionRoute::GlobalInput);
-        let public = record.public_result().expect("public ActionResult");
-        assert_eq!(
-            public.delivery.map(|delivery| delivery.mode),
-            Some(cua_driver_contract::ActionDeliveryMode::Foreground)
-        );
-        assert_eq!(public.route, cua_driver_contract::ActionRoute::GlobalInput);
-    }
-
-    #[test]
-    fn foreground_cgevent_path_is_preserved_when_effect_is_unverifiable() {
-        let record = ActionExecutionRecord::from_legacy(
-            "click",
-            &serde_json::json!({"delivery_mode": "foreground"}),
-            &serde_json::json!({
-                "path": "cgevent_fg",
-                "verified": false,
-                "effect": "unverifiable",
-            }),
-        )
-        .expect("foreground CGEvent result should normalize");
-
-        assert_eq!(record.transport, ActionTransport::MacosCgEventHid);
-        assert_eq!(record.actual_delivery, Some(ActualDelivery::Foreground));
-
-        let public = record.public_result().expect("public ActionResult");
-        assert_eq!(
-            public.effect,
-            cua_driver_contract::ActionEffect::Unverifiable
-        );
-        assert_eq!(public.route, cua_driver_contract::ActionRoute::GlobalInput);
-        assert_eq!(
-            public.delivery.map(|delivery| delivery.mode),
-            Some(cua_driver_contract::ActionDeliveryMode::Foreground)
-        );
     }
 
     #[test]
     fn producer_emitted_delivery_wins_over_requested_delivery() {
         let record = ActionExecutionRecord::from_legacy(
-            "scroll",
+            "click",
             &serde_json::json!({"delivery_mode": "foreground"}),
             &serde_json::json!({
-                "path": "uia",
+                "path": "ax",
                 "delivery_mode": "background",
                 "verified": false,
                 "effect": "unverifiable",
@@ -1368,38 +1173,11 @@ mod tests {
     fn every_known_legacy_action_path_normalizes() {
         let paths = [
             "ax",
-            "ax_fg",
-            "uia",
-            "uia_expand_collapse",
-            "uia_selection",
-            "msaa",
-            "post_message",
-            "PostMessage",
-            "SendInput",
-            "atspi",
-            "wayland_atspi",
-            "x11_atspi",
-            "pty",
-            "x11_pixel",
-            "x11_pixel_fg",
-            "x11_xtest_fg",
-            "xtest",
-            "xtest_desktop",
-            "xtest_core_grab",
-            "wayland_activate",
-            "wayland_focused",
-            "wayland_desktop",
-            "cua_compositor_inject",
-            "wayland_cua_compositor",
+            "mpx_uinput",
+            "mpx_pointer",
             "hid",
-            "cgevent_hid",
-            "cgevent",
-            "cgevent_fg",
-            "appkit_activated",
-            "trusted",
             "key_events",
             "key_events_fg",
-            "pixel",
         ];
         for path in paths {
             assert!(
@@ -1415,22 +1193,6 @@ mod tests {
                 "legacy path {path} must normalize before the breaking cutover"
             );
         }
-    }
-
-    #[test]
-    fn foreground_macos_drag_path_uses_hid_transport() {
-        let record = ActionExecutionRecord::from_legacy(
-            "drag",
-            &serde_json::json!({"delivery_mode": "foreground"}),
-            &serde_json::json!({
-                "path": "cgevent_hid",
-                "effect": "unverifiable",
-            }),
-        )
-        .expect("foreground macOS drag should normalize");
-
-        assert_eq!(record.transport, ActionTransport::MacosCgEventHid);
-        assert_eq!(record.actual_delivery, Some(ActualDelivery::Foreground));
     }
 
     #[test]

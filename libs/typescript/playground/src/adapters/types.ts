@@ -1,7 +1,7 @@
 // Adapter interfaces (contracts) for the playground
 // These define WHAT the playground needs, not HOW it's implemented
 
-import type { AgentMessage, Chat, ModelProvider } from '../types';
+import type { AgentMessage, Chat, Model, ModelProvider } from '../types';
 
 // =============================================================================
 // Main Adapter Bundle
@@ -92,7 +92,7 @@ export interface ComputerAdapter {
 
 /**
  * Configuration for making inference requests.
- * Returned by the inference adapter based on the selected computer.
+ * Returned by the inference adapter for the computer and model the chat uses.
  */
 export interface InferenceConfig {
   /** Base URL for the inference API (optional, computer server has default) */
@@ -113,8 +113,11 @@ export interface InferenceConfig {
  * - Local implementation: user-provided API keys
  */
 export interface InferenceAdapter {
-  /** Get inference configuration for a specific computer */
-  getConfig(computer: ComputerInfo): Promise<InferenceConfig>;
+  /**
+   * Get inference configuration for the computer the request will be sent to.
+   * Everything returned is sent to that computer, so return only the credentials `model` needs.
+   */
+  getConfig(computer: ComputerInfo, model: Model): Promise<InferenceConfig>;
 
   /** Get available model providers and their models */
   getAvailableModels(): Promise<ModelProvider[]>;
@@ -129,7 +132,10 @@ export interface InferenceAdapter {
  * Used when running the playground locally with user-provided resources.
  */
 export interface LocalAdapterConfig {
-  /** URL of an agent endpoint exposing POST /responses (e.g., http://localhost:8080) */
+  /**
+   * URL of an agent endpoint exposing POST /responses (e.g., http://localhost:8080).
+   * Must use https:// unless the host is localhost, 127.0.0.1 or [::1].
+   */
   agentUrl?: string;
 
   /** API keys for different providers */

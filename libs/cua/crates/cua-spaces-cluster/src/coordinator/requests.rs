@@ -11,12 +11,12 @@
 //! | `status` | | machines, queue, counters |
 //! | `submit` | `{run, command, count, image, kind, runtime, cpus, memory_mb, timeout_secs, env, result_path, max_output_bytes, os, arch, on, accelerator, bundle, retries, concurrency, max_attempts}` or `{run, jobs: [{key, spec}], ...}` | `{run, ids, existing}` |
 //! | `submit` (a gang) | the above with `gang: true` and `nodes` (`2`, `"1:2"`, `[1, 2]` or `{min, max}`) | `{run, gang: true, nodes: {min, max}, existing}` |
-//! | `run` / `runs` | `{run}` / `{limit}` | summaries with `state`, `gang`, `cost_usd`, `machine_seconds` (`run`: and `members`) |
-//! | `job_output` | `{job}` or `{run, rank, attempt}`, `from` | `{job, rank, attempt, host, state, from, next, size, data_b64, text, done}` |
+//! | `run` / `runs` | `{run}` / `{limit}` | summaries with `state`, `submitter`, `gang`, `cost_usd`, `machine_seconds` (`run`: and `members`) |
+//! | `job_output` | `{job}` (with `run`: one of that run's) or `{run, rank, attempt}`, `from` | `{job, rank, attempt, host, state, from, next, size, data_b64, text, done}` |
 //! | `run_result` | `{run}` (`index` for a run of jobs) | `{run, state, done, job, host, exit_code, error, result_b64}` |
 //! | `jobs` | `{run, state, after, limit, output}` | jobs |
-//! | `job` | `{id}` | one job with output |
-//! | `cancel_run` / `cancel_job` | `{run}` / `{id}` | |
+//! | `job` | `{id, run}` (`run`: it must be that run's) | one job with output |
+//! | `cancel_run` / `cancel_job` | `{run}` / `{id, run}` | |
 //! | `audit` | `{limit}` | the coordinator's audit, newest first |
 //! | `durable_*` | see [`super::durable`] | |
 //! | `session_start` | `{name, spec: {argv, env, image, kind, on, space, state_dir, label, ...}, max_attempts}` | a `SessionView` |
@@ -29,7 +29,8 @@
 //!
 //! A submit is idempotent per job key (`<run>/<index>` by default), so a
 //! client that retries after a timeout or a change of coordinator never
-//! doubles a run.
+//! doubles a run. A run belongs to whoever submitted it first: a submit from
+//! somebody else (a Space's tree, the owner) to the same id is a conflict.
 
 use std::collections::BTreeMap;
 
@@ -106,9 +107,11 @@ impl<'de> Deserialize<'de> for Nodes {
         use serde::de::Error as _;
         let v = Value::deserialize(d)?;
         let num = |v: &Value| {
-            v.as_u64().map(|n| n as u32).ok_or_else(|| {
-                D::Error::custom("nodes: a count, \"min:max\", [min, max] or {min, max}")
-            })
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    D::Error::custom("nodes: a count, \"min:max\", [min, max] or {min, max}")
+                })
         };
         let (min, max) = match &v {
             Value::Number(_) => {
@@ -283,6 +286,8 @@ struct JobsQuery {
 #[serde(default)]
 struct Id {
     id: i64,
+    /// The run it must belong to (empty: any).
+    run: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -353,10 +358,15 @@ fn jobs_of(s: &mut Submit, run: &str, max_attempts: u32) -> Result<Vec<NewJob>, 
         } else {
             retries
         };
-        // A native job's run keeps its data on each host under the run.
-        if out.run_id.is_empty() {
-            out.run_id = run.to_string();
+        // A job's data on each host is kept under its run: the run it is
+        // submitted to, never another one's.
+        if !out.run_id.is_empty() && out.run_id != run {
+            return Err(invalid(format!(
+                "a job of run {run} names another run ({:?}) in spec.run_id: leave run_id out",
+                out.run_id
+            )));
         }
+        out.run_id = run.to_string();
         check_kind_and_bundle(&out)?;
         Ok(out)
     };
@@ -368,13 +378,15 @@ fn jobs_of(s: &mut Submit, run: &str, max_attempts: u32) -> Result<Vec<NewJob>, 
             .into_iter()
             .enumerate()
             .map(|(i, j)| {
+                let spec = place(j.spec)?;
                 Ok(NewJob {
                     key: j
                         .key
                         .filter(|k| !k.is_empty())
                         .unwrap_or_else(|| format!("{run}/{i}")),
-                    max_attempts: max_attempts.max(j.spec.retries.max(retries) + 1),
-                    spec: place(j.spec)?,
+                    // `place` bounded its retries.
+                    max_attempts: max_attempts.max(spec.retries.max(retries) + 1),
+                    spec,
                 })
             })
             .collect::<Result<_, CoordError>>();
@@ -432,14 +444,14 @@ fn template_of(s: &Submit) -> Result<JobSpec, CoordError> {
         accelerator: s.accelerator.clone(),
         retries: 0,
         services: s.services.clone(),
+        shared_with: String::new(),
     })
 }
 
-/// A job's bundle is small, and the removed native kind is refused.
+/// A job's bundle is small, and its kind is one there is (the removed native
+/// kind is refused).
 fn check_kind_and_bundle(spec: &JobSpec) -> Result<(), CoordError> {
-    if spec.kind == cua_cluster::model::KIND_PROCESS {
-        return Err(invalid(cua_cluster::model::process_refused()));
-    }
+    cua_cluster::model::JobKind::parse(&spec.kind).map_err(invalid)?;
     if spec.bundle.len() > cua_cluster::model::MAX_BUNDLE {
         return Err(invalid(format!(
             "the bundle is {} bytes; at most {} (1 MiB): leave data out of it",
@@ -546,6 +558,42 @@ fn resolve_machine(coord: &Coordinator, on: &str) -> Result<String, CoordError> 
     }
 }
 
+/// Refuses work from inside a Space that names a cloud, or a machine a cloud
+/// supplied whatever it is called. (What names no machine is kept off them by
+/// placement: `Need::no_cloud`.)
+fn check_no_cloud(coord: &Coordinator, spec: &JobSpec) -> Result<(), CoordError> {
+    if spec.on.is_empty() || !cua_cluster::model::from_space(&spec.env) {
+        return Ok(());
+    }
+    let cloud = cua_cluster::placement::cloud_pin(&spec.on).is_some()
+        || coord
+            .node_rows()
+            .iter()
+            .any(|r| r.is_cloud() && (r.name == spec.on || r.relay_machine == spec.on));
+    if cloud {
+        return Err(CoordError::Denied(cua_cluster::model::cloud_refused(
+            &spec.on,
+        )));
+    }
+    Ok(())
+}
+
+/// Refuses job `id` when it is not one of run `run`'s (empty: any run).
+async fn check_job_in_run(coord: &Coordinator, id: i64, run: &str) -> Result<(), CoordError> {
+    if run.is_empty() {
+        return Ok(());
+    }
+    let found = coord
+        .store()
+        .call(move |c| store::run_of_job(c, id))
+        .await
+        .map_err(CoordError::Store)?;
+    if found.as_deref() == Some(run) {
+        return Ok(());
+    }
+    Err(CoordError::NotFound(format!("run {run} has no job {id}")))
+}
+
 /// Answers one request.
 pub async fn handle(
     coord: &Coordinator,
@@ -596,6 +644,7 @@ pub async fn handle(
                 let (min, max) = (g.min, g.max);
                 let argv: String = g.spec.argv.join(" ").chars().take(120).collect();
                 let on = g.spec.on.clone();
+                check_no_cloud(coord, &g.spec)?;
                 let fresh = coord.submit_gang(&run, g).await?;
                 if fresh {
                     coord
@@ -626,6 +675,9 @@ pub async fn handle(
                 .map(|j| j.spec.argv.join(" ").chars().take(120).collect::<String>())
                 .unwrap_or_default();
             let on = jobs.first().map(|j| j.spec.on.clone()).unwrap_or_default();
+            for j in &jobs {
+                check_no_cloud(coord, &j.spec)?;
+            }
             let ids = coord.submit(&run, s.concurrency, jobs).await?;
             let fresh = ids.iter().filter(|(_, e)| !*e).count();
             if fresh > 0 {
@@ -659,7 +711,8 @@ pub async fn handle(
             Ok(json!({ "jobs": jobs }))
         }
         "job" => {
-            let Id { id } = parse(params)?;
+            let Id { id, run } = parse(params)?;
+            check_job_in_run(coord, id, &run).await?;
             match coord
                 .store()
                 .call(move |c| store::job(c, id))
@@ -671,7 +724,8 @@ pub async fn handle(
             }
         }
         "cancel_job" => {
-            let Id { id } = parse(params)?;
+            let Id { id, run } = parse(params)?;
+            check_job_in_run(coord, id, &run).await?;
             let state = coord.cancel_job(id).await?;
             coord
                 .audit("cancel", &caller.describe(), &format!("job {id}"), &state)
@@ -832,6 +886,8 @@ pub async fn answer(
 async fn resolve_job(coord: &Coordinator, q: &Output) -> Result<(i64, u32, u32), CoordError> {
     if q.job > 0 {
         let id = q.job;
+        // A job named with a run is that run's: the job never says which run.
+        check_job_in_run(coord, id, &q.run).await?;
         let found = coord
             .store()
             .call(move |c| {
@@ -867,13 +923,13 @@ async fn resolve_job(coord: &Coordinator, q: &Output) -> Result<(i64, u32, u32),
                 return Ok(m.iter().find(|m| m.rank == rank).map(|m| (m.job, rank, a)));
             }
             let key = format!("{run}/{rank}");
-            Ok(
-                c.query_row("SELECT id FROM jobs WHERE key=?1", [&key], |r| {
-                    r.get::<_, i64>(0)
-                })
-                .ok()
-                .map(|id| (id, rank, 0)),
+            Ok(c.query_row(
+                "SELECT id FROM jobs WHERE key=?1 AND run=?2",
+                [&key, &run],
+                |r| r.get::<_, i64>(0),
             )
+            .ok()
+            .map(|id| (id, rank, 0)))
         })
         .await
         .map_err(CoordError::Store)?;
@@ -919,6 +975,9 @@ async fn run_result(coord: &Coordinator, q: Output) -> Result<Value, CoordError>
     let run = q.run.clone();
     if run.is_empty() {
         return Err(invalid("name the run (`run`)"));
+    }
+    if q.job > 0 {
+        check_job_in_run(coord, q.job, &run).await?;
     }
     let r = run.clone();
     let gang = coord
@@ -994,6 +1053,7 @@ async fn run_view(
                 return Ok(None);
             };
             let gang = super::gang::gang(c, &r)?;
+            let submitter = store::run_submitter(c, &r)?.unwrap_or_default();
             let now = cua_cluster::model::now_ms();
             let members = if gang.is_some() {
                 super::gang::members(c, &r, None, now)?
@@ -1027,11 +1087,11 @@ async fn run_view(
                 .collect::<Result<_, _>>()
                 .map_err(|e| e.to_string())?
             };
-            Ok(Some((sum, gang, members, jobs, now)))
+            Ok(Some((sum, gang, members, jobs, now, submitter)))
         })
         .await
         .map_err(CoordError::Store)?;
-    let Some((sum, gang, members, jobs, now)) = found else {
+    let Some((sum, gang, members, jobs, now, submitter)) = found else {
         return Ok(None);
     };
     let mut v = serde_json::to_value(&sum).unwrap_or_default();
@@ -1101,6 +1161,7 @@ async fn run_view(
             v["state"] = json!(jobs_state(&sum));
         }
     }
+    v["submitter"] = json!(submitter);
     v["machine_seconds"] = json!(seconds);
     v["cost_usd"] = json!(cost);
     if with_members {
@@ -1124,5 +1185,44 @@ fn jobs_state(sum: &store::RunSummary) -> &'static str {
         "canceled"
     } else {
         "failed"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A count past what it is kept in is refused, not wrapped around
+    /// (4294967297 nodes would be 1).
+    #[test]
+    fn counts_out_of_range_are_refused() {
+        for v in [
+            json!(4_294_967_297_u64),
+            json!([1, 4_294_967_298_u64]),
+            json!({"min": 4_294_967_297_u64}),
+            json!("4294967297"),
+        ] {
+            assert!(serde_json::from_value::<Nodes>(v.clone()).is_err(), "{v}");
+        }
+        assert_eq!(
+            serde_json::from_value::<Nodes>(json!([1, 2])).unwrap(),
+            Nodes { min: 1, max: 2 }
+        );
+    }
+
+    /// The most retries a job may name do not overflow its attempts.
+    #[test]
+    fn the_most_retries_do_not_overflow() {
+        let mut s: Submit = serde_json::from_value(json!({
+            "run": "r",
+            "jobs": [{"spec": {
+                "job_id": "", "attempt": 0, "millicpus": 100, "memory_mb": 64,
+                "argv": ["true"], "timeout_secs": 1, "max_output_bytes": 1,
+                "retries": u32::MAX,
+            }}],
+        }))
+        .unwrap();
+        let jobs = jobs_of(&mut s, "r", 5).unwrap();
+        assert_eq!((jobs[0].spec.retries, jobs[0].max_attempts), (100, 101));
     }
 }

@@ -64,7 +64,7 @@ class WAAAdapter(BenchAdapter):
     async def evaluate(self, task: cb.Task, session, ep) -> list[float]:
         evaluator_config = (task.metadata or {}).get("evaluator") or {}
         if not evaluator_config:
-            return [0.0]
+            raise ValueError(f"task {task.task_id} has no evaluator")
         return [await WAAEvaluator(session).evaluate(evaluator_config)]
 
     # WAA ships no reference solutions: `oracle` stays None, so `cb run`

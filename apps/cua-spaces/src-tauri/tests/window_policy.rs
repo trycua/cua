@@ -79,3 +79,45 @@ fn the_main_window_capability_allows_dragging_and_the_open_panel() {
     assert!(perms.contains(&"core:window:allow-start-dragging"));
     assert!(perms.contains(&"dialog:allow-open"));
 }
+
+/// A dedicated stream window closes and titles itself through its own
+/// commands. The window plugin's versions take any window's label, so no
+/// stream window is granted those, and no other window gets these.
+#[test]
+fn a_stream_window_closes_and_titles_only_itself() {
+    let own = [
+        "allow-close-own-stream-window",
+        "allow-set-own-stream-window-title",
+    ];
+    for entry in std::fs::read_dir(manifest_dir().join("capabilities")).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let cap: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let perms: Vec<&str> = cap["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap())
+            .collect();
+        let dedicated = cap["windows"] == serde_json::json!(["winone-*"]);
+        for permission in own {
+            assert_eq!(
+                perms.contains(&permission),
+                dedicated,
+                "{}: {permission}",
+                path.display()
+            );
+        }
+        for permission in [
+            "core:window:allow-close",
+            "core:window:allow-destroy",
+            "core:window:allow-set-title",
+        ] {
+            assert!(
+                !perms.contains(&permission),
+                "{}: {permission} reaches every window",
+                path.display()
+            );
+        }
+    }
+}

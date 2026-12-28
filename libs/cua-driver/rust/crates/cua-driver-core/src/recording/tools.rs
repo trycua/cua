@@ -3,13 +3,13 @@
 
 //! Platform-independent recording tools.
 //!
-//! Registered on all platforms via `ToolRegistry::register_recording_tools()`.
+//! Registered on all platforms via `Wire::register_recording_tools()`.
 //!
 //! - `start_recording`     — enable trajectory recording to disk (+ optional video)
 //! - `stop_recording`      — disable trajectory recording, finalize video
 //! - `get_recording_state` — query current recording state
 
-use std::future::ready;
+#[cfg(test)]
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::{
     protocol::ToolResult,
     recording::{RecordingSession, RecordingState, StopBy},
-    tool::{ToolDef, ToolRegistry},
+    wire::ToolDef,
 };
 
 // ── start_recording ──────────────────────────────────────────────────────────
@@ -97,34 +97,50 @@ fn start_recording_def() -> ToolDef {
 }
 
 pub fn start_recording(session: &RecordingSession, args: &Value) -> ToolResult {
-    use crate::tool_args::ArgsExt;
-    let output_dir = args.opt_str("output_dir");
-    if output_dir.as_deref().map(str::is_empty).unwrap_or(true) {
-        return ToolResult::error("`output_dir` is required.");
+    match parse_start(args) {
+        Ok(request) => start_owned(session, request, None),
+        Err(refusal) => refusal,
     }
+}
+pub(crate) struct Start {
+    directory: String,
+    video: bool,
+    budget: Option<super::StateCaptureBudget>,
+    redactions: super::Redactions,
+}
+pub(crate) fn parse_start(args: &Value) -> Result<Start, ToolResult> {
+    use crate::tool_args::ArgsExt;
+    let directory = args
+        .opt_str("output_dir")
+        .filter(|dir| !dir.is_empty())
+        .ok_or_else(|| ToolResult::error("`output_dir` is required."))?;
     let record_video = args.bool_or("record_video", false);
-    // Daemon-injected ownership key (absent for one-shot CLI / anonymous
-    // sessions). Stamps the recording so a session-scoped teardown
-    // (session_end) only stops the recording its own session started.
-    let owner = args.opt_str("_session_id");
-
     let state_budget = args.bool_or("include_accessibility_tree", true).then(|| {
         crate::recording::StateCaptureBudget {
             timeout_ms: crate::tool_schema::resolve_timeout_ms(args.get("state_timeout_ms")),
         }
     });
 
-    let redactions = match parse_redact_values(args.get("redact_values")) {
-        Ok(redactions) => redactions,
-        Err(message) => return ToolResult::error(message),
-    };
-
-    match session.start_with_redactions(
-        output_dir.as_deref().unwrap(),
-        record_video,
-        owner.as_deref(),
-        state_budget,
+    let redactions = parse_redact_values(args.get("redact_values")).map_err(ToolResult::error)?;
+    Ok(Start {
+        directory,
+        video: record_video,
+        budget: state_budget,
         redactions,
+    })
+}
+pub(crate) fn start_owned(
+    session: &RecordingSession,
+    request: Start,
+    owner: Option<&str>,
+) -> ToolResult {
+    let record_video = request.video;
+    match session.start_with_redactions(
+        &request.directory,
+        record_video,
+        owner,
+        request.budget,
+        request.redactions,
     ) {
         Ok(()) => {
             let state = session.current_state();
@@ -243,18 +259,13 @@ pub fn get_recording_state(session: &RecordingSession) -> ToolResult {
     ToolResult::text(format!("✅ {summary}")).with_structured(recording_state_json(&state))
 }
 
-pub(crate) fn register(registry: &mut ToolRegistry, session: Arc<RecordingSession>) {
-    let own = session.clone();
-    registry.register_handler(start_recording_def(), move |args| {
-        ready(start_recording(&own, &args))
-    });
-    let own = session.clone();
-    registry.register_handler(stop_recording_def(), move |_| ready(stop_recording(&own)));
-    registry.register_handler(get_recording_state_def(), move |_| {
-        ready(get_recording_state(&session))
-    });
+pub(crate) fn definitions() -> [ToolDef; 3] {
+    [
+        start_recording_def(),
+        stop_recording_def(),
+        get_recording_state_def(),
+    ]
 }
-
 // ── helpers ───────────────────────────────────────────────────────────────────
 
 fn recording_state_json(state: &RecordingState) -> Value {

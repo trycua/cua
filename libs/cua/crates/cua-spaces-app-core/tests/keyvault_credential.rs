@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use cua_keyvault::broker::{
-    Backend, BrokerConfig, Captured, DeliveryOutcome, FakePresence, ImportSpec, Inventory,
+    Backend, BrokerConfig, Captured, DeliveryOutcome, FakePresence, ImportSpec, Inventory, Target,
 };
 use cua_keyvault::model::PayloadEntry;
 use cua_keyvault::{Broker, CallerIdentity, Zeroizing};
@@ -22,6 +22,10 @@ struct NoBackend;
 
 #[async_trait::async_trait]
 impl Backend for NoBackend {
+    fn resolve_target(&self, name: &str) -> cua_keyvault::Result<String> {
+        Ok(format!("instance-of-{name}"))
+    }
+
     fn inventory(&self, _app: &str, _profile: Option<&str>) -> cua_keyvault::Result<Inventory> {
         Err(cua_keyvault::Error::Unsupported("test".into()))
     }
@@ -30,7 +34,7 @@ impl Backend for NoBackend {
     }
     async fn deliver(
         &self,
-        _target: &str,
+        _target: &Target,
         _provider_id: &str,
         _scope: &str,
         _entries: Vec<PayloadEntry>,
@@ -38,7 +42,7 @@ impl Backend for NoBackend {
     ) -> cua_keyvault::Result<DeliveryOutcome> {
         Err(cua_keyvault::Error::Unsupported("test".into()))
     }
-    async fn wipe(&self, _target: &str, _import_id: &str) -> cua_keyvault::Result<Vec<String>> {
+    async fn wipe(&self, _: &str, _: Option<&str>, _: &str) -> cua_keyvault::Result<Vec<String>> {
         Ok(vec![])
     }
 }
@@ -127,6 +131,10 @@ struct Profile {
 
 #[async_trait::async_trait]
 impl Backend for Profile {
+    fn resolve_target(&self, name: &str) -> cua_keyvault::Result<String> {
+        Ok(format!("instance-of-{name}"))
+    }
+
     fn inventory(&self, app: &str, _profile: Option<&str>) -> cua_keyvault::Result<Inventory> {
         Ok(Inventory {
             provider_id: app.into(),
@@ -173,7 +181,7 @@ impl Backend for Profile {
     }
     async fn deliver(
         &self,
-        target: &str,
+        target: &Target,
         _provider_id: &str,
         _scope: &str,
         entries: Vec<PayloadEntry>,
@@ -181,7 +189,7 @@ impl Backend for Profile {
     ) -> cua_keyvault::Result<DeliveryOutcome> {
         let mut d = self.delivered.lock().unwrap();
         d.push((
-            target.into(),
+            target.name.clone(),
             entries.iter().map(|e| e.rel_path.clone()).collect(),
         ));
         Ok(DeliveryOutcome {
@@ -189,7 +197,12 @@ impl Backend for Profile {
             ..Default::default()
         })
     }
-    async fn wipe(&self, _target: &str, import_id: &str) -> cua_keyvault::Result<Vec<String>> {
+    async fn wipe(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        import_id: &str,
+    ) -> cua_keyvault::Result<Vec<String>> {
         self.wiped.lock().unwrap().push(import_id.into());
         Ok(vec![])
     }

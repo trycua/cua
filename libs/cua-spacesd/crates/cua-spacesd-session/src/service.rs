@@ -52,8 +52,8 @@ use crate::{
 const ACTION_FRAME_WAIT: Duration = Duration::from_millis(250);
 const MAX_PENDING_RUNTIME_EVENTS: usize = 256;
 const MAX_PENDING_PROVIDER_ACTIONS: usize = 64;
-const MIN_WINDOW_DIMENSION_POINTS: u32 = 64;
-const MAX_WINDOW_DIMENSION_POINTS: u32 = 8_192;
+pub(crate) const MIN_WINDOW_DIMENSION_POINTS: u32 = 64;
+pub(crate) const MAX_WINDOW_DIMENSION_POINTS: u32 = 8_192;
 const MAX_CAPTURE_FPS: u16 = 240;
 const MAX_CAPTURE_DIMENSION: u32 = 8_192;
 const MIN_CAPTURE_BITRATE_KBPS: u32 = 250;
@@ -163,6 +163,26 @@ fn platform_clipboard_set_files(paths: &[PathBuf]) -> Result<u64, String> {
     Ok(u64::try_from(generation).unwrap_or_default())
 }
 
+/// Reads one copied file. One over the limit, which may be far larger than
+/// memory, is refused without being read whole.
+#[cfg(target_os = "macos")]
+fn read_clipboard_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_CLIPBOARD_FILE_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| format!("clipboard file read failed: {error}"))?;
+    if bytes.len() > MAX_CLIPBOARD_FILE_BYTES {
+        return Err(format!(
+            "clipboard file exceeds {MAX_CLIPBOARD_FILE_BYTES} bytes"
+        ));
+    }
+    Ok(bytes)
+}
+
 #[cfg(target_os = "macos")]
 fn encode_clipboard_files(paths: &[PathBuf]) -> Result<(Vec<ClipboardFile>, Vec<u8>), String> {
     if paths.len() > MAX_CLIPBOARD_FILES {
@@ -182,13 +202,7 @@ fn encode_clipboard_files(paths: &[PathBuf]) -> Result<(Vec<ClipboardFile>, Vec<
             .and_then(|name| name.to_str())
             .filter(|name| safe_clipboard_filename(name))
             .ok_or_else(|| "clipboard file has an unsafe or non-UTF-8 name".to_owned())?;
-        let bytes =
-            std::fs::read(path).map_err(|error| format!("clipboard file read failed: {error}"))?;
-        if bytes.len() > MAX_CLIPBOARD_FILE_BYTES {
-            return Err(format!(
-                "clipboard file exceeds {MAX_CLIPBOARD_FILE_BYTES} bytes"
-            ));
-        }
+        let bytes = read_clipboard_file(path)?;
         total = total
             .checked_add(bytes.len())
             .ok_or_else(|| "clipboard file size overflow".to_owned())?;
@@ -2750,6 +2764,20 @@ mod tests {
                 payload,
             }] if media_type == "application/x-apple-icns" && payload.as_ref() == [1, 2, 3, 4]
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_copied_file_over_the_limit_is_not_read_whole() {
+        let name = format!("cua-clipboard-{}.img", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        // Sparse, and more than any machine could load.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(1 << 54).unwrap();
+        let result = encode_clipboard_files(std::slice::from_ref(&path));
+        std::fs::remove_file(&path).unwrap();
+        let error = result.unwrap_err();
+        assert!(error.contains("exceeds"), "{error}");
     }
 
     #[tokio::test]

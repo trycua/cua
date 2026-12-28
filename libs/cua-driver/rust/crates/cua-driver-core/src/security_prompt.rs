@@ -12,7 +12,7 @@
 //! stays allowed.
 //!
 //! The refusal is the `os_security_prompt` enforcement adapter in
-//! [`crate::authorization`]. It holds in every permission mode except
+//! [`crate::restrictions`]. It holds in every permission mode except
 //! `unrestricted`, which a trusted host enables at launch for a disposable
 //! machine; there input may answer the prompt (an unattended VM seed, say).
 //! The dispatch boundary decides once per call ([`PromptInput::for_mode`])
@@ -35,21 +35,15 @@
 //!   modal dialog and Wayland layer-shell prompts are not yet enumerated and
 //!   are therefore not detected by this guard.
 
-use serde_json::{json, Value};
-
-use crate::authorization::{ModeBehavior, PermissionMode};
-use crate::protocol::ToolResult;
-
+use crate::{
+    os::{Refusal, RefusalCode},
+    restrictions::PermissionMode,
+};
 /// The enforcement adapter that owns this refusal.
 pub const ADAPTER_ID: &str = "os_security_prompt";
 
 /// The refusal code for input aimed at a security or consent prompt.
 pub const SECURITY_PROMPT_PROTECTED: &str = "security_prompt_protected";
-
-/// Reserved argument the dispatch boundary sets when the call's permission
-/// mode lets input reach a prompt. Reserved (`_`) arguments are stripped from
-/// caller input before dispatch, so only the boundary can set it.
-pub const ALLOW_ARG: &str = "_security_prompt_input_allowed";
 
 /// Whether this call may send input to a security or consent prompt.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -62,34 +56,13 @@ pub enum PromptInput {
 impl PromptInput {
     /// The `os_security_prompt` adapter's decision for `mode`.
     pub fn for_mode(mode: PermissionMode) -> Self {
-        let adapter = crate::authorization::enforcement_adapter(ADAPTER_ID)
-            .expect("the os_security_prompt adapter is declared");
-        match adapter.profile_behavior.for_mode(mode) {
-            ModeBehavior::Allow => Self::Allow,
-            ModeBehavior::Deny | ModeBehavior::RequireGrant | ModeBehavior::AllowWithoutGrant => {
-                Self::Refuse
-            }
-        }
-    }
-
-    /// The decision the dispatch boundary left on a call's arguments. A call
-    /// that did not pass through the boundary is refused.
-    pub fn from_args(args: &Value) -> Self {
-        if args.get(ALLOW_ARG).and_then(Value::as_bool) == Some(true) {
+        if mode == PermissionMode::Unrestricted {
             Self::Allow
         } else {
             Self::Refuse
         }
     }
-
-    /// Record the decision on the dispatched arguments.
-    pub fn stamp(self, args: &mut Value) {
-        if let (Self::Allow, Some(object)) = (self, args.as_object_mut()) {
-            object.insert(ALLOW_ARG.to_owned(), Value::Bool(true));
-        }
-    }
 }
-
 /// The macOS processes that draw security and consent prompts: bundle id and
 /// executable name. Either one matches.
 pub const MACOS_PROMPT_OWNERS: &[(&str, &str)] = &[
@@ -314,21 +287,14 @@ pub fn is_consent_alert(content: Option<&AlertContent>, consent_labels: &[String
 
 /// The refusal for input aimed at a prompt of `owner` (its process name), in
 /// the authorization refusal shape.
-pub fn refusal(owner: &str) -> ToolResult {
-    let message = format!(
-        "That window is a system security or consent prompt ({owner}), so nothing was sent. \
-         Answering it grants or refuses access on the user's behalf: leave it to the user."
-    );
-    ToolResult::error(&message).with_structured(json!({
-        "status": "refused",
-        "refusal": {
-            "code": SECURITY_PROMPT_PROTECTED,
-            "message": message,
-            "owner": owner,
-        },
-    }))
+pub fn refusal(owner: &str) -> Refusal {
+    Refusal::new(
+        RefusalCode::SecurityPromptProtected,
+        format!(
+            "a system prompt of {owner} asks the user for access, so only the user may answer it"
+        ),
+    )
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,28 +528,12 @@ mod tests {
             PromptInput::Allow
         );
     }
-
-    #[test]
-    fn the_decision_round_trips_through_the_reserved_argument() {
-        let mut args = json!({"x": 1});
-        PromptInput::Refuse.stamp(&mut args);
-        assert_eq!(PromptInput::from_args(&args), PromptInput::Refuse);
-        PromptInput::Allow.stamp(&mut args);
-        assert_eq!(PromptInput::from_args(&args), PromptInput::Allow);
-        assert_eq!(PromptInput::from_args(&json!({})), PromptInput::Refuse);
-        assert!(
-            ALLOW_ARG.starts_with('_'),
-            "callers must not be able to set it"
-        );
-    }
-
     #[test]
     fn the_refusal_uses_the_authorization_shape() {
         let result = refusal("SecurityAgent");
-        assert_eq!(result.is_error, Some(true));
-        let structured = result.structured_content.unwrap();
+        let structured = result.fields();
         assert_eq!(structured["status"], "refused");
         assert_eq!(structured["refusal"]["code"], SECURITY_PROMPT_PROTECTED);
-        assert_eq!(structured["refusal"]["owner"], "SecurityAgent");
+        assert!(result.to_string().contains("SecurityAgent"));
     }
 }

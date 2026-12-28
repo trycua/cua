@@ -3,8 +3,8 @@
 
 //! The automatic cloud sweep: every `CUA_CLOUD_SWEEP_SECS` seconds
 //! (default 900; `0` turns it off) the daemon runs one pass of
-//! [`CloudManager::auto_sweep`] (the logic lives in `cua-byoc`): the
-//! deletions `cua cloud sweep --delete` makes without `--all`, in every
+//! [`CloudManager::auto_sweep`] (the logic lives in `cua-byoc`): it
+//! deletes what has expired and what a failed create left, in every
 //! connected cloud. The first pass is a minute after start.
 
 use std::sync::Arc;

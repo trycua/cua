@@ -57,7 +57,7 @@ Spec:
     "ready_timeout_sec": 120,               # bound on the cold-start wait
     "lock_timeout_sec": 180,                # bound on waiting for another launcher
     "state_dir": "/Users/lume/.cua/lazy-apps",
-    "upstream": {"command": "uvx", "args": ["blender-mcp"], "env": {}},
+    "upstream": {"command": "<venv>/bin/blender-mcp", "args": [], "env": {}},
     "hint": "sentence appended to every tool description"
   }
 

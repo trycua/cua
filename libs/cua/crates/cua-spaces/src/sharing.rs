@@ -405,6 +405,17 @@ impl Spaces {
             .client()
             .await
             .map_err(|e| leave_error(&name, &e.to_string()))?;
+        // Its owner can't leave it (the relay says so below), and keeps what
+        // the Keyvault holds for it.
+        let own = self
+            .relay_row(machine_id)
+            .await
+            .is_some_and(|m| m.role == "owner");
+        if !own {
+            self.end_instance(&id)
+                .await
+                .map_err(|e| leave_error(&name, &e.to_string()))?;
+        }
         match client.leave(&token, machine_id).await {
             Ok(_) => {}
             Err(e) if cua_host::relay::is_relay_outdated(&e) => {
@@ -419,6 +430,7 @@ impl Spaces {
             Err(e) => return Err(leave_error(&name, &e.to_string())),
         }
         // Gone from this device too: its row, connection and thumbnail.
+        self.forget_trust(&id, None);
         self.drop_connection(&id).await;
         self.relay_forget(machine_id);
         let _ = self.inner.registry.remove(&id.to_string());

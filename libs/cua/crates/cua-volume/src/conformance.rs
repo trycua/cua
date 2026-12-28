@@ -149,6 +149,58 @@ pub async fn run(b: &dyn Backend, prefix: &str) -> Result<(), String> {
         .map_err(|e| format!("get: {e}"))?;
     check!(bytes == b"one", "restored content");
 
+    // Copies: one replaces, the other only creates.
+    b.copy(&k("c"), &k("copy"))
+        .await
+        .map_err(|e| format!("copy: {e}"))?;
+    let taken = b.copy_new(&k("a/b.txt"), &k("copy")).await.map_err(tag);
+    check!(
+        taken == Err("precondition_failed".into()),
+        "copy_new over an object: {taken:?}"
+    );
+    b.copy_new(&k("a/b.txt"), &k("copy2"))
+        .await
+        .map_err(|e| format!("copy_new: {e}"))?;
+    // A copy of one version takes that one, not what replaced it.
+    let old = b
+        .put(&k("pinned"), b"old".to_vec(), Condition::None)
+        .await
+        .map_err(|e| format!("put pinned: {e}"))?;
+    b.put(&k("pinned"), b"new".to_vec(), Condition::None)
+        .await
+        .map_err(|e| format!("replace pinned: {e}"))?;
+    if crate::backend::has_version_id(&old.version) {
+        b.copy_version(&old, &k("pinned-copy"), Condition::None)
+            .await
+            .map_err(|e| format!("copy_version: {e}"))?;
+        let (bytes, _) = b
+            .get(&k("pinned-copy"), None)
+            .await
+            .map_err(|e| format!("get pinned-copy: {e}"))?;
+        check!(bytes == b"old", "copy_version: {bytes:?}");
+        b.delete(&k("pinned-copy"), Condition::None)
+            .await
+            .map_err(|e| format!("delete pinned-copy: {e}"))?;
+    }
+    b.delete(&k("pinned"), Condition::None)
+        .await
+        .map_err(|e| format!("delete pinned: {e}"))?;
+    let missing = b.copy_new(&k("missing"), &k("copy3")).await.map_err(tag);
+    check!(
+        missing == Err("not_found".into()),
+        "copy_new of nothing: {missing:?}"
+    );
+    for (name, want) in [("copy", &b"file c"[..]), ("copy2", b"one")] {
+        let (bytes, _) = b
+            .get(&k(name), None)
+            .await
+            .map_err(|e| format!("get {name}: {e}"))?;
+        check!(bytes == want, "{name}: {bytes:?}");
+        b.delete(&k(name), Condition::None)
+            .await
+            .map_err(|e| format!("delete {name}: {e}"))?;
+    }
+
     // Missing things.
     let d = b.delete(&k("missing"), Condition::None).await.map_err(tag);
     check!(d == Err("not_found".into()), "delete missing: {d:?}");
@@ -172,10 +224,44 @@ pub async fn run(b: &dyn Backend, prefix: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::backend::{ObjectMeta, VersionInfo};
+    use crate::fs::FsBackend;
+
+    /// The local store with only what the trait requires, so its default
+    /// methods run.
+    struct Defaults(FsBackend);
+
+    #[async_trait::async_trait]
+    impl Backend for Defaults {
+        fn kind(&self) -> &'static str {
+            "defaults"
+        }
+        async fn put(&self, key: &str, b: Vec<u8>, cond: Condition) -> crate::Result<ObjectMeta> {
+            self.0.put(key, b, cond).await
+        }
+        async fn get(&self, key: &str, v: Option<&str>) -> crate::Result<(Vec<u8>, ObjectMeta)> {
+            self.0.get(key, v).await
+        }
+        async fn head(&self, key: &str) -> crate::Result<Option<ObjectMeta>> {
+            self.0.head(key).await
+        }
+        async fn list(&self, prefix: &str) -> crate::Result<Vec<ObjectMeta>> {
+            self.0.list(prefix).await
+        }
+        async fn delete(&self, key: &str, cond: Condition) -> crate::Result<()> {
+            self.0.delete(key, cond).await
+        }
+        async fn versions(&self, key: &str) -> crate::Result<Vec<VersionInfo>> {
+            self.0.versions(key).await
+        }
+    }
+
     #[tokio::test]
-    async fn the_local_backend_conforms() {
+    async fn the_local_store_and_the_default_methods_conform() {
         let dir = tempfile::tempdir().unwrap();
-        let b = crate::fs::FsBackend::new(dir.path());
-        super::run(&b, "conf/").await.unwrap();
+        let store = FsBackend::new(dir.path().join("data"));
+        run(&store, "fs/").await.unwrap();
+        run(&Defaults(store), "defaults/").await.unwrap();
     }
 }

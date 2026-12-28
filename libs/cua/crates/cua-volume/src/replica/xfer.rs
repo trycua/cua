@@ -18,9 +18,34 @@ use tokio::task::JoinSet;
 
 use super::link::Link;
 use super::node::Inner;
-use super::wire::{Msg, Src};
-use crate::backend::ObjectMeta;
+use super::wire::{MAX_FRAME, Msg, Src};
+use crate::backend::{MAX_OBJECT, ObjectMeta};
 use crate::{Error, Result, sha256_hex};
+
+/// Checks a block size a peer asks for: a block has to fit in a frame.
+fn check_block(block: u64) -> Result<()> {
+    if (1..=MAX_FRAME as u64).contains(&block) {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!("blocks of {block} bytes")))
+}
+
+/// What the files of a pull of `meta` are named after. A peer sent it, so it
+/// is checked to be a hash, which cannot lead to another folder.
+fn stem_of(meta: &ObjectMeta) -> Result<String> {
+    let hash = meta.etag.len() == 64
+        && meta
+            .etag
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !hash || meta.size > MAX_OBJECT {
+        return Err(Error::Invalid(format!(
+            "{}: not a version to fetch ({} bytes, etag {:?})",
+            meta.key, meta.size, meta.etag
+        )));
+    }
+    Ok(format!("{}-{}", meta.etag, meta.size))
+}
 
 #[cfg(unix)]
 fn read_at(f: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
@@ -115,6 +140,7 @@ impl Inner {
 
     pub(super) async fn handle_hashes(&self, src: Src, block: u64, from: u64, count: u64) -> Msg {
         let r = async {
+            check_block(block)?;
             let path = self.src_path(&src)?;
             let (all, size) = self.hashes_of(path, block).await?;
             let from = (from as usize).min(all.len());
@@ -132,8 +158,12 @@ impl Inner {
     }
 
     pub(super) async fn handle_block(&self, src: Src, block: u64, idx: u64) -> Result<Vec<u8>> {
+        check_block(block)?;
+        let at = idx
+            .checked_mul(block)
+            .ok_or_else(|| Error::Invalid(format!("block {idx}")))?;
         let path = self.src_path(&src)?;
-        tokio::task::spawn_blocking(move || read_block(&path, idx * block, block as usize))
+        tokio::task::spawn_blocking(move || read_block(&path, at, block as usize))
             .await
             .map_err(|e| Error::Backend(e.to_string()))?
             .map_err(|e| match e.kind() {
@@ -155,9 +185,9 @@ impl Inner {
         let block = self.cfg.block;
         let size = meta.size;
         let nblocks = size.div_ceil(block);
+        let stem = stem_of(meta)?;
         let inc = self.dir.join("incoming");
         std::fs::create_dir_all(&inc)?;
-        let stem = format!("{}-{}", meta.etag, size);
         let part = inc.join(format!("{stem}.part"));
         let havef = inc.join(format!("{stem}.have"));
         cua_home::guard_write(&part)?;
@@ -285,19 +315,7 @@ impl Inner {
         let p = part.clone();
         let etag = meta.etag.clone();
         let ok = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
-            use sha2::Digest as _;
-            use std::io::Read as _;
-            let mut f = std::fs::File::open(&p)?;
-            let mut h = sha2::Sha256::new();
-            let mut buf = vec![0u8; 1 << 20];
-            loop {
-                let n = f.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            Ok(hex::encode(h.finalize()) == etag)
+            Ok(crate::sha256_of(std::fs::File::open(&p)?)?.0 == etag)
         })
         .await
         .map_err(|e| Error::Backend(e.to_string()))?

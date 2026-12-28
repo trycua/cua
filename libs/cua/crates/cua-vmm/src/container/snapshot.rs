@@ -54,7 +54,10 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{LABEL_CREATED, LABEL_HOME, LABEL_KIND, LABEL_MANAGED, engine_err, is_not_found};
+use super::{
+    LABEL_CREATED, LABEL_HOME, LABEL_KIND, LABEL_MANAGED, LABEL_NAME, LABEL_SANDBOX, engine_err,
+    is_not_found,
+};
 use crate::error::{Result, VmmError};
 use crate::host;
 use crate::types::StartSpec;
@@ -289,20 +292,7 @@ pub fn write_record(kind: &str, rec: &SnapRecord) -> Result<()> {
         );
     }
     let p = d.join(format!("{}.json", rec.name));
-    let tmp = d.join(format!(".{}.json.tmp", rec.name));
-    {
-        use std::io::Write;
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let mut f = o.open(&tmp)?;
-        f.write_all(&serde_json::to_vec_pretty(rec).map_err(|e| VmmError::other(e.to_string()))?)?;
-    }
-    std::fs::rename(tmp, p)?;
+    host::write_private(&p, &serde_json::to_vec_pretty(rec)?)?;
     Ok(())
 }
 
@@ -359,34 +349,6 @@ pub fn golden_key(
     });
     let h = Sha256::digest(doc.to_string().as_bytes());
     h.iter().take(12).map(|b| format!("{b:02x}")).collect()
-}
-
-/// `n` random bytes from the OS.
-pub fn random_bytes(n: usize) -> Vec<u8> {
-    use std::io::Read;
-    let mut b = vec![0u8; n];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-        && f.read_exact(&mut b).is_ok()
-    {
-        return b;
-    }
-    // No /dev/urandom (Windows): hash the clock and a counter.
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut out = Vec::with_capacity(n);
-    while out.len() < n {
-        let c = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        out.extend_from_slice(&Sha256::digest(format!("{t}:{c}:{}", std::process::id())));
-    }
-    out.truncate(n);
-    out
-}
-
-pub fn random_hex(n: usize) -> String {
-    random_bytes(n).iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// The helper image: empty directories that Docker/runc mount into (so the
@@ -515,6 +477,47 @@ fn helper_matches(inspect: &bollard::models::ContainerInspectResponse) -> bool {
         && helper_bind_matches(hc.binds.as_deref())
 }
 
+/// Whether container `i`, of any version and whatever cua home made it, is a
+/// Cua engine helper: labelled one, or running the helper image.
+fn is_cua_helper(i: &bollard::models::ContainerInspectResponse) -> bool {
+    let Some(cfg) = i.config.as_ref() else {
+        return false;
+    };
+    let labelled = cfg
+        .labels
+        .as_ref()
+        .is_some_and(|l| l.get(LABEL_KIND).map(String::as_str) == Some("helper"));
+    let image = cfg.image.as_deref().unwrap_or_default();
+    labelled
+        || image
+            .strip_prefix("localhost/")
+            .unwrap_or(image)
+            .starts_with("cua-vmm/helper:")
+}
+
+/// The id of golden container `name` when the cua home tagged `home` made it.
+/// Earlier versions labelled theirs `sandbox`, less the label every sandbox
+/// has.
+fn owned_golden_id<'a>(
+    name: &str,
+    home: &str,
+    i: &'a bollard::models::ContainerInspectResponse,
+) -> Option<&'a str> {
+    let l = i.config.as_ref()?.labels.as_ref()?;
+    let get = |k: &str| l.get(k).map(String::as_str);
+    let golden = match get(LABEL_KIND) {
+        Some("golden") => true,
+        Some("sandbox") => !l.contains_key(LABEL_SANDBOX),
+        _ => false,
+    };
+    let ours = super::is_named(i, name)
+        && golden
+        && get(LABEL_NAME) == Some(name)
+        && get(LABEL_MANAGED) == Some("true")
+        && get(LABEL_HOME) == Some(home);
+    i.id.as_deref().filter(|id| ours && !id.is_empty())
+}
+
 /// Output of a helper command.
 #[derive(Debug)]
 pub struct HelperOut {
@@ -574,11 +577,23 @@ impl Helper {
         )
     }
 
-    async fn remove_helper(&self, target: &str) -> Result<()> {
+    /// Removes the container `i` that holds [`HELPER_NAME`], by its id, so a
+    /// concurrent upgrade that already replaced it is kept. A container that
+    /// is not Cua's is refused.
+    async fn remove_helper(&self, i: &bollard::models::ContainerInspectResponse) -> Result<()> {
+        let Some(id) =
+            i.id.as_deref()
+                .filter(|id| !id.is_empty() && is_cua_helper(i))
+        else {
+            return Err(VmmError::Refused(format!(
+                "a container named '{HELPER_NAME}' exists that Cua did not create, so Cua leaves \
+                 it alone; rename or remove it so Cua can make its own"
+            )));
+        };
         match self
             .docker
             .remove_container(
-                target,
+                id,
                 Some(bollard::query_parameters::RemoveContainerOptions {
                     force: true,
                     ..Default::default()
@@ -609,24 +624,14 @@ impl Helper {
                         return Ok(());
                     }
                 }
-                let target =
-                    i.id.as_deref()
-                        .filter(|id| !id.is_empty())
-                        .unwrap_or(HELPER_NAME);
-                self.remove_helper(target).await?;
+                self.remove_helper(&i).await?;
             }
             Ok(i) => {
+                self.remove_helper(&i).await?;
                 tracing::info!(
                     container = HELPER_NAME,
                     "recreating outdated engine helper container"
                 );
-                // Remove by container ID when available so a concurrent
-                // upgrade that already replaced the stale container is kept.
-                let target =
-                    i.id.as_deref()
-                        .filter(|id| !id.is_empty())
-                        .unwrap_or(HELPER_NAME);
-                self.remove_helper(target).await?;
             }
             Err(e) if is_not_found(&e) => {}
             Err(e) => return Err(engine_err(e)),
@@ -785,13 +790,14 @@ impl Helper {
     }
 }
 
-/// Gives a just-restored container its own identity: a fresh
-/// `/etc/machine-id`, its own hostname, and cua-spacesd's `Init` with
+/// Gives a just-restored container `id` its own identity as Space `name`: a
+/// fresh `/etc/machine-id`, its own hostname, and cua-spacesd's `Init` with
 /// `new_machine` (the Space's token installed in place of `auth`, entropy,
 /// the clock). `token` is `None` for an image without cua-spacesd.
 pub async fn give_identity(
     docker: &Docker,
-    container: &str,
+    name: &str,
+    id: &str,
     spacesd: Option<String>,
     auth: Option<String>,
     token: Option<String>,
@@ -801,15 +807,15 @@ pub async fn give_identity(
     let script = "h=$(cat /etc/hostname 2>/dev/null) && [ -n \"$h\" ] && hostname \"$h\" 2>/dev/null; \
                   for f in /etc/machine-id /var/lib/dbus/machine-id; do \
                   [ -f \"$f\" ] && [ ! -L \"$f\" ] && printf '%s\\n' \"$1\" > \"$f\"; done; true";
-    let id = random_hex(16);
+    let machine_id = host::random_hex(16)?;
     let exec = super::DockerExec {
         docker: docker.clone(),
-        container: container.to_string(),
+        container: id.to_string(),
     };
     let _ = crate::exec::GuestExec::exec(
         &exec,
         crate::exec::ExecRequest {
-            script: format!("set -- {id}; {script}"),
+            script: format!("set -- {machine_id}; {script}"),
             user: Some("0".into()),
             timeout: Some(Duration::from_secs(10)),
             ..Default::default()
@@ -830,8 +836,8 @@ pub async fn give_identity(
             nanos: now.subsec_nanos() as i32,
         }),
         new_machine: true,
-        entropy: random_bytes(32),
-        labels: [("sandbox".to_string(), container.to_string())].into(),
+        entropy: host::random_bytes(32)?,
+        labels: [("sandbox".to_string(), name.to_string())].into(),
         ..Default::default()
     };
     // The restored spacesd is serving already; a few tries cover the moment
@@ -986,7 +992,7 @@ impl super::ContainerRuntime {
                 ..crate::exec::ExecRequest::sh("cat /etc/cua/env-token")
                     .timeout(std::time::Duration::from_secs(20))
             };
-            let held = match crate::exec::GuestExec::exec(&self.exec_handle(name), req).await {
+            let held = match crate::exec::GuestExec::exec(&self.exec_handle(&id), req).await {
                 Ok(out) if out.exit_code == 0 => {
                     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
                 }
@@ -1025,6 +1031,7 @@ impl super::ContainerRuntime {
         name: &str,
         rec: &SnapRecord,
         labels: std::collections::HashMap<String, String>,
+        kept: Option<super::egress::Kept>,
     ) -> Result<()> {
         let mut spec = rec.start_spec(name);
         spec.container_runtime = Some("runsc".into());
@@ -1036,7 +1043,7 @@ impl super::ContainerRuntime {
                 labels,
                 None,
                 Some(&rec.dir),
-                super::CreateEgress::Existing { resolv_key: None },
+                super::CreateEgress::Planned(kept),
             )
             .await?;
         Ok(())
@@ -1177,22 +1184,12 @@ struct GoldenJob {
 impl GoldenJob {
     async fn run(self) -> Result<()> {
         let name = format!("cua-golden-{}", self.plan.key);
-        let rm = || async {
-            let _ = self
-                .docker
-                .remove_container(
-                    &name,
-                    Some(bollard::query_parameters::RemoveContainerOptions {
-                        force: true,
-                        v: true,
-                        ..Default::default()
-                    }),
-                )
-                .await;
-        };
-        rm().await;
-        let r = self.record(&name).await;
-        rm().await;
+        self.remove_stale(&name).await?;
+        let id = self.create(&name).await?;
+        let r = self.record(&id).await;
+        if let Err(e) = self.remove(&id).await {
+            tracing::warn!(container = name, error = %e, "could not remove a golden container");
+        }
         let rec = r?;
         write_record("golden", &rec)?;
         // Keep the newest few of this home's golden checkpoints.
@@ -1209,10 +1206,40 @@ impl GoldenJob {
         Ok(())
     }
 
-    async fn record(&self, name: &str) -> Result<SnapRecord> {
+    /// Removes container `id` and its anonymous volumes; one that is gone is fine.
+    async fn remove(&self, id: &str) -> Result<()> {
+        let opts = bollard::query_parameters::RemoveContainerOptions {
+            force: true,
+            v: true,
+            ..Default::default()
+        };
+        match self.docker.remove_container(id, Some(opts)).await {
+            Ok(()) => Ok(()),
+            Err(e) if is_not_found(&e) => Ok(()),
+            Err(e) => Err(engine_err(e)),
+        }
+    }
+
+    /// Removes the golden container `name` an interrupted recording of this
+    /// cua home left. Any other container of that name is left alone (another
+    /// home may be recording the same configuration right now).
+    async fn remove_stale(&self, name: &str) -> Result<()> {
+        let i = match self.docker.inspect_container(name, None).await {
+            Ok(i) => i,
+            Err(e) if is_not_found(&e) => return Ok(()),
+            Err(e) => return Err(engine_err(e)),
+        };
+        match owned_golden_id(name, &super::home_tag(), &i) {
+            Some(id) => self.remove(id).await,
+            None => Err(VmmError::AlreadyExists(name.to_string())),
+        }
+    }
+
+    /// Creates the golden container `name` and returns its id.
+    async fn create(&self, name: &str) -> Result<String> {
         // The golden container's token: random, used by nothing but the
         // restore that rotates it away at once.
-        let secret = random_hex(24);
+        let secret = host::random_hex(24)?;
         let mut spec = self.spec.clone();
         spec.name = name.to_string();
         spec.ports.clear();
@@ -1221,26 +1248,27 @@ impl GoldenJob {
                 *v = secret.clone();
             }
         }
-        let mut labels = std::collections::HashMap::new();
-        labels.insert(LABEL_KIND.to_string(), "golden".to_string());
         let mut body = super::create_body(
             name,
             &self.reference,
             &spec,
-            labels,
+            Default::default(),
             WRAPPER_RUNTIME.to_string(),
         );
-        // Not a sandbox: `list` and the disk view skip it.
+        // Not a sandbox: `list` and the disk view skip it. Set on the body,
+        // which labels everything it makes a sandbox.
         if let Some(l) = body.labels.as_mut() {
             l.remove(super::LABEL_BACKEND);
-            l.remove(super::LABEL_SANDBOX);
+            l.remove(LABEL_SANDBOX);
+            l.insert(LABEL_KIND.to_string(), "golden".to_string());
         }
         if let Some(hc) = body.host_config.as_mut() {
             hc.nano_cpus = hc
                 .nano_cpus
                 .map(|n| super::cap_nano_cpus(n, self.engine_cpus));
         }
-        self.docker
+        let made = self
+            .docker
             .create_container(
                 Some(CreateContainerOptions {
                     name: Some(name.to_string()),
@@ -1250,8 +1278,13 @@ impl GoldenJob {
             )
             .await
             .map_err(engine_err)?;
+        super::created_id(name, made)
+    }
+
+    /// Boots golden container `id` to readiness and checkpoints it.
+    async fn record(&self, id: &str) -> Result<SnapRecord> {
         self.docker
-            .start_container(name, None)
+            .start_container(id, None)
             .await
             .map_err(engine_err)?;
         // Ready: the port listens inside the container.
@@ -1259,7 +1292,7 @@ impl GoldenJob {
             tokio::time::Instant::now() + self.spec.ready_timeout.min(Duration::from_secs(180));
         let exec = super::DockerExec {
             docker: self.docker.clone(),
-            container: name.to_string(),
+            container: id.to_string(),
         };
         loop {
             let out = crate::exec::GuestExec::exec(
@@ -1308,12 +1341,11 @@ impl GoldenJob {
         tokio::time::sleep(GOLDEN_SETTLE).await;
         let i = self
             .docker
-            .inspect_container(name, None)
+            .inspect_container(id, None)
             .await
             .map_err(engine_err)?;
-        let id = i.id.clone().unwrap_or_default();
         Helper::new(self.docker.clone())
-            .checkpoint(&id, &self.dir)
+            .checkpoint(id, &self.dir)
             .await?;
         let mounts = mounts_of_binds(
             i.host_config
@@ -1345,6 +1377,27 @@ impl GoldenJob {
 mod tests {
     use super::*;
 
+    #[test]
+    fn records_written_at_once_do_not_break_each_other() {
+        host::temp_home();
+        let rec: SnapRecord = serde_json::from_value(serde_json::json!({
+            "name": "written-at-once", "dir": "/d", "engine": "e", "image_id": "i",
+            "env": ["TOKEN=t"], "cpus": 1, "memory_mb": 512, "created": 1,
+        }))
+        .unwrap();
+        let kind = "written-at-once";
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..100 {
+                        write_record(kind, &rec).unwrap();
+                        assert_eq!(read_record(kind, &rec.name).as_ref(), Some(&rec));
+                    }
+                });
+            }
+        });
+    }
+
     /// gVisor refuses to restore into a container whose mounts differ from the
     /// checkpoint's, so a fork must be created with the source's (the repo
     /// cache every Space gets, a Space's own mounts), and never the Space's
@@ -1352,7 +1405,7 @@ mod tests {
     #[test]
     fn a_checkpoint_remembers_the_sources_mounts_and_a_fork_gets_them() {
         let binds = vec![
-            "/home/u/.cua/job-cache/repos:/cua/repo-cache:ro".to_string(),
+            "/home/u/.cua/repo-cache:/cua/repo-cache:ro".to_string(),
             "/var/lib/cua/resolv/src.conf:/etc/resolv.conf".to_string(),
             "/data/in:/mnt/in".to_string(),
             "/data/out:/mnt/out:rw".to_string(),
@@ -1363,7 +1416,7 @@ mod tests {
             mounts,
             vec![
                 crate::Mount {
-                    host: "/home/u/.cua/job-cache/repos".into(),
+                    host: "/home/u/.cua/repo-cache".into(),
                     guest: "/cua/repo-cache".into(),
                     read_only: true
                 },
@@ -2352,6 +2405,125 @@ mod tests {
         })
         .await;
         Helper::new(docker).ensure().await.unwrap();
+    }
+
+    /// A container of the helper's name that is not Cua's, or that has no id,
+    /// is refused: nothing is removed, started or created.
+    #[tokio::test]
+    async fn helper_ensure_leaves_a_foreign_container_alone() {
+        let foreign = || {
+            let mut v = legacy_helper_inspect_json("theirs", true);
+            v["Config"]["Image"] = "nginx:1".into();
+            v["Config"]["Labels"] = serde_json::json!({ LABEL_MANAGED: "true" });
+            v
+        };
+        assert!(!is_cua_helper(&inspect_from(foreign())));
+        for image in ["cua-vmm/helper:1", "localhost/cua-vmm/helper:2"] {
+            let mut v = foreign();
+            v["Config"]["Image"] = image.into();
+            assert!(is_cua_helper(&inspect_from(v)), "{image}");
+        }
+        for v in [foreign(), legacy_helper_inspect_json("", true)] {
+            let (docker, log) = spawn_fake_docker(move |_| json_resp(200, v.clone())).await;
+            let r = Helper::new(docker).ensure().await;
+            assert!(matches!(r, Err(VmmError::Refused(_))), "{r:?}");
+            assert!(log.lock().unwrap().iter().all(|r| r.method == "GET"));
+        }
+    }
+
+    fn golden_job(docker: Docker) -> GoldenJob {
+        GoldenJob {
+            docker,
+            engine: "test".into(),
+            dir: "/nowhere".into(),
+            reference: "img:1".into(),
+            // A caller's kind label does not make it a sandbox or a build.
+            spec: StartSpec::new("box", crate::ImageSource::Existing).label(LABEL_KIND, "build"),
+            plan: GoldenPlan {
+                key: "k1".into(),
+                image_id: "sha256:img".into(),
+                ready_port: 1,
+                record: None,
+            },
+            engine_cpus: 1,
+        }
+    }
+
+    /// Only a golden container this home left behind is removed, by its id;
+    /// any other of that name stops the recording before it changes anything.
+    #[tokio::test]
+    async fn a_golden_recording_removes_only_its_own_container() {
+        crate::host::temp_home();
+        let name = "cua-golden-k1";
+        let home = super::super::home_tag();
+        let inspect = |name: &str, labels: serde_json::Value| {
+            serde_json::json!({
+                "Id": "gold-id", "Name": format!("/{name}"),
+                "Config": { "Labels": labels },
+            })
+        };
+        let labels = |kind: &str, home: &str| {
+            serde_json::json!({
+                LABEL_MANAGED: "true", LABEL_KIND: kind, LABEL_NAME: name, LABEL_HOME: home,
+            })
+        };
+        let mut sandbox = labels("sandbox", &home);
+        sandbox[LABEL_SANDBOX] = "true".into();
+        for v in [
+            inspect(name, serde_json::json!({})),
+            inspect(name, labels("golden", "0123456789ab")),
+            inspect(name, labels("checkpoint", &home)),
+            inspect(name, sandbox),
+            inspect("other", labels("golden", &home)),
+        ] {
+            let (docker, log) = spawn_fake_docker(move |_| json_resp(200, v.clone())).await;
+            let r = golden_job(docker).run().await;
+            assert!(matches!(r, Err(VmmError::AlreadyExists(_))), "{r:?}");
+            let log = log.lock().unwrap();
+            assert!(log.iter().all(|r| r.method == "GET"), "{log:?}");
+        }
+
+        // `sandbox` without the sandbox label is what earlier versions wrote.
+        for kind in ["golden", "sandbox"] {
+            let v = inspect(name, labels(kind, &home));
+            let (docker, log) = spawn_fake_docker(move |req| match req.method.as_str() {
+                "GET" => json_resp(200, v.clone()),
+                "DELETE" => (204, "application/json".into(), vec![]),
+                _ if req.target.contains("/containers/create") => {
+                    json_resp(201, serde_json::json!({ "Id": "new-id", "Warnings": [] }))
+                }
+                // The boot fails: what was created goes again.
+                _ => json_resp(500, serde_json::json!({ "message": "no" })),
+            })
+            .await;
+            assert!(golden_job(docker).run().await.is_err());
+            let log = log.lock().unwrap();
+            let changes: Vec<String> = log
+                .iter()
+                .filter(|r| r.method != "GET")
+                .map(|r| {
+                    let path = strip_api_version(&r.target).split('?').next().unwrap();
+                    format!("{} {path}", r.method)
+                })
+                .collect();
+            assert_eq!(
+                changes,
+                [
+                    "DELETE /containers/gold-id",
+                    "POST /containers/create",
+                    "POST /containers/new-id/start",
+                    "DELETE /containers/new-id",
+                ]
+            );
+            let made = log.iter().find(|r| r.target.contains("/create")).unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&made.body).unwrap();
+            let v = inspect(name, body["Labels"].clone());
+            assert_eq!(body["Labels"][LABEL_KIND], "golden");
+            assert_eq!(
+                owned_golden_id(name, &home, &inspect_from(v)),
+                Some("gold-id")
+            );
+        }
     }
 
     /// The wrapper, run against a fake runsc that records its argv.

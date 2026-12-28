@@ -378,32 +378,9 @@ fn site_of_item(i: &KvItem) -> String {
         .unwrap_or_default()
 }
 
-/// A conservative registrable domain for a cookie host, an origin or a host
-/// (the broker's grouping; see `cua_keyvault::record::site_of`).
-pub fn site_of(domain: &str) -> String {
-    const MULTI: [&str; 10] = [
-        "co.uk", "org.uk", "gov.uk", "ac.uk", "co.jp", "com.au", "com.br", "co.nz", "co.in",
-        "com.cn",
-    ];
-    let d = domain.trim();
-    let d = d.split_once("://").map_or(d, |(_, r)| r);
-    let d = d.split(['/', '?', '#']).next().unwrap_or(d);
-    let d = d.rsplit_once('@').map_or(d, |(_, r)| r);
-    let d = match d.rsplit_once(':') {
-        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) && !h.contains(':') => h,
-        _ => d,
-    };
-    let host = d.trim_start_matches('.').to_ascii_lowercase();
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() <= 2 || host.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return host;
-    }
-    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
-    if MULTI.contains(&last_two.as_str()) {
-        return format!("{}.{last_two}", labels[labels.len() - 3]);
-    }
-    last_two
-}
+/// The site a cookie host, an origin or a host groups under, exactly as the
+/// broker groups it.
+pub use cua_home::site::site_of;
 
 /// The folder part of a file path ("Default" for `Default/Bookmarks`).
 fn folder_of(path: &str) -> String {
@@ -1493,6 +1470,7 @@ mod tests {
         assert_eq!(site_of(".github.com"), "github.com");
         assert_eq!(site_of("https://gist.github.com:8443/x"), "github.com");
         assert_eq!(site_of("www.bbc.co.uk"), "bbc.co.uk");
+        assert_eq!(site_of("www.bank.com.mx"), "bank.com.mx");
         assert_eq!(site_of("localhost"), "localhost");
         assert_eq!(site_of("http://127.0.0.1:8000"), "127.0.0.1");
     }

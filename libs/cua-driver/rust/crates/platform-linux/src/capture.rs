@@ -1028,16 +1028,6 @@ pub enum DisplayCoverage {
     X11WindowsOnly,
 }
 
-impl DisplayCoverage {
-    /// The `capture_coverage` value a tool reports for a partial capture.
-    pub fn wire_name(self) -> &'static str {
-        match self {
-            Self::Screen | Self::ScreenWithoutOwnWindows => "screen",
-            Self::X11WindowsOnly => "x11_windows_only",
-        }
-    }
-}
-
 pub(crate) fn pixels(image: CapturedImage) -> Result<image::RgbaImage> {
     let frame = image.into_rgba()?;
     image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)

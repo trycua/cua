@@ -70,4 +70,4 @@ windows-sys = { version = "0.61", features = [
 [dev-dependencies]
 tempfile.workspace = true
 proptest = "1"
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["full", "test-util"] }

@@ -38,6 +38,9 @@ pub const AUTO_BUDGET_PERCENT: u64 = 10;
 /// Default age after which an ephemeral sandbox whose process is gone is
 /// reaped.
 pub const DEFAULT_ORPHAN_REAP_MINUTES: u64 = 10;
+/// The longest wait before one: a century, which is never, and which added to
+/// today is still a date.
+const MAX_ORPHAN_REAP_MINUTES: u64 = 100 * 366 * 24 * 60;
 
 /// What a container image pull is assumed to write when its size is not
 /// known up front (the engine reports it only after the pull).
@@ -429,7 +432,7 @@ impl CacheConfig {
             orphan_reap_after: env(ENV_ORPHAN_REAP_MINUTES)
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 .or(f.orphan_reap_minutes)
-                .map(|m| Duration::from_secs(m * 60))
+                .map(|m| Duration::from_secs(m.min(MAX_ORPHAN_REAP_MINUTES) * 60))
                 .unwrap_or(d.orphan_reap_after),
             auto_gc: env(ENV_AUTO_GC)
                 .map(|v| !matches!(v.trim(), "0" | "false" | "off" | "no"))
@@ -837,6 +840,13 @@ mod tests {
         assert_eq!(c.min_free, GIB);
         assert_eq!(c.warn_free, DEFAULT_WARN_FREE);
         assert_eq!(c.orphan_reap_after, Duration::from_secs(180));
+        // "Never", as large as it is written, is not a few minutes.
+        for never in [u64::MAX, u64::MAX / 60 + 2] {
+            let c = CacheConfig::load_from(&f, |k| {
+                (k == ENV_ORPHAN_REAP_MINUTES).then(|| never.to_string())
+            });
+            assert!(c.orphan_reap_after > Duration::from_secs(50 * 365 * 24 * 3600));
+        }
         let c = CacheConfig::load_from(&f, |k| match k {
             ENV_BUDGET => Some("off".into()),
             ENV_AUTO_GC => Some("0".into()),

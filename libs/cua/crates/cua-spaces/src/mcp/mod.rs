@@ -164,12 +164,17 @@ enum Backend {
 /// --permissions`). Returns true to expose.
 pub type ToolFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Decides one `tools/call` by its arguments, after [`ToolFilter`] exposed the
+/// tool: the refusal to answer with, or `None` to run it.
+pub type CallFilter = Arc<dyn Fn(&str, &Value) -> Option<ToolOutcome> + Send + Sync>;
+
 /// The server. Cheap to clone.
 #[derive(Clone)]
 pub struct McpServer {
     backend: Backend,
     extensions: Vec<Arc<dyn ToolExtension>>,
     filter: Option<ToolFilter>,
+    call_filter: Option<CallFilter>,
     name: &'static str,
     /// `instructions` in `initialize` (default [`INSTRUCTIONS`]).
     instructions: &'static str,
@@ -201,6 +206,7 @@ impl McpServer {
             backend: Backend::Local(spaces),
             extensions: vec![],
             filter: None,
+            call_filter: None,
             name: SERVER_NAME,
             instructions: INSTRUCTIONS,
             broker: None,
@@ -214,6 +220,7 @@ impl McpServer {
             backend: Backend::Remote(backend),
             extensions: vec![],
             filter: None,
+            call_filter: None,
             name: SERVER_NAME,
             instructions: INSTRUCTIONS,
             broker: None,
@@ -250,6 +257,13 @@ impl McpServer {
     /// Exposes only the contract tools `filter` accepts.
     pub fn with_filter(mut self, filter: ToolFilter) -> Self {
         self.filter = Some(filter);
+        self
+    }
+
+    /// Refuses the calls `filter` answers, contract tools and extensions
+    /// alike, before anything runs.
+    pub fn with_call_filter(mut self, filter: CallFilter) -> Self {
+        self.call_filter = Some(filter);
         self
     }
 
@@ -376,6 +390,14 @@ impl McpServer {
         if let Some(refused) = member_refusal(name) {
             return refused;
         }
+        let canonical = cua_spaces_contract::canonical(name);
+        if let Some(refused) = self
+            .call_filter
+            .as_ref()
+            .and_then(|f| f(canonical, &arguments))
+        {
+            return refused;
+        }
         if self.exposes(name) {
             return self.call(name, arguments).await;
         }
@@ -452,7 +474,19 @@ impl McpServer {
                         &format!("unknown tool {name}"),
                     ));
                 }
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                let args = match params.get("arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(args @ Value::Object(_)) => args.clone(),
+                    // A list would fill a tool's arguments by position, past
+                    // every check that reads them by name.
+                    Some(_) => {
+                        return Some(error(
+                            id,
+                            codes::INVALID_PARAMS,
+                            "tools/call arguments must be an object",
+                        ));
+                    }
+                };
                 let out = self.call_any(name, args).await;
                 // Only an MCP client (an AI agent) gets here; the app calls
                 // tools through `call`. Anonymous: the tool's kind, once per
@@ -580,5 +614,22 @@ mod person_only_tests {
             backend.0.lock().unwrap().is_empty(),
             "it reached the daemon"
         );
+    }
+
+    #[tokio::test]
+    async fn arguments_by_position_never_reach_a_tool() {
+        let backend = Arc::new(Recorder(Default::default()));
+        let server = McpServer::remote(backend.clone());
+        for arguments in [json!(["dev", null, null, null, true]), json!("dev")] {
+            let r = server
+                .handle(json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "thread_read", "arguments": arguments}
+                }))
+                .await
+                .unwrap();
+            assert_eq!(r["error"]["code"], codes::INVALID_PARAMS, "{r}");
+        }
+        assert!(backend.0.lock().unwrap().is_empty());
     }
 }

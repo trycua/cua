@@ -29,7 +29,7 @@ pub(crate) enum AxSignal {
     /// The app's focused or main window changed.
     KeyWindow,
     FocusedElement,
-    Value,
+    ValueChanged,
     Selection,
     /// A window or another element got a new title.
     Title,
@@ -45,7 +45,7 @@ impl AxSignal {
             "AXApplicationDeactivated" => Self::Deactivated,
             "AXFocusedWindowChanged" | "AXMainWindowChanged" => Self::KeyWindow,
             "AXFocusedUIElementChanged" => Self::FocusedElement,
-            "AXValueChanged" => Self::Value,
+            "AXValueChanged" => Self::ValueChanged,
             "AXSelectedChildrenChanged" | "AXSelectedRowsChanged" => Self::Selection,
             "AXTitleChanged" => Self::Title,
             _ => return None,
@@ -147,7 +147,7 @@ impl AxWait<'static> {
     /// Arm before a display is asked to change. The driver's own pid stands in
     /// for macOS: the driver never counts accessibility notices of its own.
     pub(crate) fn for_displays() -> Self {
-        crate::capture::ensure_display_reconfiguration_callback();
+        crate::os::screen::watch_displays();
         SIGNALS.arm(std::process::id() as i32, &[AxSignal::Displays])
     }
 }
@@ -173,6 +173,26 @@ impl AxWait<'_> {
         self.noticed_in(&slots) != 0
     }
 
+    /// Park until a notice beyond `noticed`, or for `left`.
+    fn park(&self, noticed: u64, left: Duration) {
+        // The first notice wakes at once. Later ones share a read.
+        let earliest = Instant::now()
+            + if noticed == 0 {
+                Duration::ZERO
+            } else {
+                left.min(NOTICE_GAP)
+            };
+        let slots = self
+            .hub
+            .changed
+            .wait_timeout_while(self.hub.lock(), left, |slots| {
+                self.noticed_in(slots) == noticed
+            })
+            .unwrap_or_else(|e| e.into_inner());
+        drop(slots);
+        std::thread::sleep(earliest.saturating_duration_since(Instant::now()));
+    }
+
     /// Ask `read`, with the number of notices since arming, now, on every
     /// further notice and a last time at `cap`, until it answers. `Again` may
     /// name the longest time until the next read.
@@ -190,28 +210,12 @@ impl AxWait<'_> {
             if expired {
                 return None;
             }
-            let now = Instant::now();
             let left = deadline
-                .saturating_duration_since(now)
+                .saturating_duration_since(Instant::now())
                 .min(reread)
                 .min(within);
             reread = (reread * 2).min(LAST_REREAD);
-            // The first notice wakes at once. Later ones share a read.
-            let earliest = now
-                + if noticed == 0 {
-                    Duration::ZERO
-                } else {
-                    left.min(NOTICE_GAP)
-                };
-            let slots = self
-                .hub
-                .changed
-                .wait_timeout_while(self.hub.lock(), left, |slots| {
-                    self.noticed_in(slots) == noticed
-                })
-                .unwrap_or_else(|e| e.into_inner());
-            drop(slots);
-            std::thread::sleep(earliest.saturating_duration_since(Instant::now()));
+            self.park(noticed, left);
         }
     }
 
@@ -292,6 +296,32 @@ impl AxWait<'_> {
     }
 }
 
+/// An [`AxWait`] as core waits on one: each further notice ends a wait, and so
+/// does the time after which an app that sends none is read again.
+pub(crate) struct AxNotices {
+    wait: AxWait<'static>,
+    seen: u64,
+    reread: Duration,
+}
+
+impl AxNotices {
+    pub(crate) fn arm(pid: i32, signals: &'static [AxSignal]) -> Self {
+        Self {
+            wait: AxWait::arm(pid, signals),
+            seen: 0,
+            reread: FIRST_REREAD,
+        }
+    }
+}
+
+impl AxNotices {
+    pub(crate) fn wait(&mut self, limit: Duration) {
+        self.wait.park(self.seen, limit.min(self.reread));
+        self.reread = (self.reread * 2).min(LAST_REREAD);
+        self.seen = self.wait.noticed_in(&self.wait.hub.lock());
+    }
+}
+
 /// What one read said.
 enum Look<T> {
     Done(T),
@@ -333,7 +363,7 @@ mod tests {
             ("AXFocusedWindowChanged", AxSignal::KeyWindow),
             ("AXMainWindowChanged", AxSignal::KeyWindow),
             ("AXFocusedUIElementChanged", AxSignal::FocusedElement),
-            ("AXValueChanged", AxSignal::Value),
+            ("AXValueChanged", AxSignal::ValueChanged),
             ("AXSelectedChildrenChanged", AxSignal::Selection),
             ("AXSelectedRowsChanged", AxSignal::Selection),
             ("AXTitleChanged", AxSignal::Title),
@@ -365,15 +395,15 @@ mod tests {
     #[test]
     fn a_notice_from_before_arming_is_not_an_answer() {
         let hub = AxSignals::new();
-        hub.notify(PID, AxSignal::Value);
-        hub.notify(PID, AxSignal::Value);
-        let wait = hub.arm(PID as i32, &[AxSignal::Value]);
+        hub.notify(PID, AxSignal::ValueChanged);
+        hub.notify(PID, AxSignal::ValueChanged);
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
         let cap = Duration::from_millis(30);
         let start = Instant::now();
         assert!(!wait.arrived(cap));
         assert!(start.elapsed() >= cap);
         assert_eq!(wait.until(Duration::ZERO, Some), Some(0));
-        hub.notify(PID, AxSignal::Value);
+        hub.notify(PID, AxSignal::ValueChanged);
         assert!(wait.arrived(Duration::ZERO), "sent between arm and wait");
         assert_eq!(wait.until(Duration::ZERO, Some), Some(1));
     }
@@ -408,14 +438,14 @@ mod tests {
     #[test]
     fn a_stream_of_notices_does_not_turn_the_wait_into_a_busy_loop() {
         let hub = AxSignals::new();
-        let wait = hub.arm(PID as i32, &[AxSignal::Value]);
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
         let cap = Duration::from_millis(60);
         let done = std::sync::atomic::AtomicBool::new(false);
         let mut reads = 0u128;
         thread::scope(|scope| {
             scope.spawn(|| {
                 while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                    hub.notify(PID, AxSignal::Value);
+                    hub.notify(PID, AxSignal::ValueChanged);
                     thread::sleep(Duration::from_micros(200));
                 }
             });
@@ -431,12 +461,11 @@ mod tests {
 
     #[test]
     fn a_display_change_wakes_a_display_wait() {
-        // The callback also empties caches that other tests fill.
         let _serial = crate::windows::WINDOW_CACHE_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let wait = SIGNALS.arm(std::process::id() as i32, &[AxSignal::Displays]);
-        crate::capture::trigger_display_reconfiguration_for_test();
+        crate::os::screen::report_display_change_for_test();
         assert!(wait.arrived(Duration::ZERO));
     }
 
@@ -445,7 +474,7 @@ mod tests {
         let hub = AxSignals::new();
         hub.notify(PID, AxSignal::Activated);
         let wait = hub.arm(PID as i32, &[AxSignal::Activated]);
-        hub.notify(PID, AxSignal::Value);
+        hub.notify(PID, AxSignal::ValueChanged);
         hub.notify(PID + 1, AxSignal::Activated);
         assert!(!wait.arrived(Duration::from_millis(20)));
         // The first app is watched again; the other app's notice stays its own.
@@ -462,7 +491,7 @@ mod tests {
     #[test]
     fn a_silent_app_costs_the_cap_and_is_read_at_growing_gaps() {
         let hub = AxSignals::new();
-        let wait = hub.arm(PID as i32, &[AxSignal::Value]);
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
         let cap = Duration::from_millis(200);
         let start = Instant::now();
         let mut reads = 0;
@@ -481,7 +510,7 @@ mod tests {
     #[test]
     fn a_fact_that_already_holds_returns_without_waiting() {
         let hub = AxSignals::new();
-        let wait = hub.arm(PID as i32, &[AxSignal::Value]);
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
         let start = Instant::now();
         assert_eq!(wait.until(CAP, |_| Some("now")), Some("now"));
         assert!(wait.until_held(CAP, Duration::ZERO, || true));
@@ -491,7 +520,7 @@ mod tests {
     #[test]
     fn an_unnoticed_change_is_still_read_before_the_cap() {
         let hub = AxSignals::new();
-        let wait = hub.arm(PID as i32, &[AxSignal::Value]);
+        let wait = hub.arm(PID as i32, &[AxSignal::ValueChanged]);
         let start = Instant::now();
         let landed = Duration::from_millis(25);
         assert!(wait

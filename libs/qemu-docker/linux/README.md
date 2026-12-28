@@ -12,3 +12,7 @@ The VM runs `cua-spacesd` (gRPC + gRPC-Web on port 3211) as the
 `cua-spacesd` systemd service. Its token lives in `/etc/cua/env-token` inside
 the VM; put a file named `env-token` next to the setup scripts (`/oem`) at
 image-build time to choose it.
+
+QEMU's control socket (QMP) is `/run/cua-qmp/qmp.sock` inside the container, in a
+directory only root can open. It is not on the network; use `docker exec` to
+reach it.

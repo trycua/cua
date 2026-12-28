@@ -8,6 +8,7 @@
 // the same method (`JoinWithCode.swift`).
 import { spawn } from "node:child_process";
 
+import { onFinished } from "../model/child-output";
 import { string } from "./args";
 import type { BridgeContext } from "./context";
 import { Failure, type Handlers } from "./host";
@@ -89,11 +90,11 @@ export function runCua(cua: string, args: string[], env: NodeJS.ProcessEnv, time
       child.kill("SIGKILL");
       done({ ok: false, stderr, status: "timed out" });
     }, timeoutMs);
-    child.stderr?.on("data", (d: Buffer) => {
-      stderr = (stderr + d.toString()).slice(-4000);
+    child.stderr?.setEncoding("utf8").on("data", (d: string) => {
+      stderr = (stderr + d).slice(-4000);
     });
     child.on("error", (e) => done({ ok: false, stderr: "", status: `could not start: ${e.message}` }));
-    child.on("exit", (code, signal) => done({ ok: code === 0, stderr, status: signal ? `stopped by ${signal}` : `exited with ${code}` }));
+    onFinished(child, (code, signal) => done({ ok: code === 0, stderr, status: signal ? `stopped by ${signal}` : `exited with ${code}` }));
   });
 }
 

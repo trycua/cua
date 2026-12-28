@@ -93,7 +93,7 @@ impl EgressPolicy {
                 .map(|d| d.trim_start_matches("*.").to_string())
                 .collect();
             s.push_str(&format!(
-                "cat >/run/cua-egress-refresh.sh <<'REF'\n{REFRESH}\nREF\nchmod 700 /run/cua-egress-refresh.sh\nsh /run/cua-egress-refresh.sh once '{}'\n(setsid sh /run/cua-egress-refresh.sh loop '{}' >/dev/null 2>&1 </dev/null & echo $! >/run/cua-egress.pid)\n",
+                "cat >/run/cua-egress-refresh.sh <<'REF'\n{REFRESH}\nREF\nchmod 700 /run/cua-egress-refresh.sh\nsh /run/cua-egress-refresh.sh once '{}'\n(setsid sh /run/cua-egress-refresh.sh loop '{}' >/dev/null 2>&1 </dev/null &)\n",
                 domains.join(" "),
                 domains.join(" ")
             ));
@@ -112,9 +112,17 @@ ensure_nft() {
   elif command -v dnf >/dev/null 2>&1; then dnf install -y nftables >/dev/null 2>&1 || true; fi
   command -v nft >/dev/null 2>&1 || { echo "nftables is not available in this guest" >&2; exit 5; }
 }
+stop_refresh() {
+  for dir in /proc/[0-9]*; do
+    # Only `sh /run/cua-egress-refresh.sh loop ...` itself: this script's own
+    # command line names the file too, and a stored pid may be another's.
+    case "$(tr '\000' ' ' 2>/dev/null <"$dir/cmdline" || true)" in
+      "sh /run/cua-egress-refresh.sh loop "*) kill "${dir##*/}" 2>/dev/null || true ;;
+    esac
+  done
+}
 remove_policy() {
-  if [ -f /run/cua-egress.pid ]; then kill "$(cat /run/cua-egress.pid)" 2>/dev/null || true; rm -f /run/cua-egress.pid; fi
-  pkill -f 'cua-egress-refresh.sh' 2>/dev/null || true
+  stop_refresh
   command -v nft >/dev/null 2>&1 && nft delete table inet cua_egress 2>/dev/null || true
 }
 "#;
@@ -249,6 +257,50 @@ mod tests {
         for bad in ["a b", "x;rm", "-a.com", "a..com", "a.com/x", ""] {
             assert!(!valid_domain(bad), "{bad}");
         }
+    }
+
+    /// The old loop is stopped, and only it: not the shell running this very
+    /// script, whose command line contains the script's whole text.
+    #[cfg(unix)]
+    #[test]
+    fn applying_a_policy_stops_the_old_loop_and_nothing_else() {
+        let script = EgressPolicy {
+            allow_domains: vec!["example.com".into()],
+            ..Default::default()
+        }
+        .script()
+        .unwrap();
+        assert!(!script.contains("pkill"), "matches the script's own shell");
+        let proc = tempfile::tempdir().unwrap();
+        let own = format!("/bin/sh\0-c\0{script}\0");
+        let sudo = format!("sudo\0-n\0/bin/sh\0-c\0{script}\0");
+        for (pid, cmdline) in [
+            (101, own.as_str()),
+            (102, sudo.as_str()),
+            (103, "sh\0/run/cua-egress-refresh.sh\0loop\0example.com\0"),
+            (104, "sshd\0"),
+            (105, ""),
+        ] {
+            let dir = proc.path().join(pid.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+        }
+        // A process that ended meanwhile.
+        std::fs::create_dir(proc.path().join("106")).unwrap();
+        // The script's own functions, with `kill` replaced by one that only
+        // says what it would stop, against the fake process table.
+        let start = script.find("stop_refresh() {").unwrap();
+        let end = start + script[start..].find("remove_policy() {").unwrap();
+        let functions =
+            script[start..end].replace("/proc/", &format!("{}/", proc.path().display()));
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "set -e\nkill() {{ echo \"kill $*\"; }}\n{functions}\nstop_refresh\necho done"
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "kill 103\ndone\n");
     }
 
     proptest! {

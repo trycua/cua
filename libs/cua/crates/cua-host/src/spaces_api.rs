@@ -326,7 +326,7 @@ pub struct ApiInvite {
 }
 
 /// A one-time pairing code (`POST /v1/pairing-codes`).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ApiPairing {
     #[serde(default)]
     pub id: String,
@@ -334,6 +334,16 @@ pub struct ApiPairing {
     pub code: String,
     #[serde(default)]
     pub expires_at: String,
+}
+
+impl std::fmt::Debug for ApiPairing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiPairing")
+            .field("id", &self.id)
+            .field("code", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// One org with its people.
@@ -376,6 +386,9 @@ pub fn is_org_ref(id: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
+
+/// How long one call may take.
+const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A Spaces API client.
 #[derive(Clone)]
@@ -450,13 +463,7 @@ impl SpacesApiClient {
                 "Spaces API URL {base:?}: use https"
             )));
         }
-        // Shared (cua_auth::http): one is made per Teams call (F53).
-        let http = cua_auth::http::shared(cua_auth::http::Shape {
-            connect_timeout: Duration::from_secs(15),
-            timeout: Duration::from_secs(15),
-            user_agent: None,
-        })
-        .map_err(|e| Error::Internal(e.to_string()))?;
+        let http = crate::http::client().map_err(|e| Error::Internal(e.to_string()))?;
         Ok(Self {
             base: base.trim().trim_end_matches('/').to_string(),
             http,
@@ -493,7 +500,8 @@ impl SpacesApiClient {
         token: &str,
         org: bool,
     ) -> Result<T> {
-        let resp = req.bearer_auth(token).send().await.map_err(|e| {
+        let req = req.bearer_auth(token).timeout(CALL_TIMEOUT);
+        let resp = req.send().await.map_err(|e| {
             if org {
                 Error::Internal(format!(
                     "{TEAMS_NOT_AVAILABLE} (the Spaces API at {} cannot be reached: {e})",
@@ -504,10 +512,9 @@ impl SpacesApiClient {
             }
         })?;
         let status = resp.status();
-        let body = resp
-            .text()
+        let body = crate::http::read_text(resp, crate::http::MAX_RESPONSE_BYTES)
             .await
-            .map_err(|e| Error::Internal(e.to_string()))?;
+            .map_err(|e| Error::Internal(format!("Spaces API {}: {e}", self.base)))?;
         if !status.is_success() {
             return Err(if org {
                 org_error(status.as_u16(), &body)

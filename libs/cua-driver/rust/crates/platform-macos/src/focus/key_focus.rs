@@ -37,7 +37,6 @@ use super::{focus_state, FocusState};
 use cua_driver_core::desktop_state::{
     desktop, spawn_blocking, DesktopMode, DesktopState, Event, UndoWatch, Undone, Window,
 };
-use std::future::Future;
 use std::time::{Duration, Instant};
 
 /// How long a guarded target's listener hides the driver's own theft after an
@@ -460,21 +459,20 @@ impl KeyFocus {
         (true, None)
     }
 
-    /// The shell reported that `pid` was activated. Runs on the observer's
-    /// thread, so it may block.
-    pub fn activated(self, pid: i32) {
+    pub fn activated(self, pid: i32) -> Option<impl Fn() + Send + Sync + 'static> {
         self.desktop().publish(Event::Focus(Window {
             pid: pid as u32,
             id: 0,
         }));
         self.state().activation_changed(
             pid,
-            || self.native.user_switched(),
-            |prior| {
+            move || self.native.user_switched(),
+            move || self.native.frontmost(),
+            move |prior| {
                 self.with_keys(|keys| keys.undone.activations += 1);
                 self.native.activate(prior, false);
             },
-        );
+        )
     }
 
     /// Undo activations by `target`, or by any app but `prior` and `allowed`,
@@ -507,6 +505,39 @@ impl KeyFocus {
         self.guard_with_front(target, prior, prior.map(Some), origin, stack)
     }
 
+    /// Like [`Self::guard`], evaluating `stack` lazily only when `target` is
+    /// behind a different frontmost app and no active watch already covers it.
+    pub fn guard_lazy(
+        self,
+        target: i32,
+        prior: Option<i32>,
+        origin: &'static str,
+        stack: impl FnOnce() -> WindowStack,
+    ) -> FocusGuard {
+        self.guard_with_front_lazy(target, prior, prior.map(Some), origin, stack)
+    }
+
+    /// Like [`Self::guard_with_front`], obtaining the window stack lazily via
+    /// `stack` only when needed.
+    pub fn guard_with_front_lazy(
+        self,
+        target: i32,
+        restore_to: Option<i32>,
+        known_front: Option<Option<i32>>,
+        origin: &'static str,
+        stack: impl FnOnce() -> WindowStack,
+    ) -> FocusGuard {
+        if DesktopMode::foreground() || restore_to == Some(target) {
+            return FocusGuard::default();
+        }
+        let undo = UndoWatch::arm_on(|| self.desktop());
+        FocusGuard {
+            lease: restore_to
+                .and_then(|prior| self.suppress(Some(target), None, prior, origin, undo)),
+            _key_focus: self.protect_with_front_lazy(target, known_front, stack),
+        }
+    }
+
     /// Like [`Self::guard`], distinguishing the `restore_to` pid passed to
     /// activation suppression from the caller's live `known_front` observation
     /// passed to [`Self::protect_with_front`] (`None` reads live frontmost).
@@ -529,8 +560,27 @@ impl KeyFocus {
         }
     }
 
-    /// Both protections for as long as the asynchronous `action` runs. None
-    /// without a `target`.
+    /// [`Self::guard`] taken off the async runtime. Without a `target` it
+    /// protects nothing.
+    pub async fn hold(
+        self,
+        target: Option<i32>,
+        prior: Option<i32>,
+        origin: &'static str,
+        stack: Option<WindowStack>,
+    ) -> FocusGuard {
+        match target.filter(|_| !DesktopMode::foreground() && prior != target) {
+            Some(target) => {
+                spawn_blocking(move || self.guard(target, prior, origin, stack.as_ref()))
+                    .await
+                    .unwrap_or_default()
+            }
+            None => FocusGuard::default(),
+        }
+    }
+
+    /// [`Self::hold`] for as long as the asynchronous `action` runs, for a
+    /// client outside this crate.
     pub async fn suppressed<F, Fut, R>(
         self,
         target: Option<i32>,
@@ -541,37 +591,11 @@ impl KeyFocus {
     ) -> R
     where
         F: FnOnce() -> Fut,
-        Fut: Future<Output = R>,
+        Fut: std::future::Future<Output = R>,
     {
-        self.suppressed_with_front(target, prior, prior.map(Some), origin, stack, action)
-            .await
-    }
-
-    /// Like [`Self::suppressed`], distinguishing `restore_to` from the caller's
-    /// live `known_front` observation (`None` reads live frontmost).
-    pub async fn suppressed_with_front<F, Fut, R>(
-        self,
-        target: Option<i32>,
-        restore_to: Option<i32>,
-        known_front: Option<Option<i32>>,
-        origin: &'static str,
-        stack: Option<WindowStack>,
-        action: F,
-    ) -> R
-    where
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = R>,
-    {
-        let guard = match target.filter(|_| !DesktopMode::foreground() && restore_to != target) {
-            Some(target) => spawn_blocking(move || {
-                self.guard_with_front(target, restore_to, known_front, origin, stack.as_ref())
-            })
-            .await
-            .unwrap_or_default(),
-            None => FocusGuard::default(),
-        };
+        let held = self.hold(target, prior, origin, stack).await;
         let result = action().await;
-        guard.finish_async().await;
+        held.finish_async().await;
         result
     }
 }
@@ -643,6 +667,13 @@ pub(super) mod tests {
     }
 
     impl Fake {
+        fn activate_app(&self, guard: KeyFocus, pid: i32) {
+            self.desk().front = Some(pid);
+            if let Some(restore) = guard.activated(pid) {
+                restore();
+            }
+        }
+
         pub(in crate::focus) fn desk(&self) -> MutexGuard<'_, Desk> {
             self.desk.lock().unwrap_or_else(PoisonError::into_inner)
         }
@@ -998,7 +1029,7 @@ pub(super) mod tests {
         );
         assert!(lease._key_focus.is_none());
         // Suppression lease still restores USER when TARGET activates.
-        guard.activated(TARGET);
+        fake.activate_app(guard, TARGET);
         assert_eq!(fake.called(&format!("activate {USER} false")), 1);
         drop(lease);
     }
@@ -1056,17 +1087,47 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn activation_restore_waits_for_dispatch_and_rechecks_ownership() {
+        let (fake, guard) = desk();
+        let suppress = || {
+            guard.state().suppress(
+                Some(TARGET),
+                None,
+                USER,
+                UndoWatch::arm_on(|| guard.desktop()),
+            )
+        };
+        let lease = suppress();
+        fake.desk().front = Some(TARGET);
+        let restore = guard.activated(TARGET).unwrap();
+        assert_eq!(fake.desk().frontmost_calls, 0);
+        assert_eq!(guard.undone().activations, 0);
+        drop(lease);
+        let _replacement = suppress();
+        restore();
+        let restore = guard.activated(TARGET).unwrap();
+        fake.desk().front = Some(OTHER);
+        restore();
+        fake.desk().front = Some(TARGET);
+        let restore = guard.activated(TARGET).unwrap();
+        fake.desk().user_switched = true;
+        restore();
+        assert_eq!(fake.called(&format!("activate {USER} false")), 0);
+        assert_eq!(guard.undone().activations, 0);
+    }
+
+    #[test]
     fn an_activation_is_undone_only_for_its_app() {
         let (fake, guard) = desk();
         let lease = guard.guard(TARGET, Some(USER), "test.activated", None);
         let before = guard.undone();
-        guard.activated(TARGET);
+        fake.activate_app(guard, TARGET);
         assert_eq!(fake.called(&format!("activate {USER} false")), 1);
         assert_eq!(guard.undone().activations, before.activations + 1);
-        guard.activated(OTHER);
+        fake.activate_app(guard, OTHER);
         assert_eq!(fake.called(&format!("activate {USER} false")), 1);
         drop(lease);
-        guard.activated(TARGET);
+        fake.activate_app(guard, TARGET);
         assert_eq!(fake.called(&format!("activate {USER} false")), 1, "over");
     }
 
@@ -1074,22 +1135,27 @@ pub(super) mod tests {
     async fn an_action_is_protected_until_shortly_after_it_ends() {
         let (fake, guard) = desk();
         let undone = || fake.called(&format!("activate {USER} false"));
-        let action = || async { guard.activated(TARGET) };
-        guard
-            .suppressed(Some(TARGET), Some(USER), "test.suppressed", None, action)
+        let held = guard
+            .hold(Some(TARGET), Some(USER), "test.held", None)
             .await;
+        fake.activate_app(guard, TARGET);
+        held.finish_async().await;
         assert_eq!(undone(), 1);
-        guard.activated(TARGET);
+        fake.activate_app(guard, TARGET);
         assert_eq!(undone(), 2, "a late answer to the action");
         // Neither the user's own app nor a foreground host is guarded.
-        guard
-            .suppressed(Some(USER), Some(USER), "test.own", None, || async {
-                guard.activated(USER)
-            })
-            .await;
+        let own = guard.hold(Some(USER), Some(USER), "test.own", None).await;
+        fake.activate_app(guard, USER);
+        own.finish_async().await;
         tokio::time::sleep(ACTIVATION_TAIL * 2).await;
         DesktopMode::Foreground
-            .scope(guard.suppressed(Some(TARGET), Some(USER), "test.direct", None, action))
+            .scope(async {
+                let direct = guard
+                    .hold(Some(TARGET), Some(USER), "test.direct", None)
+                    .await;
+                fake.activate_app(guard, TARGET);
+                direct.finish_async().await;
+            })
             .await;
         assert_eq!(undone(), 2);
     }

@@ -164,24 +164,34 @@ mod imp {
         (got >= 0).then(|| got as u64 / ENTRY as u64)
     }
 
+    /// Every process id. `proc_listallpids` counts in ids, not bytes.
+    pub fn all_pids() -> Vec<libc::pid_t> {
+        // SAFETY: a null buffer asks for the count.
+        let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        let mut room = count.max(0) as usize + 64;
+        // Bounded: a full buffer may have cut the list, so ask again with
+        // twice the room.
+        for _ in 0..8 {
+            let mut pids = vec![0 as libc::pid_t; room];
+            // SAFETY: the buffer and its byte length.
+            let got = unsafe {
+                libc::proc_listallpids(
+                    pids.as_mut_ptr().cast(),
+                    std::mem::size_of_val(pids.as_slice()) as libc::c_int,
+                )
+            };
+            let got = got.max(0) as usize;
+            if got < room {
+                pids.truncate(got);
+                return pids;
+            }
+            room *= 2;
+        }
+        Vec::new()
+    }
+
     pub fn holders() -> Vec<(String, u32, u64)> {
-        // SAFETY: a null buffer asks for the size; the buffer is sized by it.
-        let bytes = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-        if bytes <= 0 {
-            return Vec::new();
-        }
-        let mut pids = vec![0 as libc::pid_t; bytes as usize / 4 + 64];
-        // SAFETY: the buffer and its byte length.
-        let got = unsafe {
-            libc::proc_listallpids(
-                pids.as_mut_ptr().cast(),
-                (pids.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
-            )
-        };
-        if got <= 0 {
-            return Vec::new();
-        }
-        pids.truncate(got as usize);
+        let pids = all_pids();
         let mut out = Vec::new();
         for pid in pids.into_iter().filter(|p| *p > 0) {
             let Some(count) = process_fds(pid as u32) else {
@@ -331,5 +341,18 @@ mod tests {
         );
         assert_eq!(imp::parse_file_nr("1000 40 5000"), Some(t(960, 5000)));
         assert_eq!(imp::parse_file_nr("garbage"), None);
+    }
+
+    /// The list is not cut short: it holds (nearly) every process `ps` lists.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_process_is_listed() {
+        let ps = std::process::Command::new("ps")
+            .args(["-ax", "-o", "pid="])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&ps.stdout).lines().count();
+        let found = imp::all_pids().len();
+        assert!(found * 10 >= listed * 8, "{found} of {listed} processes");
     }
 }

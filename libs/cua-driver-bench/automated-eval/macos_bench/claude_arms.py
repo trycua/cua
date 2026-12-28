@@ -468,7 +468,7 @@ def mcp_config_for(
                 "cua": {
                     "type": "stdio",
                     "command": str(build.bin),  # absolute: no PATH lookup can find another copy
-                    "args": ["--socket", build.socket, "mcp"],
+                    "args": ["mcp", "--socket", build.socket],
                     "env": build_env(arm, build.home),
                 }
             }

@@ -103,7 +103,8 @@ fn desktop_clicks_deliver_a_hold_and_release_modifiers() -> Result<()> {
                 // merely because the observer thread was scheduled late.
                 let held_ms = pair[1].1.time.wrapping_sub(pair[0].1.time);
                 eprintln!("desktop count={count} modifiers={modifiers:?}: hold={held_ms} ms");
-                assert!(held_ms >= 30, "desktop click held only {held_ms} ms");
+                // The hold is DEFAULT_CLICK_GAP (28 ms); same floor as the background test.
+                assert!(held_ms >= 20, "desktop click held only {held_ms} ms");
             }
             for adjacent in events.chunks_exact(2).collect::<Vec<_>>().windows(2) {
                 let gap_ms = adjacent[1][0].1.time.wrapping_sub(adjacent[0][1].1.time);

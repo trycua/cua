@@ -201,7 +201,13 @@ impl E2b {
         if let Some(r) = &ready {
             start_body["readyCmd"] = json!(r);
         }
-        if let Some(c) = &spec.registry_credentials {
+        // E2B signs in to the image's registry with these.
+        let registry = cua_image::registry_of(&spec.image.pinned_ref);
+        if let Some(c) = spec
+            .registry_credentials
+            .as_ref()
+            .filter(|c| !c.is_anonymous() && c.applies_to(&registry))
+        {
             start_body["fromImageRegistry"] = json!({
                 "type": "registry",
                 "username": c.username,

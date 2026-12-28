@@ -12,16 +12,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use cua_media_protocol::{ClientMessage, ServerErrorCode, ServerMessage, WireHeader};
-use cua_media_transport::{
-    encode_packet, fragment_video_packet, read_packet, write_packet, MAX_PAYLOAD_BYTES,
-};
+use cua_media_transport::{encode_packet, fragment_video_packet, write_packet, MAX_PAYLOAD_BYTES};
 use cua_spacesd_session::{Connection, OutboundPacket};
 use quinn::{Connection as QuicConnection, Endpoint, RecvStream, SendStream, ServerConfig};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use sha2::{Digest as _, Sha256};
-use tokio::io::AsyncRead;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
+use crate::conn::{self, PacketEvent, PacketReader, AUTH_DEADLINE};
 use crate::ws::WsDaemon;
 
 const QUIC_DATAGRAM_BUFFER_BYTES: usize = 8 * 1024 * 1024;
@@ -32,13 +29,12 @@ const QUIC_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 
 static NEXT_QUIC_CONNECTION: AtomicU64 = AtomicU64::new(1);
 
-enum ReliableEvent {
-    Packet(WireHeader, Vec<u8>),
-    Closed,
-    Error(String),
-}
+/// How long a closing connection waits for the client to take the last
+/// messages, such as why it was refused.
+const QUIC_LINGER: Duration = Duration::from_secs(2);
 
-#[derive(Debug, Clone)]
+// No `Debug`: it holds the private key.
+#[derive(Clone)]
 pub struct QuicIdentity {
     certificate_der: Vec<u8>,
     private_key_der: Vec<u8>,
@@ -65,15 +61,7 @@ impl QuicIdentity {
                 let certificate_der = cert.der().to_vec();
                 let private_key_der = signing_key.serialize_der();
                 std::fs::write(&certificate_path, &certificate_der)?;
-                std::fs::write(&private_key_path, &private_key_der)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(
-                        &private_key_path,
-                        std::fs::Permissions::from_mode(0o600),
-                    )?;
-                }
+                crate::write_private_file(&private_key_path, &private_key_der)?;
                 Ok(Self {
                     certificate_der,
                     private_key_der,
@@ -116,7 +104,7 @@ pub async fn serve_quic(
     daemon: Arc<WsDaemon>,
     identity_directory: PathBuf,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if !address.ip().is_loopback() && daemon.token.as_deref().is_none_or(str::is_empty) {
+    if !address.ip().is_loopback() && daemon.required_token().is_none() {
         return Err("a non-loopback QUIC listener requires an authentication token".into());
     }
     let identity = QuicIdentity::load_or_generate(&identity_directory)?;
@@ -128,11 +116,25 @@ pub async fn serve_quic(
         let daemon = daemon.clone();
         tokio::spawn(async move {
             let result = async {
-                let quic = incoming.await?;
+                let opening = async {
+                    let quic = incoming.await?;
+                    let streams = quic.accept_bi().await?;
+                    Result::<_, quinn::ConnectionError>::Ok((quic, streams))
+                };
+                let opened_by = tokio::time::Instant::now() + AUTH_DEADLINE;
+                let (quic, (mut send, receive)) = tokio::time::timeout_at(opened_by, opening)
+                    .await
+                    .map_err(|_| "the client did not open its stream in time")??;
                 let peer = quic.remote_address();
-                let connection_id = NEXT_QUIC_CONNECTION.fetch_add(1, Ordering::Relaxed);
-                let (send, receive) = quic.accept_bi().await?;
-                serve_quic_connection(quic, send, receive, connection_id, daemon.clone()).await?;
+                let served =
+                    serve_quic_connection(&quic, &mut send, receive, opened_by, daemon).await;
+                // Dropping the handles closes nothing by itself while a
+                // peer keeps the connection alive, so end it here.
+                if send.finish().is_ok() {
+                    let _ = tokio::time::timeout(QUIC_LINGER, send.stopped()).await;
+                }
+                quic.close(0_u8.into(), b"");
+                served?;
                 Result::<_, Box<dyn Error + Send + Sync>>::Ok(peer)
             }
             .await;
@@ -145,30 +147,72 @@ pub async fn serve_quic(
     Ok(())
 }
 
+async fn write_control(
+    send: &mut SendStream,
+    message: ServerMessage,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    write_reliable(send, &WireHeader::Server(message), &[]).await
+}
+
+async fn write_reliable(
+    send: &mut SendStream,
+    header: &WireHeader,
+    payload: &[u8],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    conn::send_within(payload.len(), write_packet(send, header, payload)).await
+}
+
+/// Waits for the client's token when one is required. `false` means the peer
+/// left or was refused.
+async fn authenticate(
+    send: &mut SendStream,
+    reliable: &mut PacketReader,
+    daemon: &WsDaemon,
+) -> Result<bool, Box<dyn Error + Send + Sync>> {
+    if daemon.required_token().is_some() {
+        let refusal = match reliable.recv().await {
+            PacketEvent::Packet(WireHeader::Client(ClientMessage::Authenticate { token }), _) => {
+                (!daemon.accepts(&token)).then_some("invalid authentication token")
+            }
+            PacketEvent::Packet(..) => Some("authenticate before other messages"),
+            PacketEvent::Closed => return Ok(false),
+            PacketEvent::Error(error) => return Err(error.into()),
+        };
+        if let Some(message) = refusal {
+            let code = ServerErrorCode::HelloRequired;
+            let message = message.into();
+            write_control(send, ServerMessage::Error { code, message }).await?;
+            return Ok(false);
+        }
+    }
+    write_control(send, ServerMessage::Authenticated).await?;
+    Ok(true)
+}
+
 async fn serve_quic_connection(
-    quic: QuicConnection,
-    mut send: SendStream,
+    quic: &QuicConnection,
+    send: &mut SendStream,
     receive: RecvStream,
-    connection_id: u64,
+    authenticated_by: tokio::time::Instant,
     daemon: Arc<WsDaemon>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut session: Connection = daemon.runtime.connect();
+    let mut reliable = PacketReader::spawn(receive);
+    let authenticated =
+        tokio::time::timeout_at(authenticated_by, authenticate(send, &mut reliable, &daemon))
+            .await
+            .map_err(|_| "the client did not authenticate in time")??;
+    if !authenticated {
+        return Ok(());
+    }
+
+    // Only an authenticated client hears about windows, users and cursors.
+    let connection_id = NEXT_QUIC_CONNECTION.fetch_add(1, Ordering::Relaxed);
     let mut presence_rx = daemon.presence.register(connection_id);
-    let mut authenticated = daemon.token.is_none();
+    let mut session: Connection = daemon.runtime.connect();
     let outbound_ready = session.outbound_ready();
     let mut deadline_tick = tokio::time::interval(Duration::from_millis(50));
     deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut video_packet_id = 0_u64;
-    let mut reliable = spawn_reliable_reader(receive);
-
-    if authenticated {
-        write_packet(
-            &mut send,
-            &WireHeader::Server(ServerMessage::Authenticated),
-            &[],
-        )
-        .await?;
-    }
 
     // Capture every `?` from the transport loop so presence is always
     // unregistered before the connection task returns.
@@ -178,78 +222,48 @@ async fn serve_quic_connection(
             biased;
             incoming = reliable.recv() => {
                 let (header, payload) = match incoming {
-                    Some(ReliableEvent::Packet(header, payload)) => (header, payload),
-                    Some(ReliableEvent::Closed) | None => break Ok(()),
-                    Some(ReliableEvent::Error(error)) => break Err(error.into()),
+                    PacketEvent::Packet(header, payload) => (header, payload),
+                    PacketEvent::Closed => break Ok(()),
+                    PacketEvent::Error(error) => break Err(error.into()),
                 };
                 let WireHeader::Client(message) = header else {
                     break Err("client sent a non-client packet".into());
                 };
                 if let ClientMessage::Authenticate { token } = &message {
-                    if daemon.token.as_deref().is_none_or(|expected| expected == token) {
-                        authenticated = true;
-                        write_packet(
-                            &mut send,
-                            &WireHeader::Server(ServerMessage::Authenticated),
-                            &[],
-                        ).await?;
-                    } else {
-                        write_packet(
-                            &mut send,
-                            &WireHeader::Server(ServerMessage::Error {
-                                code: ServerErrorCode::HelloRequired,
-                                message: "invalid authentication token".into(),
-                            }),
-                            &[],
-                        ).await?;
+                    if !daemon.accepts(token) {
+                        write_control(send, ServerMessage::Error {
+                            code: ServerErrorCode::HelloRequired,
+                            message: "invalid authentication token".into(),
+                        }).await?;
                         break Ok(());
                     }
+                    write_control(send, ServerMessage::Authenticated).await?;
                     continue;
-                }
-                if !authenticated {
-                    write_packet(
-                        &mut send,
-                        &WireHeader::Server(ServerMessage::Error {
-                            code: ServerErrorCode::HelloRequired,
-                            message: "authenticate before other messages".into(),
-                        }),
-                        &[],
-                    ).await?;
-                    break Ok(());
                 }
                 if let Some(responses) = daemon.presence.handle(connection_id, &message) {
                     for response in responses {
-                        write_packet(&mut send, &WireHeader::Server(response), &[]).await?;
+                        write_control(send, response).await?;
                     }
                     continue;
                 }
                 write_outbound(
-                    &quic,
-                    &mut send,
+                    quic,
+                    send,
                     session.handle_packet(message, payload).await,
                     &mut video_packet_id,
                 ).await?;
             }
             presence_message = presence_rx.recv() => {
-                if let Some(message) = presence_message {
-                    write_packet(&mut send, &WireHeader::Server(message), &[]).await?;
-                }
+                let Some(message) = presence_message else {
+                    break Err("the client fell too far behind".into());
+                };
+                write_control(send, message).await?;
             }
             _ = outbound_ready.notified() => {
-                write_outbound(
-                    &quic,
-                    &mut send,
-                    session.drain_outbound(),
-                    &mut video_packet_id,
-                ).await?;
+                write_outbound(quic, send, session.drain_outbound(), &mut video_packet_id).await?;
             }
             _ = deadline_tick.tick() => {
-                write_outbound(
-                    &quic,
-                    &mut send,
-                    session.drain_outbound(),
-                    &mut video_packet_id,
-                ).await?;
+                write_outbound(quic, send, session.drain_outbound(), &mut video_packet_id).await?;
             }
             }
         }
@@ -257,27 +271,6 @@ async fn serve_quic_connection(
     .await;
     daemon.presence.unregister(connection_id);
     result
-}
-
-fn spawn_reliable_reader<R>(mut reliable: R) -> UnboundedReceiver<ReliableEvent>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
-    let (sender, receiver) = unbounded_channel();
-    tokio::spawn(async move {
-        loop {
-            let event = match read_packet(&mut reliable).await {
-                Ok(Some((header, payload))) => ReliableEvent::Packet(header, payload),
-                Ok(None) => ReliableEvent::Closed,
-                Err(error) => ReliableEvent::Error(error.to_string()),
-            };
-            let terminal = matches!(event, ReliableEvent::Closed | ReliableEvent::Error(_));
-            if sender.send(event).is_err() || terminal {
-                break;
-            }
-        }
-    });
-    receiver
 }
 
 async fn write_outbound(
@@ -289,16 +282,16 @@ async fn write_outbound(
     for packet in packets {
         match packet {
             OutboundPacket::Control(message) => {
-                write_packet(send, &WireHeader::Server(message), &[]).await?;
+                write_control(send, message).await?;
             }
             OutboundPacket::AppIcon {
                 descriptor,
                 payload,
             } => {
-                write_packet(send, &WireHeader::AppIcon(descriptor), &payload).await?;
+                write_reliable(send, &WireHeader::AppIcon(descriptor), &payload).await?;
             }
             OutboundPacket::ClipboardFiles { message, payload } => {
-                write_packet(send, &WireHeader::Server(message), &payload).await?;
+                write_reliable(send, &WireHeader::Server(message), &payload).await?;
             }
             OutboundPacket::Video {
                 descriptor,
@@ -330,8 +323,6 @@ async fn write_outbound(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_media_transport::encode_packet;
-    use tokio::io::AsyncWriteExt as _;
 
     #[test]
     fn generated_quic_identity_is_stable_and_pinned() {
@@ -344,36 +335,136 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[tokio::test]
-    async fn reliable_reader_keeps_partial_packet_across_other_wakeups() {
-        let (mut writer, reader) = tokio::io::duplex(1024);
-        let mut receiver = spawn_reliable_reader(reader);
-        let packet = encode_packet(
-            &WireHeader::Client(ClientMessage::ListWindows {
-                on_screen_only: true,
-            }),
-            &[],
-        )
-        .unwrap();
-        let split = packet.len() / 2;
-        writer.write_all(&packet[..split]).await.unwrap();
+    /// The key is never written through a link someone left in its place.
+    #[cfg(unix)]
+    #[test]
+    fn the_private_key_is_written_for_this_user_only() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = tempfile::tempdir().unwrap();
+        let elsewhere = directory.path().join("elsewhere");
+        let identity = directory.path().join("identity");
+        std::fs::create_dir(&identity).unwrap();
+        let key = identity.join("private-key.der");
+        std::os::unix::fs::symlink(&elsewhere, &key).unwrap();
+        QuicIdentity::load_or_generate(&identity).unwrap();
+        assert!(!elsewhere.exists());
+        let mode = std::fs::symlink_metadata(&key)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
 
-        tokio::select! {
-            biased;
-            _ = tokio::task::yield_now() => {}
-            _ = receiver.recv() => panic!("partial packet must not be emitted"),
+    #[cfg(unix)]
+    struct Client {
+        _endpoint: Endpoint,
+        quic: QuicConnection,
+        send: SendStream,
+        receive: RecvStream,
+    }
+
+    #[cfg(unix)]
+    impl Client {
+        async fn authenticate(&mut self, token: &str) {
+            let message = WireHeader::Client(ClientMessage::Authenticate {
+                token: token.into(),
+            });
+            write_packet(&mut self.send, &message, &[]).await.unwrap();
         }
 
-        writer.write_all(&packet[split..]).await.unwrap();
-        let Some(ReliableEvent::Packet(header, payload)) = receiver.recv().await else {
-            panic!("complete reliable packet was not emitted");
+        async fn next(&mut self) -> Option<ServerMessage> {
+            let read = cua_media_transport::read_packet(&mut self.receive);
+            match tokio::time::timeout(Duration::from_secs(5), read).await {
+                Ok(Ok(Some((WireHeader::Server(message), _)))) => Some(message),
+                _ => None,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    async fn start(daemon: &Arc<WsDaemon>, directory: &Path) -> (SocketAddr, Vec<u8>) {
+        let identity = QuicIdentity::load_or_generate(directory).unwrap();
+        let free = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        let (daemon, directory) = (daemon.clone(), directory.to_owned());
+        tokio::spawn(async move {
+            let _ = serve_quic(address, daemon, directory).await;
+        });
+        (address, identity.certificate_der)
+    }
+
+    #[cfg(unix)]
+    async fn connect((address, certificate): &(SocketAddr, Vec<u8>)) -> Client {
+        let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.clone().into()).unwrap();
+        let config = quinn::ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+        endpoint.set_default_client_config(config);
+        let connecting = endpoint.connect(*address, "cua-spacesd.local").unwrap();
+        let quic = tokio::time::timeout(Duration::from_secs(5), connecting)
+            .await
+            .unwrap()
+            .unwrap();
+        let (send, receive) = quic.open_bi().await.unwrap();
+        Client {
+            _endpoint: endpoint,
+            quic,
+            send,
+            receive,
+        }
+    }
+
+    /// Window titles and cursors go to authenticated clients only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_hears_nothing_until_it_authenticates() {
+        let directory = tempfile::tempdir().unwrap();
+        let daemon = crate::test_support::daemon(Some("right"));
+        let server = start(&daemon, directory.path()).await;
+        let windows = || ServerMessage::Windows {
+            windows: Vec::new(),
         };
-        assert_eq!(
-            header,
-            WireHeader::Client(ClientMessage::ListWindows {
-                on_screen_only: true,
-            })
-        );
-        assert!(payload.is_empty());
+        let mut client = connect(&server).await;
+        // Half a request: the server knows the stream, not the client.
+        client.send.write_all(&[0]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        daemon.presence.broadcast_all(windows());
+        let early = client.receive.read_chunk(1024, true);
+        assert!(tokio::time::timeout(Duration::from_millis(500), early)
+            .await
+            .is_err());
+
+        let mut client = connect(&server).await;
+        client.authenticate("right").await;
+        assert_eq!(client.next().await, Some(ServerMessage::Authenticated));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        daemon.presence.broadcast_all(windows());
+        assert_eq!(client.next().await, Some(windows()));
+    }
+
+    /// A refused client reads why, then its connection ends, even though it
+    /// keeps its side open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn refused_and_silent_clients_are_disconnected() {
+        let directory = tempfile::tempdir().unwrap();
+        let daemon = crate::test_support::daemon(Some("right"));
+        let server = start(&daemon, directory.path()).await;
+        let mut refused = connect(&server).await;
+        refused.authenticate("wrong").await;
+        assert!(matches!(
+            refused.next().await,
+            Some(ServerMessage::Error { .. })
+        ));
+        tokio::time::timeout(Duration::from_secs(5), refused.quic.closed())
+            .await
+            .expect("a refused client is still connected");
+
+        // Never opens its stream.
+        let silent = connect(&server).await;
+        tokio::time::timeout(Duration::from_secs(15), silent.quic.closed())
+            .await
+            .expect("a silent client is still connected");
     }
 }

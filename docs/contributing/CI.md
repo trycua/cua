@@ -141,7 +141,7 @@ The gate determines the required sign-off from the pull request's source.
   `apps/cua-spaces-macos/BUNDLED_CUA_VERSION`, with the full file list read. If any check fails or errors,
   it needs the `local-ci` status like any other branch.
 - **The automated benchmark image catalog pull request**: after `cd-bench-images.yml` promotes an `osworld`
-  or `web` benchmark image, it opens a pull request from `chore/bench-(osworld|web)-catalog-<YYYYMMDD>-<sha7>`
+  or `web` benchmark image, it opens or updates a rolling pull request from `images/bench-(osworld|web)-catalog`
   that updates that benchmark's lockfile and catalog references. Its sign-off is likewise a successful
   `CI: Quick` run only when `.github/scripts/ci_gate_bench_image_catalog.py`, read from the base commit,
   confirms every point: the release App (`cua-release-bot[bot]`) opened it from a matching branch of this
@@ -310,9 +310,9 @@ Any file outside every area below also counts as shared.
 | `spaces-app` | `apps/cua-spaces/**` | 7 | `ci-cua-spaces-web`, `ci-cua-spaces` |
 | `spaces-macos` | `apps/cua-spaces-macos/**`, `libs/spaces-app-swift/**`, `libs/spaces-notch-swift/**` | 8 | `ci-cua-spaces-macos`, `ci-cua-spaces-web` |
 | `python` | `libs/python/**`, `libs/cua-bench/**`, `libs/cua-bench-rl/**`, `libs/cua-s1/**` | 24 | `ci-check-docs`, `ci-cua-sdk`, `ci-test-python`, `e2e-cua-sdk` |
-| `typescript` | `libs/typescript/**`, `libs/cuabot/**` | 9 | none of the slow jobs |
+| `typescript` | `libs/typescript/**` | 9 | none of the slow jobs |
 | `lume` | `libs/lume/**`, `libs/lumier/**`, `libs/spaces-sdk-swift/**` | 11 | `ci-check-docs`, `ci-cua-sdk`, `ci-cua-spaces-macos`, `ci-swift-lume` |
-| `containers` | `libs/kasm/**`, `libs/qemu-docker/**`, `libs/xfce/**`, `libs/xfce-cua/**` | 11 | none of the slow jobs |
+| `containers` | `libs/qemu-docker/**` | 11 | none of the slow jobs |
 | `docs` | `docs/**`, `skills/**`, `scripts/docs-generators/**` | 17 | `ci-check-docs`, `e2e-cua-sdk` |
 | `compat` | `tests/compat/**` | 11 | none of the slow jobs |
 | `installers` | `scripts/install/**` | 6 | none of the slow jobs |

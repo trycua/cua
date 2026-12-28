@@ -79,6 +79,36 @@ func testVMVirtualizationContextForwardsAdditionalDisks() throws {
     #expect(serviceContext.additionalDiskPaths?.map(\.path) == additionalDisks.map(\.path))
 }
 
+@MainActor
+@Test("a stored gateway network is refused, and only this run's choice selects one")
+func testStoredGatewayNetworkIsRefused() throws {
+    let tempDir = try createTempDirectory()
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let vmDir = VMDirectory(Path(tempDir.path))
+    _ = FileManager.default.createFile(atPath: vmDir.diskPath.path, contents: Data("disk".utf8))
+    let gateway = NetworkMode.gateway(socket: "/tmp/net.sock")
+    func mode(stored: NetworkMode, chosen: NetworkMode?) throws -> NetworkMode {
+        let config = try VMConfig(
+            os: "mock-os", macAddress: "00:11:22:33:44:55", display: "1024x768",
+            networkMode: stored)
+        let vm = MockVM(
+            vmDirContext: VMDirContext(
+                dir: vmDir, config: config, home: Home(fileManager: FileManager.default),
+                storage: nil),
+            virtualizationServiceFactory: { _ in MockVMVirtualizationService() },
+            vncServiceFactory: { MockVNCService(vmDirectory: $0) })
+        return try vm.createVMVirtualizationServiceContext(
+            cpuCount: 1, memorySize: 1024, display: "1024x768", networkMode: chosen
+        ).networkMode
+    }
+
+    #expect(throws: (any Error).self) { try mode(stored: gateway, chosen: nil) }
+    #expect(try mode(stored: gateway, chosen: .nat) == .nat)
+    #expect(try mode(stored: .nat, chosen: gateway) == gateway)
+    let bridged = NetworkMode.bridged(interface: "en0")
+    #expect(try mode(stored: bridged, chosen: nil) == bridged)
+}
+
 private func createTempDirectory() throws -> URL {
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)

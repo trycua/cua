@@ -32,7 +32,8 @@ struct Serve: AsyncParsableCommand {
                 "mode": "http"
             ])
 
-            let server = await Server(port: port)
+            let token = try ServerToken.loadOrCreate(at: ServerToken.file())
+            let server = await Server(port: port, apiToken: token)
 
             Logger.info("Starting server", metadata: ["port": "\(port)"])
 

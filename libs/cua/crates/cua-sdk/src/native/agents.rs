@@ -11,7 +11,8 @@
 //! print((await run.result()).text)
 //! ```
 
-use super::{SpacesdClient, run};
+use super::SpacesdClient;
+use super::env_access::{EnvAccess, run_renewing};
 use crate::{CuaError, Result};
 use cua_agents as ca;
 use std::collections::HashMap;
@@ -378,16 +379,17 @@ pub struct Agents {
     inner: ca::Agents,
     /// The sandbox's location word (`local`, `cloud`, ...), for telemetry.
     location: String,
+    access: Option<Arc<dyn EnvAccess>>,
 }
 
 impl Agents {
-    pub(crate) async fn over(
-        guest: cua_spacesd_client::SpacesdClient,
-        location: &str,
-    ) -> Result<Arc<Agents>> {
-        let inner = run(async move { Ok(ca::Agents::new(guest).await?) }).await?;
+    pub(crate) async fn over(guest: &SpacesdClient, location: &str) -> Result<Arc<Agents>> {
+        let (client, access) = (guest.client.clone(), guest.access.clone());
+        let new = async move { Ok(ca::Agents::new(client).await?) };
+        let inner = run_renewing(access.clone(), new).await?;
         Ok(Arc::new(Agents {
             inner,
+            access,
             location: location.to_string(),
         }))
     }
@@ -533,7 +535,10 @@ impl Agents {
             }
         };
         let h = harness.clone();
-        let started = run(async move { Ok(inner.start(&h, &prompt, opts).await?) }).await;
+        let started = run_renewing(self.access.clone(), async move {
+            Ok(inner.start(&h, &prompt, opts).await?)
+        })
+        .await;
         let started = match started {
             Ok(s) => s,
             Err(e) => {
@@ -554,6 +559,7 @@ impl Agents {
         );
         Ok(Arc::new(AgentRun {
             inner: self.inner.clone(),
+            access: self.access.clone(),
             run_id: started.run_id,
             harness: started.harness,
         }))
@@ -563,10 +569,15 @@ impl Agents {
     pub async fn get(&self, run_id: String) -> Result<Arc<AgentRun>> {
         let inner = self.inner.clone();
         let id = run_id.clone();
-        let info = run(async move { Ok(inner.status(&id).await?) }).await?;
+        let info = run_renewing(
+            self.access.clone(),
+            async move { Ok(inner.status(&id).await?) },
+        )
+        .await?;
         observe(&info);
         Ok(Arc::new(AgentRun {
             inner: self.inner.clone(),
+            access: self.access.clone(),
             run_id,
             harness: info.harness.unwrap_or_default(),
         }))
@@ -575,7 +586,7 @@ impl Agents {
     /// Every run in the sandbox, newest first.
     pub async fn list(&self) -> Result<Vec<AgentRunInfo>> {
         let inner = self.inner.clone();
-        run(async move {
+        run_renewing(self.access.clone(), async move {
             let runs = inner.list().await?;
             runs.iter().for_each(observe);
             Ok(runs.into_iter().map(Into::into).collect())
@@ -587,7 +598,7 @@ impl Agents {
     /// ids or installable ids) now; returns the progress lines.
     pub async fn ensure(&self, ids: Vec<String>) -> Result<Vec<String>> {
         let inner = self.inner.clone();
-        run(async move {
+        run_renewing(self.access.clone(), async move {
             let mut items: Vec<&str> = vec![];
             for id in &ids {
                 match ca::harness::harness(id) {
@@ -609,6 +620,7 @@ impl Agents {
 #[derive(uniffi::Object)]
 pub struct AgentRun {
     inner: ca::Agents,
+    access: Option<Arc<dyn EnvAccess>>,
     run_id: String,
     harness: String,
 }
@@ -625,7 +637,7 @@ impl AgentRun {
 
     pub async fn status(&self) -> Result<AgentRunInfo> {
         let (a, id) = (self.inner.clone(), self.run_id.clone());
-        run(async move {
+        run_renewing(self.access.clone(), async move {
             let info = a.status(&id).await?;
             observe(&info);
             Ok(info.into())
@@ -636,7 +648,7 @@ impl AgentRun {
     /// Events after `cursor` (0: from the start), at most `max`.
     pub async fn events(&self, cursor: u64, max: Option<u32>) -> Result<AgentEventPage> {
         let (a, id) = (self.inner.clone(), self.run_id.clone());
-        run(async move {
+        run_renewing(self.access.clone(), async move {
             let p = a.events(&id, cursor, max.unwrap_or(200) as usize).await?;
             Ok(AgentEventPage {
                 events: p.events.iter().map(Into::into).collect(),
@@ -651,19 +663,25 @@ impl AgentRun {
     pub async fn send(&self, text: String, files: Option<Vec<AgentFile>>) -> Result<AgentRunInfo> {
         let (a, id) = (self.inner.clone(), self.run_id.clone());
         let files = attachments(files.unwrap_or_default());
-        run(async move { Ok(a.send(&id, &text, files).await?.into()) }).await
+        run_renewing(self.access.clone(), async move {
+            Ok(a.send(&id, &text, files).await?.into())
+        })
+        .await
     }
 
     /// Cancels the turn in flight; the session stays open.
     pub async fn interrupt(&self) -> Result<AgentRunInfo> {
         let (a, id) = (self.inner.clone(), self.run_id.clone());
-        run(async move { Ok(a.interrupt(&id).await?.into()) }).await
+        run_renewing(self.access.clone(), async move {
+            Ok(a.interrupt(&id).await?.into())
+        })
+        .await
     }
 
     /// Stops the run and verifies its process is gone.
     pub async fn stop(&self) -> Result<AgentRunInfo> {
         let (a, id) = (self.inner.clone(), self.run_id.clone());
-        run(async move {
+        run_renewing(self.access.clone(), async move {
             // An end it already reached is not a cancel.
             if cua_telemetry::global().agent_run_pending(&id)
                 && let Ok(info) = a.status(&id).await
@@ -684,7 +702,7 @@ impl AgentRun {
     /// The last turn's outcome.
     pub async fn result(&self) -> Result<AgentRunResult> {
         let (a, id) = (self.inner.clone(), self.run_id.clone());
-        run(async move {
+        run_renewing(self.access.clone(), async move {
             let r = a.result(&id).await?;
             if r.status != ca::RunStatus::Running
                 && let Ok(info) = a.status(&id).await
@@ -701,7 +719,7 @@ impl AgentRun {
     pub async fn wait(&self, timeout_ms: Option<u64>) -> Result<AgentRunResult> {
         let (a, id) = (self.inner.clone(), self.run_id.clone());
         let t = Duration::from_millis(timeout_ms.unwrap_or(30 * 60 * 1000));
-        run(async move {
+        run_renewing(self.access.clone(), async move {
             let r = a.wait(&id, t).await?;
             // `wait` returns once the run is not running: read that status.
             if let Ok(info) = a.status(&id).await {
@@ -715,7 +733,7 @@ impl AgentRun {
     /// Files the run created or changed in its working directory.
     pub async fn artifacts(&self) -> Result<Vec<AgentArtifact>> {
         let (a, id) = (self.inner.clone(), self.run_id.clone());
-        run(async move {
+        run_renewing(self.access.clone(), async move {
             Ok(a.artifacts(&id)
                 .await?
                 .into_iter()
@@ -732,7 +750,7 @@ impl AgentRun {
     /// Stops the run and deletes its directory (secrets included).
     pub async fn remove(&self) -> Result<()> {
         let (a, id) = (self.inner.clone(), self.run_id.clone());
-        run(async move { Ok(a.remove(&id).await?) }).await
+        run_renewing(self.access.clone(), async move { Ok(a.remove(&id).await?) }).await
     }
 }
 
@@ -740,6 +758,6 @@ impl AgentRun {
 impl SpacesdClient {
     /// Coding agents in this guest.
     pub async fn agents(&self) -> Result<Arc<Agents>> {
-        Agents::over(self.client.clone(), &self.location).await
+        Agents::over(self, &self.location).await
     }
 }

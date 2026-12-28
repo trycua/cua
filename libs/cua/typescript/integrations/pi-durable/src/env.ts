@@ -16,26 +16,27 @@
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import type { Context } from "@earendil-works/chord"
-import type {
-  BinaryReader,
-  DirReader,
-  ExecutionEnv,
+import {
+  type BinaryReader,
+  type DirReader,
+  err,
+  type ExecutionEnv,
   ExecutionError,
-  FileError,
-  FileInfo,
-  FileWatcher,
-  Result,
-  ShellExecOptions,
-  ShellExecResult,
-  TextLineReader,
-  WatchChange,
-  WatchTarget,
+  type FileError,
+  type FileInfo,
+  type FileWatcher,
+  type Result,
+  type ShellExecOptions,
+  type ShellExecResult,
+  type TextLineReader,
+  type WatchChange,
+  type WatchTarget,
 } from "@earendil-works/pi-durable/env"
 import { Connection, packagedDaemon, RemoteExecutionEnv } from "@earendil-works/pi-env"
-import { execOnSpacesd, staleFromMessage } from "./exec.js"
+import { execOnSpacesd } from "./exec.js"
 import { type StaleEpochError, isStaleEpochError } from "./fence.js"
 import { GuestPipe } from "./pipe.js"
-import { type SpacesdLike, isStaleEpoch, quote, sh } from "./spacesd.js"
+import { type SpacesdLike, isStaleEpoch, probe, quote, sh, StagedUploads, staleFromMessage } from "./spacesd.js"
 
 export interface SpacesExecutionEnvOptions {
   /** cua-spacesd of the Space (`(await sandbox.spacesd()).` from `@trycua/cua`), or a function that connects. */
@@ -46,10 +47,16 @@ export interface SpacesExecutionEnvOptions {
   cwd: string
   /** Program and flag that run a string command. Default `["bash", "-c"]`. */
   shell?: readonly string[]
-  /** The fencing epoch commands carry (0 or absent: unfenced). Read at every command. */
-  epoch?: () => number
+  /**
+   * The fencing epoch commands carry, a positive integer (`() => 1` when nothing
+   * else ever uses the Space). Read at every command. Required, since cua-spacesd
+   * runs a command without one even after a newer driver took the Space over.
+   */
+  epoch: () => number
   /** Guest path of a `pi-env` daemon. Default: the one packaged with `@earendil-works/pi-env`, uploaded once. */
   piEnvPath?: string
+  /** Private guest directory where an upload waits until a fenced command moves it into place. Default `/var/tmp/cua-pi-durable/staging`. */
+  stagingDir?: string
   /** Diagnostic output of the file daemon and its pipe. */
   onLog?: (text: string) => void
   /**
@@ -139,7 +146,7 @@ export class SpacesExecutionEnv implements ExecutionEnv {
 
   /** The fencing epoch commands carry now. */
   epoch(): number {
-    return this.#options.epoch?.() ?? 0
+    return this.#options.epoch()
   }
 
   /** The guest path of `pi-env`, uploading the packaged daemon (named by its SHA-256) when absent. */
@@ -157,25 +164,29 @@ export class SpacesExecutionEnv implements ExecutionEnv {
 
   async #deploy(): Promise<string> {
     const spacesd = await this.spacesd()
-    const probe = await sh(spacesd, "uname -s; uname -m")
-    const [system, machine] = probe.stdout.trim().split("\n")
+    const guest = await probe(spacesd, "uname -s; uname -m")
+    const [system, machine] = guest.stdout.trim().split("\n")
     const arch = ARCH[(machine ?? "").trim()]
     if (system?.trim() !== "Linux" || arch === undefined) {
-      throw new Error(`pi-env: unsupported guest ${probe.stdout.trim() || probe.error}`)
+      throw new Error(`pi-env: unsupported guest ${guest.stdout.trim() || guest.error}`)
     }
     const local = packagedDaemon({ platform: "linux", arch })
     const bytes = readFileSync(local)
     const sha = createHash("sha256").update(bytes).digest("hex")
     const path = `/var/tmp/cua-pi-env/pi-env-${sha.slice(0, 32)}`
-    const present = await sh(spacesd, `test -x ${quote(path)} && sha256sum ${quote(path)}`)
+    const present = await probe(spacesd, `test -x ${quote(path)} && sha256sum ${quote(path)}`)
     if (present.code === 0 && present.stdout.startsWith(sha)) return path
-    await sh(spacesd, "mkdir -p /var/tmp/cua-pi-env && chmod 1777 /var/tmp/cua-pi-env 2>/dev/null; true")
-    const staging = `${path}.${process.pid}.tmp`
-    const copy = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) as ArrayBuffer
-    await spacesd.upload(staging, copy, { createNew: false, append: false, permissions: 0o755, createParents: true })
+    const epoch = this.epoch()
+    const staged = await new StagedUploads(spacesd, epoch, this.#options.stagingDir).stage(bytes)
     const moved = await sh(
       spacesd,
-      `chmod 755 ${quote(staging)} && echo "${sha}  ${staging}" | sha256sum -c - >/dev/null && mv -f ${quote(staging)} ${quote(path)}`,
+      `set -e
+mkdir -p /var/tmp/cua-pi-env
+chmod 1777 /var/tmp/cua-pi-env 2>/dev/null || :
+echo "${sha}  "${quote(staged)} | sha256sum -c - >/dev/null
+chmod 755 ${quote(staged)}
+mv -f ${quote(staged)} ${quote(path)}`,
+      { epoch },
     )
     if (moved.code !== 0) throw new Error(`pi-env: deploying to the Space failed: ${moved.stderr || moved.error}`)
     return path
@@ -222,9 +233,16 @@ export class SpacesExecutionEnv implements ExecutionEnv {
     requestId: string | undefined,
   ): Promise<Result<ShellExecResult, ExecutionError>> {
     let cwd = this.cwd
-    if (options?.cwd) {
+    if (options?.cwd?.startsWith("/")) {
+      cwd = options.cwd
+    } else if (options?.cwd) {
       const resolved = await this.#files.absolutePath(options.cwd, context)
-      if (resolved.ok) cwd = resolved.value
+      // Never run the command somewhere the caller did not ask for.
+      if (!resolved.ok) {
+        const code = resolved.error.code === "aborted" ? "aborted" : "spawn_error"
+        return err(new ExecutionError(code, resolved.error.message, resolved.error))
+      }
+      cwd = resolved.value
     }
     const spacesd = await this.spacesd()
     return execOnSpacesd(

@@ -18,7 +18,8 @@ cb run cua-bench-basic --agent cua-agent --model anthropic/claude-sonnet-4-20250
 ```
 
 A name (or `name@version`) resolves through the bundled index to a pinned commit, fetched
-once into `~/.cua/cbregistry`. `CUA_BENCH_REGISTRY` points at another index.
+once into `~/.cua/cbregistry`. `CUA_BENCH_REGISTRY` points at another index
+(a path or `https://` URL).
 
 ## Running tasks
 
@@ -74,7 +75,8 @@ exports traces (aguvis-stage-1, gui-r1).
 `cb run <name>[@version]` runs a dataset from the registry. Each version is pinned to a
 git commit and fetched once (shallow and sparse) into `~/.cua/cbregistry`; a plain name
 means the latest version. `cb dataset list` shows them. `CUA_BENCH_REGISTRY` points at
-another index (a path or URL), including a Harbor `registry.json`.
+another index (a path or `https://` URL), including a Harbor `registry.json`. Every
+`git_url` must be `https://` and every `git_commit_id` a full 40-character commit.
 
 ### Images
 

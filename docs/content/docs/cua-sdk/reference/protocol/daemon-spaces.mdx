@@ -779,9 +779,9 @@ Response for `SpaceService.ConnectSpace`.
 | --- | --- | --- | --- |
 | `space` | 1 | [`Space`](#space) | The Space. |
 | `env_url` | 2 | `string` | env passthrough base URL (speaks `cua.env.v1`, gRPC and gRPC-Web, and relays the `/media` and `/tunnel` WebSockets). |
-| `token` | 3 | `string` | Bearer for `env_url` (the daemon's loopback token). |
+| `token` | 3 | `string` | Bearer for `env_url`: opens this env only, until the Space stops, is suspended or is deleted. Empty when `env_url` is. |
 | `capabilities` | 4 | `bytes` | `cua.env.v1.GetCapabilitiesResponse` of the Space, protobuf-encoded. |
-| `services` | 5 | repeated [`SpaceServiceEndpoint`](#spaceserviceendpoint) | The Space's declared services through the daemon (same bearer as `env_url`). `env_url` is empty when the Space runs no cua-spacesd. |
+| `services` | 5 | repeated [`SpaceServiceEndpoint`](#spaceserviceendpoint) | The Space's declared services through the daemon, each with its own token. `env_url` is empty when the Space runs no cua-spacesd. |
 | `route` | 6 | `string` | Which way the daemon's connection to the Space went when connecting, as `GetSpaceRouteResponse.route` describes it. |
 | `bulk` | 7 | `string` | Host file of the bulk lane to this Space's guest on the daemon's machine (a Linux VM's shared disk), or empty. A client on that machine moves large files through it; the client proves the file is this guest's before it does (see `cua.env.v1.BulkLane`). |
 | `transport` | 8 | `string` | What carries the daemon's connection, as `GetSpaceRouteResponse.transport` says. |
@@ -815,6 +815,7 @@ A declared service of a Space, reachable through the daemon.
 | `name` | 1 | `string` | Service name, for example "mcp". |
 | `url` | 2 | `string` | Base URL: requests to `<url><path>` reach `<path>` on the service. |
 | `mcp_path` | 3 | `string` | Its MCP endpoint path, for example "/mcp". |
+| `token` | 4 | `string` | Bearer for `url`: opens this service only, until the Space stops, is suspended or is deleted. |
 
 ### ListSpaceToolsRequest
 

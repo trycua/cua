@@ -522,7 +522,9 @@ public struct ClaudeCodeParser: Sendable {
             .flatMap { $0.isEmpty ? nil : $0 }
         let elapsed = Self.captureGroup(in: rest, pattern: "for (\\d+)s").flatMap { Int($0) }
             ?? Self.captureGroup(in: rest, pattern: "\\((\\d+)s").flatMap { Int($0) }
-        let tokensText = Self.captureGroup(in: rest, pattern: "([\\d,]+) tokens")
+        // Starts only where a number starts and never gives digits back, or a
+        // row full of digits takes quadratic time.
+        let tokensText = Self.captureGroup(in: rest, pattern: "(?<![\\d,])([\\d,]++) tokens")
         let tokens = tokensText.flatMap { Int($0.replacingOccurrences(of: ",", with: "")) }
         let hint = Self.captureGroup(in: rest, pattern: "(esc to interrupt[^)]*)")
 

@@ -57,13 +57,12 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
             {"kind":"live","pid":"invalid","foreground":false}}}),
         json!({"method":"session_begin","args":{"version":1,"surface":
             {"kind":"tools","text_only":false,"trusted":true}}}),
-        json!({"method":"packed_mcp_stream","args":{"pid":"invalid"}}),
         json!({"method":"session_begin","args":{"version":1,"surface":
             {"kind":"live","foreground":false,"image":{"quality":96}}}}),
-        json!({"method":"packed_mcp_stream","args":{"image":{"quality":0}}}),
-        json!({"method":"packed_mcp_stream","args":{"image":{"format":"gif"}}}),
-        json!({"method":"packed_mcp_stream","args":{"image":{"format":{"jpeg":null}}}}),
-        json!({"method":"packed_mcp_stream","args":{"allow_foreground":"true"}}),
+        json!({"method":"session_begin","args":{"version":1,"surface":
+            {"kind":"live","foreground":false,"image":{"format":"gif"}}}}),
+        json!({"method":"session_begin","args":{"version":1,"surface":
+            {"kind":"live","foreground":false,"allow_foreground":"true"}}}),
     ] {
         let mut stream = LocalIpcStream::connect(path, ConnectPolicy::REQUEST)
             .await
@@ -82,11 +81,9 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
     }
     let mut live = Client::connect(path, Surface::Live(Default::default()))
         .await
-        .unwrap()
         .unwrap();
     let mut registry = Client::connect(path, Surface::Tools { text_only: true })
         .await
-        .unwrap()
         .unwrap();
     assert!(live.frames.is_some() && registry.frames.is_some());
     assert_ne!(live.session, registry.session);
@@ -156,7 +153,7 @@ async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
         Surface::Live(Default::default()),
         Surface::Cli,
     ] {
-        let mut client = Client::connect(path, surface).await.unwrap().unwrap();
+        let mut client = Client::connect(path, surface).await.unwrap();
         lanes::send(&mut client.writer, &request(1, "initialize"))
             .await
             .unwrap();
@@ -240,7 +237,6 @@ async fn disconnect_releases_the_daemon_mapping_before_the_next_call() {
             Surface::Tools { text_only: false },
         )
         .await
-        .unwrap()
         .unwrap();
         assert_eq!(count(), 1);
         drop(client);
@@ -273,7 +269,6 @@ async fn browser_batches_respect_the_daemons_filtered_inventory() {
         }),
     )
     .await
-    .unwrap()
     .unwrap();
     for (id, method) in [(1, "initialize"), (2, "tools/list")] {
         lanes::send(&mut client.writer, &request(id, method))

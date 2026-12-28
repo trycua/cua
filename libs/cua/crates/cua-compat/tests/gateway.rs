@@ -397,13 +397,16 @@ async fn host_router_terminates_tls_and_enforces_traffic_tokens() {
     // The stand-in for the guest's port 8080.
     let guest = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let guest_addr = guest.local_addr().unwrap().to_string();
+    let (seen, mut heads) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         loop {
             let (mut s, _) = guest.accept().await.unwrap();
+            let seen = seen.clone();
             tokio::spawn(async move {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let _ = seen.send(String::from_utf8_lossy(&buf[..n]).into_owned());
                 let _ = s
                     .write_all(
                         b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nguest",
@@ -432,12 +435,18 @@ async fn host_router_terminates_tls_and_enforces_traffic_tokens() {
             .unwrap();
         let mut req = client.get(format!("https://{host}:{port}/"));
         if let Some(t) = token {
-            req = req.header("e2b-traffic-access-token", t);
+            req = req
+                .header("e2b-traffic-access-token", t)
+                .header("x-api-key", &g.gw.api_key);
         }
         let r = req.send().await.unwrap();
         assert_eq!(r.status(), want);
         if want == 200 {
             assert_eq!(r.text().await.unwrap(), "guest");
+            let head = heads.recv().await.unwrap();
+            assert!(head.starts_with("GET / HTTP/1.1"), "{head}");
+            assert!(!head.contains(&g.gw.api_key), "{head}");
+            assert!(!head.contains("traffic-access-token"), "{head}");
         }
     }
 }

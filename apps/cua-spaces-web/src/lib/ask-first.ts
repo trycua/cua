@@ -6,8 +6,8 @@
  * one job asked for on Home, the computer made for it, and the coding
  * agent's run on that computer.
  *
- * A task is kept on this device (`localStorage`), so it outlives the page and
- * the computer: when the person throws the computer away, the conversation
+ * A task is kept on this device for the account signed in (`account-storage.ts`),
+ * so it outlives the page and the computer: when the person throws the computer away, the conversation
  * so far is copied into the task first. Syncing tasks across devices and
  * teammates needs a task record in the control plane (a follow-up).
  */
@@ -19,8 +19,9 @@ import type { DataAdapter } from "@/bridge/adapter";
 import { threadOpAvailable } from "@/bridge/ops/thread";
 import { t } from "@/i18n";
 
+import { accountStore } from "./account-storage";
 import { isMachineDesktop, orderSpaces, spaceState } from "./spaces";
-import { thisComputerLabel, thisComputerText } from "./host-labels";
+import { hostOs, thisComputerLabel, thisComputerText } from "./host-labels";
 
 export type TaskEnding = "kept" | "thrown";
 
@@ -94,36 +95,14 @@ export interface ImportedChat {
   lastActiveMs: number;
 }
 
-const KEY = "cua.askFirst.tasks";
 /** The newest tasks kept; older ones drop off. */
 const MAX_TASKS = 50;
 /** Conversation items kept per thrown-away task. */
 const MAX_ITEMS = 300;
 
-let cache: AskTask[] | null = null;
-const listeners = new Set<() => void>();
-
-function load(): AskTask[] {
-  if (cache) return cache;
-  try {
-    const raw = globalThis.localStorage?.getItem(KEY);
-    const parsed = raw ? (JSON.parse(raw) as unknown) : [];
-    cache = Array.isArray(parsed) ? (parsed as AskTask[]) : [];
-  } catch {
-    cache = [];
-  }
-  return cache;
-}
-
-function save(next: AskTask[]): void {
-  cache = next.slice(0, MAX_TASKS);
-  try {
-    globalThis.localStorage?.setItem(KEY, JSON.stringify(cache));
-  } catch {
-    // Not kept past this session (storage full or off).
-  }
-  for (const l of [...listeners]) l();
-}
+const store = accountStore<AskTask[]>("cua.askFirst.tasks", (stored) =>
+  Array.isArray(stored) ? [...(stored as AskTask[])].sort((a, b) => b.createdMs - a.createdMs).slice(0, MAX_TASKS) : [],
+);
 
 /** Every task, newest first. */
 /**
@@ -142,11 +121,11 @@ export async function postToSpaceThread(
 }
 
 export function askTasks(): AskTask[] {
-  return load();
+  return store.get();
 }
 
 export function askTask(id: string): AskTask | undefined {
-  return load().find((t) => t.id === id);
+  return store.get().find((t) => t.id === id);
 }
 
 export function addAskTask(t: Pick<AskTask, "prompt" | "agent" | "os"> & Partial<AskTask>, now = Date.now()): AskTask {
@@ -163,17 +142,19 @@ export function addAskTask(t: Pick<AskTask, "prompt" | "agent" | "os"> & Partial
     lastStatus: null,
     ...t,
   };
-  save([task, ...load()]);
+  store.update((all) => [task, ...all].slice(0, MAX_TASKS));
   return task;
 }
 
 export function updateAskTask(id: string, patch: Partial<AskTask> | ((t: AskTask) => Partial<AskTask>)): void {
-  save(load().map((t) => (t.id === id ? { ...t, ...(typeof patch === "function" ? patch(t) : patch) } : t)));
+  store.update((all) =>
+    all.some((t) => t.id === id) ? all.map((t) => (t.id === id ? { ...t, ...(typeof patch === "function" ? patch(t) : patch) } : t)) : all,
+  );
 }
 
 /** Forgets a task's record on this device (a run that never started). Nothing else is touched: a Space, an agent or its thread stay. */
 export function removeAskTask(id: string): void {
-  save(load().filter((t) => t.id !== id));
+  store.update((all) => all.filter((t) => t.id !== id));
 }
 
 /**
@@ -182,13 +163,13 @@ export function removeAskTask(id: string): void {
  * again opens the task already made for it.
  */
 export function addImportedTask(chat: { agent: string; id: string; title: string; cwd: string | null; lastActiveMs: number }, now = Date.now()): AskTask {
-  const existing = load().find((t) => t.imported?.sessionId === chat.id && t.agent === chat.agent && !t.runId);
+  const existing = store.get().find((t) => t.imported?.sessionId === chat.id && t.agent === chat.agent && !t.runId);
   if (existing) return existing;
   return addAskTask(
     {
       prompt: "",
       agent: chat.agent,
-      os: "macos",
+      os: hostOs(),
       onHost: true,
       imported: { sessionId: chat.id, title: chat.title, cwd: chat.cwd, lastActiveMs: chat.lastActiveMs },
     },
@@ -207,27 +188,10 @@ export function keepTranscript(items: readonly TranscriptItem[]): TranscriptItem
 }
 
 /** For tests: forget the cached list. */
-export function resetAskTasks(): void {
-  cache = null;
-}
-
-const subscribe = (l: () => void) => {
-  listeners.add(l);
-  const onStorage = (e: StorageEvent) => {
-    if (e.key === null || e.key === KEY) {
-      cache = null;
-      l();
-    }
-  };
-  globalThis.addEventListener?.("storage", onStorage);
-  return () => {
-    listeners.delete(l);
-    globalThis.removeEventListener?.("storage", onStorage);
-  };
-};
+export const resetAskTasks = store.reset;
 
 export function useAskTasks(): AskTask[] {
-  return useSyncExternalStore(subscribe, load, load);
+  return useSyncExternalStore(store.subscribe, store.get, store.get);
 }
 
 /** The coding app used most for tasks on this device, or null before the first. */
@@ -321,7 +285,7 @@ export function taskTarget(where: TaskWhere): TaskTarget {
 }
 
 export const whereOs = (where: TaskWhere): SpaceOs =>
-  where.kind === "new" ? where.os : where.kind === "space" ? where.space.os : where.kind === "agent" || where.kind === "machine" ? "linux" : "macos";
+  where.kind === "new" ? where.os : where.kind === "space" ? where.space.os : where.kind === "agent" || where.kind === "machine" ? "linux" : hostOs();
 
 /** A kept task's target, for Try again: its computer if it has one (the row, when listed, decides), else a new one. */
 export function retryTarget(task: Pick<AskTask, "spaceId" | "os" | "onHost">): TaskTarget {
@@ -373,38 +337,16 @@ export function currentWhere(picked: TaskWhere | null, kinds: readonly NewKind[]
   return defaultWhere(kinds);
 }
 
-const THIS_MAC_OK_KEY = "cua.askFirst.thisMacOk";
-const okListeners = new Set<() => void>();
+const thisMacOk = accountStore<boolean>("cua.askFirst.thisMacOk", (stored) => stored === true);
 
 /** Whether the person said once, on this device, that tasks may work on this Mac itself. */
-export function thisMacConfirmed(): boolean {
-  try {
-    return globalThis.localStorage?.getItem(THIS_MAC_OK_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
+export const thisMacConfirmed = thisMacOk.get;
 
 /** Remembers (or forgets, from Settings) that tasks may work on this Mac itself. */
-export function setThisMacConfirmed(ok: boolean): void {
-  try {
-    if (ok) globalThis.localStorage?.setItem(THIS_MAC_OK_KEY, "1");
-    else globalThis.localStorage?.removeItem(THIS_MAC_OK_KEY);
-  } catch {
-    // Asked again next time.
-  }
-  for (const l of [...okListeners]) l();
-}
+export const setThisMacConfirmed = (ok: boolean): void => thisMacOk.update(() => ok);
 
 export function useThisMacConfirmed(): boolean {
-  return useSyncExternalStore(
-    (l) => {
-      okListeners.add(l);
-      return () => okListeners.delete(l);
-    },
-    thisMacConfirmed,
-    thisMacConfirmed,
-  );
+  return useSyncExternalStore(thisMacOk.subscribe, thisMacConfirmed, thisMacConfirmed);
 }
 
 /** What the person is told, once, before a task works on this Mac itself. */

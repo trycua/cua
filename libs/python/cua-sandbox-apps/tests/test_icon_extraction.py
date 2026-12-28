@@ -69,13 +69,21 @@ class FileApi:
         self.cwd = cwd
         self.reads: list[str] = []
 
-    async def read_bytes(self, path: str) -> bytes:
+    async def size(self, path: str) -> int:
+        return (self.cwd / path).stat().st_size
+
+    async def read_bytes(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
         self.reads.append(path)
-        return (self.cwd / path).read_bytes()
+        with open(self.cwd / path, "rb") as file:
+            file.seek(offset)
+            return file.read(-1 if length is None else length)
 
 
 class NoFileApi:
-    async def read_bytes(self, path: str) -> bytes:
+    async def size(self, path: str) -> int:
+        raise NotImplementedError("no file API on this image")
+
+    async def read_bytes(self, path: str, offset: int = 0, length: int | None = None) -> bytes:
         raise NotImplementedError("no file API on this image")
 
 
@@ -104,8 +112,9 @@ def test_nasty_icon_path_is_one_literal_argument(tmp_path, file_api, name):
         assert sb.shell.commands == []
         assert sb.files.reads == [name]
     else:
-        assert sb.shell.commands == [f"base64 < {shlex.quote(name)} 2>/dev/null"]
-        assert shlex.split(sb.shell.commands[0]) == ["base64", "<", name, "2>/dev/null"]
+        limit = creator_agent.MAX_FILE_BYTES + 1
+        (command,) = sb.shell.commands
+        assert command == f"head -c {limit} < {shlex.quote(name)} 2>/dev/null | base64"
 
 
 def test_injection_in_missing_file_runs_nothing(tmp_path):
@@ -147,6 +156,26 @@ def test_unsafe_extension_and_non_string_paths_are_rejected(tmp_path):
     assert saved is not None and saved.suffix == ".png"
     assert asyncio.run(creator_agent._extract_icon(sb, ["x"], out)) is None
     assert asyncio.run(creator_agent._extract_icon(sb, "", out)) is None
+
+
+@pytest.mark.parametrize("file_api", [True, False], ids=["file-api", "shell-fallback"])
+@pytest.mark.parametrize("known_size", [True, False], ids=["size", "no-size"])
+def test_an_oversized_icon_is_not_copied_to_the_host(tmp_path, monkeypatch, file_api, known_size):
+    monkeypatch.setattr(creator_agent, "MAX_FILE_BYTES", 1000, raising=False)
+    guest, sb = _sandbox(tmp_path, file_api=file_api)
+    (guest / "big.png").write_bytes(b"x" * 5000)
+    if file_api and not known_size:  # such as a device
+
+        async def size(path):
+            return 0
+
+        sb.files.size = size
+    out = tmp_path / "out"
+    out.mkdir()
+
+    with pytest.raises(ValueError, match="larger than 1000 bytes"):
+        asyncio.run(creator_agent._extract_icon(sb, "big.png", out))
+    assert not list(out.iterdir())
 
 
 def test_base64_decode_fallback_roundtrip_matches_bytes(tmp_path):

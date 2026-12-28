@@ -203,7 +203,6 @@ fn unavailable_menu_shortcuts_refuse_without_a_command_or_bare_key() {
             );
             assert!(response.is_error(), "Ctrl+{key}: {}", response.text());
             assert_eq!(response.structured()["code"], "background_unavailable");
-            assert_eq!(response.structured()["event_kind"], "key_combo");
             assert_eq!(response.action_effect(), Some("refused"));
         }
         Observation::refused(

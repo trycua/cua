@@ -217,7 +217,7 @@ class ReleasePleaseSkip(unittest.TestCase):
         self.assertEqual(skipper.RELEASE_BRANCH, f"release-please--branches--main--components--{pkg['component']}")
 
     def test_any_change_outside_the_release_files_runs(self):
-        for extra in ("libs/cua-driver/rust/crates/platform-macos/src/tools/type_text.rs",
+        for extra in ("libs/cua-driver/rust/crates/platform-macos/src/os/text.rs",
                       ".github/workflows/e2e-cua-driver-release-gate.yml",
                       ".github/workflows/cd-rust-cua-driver.yml",
                       ".github/scripts/cua_driver_e2e_gate_paths.py",
@@ -599,7 +599,7 @@ class ReleasePleaseSkipInTheWorkflow(unittest.TestCase):
             self.assertIn(f"#{PR}", out["reason"])
 
     def test_the_decide_step_runs_the_lanes_for_lookalikes(self):
-        rs = RELEASE + ["libs/cua-driver/rust/crates/platform-macos/src/tools/type_text.rs"]
+        rs = RELEASE + ["libs/cua-driver/rust/crates/platform-macos/src/os/text.rs"]
         for event in EVENTS:
             pr = base_pr(event)
 

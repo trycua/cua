@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::assertion::{now_secs, remove_stale_temps};
 use crate::oidc::Identity;
 use crate::persist::{Durable, MapUndo, StateFile};
+use crate::share_web::{derived_label, is_machine_label};
 use crate::storage::{store, Storage};
 
 /// Prefix of machine tokens (tells them apart from static relay tokens and
@@ -40,6 +41,12 @@ pub struct Owner {
 pub struct MachineRecord {
     /// Machine id.
     pub id: String,
+    /// The machine's name in share origins (`<s|p><key>-<share label>`),
+    /// assigned at registration, never changed, and held by one machine at
+    /// a time. Records from before this field existed get theirs when the
+    /// directory is loaded ([`Records::load`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub share_label: String,
     /// Display name.
     pub name: String,
     /// Owner.
@@ -210,12 +217,144 @@ pub struct MachinePatch {
     pub meta: Option<BTreeMap<String, String>>,
 }
 
+/// The machine records with their unique index of share labels. Reads go
+/// through the map; every write goes through the methods here, so a label
+/// never names two machines.
+#[derive(Debug, Default)]
+struct Records {
+    by_id: BTreeMap<String, MachineRecord>,
+    /// Share label to machine id. A removed machine keeps its label until
+    /// the removal is on disk, since a failed write brings the record back.
+    labels: BTreeMap<String, String>,
+}
+
+impl std::ops::Deref for Records {
+    type Target = BTreeMap<String, MachineRecord>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.by_id
+    }
+}
+
+impl Records {
+    /// Indexes stored records and gives a share label to those without one.
+    /// The outcome depends on the records alone, so it is the same at every
+    /// start until the next change writes the labels to the file.
+    ///
+    /// 1. A stored label stays.
+    /// 2. A machine without one gets the label its existing links carry
+    ///    ([`derived_label`]). If several machines derive the same one, the
+    ///    earliest registered gets it.
+    /// 3. The remaining machines get an issued label.
+    fn load(list: Vec<MachineRecord>) -> Self {
+        let mut records = Self {
+            by_id: list.into_iter().map(|r| (r.id.clone(), r)).collect(),
+            labels: BTreeMap::new(),
+        };
+        let mut order: Vec<(u64, String)> = records
+            .values()
+            .map(|r| (r.created_at, r.id.clone()))
+            .collect();
+        order.sort();
+        let mut unlabelled = Vec::new();
+        for (_, id) in order {
+            let stored = records.by_id[&id].share_label.clone();
+            if is_machine_label(&stored) && records.label_free(&stored, &id) {
+                records.labels.insert(stored, id);
+            } else {
+                unlabelled.push(id);
+            }
+        }
+        unlabelled.retain(|id| match records.label_for(id) {
+            Some(label) if derived_label(id).is_some() => {
+                records.set_label(id, label);
+                false
+            }
+            _ => true,
+        });
+        for id in unlabelled {
+            if derived_label(&id).is_some() {
+                tracing::warn!(machine = %id, "share label already in use; issued another");
+            }
+            let label = records.issue_label(&id);
+            records.set_label(&id, label);
+        }
+        records
+    }
+
+    /// Whether machine `id` may hold `label`.
+    fn label_free(&self, label: &str, id: &str) -> bool {
+        self.labels.get(label).is_none_or(|holder| holder == id)
+    }
+
+    /// The label a new machine `id` gets: the one clients derive from its id
+    /// when it has that form, else an issued one. `None` when another machine
+    /// holds the derived label.
+    fn label_for(&self, id: &str) -> Option<String> {
+        match derived_label(id) {
+            Some(label) => self.label_free(&label, id).then_some(label),
+            None => Some(self.issue_label(id)),
+        }
+    }
+
+    /// A label no other machine holds, computed from a hash of `id` so that
+    /// the same machine gets the same one again.
+    fn issue_label(&self, id: &str) -> String {
+        (0u64..)
+            .map(|n| {
+                let input = format!("cua-share-label/v1\n{id}\n{n}");
+                let digest = ring::digest::digest(&ring::digest::SHA256, input.as_bytes());
+                hex::encode(&digest.as_ref()[..8])
+            })
+            .find(|label| self.label_free(label, id))
+            .expect("a free share label")
+    }
+
+    fn set_label(&mut self, id: &str, label: String) {
+        if let Some(r) = self.by_id.get_mut(id) {
+            r.share_label = label.clone();
+            self.labels.insert(label, id.to_owned());
+        }
+    }
+
+    /// Makes `id` hold `record` (`None`: removed), returning what it held.
+    fn put(&mut self, id: &str, record: Option<MachineRecord>) -> Option<MachineRecord> {
+        match record {
+            Some(r) => {
+                self.labels.insert(r.share_label.clone(), id.to_owned());
+                self.by_id.insert(id.to_owned(), r)
+            }
+            None => self.by_id.remove(id),
+        }
+    }
+
+    /// Brings the index in line with machine `id` once a change to it is
+    /// settled: frees `label` if the machine no longer uses it, and gives a
+    /// record that came back another label if its own was taken meanwhile.
+    fn reindex(&mut self, id: &str, label: &str) {
+        let current = self.by_id.get(id).map(|r| r.share_label.clone());
+        if current.as_deref() != Some(label)
+            && self.labels.get(label).is_some_and(|holder| holder == id)
+        {
+            self.labels.remove(label);
+        }
+        if let Some(current) = current {
+            let label = if self.label_free(&current, id) {
+                current
+            } else {
+                self.issue_label(id)
+            };
+            self.set_label(id, label);
+        }
+    }
+}
+
 /// The directory.
 #[derive(Debug, Default)]
 pub struct Directory {
     /// The directory file, written off the request path.
     pub(crate) file: StateFile,
-    records: Mutex<BTreeMap<String, MachineRecord>>,
+    records: Mutex<Records>,
     max_per_account: usize,
     /// Where write failures are counted and reported.
     storage: std::sync::Arc<Storage>,
@@ -223,8 +362,28 @@ pub struct Directory {
 
 /// A change applied in memory whose write is queued.
 struct Committed {
+    id: String,
+    /// The share label of the machine that changed.
+    label: String,
+    /// The change removed the machine.
+    removed: bool,
     durable: Durable,
     undo: MapUndo<String, MachineRecord>,
+}
+
+/// A registration applied in memory whose write is queued: finish it with
+/// [`Directory::finish_register`].
+pub(crate) struct PendingRegistration {
+    committed: Option<Committed>,
+    record: MachineRecord,
+    token: String,
+}
+
+/// The refusal of a new machine id that would share another machine's label.
+pub(crate) fn share_label_conflict() -> DirectoryError {
+    DirectoryError::Conflict(
+        "computer id is too similar to one already in use; register with a new id".into(),
+    )
 }
 
 pub(crate) fn hash_token(token: &str) -> String {
@@ -304,9 +463,9 @@ impl Directory {
             Ok(raw) => {
                 let list: Vec<MachineRecord> = serde_json::from_slice(&raw)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                list.into_iter().map(|r| (r.id.clone(), r)).collect()
+                Records::load(list)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Records::default(),
             Err(e) => return Err(e),
         };
         Ok(Self {
@@ -342,18 +501,22 @@ impl Directory {
     /// failed.
     fn commit(
         &self,
-        records: &mut BTreeMap<String, MachineRecord>,
+        records: &mut Records,
         id: &str,
         record: Option<MachineRecord>,
     ) -> Option<Committed> {
         if records.get(id) == record.as_ref() {
             return None;
         }
-        let before = match &record {
-            Some(r) => records.insert(id.to_owned(), r.clone()),
-            None => records.remove(id),
-        };
+        let before = records.put(id, record.clone());
         Some(Committed {
+            id: id.to_owned(),
+            label: record
+                .as_ref()
+                .or(before.as_ref())
+                .map(|r| r.share_label.clone())
+                .unwrap_or_default(),
+            removed: record.is_none(),
             durable: self.persist(records),
             undo: MapUndo::one(id.to_owned(), before, record),
         })
@@ -365,11 +528,19 @@ impl Directory {
     async fn settle(&self, committed: Option<Committed>) -> Result<(), DirectoryError> {
         let Some(c) = committed else { return Ok(()) };
         match c.durable.await {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                if c.removed {
+                    let mut records = self.records.lock().expect("directory");
+                    records.reindex(&c.id, &c.label);
+                }
+                Ok(())
+            }
             Err(e) => {
                 let mut records = self.records.lock().expect("directory");
+                let undone = c.undo.undo(&mut records.by_id);
+                records.reindex(&c.id, &c.label);
                 // Re-queued only if a later write may carry the change.
-                if c.undo.undo(&mut records) && self.file.last_ok() {
+                if undone && self.file.last_ok() {
                     self.persist(&records).detach();
                 }
                 Err(DirectoryError::Storage(e.to_string()))
@@ -380,6 +551,9 @@ impl Directory {
     /// Registers `id` for `who` (or rotates its token when `who` already
     /// owns it). `confirmed` sets [`MachineRecord::confirmed`] for a brand
     /// new record only; re-registering an existing one leaves it as it is.
+    /// The same goes for [`MachineRecord::share_label`]; a new id whose
+    /// derived label another machine holds is refused, because clients that
+    /// derive the label would hand out links to that other machine.
     /// Returns the record and the new machine token.
     pub async fn register(
         &self,
@@ -389,74 +563,100 @@ impl Directory {
         allow: Option<&[String]>,
         confirmed: bool,
     ) -> Result<(MachineRecord, String), DirectoryError> {
+        let pending = self.begin_register(who, id, name, allow, confirmed)?;
+        self.finish_register(pending).await
+    }
+
+    /// The part of [`Self::register`] that decides and applies the change in
+    /// memory. It never waits on the disk, so a caller can hold the relay's
+    /// `machines` lock across it (`Relay::register_machine`).
+    pub(crate) fn begin_register(
+        &self,
+        who: &Identity,
+        id: &str,
+        name: Option<&str>,
+        allow: Option<&[String]>,
+        confirmed: bool,
+    ) -> Result<PendingRegistration, DirectoryError> {
         if !crate::valid_machine_id(id) {
             return Err(DirectoryError::Invalid("invalid computer id".into()));
         }
         let allow = allow.map(clean_allow).transpose()?;
         let token = new_token();
-        let (committed, out) = {
-            let mut records = self.records.lock().expect("directory");
-            let record = match records.get(id) {
-                Some(existing) if existing.owner.id != who.account => {
-                    return Err(DirectoryError::Conflict(
-                        "computer id registered to another account".into(),
-                    ))
+        let mut records = self.records.lock().expect("directory");
+        let record = match records.get(id) {
+            Some(existing) if existing.owner.id != who.account => {
+                return Err(DirectoryError::Conflict(
+                    "computer id registered to another account".into(),
+                ))
+            }
+            Some(existing) => {
+                let mut r = existing.clone();
+                if let Some(name) = name.map(clean_name).filter(|n| !n.is_empty()) {
+                    r.name = name;
                 }
-                Some(existing) => {
-                    let mut r = existing.clone();
-                    if let Some(name) = name.map(clean_name).filter(|n| !n.is_empty()) {
-                        r.name = name;
-                    }
-                    if let Some(allow) = allow {
-                        r.allow = allow;
-                    }
-                    r.owner.email = who.email.clone().or(r.owner.email);
-                    r.owner.name = who.name.clone().or(r.owner.name);
-                    r.token_sha256 = hash_token(&token);
-                    r
+                if let Some(allow) = allow {
+                    r.allow = allow;
                 }
-                None => {
-                    let owned = records
-                        .values()
-                        .filter(|r| r.owner.id == who.account)
-                        .count();
-                    if owned >= self.max_per_account {
-                        return Err(DirectoryError::Forbidden(format!(
-                            "an account may register at most {} computers",
-                            self.max_per_account
-                        )));
-                    }
-                    MachineRecord {
-                        id: id.to_owned(),
-                        name: name
-                            .map(clean_name)
-                            .filter(|n| !n.is_empty())
-                            .unwrap_or_else(|| id.chars().take(12).collect()),
-                        owner: Owner {
-                            id: who.account.clone(),
-                            email: who.email.clone(),
-                            name: who.name.clone(),
-                        },
-                        allow: allow.unwrap_or_default(),
-                        viewers: Vec::new(),
-                        sharing: true,
-                        stopped_by: None,
-                        token_sha256: hash_token(&token),
-                        created_at: now_secs(),
-                        host: None,
-                        confirmed,
-                        meta: BTreeMap::new(),
-                        hidden_for: Vec::new(),
-                    }
+                r.owner.email = who.email.clone().or(r.owner.email);
+                r.owner.name = who.name.clone().or(r.owner.name);
+                r.token_sha256 = hash_token(&token);
+                r
+            }
+            None => {
+                let owned = records
+                    .values()
+                    .filter(|r| r.owner.id == who.account)
+                    .count();
+                if owned >= self.max_per_account {
+                    return Err(DirectoryError::Forbidden(format!(
+                        "an account may register at most {} computers",
+                        self.max_per_account
+                    )));
                 }
-            };
-            (
-                self.commit(&mut records, id, Some(record.clone())),
-                (record, token),
-            )
+                let Some(share_label) = records.label_for(id) else {
+                    return Err(share_label_conflict());
+                };
+                MachineRecord {
+                    id: id.to_owned(),
+                    share_label,
+                    name: name
+                        .map(clean_name)
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or_else(|| id.chars().take(12).collect()),
+                    owner: Owner {
+                        id: who.account.clone(),
+                        email: who.email.clone(),
+                        name: who.name.clone(),
+                    },
+                    allow: allow.unwrap_or_default(),
+                    viewers: Vec::new(),
+                    sharing: true,
+                    stopped_by: None,
+                    token_sha256: hash_token(&token),
+                    created_at: now_secs(),
+                    host: None,
+                    confirmed,
+                    meta: BTreeMap::new(),
+                    hidden_for: Vec::new(),
+                }
+            }
         };
-        self.settle(committed).await?;
-        Ok(out)
+        Ok(PendingRegistration {
+            committed: self.commit(&mut records, id, Some(record.clone())),
+            record,
+            token,
+        })
+    }
+
+    /// Waits until a registration is on disk (undone if the write failed).
+    /// Returns the record and the new machine token.
+    pub(crate) async fn finish_register(
+        &self,
+        pending: PendingRegistration,
+    ) -> Result<(MachineRecord, String), DirectoryError> {
+        self.settle(pending.committed).await?;
+        Ok((pending.record, pending.token))
     }
 
     /// Marks `id` confirmed (an enrolled device vouched for a machine that
@@ -545,27 +745,41 @@ impl Directory {
         self.records.lock().expect("directory").get(id).cloned()
     }
 
-    /// Inserts a record directly (tests).
-    #[cfg(test)]
-    pub(crate) fn insert_for_test(&self, record: MachineRecord) {
-        self.records
-            .lock()
-            .expect("directory")
-            .insert(record.id.clone(), record);
+    /// The id of the machine that holds share label `label`.
+    pub fn id_for_share_label(&self, label: &str) -> Option<String> {
+        let records = self.records.lock().expect("directory");
+        let id = records.labels.get(label)?;
+        records.contains_key(id).then(|| id.clone())
     }
 
-    /// Looks up every distinct id in `ids` under a single directory lock.
-    pub(crate) fn get_many<'a>(
+    /// Inserts a record directly (tests).
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, mut record: MachineRecord) {
+        let mut records = self.records.lock().expect("directory");
+        let id = record.id.clone();
+        record.share_label = records
+            .label_for(&id)
+            .unwrap_or_else(|| records.issue_label(&id));
+        records.put(&id, Some(record));
+    }
+
+    /// The records of the distinct `ids`, without the detached ones
+    /// ([`Self::is_detached`]), under a single directory lock.
+    pub(crate) fn get_attached<'a>(
         &self,
         ids: impl IntoIterator<Item = &'a str>,
     ) -> HashMap<String, MachineRecord> {
         let records = self.records.lock().expect("directory");
         let mut out = HashMap::new();
         for id in ids {
-            if !out.contains_key(id) {
-                if let Some(r) = records.get(id) {
-                    out.insert(id.to_owned(), r.clone());
-                }
+            if out.contains_key(id) {
+                continue;
+            }
+            let attached = records
+                .get(id)
+                .filter(|r| r.host.as_ref().is_none_or(|h| records.contains_key(h)));
+            if let Some(r) = attached {
+                out.insert(id.to_owned(), r.clone());
             }
         }
         out
@@ -783,6 +997,7 @@ mod tests {
             email: email.map(str::to_owned),
             name: None,
             auth_time: None,
+            issued_at: None,
             mfa: false,
             azp: None,
             orgs: Vec::new(),
@@ -1078,6 +1293,7 @@ mod tests {
             );
             assert_eq!(d.get("machine-0001").unwrap().name, "one");
             assert!(!d.writes_ok());
+            assert_unique(&d);
         }
         // Writable again: the change goes through; an unchanged one writes
         // nothing.
@@ -1101,5 +1317,224 @@ mod tests {
         let before = writes(&storage);
         d.set_host("machine-0001", None).await.unwrap();
         assert_eq!(writes(&storage), before);
+    }
+
+    /// Two ids with the same first 16 characters.
+    const P: &str = "0123456789abcdef";
+
+    fn id(suffix: &str) -> String {
+        format!("{P}{suffix}")
+    }
+
+    fn assert_unique(d: &Directory) {
+        let records = d.records.lock().unwrap();
+        assert_eq!(records.labels.len(), records.len());
+        for r in records.values() {
+            assert!(is_machine_label(&r.share_label), "{r:?}");
+            assert_eq!(records.labels.get(&r.share_label), Some(&r.id));
+        }
+    }
+
+    fn stored(id: &str, created_at: u64, label: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": id, "owner": {"id": format!("owner-{id}")},
+            "token_sha256": id, "created_at": created_at, "share_label": label,
+        })
+    }
+
+    #[tokio::test]
+    async fn a_share_label_belongs_to_its_first_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dir.json");
+        let d = Directory::open(path.clone(), 8).unwrap();
+        let (ada, bob) = (who("ada", None), who("bob", None));
+        let first = id("0000000000000000");
+        let (rec, _) = d.register(&ada, &first, None, None, true).await.unwrap();
+        assert_eq!(rec.share_label, P, "the label existing clients derive");
+        for (who, other) in [(&bob, id("extra")), (&bob, id("")), (&ada, id("1"))] {
+            assert!(matches!(
+                d.register(who, &other, None, None, true).await,
+                Err(DirectoryError::Conflict(_))
+            ));
+            assert!(d.get(&other).is_none());
+            assert_eq!(d.id_for_share_label(P).as_ref(), Some(&first));
+        }
+        // Only the exact label resolves.
+        for other in [&P[..12], &P[..15], first.as_str(), ""] {
+            assert_eq!(d.id_for_share_label(other), None, "{other}");
+        }
+        // Registering again keeps the label; so does a restart.
+        let (again, _) = d.register(&ada, &first, None, None, true).await.unwrap();
+        assert_eq!(again.share_label, P);
+        assert_unique(&d);
+        let d = Directory::open(path, 8).unwrap();
+        assert_eq!(d.id_for_share_label(P).as_ref(), Some(&first));
+        assert!(d.register(&bob, &id("x"), None, None, true).await.is_err());
+        // Once the machine is removed, its label is free.
+        d.remove(&first).await.unwrap();
+        assert_eq!(d.id_for_share_label(P), None);
+        let (rec, _) = d.register(&bob, &id("x"), None, None, true).await.unwrap();
+        assert_eq!(rec.share_label, P);
+        assert_unique(&d);
+    }
+
+    #[tokio::test]
+    async fn ids_that_derive_no_label_get_an_issued_one() {
+        let d = Directory::in_memory(8);
+        let ada = who("ada", None);
+        // Both start with the same 16 characters.
+        let (a, _) = d
+            .register(&ada, "cloud-00000000000000aa", None, None, true)
+            .await
+            .unwrap();
+        let (b, _) = d
+            .register(&ada, "cloud-00000000000000bb", None, None, true)
+            .await
+            .unwrap();
+        assert_ne!(a.share_label, b.share_label);
+        assert_eq!(a.share_label.len(), 16);
+        assert_unique(&d);
+        // The same machine gets the same label again.
+        d.remove(&a.id).await.unwrap();
+        let (again, _) = d.register(&ada, &a.id, None, None, true).await.unwrap();
+        assert_eq!(again.share_label, a.share_label);
+        // An issued label is skipped when a machine already holds it.
+        let d = Directory::in_memory(8);
+        d.register(&ada, &format!("{}ffff", a.share_label), None, None, true)
+            .await
+            .unwrap();
+        let (moved, _) = d.register(&ada, &a.id, None, None, true).await.unwrap();
+        assert_ne!(moved.share_label, a.share_label);
+        assert_unique(&d);
+    }
+
+    #[test]
+    fn concurrent_registrations_never_share_a_label() {
+        let d = Directory::in_memory(64);
+        let start = std::sync::Barrier::new(16);
+        let registered = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for n in 0..16 {
+                let (d, start, registered) = (&d, &start, &registered);
+                s.spawn(move || {
+                    let account = who(&format!("account-{n}"), None);
+                    start.wait();
+                    if d.begin_register(&account, &id(&format!("{n:04}")), None, None, true)
+                        .is_ok()
+                    {
+                        registered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(registered.into_inner(), 1);
+        assert_eq!(d.all().len(), 1);
+        assert_unique(&d);
+    }
+
+    #[tokio::test]
+    async fn stored_records_without_labels_are_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dir.json");
+        let (early, late) = (id("ffff"), id("0000"));
+        let alone = "fedcba9876543210fedcba9876543210";
+        let list = vec![
+            stored(&late, 20, ""),
+            stored(&early, 10, ""),
+            stored(alone, 30, ""),
+            stored("0123456789abcd", 5, ""),
+            stored("machine-0001", 1, ""),
+        ];
+        std::fs::write(&path, serde_json::to_vec(&list).unwrap()).unwrap();
+        let labels = |d: &Directory| -> BTreeMap<String, String> {
+            d.all().into_iter().map(|r| (r.id, r.share_label)).collect()
+        };
+        let d = Directory::open(path.clone(), 8).unwrap();
+        assert_unique(&d);
+        // Links that name one machine keep working; of two machines with the
+        // same prefix, the one registered first keeps it.
+        assert_eq!(d.id_for_share_label(&alone[..16]).as_deref(), Some(alone));
+        assert_eq!(
+            d.id_for_share_label("0123456789abcd").as_deref(),
+            Some("0123456789abcd")
+        );
+        assert_eq!(d.id_for_share_label(P).as_ref(), Some(&early));
+        assert_ne!(d.get(&late).unwrap().share_label, P);
+        // The same outcome at every start, and it is written with the next
+        // change: removing the first machine does not relabel the other.
+        let first = labels(&d);
+        let d = Directory::open(path.clone(), 8).unwrap();
+        assert_eq!(labels(&d), first);
+        d.remove(&early).await.unwrap();
+        let d = Directory::open(path, 8).unwrap();
+        assert_eq!(d.get(&late).unwrap().share_label, first[&late]);
+        assert_eq!(d.id_for_share_label(P), None);
+        assert_unique(&d);
+    }
+
+    #[test]
+    fn stored_labels_are_kept_unique() {
+        let list = |v: Vec<serde_json::Value>| -> Vec<MachineRecord> {
+            serde_json::from_value(v.into()).unwrap()
+        };
+        let d = Directory {
+            records: Mutex::new(Records::load(list(vec![
+                // Holds the label the next one would derive.
+                stored("machine-0001", 9, P),
+                stored(&id("0000"), 1, ""),
+                // The same label twice, and one that is no label.
+                stored("machine-0002", 2, "aaaaaaaaaaaaaaaa"),
+                stored("machine-0003", 3, "aaaaaaaaaaaaaaaa"),
+                stored("machine-0004", 4, "Not.A.Label"),
+            ]))),
+            ..Directory::in_memory(8)
+        };
+        assert_unique(&d);
+        assert_eq!(d.id_for_share_label(P).as_deref(), Some("machine-0001"));
+        assert_eq!(
+            d.id_for_share_label("aaaaaaaaaaaaaaaa").as_deref(),
+            Some("machine-0002")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_machine_keeps_its_label_until_the_removal_is_written() {
+        use futures_util::FutureExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let d = Directory::open(dir.path().join("dir.json"), 8).unwrap();
+        let (ada, bob) = (who("ada", None), who("bob", None));
+        let first = id("0000");
+        d.register(&ada, &first, None, None, true).await.unwrap();
+        let stall = d.file.stall();
+        let mut removal = Box::pin(d.remove(&first));
+        assert!(removal.as_mut().now_or_never().is_none());
+        assert_eq!(d.id_for_share_label(P), None);
+        assert!(matches!(
+            d.begin_register(&bob, &id("x"), None, None, true),
+            Err(DirectoryError::Conflict(_))
+        ));
+        drop(stall);
+        removal.await.unwrap();
+        d.register(&bob, &id("x"), None, None, true).await.unwrap();
+        assert_unique(&d);
+    }
+
+    #[test]
+    fn a_record_that_comes_back_never_takes_a_label_in_use() {
+        let mut records = Records::load(
+            serde_json::from_value(serde_json::json!([stored(&id("0000"), 1, P)])).unwrap(),
+        );
+        let first = records.put(&id("0000"), None).unwrap();
+        records.reindex(&first.id, P);
+        assert!(records.labels.is_empty());
+        let mut second = first.clone();
+        second.id = id("x");
+        records.put(&second.id, Some(second.clone()));
+        records.by_id.insert(first.id.clone(), first.clone());
+        records.reindex(&first.id, P);
+        assert_eq!(records.labels.get(P), Some(&second.id));
+        let moved = &records[&first.id].share_label;
+        assert_ne!(moved, P);
+        assert_eq!(records.labels.get(moved), Some(&first.id));
     }
 }

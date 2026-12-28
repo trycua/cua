@@ -5,10 +5,11 @@
 //! does not bill until someone remembers `cua cloud sweep`.
 //!
 //! One pass is `cua cloud sweep --delete` without `--all` over every
-//! connected cloud: it deletes only Cua's own expired resources and
-//! resources whose Space is gone (after the grace period a create under
-//! way gets), never a live Space, and never anything untagged or another
-//! owner's. A cloud that cannot be reached is reported and the others are
+//! connected cloud, but narrower: it deletes only Cua's own expired
+//! resources and what a failed create left, never anything untagged or
+//! another owner's. A machine within its time that no record accounts for
+//! is named in the log line and left running ([`crate::sweep::UNTRACKED`]).
+//! A cloud that cannot be reached is reported and the others are
 //! still swept. [`CloudManager::auto_sweep`] is the pass; this module is
 //! its schedule and its log line.
 
@@ -64,7 +65,8 @@ pub fn summary(report: &CloudSweepReport) -> Option<String> {
     let deleted = of("deleted");
     let forgotten = of("forgotten");
     let failed = of("failed");
-    if deleted.is_empty() && forgotten.is_empty() && failed.is_empty() {
+    let untracked = of(crate::sweep::UNTRACKED);
+    if deleted.is_empty() && forgotten.is_empty() && failed.is_empty() && untracked.is_empty() {
         return None;
     }
     let list = |rows: &[&cua_sandbox_core::byoc::CloudSweepItem]| {
@@ -88,6 +90,13 @@ pub fn summary(report: &CloudSweepReport) -> Option<String> {
     }
     if !failed.is_empty() {
         parts.push(format!("{} failed ({})", failed.len(), list(&failed)));
+    }
+    if !untracked.is_empty() {
+        parts.push(format!(
+            "{} left running ({})",
+            untracked.len(),
+            list(&untracked)
+        ));
     }
     Some(format!("cloud auto-sweep: {}", parts.join(", ")))
 }

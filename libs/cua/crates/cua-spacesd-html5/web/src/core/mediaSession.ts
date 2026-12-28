@@ -115,6 +115,14 @@ export interface MediaSessionOptions {
   scrollNeedsFocus?: boolean;
   /** An input acknowledgement (`delivered`, `error`, `through_sequence`). */
   onInputAck?: (payload: Record<string, unknown>) => void;
+  /** Called before forwarding a paste shortcut (`Ctrl+V`, `Cmd+V`,
+   * `Ctrl/Cmd+Shift+V`, `Shift+Insert`) so the caller can transfer the local
+   * clipboard first. Subsequent input waits in FIFO order until it settles or
+   * `pasteWaitMs` elapses; failures never block or drop input. */
+  onBeforePaste?: () => Promise<unknown> | void;
+  /** Maximum time (ms) a paste shortcut waits for `onBeforePaste` before
+   * forwarding the keys anyway (default 2000). */
+  pasteWaitMs?: number;
 }
 
 /** One drawn frame's times, `performance.now()` ms. */
@@ -147,6 +155,12 @@ const KEYFRAME_RETRY_MS = 1000;
 /** A decoder with more than this many queued frames is overloaded. */
 const MAX_DECODE_QUEUE = 4;
 const POINTER_MOVE_INTERVAL_MS = 16;
+/** Default maximum wait (ms) for `onBeforePaste` before releasing keys anyway. */
+export const DEFAULT_PASTE_WAIT_MS = 2_000;
+
+type HeldInputEntry =
+  | { kind: "input"; event: InteractiveInputEvent; trackHeld: boolean }
+  | { kind: "paste"; events: InteractiveInputEvent[] };
 
 export class MediaSession {
   private socket: WebSocket | null = null;
@@ -191,6 +205,9 @@ export class MediaSession {
   private lastMove = 0;
   private readonly detachInput: Array<() => void> = [];
   private readonly heldKeys = new HeldKeys();
+  private heldInput: HeldInputEntry[] | null = null;
+  private pasteTimer: number | null = null;
+  private pasteGeneration = 0;
   private geometryRevision = 0;
 
   // audio
@@ -267,8 +284,9 @@ export class MediaSession {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    // Input still queued goes out before the socket closes, and the Space
-    // must not keep a key held past this session.
+    // Drop input still waiting on an in-flight paste so it cannot reach a
+    // closing stream, flush everything already queued, and release held keys.
+    this.dropHeldInput();
     this.flushInput();
     this.releaseHeldKeys();
     for (const off of this.detachInput.splice(0)) off();
@@ -306,14 +324,7 @@ export class MediaSession {
 
   /** Queue an input event (also used by tests and programmatic typing). */
   queueInput(event: InteractiveInputEvent): void {
-    if (!this.options.interactive) return;
-    this.pending.push(event);
-    if (this.flushScheduled) return;
-    this.flushScheduled = true;
-    queueMicrotask(() => {
-      this.flushScheduled = false;
-      this.flushInput();
-    });
+    this.enqueue(event, false);
   }
 
   // ---------------------------------------------------------------- socket
@@ -347,6 +358,7 @@ export class MediaSession {
 
   private onClose(code: number): void {
     this.socket = null;
+    this.dropHeldInput();
     if (this.stopped) return;
     // A fresh attach resends a keyframe; drop decoder state tied to this socket.
     this.discardDecoder();
@@ -693,6 +705,104 @@ export class MediaSession {
 
   // ---------------------------------------------------------------- input
 
+  private enqueue(event: InteractiveInputEvent, trackHeld: boolean): void {
+    if (!this.options.interactive || this.stopped) return;
+    if (this.heldInput !== null) {
+      this.heldInput.push({ kind: "input", event, trackHeld });
+      return;
+    }
+    this.pushPending(event, trackHeld);
+    this.scheduleFlush();
+  }
+
+  private pushPending(event: InteractiveInputEvent, trackHeld: boolean): void {
+    if (trackHeld) this.heldKeys.note(event);
+    this.pending.push(event);
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushScheduled) return;
+    this.flushScheduled = true;
+    queueMicrotask(() => {
+      this.flushScheduled = false;
+      this.flushInput();
+    });
+  }
+
+  private queuePaste(events: InteractiveInputEvent[]): void {
+    if (!this.options.interactive || this.stopped) return;
+    if (!this.sessionId || this.opened?.policy === "view_only" || !this.options.onBeforePaste) {
+      for (const event of events) this.enqueue(event, true);
+      return;
+    }
+    if (this.heldInput !== null) {
+      this.heldInput.push({ kind: "paste", events });
+      return;
+    }
+    this.beginPaste(events);
+  }
+
+  private beginPaste(events: InteractiveInputEvent[]): HeldInputEntry[] | null {
+    // Anything already queued (such as the modifier key-down) came before this paste.
+    this.flushInput();
+    this.heldInput = events.map((event) => ({ kind: "input", event, trackHeld: true }));
+    this.pasteGeneration += 1;
+    const generation = this.pasteGeneration;
+    let result: Promise<unknown> | void;
+    try {
+      result = this.options.onBeforePaste?.();
+    } catch {
+      this.releaseHeldInput(generation);
+      return this.heldInput;
+    }
+    if (!result || typeof (result as Promise<unknown>).then !== "function") {
+      this.releaseHeldInput(generation);
+      return this.heldInput;
+    }
+    const waitMs = Math.max(0, this.options.pasteWaitMs ?? DEFAULT_PASTE_WAIT_MS);
+    this.pasteTimer = window.setTimeout(() => {
+      this.pasteTimer = null;
+      this.releaseHeldInput(generation);
+    }, waitMs);
+    Promise.resolve(result).then(
+      () => this.releaseHeldInput(generation),
+      () => this.releaseHeldInput(generation),
+    );
+    return this.heldInput;
+  }
+
+  private releaseHeldInput(generation: number): void {
+    if (generation !== this.pasteGeneration || this.stopped || this.heldInput === null) return;
+    if (this.pasteTimer !== null) {
+      window.clearTimeout(this.pasteTimer);
+      this.pasteTimer = null;
+    }
+    const held = this.heldInput;
+    this.heldInput = null;
+    for (let i = 0; i < held.length; i += 1) {
+      const entry = held[i]!;
+      if (entry.kind === "input") {
+        this.pushPending(entry.event, entry.trackHeld);
+      } else {
+        const nextHeld = this.beginPaste(entry.events);
+        if (nextHeld !== null) {
+          nextHeld.push(...held.slice(i + 1));
+          return;
+        }
+      }
+    }
+    this.flushInput();
+  }
+
+  private dropHeldInput(): void {
+    this.heldInput = null;
+    this.pasteGeneration += 1;
+    if (this.pasteTimer !== null) {
+      window.clearTimeout(this.pasteTimer);
+      this.pasteTimer = null;
+    }
+  }
+
   private flushInput(): void {
     if (!this.sessionId || this.opened?.policy === "view_only") {
       this.pending = [];
@@ -768,29 +878,38 @@ export class MediaSession {
       { passive: false },
     );
     const sides = new CommandSides();
-    const send = (input: InteractiveInputEvent | null, asSuper: boolean) => {
-      if (!input) return;
-      const sent = this.options.metaAsControl && !asSuper ? commandAsControl(input) : input;
-      this.heldKeys.note(sent);
-      this.queueInput(sent);
+    const mapSent = (input: InteractiveInputEvent | null, asSuper: boolean): InteractiveInputEvent | null => {
+      if (!input) return null;
+      return this.options.metaAsControl && !asSuper ? commandAsControl(input) : input;
     };
     on("keydown", (event) => {
       event.preventDefault();
       const asSuper = sides.rightOnly(event, "down");
-      send(keyEventToInput(event, "down"), asSuper);
+      const events: InteractiveInputEvent[] = [];
+      const down = mapSent(keyEventToInput(event, "down"), asSuper);
+      if (down) events.push(down);
       if (this.options.wholeCommandChords && event.metaKey && !MODIFIER_KEYS.has(event.key)) {
-        send(keyEventToInput(event, "up"), asSuper);
+        const up = mapSent(keyEventToInput(event, "up"), asSuper);
+        if (up) events.push(up);
       }
+      if (events.length === 0) return;
+      if (this.options.onBeforePaste && isPasteShortcut(event, Boolean(this.options.metaAsControl && asSuper))) {
+        this.queuePaste(events);
+        return;
+      }
+      for (const sent of events) this.enqueue(sent, true);
     });
     on("keyup", (event) => {
       event.preventDefault();
-      send(keyEventToInput(event, "up"), sides.rightOnly(event, "up"));
+      const sent = mapSent(keyEventToInput(event, "up"), sides.rightOnly(event, "up"));
+      if (sent) this.enqueue(sent, true);
     });
     // Focus loss (a click elsewhere, the window deactivated, a host shortcut
     // such as Super+N that moves focus away): the key-ups go elsewhere, so
     // the Space would keep those keys held. Release them now.
     on("blur", () => {
       sides.reset();
+      this.dropHeldInput();
       this.releaseHeldKeys();
     });
   }
@@ -803,8 +922,9 @@ export class MediaSession {
     const releases = this.heldKeys.releaseAll();
     if (releases.length === 0) return;
     this.flushInput();
+    if (!this.options.interactive) return;
     for (const event of releases) {
-      this.queueInput(event);
+      this.pushPending(event, false);
       this.flushInput();
     }
   }
@@ -812,6 +932,26 @@ export class MediaSession {
 
 /** Keys that only change the modifiers. */
 const MODIFIER_KEYS = new Set(["Meta", "OS", "Shift", "Alt", "Control"]);
+
+/**
+ * Whether a key-down is a paste shortcut (`Ctrl+V`, `Ctrl+Shift+V`, `Cmd+V`,
+ * `Cmd+Shift+V`, or `Shift+Insert`). `asSuper` excludes right ⌘ held alone
+ * when `metaAsControl` forwards it as Super instead of Control.
+ */
+export function isPasteShortcut(
+  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "shiftKey" | "altKey" | "repeat"> & {
+    getModifierState?: (key: string) => boolean;
+  },
+  asSuper = false,
+): boolean {
+  if (event.repeat || event.altKey || event.getModifierState?.("AltGraph")) return false;
+  const key = event.key.toLowerCase();
+  if (key === "insert") return event.shiftKey && !event.ctrlKey && !event.metaKey;
+  if (key !== "v") return false;
+  if (event.ctrlKey === event.metaKey) return false;
+  if (event.metaKey && asSuper) return false;
+  return true;
+}
 
 /** A key as a Linux or Windows guest takes it from a Mac: ⌘ as Control. */
 export function commandAsControl(input: InteractiveInputEvent): InteractiveInputEvent {

@@ -21,6 +21,7 @@ mod lsp;
 mod objectstore;
 pub mod prewarm;
 mod secrets;
+mod sigv4;
 mod snapshots;
 mod socketio;
 mod ssh;
@@ -266,14 +267,19 @@ impl Daytona {
         }
     }
 
-    /// A record of the caller by id or name.
+    /// A record of the caller by id (exact match first) or name.
     pub async fn find(&self, key: &KeyEntry, id_or_name: &str) -> Option<Record> {
         let kid = key.id();
-        self.store.all().await.into_iter().find(|r| {
-            r.key_id == kid
-                && (r.id == id_or_name
-                    || r.extra.get("name").and_then(Value::as_str) == Some(id_or_name))
-        })
+        if let Some(r) = self.store.get(id_or_name).await
+            && r.key_id == kid
+        {
+            return Some(r);
+        }
+        self.store
+            .find(|r| {
+                r.key_id == kid && r.extra.get("name").and_then(Value::as_str) == Some(id_or_name)
+            })
+            .await
     }
 
     pub async fn spacesd(
@@ -467,7 +473,7 @@ pub struct Ports(pub Arc<Daytona>);
 
 #[async_trait::async_trait]
 impl crate::host::PortResolver for Ports {
-    async fn traffic_token(&self, id: &str) -> Option<(String, String)> {
+    async fn traffic_token(&self, id: &str, _port: u16) -> Option<(String, String)> {
         if self.0.signed.lock().await.contains_key(id) {
             return None;
         }
@@ -483,13 +489,8 @@ impl crate::host::PortResolver for Ports {
         StatusCode::UNAUTHORIZED
     }
 
-    async fn alternative_credential(&self, id: &str, head: &[u8]) -> bool {
-        let Some(key) = crate::host::header_value(head, "authorization")
-            .and_then(|v| v.strip_prefix("Bearer ").map(|k| k.trim().to_string()))
-        else {
-            return false;
-        };
-        let Some(entry) = self.0.keys.read().await.find(&key).cloned() else {
+    async fn alternative_credential(&self, id: &str, _port: u16, headers: &HeaderMap) -> bool {
+        let Some(entry) = self.0.caller(headers).await else {
             return false;
         };
         self.0
@@ -497,6 +498,12 @@ impl crate::host::PortResolver for Ports {
             .get(id)
             .await
             .is_some_and(|r| r.key_id == entry.id())
+    }
+
+    async fn guest_headers(&self, _id: &str, _port: u16, headers: &mut HeaderMap) {
+        headers.remove("x-daytona-preview-token");
+        let keys = self.0.keys.read().await;
+        crate::host::drop_secret(headers, "authorization", |t| keys.find(t).is_some());
     }
 
     async fn resolve(&self, id: &str, port: u16) -> Result<String, (StatusCode, String)> {
@@ -526,5 +533,132 @@ impl crate::host::PortResolver for Ports {
                     format!("port {port} is not reachable: {e}"),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::mock::MockBackend;
+    use crate::state::OnTimeout;
+    use std::collections::BTreeMap;
+
+    fn test_key(raw: &str) -> KeyEntry {
+        KeyEntry {
+            key: raw.into(),
+            label: "test".into(),
+            daemon: None,
+            token: None,
+        }
+    }
+
+    fn test_record(id: &str, key: &KeyEntry, name: Option<&str>, started_at_ms: u64) -> Record {
+        let mut extra = serde_json::Map::new();
+        if let Some(n) = name {
+            extra.insert("name".into(), json!(n));
+        }
+        Record {
+            id: id.into(),
+            cua_name: format!("daytona-{id}"),
+            key_id: key.id(),
+            identity_daemon: None,
+            identity_token: None,
+            template_id: "base".into(),
+            alias: None,
+            metadata: BTreeMap::new(),
+            env_vars: BTreeMap::new(),
+            access_token: "tok".into(),
+            traffic_token: None,
+            started_at_ms,
+            end_at_ms: None,
+            on_timeout: OnTimeout::Pause,
+            delete_after_pause_ms: None,
+            hard_end_at_ms: None,
+            auto_resume: false,
+            paused: false,
+            internet: true,
+            cpus: 1,
+            memory_mb: 1024,
+            disk_mb: 0,
+            held_checkpoint: None,
+            extra,
+        }
+    }
+
+    fn test_daytona(dir: &std::path::Path) -> (Arc<Daytona>, Arc<Store>) {
+        let store = Store::open(None).unwrap();
+        let backend = Arc::new(MockBackend::new());
+        let keys = Arc::new(RwLock::new(Keys::default()));
+        let cfg = DaytonaConfig {
+            toolbox_url: "http://127.0.0.1:0/api/toolbox".into(),
+            preview_domain: "daytona.localhost:0".into(),
+            default_user: "daytona".into(),
+            create_default_user: false,
+            snapshots_file: None,
+            dir: Some(dir.to_path_buf()),
+        };
+        let d = Daytona::new(cfg, backend, store.clone(), keys, HashMap::new());
+        (d, store)
+    }
+
+    #[tokio::test]
+    async fn find_resolves_by_id_then_name_within_caller_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, store) = test_daytona(dir.path());
+        let ka = test_key("dtn_key_a");
+        let kb = test_key("dtn_key_b");
+
+        store
+            .insert(test_record("id-alpha", &ka, Some("alpha"), 10))
+            .await;
+        store.insert(test_record("id-unnamed", &ka, None, 20)).await;
+        // Another key's sandbox whose id matches a name owned by key B.
+        store
+            .insert(test_record("shared-id", &ka, Some("owner-a"), 30))
+            .await;
+        store
+            .insert(test_record("id-beta", &kb, Some("shared-id"), 40))
+            .await;
+
+        assert_eq!(d.find(&ka, "id-alpha").await.unwrap().id, "id-alpha");
+        assert_eq!(d.find(&ka, "alpha").await.unwrap().id, "id-alpha");
+        assert_eq!(d.find(&ka, "id-unnamed").await.unwrap().id, "id-unnamed");
+        assert!(d.find(&ka, "missing").await.is_none());
+
+        // Key B cannot see key A's sandbox by id or name.
+        assert!(d.find(&kb, "id-alpha").await.is_none());
+        assert!(d.find(&kb, "owner-a").await.is_none());
+        // Key B's own sandbox named after key A's id is still found via fallback.
+        assert_eq!(d.find(&kb, "shared-id").await.unwrap().id, "id-beta");
+    }
+
+    #[tokio::test]
+    async fn find_prefers_exact_id_over_earlier_matching_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (d, store) = test_daytona(dir.path());
+        let k = test_key("dtn_key_prec");
+
+        store
+            .insert(test_record("0001-named", &k, Some("target"), 10))
+            .await;
+        store
+            .insert(test_record("target", &k, Some("other"), 20))
+            .await;
+
+        assert_eq!(d.find(&k, "target").await.unwrap().id, "target");
+
+        // Duplicate names break ties by earliest (started_at_ms, id).
+        store
+            .insert(test_record("dup-b", &k, Some("dup"), 50))
+            .await;
+        store
+            .insert(test_record("dup-a", &k, Some("dup"), 50))
+            .await;
+        store
+            .insert(test_record("dup-c", &k, Some("dup"), 40))
+            .await;
+        assert_eq!(d.find(&k, "dup").await.unwrap().id, "dup-c");
+        store.remove("dup-c").await;
+        assert_eq!(d.find(&k, "dup").await.unwrap().id, "dup-a");
     }
 }

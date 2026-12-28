@@ -9,7 +9,7 @@ pub mod foreground;
 mod loan;
 mod machine;
 mod undo;
-use crate::tool::DesktopLease;
+use crate::lanes::DesktopLease;
 pub(crate) use loan::acquired;
 use loan::Owner;
 pub use loan::{
@@ -68,6 +68,8 @@ tokio::task_local! {
 
 /// The SDK executor and native blocking workers carry this in memory. The
 /// outer request alone owns cancellation. Cloning the watch cannot extend it.
+type DisplayFrameSlot = Arc<std::sync::Mutex<Option<(std::path::PathBuf, std::path::PathBuf)>>>;
+
 #[derive(Clone, Default)]
 pub struct Dispatch {
     pub(crate) mode: DesktopMode,
@@ -79,8 +81,9 @@ pub struct Dispatch {
     pub(crate) observer: bool,
     pub(crate) step_result: Option<Arc<OnceLock<cua_driver_contract::ActionResult>>>,
     pub(crate) previous_open: Option<Window>,
-    pub(crate) report_end: Option<Arc<crate::window_observation::ReportEnd>>,
+    pub(crate) window_report: Option<Arc<crate::window_observation::WindowReport>>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
+    display_frame: Option<DisplayFrameSlot>,
 }
 
 impl Dispatch {
@@ -96,17 +99,6 @@ impl Dispatch {
     /// registry can also take an idle lane without queuing behind a worker.
     pub fn try_lease(&self) -> Option<DesktopLease> {
         self.call.clone().or_else(DesktopLease::try_claim)
-    }
-
-    pub(crate) fn for_tool(mut self, name: &str, args: &serde_json::Value) -> Self {
-        if args["delivery_mode"] == "background" {
-            self.mode = DesktopMode::Background;
-        }
-        if self.mode == DesktopMode::Foreground {
-            self.cursor_requested = matches!(name, "set_agent_cursor" | "get_agent_cursor_state")
-                || crate::agent_cursor::explicit_cursor(args);
-        }
-        self
     }
 
     pub fn draw_cursor() -> bool {
@@ -133,6 +125,21 @@ impl Dispatch {
         }
     }
 
+    pub(crate) fn for_session_tool(
+        mut self,
+        name: &str,
+        delivery: Option<crate::action_record::RequestedDelivery>,
+        key: &str,
+    ) -> Self {
+        if delivery == Some(crate::action_record::RequestedDelivery::Background) {
+            self.mode = DesktopMode::Background;
+        }
+        if self.mode == DesktopMode::Foreground {
+            self.cursor_requested = matches!(name, "set_agent_cursor" | "get_agent_cursor_state")
+                || crate::agent_cursor::explicit_for(key);
+        }
+        self
+    }
     pub(crate) fn for_target(mut self, target: Window) -> Self {
         self.target = target;
         self
@@ -147,6 +154,29 @@ impl Dispatch {
 
     pub fn target(&self) -> Window {
         self.target
+    }
+
+    /// Attach a single-use `(socket_dir, frame_path)` display-frame handoff to
+    /// the current request scope so a blocking window capture worker spawned
+    /// via [`spawn_blocking`] can consume it at most once.
+    pub fn with_display_frame<F: Future>(
+        root: std::path::PathBuf,
+        path: std::path::PathBuf,
+        future: F,
+    ) -> impl Future<Output = F::Output> {
+        let mut context = Self::current();
+        context.display_frame = Some(Arc::new(std::sync::Mutex::new(Some((root, path)))));
+        context.scope(future)
+    }
+
+    /// Take the single-use `(socket_dir, frame_path)` attached to the current
+    /// request scope, returning `None` if absent or already consumed.
+    pub fn take_display_frame() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+        CURRENT
+            .try_with(|d| d.display_frame.clone())
+            .ok()
+            .flatten()
+            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
     }
 
     pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
@@ -164,4 +194,26 @@ pub fn spawn_blocking<T: Send + 'static>(
 ) -> tokio::task::JoinHandle<T> {
     let context = Dispatch::current();
     tokio::task::spawn_blocking(move || context.run(work))
+}
+
+#[cfg(test)]
+mod display_frame_tests {
+    use super::{spawn_blocking, Dispatch};
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn display_frame_propagates_to_spawn_blocking_and_is_single_use() {
+        assert_eq!(Dispatch::take_display_frame(), None);
+        let root = PathBuf::from("/var/tmp/sockdir");
+        let path = PathBuf::from("/var/tmp/sockdir/stage/frame.png");
+        let (first, second) = Dispatch::with_display_frame(root.clone(), path.clone(), async {
+            let first = spawn_blocking(Dispatch::take_display_frame).await.unwrap();
+            let second = spawn_blocking(Dispatch::take_display_frame).await.unwrap();
+            (first, second)
+        })
+        .await;
+        assert_eq!(first, Some((root, path)));
+        assert_eq!(second, None);
+        assert_eq!(Dispatch::take_display_frame(), None);
+    }
 }

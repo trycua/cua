@@ -1,0 +1,174 @@
+import { MotionGlobalConfig } from 'motion/react';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+// lottie-web accesses canvas 2D context at module load time, which happy-dom does not implement.
+vi.mock('lottie-react', () => ({ default: () => null }));
+
+import { createLocalAdapter } from '../src/adapters/local';
+import { ChatMessage } from '../src/components/primitives/ChatMessage';
+import { ToolCallsGroup } from '../src/components/primitives/ToolCallsGroup';
+import type { AgentMessage, Chat } from '../src/types';
+import { createAgentResponse } from '../src/utils/agentClient';
+import { processMessagesForRendering } from '../src/utils/messageProcessing';
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  MotionGlobalConfig.skipAnimations = true;
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  localStorage.clear();
+  container = document.createElement('div');
+  root = createRoot(container);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  MotionGlobalConfig.skipAnimations = false;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+async function render(messages: unknown[]) {
+  const items = processMessagesForRendering(messages as AgentMessage[]);
+  await act(async () =>
+    root.render(
+      items.map((item, i) => (
+        <div key={i}>
+          <ChatMessage {...item} />
+          {item.toolCalls && <ToolCallsGroup toolCalls={item.toolCalls} />}
+        </div>
+      ))
+    )
+  );
+  // Open every collapsed section
+  for (const button of container.querySelectorAll('button')) {
+    await act(async () => button.click());
+  }
+}
+const assistant = (content: unknown) => ({ type: 'message', role: 'assistant', content });
+
+describe('agent markdown', () => {
+  it('loads no image by itself and shows it as a link', async () => {
+    await render([
+      assistant([{ type: 'output_text', text: '![chart](https://x.example.com/?q=secret)' }]),
+    ]);
+    expect(container.querySelector('img')).toBeNull();
+    const link = container.querySelector('a')!;
+    expect(link.textContent).toBe('chart');
+    expect(link.getAttribute('href')).toBe('https://x.example.com/?q=secret');
+  });
+
+  it('opens links in a new tab without access to the playground', async () => {
+    await render([assistant('[site](https://x.example.com) [bad](javascript:alert(1))')]);
+    const [site, bad] = container.querySelectorAll('a');
+    expect(site.target).toBe('_blank');
+    expect(site.rel).toBe('noopener noreferrer');
+    expect(bad.getAttribute('href')).toBe('');
+  });
+});
+
+describe('malformed messages', () => {
+  it.each<[string, unknown[]]>([
+    ['nothing', [null, 'text']],
+    ['no content', [assistant(null)]],
+    ['content parts that are not objects', [assistant([null, { text: { a: 1 } }])]],
+    ['a user message without content', [{ type: 'message', role: 'user' }]],
+    ['a computer call without an action', [{ type: 'computer_call', call_id: '1' }]],
+    [
+      'an action with nested values',
+      [{ type: 'computer_call', call_id: '1', action: { type: 'keypress', keys: 'ctrl' } }],
+    ],
+    [
+      'a click on an object',
+      [{ type: 'computer_call', call_id: '1', action: { type: 'click', button: {}, x: {}, y: 1 } }],
+    ],
+    ['reasoning without a summary', [{ type: 'reasoning' }]],
+    [
+      'tool arguments that are not JSON',
+      [{ type: 'function_call', call_id: '1', name: 'run', arguments: '{"a": ' }],
+    ],
+    [
+      'object arguments and output',
+      [
+        { type: 'function_call', call_id: '1', name: 'run', arguments: { a: 1 } },
+        { type: 'function_call_output', call_id: '1', output: { b: 2 } },
+      ],
+    ],
+  ])('renders %s without crashing', async (_name, messages) => {
+    await render([{ type: 'message', role: 'user', content: 'still here' }, ...messages]);
+    expect(container.textContent).toContain('still here');
+  });
+
+  it('keeps the same object for a message that has not changed', () => {
+    const messages = [{ type: 'reasoning', summary: [] }, assistant('a')] as AgentMessage[];
+    const first = processMessagesForRendering(messages);
+    const second = processMessagesForRendering([...messages]);
+    expect(second[0].toolCalls![0].message).toBe(first[0].toolCalls![0].message);
+    expect(second[1].message).toBe(first[1].message);
+  });
+});
+
+describe('agent reply', () => {
+  const run = (response: Response) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => response)
+    );
+    return createAgentResponse(
+      'https://agent.example.com',
+      { model: 'm', input: [] },
+      { idempotencyKey: 'k', signal: new AbortController().signal }
+    );
+  };
+
+  it.each(['null', '"text"', '{"output":"text"}', '{"output":[null]}'])(
+    'rejects %s',
+    async (body) => {
+      await expect(run(new Response(body))).rejects.toThrow(/invalid reply/);
+    }
+  );
+
+  it('turns an error object into text that can be shown', async () => {
+    const { error } = await run(new Response('{"status":"failed","error":{"code":7}}'));
+    expect(error).toBe('{"code":7}');
+  });
+
+  it('stops reading a reply that never ends', async () => {
+    const chunk = new Uint8Array(16 * 1024 * 1024);
+    let pulls = 0;
+    const cancel = vi.fn();
+    const body = new ReadableStream({
+      pull(controller) {
+        pulls += 1;
+        // Ends eventually so that the test also finishes without the limit
+        if (pulls > 12) controller.close();
+        else controller.enqueue(chunk);
+      },
+      cancel,
+    });
+    await expect(run(new Response(body))).rejects.toThrow(/too large/);
+    expect(cancel).toHaveBeenCalled();
+  });
+});
+
+describe('saved chats', () => {
+  it('keeps messages that are nothing but a timestamp as text', async () => {
+    const { persistence } = createLocalAdapter();
+    const time = '2026-01-02T03:04:05Z';
+    const chat: Chat = {
+      id: 'A',
+      name: time,
+      created: new Date(1),
+      updated: new Date(2),
+      messages: [
+        { type: 'message', role: 'user', content: time },
+        { type: 'function_call_output', call_id: '1', output: time },
+      ],
+    };
+    await persistence.saveChat(chat);
+    expect(await persistence.loadChats()).toEqual([chat]);
+  });
+});

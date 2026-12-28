@@ -315,7 +315,7 @@ fn harness_appkit_pending_snapshot_cannot_retarget_token() {
             serde_json::to_vec_pretty(&after_old).unwrap(),
         )
         .unwrap();
-        let (second, _publication_driver) = capture.finish(&output.join("snapshot-pending.png"));
+        let (second, mut publication_driver) = capture.finish(&output.join("snapshot-pending.png"));
         assert!(
             !second.is_error(),
             "replacement native snapshot: {}",
@@ -328,7 +328,7 @@ fn harness_appkit_pending_snapshot_cannot_retarget_token() {
             "fixture must replace the exact index addressed by the old token"
         );
         let fresh = element_token_by_id(&second, "snapshot-replacement");
-        let recovered = driver.call(
+        let recovered = publication_driver.call(
             "click",
             serde_json::json!({
                 "pid": harness.pid, "window_id": window, "element_token": fresh,
@@ -476,10 +476,8 @@ fn harness_appkit_cached_click_cannot_press_behind_sheet() {
                 "clicked behind sheet: {}",
                 refused.text()
             );
-            assert_eq!(
-                refused.structured()["refusal"]["code"],
-                "stale_element_token"
-            );
+            assert_eq!(refused.structured()["refusal"]["code"], "target_occluded");
+            assert_eq!(refused.structured()["reason"], "behind_sheet");
         }
         std::fs::write(directory.path().join("command"), "checkpoint").unwrap();
         let after = fixture_state(directory.path(), |s| s["checkpoint"] == true);

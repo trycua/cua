@@ -218,7 +218,17 @@ try {
       ['browser_cdp', 'browser_prepare', 'get_browser_state']
     );
     const bind = tools.find((tool) => tool.name === 'get_browser_state').inputSchema;
-    assert.deepEqual(Object.keys(bind.properties).sort(), ['pid', 'refresh_target_id', 'session', 'window_id']);
+    assert.deepEqual(Object.keys(bind.properties).sort(), [
+      'include_screenshot',
+      'include_snapshot',
+      'pid',
+      'query',
+      'refresh_target_id',
+      'region',
+      'session',
+      'tab_id',
+      'window_id',
+    ]);
     assert.equal(bind.additionalProperties, false);
     assert(tools.some((tool) => tool.name === 'get_config'));
     const config = await client.callTool({ name: 'get_config', arguments: {} });

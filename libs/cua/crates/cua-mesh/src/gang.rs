@@ -58,6 +58,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::Path;
+use crate::key::{os_random, write_private};
 use crate::node::Mesh;
 use crate::proto;
 
@@ -106,17 +107,24 @@ pub fn private_address(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// A registered port; unregistered on drop.
+/// A registered port; unregistered on drop, unless a newer registration of
+/// the port took its place.
 #[derive(Debug)]
 pub struct Registration {
-    path: PathBuf,
+    registry: PortRegistry,
+    /// What this registration wrote (it names a random id).
+    text: String,
     /// The port.
     pub port: u16,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let _lock = self.registry.lock();
+        let path = self.registry.file(self.port);
+        if std::fs::read_to_string(&path).is_ok_and(|t| t == self.text) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -128,6 +136,21 @@ impl PortRegistry {
 
     fn file(&self, port: u16) -> PathBuf {
         self.dir.join(port.to_string())
+    }
+
+    /// Holds the registry against other processes (and other registrations
+    /// here) while its files are checked and changed. Released on drop.
+    fn lock(&self) -> io::Result<std::fs::File> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let f = opts.open(self.dir.join(".lock"))?;
+        f.lock()?;
+        Ok(f)
     }
 
     /// Registers `port` for this process (`label` says what for, e.g.
@@ -157,7 +180,7 @@ impl PortRegistry {
             ));
         }
         create_private_dir(&self.dir)?;
-        let path = self.file(port);
+        let _lock = self.lock()?;
         if let Some(holder) = self.holder(port)
             && holder != std::process::id()
         {
@@ -175,8 +198,13 @@ impl PortRegistry {
         if let Some(t) = target {
             text.push_str(&format!("target {t}\n"));
         }
-        write_private(&path, text.as_bytes())?;
-        Ok(Registration { path, port })
+        text.push_str(&format!("id {}\n", hex::encode(os_random::<8>())));
+        write_private(&self.file(port), text.as_bytes())?;
+        Ok(Registration {
+            registry: self.clone(),
+            text,
+            port,
+        })
     }
 
     /// Where a peer's stream to `port` goes, while a live process holds
@@ -257,22 +285,6 @@ fn create_private_dir(dir: &FsPath) -> io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
-}
-
-fn write_private(path: &FsPath, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write as _;
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(&tmp)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    std::fs::rename(&tmp, path)
 }
 
 /// A control request.
@@ -390,7 +402,18 @@ pub struct ForwardInfo {
 #[derive(Debug)]
 pub struct ControlClient {
     stream: tokio::io::BufReader<tokio::net::UnixStream>,
+    /// A request went out and its reply was not read (it took too long, or
+    /// the caller gave up): the next line answers that one, not a new one.
+    unanswered: bool,
 }
+
+/// How long an answer that needs no other machine may take.
+#[cfg(unix)]
+const ANSWER_WAIT: Duration = Duration::from_secs(10);
+
+/// The longest control request.
+#[cfg(unix)]
+const MAX_REQUEST: usize = 4096;
 
 #[cfg(unix)]
 impl ControlClient {
@@ -399,6 +422,7 @@ impl ControlClient {
         let stream = tokio::net::UnixStream::connect(path).await?;
         Ok(Self {
             stream: tokio::io::BufReader::new(stream),
+            unanswered: false,
         })
     }
 
@@ -415,21 +439,35 @@ impl ControlClient {
         port: u16,
         bind: Option<std::net::IpAddr>,
     ) -> Result<ForwardInfo, String> {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
         let req = ControlRequest::Forward {
             machine: machine.to_owned(),
             port,
             bind,
         };
-        let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        let wait = MACHINE_WAIT + DIRECT_WAIT + Duration::from_secs(10);
+        let reply = self.ask(&req, wait).await?;
+        Ok(ForwardInfo {
+            local: reply.local.ok_or("mesh control: an empty answer")?,
+            path: reply.path.unwrap_or_default(),
+            peer: reply.peer.unwrap_or_default(),
+        })
+    }
+
+    /// One request, one reply within `wait`.
+    async fn ask(&mut self, req: &ControlRequest, wait: Duration) -> Result<ControlReply, String> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        if self.unanswered {
+            return Err("mesh control: an earlier request got no answer; connect again".into());
+        }
+        let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
         line.push('\n');
+        self.unanswered = true;
         self.stream
             .get_mut()
             .write_all(line.as_bytes())
             .await
             .map_err(|e| format!("mesh control: {e}"))?;
         let mut reply = String::new();
-        let wait = MACHINE_WAIT + DIRECT_WAIT + Duration::from_secs(10);
         let n = tokio::time::timeout(wait, self.stream.read_line(&mut reply))
             .await
             .map_err(|_| "mesh control: no answer".to_string())?
@@ -437,37 +475,7 @@ impl ControlClient {
         if n == 0 {
             return Err("mesh control: the mesh node closed the connection".into());
         }
-        let reply: ControlReply =
-            serde_json::from_str(reply.trim()).map_err(|e| format!("mesh control: {e}"))?;
-        match (reply.error, reply.local) {
-            (Some(e), _) => Err(e),
-            (None, Some(local)) => Ok(ForwardInfo {
-                local,
-                path: reply.path.unwrap_or_default(),
-                peer: reply.peer.unwrap_or_default(),
-            }),
-            (None, None) => Err("mesh control: an empty answer".into()),
-        }
-    }
-
-    /// One request, one reply.
-    async fn ask(&mut self, req: &ControlRequest) -> Result<ControlReply, String> {
-        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
-        let mut line = serde_json::to_string(req).map_err(|e| e.to_string())?;
-        line.push('\n');
-        self.stream
-            .get_mut()
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("mesh control: {e}"))?;
-        let mut reply = String::new();
-        let n = tokio::time::timeout(Duration::from_secs(10), self.stream.read_line(&mut reply))
-            .await
-            .map_err(|_| "mesh control: no answer".to_string())?
-            .map_err(|e| format!("mesh control: {e}"))?;
-        if n == 0 {
-            return Err("mesh control: the mesh node closed the connection".into());
-        }
+        self.unanswered = false;
         let reply: ControlReply =
             serde_json::from_str(reply.trim()).map_err(|e| format!("mesh control: {e}"))?;
         match reply.error {
@@ -478,13 +486,13 @@ impl ControlClient {
 
     /// How traffic reaches each other machine now, and the pin.
     pub async fn status(&mut self) -> Result<(crate::engine::Prefer, Vec<MachinePath>), String> {
-        let r = self.ask(&ControlRequest::Status {}).await?;
+        let r = self.ask(&ControlRequest::Status {}, ANSWER_WAIT).await?;
         Ok((r.prefer.unwrap_or_default(), r.paths.unwrap_or_default()))
     }
 
     /// Pins the path to every machine (`auto` lifts the pin).
     pub async fn set_prefer(&mut self, prefer: crate::engine::Prefer) -> Result<(), String> {
-        self.ask(&ControlRequest::Prefer { prefer })
+        self.ask(&ControlRequest::Prefer { prefer }, ANSWER_WAIT)
             .await
             .map(|_| ())
     }
@@ -509,12 +517,18 @@ pub fn serve_control(mesh: Mesh, path: &FsPath) -> io::Result<tokio::task::JoinH
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     // SAFETY: getuid has no preconditions.
     let me = unsafe { libc::getuid() };
-    let path = path.to_owned();
+    let cleanup = RemoveOnDrop::new(path)?;
     Ok(tokio::spawn(async move {
-        let _cleanup = RemoveOnDrop(path);
+        let _cleanup = cleanup;
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                continue;
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    // Out of descriptors, usually: it lasts a while.
+                    tracing::warn!(error = %e, "mesh control: accept");
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
             };
             match stream.peer_cred() {
                 Ok(c) if c.uid() == me => {}
@@ -531,28 +545,64 @@ pub fn serve_control(mesh: Mesh, path: &FsPath) -> io::Result<tokio::task::JoinH
     }))
 }
 
+/// Removes the socket this node made, not one a newer node put at its path.
 #[cfg(unix)]
-struct RemoveOnDrop(PathBuf);
+struct RemoveOnDrop {
+    path: PathBuf,
+    socket: (u64, u64),
+}
 
 #[cfg(unix)]
-impl Drop for RemoveOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+impl RemoveOnDrop {
+    fn new(path: &FsPath) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_owned(),
+            socket: Self::id(path)?,
+        })
+    }
+
+    /// The file at `path`: its device and inode.
+    fn id(path: &FsPath) -> io::Result<(u64, u64)> {
+        use std::os::unix::fs::MetadataExt as _;
+        let m = std::fs::symlink_metadata(path)?;
+        Ok((m.dev(), m.ino()))
     }
 }
 
 #[cfg(unix)]
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        if Self::id(&self.path).is_ok_and(|now| now == self.socket) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The next request line (`None`: the requester hung up, or sent more than
+/// [`MAX_REQUEST`] without ending the line).
+#[cfg(unix)]
+async fn next_request<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> Option<Vec<u8>> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+    let mut line = Vec::new();
+    r.take(MAX_REQUEST as u64 + 1)
+        .read_until(b'\n', &mut line)
+        .await
+        .ok()?;
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    (!line.is_empty() && line.len() <= MAX_REQUEST).then_some(line)
+}
+
+#[cfg(unix)]
 async fn control_session(mesh: Mesh, stream: tokio::net::UnixStream) {
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
     let (r, mut w) = stream.into_split();
-    let mut lines = tokio::io::BufReader::new(r).lines();
+    let mut r = tokio::io::BufReader::new(r);
     // Held until the requester hangs up.
     let mut held = Vec::new();
-    while let Ok(Some(line)) = lines.next_line().await {
-        if line.len() > 4096 {
-            return;
-        }
-        let reply = match serde_json::from_str::<ControlRequest>(&line) {
+    while let Some(line) = next_request(&mut r).await {
+        let reply = match serde_json::from_slice::<ControlRequest>(&line) {
             Ok(ControlRequest::Forward {
                 machine,
                 port,
@@ -705,6 +755,98 @@ mod tests {
         assert_eq!(reg.registered(47012).as_deref(), Some("other run"));
         child.kill().unwrap();
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn an_ended_registration_leaves_a_newer_one_of_its_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let reg = PortRegistry::new(dir.path());
+        let old = reg.register(47012, "run-1").unwrap();
+        let new = reg.register(47012, "run-1").unwrap();
+        drop(old);
+        assert_eq!(reg.registered(47012).as_deref(), Some("run-1"));
+        drop(new);
+        assert_eq!(reg.registered(47012), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_ended_node_leaves_a_newer_nodes_control_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host/mesh-control.sock");
+        let mesh = |d: &str| {
+            let mut c = crate::MeshConfig::new(
+                "http://127.0.0.1:9",
+                proto::NodeKind::Machine,
+                Some(dir.path().join(d)),
+                crate::static_auth(Vec::new()),
+            );
+            c.relay_only = true;
+            Mesh::start(c)
+        };
+        let (a, b) = (mesh("a").await.unwrap(), mesh("b").await.unwrap());
+        let old = serve_control(a.clone(), &path).unwrap();
+        let mut c = ControlClient::connect(&path).await.unwrap();
+        c.status().await.expect("the old node serves");
+        let new = serve_control(b.clone(), &path).unwrap();
+        old.abort();
+        let _ = old.await;
+        let mut c = ControlClient::connect(&path).await.expect("still served");
+        c.status().await.unwrap();
+        new.abort();
+        let _ = new.await;
+        assert!(!path.exists());
+        a.shutdown();
+        b.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_request_without_an_end_is_cut_off() {
+        use tokio::io::AsyncWriteExt as _;
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let mesh = Mesh::start(crate::MeshConfig::new(
+            "http://127.0.0.1:9",
+            proto::NodeKind::Machine,
+            None,
+            crate::static_auth(Vec::new()),
+        ))
+        .await
+        .unwrap();
+        tokio::spawn(control_session(mesh.clone(), server));
+        let (_r, mut w) = client.into_split();
+        let flood = async {
+            // Far past any request and the socket's own buffers.
+            for _ in 0..1024 {
+                w.write_all(&[b'x'; 16 * 1024]).await?;
+            }
+            io::Result::Ok(())
+        };
+        let r = tokio::time::timeout(Duration::from_secs(10), flood).await;
+        assert!(r.expect("not stuck").is_err(), "the session hangs up");
+        mesh.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_is_never_taken_for_the_next_one() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+        let (client, server) = tokio::net::UnixStream::pair().unwrap();
+        let mut c = ControlClient {
+            stream: tokio::io::BufReader::new(client),
+            unanswered: false,
+        };
+        let mut server = tokio::io::BufReader::new(server);
+        assert!(c.forward("m-1", 47012).await.is_err(), "no answer");
+        let mut line = String::new();
+        server.read_line(&mut line).await.unwrap();
+        server
+            .get_mut()
+            .write_all(b"{\"local\":\"127.0.0.1:1\",\"peer\":\"m-1\"}\n")
+            .await
+            .unwrap();
+        let next = c.forward("m-2", 47013).await;
+        assert!(next.is_err(), "m-1's forward given for m-2: {next:?}");
     }
 
     #[test]

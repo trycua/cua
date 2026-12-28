@@ -127,8 +127,7 @@ impl Spaces {
         };
         // A Space this machine provides: its thread is here, under its id
         // here.
-        let host_dir = cua_host::Host::new(self.home_dir()).paths().dir.clone();
-        if let Ok(all) = cua_host::provided::load_provided(&host_dir)
+        if let Ok(all) = self.provided_now()
             && let Some(p) = all.iter().find(|p| p.relay_machine == machine)
         {
             return Ok(ThreadHome::Here(Some(p.local_space.clone())));
@@ -375,11 +374,7 @@ impl crate::host_spaces::HostSpacesServer {
                 "{id}: a Space shared with you reaches only its own thread here (relay:{granted})"
             ))));
         }
-        let host_dir = cua_host::Host::new(self.spaces().home_dir())
-            .paths()
-            .dir
-            .clone();
-        let provided = cua_host::provided::load_provided(&host_dir)?;
+        let provided = self.spaces().provided_now()?;
         let here = match provided.iter().find(|p| {
             !machine.is_empty()
                 && (p.relay_machine == machine || (caller.space.is_none() && p.local_space == id))

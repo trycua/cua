@@ -149,6 +149,12 @@ pub enum Error {
     Cancelled(String),
 }
 
+impl From<crate::routines::RoutineStoreError> for Error {
+    fn from(e: crate::routines::RoutineStoreError) -> Self {
+        Error::Io(std::io::Error::other(e))
+    }
+}
+
 fn build_message(step: &u32, command: &str, exit_code: &Option<i32>, output: &str) -> String {
     let mut m = if command.is_empty() {
         "build failed".to_string()

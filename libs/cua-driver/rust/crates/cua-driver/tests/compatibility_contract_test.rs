@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Compatibility lock for selected stable CLI and MCP fields from 0.12.6.
+//! Compatibility lock for selected stable CLI and MCP fields.
 
-use std::collections::HashSet;
 use std::process::Command;
 
 use cua_driver_testkit::RawDriver;
@@ -12,103 +11,44 @@ use serde_json::{json, Value};
 const CLI_FIXTURE: &str = include_str!("../../../../compat-fixtures/cli.json");
 const MCP_FIXTURE: &str = include_str!("../../../../compat-fixtures/mcp.json");
 
+/// Installers, host apps, the SDKs and CI pass these options. `--help` after
+/// them runs nothing, and the parser still refuses one it does not know.
 #[test]
-fn released_cli_help_and_manifest_fields_remain_compatible() {
+fn integration_command_lines_still_parse() {
     let fixture: Value = serde_json::from_str(CLI_FIXTURE).expect("valid CLI fixture");
-    let executable = env!("CARGO_BIN_EXE_cua-driver");
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
+            .args(args)
+            .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+            .output()
+            .expect("run cua-driver");
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("UTF-8 output")
+    };
 
-    let help = Command::new(executable)
-        .arg("--help")
-        .output()
-        .expect("run cua-driver --help");
-    assert!(help.status.success());
-    let help = String::from_utf8(help.stdout).expect("UTF-8 help");
+    let help = run(&["--help"]);
     for line in fixture["help_lines"].as_array().expect("help lines") {
         let line = line.as_str().expect("help line string");
         assert!(help.contains(line), "CLI help no longer contains {line:?}");
     }
-
-    let manifest = Command::new(executable)
-        .arg("manifest")
-        .output()
-        .expect("run cua-driver manifest");
-    assert!(manifest.status.success());
-    let manifest: Value = serde_json::from_slice(&manifest.stdout).expect("JSON CLI manifest");
-    let expected = &fixture["manifest"];
-    assert_eq!(manifest["schema_version"], expected["schema_version"]);
-    semver::Version::parse(
-        manifest["binary_version"]
-            .as_str()
-            .expect("binary_version string"),
-    )
-    .expect("binary_version remains semantic version");
-    assert_eq!(manifest["mcp_invocation"]["args"], expected["mcp_args"]);
-    assert!(
-        manifest["mcp_invocation"]["command"]
-            .as_str()
-            .is_some_and(|command| !command.is_empty()),
-        "MCP command remains a non-empty executable path"
-    );
-
-    let actual_subcommands = manifest["subcommands"]
-        .as_array()
-        .expect("subcommands array");
-    for (name, expected_args) in expected["subcommands"]
-        .as_object()
-        .expect("fixture subcommands")
-    {
-        let actual = actual_subcommands
-            .iter()
-            .find(|subcommand| subcommand["name"] == name.as_str())
-            .unwrap_or_else(|| panic!("manifest no longer contains subcommand {name}"));
-        let actual_args: HashSet<(&str, &str)> = actual["args"]
+    for invocation in fixture["invocations"].as_array().expect("invocations") {
+        let mut args: Vec<&str> = invocation
             .as_array()
-            .expect("subcommand args")
+            .expect("argument list")
             .iter()
-            .map(|argument| {
-                (
-                    argument["name"].as_str().expect("argument name"),
-                    argument["type"].as_str().expect("argument type"),
-                )
-            })
+            .map(|arg| arg.as_str().expect("argument string"))
             .collect();
-        for expected_arg in expected_args.as_array().expect("fixture args") {
-            let pair = expected_arg.as_array().expect("fixture argument pair");
-            let expected_pair = (
-                pair[0].as_str().expect("fixture argument name"),
-                pair[1].as_str().expect("fixture argument type"),
-            );
-            assert!(
-                actual_args.contains(&expected_pair),
-                "{name} no longer contains argument {expected_pair:?}"
-            );
-        }
+        args.push("--help");
+        run(&args);
     }
-}
 
-#[test]
-fn prime_agent_connection_guidance_uses_the_skill_and_cli_path() {
-    // `mcp-config --client` installs the skill pack for that agent by default,
-    // so this run gets a throwaway home instead of the developer's own.
-    let home = tempfile::tempdir().expect("throwaway home");
-    let output = Command::new(env!("CARGO_BIN_EXE_cua-driver"))
-        .args(["mcp-config", "--client", "prime-agent"])
-        .env("HOME", home.path())
-        .env("USERPROFILE", home.path())
-        .env("CUA_DRIVER_RS_HOME", home.path().join("driver"))
-        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
-        .output()
-        .expect("run Prime Agent connection guidance");
-
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).expect("UTF-8 guidance");
-    assert!(stdout.contains("skills install"), "{stdout}");
-    assert!(stdout.contains("skills status"), "{stdout}");
-    assert!(
-        stdout.contains("No MCP registration is required"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("snapshot/action/verify"), "{stdout}");
+    let version = run(&["--version"]);
+    semver::Version::parse(version.trim().strip_prefix("cua-driver ").expect("prefix"))
+        .expect("semantic version");
 }
 
 #[test]

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,6 +41,7 @@ use cua_spacesd_server::{ServerConfig, ServerContext};
 // ---------------------------------------------------------------- fakes
 
 type PointerCall = (Option<String>, DeliveryRequest, (f64, f64), PointerAction);
+type DesktopReadHook = Arc<dyn Fn() -> Result<(), ProviderError> + Send + Sync>;
 type ClipboardGetHook = Arc<dyn Fn() + Send + Sync>;
 type ClipboardSetHook =
     Arc<dyn Fn(ClipboardData) -> Result<ClipboardData, ProviderError> + Send + Sync>;
@@ -54,6 +55,8 @@ struct Calls {
     clipboard: ClipboardData,
     clipboard_on_get: Option<ClipboardGetHook>,
     clipboard_on_set: Option<ClipboardSetHook>,
+    /// Runs on every read of the desktop (displays, windows, readiness).
+    desktop_on_read: Option<DesktopReadHook>,
 }
 
 struct FakeBackend {
@@ -93,12 +96,25 @@ fn display() -> ProviderDisplay {
     }
 }
 
+impl FakeBackend {
+    fn read(&self) -> Result<(), ProviderError> {
+        let hook = self.calls.lock().unwrap().desktop_on_read.clone();
+        hook.map_or(Ok(()), |hook| hook())
+    }
+}
+
 impl DesktopBackend for FakeBackend {
+    fn desktop_ready(&self) -> Result<(), String> {
+        self.read().map_err(|error| error.message)
+    }
+
     fn displays(&self) -> Result<Vec<ProviderDisplay>, ProviderError> {
+        self.read()?;
         Ok(vec![display()])
     }
 
     fn windows(&self) -> Result<Vec<WindowRecord>, ProviderError> {
+        self.read()?;
         Ok(vec![
             window("w1", "One", WindowKind::Standard, 10.0),
             window("w2", "Two", WindowKind::Standard, 300.0),
@@ -2574,4 +2590,391 @@ async fn clipboard_recovers_after_backend_panic_poisons_mutex() {
         .into_inner();
     assert_eq!(next.generation, set.generation + 1);
     assert_eq!(next.content.unwrap().text.as_deref(), Some("D"));
+}
+
+// ------------------------------------------- hostile clients, hung desktops
+
+/// A display that answers only once this is dropped, or gives up after 3 s.
+struct Hang {
+    _release: std::sync::mpsc::Sender<()>,
+    reads: Arc<AtomicUsize>,
+    expired: Arc<AtomicBool>,
+}
+
+fn hang_desktop(server: &Server) -> Hang {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let hang = Hang {
+        _release: release,
+        reads: Arc::default(),
+        expired: Arc::default(),
+    };
+    let (reads, expired) = (hang.reads.clone(), hang.expired.clone());
+    server.calls.lock().unwrap().desktop_on_read = Some(Arc::new(move || {
+        reads.fetch_add(1, Ordering::SeqCst);
+        let wait = held.lock().unwrap().recv_timeout(Duration::from_secs(3));
+        if wait == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            expired.store(true, Ordering::SeqCst);
+        }
+        Ok(())
+    }));
+    hang
+}
+
+/// A display that stops answering may fail the calls that need it, but the
+/// daemon's workers must stay free for everything else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_hung_display_does_not_block_the_daemon() {
+    use cua_proto::env::v1::{screenshot_request, GetWindowRequest};
+    let server = server().await;
+    let w1 = || WindowRef {
+        id: "w1".into(),
+        epoch: 0,
+    };
+    let target = move || {
+        Some(InputTarget {
+            window: Some(w1()),
+            ..InputTarget::default()
+        })
+    };
+    for call in 0..6 {
+        let hang = hang_desktop(&server);
+        let channel = server.channel.clone();
+        let running = tokio::spawn(async move {
+            let mut computer = ComputerServiceClient::new(channel.clone());
+            let mut windows = WindowsServiceClient::new(channel.clone());
+            let mut stream = StreamServiceClient::new(channel);
+            match call {
+                0 => windows
+                    .get_window(GetWindowRequest { window: Some(w1()) })
+                    .await
+                    .map(drop),
+                1 => computer
+                    .screenshot(ScreenshotRequest::default())
+                    .await
+                    .map(drop),
+                2 => computer
+                    .screenshot(ScreenshotRequest {
+                        source: Some(screenshot_request::Source::Window(w1())),
+                        ..ScreenshotRequest::default()
+                    })
+                    .await
+                    .map(drop),
+                3 => computer
+                    .pointer(PointerRequest {
+                        target: target(),
+                        action: Some(pointer_request::Action::Click(PointerClick::default())),
+                    })
+                    .await
+                    .map(drop),
+                4 => computer
+                    .keyboard(KeyboardRequest {
+                        target: target(),
+                        action: Some(keyboard_request::Action::Type(
+                            cua_proto::env::v1::KeyboardType {
+                                text: "x".into(),
+                                ..Default::default()
+                            },
+                        )),
+                    })
+                    .await
+                    .map(drop),
+                _ => stream
+                    .open_media(OpenMediaRequest {
+                        target: Some(MediaTarget {
+                            target: Some(media_target::Target::Window(w1())),
+                        }),
+                        codecs: vec![MediaCodec::Bgra as i32],
+                        ..OpenMediaRequest::default()
+                    })
+                    .await
+                    .map(drop),
+            }
+        });
+        for _ in 0..500 {
+            if hang.reads.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(hang.reads.load(Ordering::SeqCst) > 0, "call {call} reads");
+        // Another task runs while the display still hangs.
+        tokio::spawn(async {}).await.unwrap();
+        let blocked = hang.expired.load(Ordering::SeqCst);
+        drop(hang);
+        assert!(!blocked, "call {call} blocked the daemon");
+        running.await.unwrap().unwrap();
+    }
+}
+
+/// Polling `Health` while the display hangs must not pile up threads.
+#[tokio::test]
+async fn health_checks_a_hung_display_once() {
+    use cua_proto::env::v1::HealthStatus;
+    use cua_spacesd_server::ServiceProvider as _;
+    let server = server().await;
+    let hang = hang_desktop(&server);
+    std::thread::scope(|scope| {
+        let polls: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| server.provider.health()))
+            .collect();
+        for poll in polls {
+            let desktop = poll.join().unwrap().remove(0);
+            assert_eq!(desktop.status, HealthStatus::NotServing as i32);
+        }
+    });
+    assert_eq!(hang.reads.load(Ordering::SeqCst), 1);
+    drop(hang);
+    for _ in 0..100 {
+        if server.provider.health()[0].status == HealthStatus::Serving as i32 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("health did not recover");
+}
+
+/// A desktop that cannot be read for a moment has not closed its windows.
+#[tokio::test]
+async fn a_failed_read_does_not_report_windows_closed() {
+    use cua_proto::env::v1::{watch_windows_response, WatchWindowsRequest};
+    let server = server().await;
+    let fail = |failing: bool| {
+        server.calls.lock().unwrap().desktop_on_read = failing.then(|| {
+            Arc::new(|| Err(ProviderError::new(ProviderErrorCode::Internal, "gone")))
+                as DesktopReadHook
+        });
+    };
+    let mut client = WindowsServiceClient::new(server.channel.clone());
+    let mut events = client
+        .watch_windows(WatchWindowsRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let first = events.next().await.unwrap().unwrap();
+    assert!(matches!(
+        first.event,
+        Some(watch_windows_response::Event::Snapshot(snapshot)) if snapshot.windows.len() == 2
+    ));
+    fail(true);
+    let event = tokio::time::timeout(Duration::from_millis(800), events.next()).await;
+    assert!(event.is_err(), "{event:?}");
+    fail(false);
+    let event = tokio::time::timeout(Duration::from_millis(800), events.next()).await;
+    assert!(event.is_err(), "{event:?}");
+
+    fail(true);
+    let first = match client.watch_windows(WatchWindowsRequest::default()).await {
+        Ok(events) => events.into_inner().next().await.unwrap().map(drop),
+        Err(status) => Err(status),
+    };
+    assert!(first.is_err(), "an unreadable desktop has no snapshot");
+}
+
+/// Coordinates that are not numbers, and endless drags, never reach the
+/// pointer or the window manager.
+#[tokio::test]
+async fn impossible_input_is_refused() {
+    use cua_proto::env::v1::{PointerDrag, SetWindowBoundsRequest};
+    let server = server().await;
+    let mut computer = ComputerServiceClient::new(server.channel.clone());
+    let mut actions = Vec::new();
+    for bad in [f64::NAN, f64::INFINITY] {
+        actions.push(pointer_request::Action::Click(PointerClick {
+            position: Some(Point { x: bad, y: 1.0 }),
+            ..PointerClick::default()
+        }));
+    }
+    actions.push(pointer_request::Action::Drag(PointerDrag {
+        from: Some(Point { x: 1.0, y: 1.0 }),
+        to: Some(Point { x: 2.0, y: 2.0 }),
+        path: vec![Point { x: 1.0, y: 1.0 }; 100_000],
+        ..PointerDrag::default()
+    }));
+    for action in actions {
+        let status = computer
+            .pointer(PointerRequest {
+                target: None,
+                action: Some(action),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+    assert!(server.calls.lock().unwrap().pointer.is_empty());
+
+    let mut windows = WindowsServiceClient::new(server.channel.clone());
+    let bounds = |x: f64, width: f64| SetWindowBoundsRequest {
+        window: Some(WindowRef {
+            id: "w1".into(),
+            epoch: 0,
+        }),
+        position: Some(Point { x, y: 0.0 }),
+        width: Some(width),
+        height: None,
+    };
+    for bad in [bounds(f64::NAN, 10.0), bounds(0.0, f64::NAN)] {
+        let status = windows.set_window_bounds(bad).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+    }
+    windows.set_window_bounds(bounds(0.0, 10.0)).await.unwrap();
+}
+
+/// One participant's odd intervals must not take presence down for all.
+#[tokio::test]
+async fn extreme_presence_intervals_are_bounded() {
+    let server = server().await;
+    let mut client = PresenceServiceClient::new(server.channel.clone());
+    let every = |seconds, nanos| Some(cua_proto::wkt::Duration { seconds, nanos });
+    for (roster_interval, keepalive_interval) in [
+        (every(i64::MAX, 0), None),
+        (None, every(i64::MAX, 0)),
+        (None, None),
+    ] {
+        let mut events = client
+            .join(JoinRequest {
+                roster_interval,
+                keepalive_interval,
+                ..JoinRequest::default()
+            })
+            .await
+            .expect("joined")
+            .into_inner();
+        assert!(events.next().await.unwrap().is_ok());
+    }
+
+    let mut events = client
+        .join(JoinRequest {
+            keepalive_interval: every(0, 1),
+            ..JoinRequest::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut keepalives = 0;
+    let _ = tokio::time::timeout(Duration::from_millis(1500), async {
+        while let Some(Ok(event)) = events.next().await {
+            keepalives += usize::from(matches!(
+                event.event,
+                Some(join_response::Event::Keepalive(_))
+            ));
+        }
+    })
+    .await;
+    assert!(keepalives <= 2, "{keepalives} keepalives in 1.5 s");
+}
+
+/// Everyone's participant id is in the roster; it is not a permission.
+#[tokio::test]
+async fn an_authenticated_caller_cannot_move_or_remove_another_participant() {
+    use cua_proto::env::v1::presence_service_server::PresenceService as _;
+    use cua_proto::env::v1::LeaveRequest;
+    let server = server().await;
+    let presence = super::presence::Presence(server.provider.state.clone());
+    let (alice, _, _receiver) = server
+        .provider
+        .presence()
+        .join(principal("alice", PrincipalKind::Human));
+    fn by<T>(message: T, id: &str) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        request
+            .extensions_mut()
+            .insert(cua_spacesd_server::CallerIdentity {
+                principal: Some(principal(id, PrincipalKind::Human)),
+                asserted: true,
+                ..Default::default()
+            });
+        request
+    }
+    let update = || UpdateCursorRequest {
+        participant_id: alice.participant_id.clone(),
+        cursor: Some(CursorPosition::default()),
+    };
+    let leave = || LeaveRequest {
+        participant_id: alice.participant_id.clone(),
+    };
+    let denied = |status: tonic::Status| status.code() == tonic::Code::PermissionDenied;
+    let moved = presence.update_cursor(by(update(), "bob")).await;
+    assert!(moved.is_err_and(denied));
+    let left = presence.leave(by(leave(), "bob")).await;
+    assert!(left.is_err_and(denied));
+    presence.update_cursor(by(update(), "alice")).await.unwrap();
+    presence.leave(by(leave(), "alice")).await.unwrap();
+}
+
+/// A viewer that stops reading must give its place in the session back.
+#[tokio::test]
+async fn a_media_viewer_that_stops_reading_is_dropped() {
+    let server = server().await;
+    let opened = StreamServiceClient::new(server.channel.clone())
+        .open_media(OpenMediaRequest {
+            target: Some(MediaTarget {
+                target: Some(media_target::Target::DisplayId("primary".into())),
+            }),
+            codecs: vec![MediaCodec::Bgra as i32],
+            ..OpenMediaRequest::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let url = format!(
+        "ws://{}{}?ticket={}",
+        server.address,
+        cua_proto::metadata::MEDIA_WS_PATH,
+        opened.ticket
+    );
+    let (_unread, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+    let session = server
+        .provider
+        .media_runtime()
+        .session(&opened.media_session_id)
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut attached = false;
+    while std::time::Instant::now() < deadline {
+        attached |= session.viewer_count() == 1;
+        if attached && session.viewer_count() == 0 {
+            return;
+        }
+        server.capture.emit();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    panic!("the viewer still holds its place (attached: {attached})");
+}
+
+/// A client that ends its stream but keeps the connection open is let go.
+#[tokio::test]
+async fn a_finished_quic_media_session_ends_its_connection() {
+    let server = server().await;
+    let quic = server
+        .provider
+        .start_quic("127.0.0.1:0".parse().unwrap())
+        .unwrap();
+    let opened = StreamServiceClient::new(server.channel.clone())
+        .open_media(OpenMediaRequest {
+            target: Some(MediaTarget {
+                target: Some(media_target::Target::DisplayId("primary".into())),
+            }),
+            codecs: vec![MediaCodec::Bgra as i32],
+            prefer_quic: true,
+            ..OpenMediaRequest::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let connection = quic_connect(quic.port, &quic.certificate_sha256)
+        .await
+        .unwrap();
+    let (mut send, mut receive) = connection.open_bi().await.unwrap();
+    let ticket = opened.ticket;
+    quic_send(
+        &mut send,
+        &cua_media_protocol::v2::ClientMessage::Ticket { ticket },
+    )
+    .await;
+    quic_read_control(&mut receive).await;
+    send.finish().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), connection.closed())
+        .await
+        .expect("the connection outlived its session");
 }

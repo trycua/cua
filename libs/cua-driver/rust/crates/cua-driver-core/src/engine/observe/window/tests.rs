@@ -102,23 +102,19 @@ impl<const OS: char> EvidenceSource for Fake<OS> {
         self.snapshots().revision((4, 9))?;
         Some(br#"{"element_count":1}"#.to_vec())
     }
-    fn element(&self, pid: i64, args: &Value, click: bool) -> Option<(u64, Option<(f64, f64)>)> {
+    fn element(
+        &self,
+        address: crate::recording::ElementAddress<'_>,
+        click: bool,
+    ) -> Option<(u64, Option<(f64, f64)>)> {
         crate::recording::recorded_element(
             self.snapshots(),
-            pid as i32,
-            args,
+            address,
             click && self.0.acts.semantic_click.is_none(),
             |_, _, row| Some((row as f64, 3.0)),
         )
     }
-    fn pixel_point(
-        &self,
-        _: &Value,
-        _: Option<u64>,
-        _: Option<i64>,
-        x: f64,
-        y: f64,
-    ) -> Option<(f64, f64)> {
+    fn pixel_point(&self, _: Option<u64>, _: Option<i64>, x: f64, y: f64) -> Option<(f64, f64)> {
         // The recorded image starts one pixel to the left of the window.
         self.snapshots().revision((4, 9))?;
         Some((x + 1.0, y))

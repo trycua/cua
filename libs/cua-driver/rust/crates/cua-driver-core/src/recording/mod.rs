@@ -41,6 +41,7 @@ use crate::action_record::ActionExecutionRecord;
 use crate::cursor_sampler::CursorSampler;
 use crate::element_token::ResolvedElement;
 use crate::image_utils::CapturedImage;
+pub use crate::observations::ElementAddress;
 use crate::observations::{Observations, SnapshotPayload};
 use state::StatePlan;
 use turn::{
@@ -81,15 +82,15 @@ pub trait EvidenceSource: Send + Sync {
     /// [`Self::screenshot`]. See [`recorded_element`].
     fn element(
         &self,
-        pid: i64,
-        args: &Value,
-        capture_point: bool,
-    ) -> Option<(u64, Option<(f64, f64)>)>;
+        _address: ElementAddress<'_>,
+        _capture_point: bool,
+    ) -> Option<(u64, Option<(f64, f64)>)> {
+        None
+    }
 
     /// Translate native action pixels into the pixels of [`Self::screenshot`].
     fn pixel_point(
         &self,
-        _args: &Value,
         _window_id: Option<u64>,
         _pid: Option<i64>,
         x: f64,
@@ -121,8 +122,7 @@ pub fn app_state_json(
 /// never queries geometry, and a missing point still identifies the window.
 pub fn recorded_element<S: SnapshotPayload>(
     store: &Observations<S>,
-    pid: i32,
-    args: &Value,
+    address: ElementAddress<'_>,
     capture_point: bool,
     point: impl FnOnce(u64, usize, S::Element) -> Option<(f64, f64)>,
 ) -> Option<(u64, Option<(f64, f64)>)> {
@@ -131,7 +131,7 @@ pub fn recorded_element<S: SnapshotPayload>(
         element_index,
         element,
         ..
-    } = store.resolve(pid, args).ok()?
+    } = store.locate_token(address).ok()?
     else {
         return None;
     };
@@ -638,7 +638,10 @@ impl RecordingSession {
         let capture_visual_state = !options.private;
         let predicted_refusal = options.predicted_refusal;
         let source = options.source.or_else(|| self.source.get().cloned());
-        let element = pid.and_then(|pid| source.as_ref()?.element(pid, &args, click));
+        let element = pid.and_then(|pid| {
+            let address = ElementAddress::decode(i32::try_from(pid).ok()?, &args)?;
+            source.as_ref()?.element(address, click)
+        });
         let window_id = element
             .map(|(window, _)| window)
             .or_else(|| args.opt_u64("window_id"));

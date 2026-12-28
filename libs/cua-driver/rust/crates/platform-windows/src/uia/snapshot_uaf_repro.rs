@@ -33,7 +33,7 @@
 
 use super::{RetainedElement, SnapshotKind, Snapshots, UiaSnapshot};
 use cua_driver_core::element_token::{token_for, ResolvedElement};
-use cua_driver_core::recording::EvidenceSource;
+use cua_driver_core::recording::{ElementAddress, EvidenceSource};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -402,10 +402,15 @@ fn recording_metadata_uses_snapshot_without_native_geometry() {
         cua_driver_core::observations::register_runtime_store(cache);
         let ptr = make_fake(hits);
         let id = cache.publish(PID as i32, HWND, snapshot_with(vec![ptr]));
-        let args = serde_json::json!({"element_token": token_for(id, 0)});
-        assert_eq!(native.element(PID as i64, &args, false), Some((HWND, None)));
+        let address = ElementAddress {
+            pid: PID as i32,
+            token: &token_for(id, 0),
+            window_id: None,
+            session: None,
+        };
+        assert_eq!(native.element(address, false), Some((HWND, None)));
         cache.publish(PID as i32, HWND, snapshot_with(vec![]));
-        assert_eq!(native.element(PID as i64, &args, false), None);
+        assert_eq!(native.element(address, false), None);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
     });
 }

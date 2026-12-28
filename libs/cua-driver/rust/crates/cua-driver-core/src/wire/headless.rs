@@ -27,9 +27,6 @@ impl EvidenceSource for Headless {
     fn app_state(&self, _: Option<u64>, _: Option<i64>, _: StateCaptureBudget) -> Option<Vec<u8>> {
         None
     }
-    fn element(&self, _: i64, _: &serde_json::Value, _: bool) -> Option<(u64, Option<(f64, f64)>)> {
-        None
-    }
 }
 fn unavailable<T>() -> Result<T, Refusal> {
     Err(Refusal::failed("no desktop backend"))

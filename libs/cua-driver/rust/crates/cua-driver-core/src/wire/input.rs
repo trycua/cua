@@ -6,6 +6,7 @@ use crate::wire::Operation;
 use crate::{
     command::Call,
     element_token::ResolvedElement,
+    observations::{ElementAddress, ObservationRefusal, Observations, SnapshotPayload},
     os::*,
     protocol::ToolResult,
     text_sanitize::strip_unless_literal,
@@ -15,6 +16,41 @@ use cua_driver_contract::{
     ClickButton, DragInput, PressKeyInput, ScrollBy, ScrollInput, TypeTextInput,
 };
 use serde_json::{json, Value};
+
+impl<'a> ElementAddress<'a> {
+    pub(crate) fn decode(pid: i32, args: &'a Value) -> Option<Self> {
+        Some(Self {
+            pid,
+            token: args.get("element_token")?.as_str()?,
+            window_id: args["window_id"].as_u64(),
+            session: args["session"].as_str(),
+        })
+    }
+}
+
+impl<S: SnapshotPayload> Observations<S> {
+    pub fn resolve(
+        &self,
+        pid: i32,
+        args: &Value,
+    ) -> Result<ResolvedElement<S::Element>, ToolResult> {
+        Ok(self.locate(pid, args)?)
+    }
+
+    /// The element a call's token names.
+    pub(crate) fn locate(
+        &self,
+        pid: i32,
+        args: &Value,
+    ) -> Result<ResolvedElement<S::Element>, ObservationRefusal> {
+        match ElementAddress::decode(pid, args) {
+            Some(address) => self.locate_token(address),
+            None if args["element_token"].is_null() => Ok(ResolvedElement::None),
+            // A malformed token must never fall back to unaddressed keyboard input.
+            None => Err(self.invalid_token(pid, args["session"].as_str(), &args["element_token"])),
+        }
+    }
+}
 
 /// The process a call names, by pid or by the token of an element in it.
 fn target_pid<B: Os>(os: &B, args: &Value, call: &Call) -> Result<u32, ToolResult> {

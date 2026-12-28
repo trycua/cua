@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use cua_driver_core::image_utils::{encode_rgba_to_png, CapturedImage};
 use cua_driver_core::recording::{EvidenceSource, RecordingSession, StateCaptureBudget};
-use serde_json::Value;
 
 type Walk = fn(Option<u64>, Option<i64>, StateCaptureBudget) -> Option<Vec<u8>>;
 
@@ -37,15 +36,6 @@ impl EvidenceSource for WhiteWindow {
         budget: StateCaptureBudget,
     ) -> Option<Vec<u8>> {
         (self.walk)(window_id, pid, budget)
-    }
-
-    fn element(
-        &self,
-        _pid: i64,
-        _args: &Value,
-        _capture_point: bool,
-    ) -> Option<(u64, Option<(f64, f64)>)> {
-        None
     }
 }
 

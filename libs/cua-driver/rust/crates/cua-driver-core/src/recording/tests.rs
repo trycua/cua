@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 type Point = Option<(f64, f64)>;
-type FindElement = dyn Fn(i64, &Value, bool) -> Option<(u64, Point)> + Send + Sync;
+type FindElement = dyn Fn(ElementAddress<'_>, bool) -> Option<(u64, Point)> + Send + Sync;
 
 /// A platform made of closures; each test replaces the ones it needs. The
 /// default one has nothing to show.
@@ -24,7 +24,7 @@ impl Default for Platform {
         Self {
             screenshot: Box::new(|| Err(CAPTURE_FAILED)),
             walk: Box::new(|_| None),
-            element: Box::new(|_, _, _| None),
+            element: Box::new(|_, _| None),
             pixel_point: Box::new(|x, y| Some((x, y))),
         }
     }
@@ -50,16 +50,14 @@ impl EvidenceSource for Platform {
 
     fn element(
         &self,
-        pid: i64,
-        args: &Value,
+        address: ElementAddress<'_>,
         capture_point: bool,
     ) -> Option<(u64, Option<(f64, f64)>)> {
-        (self.element)(pid, args, capture_point)
+        (self.element)(address, capture_point)
     }
 
     fn pixel_point(
         &self,
-        _args: &Value,
         _window_id: Option<u64>,
         _pid: Option<i64>,
         x: f64,
@@ -745,14 +743,11 @@ fn turn_capture_brackets_action_and_preserves_post_action_aliases() {
             let phase = states.fetch_add(1, Ordering::SeqCst);
             Some(format!(r#"{{"phase":{phase}}}"#).into_bytes())
         }),
-        element: Box::new(move |pid, args, capture_point| {
-            recorded_element(
-                &elements,
-                pid as i32,
-                args,
-                capture_point,
-                |window, index, _| Some((window as f64 + index as f64, pid as f64)),
-            )
+        element: Box::new(move |address, capture_point| {
+            let pid = address.pid;
+            recorded_element(&elements, address, capture_point, |window, index, _| {
+                Some((window as f64 + index as f64, pid as f64))
+            })
         }),
         ..Platform::default()
     };
@@ -1408,7 +1403,7 @@ fn failed_click_preserves_the_minimized_refusal_and_any_attached_record() {
     recorder.observe_with(Arc::new(Platform {
         screenshot: Box::new(|| Err("target_minimized")),
         walk: Box::new(|_| Some(b"{}".to_vec())),
-        element: Box::new(|_, _, _| Some((2, Some((3., 4.))))),
+        element: Box::new(|_, _| Some((2, Some((3., 4.))))),
         ..Default::default()
     }));
     let record = ActionExecutionRecord::builder(

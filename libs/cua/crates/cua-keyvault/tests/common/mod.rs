@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use cua_keyvault::CallerIdentity;
 use cua_keyvault::broker::{
     Backend, Broker, BrokerConfig, Captured, DeliveryOutcome, FakePresence, ImportSpec,
-    InitRequest, Inventory, LoginFill, LoginFilled, PasswordImportSpec,
+    InitRequest, Inventory, LoginFill, LoginFilled, PasswordImportSpec, Target,
 };
 use cua_keyvault::model::{ItemKind, ItemMeta, LoginRecord, PayloadEntry};
 use cua_keyvault::record::{self, CookieRecord};
@@ -104,6 +104,10 @@ pub fn file(path: &str, contents: &str) -> Captured {
 
 #[async_trait::async_trait]
 impl Backend for FakeBackend {
+    fn resolve_target(&self, name: &str) -> cua_keyvault::Result<String> {
+        Ok(format!("instance-of-{name}"))
+    }
+
     fn favicons(
         &self,
         _app: &str,
@@ -184,7 +188,7 @@ impl Backend for FakeBackend {
 
     async fn deliver(
         &self,
-        target: &str,
+        target: &Target,
         _provider_id: &str,
         _scope: &str,
         entries: Vec<PayloadEntry>,
@@ -207,7 +211,7 @@ impl Backend for FakeBackend {
             .collect();
         self.delivered_hosts.lock().unwrap().push(hosts);
         let mut d = self.delivered.lock().unwrap();
-        d.push((target.into(), paths.clone()));
+        d.push((target.name.clone(), paths.clone()));
         Ok(DeliveryOutcome {
             import_id: format!("imp-{}", d.len()),
             imported: paths,
@@ -215,7 +219,12 @@ impl Backend for FakeBackend {
         })
     }
 
-    async fn wipe(&self, target: &str, import_id: &str) -> cua_keyvault::Result<Vec<String>> {
+    async fn wipe(
+        &self,
+        target: &str,
+        _: Option<&str>,
+        import_id: &str,
+    ) -> cua_keyvault::Result<Vec<String>> {
         self.wiped
             .lock()
             .unwrap()
@@ -223,7 +232,11 @@ impl Backend for FakeBackend {
         Ok(vec![])
     }
 
-    async fn fill_login(&self, target: &str, f: &LoginFill) -> cua_keyvault::Result<LoginFilled> {
+    async fn fill_login(
+        &self,
+        target: &Target,
+        f: &LoginFill,
+    ) -> cua_keyvault::Result<LoginFilled> {
         if *self.refuse_fill.lock().unwrap() {
             return Err(cua_keyvault::Error::Forbidden(format!(
                 "the tab is not on {}; refusing to type a password there",
@@ -231,7 +244,7 @@ impl Backend for FakeBackend {
             )));
         }
         self.fills.lock().unwrap().push((
-            target.into(),
+            target.name.clone(),
             f.url.clone(),
             f.origin.clone(),
             f.username.clone(),

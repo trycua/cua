@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.36.5](https://github.com/trycua/cua/compare/cua-sdk-v0.36.4...cua-sdk-v0.36.5) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-daemon:** isolate child-channel tool calls, pool runs, and cloud placement ([#10754](https://github.com/trycua/cua/issues/10754)) ([8adb10b](https://github.com/trycua/cua/commit/8adb10b0c4b4dbb8154e0875f0c1ea37e634fabb))
+* **cua-spaces:** validate host download paths cross-platform and harden Volume ACL and VFS name checks ([#10749](https://github.com/trycua/cua/issues/10749)) ([33f5c47](https://github.com/trycua/cua/commit/33f5c47cccfd1134e7100d8ae4569d8bae94e6b7))
+* **cua-vmm:** never remove a golden QEMU disk that a VM is layered on, and refuse foreign /dev/shm directories ([#10744](https://github.com/trycua/cua/issues/10744)) ([4a9df50](https://github.com/trycua/cua/commit/4a9df504ecdb484367d612d4ee0a9972aafa9c92))
+
 ## [0.36.4](https://github.com/trycua/cua/compare/cua-sdk-v0.36.3...cua-sdk-v0.36.4) (2026-12-27)
 
 

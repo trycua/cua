@@ -50,5 +50,36 @@ class AssetUrlTests(unittest.TestCase):
         self.assertIsNone(runner.matched_component_asset_url("0.81.1", f"Downloading {legacy}\n"))
 
 
+class McpDiscoveryTests(unittest.TestCase):
+    def test_mcp_command_requests_legacy_registry_over_socket(self):
+        self.assertEqual(
+            runner.mcp_command(Path("bin/cua-driver"), Path("driver.sock")),
+            ["bin/cua-driver", "mcp", "--legacy-mcp", "--socket", "driver.sock"],
+        )
+
+    def test_require_mcp_tools_accepts_full_registry(self):
+        listing = {
+            "tools": [
+                {"name": name}
+                for name in ("launch_app", "get_window_state", "click", "get_desktop_state", "list_windows")
+            ]
+        }
+        runner.require_mcp_tools(listing)
+
+    def test_require_mcp_tools_rejects_packed_surface_with_details(self):
+        listing = {"tools": [{"name": "apps"}, {"name": "computer"}, {"name": "browser"}]}
+        with self.assertRaisesRegex(
+            RuntimeError,
+            r"^MCP discovery lacks required tools: "
+            r"missing=click, get_desktop_state, get_window_state, launch_app; "
+            r"discovered=apps, browser, computer$",
+        ):
+            runner.require_mcp_tools(listing)
+
+    def test_require_mcp_tools_handles_empty_listing(self):
+        with self.assertRaisesRegex(RuntimeError, r"discovered=\(none\)$"):
+            runner.require_mcp_tools({"tools": []})
+
+
 if __name__ == "__main__":
     unittest.main()

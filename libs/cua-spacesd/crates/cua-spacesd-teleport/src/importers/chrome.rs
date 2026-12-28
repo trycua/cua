@@ -138,20 +138,24 @@ pub(crate) fn write_local_storage(
         return Ok(());
     }
     let store = cua_chromium_storage::store_dir(profile_dir);
+    record.guard(&store)?;
     let existed = store.is_dir();
-    if !existed {
+    if existed {
+        for entry in std::fs::read_dir(&store)? {
+            record.guard(&entry?.path())?;
+        }
+    } else {
         record.create_dir_all(&store)?;
     }
-    let written = cua_chromium_storage::write(&store, items, crate::cookies::chrome_now_utc())
-        .map_err(|e| crate::TeleportError::Provider(e.to_string()))?;
-    record.local_storage_written(&store, &written);
+    let written = cua_chromium_storage::write(&store, items, crate::cookies::chrome_now_utc());
     if !existed {
-        if let Ok(entries) = std::fs::read_dir(&store) {
-            for e in entries.flatten() {
-                record.file_written(&e.path());
-            }
+        // Also after a failed write, so what it left is undone.
+        for entry in std::fs::read_dir(&store)? {
+            record.file_created(&entry?.path())?;
         }
     }
+    let written = written.map_err(|e| crate::TeleportError::Provider(e.to_string()))?;
+    record.local_storage_written(&store, &written);
     Ok(())
 }
 
@@ -175,11 +179,12 @@ fn note_signed_in_browser(
         "launch": format!("{} --user-data-dir={:?}", target.program, user_data_dir.display().to_string()),
     });
     let path = dest_home.join(SIGNED_IN_BROWSER_NOTE);
-    if let Some(dir) = path.parent() {
-        record.create_dir_all(dir)?;
-    }
-    std::fs::write(&path, serde_json::to_vec_pretty(&note).unwrap_or_default())?;
-    record.file_written(&path);
+    // Readable by the agents and people it is for.
+    record.write_file(
+        &path,
+        0o644,
+        &serde_json::to_vec_pretty(&note).unwrap_or_default(),
+    )?;
     record.notices.push(format!(
         "Signed-in browser available: {}, profile Default ({}). Details in ~/{SIGNED_IN_BROWSER_NOTE}.",
         target.name,
@@ -508,9 +513,7 @@ mod tests {
             record.notices
         );
         // The note is ledgered, so a wipe removes it.
-        assert!(record
-            .files
-            .contains(&dest.path().join(SIGNED_IN_BROWSER_NOTE)));
+        assert!(record.wrote(&dest.path().join(SIGNED_IN_BROWSER_NOTE)));
         // Neither the note nor the notice carries a cookie value.
         assert!(
             !std::fs::read_to_string(dest.path().join(SIGNED_IN_BROWSER_NOTE))

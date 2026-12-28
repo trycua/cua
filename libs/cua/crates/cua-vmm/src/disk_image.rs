@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use crate::error::{Result, VmmError};
 
 const QCOW2_MAGIC: &[u8] = b"QFI\xfb";
-const V2_HEADER: usize = 72;
+pub(crate) const V2_HEADER: usize = 72;
 const V3_HEADER: usize = 104;
 
 /// `incompatible_features`: the guest data is in another file.
@@ -44,7 +44,7 @@ const MAX_BACKING_NAME: usize = 1023;
 /// The largest virtual size admitted (1 PiB).
 const MAX_VIRTUAL_SIZE: u64 = 1 << 50;
 /// The longest backing chain followed.
-const MAX_CHAIN: usize = 256;
+pub(crate) const MAX_CHAIN: usize = 256;
 /// Bytes at the start and end of a file searched for other formats.
 const PROBE_HEAD: usize = 4096;
 const PROBE_TAIL: u64 = 512;

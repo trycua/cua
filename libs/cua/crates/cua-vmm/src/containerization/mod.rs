@@ -452,14 +452,16 @@ impl ContainerizationRuntime {
             .map_or_else(|| id.to_string(), |(k, _)| k.clone())
     }
 
-    /// One container (by Space name), or [`VmmError::NotFound`].
+    /// One container cua created (by Space name), or [`VmmError::NotFound`]:
+    /// one the user put in this application root is no Space, so nothing
+    /// starts, stops or deletes it.
     pub async fn inspect(&self, name: &str) -> Result<ContainerInfo> {
         let id = self.id_of(name);
         let args = vec!["inspect".to_string(), id.clone()];
         match self.cli(&args, QUICK).await {
             Ok(out) => cli::parse_containers(&out)?
                 .into_iter()
-                .find(|c| c.id == id)
+                .find(|c| c.id == id && c.ours())
                 .ok_or_else(|| VmmError::NotFound(name.into())),
             Err(VmmError::Command { stderr, .. }) if cli::not_found(&stderr) => {
                 Err(VmmError::NotFound(name.into()))
@@ -803,20 +805,12 @@ impl ContainerizationRuntime {
                 other => other,
             };
             // A half-made container would hold the name, unless another create owns it.
-            if let Some(want) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty()) {
-                if let Ok(c) = self.inspect(&spec.name).await
-                    && c.labels.get(LABEL_CREATE) == Some(want)
-                {
-                    let _ = self
-                        .cli(&["delete".into(), "--force".into(), c.id], QUICK)
-                        .await;
-                }
-            } else {
+            let want = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty());
+            if let Ok(c) = self.inspect(&spec.name).await
+                && want.is_none_or(|w| c.labels.get(LABEL_CREATE) == Some(w))
+            {
                 let _ = self
-                    .cli(
-                        &["delete".into(), "--force".into(), spec.name.clone()],
-                        QUICK,
-                    )
+                    .cli(&["delete".into(), "--force".into(), c.id], QUICK)
                     .await;
             }
             return Err(e);

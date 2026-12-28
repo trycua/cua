@@ -39,6 +39,7 @@ fn earlier_start() {
     let dir = fake_lume::temp_home().join("lume-root").join("target");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("ports.json"), "[]").unwrap();
+    fake_lume::own("target");
 }
 
 fn runs(st: &FakeLume) -> usize {

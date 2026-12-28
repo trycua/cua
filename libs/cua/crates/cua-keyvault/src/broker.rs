@@ -423,22 +423,44 @@ pub enum TeleportStage {
 /// Receives [`TeleportStage`]s (from any task).
 pub type StageSink = Arc<dyn Fn(TeleportStage) + Send + Sync>;
 
+/// A Space the broker acts on: the name it was asked for and the instance id
+/// that name resolved to when the action was authorized.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// The name (or canonical id) the caller used.
+    pub name: String,
+    /// Its instance id ([`Backend::resolve_target`]).
+    pub id: String,
+}
+
+/// How a Space ended ([`Broker::retire_target`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetEnd {
+    /// It was deleted, with every copy in it.
+    Deleted,
+    /// It is about to be forgotten, but runs on and still answers: its
+    /// copies are wiped first.
+    Forgotten,
+    /// It can't be reached any more, and copies may remain in it.
+    Unreachable,
+}
+
 /// Capture and delivery, supplied by the daemon (and by fakes in tests).
 #[async_trait::async_trait]
 pub trait Backend: Send + Sync {
-    /// Resolves a target Space name to a STABLE, immutable identity: a
-    /// sandbox id, or a pinned receiver public key, that a
-    /// rename or re-create cannot forge. Grants and rules pin this id at
-    /// approval time and delivery re-resolves and verifies it, so a name that
-    /// now maps to a different Space fails closed (red-team F1). Fails when the
-    /// target does not resolve to a Space the operator controls.
-    ///
-    /// The default returns the name unchanged, which gives no rebinding
-    /// protection: a real daemon backend MUST override it with the true
-    /// immutable id. Returning the name is only sound for a backend where the
-    /// name already is the immutable id.
-    fn resolve_target(&self, name: &str) -> Result<String> {
-        Ok(name.to_string())
+    /// Resolves a target Space name to its instance id: random, made for
+    /// this one Space and never used again, so a Space renamed or made again
+    /// under the name has another. Grants, rules and deliveries are bound to
+    /// it, and every use resolves the name again and compares, so a name
+    /// that now is a different Space fails closed (red-team F1). Fails when
+    /// the target does not resolve to a Space the operator controls. The
+    /// broker refuses an answer that is only a name or an address
+    /// ([`crate::model::is_instance_id`]).
+    fn resolve_target(&self, name: &str) -> Result<String>;
+    /// The provider id the items of `app` carry (Microsoft Edge's are
+    /// `chrome`).
+    fn provider_id(&self, app: &str) -> String {
+        app.to_string()
     }
     /// Lists what `app` offers (read-only; never values). Blocking.
     fn inventory(&self, app: &str, profile: Option<&str>) -> Result<Inventory>;
@@ -456,10 +478,11 @@ pub trait Backend: Send + Sync {
     fn capture(&self, spec: &ImportSpec) -> Result<Vec<Captured>>;
     /// Builds one bundle from the entries a codec made of same-provider
     /// records and imports it into `target`; the receiver wipes it on its
-    /// own at `expires_ms`. `scope` is `tabs` or `full`.
+    /// own at `expires_ms`. `scope` is `tabs` or `full`. Must refuse when
+    /// the Space it reaches is not `target.id`.
     async fn deliver(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         scope: &str,
         entries: Vec<PayloadEntry>,
@@ -469,7 +492,7 @@ pub trait Backend: Send + Sync {
     /// bytes) and the Space imports. The default reports nothing.
     async fn deliver_with_progress(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         scope: &str,
         entries: Vec<PayloadEntry>,
@@ -487,7 +510,7 @@ pub trait Backend: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     async fn deliver_launching(
         &self,
-        target: &str,
+        target: &Target,
         provider_id: &str,
         scope: &str,
         entries: Vec<PayloadEntry>,
@@ -499,8 +522,16 @@ pub trait Backend: Send + Sync {
         self.deliver_with_progress(target, provider_id, scope, entries, expires_ms, stage)
             .await
     }
-    /// Wipes an earlier import from `target`.
-    async fn wipe(&self, target: &str, import_id: &str) -> Result<Vec<String>>;
+    /// Wipes an earlier import from the Space whose instance id is
+    /// `target_id`, whatever it is called now; `NotFound` when that Space is
+    /// gone. `None` (a delivery from before ids were kept) goes by the name
+    /// `target`.
+    async fn wipe(
+        &self,
+        target: &str,
+        target_id: Option<&str>,
+        import_id: &str,
+    ) -> Result<Vec<String>>;
     /// Tells the UI a consent request is waiting (open the Keyvault page).
     fn notify_consent(&self, _pending: &PendingView) {}
     /// The icons of `sites` from the source app's own local store, as
@@ -525,8 +556,9 @@ pub trait Backend: Send + Sync {
     /// Signs in to `fill.url` in `target`'s browser with the saved login:
     /// types the username and password into the page's login form through
     /// the Space's cua-driver and submits it. Must refuse when the page's
-    /// origin is not `fill.origin`, and must never echo the password.
-    async fn fill_login(&self, _target: &str, _fill: &LoginFill) -> Result<LoginFilled> {
+    /// origin is not `fill.origin` or the Space it reaches is not
+    /// `target.id`, and must never echo the password.
+    async fn fill_login(&self, _target: &Target, _fill: &LoginFill) -> Result<LoginFilled> {
         Err(Error::Unsupported(
             "this Keyvault cannot sign in to sites in a Space".into(),
         ))
@@ -857,12 +889,114 @@ pub enum Decision {
 /// Whether the caller already confirmed user presence for the WHOLE call
 /// this `teleport_inner` is part of (see [`Broker::import_and_teleport`]),
 /// so an `Authority::Interactive` delivery must not ask a second time. The
-/// public [`Broker::teleport`] always passes [`Self::NotConfirmed`]; its
-/// behavior is unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// public [`Broker::teleport`] always passes [`Self::NotConfirmed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PresenceAlready {
-    Confirmed,
+    /// Confirmed for the Space with this instance id, with these items named
+    /// as brought again. Another Space is refused, and more items ask.
+    Confirmed {
+        target_id: String,
+        carried: BTreeSet<String>,
+    },
     NotConfirmed,
+}
+
+/// The items a delivery of one provider ships.
+struct Shipment {
+    provider: String,
+    scope: String,
+    entries: Vec<PayloadEntry>,
+    /// The ones asked for.
+    requested: Vec<String>,
+    /// The ones an earlier delivery left in the same Space, brought again
+    /// because the new import replaces that one.
+    carried: Vec<String>,
+    /// The payload revision of each item it ships.
+    revs: BTreeMap<String, u64>,
+    /// The deliveries it replaces.
+    superseded: Vec<Delivery>,
+}
+
+/// The live deliveries of `provider` in the Space `target_id`: what a new one
+/// replaces. One bound to another Space, or to none, is not among them.
+fn live_in<'a>(
+    meta: &'a crate::model::Meta,
+    target_id: &'a str,
+    provider: &'a str,
+    now: u64,
+) -> impl Iterator<Item = &'a Delivery> {
+    meta.deliveries.iter().filter(move |d| {
+        d.live(now) && d.provider_id == provider && d.target_id.as_deref() == Some(target_id)
+    })
+}
+
+/// Whether `it` may be brought again to `target`. An allowed name means the
+/// Space it was when the user allowed it, so a name that is another Space now
+/// allows nothing here, and a renamed Space keeps what it was allowed.
+fn may_return_to(it: &ItemMeta, target: &Target) -> bool {
+    let allowed = &it.policy.allowed_targets;
+    allowed.is_empty()
+        || allowed.iter().any(|t| match it.target_ids.get(t) {
+            Some(id) => *id == target.id,
+            None => *t == target.name,
+        })
+}
+
+/// What a new delivery of `provider` to `target` has to bring again besides
+/// `requested`: the items the ones it replaces hold, that are still in the
+/// vault, may still go to this Space, and can be delivered.
+///
+/// `covered` is set when nobody is asked (a grant or a rule): it says which
+/// items that authorization names. Any other item comes along only as the
+/// very copy the Space already has, and never one that always asks.
+fn carried_items(
+    meta: &crate::model::Meta,
+    target: &Target,
+    provider: &str,
+    requested: &[String],
+    passwords_ok: bool,
+    covered: Option<&dyn Fn(&String) -> bool>,
+    now: u64,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in live_in(meta, &target.id, provider, now) {
+        for i in &d.items {
+            let Some(it) = meta.items.get(i) else {
+                continue;
+            };
+            let unasked = covered.is_none_or(|covered| {
+                covered(i)
+                    || (!it.locked() && !it.identity_provider && d.revs.get(i) == Some(&it.rev))
+            });
+            if unasked
+                && may_return_to(it, target)
+                && (it.kind.deliverable() || passwords_ok)
+                && !requested.contains(i)
+                && !out.contains(i)
+            {
+                out.push(i.clone());
+            }
+        }
+    }
+    out
+}
+
+/// How a prompt names the items a delivery brings again (empty: none).
+fn describe_carried(meta: &crate::model::Meta, carried: &[String]) -> String {
+    const SHOWN: usize = 10;
+    if carried.is_empty() {
+        return String::new();
+    }
+    let mut labels: Vec<String> = carried
+        .iter()
+        .filter_map(|i| meta.items.get(i))
+        .take(SHOWN)
+        .map(ItemMeta::label)
+        .collect();
+    if carried.len() > SHOWN {
+        labels.push(format!("{} more", carried.len() - SHOWN));
+    }
+    format!(", again with what is already there: {}", labels.join(", "))
 }
 
 /// A teleport request.
@@ -904,7 +1038,8 @@ impl std::fmt::Debug for TeleportRequest {
 pub struct TeleportOutcome {
     /// One delivery per provider.
     pub deliveries: Vec<DeliveryOutcome>,
-    /// Item ids delivered.
+    /// Item ids delivered: the ones asked for, then the ones already in the
+    /// Space that came along because this delivery replaces theirs.
     pub items: Vec<String>,
     /// How it was authorized.
     pub authority: String,
@@ -1152,6 +1287,9 @@ struct State {
     browse_until_ms: u64,
     /// Callers verified during this run (rules may name them).
     seen: HashMap<String, CallerIdentity>,
+    /// Spaces that ended while the vault was locked
+    /// ([`Broker::retire_target`]): closed at the next unlock.
+    retired: Vec<(Target, TargetEnd)>,
 }
 
 /// The broker.
@@ -1206,6 +1344,43 @@ fn ev(kind: &str, caller: &CallerIdentity, decision: &str) -> AuditEvent {
         target: None,
         decision: decision.into(),
         detail: String::new(),
+    }
+}
+
+/// An event the Keyvault itself causes (no caller asked).
+fn own_ev(kind: &str, target: &Target, detail: String) -> AuditEvent {
+    AuditEvent {
+        kind: kind.into(),
+        actor: "Cua Keyvault".into(),
+        caller_fp: String::new(),
+        item: None,
+        target: Some(target.name.clone()),
+        decision: "ok".into(),
+        detail,
+    }
+}
+
+/// How long wiping a Space that is about to be forgotten may take.
+const RETIRE_WIPE: std::time::Duration = std::time::Duration::from_secs(10);
+
+const REBOUND_RULE: &str =
+    "the rule's target identity changed since it was authored; refusing (rebinding)";
+
+/// `grant`, when its own record is still bound to this very Space.
+fn bound_grant(meta: &crate::model::Meta, grant: String, target: &Target) -> Result<String> {
+    let bound = meta
+        .grants
+        .iter()
+        .find(|g| g.id == grant)
+        .and_then(|g| g.target_ids.get(&target.name))
+        == Some(&target.id);
+    if bound {
+        Ok(grant)
+    } else {
+        Err(Error::Forbidden(
+            "the grant's target identity changed since it was approved; refusing (rebinding)"
+                .into(),
+        ))
     }
 }
 
@@ -1271,20 +1446,54 @@ impl Broker {
         self
     }
 
-    /// Resolves every target name to its immutable id, failing closed if any
-    /// does not resolve (red-team F1).
-    fn resolve_target_ids(&self, names: &[String]) -> Result<BTreeMap<String, String>> {
-        let mut out = BTreeMap::new();
-        for n in names {
-            let id = self.backend.resolve_target(n)?;
-            if id.is_empty() {
-                return Err(Error::Invalid(format!(
-                    "target {n:?} did not resolve to a Space identity"
-                )));
-            }
-            out.insert(n.clone(), id);
+    /// Resolves a target name to the Space it is now, refusing an identity
+    /// another Space could have later (red-team F1).
+    fn resolve(&self, name: &str) -> Result<Target> {
+        let id = self.backend.resolve_target(name)?;
+        if !crate::model::is_instance_id(name, &id) {
+            return Err(Error::Invalid(format!(
+                "target {name:?} did not resolve to a Space identity"
+            )));
         }
-        Ok(out)
+        Ok(Target {
+            name: name.to_string(),
+            id,
+        })
+    }
+
+    /// [`Self::resolve`] for every name, failing closed if any does not.
+    fn resolve_target_ids(&self, names: &[String]) -> Result<BTreeMap<String, String>> {
+        names
+            .iter()
+            .map(|n| Ok((n.clone(), self.resolve(n)?.id)))
+            .collect()
+    }
+
+    /// The ids of those `names` that are a Space now. A name that is none
+    /// yet stays unpinned, and an item allowed there asks.
+    fn pins<'a>(&self, names: impl Iterator<Item = &'a String>) -> BTreeMap<String, String> {
+        names
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|n| Some((n.clone(), self.resolve(n).ok()?.id)))
+            .collect()
+    }
+
+    /// Checks that `target` is still the Space the user was asked about, and
+    /// audits a refusal as `kind` when it is not.
+    async fn still(&self, caller: &CallerIdentity, target: &Target, kind: &str) -> Result<()> {
+        if self.resolve(&target.name).is_ok_and(|t| t == *target) {
+            return Ok(());
+        }
+        let mut st = self.state.lock().await;
+        let mut e = ev(kind, caller, "deny");
+        e.target = Some(target.name.clone());
+        e.detail = "the Space changed while the user was asked (rebinding)".into();
+        Self::audit(&mut st, e);
+        Err(Error::Forbidden(format!(
+            "{} is not the Space it was when you were asked; refusing (rebinding)",
+            target.name
+        )))
     }
 
     /// Why this daemon cannot use the OS key store at all (`None`: it can).
@@ -1611,6 +1820,7 @@ impl Broker {
                 let mut e = ev("vault.unlock", caller, "ok");
                 e.detail = format!("{:?}", protector.kind());
                 Self::audit(&mut st, e);
+                Self::close_retired(&mut st);
                 Ok(())
             }
             Err(err) => {
@@ -1637,6 +1847,7 @@ impl Broker {
         }
         let p = self.os_protector()?;
         v.unlock(p.as_ref())?;
+        Self::close_retired(&mut st);
         Ok(true)
     }
 
@@ -2029,13 +2240,27 @@ impl Broker {
         }
         validate_target(&target)?;
         let with_passwords = spec.passwords && spec.confirm_passwords;
+        let bound = self.resolve(&target)?;
+        let provider = self.backend.provider_id(&spec.app);
+        // What comes along from an earlier teleport of the app is part of
+        // what the user is asked.
+        let (carried, again) = {
+            let mut st = self.state.lock().await;
+            let meta = Self::vault_mut(&mut st)?.meta()?;
+            let now = crate::now_ms();
+            let carried = carried_items(meta, &bound, &provider, &[], with_passwords, None, now);
+            let again = describe_carried(meta, &carried);
+            (carried, again)
+        };
         let reason = format!(
-            "Teleport {} to {} ({})",
+            "Teleport {} to {} [{}]{again} ({})",
             describe_spec(&spec),
             target,
+            short_id(&bound.id),
             caller.display()
         );
         self.confirm(reason).await?;
+        self.still(caller, &bound, "teleport.deny").await?;
         tell(TeleportStage::Reading);
         let captured = self.capture_confirmed(spec).await?;
         if save {
@@ -2066,7 +2291,10 @@ impl Broker {
             .teleport_inner(
                 caller,
                 req,
-                PresenceAlready::Confirmed,
+                PresenceAlready::Confirmed {
+                    target_id: bound.id,
+                    carried: carried.into_iter().collect(),
+                },
                 stage.clone(),
                 launch,
             )
@@ -2332,7 +2560,7 @@ impl Broker {
         }
         let mut seen = std::collections::HashSet::new();
         let ids: Vec<String> = ids.into_iter().filter(|i| seen.insert(i.clone())).collect();
-        let (changed, skipped) = {
+        let (changed, skipped, allowed) = {
             let mut st = self.state.lock().await;
             if !locked && Self::settings(&st)?.disabled {
                 return Err(Error::Disabled);
@@ -2355,11 +2583,21 @@ impl Broker {
                     changed.push(id.clone());
                 }
             }
-            (changed, skipped)
+            let allowed: BTreeSet<String> = changed
+                .iter()
+                .flat_map(|id| meta.items[id].policy.allowed_targets.clone())
+                .collect();
+            (changed, skipped, allowed)
         };
         if changed.is_empty() {
             return Ok(LockOutcome { changed, skipped });
         }
+        // Unlocked for a named Space means the one it is now.
+        let pins = if locked {
+            BTreeMap::new()
+        } else {
+            self.pins(allowed.iter())
+        };
         if !locked {
             self.confirm(format!(
                 "Allow unattended access to {} Keyvault item{}: any agent with the Cua Spaces MCP may write {} into your connected Spaces ({})",
@@ -2379,6 +2617,11 @@ impl Broker {
                     .get_mut(id)
                     .ok_or_else(|| Error::NotFound(format!("item {id}")))?;
                 it.policy.unattended = !locked;
+                it.target_ids = pins
+                    .iter()
+                    .filter(|(t, _)| it.policy.allowed_targets.contains(t))
+                    .map(|(t, id)| (t.clone(), id.clone()))
+                    .collect();
             }
             if locked {
                 // Rules and unattended grants that relied on the unlock lose
@@ -2432,7 +2675,13 @@ impl Broker {
     ) -> Result<ItemMeta> {
         policy::require_first_party(caller, "changing item policies")?;
         new.ttl_secs = new.ttl_secs.clamp(60, MAX_TTL_SECS);
-        let (old, label, idp) = {
+        // Unlocked for a named Space means the one it is now.
+        let pins = if new.unattended {
+            self.pins(new.allowed_targets.iter())
+        } else {
+            BTreeMap::new()
+        };
+        let (old, old_pins, label, idp) = {
             let mut st = self.state.lock().await;
             let it = Self::vault_mut(&mut st)?
                 .meta()?
@@ -2440,14 +2689,20 @@ impl Broker {
                 .get(id)
                 .cloned()
                 .ok_or_else(|| Error::NotFound(format!("item {id}")))?;
-            (it.policy.clone(), it.label(), it.identity_provider)
+            (
+                it.policy.clone(),
+                it.target_ids.clone(),
+                it.label(),
+                it.identity_provider,
+            )
         };
         if idp && new.unattended {
             return Err(Error::Forbidden(
                 "identity provider sessions always ask; they cannot be unlocked".into(),
             ));
         }
-        if old.widened_by(&new) {
+        let rebound = pins.iter().any(|(t, id)| old_pins.get(t) != Some(id));
+        if old.widened_by(&new) || rebound {
             self.confirm(format!("Widen the Keyvault policy for {label}"))
                 .await?;
         }
@@ -2459,6 +2714,7 @@ impl Broker {
                 .get_mut(id)
                 .ok_or_else(|| Error::NotFound(format!("item {id}")))?;
             it.policy = new.clone();
+            it.target_ids = pins.clone();
             if !new.unattended {
                 // Rules that relied on it lose the item.
                 for r in &mut m.rules {
@@ -2517,6 +2773,9 @@ impl Broker {
         let fp = caller.fingerprint();
         let budget = budget_key(caller);
         let now = crate::now_ms();
+        // Before the state lock: resolving reads (and may write) files. Only
+        // an answer without a prompt needs it, so a failure counts there.
+        let target_ids = self.resolve_target_ids(&req.targets);
         let mut st = self.state.lock().await;
         if Self::settings(&st)?.disabled {
             return Err(Error::Disabled);
@@ -2616,14 +2875,16 @@ impl Broker {
         // (with presence) when they unlocked it, so this is answered
         // without a prompt. The caller still never sees a value: it gets a
         // capability token for a delivery INTO the Space.
-        if view.needs_import.is_empty()
-            && policy::unattended_eligible(
+        if view.needs_import.is_empty() && view.items.iter().all(|i| !i.locked()) {
+            let target_ids = target_ids?;
+            if policy::unattended_eligible(
                 &view.items,
                 &view.request.targets,
+                &target_ids,
                 &view.request.actions,
-            )
-        {
-            return self.auto_grant(st, view);
+            ) {
+                return self.auto_grant(st, view, target_ids);
+            }
         }
         st.pending.insert(
             view.id.clone(),
@@ -2668,9 +2929,9 @@ impl Broker {
         &self,
         mut st: tokio::sync::MutexGuard<'_, State>,
         view: PendingView,
+        target_ids: BTreeMap<String, String>,
     ) -> Result<PendingView> {
         let targets = view.request.targets.clone();
-        let target_ids = self.resolve_target_ids(&targets)?;
         let now = crate::now_ms();
         let secs =
             policy::clamp_grant_secs(view.request.duration_secs.unwrap_or(DEFAULT_GRANT_SECS));
@@ -3148,7 +3409,7 @@ impl Broker {
             "Let {} teleport {} item(s) to {} without asking, for {}",
             who.join(", "),
             rule.items.len(),
-            rule.targets.join(", "),
+            describe_targets(&rule.targets, &rule.target_ids),
             human_secs((rule.not_after_ms - now) / 1000)
         ))
         .await?;
@@ -3251,15 +3512,22 @@ impl Broker {
         // Red-team F1: resolve the requested name to its immutable id now, so
         // authorization and delivery both act on the id the user approved, not
         // a name an attacker may have re-pointed to their own Space.
-        let target_id = self.backend.resolve_target(&req.target)?;
-        if target_id.is_empty() {
-            return Err(Error::Invalid(format!(
-                "target {:?} did not resolve to a Space identity",
+        let target = self.resolve(&req.target)?;
+        if let PresenceAlready::Confirmed { target_id, .. } = &presence
+            && *target_id != target.id
+        {
+            let mut st = self.state.lock().await;
+            let mut e = ev("teleport.deny", caller, "deny");
+            e.target = Some(req.target.clone());
+            e.detail = "the Space changed after the user was asked (rebinding)".into();
+            Self::audit(&mut st, e);
+            return Err(Error::Forbidden(format!(
+                "{} is not the Space it was when you were asked; refusing (rebinding)",
                 req.target
             )));
         }
         // Phase 1 (locked): authorize and read payloads.
-        let (authority, groups, labels, ttl, auto_wipe) = {
+        let (authority, shipments, reason, expires_ms) = {
             let mut st = self.state.lock().await;
             let disabled = Self::settings(&st)?.disabled;
             if disabled {
@@ -3313,14 +3581,14 @@ impl Broker {
                             action: Action::Teleport,
                             item: i,
                             target: Some(&req.target),
-                            target_id: Some(&target_id),
+                            target_id: Some(&target.id),
                             epoch: meta.epoch,
                             grant_is_live: &live,
                             consume_nonce: &mut consume,
                         };
                         cap.verify(&self.root, &mut ctx)
                     };
-                    match verified {
+                    match verified.and_then(|g| bound_grant(&meta, g, &target)) {
                         Ok(g) => grant = Some(g),
                         Err(err) => {
                             let mut e = ev("teleport.deny", caller, "deny");
@@ -3340,7 +3608,8 @@ impl Broker {
                 .items
                 .iter()
                 .map(|i| {
-                    policy::matching_rule(&meta, &fp, i, &req.target, now).map(|r| r.id.clone())
+                    policy::matching_rule(&meta, &fp, i, &req.target, &target.id, now)
+                        .map(|r| r.id.clone())
                 })
                 .collect::<Option<Vec<_>>>()
                 .and_then(|ids| ids.into_iter().next())
@@ -3348,28 +3617,21 @@ impl Broker {
                 if presence_soft_locked {
                     return Err(Error::Locked);
                 }
-                // Red-team F1: a concretely-named rule target is pinned to an
-                // immutable id; refuse if that id changed. `*` targets carry no
-                // pin (an explicit "any Space" opt-in).
-                if let Some(pinned) = meta
-                    .rules
-                    .iter()
-                    .find(|r| r.id == rule_id)
-                    .and_then(|r| r.target_ids.get(&req.target))
-                    && pinned != &target_id
-                {
-                    let mut e = ev("teleport.deny", caller, "deny");
-                    e.target = Some(req.target.clone());
-                    e.detail = "rule target identity changed (rebinding)".into();
-                    Self::audit(&mut st, e);
-                    return Err(Error::Forbidden(
-                        "the rule's target identity changed since it was authored; refusing (rebinding)"
-                            .into(),
-                    ));
-                }
                 Authority::Rule(rule_id)
             } else if caller.first_party {
                 Authority::Interactive
+            } else if req
+                .items
+                .iter()
+                .all(|i| meta.rules.iter().any(|r| r.names(&fp, i, &req.target, now)))
+            {
+                // Red-team F1: a rule for a named target covers the Space it
+                // was written for, not the one that has the name now.
+                let mut e = ev("teleport.deny", caller, "deny");
+                e.target = Some(req.target.clone());
+                e.detail = "rule target identity changed (rebinding)".into();
+                Self::audit(&mut st, e);
+                return Err(Error::Forbidden(REBOUND_RULE.into()));
             } else {
                 let mut e = ev("teleport.deny", caller, "deny");
                 e.target = Some(req.target.clone());
@@ -3390,115 +3652,191 @@ impl Broker {
                     Ok(())
                 })?;
             }
-            // Group by provider, adding what is already live on the target
-            // for that provider (one live import per target and provider;
-            // the new one supersedes the old).
-            let mut groups: BTreeMap<String, (Vec<String>, Vec<Delivery>)> = BTreeMap::new();
-            for i in &req.items {
-                let p = meta.items[i].provider_id.clone();
-                groups.entry(p).or_default().0.push(i.clone());
-            }
-            for d in meta
-                .deliveries
-                .iter()
-                .filter(|d| d.live(now) && d.target == req.target)
-            {
-                if let Some(g) = groups.get_mut(&d.provider_id) {
-                    for i in &d.items {
-                        if meta.items.contains_key(i) && !g.0.contains(i) {
-                            g.0.push(i.clone());
-                        }
-                    }
-                    g.1.push(d.clone());
-                }
-            }
-            let ttl = req
-                .items
-                .iter()
-                .map(|i| meta.items[i].policy.ttl_secs)
-                .min()
-                .unwrap_or(crate::model::DEFAULT_TTL_SECS);
-            let auto_wipe = meta.settings.auto_wipe;
+            // Group by provider. The receiver keeps one import per provider,
+            // so a new one replaces the live ones of the same Space and
+            // brings their items again.
             let passwords_ok =
                 req.include_passwords && authority == Authority::Interactive && caller.first_party;
-            let mut out = Vec::new();
-            for (provider, (ids, superseded)) in groups {
+            let mut asked: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+            for i in &req.items {
+                let it = &meta.items[i];
+                let ids = asked.entry(it.provider_id.as_str()).or_default();
+                // Saved passwords stay sealed: the site-login fill reads
+                // them, and a delivery carries them only when the user
+                // ticked them in the review (interactive, first party).
+                if (it.kind.deliverable() || passwords_ok) && !ids.contains(i) {
+                    ids.push(i.clone());
+                }
+            }
+            let covered = |i: &String| match &authority {
+                Authority::Interactive => true,
+                Authority::Grant(g) => meta
+                    .grants
+                    .iter()
+                    .any(|x| &x.id == g && x.items.contains(i)),
+                Authority::Rule(_) => {
+                    policy::matching_rule(&meta, &fp, i, &req.target, &target.id, now).is_some()
+                }
+            };
+            let mut shipments = Vec::new();
+            for (provider, requested) in asked {
+                if requested.is_empty() {
+                    continue;
+                }
+                let carried = carried_items(
+                    &meta,
+                    &target,
+                    provider,
+                    &requested,
+                    passwords_ok,
+                    (authority != Authority::Interactive).then_some(&covered),
+                    now,
+                );
                 let mut payloads = Vec::new();
-                for i in &ids {
-                    // Saved passwords stay sealed: the site-login fill reads
-                    // them, and a delivery carries them only when the user
-                    // ticked them in the review (interactive, first party).
-                    if !meta.items[i].kind.deliverable() && !passwords_ok {
-                        continue;
-                    }
+                for i in requested.iter().chain(&carried) {
                     // A big file's bytes live in a blob; put them back.
                     payloads.push(v.inline_blobs(&v.read_payload(i)?)?);
                 }
-                if !payloads.is_empty() {
-                    // Items are one secret apiece: the provider's codec
-                    // reassembles them into the entries the receiver
-                    // installs (and re-encrypts for its own machine).
-                    let scope = payloads[0].scope.clone();
-                    let entries = crate::record::codec_for(&provider).import(&payloads)?;
-                    out.push((provider, ids, scope, entries, superseded));
-                }
+                // Items are one secret apiece: the provider's codec
+                // reassembles them into the entries the receiver installs
+                // (and re-encrypts for its own machine).
+                shipments.push(Shipment {
+                    provider: provider.to_string(),
+                    scope: payloads[0].scope.clone(),
+                    entries: crate::record::codec_for(provider).import(&payloads)?,
+                    revs: requested
+                        .iter()
+                        .chain(&carried)
+                        .map(|i| (i.clone(), meta.items[i].rev))
+                        .collect(),
+                    requested,
+                    carried,
+                    superseded: live_in(&meta, &target.id, provider, now).cloned().collect(),
+                });
             }
-            if out.is_empty() {
+            if shipments.is_empty() {
                 return Err(Error::Invalid(
                     "these items hold only saved passwords, which sign in through site login \
                      and are never delivered"
                         .into(),
                 ));
             }
-            let labels: Vec<String> = req.items.iter().map(|i| meta.items[i].label()).collect();
-            (authority, out, labels, ttl, auto_wipe)
+            let shipped = || {
+                shipments
+                    .iter()
+                    .flat_map(|s| s.requested.iter().chain(&s.carried))
+            };
+            let ttl = shipped()
+                .map(|i| meta.items[i].policy.ttl_secs)
+                .min()
+                .unwrap_or(crate::model::DEFAULT_TTL_SECS);
+            // Auto-wipe off (the default): the copy stays until it is wiped.
+            let mut expires_ms = crate::model::delivery_expiry(meta.settings.auto_wipe, now, ttl);
+            // Bringing an item again does not extend its stay unless this
+            // authorization covers it too.
+            for s in &shipments {
+                for d in &s.superseded {
+                    if d.expires_ms != crate::model::NO_EXPIRY
+                        && s.carried.iter().any(|i| d.items.contains(i) && !covered(i))
+                        && (expires_ms == crate::model::NO_EXPIRY || d.expires_ms < expires_ms)
+                    {
+                        expires_ms = d.expires_ms;
+                    }
+                }
+            }
+            let carried: Vec<String> = shipments.iter().flat_map(|s| s.carried.clone()).collect();
+            let asks = authority == Authority::Interactive
+                && match &presence {
+                    PresenceAlready::NotConfirmed => true,
+                    PresenceAlready::Confirmed { carried: shown, .. } => {
+                        carried.iter().any(|i| !shown.contains(i))
+                    }
+                };
+            let reason = asks.then(|| {
+                let labels: Vec<String> = shipments
+                    .iter()
+                    .flat_map(|s| &s.requested)
+                    .map(|i| meta.items[i].label())
+                    .collect();
+                format!(
+                    "Teleport {} to {} [{}]{} ({})",
+                    labels.join(", "),
+                    req.target,
+                    short_id(&target.id),
+                    describe_carried(&meta, &carried),
+                    caller.display()
+                )
+            });
+            (authority, shipments, reason, expires_ms)
         };
-        if authority == Authority::Interactive && presence == PresenceAlready::NotConfirmed {
-            self.confirm(format!(
-                "Teleport {} to {} [{}] ({})",
-                labels.join(", "),
-                req.target,
-                short_id(&target_id),
-                caller.display()
-            ))
-            .await?;
+        if let Some(reason) = reason {
+            self.confirm(reason).await?;
+            self.still(caller, &target, "teleport.deny").await?;
         }
         // Record the authorization before anything leaves the vault, and
         // refuse when the log cannot take it (grants, rules and interactive
         // alike), so no delivery is ever missing from the audit log.
         {
+            let requested: usize = shipments.iter().map(|s| s.requested.len()).sum();
+            let carried: usize = shipments.iter().map(|s| s.carried.len()).sum();
+            // In the Space now, and gone from it with the import this replaces.
+            let left_out = shipments
+                .iter()
+                .flat_map(|s| {
+                    let old = s.superseded.iter().flat_map(|d| &d.items);
+                    old.filter(|i| !s.revs.contains_key(*i))
+                })
+                .collect::<BTreeSet<_>>()
+                .len();
             let mut st = self.state.lock().await;
+            // The kill switch or a policy may have changed while the user was
+            // asked.
+            if let Some(err) = Self::withdrawn(&mut st, &shipments, &target)? {
+                let mut e = ev("teleport.deny", caller, "deny");
+                e.target = Some(req.target.clone());
+                e.detail = format!("withdrawn before delivery: {err}");
+                Self::audit(&mut st, e);
+                return Err(err);
+            }
             let mut e = ev("teleport.authorize", caller, "allow");
             e.target = Some(req.target.clone());
-            e.detail = format!("{} items={}", authority.describe(), req.items.len());
+            e.detail = format!("{} items={requested}", authority.describe());
+            if carried > 0 {
+                e.detail.push_str(&format!(" carried={carried}"));
+            }
+            if left_out > 0 {
+                e.detail.push_str(&format!(" left_out={left_out}"));
+            }
             if req.include_passwords {
                 e.detail.push_str(" INCLUDING SAVED PASSWORDS");
             }
             Self::audit_required(&mut st, e)?;
         }
         // Phase 2 (unlocked): supersede, deliver.
-        // Auto-wipe off (the default): the copy stays until it is wiped.
-        let expires_ms = crate::model::delivery_expiry(auto_wipe, now, ttl);
         let mut outcome = TeleportOutcome {
             authority: authority.describe(),
             expires_ms,
-            items: req.items.clone(),
             ..Default::default()
         };
-        let mut delivered = Vec::new();
-        for (provider, ids, scope, entries, superseded) in groups {
-            for d in &superseded {
+        let mut delivered: Vec<(Shipment, DeliveryOutcome)> = Vec::new();
+        let mut failed = None;
+        for mut s in shipments {
+            for d in &s.superseded {
                 // Best effort: a failed wipe of the superseded import still
                 // leaves its own TTL to clean up.
-                let _ = self.backend.wipe(&req.target, &d.import_id).await;
+                let _ = self
+                    .backend
+                    .wipe(&d.target, d.target_id.as_deref(), &d.import_id)
+                    .await;
             }
+            let entries = std::mem::take(&mut s.entries);
             let res = match &stage {
                 Some(sink) if launch => {
                     self.backend
                         .deliver_launching(
-                            &req.target,
-                            &provider,
-                            &scope,
+                            &target,
+                            &s.provider,
+                            &s.scope,
                             entries,
                             expires_ms,
                             sink.clone(),
@@ -3509,9 +3847,9 @@ impl Broker {
                 Some(sink) => {
                     self.backend
                         .deliver_with_progress(
-                            &req.target,
-                            &provider,
-                            &scope,
+                            &target,
+                            &s.provider,
+                            &s.scope,
                             entries,
                             expires_ms,
                             sink.clone(),
@@ -3521,9 +3859,9 @@ impl Broker {
                 None if launch => {
                     self.backend
                         .deliver_launching(
-                            &req.target,
-                            &provider,
-                            &scope,
+                            &target,
+                            &s.provider,
+                            &s.scope,
                             entries,
                             expires_ms,
                             Arc::new(|_| {}),
@@ -3533,14 +3871,14 @@ impl Broker {
                 }
                 None => {
                     self.backend
-                        .deliver(&req.target, &provider, &scope, entries, expires_ms)
+                        .deliver(&target, &s.provider, &s.scope, entries, expires_ms)
                         .await
                 }
             };
             match res {
                 Ok(o) => {
-                    delivered.push((provider, ids, o.clone(), superseded));
-                    outcome.deliveries.push(o);
+                    outcome.deliveries.push(o.clone());
+                    delivered.push((s, o));
                 }
                 Err(err) => {
                     let mut st = self.state.lock().await;
@@ -3548,33 +3886,48 @@ impl Broker {
                     e.target = Some(req.target.clone());
                     e.detail = format!("{} {err}", authority.describe());
                     Self::audit(&mut st, e);
-                    return Err(err);
+                    failed = Some(err);
+                    break;
                 }
             }
         }
-        // Phase 3 (locked): record; if the kill switch flipped meanwhile, wipe.
-        let mut st = self.state.lock().await;
-        let disabled_now = Self::settings(&st).map(|s| s.disabled).unwrap_or(true);
-        let v = Self::vault_mut(&mut st)?;
-        let events = req.items.iter().map(|i| {
+        if delivered.is_empty()
+            && let Some(err) = failed
+        {
+            return Err(err);
+        }
+        // Phase 3 (locked): record every item that arrived (also when a later
+        // provider failed); if the kill switch flipped meanwhile, wipe.
+        let requested = delivered.iter().flat_map(|(s, _)| &s.requested);
+        let carried = delivered.iter().flat_map(|(s, _)| &s.carried);
+        outcome.items = requested.clone().chain(carried.clone()).cloned().collect();
+        let event = |i: &String, note: &str| {
             let mut e = ev("teleport.deliver", caller, "allow");
             e.item = Some(i.clone());
             e.target = Some(req.target.clone());
-            e.detail = authority.describe();
+            e.detail = format!("{}{note}", authority.describe());
             e
-        });
+        };
+        let events = requested
+            .map(|i| event(i, ""))
+            .chain(carried.map(|i| event(i, " carried (already in this Space)")));
+        let mut st = self.state.lock().await;
+        let disabled_now = Self::settings(&st).map(|s| s.disabled).unwrap_or(true);
+        let v = Self::vault_mut(&mut st)?;
         let recorded = v.record_delivery(events, |m| {
-            for (provider, ids, o, superseded) in &delivered {
+            for (s, o) in &delivered {
                 for d in &mut m.deliveries {
-                    if superseded.iter().any(|s| s.import_id == d.import_id) {
+                    if s.superseded.iter().any(|x| x.import_id == d.import_id) {
                         d.wiped = true;
                     }
                 }
                 m.deliveries.push(Delivery {
                     import_id: o.import_id.clone(),
                     target: req.target.clone(),
-                    provider_id: provider.clone(),
-                    items: ids.clone(),
+                    target_id: Some(target.id.clone()),
+                    provider_id: s.provider.clone(),
+                    items: s.requested.iter().chain(&s.carried).cloned().collect(),
+                    revs: s.revs.clone(),
                     caller_fp: fp.clone(),
                     delivered_ms: now,
                     expires_ms,
@@ -3584,11 +3937,42 @@ impl Broker {
         });
         drop(st);
         if disabled_now {
-            let _ = self.wipe_where(caller, |d| d.target == req.target).await;
+            let _ = self
+                .wipe_where(caller, |d| d.target_id.as_deref() == Some(&target.id))
+                .await;
             return Err(Error::Disabled);
         }
         recorded?;
-        Ok(outcome)
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(outcome),
+        }
+    }
+
+    /// Why `shipments` may not leave for `target` any more: the vault was
+    /// turned off, or an item was deleted or its policy narrowed since they
+    /// were put together.
+    fn withdrawn(st: &mut State, shipments: &[Shipment], target: &Target) -> Result<Option<Error>> {
+        if Self::settings(st)?.disabled {
+            return Ok(Some(Error::Disabled));
+        }
+        let meta = Self::vault_mut(st)?.meta()?;
+        let refused = |i: &String, ok: &dyn Fn(&ItemMeta) -> bool| match meta.items.get(i) {
+            Some(it) if ok(it) => None,
+            Some(_) => Some(Error::Forbidden(format!(
+                "item {i} may not go to {} (its policy)",
+                target.name
+            ))),
+            None => Some(Error::NotFound(format!("item {i}"))),
+        };
+        Ok(shipments.iter().find_map(|s| {
+            let asked = |it: &ItemMeta| it.policy.allows_target(&target.name);
+            let again = |it: &ItemMeta| may_return_to(it, target);
+            let mut requested = s.requested.iter();
+            requested
+                .find_map(|i| refused(i, &asked))
+                .or_else(|| s.carried.iter().find_map(|i| refused(i, &again)))
+        }))
     }
 
     /// Signs in to a site in a target Space with a saved password. The
@@ -3612,13 +3996,7 @@ impl Broker {
         let host = origin_host(&origin);
         let fp = caller.fingerprint();
         let now = crate::now_ms();
-        let target_id = self.backend.resolve_target(&req.target)?;
-        if target_id.is_empty() {
-            return Err(Error::Invalid(format!(
-                "target {:?} did not resolve to a Space identity",
-                req.target
-            )));
-        }
+        let target = self.resolve(&req.target)?;
         let denied = |st: &mut State, detail: String| {
             let mut e = ev("login.denied", caller, "deny");
             e.target = Some(req.target.clone());
@@ -3680,12 +4058,13 @@ impl Broker {
                         action: Action::Login,
                         item: &it.id,
                         target: Some(&req.target),
-                        target_id: Some(&target_id),
+                        target_id: Some(&target.id),
                         epoch: meta.epoch,
                         grant_is_live: &live,
                         consume_nonce: &mut consume,
                     };
-                    match cap.verify(&self.root, &mut ctx) {
+                    let verified = cap.verify(&self.root, &mut ctx);
+                    match verified.and_then(|g| bound_grant(&meta, g, &target)) {
                         Ok(g) => {
                             chosen = Some((Authority::Grant(g), it.id.clone()));
                             break;
@@ -3693,25 +4072,22 @@ impl Broker {
                         Err(e) => last_err = Some(e),
                     }
                 } else if let Some(rule) =
-                    policy::matching_rule(&meta, &fp, &it.id, &req.target, now)
+                    policy::matching_rule(&meta, &fp, &it.id, &req.target, &target.id, now)
                 {
                     if presence_soft_locked {
                         return Err(Error::Locked);
-                    }
-                    if let Some(pinned) = rule.target_ids.get(&req.target)
-                        && pinned != &target_id
-                    {
-                        last_err = Some(Error::Forbidden(
-                            "the rule's target identity changed since it was authored; refusing (rebinding)"
-                                .into(),
-                        ));
-                        continue;
                     }
                     chosen = Some((Authority::Rule(rule.id.clone()), it.id.clone()));
                     break;
                 } else if caller.first_party {
                     chosen = Some((Authority::Interactive, it.id.clone()));
                     break;
+                } else if meta
+                    .rules
+                    .iter()
+                    .any(|r| r.names(&fp, &it.id, &req.target, now))
+                {
+                    last_err = Some(Error::Forbidden(REBOUND_RULE.into()));
                 }
             }
             let Some((authority, item_id)) = chosen else {
@@ -3780,10 +4156,11 @@ impl Broker {
             self.confirm(format!(
                 "Sign in to {site} as {hint} in {} [{}] ({})",
                 req.target,
-                short_id(&target_id),
+                short_id(&target.id),
                 caller.display()
             ))
             .await?;
+            self.still(caller, &target, "login.denied").await?;
         }
         let agent = approved_agent
             .as_deref()
@@ -3810,7 +4187,7 @@ impl Broker {
             relay_plaintext_ack: req.relay_plaintext_ack,
         };
         drop(login);
-        let res = self.backend.fill_login(&req.target, &fill).await;
+        let res = self.backend.fill_login(&target, &fill).await;
         drop(fill);
         let mut st = self.state.lock().await;
         match res {
@@ -3849,10 +4226,154 @@ impl Broker {
     pub async fn release(&self, caller: &CallerIdentity, target: &str) -> Result<Vec<String>> {
         let fp = caller.fingerprint();
         let first = caller.first_party;
+        // Also what was delivered to it under an earlier name.
+        let id = self.resolve(target).ok().map(|t| t.id);
         self.wipe_where(caller, |d| {
-            d.target == target && (first || d.caller_fp == fp)
+            (d.target == target || id.is_some() && d.target_id == id)
+                && (first || d.caller_fp == fp)
         })
         .await
+    }
+
+    /// Closes what is bound to a Space that ended: its grants and unattended
+    /// rules stop, unlocked items are no longer allowed there, and its
+    /// deliveries are closed (after a wipe, when it still answers). Only the
+    /// daemon calls this; no caller can. While the vault is locked it waits
+    /// for the unlock. Nothing relies on it to keep the next Space of the
+    /// same name out: that one has another id.
+    pub async fn retire_target(&self, target: Target, end: TargetEnd) {
+        let live = {
+            let mut st = self.state.lock().await;
+            match st.vault.as_ref().map(Vault::is_unlocked) {
+                None => return,
+                Some(false) => {
+                    st.retired.push((target, end));
+                    return;
+                }
+                Some(true) => {}
+            }
+            match Self::revoke_target(&mut st, &target) {
+                Ok(live) => live,
+                Err(e) => {
+                    tracing::warn!(error = %e, "keyvault: an ended Space's access was not closed");
+                    return;
+                }
+            }
+        };
+        let mut wiped = BTreeSet::new();
+        if end == TargetEnd::Forgotten && !live.is_empty() {
+            let wipes = async {
+                for d in &live {
+                    let r = self
+                        .backend
+                        .wipe(&d.target, d.target_id.as_deref(), &d.import_id)
+                        .await;
+                    if matches!(r, Ok(_) | Err(Error::NotFound(_))) {
+                        wiped.insert(d.import_id.clone());
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(RETIRE_WIPE, wipes).await;
+        }
+        let mut st = self.state.lock().await;
+        Self::close_deliveries(&mut st, &target, end, &wiped);
+    }
+
+    /// Revokes everything that lets something into `target`; returns its
+    /// live deliveries.
+    fn revoke_target(st: &mut State, target: &Target) -> Result<Vec<Delivery>> {
+        let id = &target.id;
+        let (grants, rules, live) = Self::vault_mut(st)?.update_meta(|m| {
+            let (mut grants, mut rules) = (0, 0);
+            for g in m.grants.iter_mut().filter(|g| !g.revoked) {
+                let pinned = g.target_ids.values().filter(|p| *p == id).count();
+                if pinned == 0 {
+                    continue;
+                }
+                grants += 1;
+                if pinned == g.target_ids.len() {
+                    g.revoked = true;
+                } else {
+                    let ids = &g.target_ids;
+                    g.targets.retain(|t| ids.get(t) != Some(id));
+                    g.target_ids.retain(|_, p| p != id);
+                }
+            }
+            for r in &mut m.rules {
+                let ids = &r.target_ids;
+                if ids.values().any(|p| p == id) {
+                    rules += 1;
+                    r.targets.retain(|t| ids.get(t) != Some(id));
+                    r.target_ids.retain(|_, p| p != id);
+                }
+            }
+            m.rules.retain(|r| !r.targets.is_empty());
+            for it in m.items.values_mut() {
+                it.target_ids.retain(|_, p| p != id);
+            }
+            let live: Vec<Delivery> = m
+                .deliveries
+                .iter()
+                .filter(|d| !d.wiped && d.target_id.as_ref() == Some(id))
+                .cloned()
+                .collect();
+            Ok((grants, rules, live))
+        })?;
+        if grants + rules > 0 {
+            let detail = format!("the Space ended: grants={grants} rules={rules}");
+            Self::audit(st, own_ev("target.revoke", target, detail));
+        }
+        Ok(live)
+    }
+
+    /// Closes the deliveries of a Space that ended. The audit log says what
+    /// became of each copy.
+    fn close_deliveries(st: &mut State, target: &Target, end: TargetEnd, wiped: &BTreeSet<String>) {
+        let closed = Self::vault_mut(st).and_then(|v| {
+            v.update_meta(|m| {
+                let mut closed = Vec::new();
+                for d in &mut m.deliveries {
+                    if !d.wiped && d.target_id.as_ref() == Some(&target.id) {
+                        d.wiped = true;
+                        closed.push(d.import_id.clone());
+                    }
+                }
+                Ok(closed)
+            })
+        });
+        match closed {
+            Ok(closed) => {
+                for import in closed {
+                    let what = if end == TargetEnd::Deleted {
+                        "deleted with the Space"
+                    } else if wiped.contains(&import) {
+                        "wiped before the Space was forgotten"
+                    } else {
+                        "closed without a wipe: the Space can't be reached, and the copy may \
+                         still be in it"
+                    };
+                    let detail = format!("import={import} {what}");
+                    Self::audit(st, own_ev("target.close", target, detail));
+                }
+            }
+            // Locked again meanwhile: the next unlock closes them.
+            Err(Error::Locked) => st.retired.push((target.clone(), end)),
+            Err(e) => {
+                tracing::warn!(error = %e, "keyvault: an ended Space's deliveries were not closed")
+            }
+        }
+    }
+
+    /// Closes the Spaces that ended while the vault was locked. One that was
+    /// only forgotten is out of reach by now, so nothing is wiped.
+    fn close_retired(st: &mut State) {
+        for (target, end) in std::mem::take(&mut st.retired) {
+            if let Err(e) = Self::revoke_target(st, &target) {
+                tracing::warn!(error = %e, "keyvault: an ended Space's access was not closed");
+                continue;
+            }
+            Self::close_deliveries(st, &target, end, &BTreeSet::new());
+        }
     }
 
     async fn wipe_where(
@@ -3874,7 +4395,10 @@ impl Broker {
         let mut gone_ids: Vec<String> = Vec::new();
         let mut errors = Vec::new();
         for d in &live {
-            match self.backend.wipe(&d.target, &d.import_id).await {
+            let wipe = self
+                .backend
+                .wipe(&d.target, d.target_id.as_deref(), &d.import_id);
+            match wipe.await {
                 Ok(_) => wiped_ids.push(d.import_id.clone()),
                 // The Space or the import is gone (the user removed the
                 // Space, or the target's own expiry already wiped it): the

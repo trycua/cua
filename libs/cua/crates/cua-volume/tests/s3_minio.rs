@@ -111,9 +111,14 @@ async fn permissions_leases_and_sync_hold_on_s3() {
     let src = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(src.path().join("mem")).unwrap();
     std::fs::write(src.path().join("mem/MEMORY.md"), "tea").unwrap();
-    let r = cua_volume::sync::push_dir(&rs, "agents/researcher/home/", src.path())
-        .await
-        .unwrap();
+    let r = cua_volume::sync::push_dir(
+        &rs,
+        "agents/researcher/home/",
+        src.path(),
+        &Default::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(r.uploaded, ["mem/MEMORY.md"]);
     let dst = tempfile::tempdir().unwrap();
     cua_volume::sync::pull_dir(&rs, "agents/researcher/home/", dst.path())

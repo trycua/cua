@@ -47,17 +47,19 @@ pub fn rule_eligible(caller: &CallerIdentity) -> bool {
     caller.os_verified && matches!(caller.signing, Signing::Signed { .. })
 }
 
-/// The first rule that lets `caller_fp` teleport `item` to `target`.
+/// The first rule that lets `caller_fp` teleport `item` to the Space
+/// `target` names now (`target_id`).
 pub fn matching_rule<'a>(
     meta: &'a Meta,
     caller_fp: &str,
     item: &str,
     target: &str,
+    target_id: &str,
     now_ms: u64,
 ) -> Option<&'a UnattendedRule> {
     meta.rules
         .iter()
-        .find(|r| r.matches(caller_fp, item, target, now_ms))
+        .find(|r| r.matches(caller_fp, item, target, target_id, now_ms))
 }
 
 /// Validates a new rule's shape and clamps its lifetime.
@@ -95,11 +97,14 @@ pub fn validate_rule(rule: &mut UnattendedRule, meta: &Meta, now_ms: u64) -> Res
 /// Whether a request can be answered without asking the user: it names
 /// items, every one of them is unlocked (the user allowed unattended access
 /// when they unlocked it) and is not an identity provider, every target is
-/// one each item may go to, and the actions are only the ones unlocking
-/// covers (writing the item into a Space, or signing in with it).
+/// one each item may go to and still the Space the user allowed
+/// (`target_ids` holds what each name is now), and the actions are only the
+/// ones unlocking covers (writing the item into a Space, or signing in with
+/// it).
 pub fn unattended_eligible(
     items: &[crate::model::ItemMeta],
     targets: &[String],
+    target_ids: &std::collections::BTreeMap<String, String>,
     actions: &[crate::capability::Action],
 ) -> bool {
     use crate::capability::Action;
@@ -111,7 +116,13 @@ pub fn unattended_eligible(
         && items.iter().all(|i| {
             i.policy.unattended
                 && !i.identity_provider
-                && targets.iter().all(|t| i.policy.allows_target(t))
+                && targets.iter().all(|t| {
+                    i.policy.allowed_targets.is_empty()
+                        || i.policy.allows_target(t)
+                            && target_ids
+                                .get(t)
+                                .is_some_and(|id| i.target_ids.get(t) == Some(id))
+                })
         })
 }
 
@@ -161,6 +172,7 @@ mod tests {
                     ttl_secs: 60,
                     unattended,
                 },
+                target_ids: Default::default(),
                 created_ms: 0,
                 updated_ms: 0,
                 rev: 1,

@@ -52,8 +52,7 @@ pub const MAX_AGE_SECS: u64 = 300;
 /// not a target size). Both `cua_teleport::upload_bundle` and the guest's
 /// unseal read the whole payload into memory to seal or open it (this is a
 /// single-shot AEAD, not a streaming one), so a bundle over this bound is
-/// sent unsealed (with the usual relay: consent gate) rather than sealed
-/// a piece at a time; wire a streaming construction instead of raising
+/// refused on a `relay:` Space, never sent unsealed; wire a streaming construction instead of raising
 /// this further if that stops being rare.
 pub const MAX_PLAINTEXT_LEN: usize = 64 * 1024 * 1024;
 
@@ -243,47 +242,21 @@ impl MachineKeypair {
     }
 
     fn save(&self, path: &Path) -> Result<(), Error> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| Error::Storage(format!("{}: {e}", parent.display())))?;
-        }
         write_private(path, self.secret.as_bytes())
-            .map_err(|e| Error::Storage(format!("{}: {e}", path.display())))
     }
 }
 
-/// Writes `bytes` to `path` atomically (temp file + rename) at mode 0600.
-/// Refuses (loudly) a write under the user's real `~/.cua` from a test
-/// process that forgot to isolate `CUA_HOME`.
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    cua_home::guard_write(path)?;
-    let tmp = path.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    #[cfg(unix)]
-    {
-        use std::fs::OpenOptions;
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp, bytes)?;
-    }
-    std::fs::rename(&tmp, path)
+/// Writes `bytes` to `path` atomically at mode 0600, making its directory
+/// ([`cua_home::write_private`]). Refuses (loudly) a write under the user's
+/// real `~/.cua` from a test process that forgot to isolate `CUA_HOME`.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    cua_home::guard_write(path)
+        .and_then(|()| cua_home::write_private(path, bytes))
+        .map_err(|e| storage(path, e))
+}
+
+fn storage(path: &Path, why: impl std::fmt::Display) -> Error {
+    Error::Storage(format!("{}: {why}", path.display()))
 }
 
 /// A sender's TOFU pin store: `machine id -> public key`. Mirrors
@@ -306,30 +279,42 @@ impl PinStore {
         }
     }
 
-    /// Loads (or starts) the store persisted at `path`.
+    /// Loads (or starts) the store persisted at `path`. Only a file that
+    /// does not exist is an empty store: a symlink, anything but a regular
+    /// file, and a file with no pin in it are refused.
     pub fn open(path: std::path::PathBuf) -> Result<Self, Error> {
-        let pins = match std::fs::read(&path) {
-            Ok(raw) => parse_pins(&raw)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-            Err(e) => return Err(Error::Storage(format!("{}: {e}", path.display()))),
-        };
+        let pins = load_pins(&path)?;
         Ok(Self {
             path: Some(path),
             pins: std::sync::Mutex::new(pins),
         })
     }
 
-    fn persist(&self, pins: &HashMap<String, [u8; 32]>) -> Result<(), Error> {
+    /// Applies `change` to the pins and saves them when it returns `true`.
+    /// For a persisted store this runs under a lock file and on what the
+    /// file holds then, so senders pinning at the same time (other processes
+    /// included) keep each other's pins. A failed save changes nothing.
+    fn update(
+        &self,
+        change: impl FnOnce(&mut HashMap<String, [u8; 32]>) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        let mut pins = self.pins.lock().expect("pins");
         let Some(path) = &self.path else {
+            change(&mut pins)?;
             return Ok(());
         };
-        let mut lines: Vec<String> = pins
-            .iter()
-            .map(|(id, key)| format!("{id} {}", b64().encode(key)))
-            .collect();
-        lines.sort();
-        write_private(path, lines.join("\n").as_bytes())
-            .map_err(|e| Error::Storage(format!("{}: {e}", path.display())))
+        let _lock = lock_pins(path)?;
+        let saved = load_pins(path)?;
+        if saved.is_empty() && !pins.is_empty() {
+            return Err(storage(path, "it was removed while in use"));
+        }
+        *pins = saved;
+        let mut next = pins.clone();
+        if change(&mut next)? {
+            save_pins(path, &next)?;
+            *pins = next;
+        }
+        Ok(())
     }
 
     /// The pinned key for `machine_id`, if any.
@@ -346,31 +331,107 @@ impl PinStore {
     /// an id already pinned is refused (`Err`, the existing pin unchanged);
     /// the same key again is a harmless no-op.
     pub fn pin(&self, machine_id: &str, key: MachinePublicKey) -> Result<(), Error> {
-        let mut pins = self.pins.lock().expect("pins");
-        match pins.get(machine_id) {
-            Some(existing) if *existing == key.0 => return Ok(()),
-            Some(_) => {
-                return Err(Error::Storage(format!(
-                    "{machine_id} is already pinned to a different key; unpin it first if this is an intentional re-key"
-                )));
+        self.update(|pins| match pins.get(machine_id) {
+            Some(existing) if *existing == key.0 => Ok(false),
+            Some(_) => Err(Error::Storage(format!(
+                "{machine_id} is already pinned to a different key; unpin it first if this is an intentional re-key"
+            ))),
+            None => {
+                pins.insert(machine_id.to_owned(), key.0);
+                Ok(true)
             }
-            None => {}
-        }
-        pins.insert(machine_id.to_owned(), key.0);
-        self.persist(&pins)
+        })
     }
 
     /// Removes a pin (an intentional re-key, or a machine that is gone).
     pub fn unpin(&self, machine_id: &str) -> Result<(), Error> {
-        let mut pins = self.pins.lock().expect("pins");
-        pins.remove(machine_id);
-        self.persist(&pins)
+        self.update(|pins| Ok(pins.remove(machine_id).is_some()))
     }
 
     /// Whether `machine_id` has a pinned key.
     pub fn is_pinned(&self, machine_id: &str) -> bool {
         self.pins.lock().expect("pins").contains_key(machine_id)
     }
+}
+
+/// An exclusive advisory lock on the pin store at `path`, held across a
+/// read-modify-write. It is a file of its own beside the store, which each
+/// save replaces, and is never removed: a waiter could then hold a lock on a
+/// file nobody else sees.
+fn lock_pins(path: &Path) -> Result<std::fs::File, Error> {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".lock");
+    let lock = path.with_file_name(name);
+    let open = || {
+        cua_home::guard_write(&lock)?;
+        if let Some(dir) = lock.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).truncate(false).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let file = cua_home::open_no_follow(&lock, &mut opts)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("it is not a regular file"));
+        }
+        file.lock()?;
+        Ok(file)
+    };
+    open().map_err(|e: std::io::Error| storage(&lock, e))
+}
+
+/// Reads the pins at `path`; none when there is no such file. The checks are
+/// on the opened file, so it cannot be swapped between check and read.
+fn load_pins(path: &Path) -> Result<HashMap<String, [u8; 32]>, Error> {
+    use std::io::Read as _;
+    let mut file = match cua_home::open_no_follow(path, std::fs::OpenOptions::new().read(true)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => {
+            // Only to say why: the open already refused it.
+            let link = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+            return Err(if link {
+                storage(path, "it is a symlink")
+            } else {
+                storage(path, e)
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|e| storage(path, e))?;
+    if meta.is_symlink() {
+        return Err(storage(path, "it is a symlink"));
+    }
+    if !meta.is_file() {
+        return Err(storage(path, "it is not a regular file"));
+    }
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|e| storage(path, e))?;
+    let pins = parse_pins(&raw).map_err(|e| storage(path, e))?;
+    // A store is only ever saved with a pin in it: this one lost them.
+    if pins.is_empty() {
+        return Err(storage(path, "it is empty"));
+    }
+    Ok(pins)
+}
+
+/// Replaces the pins at `path`; with none left the file goes, as an empty
+/// one is refused by [`load_pins`].
+fn save_pins(path: &Path, pins: &HashMap<String, [u8; 32]>) -> Result<(), Error> {
+    if pins.is_empty() {
+        return cua_home::guard_write(path)
+            .and_then(|()| std::fs::remove_file(path))
+            .map_err(|e| storage(path, e));
+    }
+    let mut lines: Vec<String> = pins
+        .iter()
+        .map(|(id, key)| format!("{id} {}", b64().encode(key)))
+        .collect();
+    lines.sort();
+    write_private(path, lines.join("\n").as_bytes())
 }
 
 fn parse_pins(raw: &[u8]) -> Result<HashMap<String, [u8; 32]>, Error> {
@@ -386,7 +447,12 @@ fn parse_pins(raw: &[u8]) -> Result<HashMap<String, [u8; 32]>, Error> {
             .split_once(' ')
             .ok_or_else(|| Error::Storage("malformed pin line".into()))?;
         let key = MachinePublicKey::from_base64url(key)?;
-        pins.insert(id.to_owned(), key.0);
+        if pins
+            .insert(id.to_owned(), key.0)
+            .is_some_and(|k| k != key.0)
+        {
+            return Err(Error::Storage(format!("{id} has two different keys")));
+        }
     }
     Ok(pins)
 }
@@ -1017,6 +1083,102 @@ mod tests {
         assert_eq!(reopened.get("space-1"), Some(a.public()));
         reopened.unpin("space-1").unwrap();
         assert!(!reopened.is_pinned("space-1"));
+        // With its last pin gone the store is a new one again.
+        let empty = PinStore::open(dir.path().join("pins")).unwrap();
+        assert!(!empty.is_pinned("space-1"));
+        empty.pin("space-1", other.public()).unwrap();
+    }
+
+    const KEY: MachinePublicKey = MachinePublicKey([7; 32]);
+    const OTHER: MachinePublicKey = MachinePublicKey([9; 32]);
+
+    #[test]
+    fn a_store_without_pins_or_with_conflicting_ones_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins");
+        let (a, b) = (KEY.to_base64url(), OTHER.to_base64url());
+        let conflict = format!("m1 {a}\nm2 {b}\nm1 {b}");
+        for (raw, why) in [
+            ("", "it is empty"),
+            ("\n", "it is empty"),
+            ("   ", "it is empty"),
+            (" \n\t\r\n", "it is empty"),
+            (conflict.as_str(), "m1 has two different keys"),
+        ] {
+            std::fs::write(&path, raw).unwrap();
+            let Err(e) = PinStore::open(path.clone()) else {
+                panic!("{raw:?} opened");
+            };
+            assert!(e.to_string().contains(why), "{raw:?}: {e}");
+            assert_eq!(std::fs::read(&path).unwrap(), raw.as_bytes());
+        }
+        // The same pin twice says one thing.
+        std::fs::write(&path, format!("m1 {a}\nm1 {a}\n")).unwrap();
+        assert_eq!(PinStore::open(path).unwrap().get("m1"), Some(KEY));
+    }
+
+    /// Two stores opened before either saved, as two sending processes do.
+    #[test]
+    fn stores_open_at_the_same_time_keep_each_others_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        // First use: the directory is not there yet either.
+        let path = dir.path().join("new/home/pins");
+        let first = PinStore::open(path.clone()).unwrap();
+        let second = PinStore::open(path.clone()).unwrap();
+        first.pin("m1", KEY).unwrap();
+        second.pin("m2", OTHER).unwrap();
+        let third = PinStore::open(path.clone()).unwrap();
+        assert_eq!(third.get("m1"), Some(KEY));
+        assert_eq!(third.get("m2"), Some(OTHER));
+        // A pin another store saved counts, though this one never read it.
+        assert!(first.pin("m2", KEY).is_err());
+        assert_eq!(first.get("m2"), Some(OTHER));
+        // A store that went away is not started over.
+        std::fs::remove_file(&path).unwrap();
+        let e = first.pin("m3", KEY).unwrap_err().to_string();
+        assert!(e.contains("removed while in use"), "{e}");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn pins_saved_from_many_threads_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new/pins");
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|s| {
+            for i in 0..16u8 {
+                let (path, start) = (&path, &start);
+                s.spawn(move || {
+                    let pins = PinStore::open(path.clone()).unwrap();
+                    start.wait();
+                    pins.pin(&format!("m{i}"), MachinePublicKey([i; 32]))
+                        .unwrap();
+                });
+            }
+        });
+        let pins = PinStore::open(path.clone()).unwrap();
+        for i in 0..16u8 {
+            assert_eq!(pins.get(&format!("m{i}")), Some(MachinePublicKey([i; 32])));
+        }
+        #[cfg(unix)]
+        for file in [path.clone(), dir.path().join("new/pins.lock")] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_lock_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins");
+        let target = dir.path().join("elsewhere");
+        std::os::unix::fs::symlink(&target, dir.path().join("pins.lock")).unwrap();
+        let pins = PinStore::open(path.clone()).unwrap();
+        assert!(pins.pin("m1", KEY).is_err());
+        assert!(!target.exists() && !path.exists());
+        assert_eq!(pins.get("m1"), None);
     }
 
     #[test]

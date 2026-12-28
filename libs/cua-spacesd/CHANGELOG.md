@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.25.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.2...cua-spacesd-v0.25.3) (2026-12-27)
+
+
+### Bug Fixes
+
+* **cua-spacesd-server:** reject revoked stops and unpublishes after turn ([#10739](https://github.com/trycua/cua/issues/10739)) ([be2acfd](https://github.com/trycua/cua/commit/be2acfd52b8b2482f57e3a40210ed7a51d11a346))
+* **cua-spacesd-teleport:** track Firefox login and localStorage items per delivery for lossless wipe ([#10729](https://github.com/trycua/cua/issues/10729)) ([3dfdfdb](https://github.com/trycua/cua/commit/3dfdfdba6a798c637dc8b1d3bbd2d10784a7dd7d))
+* **cua-spaces:** enforce live fail-closed Space network rules on manual hotspots ([#10737](https://github.com/trycua/cua/issues/10737)) ([95e8b6c](https://github.com/trycua/cua/commit/95e8b6c0a5ae9fb9f2ec7913a27208615521715d))
+
 ## [0.25.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.1...cua-spacesd-v0.25.2) (2026-12-27)
 
 

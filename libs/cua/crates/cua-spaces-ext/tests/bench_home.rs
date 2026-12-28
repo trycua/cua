@@ -78,12 +78,12 @@ async fn bench_home_save_and_restore() {
             );
             let out = space.bash(&make, Duration::from_secs(600)).await.unwrap();
             assert!(out.success(), "{}", out.render());
-            let t = home::save(&guest, &session, "bench", home_dir)
+            let (t, held) = home::save(&guest, &session, "bench", home_dir, &Default::default())
                 .await
                 .unwrap();
             assert_eq!(t.files as u64, *files, "{label} round {round}");
             full.push(t.millis);
-            let t = home::save(&guest, &session, "bench", home_dir)
+            let (t, held) = home::save(&guest, &session, "bench", home_dir, &held)
                 .await
                 .unwrap();
             assert_eq!(t.files, 0);
@@ -95,7 +95,7 @@ async fn bench_home_save_and_restore() {
                 )
                 .await
                 .unwrap();
-            let t = home::save(&guest, &session, "bench", home_dir)
+            let (t, _) = home::save(&guest, &session, "bench", home_dir, &held)
                 .await
                 .unwrap();
             assert_eq!(t.files, 1);
@@ -104,7 +104,7 @@ async fn bench_home_save_and_restore() {
                 .bash("rm -rf /tmp/cua-bench-home", Duration::from_secs(60))
                 .await
                 .unwrap();
-            let t = home::restore(&guest, &session, "bench", home_dir)
+            let (t, _) = home::restore(&guest, &session, "bench", home_dir)
                 .await
                 .unwrap();
             assert_eq!(t.files as u64, *files);

@@ -2312,6 +2312,29 @@ pub const PERSON_ONLY_TOOLS: &[&str] = &[
     "agent_sign_in",
 ];
 
+/// Every argument that names a path on the computer the server runs on (the
+/// host), as `(tool, argument)`: the call reads or writes that path with the
+/// owner's own rights. A caller that is not the owner (a Space on its children
+/// channel) must never reach one of these tools.
+///
+/// A test classifies every argument of every tool that speaks of a path or a
+/// file, so a new one cannot be added without saying whose it is.
+pub const HOST_PATH_ARGS: &[(&str, &str)] = &[
+    ("upload", "path"),
+    ("send_file", "path"),
+    ("download", "dest"),
+    ("agent_start", "files"),
+    ("thread_post", "attachments"),
+    ("thread_reply", "attachments"),
+];
+
+/// Whether `name` (or the tool a former name now is) takes a host path
+/// ([`HOST_PATH_ARGS`]).
+pub fn takes_host_path(name: &str) -> bool {
+    let name = canonical(name);
+    HOST_PATH_ARGS.iter().any(|(tool, _)| *tool == name)
+}
+
 /// Whether `name` is a tool only a person may call ([`PERSON_ONLY_TOOLS`]).
 pub fn person_only(name: &str) -> bool {
     PERSON_ONLY_TOOLS.contains(&canonical(name))
@@ -2352,6 +2375,107 @@ pub fn manifest_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Arguments that speak of a path or a file and are not one of this
+    /// computer's: in the Space, in the Cua Volume, or not a path at all.
+    const NOT_HOST_PATHS: &[(&str, &str)] = &[
+        ("add_space", "token"),
+        ("create_space", "allow"),
+        ("create_space", "deny"),
+        ("create_space", "files"),
+        ("network_set", "allow"),
+        ("network_set", "deny"),
+        ("space_job", "cwd"),
+        ("space_job", "until"),
+        ("space_write", "content"),
+        ("space_write", "path"),
+        ("upload", "dest"),
+        ("send_file", "respect_ignorefiles"),
+        ("send_file", "target_directory"),
+        ("download", "path"),
+        ("agent_start", "cwd"),
+        ("agent_start", "repo"),
+        ("agent_start", "resume_session"),
+        ("thread_read", "after"),
+        ("thread_import", "entries"),
+        ("teleport_manifest", "scope"),
+        ("teleport_app", "include"),
+        ("hotspot_start", "bypass"),
+        ("volume_ls", "in_space"),
+        ("volume_ls", "path"),
+        ("volume_read", "path"),
+        ("volume_write", "create_only"),
+        ("volume_write", "path"),
+        ("volume_delete", "path"),
+        ("volume_history", "path"),
+        ("volume_restore", "path"),
+        ("volume_grant", "prefix"),
+        ("volume_request_access", "prefix"),
+        ("volume_storage_set", "access_key_id"),
+        ("volume_storage_set", "s3"),
+        ("volume_sync_resolve", "path"),
+        ("relay_unregister_space", "delete_spaces"),
+        ("cloud_connect", "environment"),
+        ("cloud_connect", "profile"),
+        ("cloud_connect", "region"),
+        ("cloud_test", "environment"),
+        ("cloud_test", "profile"),
+        ("cloud_test", "region"),
+    ];
+
+    /// The text of one argument's schema, with the types it refers to.
+    fn schema_text(schema: &serde_json::Value, prop: &serde_json::Value) -> String {
+        let mut text = prop.to_string();
+        if let Some(defs) = schema["$defs"].as_object() {
+            for (name, def) in defs {
+                if text.contains(&format!("#/$defs/{name}\"")) {
+                    text.push_str(&def.to_string());
+                }
+            }
+        }
+        text.to_lowercase()
+    }
+
+    /// A new argument that takes a path, on any tool, fails here until it is
+    /// listed as the host's or not: nothing that reaches this computer's files
+    /// is added without the children channel knowing.
+    #[test]
+    fn every_path_argument_of_every_tool_says_whose_path_it_is() {
+        let mut unclassified = Vec::new();
+        let mut seen = Vec::new();
+        for t in tools() {
+            let props = t.input_schema["properties"].as_object().cloned();
+            for (arg, prop) in props.unwrap_or_default() {
+                let text = format!("{arg} {}", schema_text(&t.input_schema, &prop));
+                let words = ["path", "file", "folder", "director", "cwd", "dest"];
+                if !words.iter().any(|w| text.contains(w)) {
+                    continue;
+                }
+                let key = (t.name, arg.clone());
+                let is = |l: &[(&str, &str)]| l.iter().any(|(t, a)| *t == key.0 && *a == key.1);
+                match (is(HOST_PATH_ARGS), is(NOT_HOST_PATHS)) {
+                    (true, false) | (false, true) => {}
+                    (true, true) => panic!("{key:?} is on both lists"),
+                    (false, false) => unclassified.push(key.clone()),
+                }
+                seen.push(key);
+            }
+        }
+        assert!(
+            unclassified.is_empty(),
+            "say whose path these are (HOST_PATH_ARGS or NOT_HOST_PATHS): {unclassified:?}"
+        );
+        for (tool, arg) in HOST_PATH_ARGS.iter().chain(NOT_HOST_PATHS) {
+            assert!(
+                seen.iter().any(|(t, a)| t == tool && a == arg),
+                "{tool}.{arg} is listed and no tool takes it"
+            );
+        }
+        for t in ["upload", "send_file", "download", "agent_start"] {
+            assert!(takes_host_path(t), "{t}");
+        }
+        assert!(!takes_host_path("space_write"));
+    }
 
     #[test]
     fn create_space_exposes_optional_resource_sizes() {

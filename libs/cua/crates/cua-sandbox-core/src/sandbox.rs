@@ -1543,6 +1543,10 @@ impl Sandboxes {
             .or_else(|| ep.ports.values().next().copied())
             .unwrap_or(ENV_PORT);
         let mut extra = Map::new();
+        extra.insert(
+            crate::state::INSTANCE_ID_KEY.into(),
+            Value::String(crate::state::new_instance_id()),
+        );
         extra.insert("services".into(), serde_json::to_value(services)?);
         // As recorded, even when it cannot be read: a fork must refuse that,
         // not start with what a retry asked for. Without a record the engine

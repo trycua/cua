@@ -2591,14 +2591,13 @@ impl MicroVmRuntime {
     /// first (Firecracker syncs its memory file; on a network disk that is
     /// slow, on tmpfs it is a memory copy).
     fn stage_dir(&self, bytes: u64) -> Option<PathBuf> {
-        let base = self.cfg.stage.clone().unwrap_or_else(|| {
-            #[cfg(unix)]
-            let uid = unsafe { libc::getuid() };
-            #[cfg(not(unix))]
-            let uid = 0;
-            PathBuf::from(format!("/dev/shm/cua-microvm-{uid}"))
-        });
-        std::fs::create_dir_all(&base).ok()?;
+        let base = match &self.cfg.stage {
+            Some(dir) => {
+                std::fs::create_dir_all(dir).ok()?;
+                dir.clone()
+            }
+            None => crate::shm::user_dir("cua-microvm")?,
+        };
         let free = crate::disk::space(&base).map(|s| s.available).unwrap_or(0);
         (free > bytes.saturating_add(bytes / 4)).then_some(base)
     }

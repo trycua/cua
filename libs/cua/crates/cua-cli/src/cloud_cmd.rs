@@ -1539,6 +1539,23 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    /// `--token-stdin` that cannot be read never turns into "no token", which
+    /// would use the cloud's own sign-in instead.
+    #[test]
+    fn a_token_that_cannot_be_read_is_an_error() {
+        let CloudCmd::Test { target } = parse(&["test", "modal", "--token-stdin"]) else {
+            panic!("not a test");
+        };
+        let read = |b: &[u8]| {
+            target
+                .target_with(|| crate::providers::secret_line(b))
+                .map(|t| t.token)
+        };
+        assert_eq!(read(b" tok\n").unwrap().as_deref(), Some("tok"));
+        assert!(read(b"\xff\xfe").is_err());
+        assert!(read(&vec![b'a'; 1 << 20]).is_err());
+    }
+
     #[derive(Parser)]
     struct T {
         #[command(subcommand)]

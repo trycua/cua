@@ -725,14 +725,8 @@ pub async fn install_progress(
         account: account.to_string(),
         started_ms: now,
     };
-    if let Some(d) = file.parent() {
-        let _ = std::fs::create_dir_all(d);
-    }
-    std::fs::write(
-        &file,
-        serde_json::to_string(&pending).map_err(|e| CuaError::Internal(e.to_string()))?,
-    )
-    .map_err(|e| CuaError::Internal(format!("{}: {e}", file.display())))?;
+    // The session id finishes the install: the owner's only.
+    crate::util::write_private(&file, &serde_json::to_vec(&pending)?)?;
     Ok(InstallProgress::Waiting { url: session.url })
 }
 

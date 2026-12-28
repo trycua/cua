@@ -134,7 +134,7 @@ pub async fn bake(
     let json = a.json || json_global;
     let o = a.options()?;
     if !json {
-        eprintln!(
+        crate::errln!(
             "Baking {} into checkpoint '{}' (create, compose up, health, checkpoint{})...",
             a.project.display(),
             a.checkpoint,

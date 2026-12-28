@@ -299,7 +299,7 @@ pub async fn run(a: RunArgs, json: bool, out: &mut dyn Write) -> Result<i32, Cua
                 eprint!("{err}");
             }
             if j["state"] != "succeeded" && j["state"] != "failed" {
-                eprintln!(
+                crate::errln!(
                     "{}: {}",
                     j["state"].as_str().unwrap_or(""),
                     j["error"].as_str().unwrap_or("")

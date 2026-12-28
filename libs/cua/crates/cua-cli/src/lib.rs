@@ -1789,7 +1789,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
     // Space, forgotten as before.
     if let Command::Machines(host::MachinesCmd::Rm { name, yes }) = &cli.command {
         let (name, yes) = (name.clone(), *yes);
-        eprintln!("`cua machines` is now `cua spaces`.");
+        crate::errln!("`cua machines` is now `cua spaces`.");
         return boxed(|| remove_computer(cli, &name, false, yes, json, out)).await;
     }
     let rm = match &cli.command {
@@ -1843,7 +1843,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                 boxed(|| host::run_host(cmd, &home, &tokens, device.as_deref(), None, json, out))
                     .await?;
             if tokens.used_ephemeral() && !json {
-                eprintln!(
+                crate::errln!(
                     "Signed in for this command only: this computer keeps no cua.ai session, only its own access token."
                 );
             }
@@ -1962,7 +1962,7 @@ async fn run(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
                     // computer; `--yes` cannot skip that.
                     use std::io::IsTerminal as _;
                     host::daemon_share_gate(yes, std::io::stdin().is_terminal())?;
-                    eprintln!("{}", host::share_confirm_prompt());
+                    crate::errln!("{}", host::share_confirm_prompt());
                 }
             }
             let res = boxed(|| host::run_spaces_sdk(&cua, cmd, json, out)).await;
@@ -3000,7 +3000,7 @@ async fn daemon_start(
     // concurrent creates exhausted macOS's default soft limit of 256. Raise it
     // before acquiring `daemon.lock` so EMFILE cannot bypass the lock.
     if let Some((before, after)) = util::raise_open_file_limit() {
-        eprintln!("cua daemon: open-file limit {before} -> {after}");
+        crate::errln!("cua daemon: open-file limit {before} -> {after}");
     }
     // One daemon per home: one still winding down (stopped, or an app
     // restarting it) is waited for, never run next to.
@@ -3040,7 +3040,7 @@ async fn daemon_start(
                     .recover_interrupted_creates(Duration::from_secs(90))
                     .await
                 {
-                    eprintln!("cua daemon: interrupted create {}: {:?}", r.id, r.outcome);
+                    crate::errln!("cua daemon: interrupted create {}: {:?}", r.id, r.outcome);
                 }
             });
         }
@@ -3112,7 +3112,7 @@ async fn daemon_start(
         }
     }
     let h = h?;
-    eprintln!(
+    crate::errln!(
         "cua daemon listening: socket={} loopback={}",
         h.socket_path
             .as_ref()
@@ -3126,7 +3126,7 @@ async fn daemon_start(
         let _ = trigger.send(true);
     });
     if !h.wait_bounded(cua_daemon::server::SHUTDOWN_GRACE).await {
-        eprintln!("cua daemon: shutdown took too long; exiting");
+        crate::errln!("cua daemon: shutdown took too long; exiting");
     }
     tracing::info!("the daemon's wind-down is done; the process exits");
     // Everything the daemon owned is stopped and its socket and discovery file are gone: the process ends now, without
@@ -3412,7 +3412,7 @@ fn is_advanced_help(args: &[std::ffi::OsString]) -> bool {
 /// Shows a fallback to the relay's HTTPS path on stderr (never stdout, so
 /// `--json` output and pipes stay clean).
 fn fallback_notice(n: &cua_spaces::mesh::FallbackNotice) {
-    eprintln!("{}: {}", util::cli(), n.message());
+    crate::errln!("{}: {}", util::cli(), n.message());
 }
 
 pub fn main() {
@@ -3431,7 +3431,7 @@ pub fn main() {
     // is `cua-local`: staging and `~/.cua-local` unless told otherwise): a
     // typo must not fall back to production silently.
     if let Err(e) = cua_home::env::CuaEnv::try_current() {
-        eprintln!("error: {e}");
+        crate::errln!("error: {e}");
         std::process::exit(2);
     }
     // SAFETY: still first in `main`, before any other thread exists. Pins
@@ -3576,7 +3576,7 @@ pub fn main() {
             Ok(c) => c,
             Err(e) => {
                 let _ = out.flush();
-                eprintln!("{}: {}", channel.cli_name(), util::hint(&e.to_string()));
+                crate::errln!("{}: {}", channel.cli_name(), util::hint(&e.to_string()));
                 exit_code(&e)
             }
         }

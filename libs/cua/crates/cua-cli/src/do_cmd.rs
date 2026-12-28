@@ -19,7 +19,11 @@ use clap::{Args, Subcommand};
 use cua_sdk::{Cua, CuaError, SandboxCreateOptions};
 use cua_spaces::registry::Registry;
 use serde::{Deserialize, Serialize};
-use std::{io::Write, path::PathBuf, sync::Arc};
+use std::{
+    io::{IsTerminal, Write},
+    path::PathBuf,
+    sync::Arc,
+};
 
 /// Legacy provider words accepted by `cua do switch <provider> <name>`.
 const LEGACY_PROVIDERS: &[&str] = &[
@@ -478,9 +482,7 @@ impl State {
     }
 
     fn save(&self) -> Result<(), CuaError> {
-        let p = state_path();
-        util::ensure_parent(&p)?;
-        std::fs::write(&p, serde_json::to_vec_pretty(self)?).map_err(internal)
+        util::write_private(&state_path(), &serde_json::to_vec_pretty(self)?)
     }
 
     fn reset_zoom(&mut self) {
@@ -525,9 +527,7 @@ fn ok(out: &mut dyn Write, msg: impl AsRef<str>) {
 
 /// `cua do-host-consent`: records consent and switches to the host.
 pub async fn host_consent(cua: &Arc<Cua>, out: &mut dyn Write) -> Result<i32, CuaError> {
-    let p = consent_path();
-    util::ensure_parent(&p)?;
-    std::fs::write(&p, "consented").map_err(internal)?;
+    util::write_private(&consent_path(), b"consented")?;
     let mut r = Run {
         cua,
         state: State::load(),
@@ -589,7 +589,7 @@ pub async fn run(cua: &Arc<Cua>, args: DoArgs, out: &mut dyn Write) -> Result<i3
                 Ok(None) => Ok(0),
                 Err(Exit(code, msg)) => {
                     if !msg.is_empty() {
-                        eprintln!("❌ {msg}");
+                        crate::errln!("❌ {msg}");
                         if r.state.provider.is_some() {
                             util::line(out, r.state.context());
                         }
@@ -602,7 +602,7 @@ pub async fn run(cua: &Arc<Cua>, args: DoArgs, out: &mut dyn Write) -> Result<i3
 }
 
 fn fail(msg: &str) -> Result<i32, CuaError> {
-    eprintln!("❌ {}", crate::util::hint(msg));
+    crate::errln!("❌ {}", crate::util::hint(msg));
     Ok(1)
 }
 
@@ -628,7 +628,7 @@ impl Run<'_> {
         let (provider, sandbox) = match target.to_ascii_lowercase().as_str() {
             "host" => {
                 if !consent_path().exists() {
-                    eprintln!(
+                    crate::errln!(
                         "{}",
                         crate::util::hint(
                             "❌ Warning: you are about to allow an AI to control your host PC directly.\n   This grants full keyboard, mouse, and screen access to your local desktop.\n   To continue, please run: cua do-host-consent"
@@ -932,19 +932,13 @@ impl Run<'_> {
             }
             DoAction::Screenshot { save } => {
                 let s = boxed(|| self.shot(&c, true)).await?;
-                // Without --save: a bounded ~/.cua/screenshots (the newest
-                // 20 are kept), not the temp directory.
                 let path = match save {
-                    Some(p) => p,
-                    None => cua_disk::scratch::new_file(
-                        &cua_disk::Layout::default(),
-                        "cua_screenshot_",
-                        &util::timestamp("%Y%m%d_%H%M%S"),
-                        "png",
-                    )
-                    .map_err(internal)?,
+                    Some(p) => {
+                        std::fs::write(&p, &s.png).map_err(internal)?;
+                        p
+                    }
+                    None => keep_shot("cua_screenshot_", &s.png)?,
                 };
-                std::fs::write(&path, &s.png).map_err(internal)?;
                 boxed(|| self.record(None, "screenshot", json!({}), Some(s.png))).await;
                 format!("screenshot saved to {}", path.display())
             }
@@ -953,14 +947,7 @@ impl Run<'_> {
                 model,
             } => {
                 let s = boxed(|| self.shot(&c, true)).await?;
-                let path = cua_disk::scratch::new_file(
-                    &cua_disk::Layout::default(),
-                    "cua_snapshot_",
-                    &util::timestamp("%Y%m%d_%H%M%S"),
-                    "png",
-                )
-                .map_err(internal)?;
-                std::fs::write(&path, &s.png).map_err(internal)?;
+                let path = keep_shot("cua_snapshot_", &s.png)?;
                 let instructions = instructions.join(" ");
                 let text = boxed(|| snapshot_summary(&s.png, &instructions, model))
                     .await
@@ -1086,7 +1073,10 @@ impl Run<'_> {
                 if stdout.is_empty() {
                     "done".into()
                 } else {
-                    stdout
+                    // The command's own output, colours and all.
+                    util::write_log(out, format!("✅ {stdout}\n").as_bytes());
+                    util::line(out, self.state.context());
+                    return Ok(None);
                 }
             }
             DoAction::Open { path } => {
@@ -1116,7 +1106,12 @@ impl Run<'_> {
             }
             DoAction::Clipboard(ClipboardAction::Get) => {
                 let t = boxed(|| c.clipboard()).await?.unwrap_or_default();
-                util::line(out, t);
+                // Whole for a pipe or a file; a terminal is not driven by it.
+                if std::io::stdout().is_terminal() {
+                    util::line(out, t);
+                } else {
+                    let _ = writeln!(out, "{t}");
+                }
                 return Ok(None);
             }
             DoAction::Clipboard(ClipboardAction::Set { text }) => {
@@ -1232,6 +1227,20 @@ fn unreachable_hint(name: &str) -> String {
     )
 }
 
+/// Saves a screenshot nobody named a file for in a bounded
+/// `~/.cua/screenshots` (the newest 20 are kept), readable by the owner only.
+fn keep_shot(prefix: &str, png: &[u8]) -> Result<PathBuf, CuaError> {
+    let path = cua_disk::scratch::new_file(
+        &cua_disk::Layout::default(),
+        prefix,
+        &util::timestamp("%Y%m%d_%H%M%S"),
+        "png",
+    )
+    .map_err(internal)?;
+    util::write_private(&path, png)?;
+    Ok(path)
+}
+
 fn direct_name(url: &str) -> String {
     let host = url
         .split("://")
@@ -1297,7 +1306,7 @@ async fn snapshot_summary(
         .await
         .map_err(util::http_err)?;
     let status = r.status().as_u16();
-    let v: serde_json::Value = r.json().await.map_err(util::http_err)?;
+    let v: serde_json::Value = util::read_json(r).await?;
     if status != 200 {
         return Err(CuaError::Http(format!(
             "AI analysis failed (HTTP {status}): {}",
@@ -1341,6 +1350,20 @@ async fn snapshot_summary(
 mod tests {
     use super::*;
     use cua_home::channel::CuaChannel;
+
+    #[cfg(unix)]
+    #[test]
+    fn kept_screenshots_and_state_are_the_owners_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _env = util::test_env::isolated();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let shot = keep_shot("cua_screenshot_", b"png").unwrap();
+        assert!(shot.starts_with(util::cua_home()), "{}", shot.display());
+        assert_eq!(std::fs::read(&shot).unwrap(), b"png");
+        assert_eq!(mode(&shot), 0o600);
+        State::default().save().unwrap();
+        assert_eq!(mode(&state_path()), 0o600);
+    }
 
     /// `cua do switch host` reaches this machine's spacesd on the channel's
     /// port: `cua-local`'s is not Stable's 3211.

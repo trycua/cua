@@ -71,7 +71,7 @@ impl Definition {
         let renamed;
         let dir = match legacy_dir(dir) {
             Some(new) => {
-                eprintln!(
+                crate::errln!(
                     "{} was renamed to {}; building that",
                     dir.display(),
                     new.display()
@@ -416,7 +416,7 @@ fn show(argv: &[String]) -> String {
 }
 
 fn run(argv: &[String]) -> Result<(), CuaError> {
-    eprintln!("+ {}", show(argv));
+    crate::errln!("+ {}", show(argv));
     let st = Command::new(&argv[0])
         .args(&argv[1..])
         .status()
@@ -429,7 +429,7 @@ fn run(argv: &[String]) -> Result<(), CuaError> {
 }
 
 fn pipe(a: &[String], b: &[String]) -> Result<(), CuaError> {
-    eprintln!("+ {} | {}", show(a), show(b));
+    crate::errln!("+ {} | {}", show(a), show(b));
     let mut first = Command::new(&a[0])
         .args(&a[1..])
         .stdout(Stdio::piped())
@@ -513,7 +513,7 @@ async fn pack(disk: &Path, arch: &str, reference: &str, push: bool) -> Result<Va
             .push(&RegistryClient::new(vec![]), reference)
             .await
             .map_err(|e| failed(format!("push {reference}: {e}")))?;
-        eprintln!(
+        crate::errln!(
             "pushed {reference}@{} ({:.1}s)",
             d.digest,
             t0.elapsed().as_secs_f32()
@@ -547,7 +547,7 @@ async fn pack(disk: &Path, arch: &str, reference: &str, push: bool) -> Result<Va
             .trim()
             .to_string();
         run(&["docker".into(), "tag".into(), id, reference.into()])?;
-        eprintln!("loaded {reference} ({:.1}s)", t0.elapsed().as_secs_f32());
+        crate::errln!("loaded {reference} ({:.1}s)", t0.elapsed().as_secs_f32());
     }
     let _ = std::fs::remove_dir_all(&work);
     Ok(rec)

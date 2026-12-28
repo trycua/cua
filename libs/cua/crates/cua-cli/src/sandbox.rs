@@ -378,16 +378,16 @@ impl LaunchArgs {
             return Err(CuaError::InvalidArgument("specify IMAGE".into()));
         }
         let on = if self.local {
-            eprintln!("warning: `--local` is deprecated; use `--on local`");
+            crate::errln!("warning: `--local` is deprecated; use `--on local`");
             Some(On::Local)
         } else {
             self.on
         };
         if self.region.is_some() {
-            eprintln!("note: --region is ignored");
+            crate::errln!("note: --region is ignored");
         }
         let kind = if self.vm {
-            eprintln!("warning: `--vm` is deprecated; use `--kind vm`");
+            crate::errln!("warning: `--vm` is deprecated; use `--kind vm`");
             Some(Kind::Vm)
         } else {
             self.kind
@@ -1578,7 +1578,7 @@ fn parse_overlay(s: &str) -> Result<cua_sdk::Overlay, String> {
 /// Prints what overlays did (stderr) and returns them as JSON.
 fn report_overlays(results: &[cua_sdk::OverlayResult]) -> serde_json::Value {
     for r in results {
-        eprintln!(
+        crate::errln!(
             "overlay {} -> {} sha256:{}{}",
             r.name,
             r.target,
@@ -1729,7 +1729,7 @@ fn windows_build_note(
                     }
                 }
             };
-            eprintln!(
+            crate::errln!(
                 "note: {} is built on this computer the first time, {source}: about 20 to 40 minutes with hardware acceleration, then every create is fast.{licence}",
                 version.name
             );
@@ -1997,9 +1997,9 @@ fn kept_message(i: &SandboxInfo) -> String {
 /// `--wait desktop`, `--browser`): deletes the sandbox unless `keep`, and returns `e`.
 async fn failed_after_create(sb: &Arc<cua_sdk::Sandbox>, keep: bool, e: CuaError) -> CuaError {
     if keep {
-        eprintln!("{}", util::hint(&kept_message(&sb.info())));
+        crate::errln!("{}", util::hint(&kept_message(&sb.info())));
     } else if let Err(d) = sb.delete().await {
-        eprintln!(
+        crate::errln!(
             "{}",
             util::hint(&format!(
                 "warning: could not delete sandbox {} after the failure: {d} (delete it with `cua sb rm {} --force`)",
@@ -2122,7 +2122,7 @@ async fn create(
     o.memory_mb = a.memory.as_deref().map(parse_memory).transpose()?;
     o.network = a.network.clone();
     if a.disk.is_some() {
-        eprintln!("note: --disk is ignored (the image decides the disk size)");
+        crate::errln!("note: --disk is ignored (the image decides the disk size)");
     }
     for (name, port) in &a.ports {
         match name {
@@ -2194,7 +2194,7 @@ async fn create(
             r = &mut create => r,
             _ = tokio::signal::ctrl_c() => {
                 // Ctrl-C: stop the create and delete what it made.
-                eprintln!("\nCancelling...");
+                crate::errln!("\nCancelling...");
                 let what = match &requested_name {
                     Some(n) => cua.sandboxes().cancel_create(n.clone()).await?,
                     None => None,
@@ -2216,7 +2216,7 @@ async fn create(
         && let Some(n) = &requested_name
         && let Ok(info) = cua.sandboxes().get(n.clone()).await
     {
-        eprintln!("{}", util::hint(&kept_message(&info)));
+        crate::errln!("{}", util::hint(&kept_message(&info)));
     }
     let sb = created.map_err(|e| in_a_space(on_backend(e, &label)))?;
     let i = sb.info();
@@ -2299,9 +2299,9 @@ async fn create(
         None
     };
     if !a.install.is_empty() {
-        eprintln!("installing {} ...", a.install.join(", "));
+        crate::errln!("installing {} ...", a.install.join(", "));
         for p in sb.agents().await?.ensure(a.install.clone()).await? {
-            eprintln!("  {p}");
+            crate::errln!("  {p}");
         }
     }
     if compat {
@@ -2358,7 +2358,7 @@ async fn create(
     }
     if a.view {
         let link = viewer_link(cua, &i.id, None, false, None).await?;
-        eprintln!("Viewer: {}", link.url);
+        crate::errln!("Viewer: {}", link.url);
         util::open_browser(&link.url);
     }
     Ok(0)
@@ -3025,10 +3025,12 @@ pub fn run<'a>(
             if o.exit.timed_out {
                 // Said, not silent: the output so far is printed below.
                 let secs = flags.timeout.unwrap_or(120);
-                eprintln!("cua: the command ran out of time after {secs}s (--timeout 0: no limit)");
+                crate::errln!(
+                    "cua: the command ran out of time after {secs}s (--timeout 0: no limit)"
+                );
                 code = 124;
             } else if let Some((c, why)) = shell::failure(&o.exit) {
-                eprintln!("cua: {why}");
+                crate::errln!("cua: {why}");
                 code = c;
             }
             if json_global {
@@ -3105,7 +3107,7 @@ pub fn run<'a>(
         }),
         SandboxCmd::View(v) => boxed(move || view(cua, v, json_global, out)),
         SandboxCmd::Vnc(v) => boxed(move || async move {
-            eprintln!(
+            crate::errln!(
                 "{}",
                 util::hint(
                     "warning: `cua sb vnc` is deprecated; use `cua sb view` (the HTML5 viewer)."
@@ -3163,6 +3165,9 @@ pub(crate) fn relay_space_id(name: &str) -> Option<String> {
     let r = cua_sandbox_core::refs::SandboxRef::parse(name).ok()?;
     matches!(r, cua_sandbox_core::refs::SandboxRef::Relay { .. }).then(|| r.to_string())
 }
+
+/// The most `cua sb logs` reads of a serial log, from its end.
+const SERIAL_TAIL_MAX: u64 = 16 << 20;
 
 /// How long a command waits for a relay Space that was just started.
 const RELAY_START_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -3695,13 +3700,13 @@ async fn logs(
     };
     if use_console {
         if let Some(path) = serial {
-            let text = std::fs::read_to_string(&path)
+            // The guest writes it: any bytes, and as many as it likes.
+            let mut text = util::tail_file(path.as_ref(), tail as usize, SERIAL_TAIL_MAX)
                 .map_err(|e| CuaError::NotFound(format!("serial log {path}: {e}")))?;
-            let lines: Vec<&str> = text.lines().collect();
-            let start = lines.len().saturating_sub(tail as usize);
-            for l in &lines[start..] {
-                line(out, *l);
+            if text.last().is_some_and(|b| *b != b'\n') {
+                text.push(b'\n');
             }
+            util::write_log(out, &text);
             return Ok(0);
         }
         if let Some(id) = container {
@@ -3719,7 +3724,7 @@ async fn logs(
             }
             for uri in &engines {
                 if let Ok(Some(text)) = cua_vmm::container::console_log(uri, &id, tail).await {
-                    out.write_all(text.as_bytes()).ok();
+                    util::write_log(out, text.as_bytes());
                     return Ok(0);
                 }
             }
@@ -3728,8 +3733,8 @@ async fn logs(
                 .output()
                 .await
                 .map_err(|e| CuaError::HostCapabilityMissing(format!("docker logs: {e}")))?;
-            out.write_all(&o.stdout).ok();
-            out.write_all(&o.stderr).ok();
+            util::write_log(out, &o.stdout);
+            util::write_log(out, &o.stderr);
             return Ok(o.status.code().unwrap_or(1));
         }
         return Err(CuaError::Unsupported(format!(
@@ -3743,7 +3748,7 @@ async fn logs(
          || tail -n {n} /var/log/messages 2>/dev/null || dmesg 2>/dev/null | tail -n {n}"
     );
     let o = env.sh(script, Some(60_000)).await?;
-    out.write_all(&o.stdout).ok();
+    util::write_log(out, &o.stdout);
     Ok(0)
 }
 
@@ -3796,7 +3801,7 @@ pub async fn view(
         util::open_browser(&url);
     }
     if let Some(f) = forward {
-        eprintln!("Forwarding to {name}; press Ctrl-C to stop.");
+        crate::errln!("Forwarding to {name}; press Ctrl-C to stop.");
         let _ = tokio::signal::ctrl_c().await;
         let _ = f.close().await;
     }
@@ -3829,7 +3834,7 @@ async fn exec_agentless(
 ) -> Result<i32, CuaError> {
     use std::io::IsTerminal;
     if !json && std::io::stderr().is_terminal() {
-        eprintln!("{name}: no cua-spacesd; running via SSH (lume ssh)");
+        crate::errln!("{name}: no cua-spacesd; running via SSH (lume ssh)");
     }
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
     let run = sb.guest_sh_streaming(script.to_string(), Some(120_000), tx);
@@ -3883,7 +3888,9 @@ async fn view_agentless(
         )));
     }
     if v.files.is_some() || v.ttl.is_some() {
-        eprintln!("warning: --files and --ttl apply to the cua-spacesd viewer; ignored over VNC");
+        crate::errln!(
+            "warning: --files and --ttl apply to the cua-spacesd viewer; ignored over VNC"
+        );
     }
     let display = sb.guest_display().await?;
     // Only the masked URL: the password never reaches the output.

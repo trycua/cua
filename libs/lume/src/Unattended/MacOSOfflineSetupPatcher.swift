@@ -64,6 +64,12 @@ final class MacOSOfflineSetupPatcher {
         return preferences
     }
 
+    private let makeSession: (_ diskPath: String) -> DiskImageSession
+
+    init(makeSession: @escaping (_ diskPath: String) -> DiskImageSession = { DiskImageSession(diskPath: $0) }) {
+        self.makeSession = makeSession
+    }
+
     func patch(vm: VM) throws {
         let diskPath = vm.vmDirContext.diskPath.path
         try ensureStopped(vm: vm)
@@ -73,17 +79,18 @@ final class MacOSOfflineSetupPatcher {
             "diskPath": diskPath
         ])
 
+        try patchDisk(at: diskPath)
+
+        Logger.info("Offline macOS unattended setup completed", metadata: ["name": vm.name])
+    }
+
+    /// Returns only once the host has detached the disk, so the VM can boot from it.
+    func patchDisk(at diskPath: String) throws {
         let mount = try attachDataVolume(diskPath: diskPath)
-        defer {
-            cleanup(mount: mount)
+        try mount.session.detachAfter {
+            defer { unmount(mount) }
+            try patchMountedDataVolume(at: mount.mountPoint, systemMountPoint: mount.systemMountPoint)
         }
-
-        try patchMountedDataVolume(at: mount.mountPoint, systemMountPoint: mount.systemMountPoint)
-
-        Logger.info("Offline macOS unattended setup completed", metadata: [
-            "name": vm.name,
-            "mountPoint": mount.mountPoint.path
-        ])
     }
 
     private func ensureStopped(vm: VM) throws {
@@ -105,7 +112,7 @@ final class MacOSOfflineSetupPatcher {
     }
 
     private func attachDataVolume(diskPath: String) throws -> MountedDataVolume {
-        let session = DiskImageSession(diskPath: diskPath)
+        let session = makeSession(diskPath)
         let wholeDisk = try session.attach(readWrite: true)
 
         do {
@@ -122,9 +129,10 @@ final class MacOSOfflineSetupPatcher {
                 systemMountPoint: systemMountPoint
             )
         } catch {
-            session.unmountDiskIfMounted()
-            session.detach()
-            throw error
+            return try session.detachAfter {
+                session.unmountDiskIfMounted()
+                throw error
+            }
         }
     }
 
@@ -187,12 +195,11 @@ final class MacOSOfflineSetupPatcher {
         return URL(fileURLWithPath: mountPoint, isDirectory: true)
     }
 
-    private func cleanup(mount: MountedDataVolume) {
+    private func unmount(_ mount: MountedDataVolume) {
         if let systemMountPoint = mount.systemMountPoint, systemMountPoint != mount.mountPoint {
             _ = try? mount.session.run("/usr/sbin/diskutil", ["unmount", systemMountPoint.path])
         }
         _ = try? mount.session.run("/usr/sbin/diskutil", ["unmount", mount.mountPoint.path])
-        mount.session.detach()
     }
 
     // MARK: - Guest Patching

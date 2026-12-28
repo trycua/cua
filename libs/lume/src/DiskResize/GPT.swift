@@ -149,6 +149,8 @@ struct GPTPartitionEntry: Equatable {
 
 struct GPTHeader {
   static let signature: [UInt8] = Array("EFI PART".utf8)
+  /// Header sizes the UEFI spec allows: the defined fields up to one sector.
+  static let validSizes: ClosedRange<UInt32> = 92...UInt32(GPT.sectorSize)
 
   var revision: UInt32
   var headerSize: UInt32
@@ -166,7 +168,7 @@ struct GPTHeader {
   /// Parses a header from a 512-byte sector. Returns nil if the signature is
   /// wrong. Does not validate CRC (callers do that against `headerCRC32`).
   static func parse(sector b: [UInt8]) -> GPTHeader? {
-    guard Array(b[0..<8]) == signature else { return nil }
+    guard b.count >= GPT.sectorSize, Array(b[0..<8]) == signature else { return nil }
     return GPTHeader(
       revision: le32(b, 8),
       headerSize: le32(b, 12),
@@ -182,14 +184,20 @@ struct GPTHeader {
       partitionEntryArrayCRC32: le32(b, 88))
   }
 
-  /// True if the stored `headerCRC32` matches the recomputed value.
+  /// True if `headerSize` is valid and the stored `headerCRC32` matches the
+  /// recomputed value.
   func crcIsValid(sector b: [UInt8]) -> Bool {
-    headerCRC32 == GPTHeader.computeHeaderCRC(sector: b, headerSize: headerSize)
+    guard let crc = GPTHeader.computeHeaderCRC(sector: b, headerSize: headerSize) else {
+      return false
+    }
+    return headerCRC32 == crc
   }
 
-  static func computeHeaderCRC(sector b: [UInt8], headerSize: UInt32) -> UInt32 {
+  /// Returns nil if `headerSize` is out of range, so that no stored checksum
+  /// (zero included) can match an invalid header.
+  static func computeHeaderCRC(sector b: [UInt8], headerSize: UInt32) -> UInt32? {
+    guard validSizes.contains(headerSize), Int(headerSize) <= b.count else { return nil }
     let size = Int(headerSize)
-    guard size >= 92, size <= b.count else { return 0 }
     var slice = Array(b[0..<size])
     // Zero the CRC field (offset 16..<20) before checksumming.
     for i in 16..<20 { slice[i] = 0 }
@@ -198,7 +206,7 @@ struct GPTHeader {
 
   /// Serializes this header into a fresh 512-byte sector, recomputing the
   /// header CRC over the first `headerSize` bytes.
-  func serializedSector() -> [UInt8] {
+  func serializedSector() throws -> [UInt8] {
     var b = [UInt8](repeating: 0, count: GPT.sectorSize)
     for i in 0..<8 { b[i] = GPTHeader.signature[i] }
     putLE32(revision, into: &b, at: 8)
@@ -213,7 +221,9 @@ struct GPTHeader {
     putLE32(numberOfPartitionEntries, into: &b, at: 80)
     putLE32(sizeOfPartitionEntry, into: &b, at: 84)
     putLE32(partitionEntryArrayCRC32, into: &b, at: 88)
-    let crc = GPTHeader.computeHeaderCRC(sector: b, headerSize: headerSize)
+    guard let crc = GPTHeader.computeHeaderCRC(sector: b, headerSize: headerSize) else {
+      throw DiskResizeError.unsupportedLayout("invalid GPT header size \(headerSize)")
+    }
     putLE32(crc, into: &b, at: 16)
     return b
   }
@@ -237,10 +247,9 @@ struct GPTTable {
 
   /// Reads and validates the primary GPT (and cross-checks the backup header)
   /// from a raw disk image file handle. Throws `DiskResizeError` on any
-  /// malformation so callers get fail-closed behavior.
+  /// malformation so callers get fail-closed behavior. In a returned table,
+  /// both GPT copies and all partitions lie inside `fileSizeBytes`.
   static func read(from handle: FileHandle, fileSizeBytes: UInt64) throws -> GPTTable {
-    let ss = UInt64(sectorSize)
-
     // Primary header at LBA 1.
     let headerSector = try readSector(handle, lba: 1)
     guard let header = GPTHeader.parse(sector: headerSector) else {
@@ -252,6 +261,9 @@ struct GPTTable {
       }
       throw DiskResizeError.unsupportedLayout("no GPT signature at LBA 1")
     }
+    guard GPTHeader.validSizes.contains(header.headerSize) else {
+      throw DiskResizeError.unsupportedLayout("invalid GPT header size \(header.headerSize)")
+    }
     guard header.crcIsValid(sector: headerSector) else {
       throw DiskResizeError.unsupportedLayout("primary header CRC mismatch")
     }
@@ -260,28 +272,44 @@ struct GPTTable {
     else {
       throw DiskResizeError.unsupportedLayout("unexpected partition entry geometry")
     }
+    guard header.myLBA == 1, header.partitionEntryLBA >= 2,
+      header.firstUsableLBA <= header.lastUsableLBA,
+      header.lastUsableLBA < header.alternateLBA
+    else {
+      throw DiskResizeError.unsupportedLayout("GPT header locations are inconsistent")
+    }
 
     // Primary entry array.
-    let entriesBytes = try readBytes(
-      handle,
-      offset: header.partitionEntryLBA * ss,
-      count: Int(header.numberOfPartitionEntries) * Int(header.sizeOfPartitionEntry))
+    let entriesCount = Int(header.numberOfPartitionEntries) * GPTPartitionEntry.byteSize
+    let firstUsableOffset = try byteOffset(ofLBA: header.firstUsableLBA)
+    let entriesOffset = try checkedOffset(
+      ofLBA: header.partitionEntryLBA, count: entriesCount,
+      limit: min(firstUsableOffset, fileSizeBytes), what: "primary partition array")
+    let entriesBytes = try readBytes(handle, offset: entriesOffset, count: entriesCount)
     guard CRC32.checksum(entriesBytes) == header.partitionEntryArrayCRC32 else {
       throw DiskResizeError.unsupportedLayout("primary partition array CRC mismatch")
     }
     var entries = [GPTPartitionEntry]()
     for i in 0..<Int(header.numberOfPartitionEntries) {
       let start = i * GPTPartitionEntry.byteSize
-      entries.append(
-        GPTPartitionEntry.parse(Array(entriesBytes[start..<start + GPTPartitionEntry.byteSize])))
+      let entry = GPTPartitionEntry.parse(
+        Array(entriesBytes[start..<start + GPTPartitionEntry.byteSize]))
+      guard
+        entry.isEmpty
+          || (entry.startingLBA >= header.firstUsableLBA
+            && entry.startingLBA <= entry.endingLBA
+            && entry.endingLBA <= header.lastUsableLBA)
+      else {
+        throw DiskResizeError.unsupportedLayout(
+          "partition entry \(i) is outside the usable area of the disk")
+      }
+      entries.append(entry)
     }
 
     // Backup header consistency (must be inside the file).
-    let backupOffset = header.alternateLBA * ss
-    guard backupOffset + ss <= fileSizeBytes else {
-      throw DiskResizeError.unsupportedLayout(
-        "backup GPT header at LBA \(header.alternateLBA) is beyond the end of the file")
-    }
+    let backupOffset = try checkedOffset(
+      ofLBA: header.alternateLBA, count: sectorSize, limit: fileSizeBytes,
+      what: "backup GPT header")
     let backupSector = try readSector(handle, lba: header.alternateLBA)
     guard let backup = GPTHeader.parse(sector: backupSector),
       backup.crcIsValid(sector: backupSector)
@@ -299,13 +327,12 @@ struct GPTTable {
       throw DiskResizeError.unsupportedLayout("primary and backup GPT headers are inconsistent")
     }
 
-    let backupEntriesOffset = backup.partitionEntryLBA * ss
-    let entriesCount = Int(backup.numberOfPartitionEntries) * Int(backup.sizeOfPartitionEntry)
-    guard backup.partitionEntryLBA > header.lastUsableLBA,
-      backupEntriesOffset + UInt64(entriesCount) <= backupOffset
-    else {
+    guard backup.partitionEntryLBA > header.lastUsableLBA else {
       throw DiskResizeError.unsupportedLayout("backup partition array location is invalid")
     }
+    let backupEntriesOffset = try checkedOffset(
+      ofLBA: backup.partitionEntryLBA, count: entriesCount, limit: backupOffset,
+      what: "backup partition array")
     let backupEntriesBytes = try readBytes(
       handle, offset: backupEntriesOffset, count: entriesCount)
     guard CRC32.checksum(backupEntriesBytes) == backup.partitionEntryArrayCRC32 else {
@@ -333,48 +360,66 @@ struct GPTTable {
   /// backup entries → backup header → fullsync → primary entries → primary
   /// header → protective MBR → fullsync. `header.alternateLBA` /
   /// `header.lastUsableLBA` are taken as the source of truth for total size.
+  /// Throws before writing anything if either copy would not fit the image.
   func write(to handle: FileHandle) throws {
+    guard entries.count == Int(header.numberOfPartitionEntries),
+      header.sizeOfPartitionEntry == UInt32(GPTPartitionEntry.byteSize)
+    else {
+      throw DiskResizeError.unsupportedLayout("unexpected partition entry geometry")
+    }
     let ss = UInt64(GPTTable.sectorSize)
-    let total = totalSectors
+    let backupLBA = header.alternateLBA
     let entriesBlob = serializedEntries()
     let entriesCRC = CRC32.checksum(entriesBlob)
-    let arraySectors = UInt64(entriesBlob.count) / ss
+    let arraySectors = (UInt64(entriesBlob.count) + ss - 1) / ss
+
+    let fileSize = try handle.seekToEnd()
+    let backupOffset = try GPTTable.checkedOffset(
+      ofLBA: backupLBA, count: GPTTable.sectorSize, limit: fileSize, what: "backup GPT header")
+    guard header.firstUsableLBA >= 2 + arraySectors,
+      header.firstUsableLBA <= header.lastUsableLBA,
+      backupLBA > arraySectors, header.lastUsableLBA < backupLBA - arraySectors
+    else {
+      throw DiskResizeError.unsupportedLayout("partition arrays overlap the usable area")
+    }
 
     var primary = header
     primary.myLBA = 1
-    primary.alternateLBA = total - 1
+    primary.alternateLBA = backupLBA
     primary.partitionEntryLBA = 2
     primary.partitionEntryArrayCRC32 = entriesCRC
 
     var backup = primary
-    backup.myLBA = total - 1
+    backup.myLBA = backupLBA
     backup.alternateLBA = 1
-    backup.partitionEntryLBA = total - 1 - arraySectors
+    backup.partitionEntryLBA = backupLBA - arraySectors
 
     let entriesData = Data(entriesBlob)
+    let primarySector = Data(try primary.serializedSector())
+    let backupSector = Data(try backup.serializedSector())
 
     // Backup copy first.
-    try handle.seek(toOffset: backup.partitionEntryLBA * ss)
+    try handle.seek(toOffset: try GPTTable.byteOffset(ofLBA: backup.partitionEntryLBA))
     try handle.write(contentsOf: entriesData)
-    try handle.seek(toOffset: (total - 1) * ss)
-    try handle.write(contentsOf: Data(backup.serializedSector()))
+    try handle.seek(toOffset: backupOffset)
+    try handle.write(contentsOf: backupSector)
     try GPT.fullSync(handle)
 
     // Primary copy.
     try handle.seek(toOffset: 2 * ss)
     try handle.write(contentsOf: entriesData)
     try handle.seek(toOffset: 1 * ss)
-    try handle.write(contentsOf: Data(primary.serializedSector()))
+    try handle.write(contentsOf: primarySector)
 
-    try updateProtectiveMBR(handle: handle, totalSectors: total)
+    try updateProtectiveMBR(handle: handle, lastLBA: backupLBA)
     try GPT.fullSync(handle)
   }
 
   /// Updates the protective MBR's 0xEE record size-in-LBA field, preserving
   /// boot code and the 0x55AA signature. Clamps to 0xFFFFFFFF per spec.
-  private func updateProtectiveMBR(handle: FileHandle, totalSectors: UInt64) throws {
+  private func updateProtectiveMBR(handle: FileHandle, lastLBA: UInt64) throws {
     var mbr = try GPTTable.readSector(handle, lba: 0)
-    let sizeInLBA = UInt32(min(totalSectors - 1, UInt64(UInt32.max)))
+    let sizeInLBA = UInt32(min(lastLBA, UInt64(UInt32.max)))
     var updated = false
     for record in 0..<4 {
       let base = 446 + record * 16
@@ -405,8 +450,30 @@ struct GPTTable {
 
   // MARK: Low-level IO
 
+  /// Byte offset of a sector. Throws if it does not fit a file offset.
+  static func byteOffset(ofLBA lba: UInt64) throws -> UInt64 {
+    let (offset, overflow) = lba.multipliedReportingOverflow(by: UInt64(sectorSize))
+    guard !overflow, offset <= UInt64(Int64.max) else {
+      throw DiskResizeError.unsupportedLayout("LBA \(lba) is out of range")
+    }
+    return offset
+  }
+
+  /// Byte offset of `count` bytes at `lba`. Throws unless they all lie before
+  /// `limit`.
+  private static func checkedOffset(ofLBA lba: UInt64, count: Int, limit: UInt64, what: String)
+    throws -> UInt64
+  {
+    let offset = try byteOffset(ofLBA: lba)
+    let (end, overflow) = offset.addingReportingOverflow(UInt64(count))
+    guard !overflow, end <= limit else {
+      throw DiskResizeError.unsupportedLayout("\(what) at LBA \(lba) is out of bounds")
+    }
+    return offset
+  }
+
   static func readSector(_ handle: FileHandle, lba: UInt64) throws -> [UInt8] {
-    try readBytes(handle, offset: lba * UInt64(sectorSize), count: sectorSize)
+    try readBytes(handle, offset: try byteOffset(ofLBA: lba), count: sectorSize)
   }
 
   static func readBytes(_ handle: FileHandle, offset: UInt64, count: Int) throws -> [UInt8] {

@@ -6,6 +6,8 @@ import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 
+import { crashReportingAnswer } from "./crash-reporting";
+
 export const APP_SCHEME = "cua-spaces";
 export const APP_HOST = "app";
 export const APP_ORIGIN = `${APP_SCHEME}://${APP_HOST}`;
@@ -34,20 +36,43 @@ export function registerSchemePrivileges(): void {
   ]);
 }
 
-function contentSecurityPolicy(dev: URL | null): string {
-  // The renderer reaches the cua daemon's loopback listener and the relay
-  // directly (see README "Data path"); Vite HMR needs its WebSocket in dev.
-  const connect = ["'self'", "http://127.0.0.1:*", "ws://127.0.0.1:*", "https:", "wss:"];
+/**
+ * CSP hash of the pre-mount theme script, the one inline script in
+ * ../cua-spaces-web/index.html. test/protocol.test.ts fails with the new value
+ * when that script changes.
+ */
+export const THEME_SCRIPT_HASH = "sha256-U11yVa3fYXwY9wbHNcnmdxYTSL25kLrui5opE136AXI=";
+
+/** The origin crash reports go to, or null when there is no usable DSN. */
+function crashOrigin(dsn: string): string | null {
+  try {
+    const url = new URL(dsn);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The policy on every response. `crashDsn` is the DSN the page may report to, empty when reporting is off. */
+export function contentSecurityPolicy(dev: URL | null, crashDsn: string): string {
+  // The page itself reaches only the cua daemon's loopback listener (live
+  // video) and, when crash reporting is on, its ingest host. Everything else,
+  // the relay included, goes through the main process.
+  const connect = ["'self'", "http://127.0.0.1:*", "ws://127.0.0.1:*"];
+  const crash = crashOrigin(crashDsn);
+  if (crash) connect.push(crash);
+  // Vite's HMR WebSocket.
   if (dev) connect.push(dev.origin, `ws://${dev.host}`);
   return [
     "default-src 'self'",
-    // 'unsafe-inline' covers the pre-mount theme script in index.html and
-    // the React Refresh preamble in dev. 'wasm-unsafe-eval' covers the core
-    // wasm module.
-    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
+    // 'wasm-unsafe-eval' covers the core wasm module. Only the dev server,
+    // which a packaged app never uses, needs 'unsafe-inline': Vite injects the
+    // React Refresh preamble inline. (A hash beside it would turn it off.)
+    `script-src 'self' ${dev ? "'unsafe-inline'" : `'${THEME_SCRIPT_HASH}'`} 'wasm-unsafe-eval'`,
     "style-src 'self' 'unsafe-inline'",
+    // https: is for the icon an agent sets for itself, which may be on any host.
     `img-src 'self' ${APP_SCHEME}: data: blob: https:`,
-    `media-src 'self' ${APP_SCHEME}: blob: https:`,
+    `media-src 'self' ${APP_SCHEME}: blob:`,
     `font-src 'self' ${APP_SCHEME}: data:`,
     `connect-src ${connect.join(" ")}`,
     "worker-src 'self' blob:",
@@ -155,7 +180,7 @@ export function handleAppProtocol(): { webRoot: string; dev: URL | null } {
   const dev = devServerUrl();
   const webRoot = resolveWebRoot();
   const placeholder = path.join(app.getAppPath(), "placeholder");
-  const csp = contentSecurityPolicy(dev);
+  const csp = contentSecurityPolicy(dev, crashReportingAnswer(true).dsn);
   protocol.handle(APP_SCHEME, async (request) => {
     if (new URL(request.url).host !== APP_HOST) return new Response(null, { status: 404 });
     const res = dev ? await proxy(request, dev, placeholder) : await serveAsset(request, webRoot);

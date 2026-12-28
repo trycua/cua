@@ -20,13 +20,29 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::conn::{self, AUTH_DEADLINE};
 use crate::presence::PresenceHub;
 
 pub struct WsDaemon {
     pub runtime: Arc<ServerRuntime>,
     pub presence: Arc<PresenceHub>,
-    /// Required authentication token. `None` accepts any `authenticate`.
+    /// Required authentication token. `None` (or an empty one) accepts any
+    /// `authenticate`.
     pub token: Option<String>,
+}
+
+impl WsDaemon {
+    /// The token clients must present. An empty one is no token.
+    pub(crate) fn required_token(&self) -> Option<&str> {
+        self.token.as_deref().filter(|token| !token.is_empty())
+    }
+
+    /// Whether `token` authenticates a client.
+    pub(crate) fn accepts(&self, token: &str) -> bool {
+        self.required_token().is_none_or(|required| {
+            cua_spacesd_server::util::constant_time_eq(required.as_bytes(), token.as_bytes())
+        })
+    }
 }
 
 static NEXT_WS_CONNECTION: AtomicU64 = AtomicU64::new(1);
@@ -47,9 +63,16 @@ pub async fn serve_ws_listener(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // A token-less loopback listener trusts local processes, not web pages:
     // refuse handshakes from other origins or host names.
-    let guard_browsers = daemon.token.is_none() && listener.local_addr()?.ip().is_loopback();
+    let guard_browsers =
+        daemon.required_token().is_none() && listener.local_addr()?.ip().is_loopback();
     loop {
-        let (stream, peer) = listener.accept().await?;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => accepted,
+            Err(error) => {
+                conn::accept_failed("websocket", &error).await;
+                continue;
+            }
+        };
         let daemon = daemon.clone();
         tokio::spawn(async move {
             let connection_id = NEXT_WS_CONNECTION.fetch_add(1, Ordering::Relaxed);
@@ -132,33 +155,93 @@ fn handshake_check(
     Ok(response)
 }
 
+type WsStream = tokio_tungstenite::WebSocketStream<TcpStream>;
+type WsSink = futures_util::stream::SplitSink<WsStream, Message>;
+type WsSource = futures_util::stream::SplitStream<WsStream>;
+
+async fn send(sink: &mut WsSink, message: Message) -> Result<(), Box<dyn Error + Send + Sync>> {
+    conn::send_within(message.len(), sink.send(message)).await
+}
+
+async fn send_error(
+    sink: &mut WsSink,
+    code: ServerErrorCode,
+    message: impl Into<String>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let message = message.into();
+    send(
+        sink,
+        control_message(&ServerMessage::Error { code, message })?,
+    )
+    .await
+}
+
+/// Upgrades `stream` and waits for its token when one is required. `None`
+/// means the peer left or was refused.
 #[allow(clippy::result_large_err)] // tungstenite's handshake callback type
+async fn open_ws_connection(
+    stream: TcpStream,
+    daemon: &WsDaemon,
+    guard_browsers: bool,
+) -> Result<Option<(WsSink, WsSource)>, Box<dyn Error + Send + Sync>> {
+    let check = move |request: &HandshakeRequest, response: HandshakeResponse| {
+        handshake_check(guard_browsers, request, response)
+    };
+    let websocket = tokio_tungstenite::accept_hdr_async(stream, check).await?;
+    let (mut sink, mut source) = websocket.split();
+    // WebSocket clients use the same authentication phase machine whether a
+    // deployment requires a token or trusts its loopback boundary. Complete
+    // that phase eagerly for the latter so clients do not have to guess which
+    // handshake the server selected.
+    while daemon.required_token().is_some() {
+        let Some(incoming) = source.next().await else {
+            return Ok(None);
+        };
+        let text = match incoming? {
+            Message::Text(text) => text,
+            Message::Binary(_) => return Err("authenticate before binary messages".into()),
+            Message::Ping(payload) => {
+                send(&mut sink, Message::Pong(payload)).await?;
+                continue;
+            }
+            Message::Close(_) => return Ok(None),
+            _ => continue,
+        };
+        let refusal = match serde_json::from_str(&text) {
+            Ok(WireHeader::Client(ClientMessage::Authenticate { token })) => {
+                if daemon.accepts(&token) {
+                    break;
+                }
+                "invalid authentication token"
+            }
+            _ => "authenticate before other messages",
+        };
+        send_error(&mut sink, ServerErrorCode::HelloRequired, refusal).await?;
+        return Ok(None);
+    }
+    send(&mut sink, control_message(&ServerMessage::Authenticated)?).await?;
+    Ok(Some((sink, source)))
+}
+
 async fn serve_ws_connection(
     stream: TcpStream,
     connection_id: u64,
     daemon: Arc<WsDaemon>,
     guard_browsers: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let check = move |request: &HandshakeRequest, response: HandshakeResponse| {
-        handshake_check(guard_browsers, request, response)
+    let opening = open_ws_connection(stream, &daemon, guard_browsers);
+    let Some((mut sink, mut source)) = tokio::time::timeout(AUTH_DEADLINE, opening)
+        .await
+        .map_err(|_| "the client did not authenticate in time")??
+    else {
+        return Ok(());
     };
-    let websocket = tokio_tungstenite::accept_hdr_async(stream, check).await?;
-    let (mut sink, mut source) = websocket.split();
-    let mut connection: Connection = daemon.runtime.connect();
+    // Only an authenticated client hears about windows, users and cursors.
     let mut presence_rx = daemon.presence.register(connection_id);
-    let mut authenticated = daemon.token.is_none();
+    let mut connection: Connection = daemon.runtime.connect();
     let outbound_ready = connection.outbound_ready();
     let mut deadline_tick = tokio::time::interval(Duration::from_millis(50));
     deadline_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    // WebSocket clients use the same authentication phase machine whether a
-    // deployment requires a token or trusts its loopback boundary. Complete
-    // that phase eagerly for the latter so clients do not have to guess which
-    // handshake the server selected.
-    if authenticated {
-        sink.send(control_message(&ServerMessage::Authenticated)?)
-            .await?;
-    }
 
     loop {
         tokio::select! {
@@ -173,63 +256,53 @@ async fn serve_ws_connection(
                         let header: WireHeader = match serde_json::from_str(&text) {
                             Ok(header) => header,
                             Err(error) => {
-                                sink.send(control_message(&ServerMessage::Error {
-                                    code: ServerErrorCode::UnsupportedMessage,
-                                    message: format!("invalid wire header: {error}"),
-                                })?).await?;
+                                send_error(
+                                    &mut sink,
+                                    ServerErrorCode::UnsupportedMessage,
+                                    format!("invalid wire header: {error}"),
+                                ).await?;
                                 continue;
                             }
                         };
                         let WireHeader::Client(client_message) = header else {
-                            sink.send(control_message(&ServerMessage::Error {
-                                code: ServerErrorCode::UnsupportedMessage,
-                                message: "clients must send client-direction packets".into(),
-                            })?).await?;
+                            send_error(
+                                &mut sink,
+                                ServerErrorCode::UnsupportedMessage,
+                                "clients must send client-direction packets",
+                            ).await?;
                             continue;
                         };
                         if let ClientMessage::Authenticate { token } = &client_message {
-                            if daemon.token.as_deref().is_none_or(|expected| {
-                                cua_spacesd_server::util::constant_time_eq(
-                                    expected.as_bytes(),
-                                    token.as_bytes(),
-                                )
-                            }) {
-                                authenticated = true;
-                                sink.send(control_message(&ServerMessage::Authenticated)?).await?;
-                            } else {
-                                sink.send(control_message(&ServerMessage::Error {
-                                    code: ServerErrorCode::HelloRequired,
-                                    message: "invalid authentication token".into(),
-                                })?).await?;
+                            if !daemon.accepts(token) {
+                                send_error(
+                                    &mut sink,
+                                    ServerErrorCode::HelloRequired,
+                                    "invalid authentication token",
+                                ).await?;
                                 return Ok(());
                             }
+                            send(&mut sink, control_message(&ServerMessage::Authenticated)?).await?;
                             continue;
-                        }
-                        if !authenticated {
-                            sink.send(control_message(&ServerMessage::Error {
-                                code: ServerErrorCode::HelloRequired,
-                                message: "authenticate before other messages".into(),
-                            })?).await?;
-                            return Ok(());
                         }
                         if let Some(responses) = daemon.presence.handle(connection_id, &client_message) {
                             for response in responses {
-                                sink.send(control_message(&response)?).await?;
+                                send(&mut sink, control_message(&response)?).await?;
                             }
                             continue;
                         }
                         for packet in connection.handle(client_message).await {
-                            sink.send(encode_packet(packet)?).await?;
+                            send(&mut sink, encode_packet(packet)?).await?;
                         }
                     }
                     Message::Binary(packet) => {
                         let (header, payload) = match cua_media_transport::decode_packet(&packet) {
                             Ok(packet) => packet,
                             Err(error) => {
-                                sink.send(control_message(&ServerMessage::Error {
-                                    code: ServerErrorCode::UnsupportedMessage,
-                                    message: format!("invalid binary packet: {error}"),
-                                })?).await?;
+                                send_error(
+                                    &mut sink,
+                                    ServerErrorCode::UnsupportedMessage,
+                                    format!("invalid binary packet: {error}"),
+                                ).await?;
                                 continue;
                             }
                         };
@@ -239,34 +312,32 @@ async fn serve_ws_connection(
                         if matches!(client_message, ClientMessage::Authenticate { .. }) {
                             return Err("authentication must be a control message".into());
                         }
-                        if !authenticated {
-                            return Err("authenticate before binary messages".into());
-                        }
                         if daemon.presence.handle(connection_id, &client_message).is_some() {
                             return Err("presence messages cannot carry binary payloads".into());
                         }
                         for packet in connection.handle_packet(client_message, payload).await {
-                            sink.send(encode_packet(packet)?).await?;
+                            send(&mut sink, encode_packet(packet)?).await?;
                         }
                     }
-                    Message::Ping(payload) => sink.send(Message::Pong(payload)).await?,
+                    Message::Ping(payload) => send(&mut sink, Message::Pong(payload)).await?,
                     Message::Close(_) => return Ok(()),
                     _ => {}
                 }
             }
             presence_message = presence_rx.recv() => {
-                if let Some(message) = presence_message {
-                    sink.send(control_message(&message)?).await?;
-                }
+                let Some(message) = presence_message else {
+                    return Err("the client fell too far behind".into());
+                };
+                send(&mut sink, control_message(&message)?).await?;
             }
             _ = outbound_ready.notified() => {
                 for packet in connection.drain_outbound() {
-                    sink.send(encode_packet(packet)?).await?;
+                    send(&mut sink, encode_packet(packet)?).await?;
                 }
             }
             _ = deadline_tick.tick() => {
                 for packet in connection.drain_outbound() {
-                    sink.send(encode_packet(packet)?).await?;
+                    send(&mut sink, encode_packet(packet)?).await?;
                 }
             }
         }
@@ -299,5 +370,132 @@ mod guard_tests {
         // Token-protected or non-loopback listeners (for example behind a
         // gateway) are not guarded here.
         assert!(ok(false, Some("https://evil.example")).is_ok());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::test_support;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+
+    type Client = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+
+    async fn start(daemon: &Arc<WsDaemon>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            let _ = serve_ws_listener(listener, daemon).await;
+        });
+        address
+    }
+
+    async fn connect(address: SocketAddr) -> Client {
+        let (client, _) = tokio_tungstenite::connect_async(format!("ws://{address}"))
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn next(client: &mut Client) -> Option<ServerMessage> {
+        let message = tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .ok()??;
+        let Message::Text(text) = message.ok()? else {
+            return None;
+        };
+        let WireHeader::Server(message) = serde_json::from_str(&text).unwrap() else {
+            panic!("expected a server message");
+        };
+        Some(message)
+    }
+
+    async fn authenticate(client: &mut Client, token: &str) {
+        let message = WireHeader::Client(ClientMessage::Authenticate {
+            token: token.into(),
+        });
+        let text = serde_json::to_string(&message).unwrap();
+        client.send(Message::Text(text)).await.unwrap();
+    }
+
+    /// Window titles and cursors go to authenticated clients only.
+    #[tokio::test]
+    async fn a_client_hears_nothing_until_it_authenticates() {
+        let daemon = test_support::daemon(Some("right"));
+        let address = start(&daemon).await;
+        let mut client = connect(address).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let windows = || ServerMessage::Windows {
+            windows: Vec::new(),
+        };
+        daemon.presence.broadcast_all(windows());
+        authenticate(&mut client, "right").await;
+        assert_eq!(next(&mut client).await, Some(ServerMessage::Authenticated));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        daemon.presence.broadcast_all(windows());
+        assert_eq!(next(&mut client).await, Some(windows()));
+
+        let mut client = connect(address).await;
+        authenticate(&mut client, "wrong").await;
+        assert!(matches!(
+            next(&mut client).await,
+            Some(ServerMessage::Error { .. })
+        ));
+        assert_eq!(next(&mut client).await, None);
+    }
+
+    /// An empty token protects nothing, so web pages are kept out as they are
+    /// without one.
+    #[tokio::test]
+    async fn an_empty_token_does_not_let_web_pages_in() {
+        let address = start(&test_support::daemon(Some(""))).await;
+        let mut request = format!("ws://{address}").into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("origin", "https://evil.example".parse().unwrap());
+        assert!(tokio_tungstenite::connect_async(request).await.is_err());
+        let mut client = connect(address).await;
+        assert_eq!(next(&mut client).await, Some(ServerMessage::Authenticated));
+    }
+
+    /// Neither a peer that never upgrades nor one that never authenticates
+    /// may hold its connection.
+    #[tokio::test]
+    async fn silent_peers_are_disconnected() {
+        use tokio::io::AsyncReadExt as _;
+        let address = start(&test_support::daemon(Some("right"))).await;
+        let mut raw = TcpStream::connect(address).await.unwrap();
+        let mut client = connect(address).await;
+        let ended = async {
+            let mut byte = [0];
+            assert!(matches!(raw.read(&mut byte).await, Ok(0) | Err(_)));
+            assert!(!matches!(client.next().await, Some(Ok(_))));
+        };
+        tokio::time::timeout(Duration::from_secs(15), ended)
+            .await
+            .expect("silent peers are still connected");
+    }
+
+    #[tokio::test]
+    async fn the_listener_outlives_running_out_of_descriptors() {
+        if !test_support::in_own_process(
+            "ws::tests::the_listener_outlives_running_out_of_descriptors",
+        ) {
+            return;
+        }
+        let address = start(&test_support::daemon(None)).await;
+        drop(connect(address).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut taken = test_support::take_all_descriptors();
+        taken.pop();
+        let refused = TcpStream::connect(address).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(taken);
+        drop(refused);
+        let mut client = connect(address).await;
+        assert_eq!(next(&mut client).await, Some(ServerMessage::Authenticated));
     }
 }

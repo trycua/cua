@@ -19,7 +19,7 @@ use cua_media_protocol::{AppEntry, ClientMessage, CursorState, PresenceUser, Ser
 use cua_spacesd_desktop::{CuaAppLauncher, CuaPresenceOverlay};
 use cua_spacesd_provider_api::{TargetProvider, TargetQuery};
 use serde::Deserialize;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{channel, Receiver, Sender};
 
 const CURSOR_COLORS: &[&str] = &[
     "#ff5f5f", "#4fc3f7", "#ffd54f", "#81c784", "#ba68c8", "#ff8a65", "#26c6da", "#f06292",
@@ -43,9 +43,38 @@ pub fn load_apps(
     Ok(serde_json::from_str(&raw)?)
 }
 
+/// Messages held for one member that is not reading.
+const MEMBER_QUEUE: usize = 256;
+
 struct Member {
     user: Option<PresenceUser>,
-    sender: UnboundedSender<ServerMessage>,
+    /// `None` once the member fell too far behind; its connection then ends.
+    sender: Option<Sender<ServerMessage>>,
+}
+
+impl Member {
+    fn new() -> (Self, Receiver<ServerMessage>) {
+        let (sender, receiver) = channel(MEMBER_QUEUE);
+        let member = Self {
+            user: None,
+            sender: Some(sender),
+        };
+        (member, receiver)
+    }
+
+    /// Queues `message`. With the queue full a cursor position is skipped,
+    /// since the next one replaces it. Any other message must not be lost, so
+    /// the member is cut off instead: a client that reconnects starts from
+    /// current state.
+    fn send(&mut self, message: ServerMessage) {
+        let Some(sender) = &self.sender else {
+            return;
+        };
+        let replaceable = matches!(message, ServerMessage::RemoteCursor(_));
+        if sender.try_send(message).is_err() && !replaceable {
+            self.sender = None;
+        }
+    }
 }
 
 pub struct PresenceHub {
@@ -72,12 +101,12 @@ impl PresenceHub {
         }
     }
 
-    pub fn register(&self, connection_id: u64) -> UnboundedReceiver<ServerMessage> {
-        let (sender, receiver) = unbounded_channel();
+    pub fn register(&self, connection_id: u64) -> Receiver<ServerMessage> {
+        let (member, receiver) = Member::new();
         self.members
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(connection_id, Member { user: None, sender });
+            .insert(connection_id, member);
         receiver
     }
 
@@ -120,27 +149,27 @@ impl PresenceHub {
 
     /// Send a message to every joined member except `skip`.
     fn broadcast(&self, skip: Option<u64>, message: ServerMessage) {
-        let members = self
+        let mut members = self
             .members
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (id, member) in members.iter() {
+        for (id, member) in members.iter_mut() {
             if Some(*id) == skip || member.user.is_none() {
                 continue;
             }
-            let _ = member.sender.send(message.clone());
+            member.send(message.clone());
         }
     }
 
     /// Send a message to every connection, joined or not. Window-list pushes
     /// and the host cursor matter to a client that has not joined presence.
     pub fn broadcast_all(&self, message: ServerMessage) {
-        let members = self
+        let mut members = self
             .members
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for member in members.values() {
-            let _ = member.sender.send(message.clone());
+        for member in members.values_mut() {
+            member.send(message.clone());
         }
     }
 
@@ -259,12 +288,12 @@ impl PresenceHub {
                             message: format!("launch failed: {error}"),
                         },
                     };
-                    let members = hub
+                    let mut members = hub
                         .members
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(member) = members.get(&connection_id) {
-                        let _ = member.sender.send(message);
+                    if let Some(member) = members.get_mut(&connection_id) {
+                        member.send(message);
                     }
                 });
                 Some(Vec::new())
@@ -372,4 +401,54 @@ pub fn spawn_desktop_watchers(
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn drain(receiver: &mut Receiver<ServerMessage>) -> usize {
+        std::iter::from_fn(|| receiver.try_recv().ok()).count()
+    }
+
+    /// A client that stops reading must not make the daemon hold every
+    /// message sent since.
+    #[tokio::test]
+    async fn messages_for_a_client_that_stopped_reading_are_bounded() {
+        let hub = crate::test_support::daemon(None).presence.clone();
+        let mut receiver = hub.register(1);
+        for _ in 0..5_000 {
+            hub.broadcast_all(ServerMessage::Windows {
+                windows: Vec::new(),
+            });
+        }
+        assert!(drain(&mut receiver) < 1_000);
+        // It missed messages it cannot recover, so its channel has ended.
+        assert!(receiver.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn skipped_cursor_positions_do_not_end_a_client() {
+        let hub = crate::test_support::daemon(None).presence.clone();
+        let mut receiver = hub.register(1);
+        let cursor = || {
+            ServerMessage::RemoteCursor(CursorState {
+                user_id: "host".into(),
+                name: "host".into(),
+                color: "#ffffff".into(),
+                window: None,
+                x: 0.0,
+                y: 0.0,
+                visible: true,
+                pressed: false,
+                shape: cua_media_protocol::CursorShape::Unknown,
+            })
+        };
+        for _ in 0..5_000 {
+            hub.broadcast_all(cursor());
+        }
+        assert!(drain(&mut receiver) < 1_000);
+        hub.broadcast_all(cursor());
+        assert_eq!(drain(&mut receiver), 1);
+    }
 }

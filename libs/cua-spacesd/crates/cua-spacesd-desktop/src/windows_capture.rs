@@ -84,10 +84,14 @@ pub(crate) fn start(
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
         Ok(Ok(())) => Ok(Arc::new(WindowsCaptureLease { stop })),
         Ok(Err(error)) => Err(error),
-        Err(_) => Err(ProviderError::new(
-            ProviderErrorCode::CaptureFailed,
-            "Windows capture setup timed out",
-        )),
+        Err(_) => {
+            // The thread may finish setting up later; it must not stream then.
+            stop.store(true, Ordering::Release);
+            Err(ProviderError::new(
+                ProviderErrorCode::CaptureFailed,
+                "Windows capture setup timed out",
+            ))
+        }
     }
 }
 
@@ -213,7 +217,10 @@ fn capture_thread(
                 stream.pool_size.Width as u32,
                 stream.pool_size.Height as u32,
             );
-            let _ = ready.send(Ok(()));
+            if ready.send(Ok(())).is_err() {
+                // `start` gave up waiting: nobody can stop this stream.
+                return;
+            }
             stream
         }
         Err(error) => {

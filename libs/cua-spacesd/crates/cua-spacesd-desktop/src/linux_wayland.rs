@@ -59,7 +59,7 @@ use serde_json::Value;
 use super::linux_capture::{
     clamp_dimension, downscale, fit_dimensions, MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
 };
-use super::{NativeTarget, NativeWindow};
+use super::{helper_process, NativeTarget, NativeWindow};
 
 /// Hard ceiling on the streamed frame rate with in-process screencopy.
 const MAX_CAPTURE_FPS: u16 = 30;
@@ -140,12 +140,27 @@ fn hyprctl_json(args: &[&str]) -> Option<Value> {
             return Some(value);
         }
     }
-    let output = Command::new("hyprctl").arg("-j").args(args).output().ok()?;
+    let output = helper_process::output(
+        Command::new("hyprctl").arg("-j").args(args),
+        HELPER_TIMEOUT,
+        MAX_IPC_REPLY,
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }
     serde_json::from_slice(&output.stdout).ok()
 }
+
+/// Bound on one helper command. All of them answer at once unless the
+/// compositor (or, for `wl-paste`, the app that owns the clipboard) hangs.
+const HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bound on one `grim` image (an 8K output is about 100 MB of RGB).
+const MAX_GRIM_IMAGE: usize = 256 * 1024 * 1024;
+
+/// Bound on clipboard text, which any app on the desktop chooses.
+const MAX_CLIPBOARD_TEXT: usize = 16 * 1024 * 1024;
 
 /// Bound on one IPC reply (a `clients` list of hundreds of windows is well
 /// under 1 MB).
@@ -918,10 +933,12 @@ impl FrameSource for GrimSource {
 /// returning `(rgb, width_px, height_px)` at the output's real pixel size.
 fn grab_region(rect: &WinRect) -> Result<(Vec<u8>, u32, u32), String> {
     let geometry = format!("{},{} {}x{}", rect.x, rect.y, rect.width, rect.height);
-    let output = Command::new("grim")
-        .args(["-t", "ppm", "-g", &geometry, "-"])
-        .output()
-        .map_err(|error| format!("grim spawn failed: {error}"))?;
+    let output = helper_process::output(
+        Command::new("grim").args(["-t", "ppm", "-g", &geometry, "-"]),
+        HELPER_TIMEOUT,
+        MAX_GRIM_IMAGE,
+    )
+    .map_err(|error| format!("grim failed: {error}"))?;
     if !output.status.success() {
         return Err(format!(
             "grim exited {}: {}",
@@ -968,10 +985,12 @@ fn niri_json(request: &str) -> Option<Value> {
     if let Some(value) = niri_ipc_json(request) {
         return Some(value);
     }
-    let output = Command::new("niri")
-        .args(["msg", "-j", &request.to_ascii_lowercase()])
-        .output()
-        .ok()?;
+    let output = helper_process::output(
+        Command::new("niri").args(["msg", "-j", &request.to_ascii_lowercase()]),
+        HELPER_TIMEOUT,
+        MAX_IPC_REPLY,
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -1182,11 +1201,12 @@ impl crate::grpc::tool_backend::WindowManager for HyprlandWindowManager {
 /// Omarchy 4 ships), else the legacy `dispatch <name> <args>` form.
 fn dispatch(lua: &str, legacy: &[String]) -> Result<(), String> {
     let run = |args: &[&str]| -> Result<String, String> {
-        let output = Command::new("hyprctl")
-            .arg("dispatch")
-            .args(args)
-            .output()
-            .map_err(|error| format!("hyprctl: {error}"))?;
+        let output = helper_process::output(
+            Command::new("hyprctl").arg("dispatch").args(args),
+            HELPER_TIMEOUT,
+            MAX_IPC_REPLY,
+        )
+        .map_err(|error| format!("hyprctl: {error}"))?;
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     };
     let first = run(&[lua])?;
@@ -1280,10 +1300,12 @@ pub(crate) struct WlClipboard;
 
 impl crate::grpc::tool_backend::TextClipboard for WlClipboard {
     fn get_text(&self) -> Result<Option<String>, String> {
-        let output = Command::new("wl-paste")
-            .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
-            .output()
-            .map_err(|error| format!("wl-paste: {error}"))?;
+        let output = helper_process::output(
+            Command::new("wl-paste").args(["--no-newline", "--type", "text/plain;charset=utf-8"]),
+            HELPER_TIMEOUT,
+            MAX_CLIPBOARD_TEXT,
+        )
+        .map_err(|error| format!("wl-paste: {error}"))?;
         if output.status.success() {
             return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
         }
@@ -1298,32 +1320,16 @@ impl crate::grpc::tool_backend::TextClipboard for WlClipboard {
     }
 
     fn set_text(&self, text: &str) -> Result<Option<String>, String> {
-        use std::io::Write;
-        use std::process::Stdio;
-        let mut child = if text.is_empty() {
-            Command::new("wl-copy")
-                .arg("--clear")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
+        let mut command = Command::new("wl-copy");
+        // wl-copy leaves a process behind that owns the selection.
+        let status = if text.is_empty() {
+            helper_process::output(command.arg("--clear"), HELPER_TIMEOUT, MAX_IPC_REPLY)
+                .map(|output| output.status)
         } else {
-            // wl-copy forks a server that owns the selection; keep its stdout
-            // and stderr off our pipes so waiting on the parent returns.
-            Command::new("wl-copy")
-                .args(["--type", "text/plain;charset=utf-8"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+            command.args(["--type", "text/plain;charset=utf-8"]);
+            helper_process::feed(&mut command, text, HELPER_TIMEOUT)
         }
         .map_err(|error| format!("wl-copy: {error}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|error| format!("wl-copy: {error}"))?;
-        }
-        let status = child.wait().map_err(|error| format!("wl-copy: {error}"))?;
         if status.success() {
             // `wl-copy --clear` clears the selection, so `wl-paste` returns `None`.
             Ok((!text.is_empty()).then(|| text.to_owned()))

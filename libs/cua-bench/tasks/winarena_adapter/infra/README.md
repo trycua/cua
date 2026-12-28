@@ -391,7 +391,7 @@ ENV RAM_SIZE="8G"       # VM memory
 ENV CPU_CORES="8"       # VM CPU cores
 ENV DISK_SIZE="30G"     # VM disk size
 ENV VERSION="win11x64-enterprise-eval"
-ENV ARGUMENTS="-qmp tcp:0.0.0.0:7200,server,nowait"
+ENV ARGUMENTS="-qmp unix:/run/cua-qmp/qmp.sock,server=on,wait=off"
 ```
 
 ---
@@ -886,9 +886,31 @@ rsync -avz --exclude='.git' --exclude='vm/storage' ./ user@vm:/path/
 | Port | Purpose                              |
 | ---- | ------------------------------------ |
 | 5000 | WAA control server (internal)        |
-| 7200 | QEMU QMP Protocol                    |
 | 3390 | RDP (dev mode only)                  |
 | 8006 | noVNC browser access (dev mode only) |
+
+### QEMU control socket
+
+QEMU's control protocol (QMP) has no authentication, so it is not on the network.
+It listens on `/run/cua-qmp/qmp.sock` inside the container, in a directory only
+root can open. Use `docker exec` to reach it, for example to query the VM state:
+
+```bash
+docker exec -i winarena python3 - <<'EOF'
+import json, socket
+
+with socket.socket(socket.AF_UNIX) as sock:
+    sock.connect("/run/cua-qmp/qmp.sock")
+    with sock.makefile("rw") as qmp:
+        qmp.readline()  # greeting
+        for command in ("qmp_capabilities", "query-status"):
+            print(json.dumps({"execute": command}), file=qmp, flush=True)
+            reply = json.loads(qmp.readline())
+            while "event" in reply:
+                reply = json.loads(qmp.readline())
+        print(reply)
+EOF
+```
 
 ### Key IPs
 

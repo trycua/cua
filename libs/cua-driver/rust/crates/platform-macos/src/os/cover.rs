@@ -71,6 +71,7 @@ pub(crate) async fn refuse_point_under_own_popup(
     mut windows: OnScreenWindows,
 ) -> Result<OnScreenWindows, Refusal> {
     let (cover, windows) = tokio::task::spawn_blocking(move || {
+        windows.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
         let cover = if let Some(slice) = windows.as_deref() {
             crate::windows::same_app_surface_over_in(slice, pid, window_id, x, y)
         } else {

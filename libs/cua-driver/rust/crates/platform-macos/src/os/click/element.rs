@@ -582,6 +582,7 @@ impl AdmittedClick {
         let mut windows = self.windows.clone();
         let snapshot = WindowChangeDetector::snapshot_with_windows(prior, &mut windows);
         let stack = windows.as_deref().map(stacked);
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let guard = KEY_FOCUS.guard(click.pid, prior, "click.AXPress", stack.as_ref());
         let read_at = self.window.as_ref().map(|(_, epoch)| *epoch);
         let pressed = Dispatch::current().check().and_then(|()| {
@@ -596,6 +597,7 @@ impl AdmittedClick {
         let suspicion = pressed.as_ref().ok().and_then(Clicked::noop_suspicion);
         guard.finish();
         apps::invalidate_frontmost_pid_cache();
+        crate::windows::invalidate_window_description_cache();
         let acted_at = Instant::now();
         let changes = snapshot.detect();
         apps::invalidate_frontmost_pid_cache();
@@ -607,6 +609,7 @@ impl AdmittedClick {
 
     /// The pointer click of a window that stays behind. Blocks.
     pub(super) fn click_behind(&self) -> Result<DeliveryOutcome, Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (click, center) = (&self.click, self.pointer_center()?);
         let bounds = self.window.as_ref().map(|(window, _)| &window.bounds);
         let sent = click

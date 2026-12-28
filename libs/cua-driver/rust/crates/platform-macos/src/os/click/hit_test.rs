@@ -50,6 +50,7 @@ pub(super) async fn refuse_menu_at(
     let read = spawn_blocking(move || {
         let mut waited = false;
         let hit = element_at(pid, wid, point);
+        windows.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
         let refusal = hit.as_ref().and_then(|element| {
             let role = unsafe { copy_string_attr(**element, "AXRole") }.unwrap_or_default();
             menu::raise::background_menu_refusal(

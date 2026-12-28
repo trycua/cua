@@ -82,10 +82,14 @@ pub(super) async fn run_guarded_with_snapshot<T: Send + 'static>(
         let guard = suppressed_pid
             .map(|pid| {
                 KEY_FOCUS.guard_lazy(pid, prior_front, origin, || {
+                    on_screen.clear_if_stale_for_snapshot(
+                        cua_driver_core::desktop_state::desktop().snapshot(),
+                    );
                     stacked(on_screen.get_or_capture())
                 })
             })
             .unwrap_or_default();
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let result = Dispatch::current().check().and_then(|()| action());
         guard.finish();
         result
@@ -124,8 +128,10 @@ pub(super) fn act_guarded<T>(
     windows: &mut OnScreenWindows,
     action: impl FnOnce() -> anyhow::Result<T>,
 ) -> (anyhow::Result<T>, WindowChangeSnapshot) {
+    windows.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
     let before = WindowChangeDetector::snapshot_with_windows(prior_front, windows);
     let stack = windows.as_deref().map(stacked);
+    let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
     let result = hold_focus(suppressed_pid, prior_front, origin, stack, action);
     (result, before)
 }
@@ -191,11 +197,13 @@ impl BackgroundPixelFocus {
         prior_front: Option<i32>,
         known: KnownTarget,
         cursor_key: &str,
-        on_screen: &OnScreenWindows,
+        on_screen: &mut OnScreenWindows,
     ) -> Result<Self, Refusal> {
+        on_screen.clear_if_stale_for_snapshot(cua_driver_core::desktop_state::desktop().snapshot());
         let prior_key_wid = prior_front.filter(|prior| *prior != pid).and_then(|prior| {
             skylight::key_window_of_pid_with_windows(prior, on_screen.as_deref())
         });
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (without_raise, target_psn) =
             crate::input::mouse::prepare_background_pixel_click_with_focus(
                 pid,
@@ -223,6 +231,7 @@ impl BackgroundPixelFocus {
 
     /// Hand the user's frontmost app and key window back, off the runtime.
     pub(super) async fn restore(self) {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         apps::invalidate_frontmost_pid_cache();
         let _ = spawn_blocking(move || self.restore_blocking()).await;
     }
@@ -231,6 +240,7 @@ impl BackgroundPixelFocus {
     /// report a failure after activating the target, and the input can activate it too. Another app
     /// in front is left alone. Returns the front pid when nothing was changed after reading it.
     pub(super) fn restore_blocking(self) -> Option<i32> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let user = self.prior_front.filter(|user| *user != self.pid)?;
         // The input is only queued, and nothing reports that the target handled it, so an unchanged
         // front does not rule out an activation a moment later. Restoring at the first shift is no

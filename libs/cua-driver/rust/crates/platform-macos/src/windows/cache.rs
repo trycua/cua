@@ -90,6 +90,12 @@ pub(super) struct WindowCacheFence {
     geometry_observer: Option<(u32, u64)>,
 }
 
+impl WindowCacheFence {
+    pub(super) fn generations(self) -> (u64, u64) {
+        (self.all_generation, self.window_event_seq)
+    }
+}
+
 #[derive(Clone)]
 struct CachedWindowDescription {
     description: WindowDescription,
@@ -514,10 +520,10 @@ fn lock_window_description_cache() -> MutexGuard<'static, WindowDescriptionCache
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub(super) fn ensure_window_description_observers() {
+pub(super) fn ensure_window_description_observers() -> bool {
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     if INSTALLED.load(Ordering::Acquire) {
-        return;
+        return true;
     }
     let display_ok = crate::os::screen::watch_displays();
     let workspace_ok = crate::apps::ensure_frontmost_pid_observer();
@@ -525,8 +531,21 @@ pub(super) fn ensure_window_description_observers() {
     let lock_ok = crate::session::install_screen_lock_observer();
     if display_ok && workspace_ok && space_ok && lock_ok {
         lock_window_description_cache().mark_observers_installed();
+        super::clear_on_screen_cache();
+        super::covering::clear_connection_pid_cache();
         INSTALLED.store(true, Ordering::Release);
+        return true;
     }
+    false
+}
+
+pub(super) fn window_cache_generations() -> (u64, u64) {
+    let cache = lock_window_description_cache();
+    (cache.all_generation, cache.window_event_seq)
+}
+
+pub(super) fn window_cache_all_generation() -> u64 {
+    lock_window_description_cache().all_generation
 }
 
 pub(super) fn window_description_cache_fence() -> WindowCacheFence {
@@ -568,19 +587,62 @@ pub(super) fn record_window_descriptions(
     );
 }
 
-/// Immediately discard all cached `WindowDescription` entries and advance the
+/// Record a batch into `WindowDescriptionCache` and report the resulting
+/// `window_event_seq` when no external invalidation or update moved
+/// `(all_generation, window_event_seq)` away from `expected_generations` before
+/// the lock was acquired (and `all_generation` did not wrap during insertion).
+///
+/// This lets an on-screen scan whose own write updates a previously stale
+/// `WindowDescriptionCache` entry still populate `ON_SCREEN_CACHE` under its
+/// updated `window_event_seq`, while failing closed on any concurrent change.
+pub(super) fn record_window_descriptions_and_track_seq(
+    descriptions: Vec<WindowDescription>,
+    expected_fence: WindowCacheFence,
+    expected_generations: (u64, u64),
+) -> Option<u64> {
+    let mut cache = lock_window_description_cache();
+    record_batch_and_track_seq_at(
+        &mut cache,
+        descriptions,
+        expected_fence,
+        expected_generations,
+        Instant::now(),
+    )
+}
+
+fn record_batch_and_track_seq_at(
+    cache: &mut WindowDescriptionCache,
+    descriptions: Vec<WindowDescription>,
+    expected_fence: WindowCacheFence,
+    expected_generations: (u64, u64),
+    now: Instant,
+) -> Option<u64> {
+    let unchanged_before = (cache.all_generation, cache.window_event_seq) == expected_generations;
+    if !descriptions.is_empty() {
+        cache.insert_batch_at(descriptions, expected_fence, now, None);
+    }
+    (unchanged_before && cache.all_generation == expected_generations.0)
+        .then_some(cache.window_event_seq)
+}
+
+/// Immediately discard all cached `WindowDescription` entries (along with any
+/// retained on-screen snapshot and connection-pid mappings) and advance the
 /// cache generation so in-flight WindowServer lookups cannot write back stale
 /// descriptions.
 pub(crate) fn invalidate_window_description_cache() {
     lock_window_description_cache().invalidate_all();
+    super::clear_on_screen_cache();
+    super::covering::clear_connection_pid_cache();
 }
 
-/// Immediately evict `window_id` from the `WindowDescription` cache and advance
-/// its per-window invalidation sequence without discarding unrelated windows in
-/// an in-flight enumeration batch.
+/// Immediately evict `window_id` from the `WindowDescription` cache, discard
+/// any retained on-screen snapshot, and advance the per-window invalidation
+/// sequence without discarding unrelated windows in an in-flight enumeration
+/// batch.
 pub(crate) fn invalidate_window_description(window_id: u32) {
     if window_id != kCGNullWindowID {
         lock_window_description_cache().invalidate_window(window_id);
+        super::clear_on_screen_cache();
     }
 }
 
@@ -1212,6 +1274,63 @@ mod tests {
         // Null window id skips immediately.
         assert_eq!(
             describe_window_coalesced_with(&flights, 0, |_| panic!("null"), |_| panic!("null")),
+            None
+        );
+    }
+
+    #[test]
+    fn record_batch_and_track_seq_advances_for_own_update_and_rejects_external_drift() {
+        let t0 = Instant::now();
+        let mut cache = WindowDescriptionCache::new(WINDOW_DESCRIPTION_CACHE_TTL, 8);
+        let initial = sample(10, 42, 0, true);
+        let f0 = cache.fence();
+        cache.insert_at(initial.clone(), f0, t0);
+
+        // Scan started when window 10 was already cached; scan observes moved bounds.
+        let f1 = cache.fence();
+        let mut moved = initial.clone();
+        moved.bounds.x += 25.0;
+        let tracked = record_batch_and_track_seq_at(
+            &mut cache,
+            vec![moved.clone()],
+            f1,
+            f1.generations(),
+            t0,
+        );
+        assert_eq!(tracked, Some(f1.generations().1 + 1));
+
+        // Empty batch preserves the unchanged window_event_seq.
+        let f_empty = cache.fence();
+        assert_eq!(
+            record_batch_and_track_seq_at(
+                &mut cache,
+                Vec::new(),
+                f_empty,
+                f_empty.generations(),
+                t0
+            ),
+            Some(f_empty.generations().1)
+        );
+
+        // External per-window invalidation mid-scan returns None.
+        let f2 = cache.fence();
+        cache.invalidate_window(10);
+        assert_eq!(
+            record_batch_and_track_seq_at(
+                &mut cache,
+                vec![moved.clone()],
+                f2,
+                f2.generations(),
+                t0
+            ),
+            None
+        );
+
+        // External global invalidation mid-scan returns None.
+        let f3 = cache.fence();
+        cache.invalidate_all();
+        assert_eq!(
+            record_batch_and_track_seq_at(&mut cache, vec![moved], f3, f3.generations(), t0),
             None
         );
     }

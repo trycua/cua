@@ -251,6 +251,7 @@ impl Native {
         _held: &Held<'_, super::foreground::Guard, Option<WindowKeyScope>>,
         act: &Act,
     ) -> Result<(), Refusal> {
+        let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         if act.aim.field.take_keyboard_focus() {
             Ok(())
         } else {

@@ -7,7 +7,8 @@ CONSTANT Fault
 \* transferable token. A second call may overlap the first during end.
 VARIABLES held, phase, busy, cleaned, approved, pid, launched, token, sweep, last
 vars == <<held, phase, busy, cleaned, approved, pid, launched, token, sweep, last>>
-Init == /\ held = FALSE
+Buttons == {"left","middle","right"}
+Init == /\ held = {}
         /\ phase = "open" /\ busy = 0 /\ cleaned = FALSE
         /\ approved = FALSE /\ pid = 1 /\ launched = 0 /\ token = 0
         /\ last = "none" /\ sweep = "idle"
@@ -29,9 +30,11 @@ Sweep == /\ phase = "open" /\ sweep # "idle" /\ busy = 0
          /\ last' = IF phase' = "ending" /\ sweep = "used" THEN "stale" ELSE last
          /\ sweep' = "idle"
          /\ UNCHANGED <<held, busy, cleaned, approved, pid, launched, token>>
-Run(op) ==
+Run(op, button) ==
     /\ busy > 0
-    /\ CASE op = "base" -> Fault = "bypass_base"
+    /\ CASE op = "down" -> button \notin held
+         [] op = "up" -> button \in held
+         [] op = "base" -> Fault = "bypass_base"
          [] op = "disabled" -> Fault = "run_disabled"
          [] op = "ask" -> approved \/ Fault = "skip_consent"
          [] op = "kill" -> launched = pid \/ (launched # 0 /\ Fault = "pid_reuse")
@@ -45,7 +48,9 @@ Run(op) ==
     /\ busy' = busy - 1
     \* An admitted down can finish after End. Cancellation before the send
     \* leaves the old state intact. After the send there is no yield.
-    /\ held' = IF op = "down" THEN TRUE ELSE IF op = "up" THEN FALSE ELSE held
+    /\ held' = CASE op = "down" -> held \cup {button}
+                 [] op = "up" -> held \ {button}
+                 [] OTHER -> held
     /\ UNCHANGED <<phase, cleaned, approved, pid, token, sweep>>
 Grant == /\ phase = "open" /\ approved' = TRUE
          /\ UNCHANGED <<held, phase, busy, cleaned, pid, launched, token, sweep, last>>
@@ -58,10 +63,14 @@ End == /\ phase = "open" /\ phase' = "ending"
 Cleanup == /\ phase = "ending" /\ (busy = 0 \/ Fault = "early_cleanup")
            /\ phase' = "ended" /\ cleaned' = TRUE
            /\ approved' = FALSE /\ launched' = 0 /\ token' = 0
-           /\ held' = (held /\ Fault = "skip_release")
+           /\ held' = CASE Fault = "skip_release" -> held
+                        [] Fault = "release_one" /\ held # {} ->
+                              held \ {CHOOSE b \in held : TRUE}
+                        [] OTHER -> {}
            /\ UNCHANGED <<busy, pid, sweep, last>>
 Next == PickIdle \/ Sweep \/ Admit \/ Grant \/ Recycle \/ Publish \/ End \/ Cleanup
-        \/ (\E op \in {"down","up","base","disabled","ask","launch","kill","resolve","cancel"} : Run(op))
+        \/ (\E b \in Buttons : Run("down", b) \/ Run("up", b))
+        \/ (\E op \in {"base","disabled","ask","launch","kill","resolve","cancel"} : Run(op, "none"))
         \/ (phase = "ended" /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
 CeilingHolds == last # "base"
@@ -71,6 +80,6 @@ GrantMatchesProcess == last # "wrongProcess"
 NoLateAdmission == last # "late"
 IdleRechecked == last # "stale"
 CleanupAfterDrain == cleaned => busy = 0
-AllButtonsReleased == phase = "ended" => ~held
+AllButtonsReleased == phase = "ended" => held = {}
 SessionTokenIsolation == last # "wrongSession"
 ====

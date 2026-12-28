@@ -158,6 +158,7 @@ cua-driver-live/daemon_lanes.tla	daemon_lanes_no_recheck.cfg	Coherent
 cua-driver-live/daemon_lanes.tla	daemon_lanes_stuck.cfg	Progress
 driver_session_policy.tla	driver_session_policy_none.cfg	pass
 driver_session_policy.tla	driver_session_policy_skip_release.cfg	AllButtonsReleased
+driver_session_policy.tla	driver_session_policy_release_one.cfg	AllButtonsReleased
 driver_session_policy.tla	driver_session_policy_bypass_base.cfg	CeilingHolds
 driver_session_policy.tla	driver_session_policy_run_disabled.cfg	DisabledNeverRuns
 driver_session_policy.tla	driver_session_policy_skip_consent.cfg	ConsentRequired

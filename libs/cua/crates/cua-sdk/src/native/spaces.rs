@@ -925,11 +925,7 @@ impl From<dpb::Space> for SpaceInfo {
             .map(|id| id.provider().as_str().to_string())
             .unwrap_or_default();
         SpaceInfo {
-            added_at: s.added_at.as_ref().map(|t| {
-                let at = std::time::UNIX_EPOCH
-                    + Duration::new(t.seconds.max(0) as u64, t.nanos.max(0) as u32);
-                humantime_rfc3339(at)
-            }),
+            added_at: s.added_at.as_ref().and_then(|t| super::rfc3339(t.seconds)),
             id: s.id,
             name: s.name,
             display_name: s.display_name,
@@ -1040,32 +1036,6 @@ impl From<cua_spaces::SpaceInfo> for SpaceInfo {
             sharing: s.sharing.map(Into::into),
         }
     }
-}
-
-fn humantime_rfc3339(at: std::time::SystemTime) -> String {
-    let secs = at
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    // Civil-from-days (Howard Hinnant), UTC.
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
 }
 
 /// Options for [`Spaces::create`]: the same location / kind / runtime model
@@ -2142,7 +2112,7 @@ struct StreamTicketJson {
 }
 
 /// A minted media session.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SpaceStreamTicket {
     /// Space id.
     pub space: String,
@@ -2166,6 +2136,24 @@ pub struct SpaceStreamTicket {
     /// Attaching needs [`Space::websocket_headers`] (a gateway or the daemon
     /// passthrough).
     pub needs_headers: bool,
+}
+
+/// Hand-written so that the ticket never reaches a log or an error text.
+impl std::fmt::Debug for SpaceStreamTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpaceStreamTicket")
+            .field("space", &self.space)
+            .field("media_session_id", &self.media_session_id)
+            .field("ws_url", &"<redacted>")
+            .field("ticket", &"<redacted>")
+            .field("ticket_expires_at", &self.ticket_expires_at)
+            .field("codec", &self.codec)
+            .field("wire_version", &self.wire_version)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("needs_headers", &self.needs_headers)
+            .finish()
+    }
 }
 
 /// Delivery counters of a [`SpaceStreamSession`].
@@ -6300,7 +6288,9 @@ impl Space {
                     let captured_at_ms = r
                         .captured_at
                         .map(|t| {
-                            (t.seconds.max(0) as u64) * 1000 + (t.nanos.max(0) as u64) / 1_000_000
+                            (t.seconds.max(0) as u64)
+                                .saturating_mul(1000)
+                                .saturating_add((t.nanos.max(0) as u64) / 1_000_000)
                         })
                         .unwrap_or(0);
                     crate::types::SpaceThumbnail {
@@ -7806,9 +7796,35 @@ mod tests {
     }
 
     #[test]
-    fn rfc3339_matches_known_instants() {
-        let at = std::time::UNIX_EPOCH + Duration::from_secs(1_758_300_000);
-        assert_eq!(humantime_rfc3339(at), "2025-09-19T16:40:00Z");
+    fn a_time_no_calendar_holds_is_left_out() {
+        let added = |seconds, nanos| {
+            SpaceInfo::from(dpb::Space {
+                added_at: Some(pbjson_types::Timestamp { seconds, nanos }),
+                ..Default::default()
+            })
+            .added_at
+        };
+        assert_eq!(
+            added(1_758_300_000, 0).as_deref(),
+            Some("2025-09-19T16:40:00Z")
+        );
+        assert_eq!(added(i64::MAX, i32::MAX), None);
+        let checkpoint = crate::CheckpointSummary::from(dpb::Checkpoint {
+            created_at: Some(pbjson_types::Timestamp {
+                seconds: i64::MAX,
+                nanos: 0,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(checkpoint.created_at, "");
+        let file = crate::FileEntry::from(cua_spacesd_client::pb::EntryInfo {
+            modified_at: Some(pbjson_types::Timestamp {
+                seconds: i64::MAX,
+                nanos: 0,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(file.modified_ms, Some(i64::MAX));
     }
 }
 

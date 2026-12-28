@@ -205,15 +205,7 @@ fn marker(home: &Path, stem: &str) -> PathBuf {
 }
 
 fn write_file(path: &Path, j: &Journal) -> std::io::Result<()> {
-    if let Some(d) = path.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let mut f = std::fs::OpenOptions::new();
-    f.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut f, 0o600);
-    let mut file = f.open(path)?;
-    std::io::Write::write_all(&mut file, &serde_json::to_vec(j)?)
+    cua_home::write_private(path, &serde_json::to_vec(j)?)
 }
 
 /// A create's live journal: updated as it makes things, removed when the
@@ -436,10 +428,20 @@ pub(crate) fn journals(home: &Path) -> Vec<(String, Journal)> {
 const MAX_CREATE_AGE_SECS: u64 = 1200;
 
 /// One dead (retained) local create journal's claim on a `fresh: true` sandbox.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct DeadLocalClaim {
     started: u64,
     token: String,
+}
+
+/// Hand-written for the same reason as [`Journal`]'s: it holds the token.
+impl std::fmt::Debug for DeadLocalClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeadLocalClaim")
+            .field("started", &self.started)
+            .field("token", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Local sandbox names currently claimed by `Spaces::create` journals under a
@@ -896,6 +898,26 @@ mod tests {
         }
         j.close();
         assert!(journals(home.path()).is_empty());
+    }
+
+    /// A reader (a cancel, the crash recovery) sees one whole journal or the
+    /// next, and a crash half way through a write loses neither.
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_is_replaced_whole_and_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let file = path(home.path(), "a");
+        std::fs::create_dir_all(dir(home.path())).unwrap();
+        std::fs::write(&file, b"{\"name\":\"before\"}").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut reader = std::fs::File::open(&file).unwrap();
+        write_file(&file, &Journal::default()).unwrap();
+        let mut seen = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut seen).unwrap();
+        assert_eq!(seen, "{\"name\":\"before\"}");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "it holds a token");
     }
 
     #[test]

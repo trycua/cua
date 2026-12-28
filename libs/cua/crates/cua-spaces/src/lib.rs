@@ -60,6 +60,7 @@
 pub mod app_icon;
 /// A hash-chained audit log (the share audit).
 pub mod audit;
+mod bounded;
 pub mod build;
 pub mod child_creates;
 pub mod children;

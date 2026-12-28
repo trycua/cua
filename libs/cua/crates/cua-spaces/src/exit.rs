@@ -38,7 +38,7 @@ use cua_vmm::egress::{Domains, Proto, Rules};
 use cua_vmm::network::{EgressVia, Mode, NetworkContext, NetworkSettings};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+use tokio_tungstenite::tungstenite;
 
 use crate::error::{Error, Result};
 use crate::hotspot::{Dialer, ExitStream, HotspotOptions, boxed};
@@ -465,22 +465,7 @@ impl Space {
             .await
             .map_err(cua_spacesd_client::Error::from)?
             .into_inner();
-        let mut request = self
-            .websocket_url(&resp.ws_path)?
-            .into_client_request()
-            .map_err(|e| Error::Stream(e.to_string()))?;
-        for (k, v) in self.websocket_headers().await? {
-            if let (Ok(k), Ok(v)) = (
-                http::HeaderName::from_bytes(k.as_bytes()),
-                http::HeaderValue::from_str(&v),
-            ) {
-                request.headers_mut().insert(k, v);
-            }
-        }
-        cua_spacesd_client::transport::ensure_crypto_provider();
-        let (ws, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|e| Error::Stream(format!("tunnel socket: {e}")))?;
+        let ws = self.open_websocket("tunnel", &resp.ws_path, None).await?;
         Ok(Box::new(ws_stream(ws)))
     }
 }

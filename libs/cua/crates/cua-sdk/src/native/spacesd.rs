@@ -478,12 +478,23 @@ fn download_options(user: Option<String>, chunk_size: u32) -> cua_spacesd_client
 }
 
 /// One HTTP header (duplicates are kept in order).
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct SpacesdHttpHeader {
     /// Header name.
     pub name: String,
     /// Header value.
     pub value: String,
+}
+
+/// Hand-written so that the credential a header carries never reaches a log
+/// or an error text.
+impl std::fmt::Debug for SpacesdHttpHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpacesdHttpHeader")
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
 }
 
 /// A plain-HTTP request to the spacesd port (for example MCP at `/mcp`).

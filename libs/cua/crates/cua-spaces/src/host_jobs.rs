@@ -1199,12 +1199,9 @@ pub async fn run_command(
 /// Reads `job`'s result file (its tail) into `out`, through the sandbox's
 /// cua-spacesd (elastic providers' sandboxes).
 pub async fn read_result(client: &SpacesdClient, job: &JobSpec, out: &mut ExecOutcome) {
-    match client.download(&job.result_path).await {
-        Ok(bytes) => {
-            let max = job.max_output_bytes as usize;
-            let start = bytes.len().saturating_sub(max);
-            out.result = bytes[start..].to_vec();
-        }
+    let max = job.max_output_bytes as usize;
+    match crate::bounded::read_tail(client, &job.result_path, max).await {
+        Ok(tail) => out.result = tail,
         Err(e) => out.result_error = Some(format!("result file {}: {e}", job.result_path)),
     }
 }
@@ -1447,5 +1444,87 @@ mod member_size_tests {
             ..gpu
         };
         assert_eq!(member_size(&big, true), (8, 32768));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod result_tests {
+    use super::*;
+
+    /// A guest whose spacesd is `guest`, behind a proxy that counts the
+    /// bytes this host received.
+    pub(crate) async fn metered(
+        guest: std::net::SocketAddr,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let received = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = received.clone();
+        tokio::spawn(async move {
+            while let Ok((host, _)) = listener.accept().await {
+                let count = count.clone();
+                let guest = tokio::net::TcpStream::connect(guest).await.unwrap();
+                let (mut from_host, mut to_host) = host.into_split();
+                let (mut from_guest, mut to_guest) = guest.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_host, &mut to_guest).await;
+                });
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n @ 1..) = from_guest.read(&mut buf).await {
+                        count.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                        if to_host.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (url, received)
+    }
+
+    #[tokio::test]
+    async fn only_the_tail_of_a_result_file_leaves_the_guest() {
+        let guest = cua_spacesd_client::testing::MockServer::start(Default::default()).await;
+        let mut file = vec![b'x'; 24 << 20];
+        file.extend_from_slice(b"the end");
+        guest.state.put_file("/r", file);
+        guest.state.put_file("/short", b"all of it".to_vec());
+        let (url, received) = metered(guest.addr).await;
+        let client = SpacesdClient::connect(cua_spacesd_client::ConnectOptions::new(
+            cua_spacesd_client::Endpoint::parse(&url).unwrap(),
+        ))
+        .await
+        .unwrap();
+        let read = |path: &str, max_output_bytes: u32| {
+            let job = JobSpec {
+                result_path: path.into(),
+                max_output_bytes,
+                ..Default::default()
+            };
+            let client = client.clone();
+            async move {
+                let mut out = ExecOutcome {
+                    end: ExecEnd::Exited(0),
+                    stdout: vec![],
+                    stderr: vec![],
+                    result: vec![],
+                    result_error: None,
+                    create_ms: 0,
+                    run_ms: 0,
+                    delete_ms: 0,
+                };
+                read_result(&client, &job, &mut out).await;
+                (String::from_utf8(out.result).unwrap(), out.result_error)
+            }
+        };
+        assert_eq!(read("/r", 9).await, ("xxthe end".into(), None));
+        assert_eq!(read("/r", 0).await, (String::new(), None));
+        assert_eq!(read("/short", 1024).await, ("all of it".into(), None));
+        let (none, error) = read("/missing", 9).await;
+        assert!(none.is_empty() && error.unwrap().contains("/missing"));
+        let received = received.load(Ordering::SeqCst);
+        assert!(received < 1 << 20, "{received} bytes for a 9 byte tail");
     }
 }

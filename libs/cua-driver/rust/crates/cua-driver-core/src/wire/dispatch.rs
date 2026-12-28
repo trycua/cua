@@ -3,8 +3,8 @@
 
 use super::*;
 use crate::{
-    command::{Call, Pixels},
-    driver::{Backend, Body, Command, Life, Outcome, Refusal, Session},
+    command::{Call, Pixels, Target},
+    driver::{Backend, Body, Command, Life, Outcome, Refusal, Session, Source},
     protocol::ToolResult,
     security_prompt::PromptInput,
     session::SessionEndReason,
@@ -13,6 +13,13 @@ use crate::{
 use futures_util::future::BoxFuture;
 use serde_json::Value;
 use std::time::Duration;
+/// Registered host overrides are subject to the same browser protections.
+pub(crate) enum HostBrowser {
+    None,
+    ExistingProfile,
+    Tab(crate::browser::TabTarget),
+}
+
 #[async_trait::async_trait]
 impl<B: Backend> Bound for Session<B> {
     fn retain_call(&self) -> bool {
@@ -34,7 +41,13 @@ impl<B: Backend> Bound for Session<B> {
         self.restrictions.decision(name, args) == crate::Decision::Allow
     }
     fn recording_active(&self) -> bool {
-        self.driver.recording.current_state().owner.as_deref() == Some(self.id())
+        self.driver
+            .services
+            .recording
+            .current_state()
+            .owner
+            .as_deref()
+            == Some(self.id())
     }
     async fn invoke(&self, name: &str, args: Value, pixels: Pixels, view: bool) -> ToolResult {
         let mut args = args;
@@ -65,6 +78,7 @@ impl<B: Backend> Session<B> {
             });
             let result = if cua_driver_contract::is_desktop_action_result_tool(name) {
                 self.driver
+                    .services
                     .action_cursor
                     .observe(Some(&self.life.owner), pid, call)
                     .await
@@ -112,7 +126,7 @@ impl<B: Backend> crate::driver::Request<B> for WireRequest<B> {
 }
 impl<B: Backend> Session<B> {
     pub(crate) fn get_def(&self, name: &str) -> Option<&ToolDef> {
-        self.driver.get_def(name)
+        self.driver.services.get_def(name)
     }
     pub(crate) fn observations(&self) -> &dyn crate::observations::ReadLog {
         self.snapshots.rows.as_ref()
@@ -130,7 +144,7 @@ impl<B: Backend> Session<B> {
         view: bool,
         step: bool,
     ) -> Result<ToolResult, ToolResult> {
-        let d = &self.driver;
+        let d = &self.driver.services;
         let def = d
             .get_def(name)
             .ok_or_else(|| ToolResult::error(format!("Unknown tool: {name}")))?;
@@ -188,7 +202,19 @@ impl<B: Backend> Session<B> {
             let body = if let Some(op) = operation {
                 Body::Native(self.os.decode(op, args.clone(), call.clone())?)
             } else if d.host.contains_key(name) {
-                Body::Host(call.clone())
+                let browser = match name {
+                    "browser_prepare"
+                        if args.pointer("/strategy/kind").and_then(Value::as_str)
+                            == Some("existing_profile") =>
+                    {
+                        HostBrowser::ExistingProfile
+                    }
+                    "browser_cdp" if self.restrictions.bounded() => {
+                        HostBrowser::Tab(crate::browser::TabTarget::for_host(&args))
+                    }
+                    _ => HostBrowser::None,
+                };
+                Body::Host(call.clone(), browser)
             } else {
                 match name {
                     "clipboard_read" => Body::Read(parse_typed_projection(name, &args)?),
@@ -231,15 +257,23 @@ impl<B: Backend> Session<B> {
             Ok(Command {
                 name: name.into(),
                 body,
-                args: args.clone(),
+                target: Target::from_args(&args),
+                prompts_os_permission: name == "check_permissions" && args["prompt"] == true,
+                expected_ui_tree_revision: crate::ui_tree_revision::parse(name, &args)
+                    .map_err(Box::new)
+                    .transpose(),
+                cursor: crate::cursor_events::Activity::decode(name, &args),
+                source: Source::Wire(args.clone()),
                 read_only: def.read_only,
                 internal_view: view,
             })
         };
-        let mut outcome = Box::pin(self.run(WireRequest(decode()?))).await;
+        let command = decode()?;
+        let attach = command.existing_profile();
+        let mut outcome = Box::pin(self.run(WireRequest(command))).await;
         if let (Err(Refusal::NeedsConsent(prompt)), Some(provider)) = (&outcome, &d.provider) {
             self.grant(prompt.ask(provider.as_ref()).await.map_err(|e| {
-                if is_existing_profile_prepare(name, &args) {
+                if attach {
                     protected_refusal(
                         "browser_consent_required",
                         "existing-profile authorization was not granted",
@@ -320,5 +354,84 @@ pub(crate) fn encode<S: crate::observations::SnapshotPayload>(
         Outcome::Cursor(a) => cursor(a),
         Outcome::Permissions(p) => p.into(),
         Outcome::Reply(r) => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        action_record::RequestedDelivery, lanes, os_backend::Operation, screen_lock::LockScope,
+    };
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn guards_see_the_normalized_window_before_revision_refusals() {
+        let mut wire = Wire::new();
+        wire.mode = crate::restrictions::PermissionMode::Standard;
+        let probes = Arc::new(Mutex::new(Vec::new()));
+        let locks = probes.clone();
+        wire.lock_probe = Some(Arc::new(move |scope| {
+            assert_eq!(*scope, LockScope::TargetBoundInput);
+            locks.lock().unwrap().push("lock");
+            Ok(())
+        }));
+        let prompts = probes.clone();
+        wire.prompt_probe = Some(Arc::new(move |target| {
+            assert_eq!((target.pid, target.window_id), (Some(42), Some(7)));
+            assert_eq!(target.delivery, Some(RequestedDelivery::Background));
+            prompts.lock().unwrap().push("prompt");
+            Ok(())
+        }));
+        wire.register_handler(
+            Operation::Click.definition(cua_driver_contract::Platform::Linux),
+            |_| async { panic!("stale or invalid revision reached dispatch") },
+        );
+        let click = |revision| {
+            wire.invoke(
+                "click",
+                json!({
+                    "target":{"kind":"window","pid":42,"window_id":7},
+                    "delivery_mode":"BACKGROUND","x":1,"y":2,"ui_tree_revision":revision
+                }),
+            )
+        };
+        let invalid = click(json!(-1)).await.structured_content.unwrap();
+        assert_eq!(invalid["code"], "invalid_arguments");
+        let stale = click(json!(1)).await.structured_content.unwrap();
+        assert_eq!(stale["refusal"]["code"], "stale_revision");
+        assert_eq!(stale["refusal"]["reason"], "no_revision");
+        assert_eq!(
+            *probes.lock().unwrap(),
+            ["lock", "prompt", "lock", "prompt"]
+        );
+    }
+
+    #[test]
+    fn only_exact_background_windows_can_use_an_independent_lane() {
+        let args = json!({"pid":42, "window_id":7, "drags":[{"window_id":12}]});
+        let target = Target::from_args(&args);
+        assert!(target.addresses_window(7) && target.addresses_window(12));
+        assert!(!target.addresses_window(9));
+        assert_eq!(
+            lanes::Lane::for_text_input("type_text", target.pid),
+            Some(lanes::Lane::Pid(42))
+        );
+        assert!(!lanes::requires_desktop_coordination("drag", &target, true));
+        assert!(lanes::requires_desktop_coordination("drag", &target, false));
+        for (key, value) in [
+            ("delivery_mode", json!("foreground")),
+            ("window_id", json!(0)),
+            ("scope", json!("desktop")),
+        ] {
+            let mut args = args.clone();
+            args[key] = value;
+            assert!(lanes::requires_desktop_coordination(
+                "drag",
+                &Target::from_args(&args),
+                true
+            ));
+        }
     }
 }

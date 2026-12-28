@@ -214,7 +214,11 @@ impl Resources {
                 .any(|x| x.as_str().and_then(origin).is_some_and(|s| s == o))
         })
     }
-    pub(super) fn permits(&self, tool: &str, a: &Value, f: &Evidence) -> bool {
+    pub(super) fn permits(&self, tool: &str, args: Arguments<'_>, f: &Evidence) -> bool {
+        let a = match args {
+            Arguments::Wire(value, _) => value,
+            _ => &Value::Null,
+        };
         let r = &self.data;
         let d = &r["desktop"];
         let b = &r["browser"];
@@ -279,28 +283,48 @@ impl Resources {
                 _ => true,
             },
             "launch_app" => {
-                let mut found = false;
-                for key in ["bundle_id", "path", "launch_path", "name", "aumid"] {
-                    if let Some(id) = a[key].as_str() {
-                        let field = if key == "bundle_id" {
-                            "bundle_id"
-                        } else {
-                            "executable"
-                        };
-                        if matches!(key, "name" | "aumid")
-                            || !entries(&r["apps"]).any(|x| x["launch"] == true && x[field] == id)
-                        {
-                            return false;
-                        }
-                        found = true;
-                    }
-                }
-                found
-                    && entries(&a["additional_arguments"]).next().is_none()
-                    && entries(&a["urls"]).next().is_none()
+                let (bundle, path, launch_path, extra) = match args {
+                    Arguments::Launch(l) => (
+                        l.bundle_id.as_deref(),
+                        l.path.as_deref(),
+                        l.launch_path.as_deref(),
+                        l.name.is_some()
+                            || l.aumid.is_some()
+                            || !l.additional_arguments.is_empty()
+                            || !l.urls.is_empty(),
+                    ),
+                    _ => (
+                        a["bundle_id"].as_str(),
+                        a["path"].as_str(),
+                        a["launch_path"].as_str(),
+                        a["name"].is_string()
+                            || a["aumid"].is_string()
+                            || entries(&a["additional_arguments"]).next().is_some()
+                            || entries(&a["urls"]).next().is_some(),
+                    ),
+                };
+                !extra
+                    && (bundle.is_some() || path.is_some() || launch_path.is_some())
+                    && [
+                        ("bundle_id", bundle),
+                        ("executable", path),
+                        ("executable", launch_path),
+                    ]
+                    .into_iter()
+                    .all(|(field, id)| {
+                        id.is_none_or(|id| {
+                            entries(&r["apps"]).any(|x| x["launch"] == true && x[field] == id)
+                        })
+                    })
             }
             "kill_app" => {
-                contains(&r["processes"]["terminate"], pid)
+                let listed = match args {
+                    Arguments::Kill(pid) => {
+                        entries(&r["processes"]["terminate"]).any(|item| item == pid)
+                    }
+                    _ => contains(&r["processes"]["terminate"], pid),
+                };
+                listed
                     || entries(&r["apps"]).any(|x| {
                         app(x)
                             && (x["terminate"] == "any"

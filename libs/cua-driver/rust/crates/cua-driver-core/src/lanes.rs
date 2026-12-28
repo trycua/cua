@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use crate::protocol::ToolResult;
-use serde_json::Value;
+use crate::{action_record::RequestedDelivery, command::Target};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashSet,
@@ -25,14 +25,11 @@ pub(crate) enum Lane {
 impl Lane {
     /// The pid lane a call needs: `type_text` to one process. Desktop-scoped
     /// text input has no stable process identity and takes only the desktop.
-    pub(crate) fn for_text_input(tool_name: &str, args: &Value) -> Option<Self> {
+    pub(crate) fn for_text_input(tool_name: &str, pid: Option<i64>) -> Option<Self> {
         if tool_name != "type_text" {
             return None;
         }
-        args.get("pid")
-            .and_then(Value::as_i64)
-            .filter(|pid| *pid > 0)
-            .map(Lane::Pid)
+        pid.filter(|pid| *pid > 0).map(Lane::Pid)
     }
 
     fn busy_refusal(self) -> ToolResult {
@@ -320,7 +317,7 @@ pub(crate) fn is_physical_desktop_action(tool: &str) -> bool {
 
 pub(crate) fn requires_desktop_coordination(
     tool: &str,
-    args: &Value,
+    target: &Target,
     independent_lane: bool,
 ) -> bool {
     if !is_physical_desktop_action(tool) {
@@ -328,10 +325,9 @@ pub(crate) fn requires_desktop_coordination(
     }
     // Only an implementation-attested, exact-window background route can
     // leave the shared lane. Explicit desktop and foreground calls never do.
-    let exact_background_window = args["pid"].as_u64().is_some_and(|pid| pid > 0)
-        && args["window_id"].as_u64().is_some_and(|id| id > 0)
-        && args["scope"] != "desktop"
-        && args.pointer("/target/kind").and_then(Value::as_str) != Some("desktop")
-        && args["delivery_mode"] != "foreground";
+    let exact_background_window = target.pid.is_some_and(|pid| pid > 0)
+        && target.window_id.is_some_and(|id| id > 0)
+        && target.scope != crate::screen_lock::LockScope::DesktopInput
+        && target.delivery != Some(RequestedDelivery::Foreground);
     !(independent_lane && exact_background_window)
 }

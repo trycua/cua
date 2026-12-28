@@ -40,12 +40,13 @@ pub enum LockState {
 }
 
 /// What an operation addresses when evaluated against [`LockState`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LockScope {
     WindowInput,
     /// Window input whose route addresses or activates the target itself,
     /// without the shared foreground transaction's focus read-back (including
     /// background AT-SPI, MPX, XSendEvent, and `LeaveFocused` foreground runs).
+    #[default]
     TargetBoundInput,
     DesktopInput,
     Capture,

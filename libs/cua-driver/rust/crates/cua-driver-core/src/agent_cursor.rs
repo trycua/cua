@@ -120,9 +120,6 @@ pub fn cursor_session(args: &serde_json::Value) -> Option<&str> {
     args.get("session")?.as_str().filter(|s| !s.is_empty())
 }
 
-pub(crate) fn explicit_cursor(args: &serde_json::Value) -> bool {
-    cursor_session(args).is_some_and(explicit_for)
-}
 pub(crate) fn explicit_for(key: &str) -> bool {
     origins()
         .lock()

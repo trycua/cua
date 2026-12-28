@@ -37,7 +37,7 @@ type HostHandler = Box<
     dyn Fn(Call, Value, Option<Arc<DispatchClick>>) -> BoxFuture<'static, ToolResult> + Send + Sync,
 >;
 type Release = Box<dyn Fn(&str) + Send + Sync>;
-type Probe = Arc<dyn Fn(&Value) -> Result<(), crate::os_backend::Refusal> + Send + Sync>;
+type Probe<T> = Arc<dyn Fn(&T) -> Result<(), crate::os_backend::Refusal> + Send + Sync>;
 #[derive(Default)]
 pub struct Services {
     pub(crate) instance: String,
@@ -55,8 +55,8 @@ pub struct Services {
     hooks: Vec<session::HookRegistration>,
     pub(crate) action_cursor: crate::window_observation::ActionCursor,
     pub(crate) host: HashMap<String, HostHandler>,
-    pub lock_probe: Option<Probe>,
-    pub prompt_probe: Option<Probe>,
+    pub lock_probe: Option<Probe<crate::screen_lock::LockScope>>,
+    pub prompt_probe: Option<Probe<crate::command::Target>>,
 }
 impl Services {
     pub(crate) fn new() -> Self {
@@ -374,7 +374,7 @@ impl Wire {
         let mut driver = Driver::new(os, base);
         driver.services.instance = current_dispatch_runtime_scope()
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
-        let prefix = format!("__cua_runtime_{}:", driver.instance);
+        let prefix = format!("__cua_runtime_{}:", driver.services.instance);
 
         Self {
             driver: Arc::new(driver),

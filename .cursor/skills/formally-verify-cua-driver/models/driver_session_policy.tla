@@ -5,15 +5,29 @@ EXTENDS Naturals
 CONSTANT Fault
 \* One driver, two sessions, one recycled pid, two generations, one
 \* transferable token. A second call may overlap the first during end.
-VARIABLES phase, busy, cleaned, approved, pid, launched, token, last
-vars == <<phase, busy, cleaned, approved, pid, launched, token, last>>
+VARIABLES phase, busy, cleaned, approved, pid, launched, token, sweep, last
+vars == <<phase, busy, cleaned, approved, pid, launched, token, sweep, last>>
 Init == /\ phase = "open" /\ busy = 0 /\ cleaned = FALSE
         /\ approved = FALSE /\ pid = 1 /\ launched = 0 /\ token = 0
-        /\ last = "none"
+        /\ last = "none" /\ sweep = "idle"
 
 \* The session would allow "base". The driver disabled "disabled".
-Admit == /\ phase = "open" /\ busy < 2 /\ busy' = busy + 1
-         /\ UNCHANGED <<phase, cleaned, approved, pid, launched, token, last>>
+Admit == /\ (phase = "open" \/ Fault = "late_admit") /\ busy < 2
+         /\ busy' = busy + 1
+         /\ last' = IF phase # "open" THEN "late" ELSE last
+         /\ sweep' = IF sweep = "picked" THEN "used" ELSE sweep
+         /\ UNCHANGED <<phase, cleaned, approved, pid, launched, token>>
+
+\* An idle candidate may be used and drain before the sweep gets the lock.
+\* Ending for idleness rechecks both in_flight and the refreshed last use.
+PickIdle == /\ phase = "open" /\ busy = 0 /\ sweep = "idle"
+            /\ sweep' = "picked"
+            /\ UNCHANGED <<phase, busy, cleaned, approved, pid, launched, token, last>>
+Sweep == /\ phase = "open" /\ sweep # "idle" /\ busy = 0
+         /\ phase' = IF sweep = "picked" \/ Fault = "stale_sweep" THEN "ending" ELSE phase
+         /\ last' = IF phase' = "ending" /\ sweep = "used" THEN "stale" ELSE last
+         /\ sweep' = "idle"
+         /\ UNCHANGED <<busy, cleaned, approved, pid, launched, token>>
 Run(op) ==
     /\ busy > 0
     /\ CASE op = "base" -> Fault = "bypass_base"
@@ -28,20 +42,20 @@ Run(op) ==
                  [] OTHER -> op
     /\ launched' = IF op = "launch" THEN pid ELSE launched
     /\ busy' = busy - 1
-    /\ UNCHANGED <<phase, cleaned, approved, pid, token>>
+    /\ UNCHANGED <<phase, cleaned, approved, pid, token, sweep>>
 Grant == /\ phase = "open" /\ approved' = TRUE
-         /\ UNCHANGED <<phase, busy, cleaned, pid, launched, token, last>>
+         /\ UNCHANGED <<phase, busy, cleaned, pid, launched, token, sweep, last>>
 Recycle == /\ pid = 1 /\ pid' = 2
-           /\ UNCHANGED <<phase, busy, cleaned, approved, launched, token, last>>
+           /\ UNCHANGED <<phase, busy, cleaned, approved, launched, token, sweep, last>>
 Publish == /\ phase = "open" /\ token' \in {1,2}
-           /\ UNCHANGED <<phase, busy, cleaned, approved, pid, launched, last>>
+           /\ UNCHANGED <<phase, busy, cleaned, approved, pid, launched, sweep, last>>
 End == /\ phase = "open" /\ phase' = "ending"
-       /\ UNCHANGED <<busy, cleaned, approved, pid, launched, token, last>>
+       /\ UNCHANGED <<busy, cleaned, approved, pid, launched, token, sweep, last>>
 Cleanup == /\ phase = "ending" /\ (busy = 0 \/ Fault = "early_cleanup")
            /\ phase' = "ended" /\ cleaned' = TRUE
            /\ approved' = FALSE /\ launched' = 0 /\ token' = 0
-           /\ UNCHANGED <<busy, pid, last>>
-Next == Admit \/ Grant \/ Recycle \/ Publish \/ End \/ Cleanup
+           /\ UNCHANGED <<busy, pid, sweep, last>>
+Next == PickIdle \/ Sweep \/ Admit \/ Grant \/ Recycle \/ Publish \/ End \/ Cleanup
         \/ (\E op \in {"base","disabled","ask","launch","kill","resolve","cancel"} : Run(op))
         \/ (phase = "ended" /\ UNCHANGED vars)
 Spec == Init /\ [][Next]_vars
@@ -49,6 +63,8 @@ CeilingHolds == last # "base"
 DisabledNeverRuns == last # "disabled"
 ConsentRequired == last # "unapproved"
 GrantMatchesProcess == last # "wrongProcess"
+NoLateAdmission == last # "late"
+IdleRechecked == last # "stale"
 CleanupAfterDrain == cleaned => busy = 0
 SessionTokenIsolation == last # "wrongSession"
 ====

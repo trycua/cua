@@ -295,7 +295,7 @@ impl Wire {
             session::revive_session(&id);
         }
         if name == "start_session" {
-            crate::cursor_events::for_session(name, &args, &id, label.as_deref());
+            crate::cursor_events::Activity::decode(name, &args).for_session(&id, label.as_deref());
             let response = cua_driver_contract::StartSessionOutput {
                 state: cua_driver_contract::SessionStateOutput {
                     session: label.clone().unwrap_or_default(),

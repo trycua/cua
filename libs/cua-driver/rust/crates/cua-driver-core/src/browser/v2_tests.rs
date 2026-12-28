@@ -864,7 +864,9 @@ async fn no_browser_tool_waits_in_the_desktop_lane() {
             json!({"pid":10, "delivery_mode":"foreground"}),
         ] {
             assert!(!crate::lanes::requires_desktop_coordination(
-                name, &args, false
+                name,
+                &crate::command::Target::from_args(&args),
+                false
             ));
         }
     }
@@ -1018,19 +1020,22 @@ async fn an_approval_covers_one_tab_and_origin_without_its_address() {
     args["params"] = json!({"url":"https://b.test/next?token=secret"});
     let scope = |args: Value| {
         let engine = f.engine.clone();
-        async move { super::tools::tab_scope(args["session"].as_str().unwrap(), &engine, &args).await }
+        async move {
+            super::TabTarget::for_host(&args)
+                .origins(args["session"].as_str().unwrap(), &engine)
+                .await
+        }
     };
     let scope_value = scope(args.clone()).await.unwrap();
-    assert_eq!(scope_value["live_origin"], "https://a.test");
-    assert_eq!(scope_value["requested_origin"], "https://b.test");
-    assert_eq!(scope_value["action_class"], "navigation");
-    assert!(!scope_value.to_string().contains("secret"), "{scope_value}");
+    assert_eq!(scope_value.0, "https://a.test");
+    assert_eq!(scope_value.1.as_deref(), Some("https://b.test"));
+    assert!(!format!("{scope_value:?}").contains("secret"));
 
     // A dialog blocks the page, so the browser names its address.
     f.eval(&args, "confirm('?')").await;
     let frame_trees = f.calls("Page.getFrameTree");
     let blocked = scope(args.clone()).await;
-    assert_eq!(blocked.unwrap()["live_origin"], "https://a.test");
+    assert_eq!(blocked.unwrap().0, "https://a.test");
     assert_eq!(f.calls("Page.getFrameTree"), frame_trees);
 
     args["target_id"] = json!("bt-gone");

@@ -179,7 +179,7 @@ pub(crate) struct BrowserCommand(Caller, Action);
 enum Action {
     State(i64, u64, Option<String>),
     Prepare(Preparation, bool),
-    Cdp(String, String, String, Value, bool),
+    Cdp(TabTarget, String, Value, bool),
 }
 impl BrowserCommand {
     pub(crate) fn decode(
@@ -270,15 +270,28 @@ impl BrowserCommand {
                 Action::Prepare(ask, persists)
             }
             _ => {
-                let (target, tab) = (args.require_str("target_id")?, args.require_str("tab_id")?);
+                let target = TabTarget::new(
+                    args.require_str("target_id")?,
+                    args.require_str("tab_id")?,
+                    args,
+                );
                 let method = args.require_str("method")?;
                 let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
                 validate_command(&method, &params).map_err(ToolResult::error)?;
                 let foreground = foreground(args)?;
-                Action::Cdp(target, tab, method, params, foreground)
+                Action::Cdp(target, method, params, foreground)
             }
         };
         Ok(Self(caller, action))
+    }
+    pub(crate) fn existing_profile(&self) -> bool {
+        matches!(&self.1, Action::Prepare(p, _) if p.existing.is_some())
+    }
+    pub(crate) fn tab(&self) -> Option<&TabTarget> {
+        match &self.1 {
+            Action::Cdp(target, ..) => Some(target),
+            _ => None,
+        }
     }
     pub(crate) fn approved(&mut self) {
         self.0.approved = true;
@@ -291,9 +304,16 @@ impl BrowserEngine {
                 self.state(caller, pid, window, refresh.as_deref()).await
             }
             Action::Prepare(ask, persists) => self.prepare_browser(caller, ask, persists).await,
-            Action::Cdp(target, tab, method, params, foreground) => {
-                self.cdp(caller, target, tab, &method, params, foreground)
-                    .await
+            Action::Cdp(target, method, params, foreground) => {
+                self.cdp(
+                    caller,
+                    target.target,
+                    target.tab,
+                    &method,
+                    params,
+                    foreground,
+                )
+                .await
             }
         }
         .unwrap_or_else(|r| r)
@@ -650,43 +670,68 @@ async fn pdf_viewer_tree(conn: &CdpConnection, session: &str) -> Option<Value> {
     viewer
 }
 
-pub(crate) async fn tab_scope(
-    session: &str,
-    engine: &BrowserEngine,
-    args: &Value,
-) -> Result<Value, String> {
-    let given = |name: &str| {
-        let value = args[name].as_str().filter(|value| !value.is_empty());
-        value.ok_or_else(|| format!("the browser operation requires {name}"))
-    };
+/// The identifiers needed to check an authenticated tab. Keep the page
+/// address out of the result, including for a navigation.
+pub(crate) struct TabTarget {
+    target: String,
+    tab: String,
+    destination: Result<Option<String>, &'static str>,
+}
 
-    let (window, tab) = engine
-        .tab(session, given("target_id")?, given("tab_id")?)
-        .map_err(|e| e.message)?;
-    let live = engine
-        .live_url(&window.cdp, &tab)
-        .await
-        .map_err(|e| e.message)?;
-    let navigates = args["method"] == "Page.navigate";
-    let requested = match args["params"]["url"].as_str().filter(|_| navigates) {
-        Some(url) if url.to_ascii_lowercase().starts_with("about:") => Some("about:".to_owned()),
-        Some(url) => {
-            let url = url::Url::parse(url).map_err(|_| "the destination URL is invalid")?;
-            Some(url.origin().ascii_serialization())
+impl TabTarget {
+    fn new(target: String, tab: String, args: &Value) -> Self {
+        // Report navigation errors only after checking the live tab. The
+        // requested address itself never needs to enter the approval scope.
+        let destination = if args["method"] == "Page.navigate" {
+            match args["params"]["url"].as_str() {
+                Some(url) if url.to_ascii_lowercase().starts_with("about:") => {
+                    Ok(Some("about:".into()))
+                }
+                Some(url) => url::Url::parse(url)
+                    .map(|url| Some(url.origin().ascii_serialization()))
+                    .map_err(|_| "the destination URL is invalid"),
+                None => Err("browser navigation requires a destination URL"),
+            }
+        } else {
+            Ok(None)
+        };
+        Self {
+            target,
+            tab,
+            destination,
         }
-        None if navigates => return Err("browser navigation requires a destination URL".into()),
-        None => None,
-    };
-    Ok(json!({
-        "kind": "authenticated_browser_tab",
-        "target_id": window.id,
-        "tab_id": tab.tab_id,
-        "pid": window.pid,
-        "cdp_target_id": tab.target,
-        "live_origin": origin_scope(&live)?,
-        "requested_origin": requested,
-        "action_class": if navigates { "navigation" } else { "tab_cdp" },
-    }))
+    }
+
+    // Host overrides don't use the native CDP argument validator. Missing
+    // identities are refused by origins() after the resource checks.
+    pub(crate) fn for_host(args: &Value) -> Self {
+        Self::new(
+            args.opt_str("target_id").unwrap_or_default(),
+            args.opt_str("tab_id").unwrap_or_default(),
+            args,
+        )
+    }
+
+    pub(crate) async fn origins(
+        &self,
+        session: &str,
+        engine: &BrowserEngine,
+    ) -> Result<(String, Option<String>), String> {
+        for (name, id) in [("target_id", &self.target), ("tab_id", &self.tab)] {
+            if id.is_empty() {
+                return Err(format!("the browser operation requires {name}"));
+            }
+        }
+        let (window, tab) = engine
+            .tab(session, &self.target, &self.tab)
+            .map_err(|e| e.message)?;
+        let live = engine
+            .live_url(&window.cdp, &tab)
+            .await
+            .map_err(|e| e.message)?;
+        let requested = self.destination.clone()?;
+        Ok((origin_scope(&live)?, requested))
+    }
 }
 
 fn origin_scope(raw: &str) -> Result<String, String> {

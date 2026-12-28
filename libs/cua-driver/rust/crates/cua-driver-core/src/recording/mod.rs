@@ -896,13 +896,13 @@ impl RecordingSession {
             return None;
         }
         let name = &cmd.name;
-        let args = crate::wire::recording_args_for(name, &cmd.args);
+        let args = crate::wire::recording_args_for(name, &cmd.arguments().json());
         let caller = RecordingCaller {
             session: Some(id),
             transport: Some(owner),
         };
         crate::blocking::run_blocking_section(|| {
-            if name == "browser_cdp" || crate::wire::is_existing_profile_prepare(name, &cmd.args) {
+            if name == "browser_cdp" || cmd.existing_profile() {
                 self.begin_private_turn(name, &args, now_ms(), caller)
             } else {
                 let hint = (name == "click")

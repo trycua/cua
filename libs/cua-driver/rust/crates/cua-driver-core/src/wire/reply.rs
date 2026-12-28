@@ -147,15 +147,6 @@ pub(crate) fn protected_refusal(code: &str, message: &str) -> ToolResult {
     }))
 }
 
-pub(crate) fn is_existing_profile_prepare(tool_name: &str, args: &Value) -> bool {
-    tool_name == "browser_prepare"
-        && args
-            .get("strategy")
-            .and_then(|strategy| strategy.get("kind"))
-            .and_then(Value::as_str)
-            == Some("existing_profile")
-}
-
 pub(crate) fn recording_args_for(tool_name: &str, args: &Value) -> Value {
     // CDP parameters can contain credentials, executable code, or page data.
     if tool_name == "browser_cdp" {

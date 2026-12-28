@@ -6,7 +6,12 @@
 mod manifest;
 mod startup;
 pub use crate::browser::grants::*;
-use crate::browser::ProcessFingerprint;
+use crate::{
+    action_record::RequestedDelivery,
+    browser::ProcessFingerprint,
+    command::Target,
+    os_backend::{Launch, PermissionRequest},
+};
 use serde::Deserialize;
 use serde_json::Value;
 pub use startup::*;
@@ -106,6 +111,49 @@ impl Constraint {
     }
 }
 
+/// Borrow native requests directly. Only arbitrary rule constraints, an
+/// actual consent prompt, or an armed recorder need a JSON projection.
+#[derive(Clone, Copy)]
+pub(crate) enum Arguments<'a> {
+    Wire(&'a Value, Option<RequestedDelivery>),
+    Apps,
+    Permissions(PermissionRequest),
+    Kill(u32),
+    Launch(&'a Launch),
+}
+impl<'a> Arguments<'a> {
+    fn wire(args: &'a Value) -> Self {
+        Self::Wire(args, Target::delivery_from_args(args))
+    }
+
+    pub(crate) fn json(self) -> std::borrow::Cow<'a, Value> {
+        use serde_json::json;
+        use std::borrow::Cow::{Borrowed, Owned};
+        match self {
+            Self::Wire(args, _) => Borrowed(args),
+            Self::Apps => Borrowed(&Value::Null),
+            Self::Permissions(p) => {
+                Owned(json!({"prompt":p.prompt,"probe_direct_capture":p.probe_capture}))
+            }
+            Self::Kill(pid) => Owned(json!({"pid":pid})),
+            Self::Launch(l) => Owned(json!({
+                "launch_path":l.launch_path, "path":l.path, "bundle_id":l.bundle_id,
+                "name":l.name, "aumid":l.aumid, "urls":l.urls,
+                "additional_arguments":l.additional_arguments, "start_minimized":l.start_minimized,
+                "creates_new_application_instance":l.creates_new_instance,
+                "webkit_inspector_port":l.webkit_inspector_port
+            })),
+        }
+    }
+    fn satisfies(self, constraints: &BTreeMap<String, Constraint>) -> bool {
+        if constraints.is_empty() {
+            return true;
+        }
+        let args = self.json();
+        constraints.iter().all(|(key, c)| c.matches(args.get(key)))
+    }
+}
+
 /// Only facts authenticated by the driver may supplement public arguments.
 #[derive(Default)]
 pub(crate) struct Evidence<'a> {
@@ -157,21 +205,17 @@ impl Restrictions {
         args: &Value,
         facts: &Evidence,
     ) -> Result<Decision, String> {
-        self.check_under(self, tool, args, facts)
+        self.check_under(self, tool, Arguments::wire(args), facts)
     }
     /// Registration alone is not authority. Only a named, matching allow
     /// in the driver's policy can admit an extension to the reviewed catalog.
-    fn allows_extension(&self, tool: &str, args: &Value) -> bool {
+    fn allows_extension(&self, tool: &str, args: Arguments<'_>) -> bool {
         self.rules.iter().any(|r| match r {
             Rule::Tool {
                 tool: name,
                 decision: Decision::Allow,
                 constraints,
-            } => {
-                name == tool
-                    && name != "*"
-                    && constraints.iter().all(|(k, c)| c.matches(args.get(k)))
-            }
+            } => name == tool && name != "*" && args.satisfies(constraints),
             Rule::Layer(r) => r.allows_extension(tool, args),
             _ => false,
         })
@@ -180,7 +224,7 @@ impl Restrictions {
         &self,
         base: &Self,
         tool: &str,
-        args: &Value,
+        args: Arguments<'_>,
         facts: &Evidence,
     ) -> Result<Decision, String> {
         if crate::wire::reviewed_class(tool).is_none() && !base.allows_extension(tool, args) {
@@ -190,7 +234,12 @@ impl Restrictions {
     }
     /// Preserve the reason from the denying document, including in a
     /// driver/session intersection. Never re-run resource checks for diagnostics.
-    fn evaluate(&self, tool: &str, args: &Value, facts: &Evidence) -> Result<Decision, String> {
+    fn evaluate(
+        &self,
+        tool: &str,
+        args: Arguments<'_>,
+        facts: &Evidence,
+    ) -> Result<Decision, String> {
         use Decision::*;
         let denial = |explicit| {
             if !self.rules.iter().any(|r| matches!(r, Rule::Manifest(_))) {
@@ -201,12 +250,16 @@ impl Restrictions {
                 format!("tool '{tool}' is outside the capability manifest")
             }
         };
-        let foreground = tool == "bring_to_front" || args["delivery_mode"] == "foreground";
+        let delivery = match args {
+            Arguments::Wire(_, mode) => mode,
+            _ => None,
+        };
+        let foreground =
+            tool == "bring_to_front" || delivery == Some(RequestedDelivery::Foreground);
         if (self.delivery == DeliveryPolicy::BackgroundOnly && foreground)
             || (self.delivery == DeliveryPolicy::ForegroundOnly
                 && !foreground
-                && (args.get("delivery_mode").is_some()
-                    || crate::lanes::is_physical_desktop_action(tool)))
+                && (delivery.is_some() || crate::lanes::is_physical_desktop_action(tool)))
         {
             return Err(denial(false));
         }
@@ -220,9 +273,7 @@ impl Restrictions {
                     tool: name,
                     decision,
                     constraints,
-                } if (name == tool || name == "*")
-                    && constraints.iter().all(|(k, c)| c.matches(args.get(k))) =>
-                {
+                } if (name == tool || name == "*") && args.satisfies(constraints) => {
                     if *decision == Deny {
                         return Err(denial(true));
                     }
@@ -427,7 +478,7 @@ mod tests {
         assert_eq!(base.decision("echo", &args), Decision::Deny);
         assert!(base
             .intersect(&explicit)
-            .check_under(&base, "echo", &args, &Evidence::default())
+            .check_under(&base, "echo", Arguments::wire(&args), &Evidence::default())
             .is_err());
         for policy in [None, Some("allow: ['*']"), Some("allow: [echo]")] {
             let mut wire = Wire::new();

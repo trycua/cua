@@ -59,20 +59,16 @@ pub(crate) fn register_all_with_overlay_reason(
         },
         Arc::new(MacosClipboard::new()),
     );
-    registry.lock_probe = Some(Arc::new(|args| {
-        use cua_driver_core::screen_lock::{admit, scope_for_args, LockState};
+    registry.lock_probe = Some(Arc::new(|scope| {
+        use cua_driver_core::screen_lock::{admit, LockState};
         if crate::session::screen_locked() {
-            admit(
-                scope_for_args(args),
-                &LockState::Locked("screen locked".into()),
-                None,
-            )
-            .map_err(cua_driver_core::os_backend::Refusal::from)?;
+            admit(*scope, &LockState::Locked("screen locked".into()), None)
+                .map_err(cua_driver_core::os_backend::Refusal::from)?;
         }
         Ok(())
     }));
-    registry.prompt_probe = Some(Arc::new(|args| {
-        if let Some(pid) = args["pid"].as_i64().and_then(|n| i32::try_from(n).ok()) {
+    registry.prompt_probe = Some(Arc::new(|target| {
+        if let Some(pid) = target.pid.and_then(|n| i32::try_from(n).ok()) {
             crate::security_prompt::refuse_pid(
                 cua_driver_core::security_prompt::PromptInput::Refuse,
                 pid,

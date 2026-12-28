@@ -229,3 +229,57 @@ pub fn brief_foreground_flag(value: Option<&str>) -> bool {
         Some("1" | "true" | "yes" | "on")
     )
 }
+
+/// Resolved process and window identity used by the input guards. A parallel
+/// drag can also address windows other than the primary one.
+#[derive(Debug, Default)]
+pub struct Target {
+    pub pid: Option<i64>,
+    pub window_id: Option<u64>,
+    pub drag_windows: Vec<u64>,
+    pub(crate) snapshot: Option<u32>,
+    pub(crate) scope: crate::screen_lock::LockScope,
+    pub(crate) delivery: Option<RequestedDelivery>,
+}
+
+impl Target {
+    pub fn from_args(args: &Value) -> Self {
+        Self {
+            pid: args.get("pid").and_then(Value::as_i64),
+            window_id: args.get("window_id").and_then(Value::as_u64),
+            drag_windows: args
+                .get("drags")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|drag| drag.get("window_id")?.as_u64())
+                .collect(),
+            snapshot: args
+                .get("element_token")
+                .and_then(Value::as_str)
+                .and_then(crate::element_token::parse_token)
+                .map(|(id, _)| id),
+            scope: crate::screen_lock::scope_for_args(args),
+            delivery: Self::delivery_from_args(args),
+        }
+    }
+
+    pub(crate) fn delivery_from_args(args: &Value) -> Option<RequestedDelivery> {
+        args.get("delivery_mode").map(|v| match v.as_str() {
+            Some("foreground") => RequestedDelivery::Foreground,
+            Some("background") => RequestedDelivery::Background,
+            _ => RequestedDelivery::NotApplicable,
+        })
+    }
+
+    pub(crate) fn window(&self) -> crate::desktop_state::Window {
+        crate::desktop_state::Window {
+            pid: self.pid.filter(|n| *n >= 0).unwrap_or_default() as u32,
+            id: self.window_id.unwrap_or_default(),
+        }
+    }
+
+    pub fn addresses_window(&self, id: u64) -> bool {
+        self.window_id == Some(id) || self.drag_windows.contains(&id)
+    }
+}

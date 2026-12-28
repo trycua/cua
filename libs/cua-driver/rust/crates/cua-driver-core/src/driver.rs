@@ -7,7 +7,7 @@ use crate::{
     action_record::RequestedDelivery,
     browser::ProcessFingerprint,
     capture_runtime::CaptureService,
-    command::Call,
+    command::{Call, Target},
     observations::{Observations, SnapshotPayload},
     os_backend::{
         CursorAnswer, DeliveryOutcome, Did, Launched, Operation, PermissionReport, Pid, Place,
@@ -15,7 +15,7 @@ use crate::{
     },
     protocol::ToolResult,
     recording::{DispatchClick, StopBy},
-    restrictions::{Decision, Evidence, PermissionMode, Restrictions},
+    restrictions::{Arguments, Decision, Evidence, PermissionMode, Restrictions},
     session::{self, SessionEndReason},
     wire::{self, protected_refusal, ConsentRequest, Services},
 };
@@ -68,12 +68,6 @@ pub struct Driver<Os> {
     pub(crate) restrictions: Restrictions,
     ui_tree_revision: Arc<AtomicU64>,
 }
-impl<Os> std::ops::Deref for Driver<Os> {
-    type Target = Services;
-    fn deref(&self) -> &Services {
-        &self.services
-    }
-}
 pub struct SnapshotRing<S: SnapshotPayload> {
     pub rows: Arc<Observations<S>>,
     pub captures: Arc<CaptureService>,
@@ -89,7 +83,11 @@ impl<Os: Backend> Driver<Os> {
         }
     }
     pub fn session(self: &Arc<Self>, restrictions: Restrictions) -> Arc<Session<Os>> {
-        let id = format!("__cua_runtime_{}:{}", self.instance, uuid::Uuid::new_v4());
+        let id = format!(
+            "__cua_runtime_{}:{}",
+            self.services.instance,
+            uuid::Uuid::new_v4()
+        );
         let session = self.open(
             Life::new(id.clone(), id, None, None, None),
             restrictions,
@@ -300,9 +298,21 @@ pub trait Request<Os: Backend>: Send {
 pub struct Command<Os: Backend> {
     pub(crate) name: String,
     pub(crate) body: Body<Os>,
-    pub(crate) args: Value,
+    pub(crate) target: Target,
+    pub(crate) prompts_os_permission: bool,
+    // Decode at the boundary, but report a malformed revision only after
+    // authorization, the protection probes and input lane admission.
+    pub(crate) expected_ui_tree_revision: Option<Result<u64, Box<ToolResult>>>,
+    pub(crate) source: Source<Os::Action>,
+    pub(crate) cursor: crate::cursor_events::Activity,
     pub(crate) read_only: bool,
     pub(crate) internal_view: bool,
+}
+/// The wire keeps its normalized arguments for arbitrary policy keys and
+/// host callbacks. For a direct request, borrow fields from the owned action.
+pub(crate) enum Source<A> {
+    Wire(Value),
+    Native(fn(&A) -> Arguments<'_>),
 }
 pub(crate) enum Body<Os: Backend> {
     Native(Os::Action),
@@ -319,7 +329,7 @@ pub(crate) enum Body<Os: Backend> {
     Stop,
     Recording,
     Steps(crate::batch_tools::Plan),
-    Host(Call),
+    Host(Call, wire::HostBrowser),
 }
 impl<Os: Backend> Request<Os> for Command<Os> {
     type Output = Outcome;
@@ -363,18 +373,18 @@ impl<Os: Backend> Session<Os> {
         self.snapshots.frames.clear();
         crate::agent_cursor::forget_input_origin(id);
         let mut failures = Vec::new();
-        if self.driver.recording.is_armed() {
-            if let Err(e) = self.driver.recording.stop(StopBy::Owner(id)) {
+        if self.driver.services.recording.is_armed() {
+            if let Err(e) = self.driver.services.recording.stop(StopBy::Owner(id)) {
                 failures.push(session::SessionCleanupFailure {
                     hook: "recording".into(),
                     error: e.to_string(),
                 })
             }
         }
-        if let Some(browser) = &self.driver.browser {
+        if let Some(browser) = &self.driver.services.browser {
             browser.end_session(id)
         }
-        for release in &self.driver.owned_resources {
+        for release in &self.driver.services.owned_resources {
             release(id)
         }
         failures.extend(session::cleanup(id));
@@ -431,14 +441,16 @@ impl<Os: Backend> Session<Os> {
         &self,
         cmd: &mut Command<Os>,
     ) -> Result<Option<ProcessFingerprint>, Refusal> {
-        let (name, a) = (cmd.name.as_str(), &cmd.args);
-        let pid = a["pid"].as_i64();
+        let name = cmd.name.as_str();
+        let pid = cmd.target.pid;
+        let attach = cmd.existing_profile();
+        let services = &self.driver.services;
         if pid == Some(i64::from(std::process::id())) {
             return Err(Refusal::Denied(
                 "cannot target the authorization process".into(),
             ));
         }
-        if name == "check_permissions" && a["prompt"] == true && self.os.prompts() {
+        if cmd.prompts_os_permission && self.os.prompts() {
             return Err(protected_refusal(
                 "os_permission_prompt_requires_trusted_host",
                 "operating-system permission prompts must be initiated by a trusted host",
@@ -447,11 +459,7 @@ impl<Os: Backend> Session<Os> {
         }
         let kill = name == "kill_app";
         let process = match pid {
-            Some(pid)
-                if kill
-                    || self.restrictions.bounded()
-                    || wire::is_existing_profile_prepare(name, a) =>
-            {
+            Some(pid) if kill || self.restrictions.bounded() || attach => {
                 self.os.fingerprint(pid).await
             }
             _ => None,
@@ -494,32 +502,38 @@ impl<Os: Backend> Session<Os> {
         };
         let decision = self
             .restrictions
-            .check_under(&self.driver.restrictions, name, a, &facts)
+            .check_under(&self.driver.restrictions, name, cmd.arguments(), &facts)
             .map_err(Refusal::Denied)?;
-        if name == "browser_cdp" && self.restrictions.bounded() {
-            let scope =
-                crate::browser::tab_scope(self.id(), self.driver.browser.as_ref().unwrap(), a)
+        if self.restrictions.bounded() {
+            if let Some(tab) = cmd.browser_tab() {
+                let engine = services
+                    .browser
+                    .as_ref()
+                    .ok_or_else(|| ToolResult::error("browser unavailable"))?;
+                let (live, _) = tab
+                    .origins(self.id(), engine)
                     .await
                     .map_err(ToolResult::error)?;
-            if scope["live_origin"]
-                .as_str()
-                .is_none_or(|s| self.restrictions.authorize_browser_url(s).is_err())
-            {
-                return Err(protected_refusal(
-                    "bounded_resource_outside_manifest",
-                    "browser origin outside the capability manifest",
-                )
-                .into());
+                if self.restrictions.authorize_browser_url(&live).is_err() {
+                    return Err(protected_refusal(
+                        "bounded_resource_outside_manifest",
+                        "browser origin outside the capability manifest",
+                    )
+                    .into());
+                }
             }
         }
-        let attach = wire::is_existing_profile_prepare(name, a);
         let mut ask = decision == Decision::Ask;
-        if attach && self.mode == PermissionMode::Standard && self.driver.provider.is_some() {
+        if attach && self.mode == PermissionMode::Standard && services.provider.is_some() {
             if let (Some(engine), Some(pid), Some(window)) =
-                (&self.driver.browser, pid, a["window_id"].as_u64())
+                (&services.browser, pid, cmd.target.window_id)
             {
                 ask |= engine
-                    .needs_approval(pid, window, a["delivery_mode"] == "foreground")
+                    .needs_approval(
+                        pid,
+                        window,
+                        cmd.target.delivery == Some(RequestedDelivery::Foreground),
+                    )
                     .await
                     .map_err(|e| {
                         if e.code.as_str() == "background_unavailable" {
@@ -530,8 +544,8 @@ impl<Os: Backend> Session<Os> {
                     })?;
             }
         }
-        if ask || attach && self.driver.provider.is_some() {
-            let prompt = ConsentRequest::new(self, name, a, process.as_ref());
+        if ask || attach && services.provider.is_some() {
+            let prompt = ConsentRequest::new(self, cmd, process.as_ref());
             let approved = self
                 .life
                 .state
@@ -566,30 +580,29 @@ impl<Os: Backend> Session<Os> {
                 "get_window_state" | "get_desktop_state" | "debug_window_info"
             )
         {
-            if let Some(check) = &self.driver.lock_probe {
-                check(&command.args).map_err(ToolResult::from)?
+            if let Some(check) = &self.driver.services.lock_probe {
+                check(&command.target.scope).map_err(ToolResult::from)?
             }
         }
         if physical && self.mode != PermissionMode::Unrestricted {
-            if let Some(check) = &self.driver.prompt_probe {
-                check(&command.args).map_err(ToolResult::from)?
+            if let Some(check) = &self.driver.services.prompt_probe {
+                check(&command.target).map_err(ToolResult::from)?
             }
         }
-        let lanes = self.lanes(&command).await?;
-        if let Some(expected) = crate::ui_tree_revision::parse(&command.name, &command.args)? {
+        let lanes = self.lanes(&command.name, &command.target).await?;
+        if let Some(expected) = command.expected_ui_tree_revision.take() {
             crate::ui_tree_revision::check(
                 self.observations(),
                 &command.name,
-                expected,
-                &command.args,
+                expected.map_err(Refusal::Failed)?,
+                &command.target,
             )?;
         }
         let name = &command.name;
-        if name != "end_session" && (name != "check_permissions" || command.args["prompt"] == true)
-        {
+        if name != "end_session" && (name != "check_permissions" || command.prompts_os_permission) {
             crate::tool_activity::note_tool_activity()
         }
-        let turn = self.driver.recording.begin_turn_if_armed(
+        let turn = self.driver.services.recording.begin_turn_if_armed(
             self.id(),
             &self.life.owner,
             &command,
@@ -598,12 +611,9 @@ impl<Os: Backend> Session<Os> {
         let click = turn
             .as_ref()
             .and_then(crate::recording::PendingTurn::dispatch_click);
-        let event = crate::cursor_events::for_session(
-            name,
-            &command.args,
-            self.id(),
-            self.life.label.as_deref(),
-        );
+        let event = command
+            .cursor
+            .for_session(self.id(), self.life.label.as_deref());
         let action = Box::pin(self.dispatch(command, click, process));
         let result = match &lanes.desktop {
             Some(call) => call.scope(action).await,
@@ -612,30 +622,38 @@ impl<Os: Backend> Session<Os> {
         crate::cursor_events::end_tool(event);
         drop(lanes);
         if let Some(turn) = turn {
-            self.driver.recording.finish_call(turn, &result)
+            self.driver.services.recording.finish_call(turn, &result)
         }
         R::output(result?, self)
     }
-    async fn lanes(&self, cmd: &Command<Os>) -> Result<crate::lanes::InputAdmission, Refusal> {
+    async fn lanes(
+        &self,
+        name: &str,
+        target: &Target,
+    ) -> Result<crate::lanes::InputAdmission, Refusal> {
         use crate::lanes::*;
         let mut lanes = InputAdmission::default();
-        let name = &cmd.name;
-        let args = &cmd.args;
-        if let Some(lane) = Lane::for_text_input(name, args) {
+        if let Some(lane) = Lane::for_text_input(name, target.pid) {
             lanes.admit(lane).await?
         }
         if is_physical_desktop_action(name) {
-            let dispatch =
-                crate::desktop_state::Dispatch::current().for_session_tool(name, args, self.id());
+            let dispatch = crate::desktop_state::Dispatch::current().for_session_tool(
+                name,
+                target.delivery,
+                self.id(),
+            );
             let lease = dispatch
-                .prepare(cmd.target(), args["delivery_mode"] == "foreground")
+                .prepare(
+                    target.window(),
+                    target.delivery == Some(RequestedDelivery::Foreground),
+                )
                 .await
                 .map_err(|e| protected_refusal("input_interrupted", &e.to_string()))?;
             lanes.desktop = lease.map(|l| DesktopCall(Some(l)));
             if lanes.desktop.is_none()
                 && requires_desktop_coordination(
                     name,
-                    args,
+                    target,
                     self.os.has_independent_input_lane(name),
                 )
             {
@@ -650,11 +668,14 @@ impl<Os: Backend> Session<Os> {
         click: Option<Arc<DispatchClick>>,
         process: Option<ProcessFingerprint>,
     ) -> Result<Outcome, Refusal> {
-        let d = &self.driver;
-        let target = cmd.target();
+        let d = &self.driver.services;
+        let target = cmd.target.window();
         let name = cmd.name.as_str();
-        let dispatch =
-            crate::desktop_state::Dispatch::current().for_session_tool(name, &cmd.args, self.id());
+        let dispatch = crate::desktop_state::Dispatch::current().for_session_tool(
+            name,
+            cmd.target.delivery,
+            self.id(),
+        );
         if crate::lanes::is_physical_desktop_action(name) {
             dispatch.start_action(target)
         } else if name == "get_window_state" {
@@ -722,7 +743,7 @@ impl<Os: Backend> Session<Os> {
                     return Ok(Outcome::Health(Box::new(health.report(query).await)));
                 }
                 Body::Config(read) => d.settings.as_ref().unwrap().invoke(
-                    &cmd.args,
+                    cmd.source.wire(),
                     read,
                     self.life.label.as_ref().map(|_| self.id()),
                 ),
@@ -733,14 +754,16 @@ impl<Os: Backend> Session<Os> {
                 Body::Recording => crate::recording::tools::get_recording_state(&d.recording),
                 Body::Browser(c) => Box::pin(d.browser.as_ref().unwrap().run(c)).await,
                 Body::Steps(plan) => return Ok(Outcome::Batch(Box::pin(plan.run(self)).await)),
-                Body::Host(call) => {
-                    let result = d.host_call(name, call, cmd.args.clone(), click).await;
+                Body::Host(call, _) => {
+                    let result = d
+                        .host_call(name, call, cmd.source.wire().clone(), click)
+                        .await;
                     if matches!(name, "get_window_state" | "get_desktop_state")
                         && result.is_error != Some(true)
                     {
                         self.snapshots.frames.remember(
                             name,
-                            &cmd.args,
+                            cmd.source.wire(),
                             result.structured_content.as_ref(),
                         );
                     }
@@ -752,11 +775,36 @@ impl<Os: Backend> Session<Os> {
         dispatch.for_target(target).scope(work).await
     }
 }
+impl<A> Source<A> {
+    fn wire(&self) -> &Value {
+        match self {
+            Self::Wire(args) => args,
+            Self::Native(_) => {
+                unreachable!("only wire commands dispatch config and host callbacks")
+            }
+        }
+    }
+}
 impl<Os: Backend> Command<Os> {
-    fn target(&self) -> crate::desktop_state::Window {
-        crate::desktop_state::Window {
-            pid: self.args["pid"].as_u64().unwrap_or_default() as u32,
-            id: self.args["window_id"].as_u64().unwrap_or_default(),
+    pub(crate) fn arguments(&self) -> Arguments<'_> {
+        match (&self.source, &self.body) {
+            (Source::Wire(args), _) => Arguments::Wire(args, self.target.delivery),
+            (Source::Native(borrow), Body::Native(action)) => borrow(action),
+            _ => unreachable!("direct requests always carry a native action"),
+        }
+    }
+    pub(crate) fn existing_profile(&self) -> bool {
+        match &self.body {
+            Body::Browser(c) => c.existing_profile(),
+            Body::Host(_, wire::HostBrowser::ExistingProfile) => true,
+            _ => false,
+        }
+    }
+    fn browser_tab(&self) -> Option<&crate::browser::TabTarget> {
+        match &self.body {
+            Body::Browser(c) => c.tab(),
+            Body::Host(_, wire::HostBrowser::Tab(tab)) => Some(tab),
+            _ => None,
         }
     }
 }
@@ -765,15 +813,33 @@ impl<Os: Backend> Command<Os> {
 pub struct ListApps;
 
 fn native<B: crate::os_backend::Desktop>(
-    op: Operation,
     action: crate::os_backend::NativeCommand<B>,
-    args: Value,
-    read_only: bool,
 ) -> Command<B> {
+    use crate::os_backend::NativeCommand as N;
+    let (op, read_only, pid, prompts_os_permission) = match &action {
+        N::Apps => (Operation::ListApps, true, None, false),
+        N::Permissions(p) => (Operation::Permissions, true, None, p.prompt),
+        N::Launch(_) => (Operation::Launch, false, None, false),
+        N::Kill(pid) => (Operation::Kill, false, Some(i64::from(*pid)), false),
+        _ => unreachable!("unsupported direct request"),
+    };
     Command {
         name: op.name().into(),
         body: Body::Native(action),
-        args,
+        cursor: crate::cursor_events::Activity::ACTION,
+        source: Source::Native(|action| match action {
+            N::Apps => Arguments::Apps,
+            N::Permissions(p) => Arguments::Permissions(*p),
+            N::Launch(l) => Arguments::Launch(l),
+            N::Kill(pid) => Arguments::Kill(*pid),
+            _ => unreachable!("unsupported direct request"),
+        }),
+        target: Target {
+            pid,
+            ..Default::default()
+        },
+        prompts_os_permission,
+        expected_ui_tree_revision: None,
         read_only,
         internal_view: false,
     }
@@ -781,12 +847,7 @@ fn native<B: crate::os_backend::Desktop>(
 impl<B: crate::os_backend::Desktop> Request<B> for ListApps {
     type Output = crate::os_backend::AppList;
     fn command(self) -> Command<B> {
-        native(
-            Operation::ListApps,
-            crate::os_backend::NativeCommand::Apps,
-            Value::Null,
-            true,
-        )
+        native(crate::os_backend::NativeCommand::Apps)
     }
     fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Apps(apps) = outcome else {
@@ -798,14 +859,7 @@ impl<B: crate::os_backend::Desktop> Request<B> for ListApps {
 impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::PermissionRequest {
     type Output = PermissionReport;
     fn command(self) -> Command<B> {
-        let facts =
-            serde_json::json!({"prompt":self.prompt,"probe_direct_capture":self.probe_capture});
-        native(
-            Operation::Permissions,
-            crate::os_backend::NativeCommand::Permissions(self),
-            facts,
-            true,
-        )
+        native(crate::os_backend::NativeCommand::Permissions(self))
     }
     fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Permissions(report) = outcome else {
@@ -817,13 +871,7 @@ impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::Permission
 impl<B: crate::os_backend::Desktop> Request<B> for crate::os_backend::Launch {
     type Output = Launched;
     fn command(self) -> Command<B> {
-        let facts = serde_json::json!({"launch_path":self.launch_path,"path":self.path,"bundle_id":self.bundle_id,"name":self.name,"aumid":self.aumid,"urls":self.urls,"additional_arguments":self.additional_arguments,"start_minimized":self.start_minimized,"creates_new_application_instance":self.creates_new_instance,"webkit_inspector_port":self.webkit_inspector_port});
-        native(
-            Operation::Launch,
-            crate::os_backend::NativeCommand::Launch(self),
-            facts,
-            false,
-        )
+        native(crate::os_backend::NativeCommand::Launch(self))
     }
     fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Launched(app) = outcome else {
@@ -836,12 +884,7 @@ pub struct KillApp(pub std::num::NonZeroU32);
 impl<B: crate::os_backend::Desktop> Request<B> for KillApp {
     type Output = Terminated;
     fn command(self) -> Command<B> {
-        native(
-            Operation::Kill,
-            crate::os_backend::NativeCommand::Kill(self.0.get()),
-            serde_json::json!({"pid":self.0}),
-            false,
-        )
+        native(crate::os_backend::NativeCommand::Kill(self.0.get()))
     }
     fn output(outcome: Outcome, _: &Session<B>) -> Result<Self::Output, Refusal> {
         let Outcome::Terminated(_, status) = outcome else {
@@ -894,12 +937,99 @@ mod tests {
     fn command(name: &str, args: Value) -> Command<Fake> {
         Command {
             name: name.into(),
-            args,
+            target: Target::from_args(&args),
+            cursor: crate::cursor_events::Activity::decode(name, &args),
+            source: Source::Wire(args),
+            prompts_os_permission: false,
+            expected_ui_tree_revision: None,
             body: Body::Native(()),
             read_only: false,
             internal_view: false,
         }
     }
+    type Native = crate::engine::observe::window::tests::Fake<'m'>;
+
+    #[tokio::test]
+    async fn direct_requests_use_their_typed_target_and_permission_fields() {
+        let session = Arc::new(Driver::new(Native::default(), Restrictions::parse(
+            "ask: [{tool: check_permissions, constraints: {probe_direct_capture: {allowed: [false]}}}]",
+        ).unwrap())).session(Default::default());
+        let kill = KillApp(std::num::NonZeroU32::new(std::process::id()).unwrap());
+        assert!(
+            matches!(session.run(kill).await, Err(Refusal::Denied(reason))
+            if reason.contains("authorization process"))
+        );
+        let permissions = crate::os_backend::PermissionRequest {
+            prompt: true,
+            probe_capture: false,
+        };
+        let cmd = Request::<Native>::command(permissions);
+        assert!(cmd.prompts_os_permission);
+        assert!(matches!(cmd.arguments(), Arguments::Permissions(p) if p == permissions));
+        let Err(Refusal::NeedsConsent(prompt)) = session.run(permissions).await else {
+            panic!("expected matching probe constraint");
+        };
+        assert_eq!(
+            prompt.resource,
+            json!({"prompt":true,"probe_direct_capture":false})
+        );
+        assert!(matches!(
+            session
+                .run(crate::os_backend::PermissionRequest {
+                    probe_capture: true,
+                    ..permissions
+                })
+                .await,
+            Err(Refusal::Denied(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn direct_launch_matches_manifest_and_grant_without_a_wire_payload() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            r#"
+version: 3
+ask: [launch_app]
+resources:
+  apps: [{bundle_id: example.editor, launch: true}]
+"#,
+        )
+        .unwrap();
+        let policy = Restrictions::from_manifest_file(file.path()).unwrap();
+        let session = Arc::new(Driver::new(Native::default(), policy)).session(Default::default());
+        let launch = |minimized| crate::os_backend::Launch {
+            bundle_id: Some("example.editor".into()),
+            launch_path: None,
+            path: None,
+            name: None,
+            aumid: None,
+            urls: vec![],
+            additional_arguments: vec![],
+            start_minimized: minimized,
+            creates_new_instance: false,
+            webkit_inspector_port: None,
+        };
+        let Err(Refusal::NeedsConsent(prompt)) = session.run(launch(false)).await else {
+            panic!("expected an editor approval");
+        };
+        session.grant(prompt.approve()).unwrap();
+        let mut identical = Request::<Native>::command(launch(false));
+        assert!(matches!(identical.arguments(), Arguments::Launch(_)));
+        session.authorize(&mut identical).await.unwrap();
+        assert!(matches!(
+            session.run(launch(true)).await,
+            Err(Refusal::NeedsConsent(_))
+        ));
+        let mut different = launch(false);
+        different.additional_arguments.push("--example".into());
+        assert!(matches!(
+            session.run(different).await,
+            Err(Refusal::Denied(_))
+        ));
+    }
+
     #[tokio::test]
     async fn approval_matches_only_the_request_and_generation() {
         let driver = Arc::new(Driver::new(

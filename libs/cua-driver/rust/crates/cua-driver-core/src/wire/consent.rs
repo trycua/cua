@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    driver::{Backend, Grant, Session},
+    driver::{Backend, Command, Grant, Session},
     restrictions::{now_unix_ms, PermissionMode},
 };
 use async_trait::async_trait;
@@ -66,16 +66,12 @@ pub trait ProtectedConsentProvider: Send + Sync + 'static {
 impl ConsentRequest {
     pub(crate) fn new<B: Backend>(
         s: &Session<B>,
-        name: &str,
-        args: &Value,
+        cmd: &Command<B>,
         process: Option<&crate::browser::ProcessFingerprint>,
     ) -> Self {
-        let resource = if is_existing_profile_prepare(name, args) {
-            json!({"pid":args["pid"],"window_id":args["window_id"]})
-        } else {
-            args.clone()
-        };
-        let operation = if is_existing_profile_prepare(name, args) {
+        let name = cmd.name.as_str();
+        let args = cmd.arguments().json();
+        let operation = if cmd.existing_profile() {
             "browser_prepare.existing_profile"
         } else {
             name
@@ -91,7 +87,7 @@ impl ConsentRequest {
             schema: "cua-driver-authorization-request-v1",
             nonce,
             generation: 1,
-            daemon_instance: s.driver.instance.clone(),
+            daemon_instance: s.driver.services.instance.clone(),
             permission_mode: s.mode,
             managed_policy_sha256: None,
             user_policy_sha256: None,
@@ -99,7 +95,11 @@ impl ConsentRequest {
             risk_class: risk_metadata_json(name)["class"].as_str().unwrap().into(),
             public_session: s.life.label.clone().unwrap_or_default(),
             transport_session: crate::session::public_session_label(&s.life.owner).into(),
-            resource,
+            resource: if cmd.existing_profile() {
+                json!({"pid":args["pid"],"window_id":args["window_id"]})
+            } else {
+                args.into_owned()
+            },
             human_summary: format!("Allow {operation} in this session?"),
             expires_unix_ms: now_unix_ms() + DEFAULT_REQUEST_TTL.as_millis(),
             request_digest,

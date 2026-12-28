@@ -18,7 +18,7 @@ pub use session::{
     BrowserEngine, BrowserRefusal, BrowserRefusalCode, ACTIVE_PORT,
 };
 pub use tools::is_valid_navigation_url;
-pub(crate) use tools::{definitions, tab_scope, BrowserCommand};
+pub(crate) use tools::{definitions, BrowserCommand, TabTarget};
 pub use view::{is_internal_view_params, view_params, MAX_VIEW_QUERY_CHARS};
 
 #[cfg(test)]

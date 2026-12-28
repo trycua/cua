@@ -1067,7 +1067,11 @@ mod tests {
         // Even a detached child explicitly opting back into background
         // delivery cannot create a new loan after its request has finished.
         dispatch
-            .for_tool("click", &serde_json::json!({"delivery_mode":"background"}))
+            .for_session_tool(
+                "click",
+                Some(crate::action_record::RequestedDelivery::Background),
+                "test",
+            )
             .run(|| {
                 assert!(
                     Worker::begin(TARGET, PRIOR, Mode::Background, |_| panic!("no loan")).is_err()
@@ -1077,18 +1081,23 @@ mod tests {
 
     #[tokio::test]
     async fn host_and_tool_mode_propagate_to_native_workers_without_leaking() {
-        let args = serde_json::json!({"delivery_mode":"foreground"});
+        let delivery = Some(crate::action_record::RequestedDelivery::Foreground);
         assert_eq!(
-            Dispatch::current().for_tool("click", &args).mode,
+            Dispatch::current()
+                .for_session_tool("click", delivery, "test")
+                .mode,
             DesktopMode::Background
         );
         DesktopMode::Foreground
             .scope(async {
-                let direct = Dispatch::current().for_tool("click", &args);
+                let direct = Dispatch::current().for_session_tool("click", delivery, "test");
                 assert_eq!(direct.mode, DesktopMode::Foreground);
                 assert!(spawn_blocking(DesktopMode::foreground).await.unwrap());
-                let isolated =
-                    direct.for_tool("click", &serde_json::json!({"delivery_mode":"background"}));
+                let isolated = direct.for_session_tool(
+                    "click",
+                    Some(crate::action_record::RequestedDelivery::Background),
+                    "test",
+                );
                 assert_eq!(isolated.mode, DesktopMode::Background);
                 isolated
                     .scope(async {
@@ -1121,7 +1130,7 @@ mod tests {
                 mode: DesktopMode::Foreground,
                 ..Default::default()
             }
-            .for_tool("click", &args)
+            .for_session_tool("click", None, key)
             .run(|| {
                 use cua_driver_contract::Platform::{Linux, Macos, Windows};
                 let visible = !overlay_suppressed(key);

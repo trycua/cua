@@ -1,12 +1,13 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createLocalAdapter } from '../src/adapters/local';
 import type { ComputerInfo, PlaygroundAdapters } from '../src/adapters/types';
 import { ChatProvider } from '../src/context/ChatProvider';
 import { PlaygroundProvider } from '../src/context/PlaygroundProvider';
-import { useAgentRequest } from '../src/hooks/useAgentRequest';
+import { DEFAULT_MAX_AGENT_STEPS, useAgentRequest } from '../src/hooks/useAgentRequest';
 import { useChat, useChatDispatch, usePlayground } from '../src/hooks/usePlayground';
-import type { AgentMessage, Chat, Computer } from '../src/types';
+import type { AgentMessage, Chat, Computer, Model } from '../src/types';
 
 const computer = (id: string, agentUrl = `https://${id}.example.com`): ComputerInfo => ({
   id,
@@ -60,30 +61,41 @@ function ActiveChat() {
 }
 
 const fetchMock = vi.fn<typeof fetch>();
-const getConfig = vi.fn(async (c: ComputerInfo) => ({
+const getConfig = vi.fn(async (c: ComputerInfo, _model: Model) => ({
   apiKey: `key-for-${c.id}`,
   env: { ANTHROPIC_API_KEY: `provider-key-for-${c.id}` },
 }));
+const saveMessages = vi.fn(async (_chatId: string, _messages: AgentMessage[]) => {});
 let root: Root;
 
 async function mount(
   computers: ComputerInfo[],
-  { activate = true, chats }: { activate?: boolean; chats?: Chat[] } = {}
+  {
+    activate = true,
+    chats,
+    maxAgentSteps,
+    inference = { getConfig, getAvailableModels: async () => [] },
+  }: {
+    activate?: boolean;
+    chats?: Chat[];
+    maxAgentSteps?: number;
+    inference?: PlaygroundAdapters['inference'];
+  } = {}
 ) {
   const initialChats = chats ?? [chat('A', 'one'), chat('B', 'two')];
   const adapters = {
     persistence: {
       loadChats: async () => initialChats,
       saveChat: async (c: Chat) => c,
-      saveMessages: async () => {},
+      saveMessages,
     },
-    computer: { listComputers: async () => computers },
-    inference: { getConfig, getAvailableModels: async () => [] },
+    computer: { listComputers: async () => [...computers] },
+    inference,
   } as unknown as PlaygroundAdapters;
   root = createRoot(document.createElement('div'));
   await act(async () =>
     root.render(
-      <PlaygroundProvider adapters={adapters}>
+      <PlaygroundProvider adapters={adapters} maxAgentSteps={maxAgentSteps}>
         <ActiveChat />
       </PlaygroundProvider>
     )
@@ -118,6 +130,7 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   fetchMock.mockReset();
   getConfig.mockClear();
+  saveMessages.mockReset().mockResolvedValue(undefined);
 });
 
 afterEach(async () => {
@@ -234,7 +247,93 @@ describe('destination and credentials', () => {
 
     await send('go');
     expect(fetchMock).not.toHaveBeenCalled();
-    expect(probe.chat.chatError?.message).toMatch(/no agent endpoint/);
+    expect(probe.chat.chatError?.message).toMatch(/has been removed/);
+  });
+
+  it('sends only the key for the selected model', async () => {
+    const { inference } = createLocalAdapter({
+      providerApiKeys: { anthropic: 'anthropic-key', openai: 'openai-key' },
+    });
+    const gptChat: Chat = { ...chat('A', 'one'), model: { id: 'gpt-4o', name: 'GPT-4o' } };
+    await mount([computer('one')], { chats: [gptChat], inference });
+    fetchMock.mockResolvedValueOnce(ok(reply('done')));
+    await send('go');
+    expect(sent()[0].env).toEqual({
+      OPENAI_API_KEY: 'openai-key',
+      CUA_BASE_URL: 'https://one.example.com',
+    });
+    expect(JSON.stringify(fetchMock.mock.calls)).not.toContain('anthropic-key');
+  });
+
+  it('sends nothing to a removed sandbox, whatever URL the chat saved', async () => {
+    await mount([computer('two')]);
+    await send('go');
+    expect(getConfig).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(probe.chat.chatError?.message).toMatch(/sandbox "one" has been removed/);
+    expect(probe.playground.state.generatingChatIds.size).toBe(0);
+  });
+
+  it('stops sending when the sandbox is removed during a run', async () => {
+    const computers = [computer('one')];
+    await mount(computers);
+    // Removed behind the playground's back, for example in another tab
+    fetchMock.mockImplementation(async () => {
+      computers.length = 0;
+      return ok(step);
+    });
+    await send('go');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(getConfig).toHaveBeenCalledTimes(1);
+    expect(probe.chat.chatError?.message).toMatch(/has been removed/);
+  });
+});
+
+describe('step limit', () => {
+  it('stops at the configured limit and lets the user continue', async () => {
+    await mount([computer('one')], { maxAgentSteps: 3 });
+    fetchMock.mockImplementation(async () => ok(step));
+    await send('go');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(probe.chat.chatError?.message).toMatch(/limit of 3 steps/);
+    expect(probe.chat.messages).toHaveLength(4);
+    expect(probe.playground.state.generatingChatIds.size).toBe(0);
+
+    await act(async () => probe.agent.handleRetry());
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+  });
+
+  it('does not report the limit when the last allowed step finishes the task', async () => {
+    await mount([computer('one')], { maxAgentSteps: 2 });
+    fetchMock.mockResolvedValueOnce(ok(step)).mockResolvedValueOnce(ok(reply('done')));
+    await send('go');
+    expect(probe.chat.chatError).toBeNull();
+  });
+
+  it.each([undefined, 0, -1, Number.NaN, Number.POSITIVE_INFINITY])(
+    'uses the default limit for %s',
+    async (maxAgentSteps) => {
+      await mount([computer('one')], { maxAgentSteps });
+      // Replies without any output must count too
+      fetchMock.mockImplementation(async () => ok());
+      await send('go');
+      expect(fetchMock).toHaveBeenCalledTimes(DEFAULT_MAX_AGENT_STEPS);
+    }
+  );
+});
+
+describe('saving', () => {
+  it('reports a failed save and clears it after the next successful one', async () => {
+    await mount([computer('one')]);
+    saveMessages.mockRejectedValue(new Error('Browser storage is full.'));
+    fetchMock.mockImplementation(async () => ok(reply('done')));
+    await send('go');
+    expect(probe.playground.state.persistenceError).toBe('Browser storage is full.');
+    expect(probe.chat.messages).toHaveLength(2);
+
+    saveMessages.mockResolvedValue(undefined);
+    await send('again');
+    expect(probe.playground.state.persistenceError).toBeNull();
   });
 });
 

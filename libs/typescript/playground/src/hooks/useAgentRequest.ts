@@ -6,13 +6,14 @@ import { usePlayground, useChat, useChatDispatch } from './usePlayground';
 import { classifyTrajectoryError, usePlaygroundTelemetry } from '../telemetry';
 import type { ComputerInfo } from '../adapters/types';
 import type { AgentMessage, ChatAction, Computer, Model, UserMessage } from '../types';
-import { getComputerId, isVM, isCustomComputer } from '../types';
+import { getComputerId, getComputerName, isVM } from '../types';
 import {
   AgentRequestRejectedError,
   createAgentResponse,
   type AgentResponse,
 } from '../utils/agentClient';
 import { requireSecureAgentUrl } from '../utils/endpointUrl';
+import { getErrorMessage } from '../utils/errors';
 
 type Messages = (UserMessage | AgentMessage)[];
 
@@ -24,7 +25,9 @@ interface AgentRun {
   id: number;
   chatId: string;
   model: Model;
-  computer: ComputerInfo;
+  /** Looked up in the current computer list before every step. */
+  computer: Computer;
+  maxSteps: number;
   abortController: AbortController;
   startTime: number;
   iterationCount: number;
@@ -49,26 +52,31 @@ function matchesComputerId(info: ComputerInfo, id: string): boolean {
 }
 
 /**
- * The record a chat's requests use for both their destination and their credentials.
+ * The listed record a chat's requests use for both their destination and their credentials, or
+ * undefined if the computer is no longer listed.
  * Matches via getComputerId (vmId for cloud VMs, matching useSelectedComputer) first, falling back
  * to computer.id for non-custom records keyed by database id.
- * There is no port-guessing fallback: sandboxes no longer run an in-guest agent server.
+ * The URL saved in the chat is never used: the user may have removed that computer since.
  * TODO(cua-sdk): drive the sandbox through @trycua/cua.
  */
-function resolveChatComputer(computer: Computer, computers: ComputerInfo[]): ComputerInfo {
+function findChatComputer(computer: Computer, computers: ComputerInfo[]): ComputerInfo | undefined {
   const computerId = getComputerId(computer);
   return (
     (computerId ? computers.find((c) => matchesComputerId(c, computerId)) : undefined) ??
     (computerId !== computer.id && computer.id
       ? computers.find((c) => !c.isCustom && c.id === computer.id)
-      : undefined) ?? {
-      id: computerId || computer.id,
-      name: computer.name,
-      vncUrl: isVM(computer) ? (computer.vncUrl ?? '') : '',
-      agentUrl: isCustomComputer(computer) ? computer.url : '',
-      status: 'running',
-    }
+      : undefined)
   );
+}
+
+/** Most agent steps one message or retry may run, unless `maxAgentSteps` says otherwise. */
+export const DEFAULT_MAX_AGENT_STEPS = 100;
+
+// Anything but a positive integer (0, NaN, Infinity) would switch the limit off or block every run
+function resolveMaxSteps(maxSteps: number | undefined): number {
+  return maxSteps !== undefined && Number.isSafeInteger(maxSteps) && maxSteps > 0
+    ? maxSteps
+    : DEFAULT_MAX_AGENT_STEPS;
 }
 
 /**
@@ -78,7 +86,7 @@ function resolveChatComputer(computer: Computer, computers: ComputerInfo[]): Com
  * @returns Object with sendMessage, stopResponse, and retry handlers
  */
 export function useAgentRequest() {
-  const { adapters, state, dispatch: playgroundDispatch } = usePlayground();
+  const { adapters, state, dispatch: playgroundDispatch, maxAgentSteps } = usePlayground();
   const chatState = useChat();
   const chatDispatch = useChatDispatch();
   const {
@@ -133,16 +141,29 @@ export function useAgentRequest() {
     [dispatchToChat, playgroundDispatch]
   );
 
+  // Report whether the latest save worked, so the user knows when a chat would not survive a reload
+  const reportSave = useCallback(
+    (error?: unknown) => {
+      playgroundDispatch({
+        type: 'SET_PERSISTENCE_ERROR',
+        payload: error === undefined ? null : getErrorMessage(error),
+      });
+    },
+    [playgroundDispatch]
+  );
+
   // Persist messages via adapter
   const persistMessages = useCallback(
     async (chatId: string, messages: Messages) => {
       try {
         await adapters.persistence.saveMessages(chatId, messages as AgentMessage[]);
+        reportSave();
       } catch (error) {
         console.error('Failed to persist messages:', error);
+        reportSave(error);
       }
     },
-    [adapters.persistence]
+    [adapters.persistence, reportSave]
   );
 
   // Persist title via adapter
@@ -152,12 +173,14 @@ export function useAgentRequest() {
         const chat = state.chats.find((c) => c.id === chatId);
         if (chat) {
           await adapters.persistence.saveChat({ ...chat, name: title });
+          reportSave();
         }
       } catch (error) {
         console.error('Failed to persist title:', error);
+        reportSave(error);
       }
     },
-    [adapters.persistence, state.chats]
+    [adapters.persistence, state.chats, reportSave]
   );
 
   const showError = useCallback(
@@ -182,9 +205,18 @@ export function useAgentRequest() {
   // Send one agent step and return its reply
   const sendStep = useCallback(
     async (run: AgentRun, messages: Messages): Promise<AgentResponse> => {
-      const { chatId, model, computer } = run;
+      const { chatId, model } = run;
       const { signal } = run.abortController;
 
+      // Ask the adapter each time: the computer may have been removed since the chat was saved, in
+      // another tab, or while this run was going.
+      const computer = findChatComputer(run.computer, await adapters.computer.listComputers());
+      signal.throwIfAborted();
+      if (!computer) {
+        throw new Error(
+          `The sandbox "${getComputerName(run.computer)}" has been removed, so the request was not sent. Select another sandbox to continue.`
+        );
+      }
       if (!computer.agentUrl) {
         throw new Error(
           'This computer has no agent endpoint. Configure an agent URL (a server exposing POST /responses).'
@@ -192,7 +224,7 @@ export function useAgentRequest() {
       }
       const agentUrl = requireSecureAgentUrl(computer.agentUrl);
 
-      const inferenceConfig = await adapters.inference.getConfig(computer);
+      const inferenceConfig = await adapters.inference.getConfig(computer, model);
       signal.throwIfAborted();
 
       // The inference API URL goes in env, not as the agent server URL
@@ -265,10 +297,10 @@ export function useAgentRequest() {
         throw error;
       }
     },
-    [adapters.inference, dispatchToChat]
+    [adapters.computer, adapters.inference, dispatchToChat]
   );
 
-  // Run the agent loop until the agent replies with a message, fails, or is stopped
+  // Run the agent loop until the agent replies with a message, fails, is stopped, or runs out of steps
   const runAgent = useCallback(
     async (run: AgentRun, initialMessages: Messages) => {
       const { chatId, model } = run;
@@ -310,6 +342,18 @@ export function useAgentRequest() {
             endRun(run);
             return;
           }
+
+          if (run.iterationCount >= run.maxSteps) {
+            trackTrajectoryFailed({ model, errorType: 'step_limit' });
+            endRun(run);
+            if (!runsRef.current.has(chatId) && latestRunIdRef.current.get(chatId) === run.id) {
+              showError(
+                chatId,
+                `Stopped at the limit of ${run.maxSteps} steps before the agent finished. Try again to let it continue.`
+              );
+            }
+            return;
+          }
         }
       } catch (error) {
         endRun(run);
@@ -326,7 +370,7 @@ export function useAgentRequest() {
 
         console.error('Agent request error:', error);
         const timedOut = run.stopReason === 'timeout';
-        let message = error instanceof Error ? error.message : 'Unknown error';
+        let message = getErrorMessage(error);
         if (timedOut) {
           message = 'Request timed out.';
         }
@@ -374,7 +418,8 @@ export function useAgentRequest() {
       id: ++nextRunIdRef.current,
       chatId,
       model,
-      computer: resolveChatComputer(computer, state.computers),
+      computer,
+      maxSteps: resolveMaxSteps(maxAgentSteps),
       abortController: new AbortController(),
       startTime: Date.now(),
       iterationCount: 0,
@@ -386,7 +431,7 @@ export function useAgentRequest() {
     setGlobalGenerating(chatId, true);
     dispatchToChat(chatId, { type: 'SET_WAITING', payload: true });
     return run;
-  }, [state.computers, dispatchToChat, setGlobalGenerating, showError]);
+  }, [maxAgentSteps, dispatchToChat, setGlobalGenerating, showError]);
 
   const handleSendMessage = useCallback(async () => {
     const { currentInput, computer, messages, id: chatId } = chatStateRef.current;

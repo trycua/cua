@@ -9,6 +9,7 @@ import {
   type ChatAction,
 } from './PlaygroundContext';
 import { usePlayground } from '../hooks/usePlayground';
+import { getErrorMessage } from '../utils/errors';
 import { processMessagesForRendering } from '../utils/messageProcessing';
 import type { Chat } from '../types';
 
@@ -122,11 +123,13 @@ export function ChatProvider({ chat, children, isGenerating = false }: ChatProvi
     async (chatToSave: Chat) => {
       try {
         await adapters.persistence.saveChat(chatToSave);
+        playgroundDispatch({ type: 'SET_PERSISTENCE_ERROR', payload: null });
       } catch (error) {
         console.error('Failed to persist chat metadata:', error);
+        playgroundDispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
       }
     },
-    [adapters.persistence]
+    [adapters.persistence, playgroundDispatch]
   );
 
   // Reset state when chat changes (different chat selected)

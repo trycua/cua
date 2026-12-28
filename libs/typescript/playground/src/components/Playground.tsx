@@ -8,12 +8,14 @@ import { usePlayground, useIsChatGenerating, useFindDefaultModel } from '../hook
 import { ChatPanel } from './composed/ChatPanel';
 import { ChatList } from './composed/ChatList';
 import { ComputerList } from './composed/ComputerList';
+import { PersistenceErrorNotice } from './composed/PersistenceErrorNotice';
 import { EmptyStateWithInput } from './composed/EmptyState';
 import { VNCViewer } from './primitives/VNCViewer';
 import { AddSandboxModal } from './modals/AddSandboxModal';
 import type { PlaygroundAdapters } from '../adapters/types';
 import type { Chat } from '../types';
 import { cn } from '../utils/cn';
+import { getErrorMessage } from '../utils/errors';
 
 // =============================================================================
 // Props
@@ -30,6 +32,8 @@ interface PlaygroundProps {
   footer?: ReactNode;
   /** Optional initial chats (for SSR or pre-loading) */
   initialChats?: Chat[];
+  /** Most agent steps one message or retry may run (a positive integer, default 100) */
+  maxAgentSteps?: number;
   /** Whether to show the VNC viewer panel */
   showVNCViewer?: boolean;
   /** Whether to show the computer list in the sidebar */
@@ -59,7 +63,7 @@ function PlaygroundContentInternal({
   className,
   logo,
   welcomeMessage,
-}: Omit<PlaygroundProps, 'adapters' | 'initialChats'>) {
+}: Omit<PlaygroundProps, 'adapters' | 'initialChats' | 'maxAgentSteps'>) {
   const { state, dispatch, adapters } = usePlayground();
   const [showCustomComputerModal, setShowCustomComputerModal] = useState(false);
   const defaultModel = useFindDefaultModel();
@@ -134,6 +138,7 @@ function PlaygroundContentInternal({
       // Note: This is handled by the ChatPanel/ChatProvider
     } catch (error) {
       console.error('Failed to create chat:', error);
+      dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
     }
   };
 
@@ -154,6 +159,7 @@ function PlaygroundContentInternal({
       dispatch({ type: 'SET_ACTIVE_CHAT_ID', payload: savedChat.id });
     } catch (error) {
       console.error('Failed to create chat:', error);
+      dispatch({ type: 'SET_PERSISTENCE_ERROR', payload: getErrorMessage(error) });
     }
   };
 
@@ -201,6 +207,7 @@ function PlaygroundContentInternal({
       {/* Main content */}
       <main className="flex flex-1 flex-col">
         {header}
+        <PersistenceErrorNotice />
 
         <div className="flex flex-1 overflow-hidden">
           {/* Chat panel */}
@@ -271,9 +278,13 @@ function PlaygroundContentInternal({
  * }
  * ```
  */
-export function Playground({ adapters, initialChats, ...props }: PlaygroundProps) {
+export function Playground({ adapters, initialChats, maxAgentSteps, ...props }: PlaygroundProps) {
   return (
-    <PlaygroundProvider adapters={adapters} initialChats={initialChats}>
+    <PlaygroundProvider
+      adapters={adapters}
+      initialChats={initialChats}
+      maxAgentSteps={maxAgentSteps}
+    >
       <PlaygroundContentInternal {...props} />
     </PlaygroundProvider>
   );

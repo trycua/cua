@@ -45,11 +45,15 @@
 //! with the user's other WSL distributions), memory and processors set by cua
 //! rather than `.wslconfig`, and gVisor isolation as on the Mac.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use serde::Deserialize;
 
+#[cfg(feature = "lume")]
+use super::setup::Next;
+use super::setup::{Record, State};
 use super::wsl;
 use crate::error::{Result, VmmError};
 use crate::host;
@@ -75,7 +79,10 @@ pub const GUEST_USER: &str = "cua";
 /// the images and Spaces use).
 pub const DISK_GIB: u64 = 60;
 
-/// Bumped when a setup change needs the VM made again.
+/// Bumped when a setup change must reach machines that are there. Their disk
+/// stays: they get the machine settings and the cloud-init seed again
+/// ([`set_up`]), so whatever a new version adds to the guest goes in
+/// [`guest_user_data`].
 pub const SETUP_VERSION: u32 = 1;
 
 /// Which engine the Windows runtime uses.
@@ -140,29 +147,52 @@ pub fn dir() -> PathBuf {
 }
 
 /// The VM's disk.
-pub fn disk_path() -> PathBuf {
-    dir().join("disk.vhdx")
+fn disk_in(dir: &Path) -> PathBuf {
+    dir.join("disk.vhdx")
+}
+
+/// The raw disk the VM's is converted from.
+#[cfg(feature = "lume")]
+fn fixed_in(dir: &Path) -> PathBuf {
+    dir.join("disk-fixed.vhd")
 }
 
 /// The cloud-init seed the VM boots with.
-pub fn seed_path() -> PathBuf {
-    dir().join("seed.iso")
+fn seed_in(dir: &Path) -> PathBuf {
+    dir.join("seed.iso")
 }
 
 /// The private key cua logs into the VM with (this user's: no one else can read it).
 pub fn key_path() -> PathBuf {
-    dir().join("ssh").join("id_ed25519")
+    key_in(&dir())
 }
 
-fn marker() -> PathBuf {
-    dir().join("provisioned")
+fn key_in(dir: &Path) -> PathBuf {
+    dir.join("ssh").join("id_ed25519")
+}
+
+fn record_in(dir: &Path) -> Record {
+    Record::new(dir, &vm_name(), disk_in(dir), SETUP_VERSION)
+}
+
+/// How far this home's setup got.
+pub fn state() -> State {
+    record_in(&dir()).state()
 }
 
 /// Whether this home's VM is on a switch of its own (written by setup).
 pub fn own_network() -> bool {
-    std::fs::read_to_string(dir().join("network"))
-        .map(|s| s.trim() == "own")
-        .unwrap_or(false)
+    network_in(&dir()).unwrap_or(false)
+}
+
+/// What setup wrote about the VM's switch; `None` when it did not.
+fn network_in(dir: &Path) -> Option<bool> {
+    let word = std::fs::read_to_string(dir.join("network")).ok()?;
+    match word.trim() {
+        "own" => Some(true),
+        "default" => Some(false),
+        _ => None,
+    }
 }
 
 /// The VM's network configuration when it has addresses of its own: a static
@@ -204,24 +234,18 @@ pub fn dns_servers(host: &[String]) -> Vec<String> {
 }
 
 /// The host's IPv4 name servers (what Windows uses now).
-async fn host_dns() -> Vec<String> {
-    let out = ps(
-        "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | \
+#[cfg(feature = "lume")]
+async fn host_dns(shell: &dyn PowerShell) -> Vec<String> {
+    let out = shell
+        .run(
+            "Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | \
          ForEach-Object { $_.ServerAddresses } | Where-Object { $_ } | Select-Object -Unique | \
          ForEach-Object { $_ }",
-        60,
-    )
-    .await
-    .unwrap_or_default();
+            60,
+        )
+        .await
+        .unwrap_or_default();
     out.lines().map(|l| l.trim().to_string()).collect()
-}
-
-/// Whether setup finished for this home (the VM may be off).
-pub fn provisioned() -> bool {
-    std::fs::read_to_string(marker())
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .is_some_and(|v| v == SETUP_VERSION)
 }
 
 // ---------------------------------------------------------------------------
@@ -286,11 +310,7 @@ pub fn vhd_fixed_footer(size: u64, id: [u8; 16], timestamp: u32) -> [u8; 512] {
 /// Unpacks the gzipped raw disk at `gz` into `out` with its VHD footer; `done`
 /// hears the compressed bytes read so far. Returns the virtual size.
 #[cfg(feature = "lume")]
-pub fn gz_to_fixed_vhd(
-    gz: &std::path::Path,
-    out: &std::path::Path,
-    done: &dyn Fn(u64),
-) -> Result<u64> {
+pub fn gz_to_fixed_vhd(gz: &Path, out: &Path, done: &dyn Fn(u64)) -> Result<u64> {
     use std::io::{BufReader, BufWriter, Read, Write};
     struct Counting<'a, R> {
         inner: R,
@@ -332,7 +352,7 @@ pub fn gz_to_fixed_vhd(
 
 /// 16 stable bytes for a disk's unique id.
 #[cfg(feature = "lume")]
-fn disk_id(gz: &std::path::Path, size: u64) -> [u8; 16] {
+fn disk_id(gz: &Path, size: u64) -> [u8; 16] {
     use sha2::{Digest, Sha256};
     let d = Sha256::digest(format!("{}:{size}:{}", gz.display(), wsl::tag()).as_bytes());
     let mut id = [0u8; 16];
@@ -422,7 +442,7 @@ pub fn guest_user_data(public_key: &str, dns: &[String]) -> String {
 
 /// The arguments of the `ssh` that runs `remote` in the VM at `ip` with `key`.
 /// The link is a private NAT on this PC; the host key is not pinned.
-pub fn ssh_args(ip: &str, key: &std::path::Path, remote: &str) -> Vec<String> {
+pub fn ssh_args(ip: &str, key: &Path, remote: &str) -> Vec<String> {
     let mut v: Vec<String> = [
         "-i",
         &key.display().to_string(),
@@ -455,7 +475,7 @@ pub const DIAL_COMMAND: &str = "docker system dial-stdio";
 
 /// The arguments of the `ssh` that carries one TCP connection to `127.0.0.1:port`
 /// in the VM (`-W`: its stdin and stdout are the connection).
-pub fn ssh_forward_args(ip: &str, key: &std::path::Path, port: u16) -> Vec<String> {
+pub fn ssh_forward_args(ip: &str, key: &Path, port: u16) -> Vec<String> {
     let mut v = ssh_args(ip, key, "");
     // ssh_args ends with the destination and the (empty) command: replace both.
     v.truncate(v.len() - 2);
@@ -596,6 +616,23 @@ pub async fn probe() -> Probe {
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Runs PowerShell scripts (a fake in tests).
+#[async_trait]
+pub trait PowerShell: Send + Sync {
+    /// [`ps`].
+    async fn run(&self, script: &str, secs: u64) -> Result<String>;
+}
+
+/// The real Windows PowerShell.
+pub struct WindowsPowerShell;
+
+#[async_trait]
+impl PowerShell for WindowsPowerShell {
+    async fn run(&self, script: &str, secs: u64) -> Result<String> {
+        ps(script, secs).await
+    }
+}
+
 /// Runs `script` in Windows PowerShell and returns what it printed. A script
 /// that throws (or exits non-zero) is an error carrying its message.
 pub async fn ps(script: &str, secs: u64) -> Result<String> {
@@ -653,48 +690,112 @@ fn vm_size() -> (u64, u32) {
 
 /// The PowerShell that makes the VM from the fixed VHD at `fixed`: converts it
 /// to the dynamic VHDX, makes a generation 2 machine on the Default Switch
-/// with the seed in its DVD drive. An earlier setup's VM of this name goes first.
-pub fn create_script(fixed: &std::path::Path, memory: u64, cpus: u32, own: bool) -> String {
-    let name = q(&vm_name());
-    let (switch, network) = if own {
-        (
-            OWN_SWITCH,
-            format!(
-                "if (-not (Get-VMSwitch -Name {sw} -ErrorAction SilentlyContinue)) {{ New-VMSwitch -SwitchName {sw} -SwitchType Internal | Out-Null }}\n\
-                 $nic = 'vEthernet ({raw})'\n\
-                 if (-not (Get-NetIPAddress -InterfaceAlias $nic -IPAddress {gw} -ErrorAction SilentlyContinue)) {{ New-NetIPAddress -InterfaceAlias $nic -IPAddress {gw} -PrefixLength 24 | Out-Null }}\n\
-                 if (-not (Get-NetNat -Name {sw} -ErrorAction SilentlyContinue)) {{ New-NetNat -Name {sw} -InternalIPInterfaceAddressPrefix {prefix} | Out-Null }}\n",
-                sw = q(OWN_SWITCH),
-                raw = OWN_SWITCH,
-                gw = OWN_GATEWAY,
-                prefix = OWN_PREFIX
-            ),
-        )
-    } else {
-        (SWITCH, String::new())
-    };
+/// with the seed in its DVD drive. It throws when there is a VM of this name or
+/// a disk already: those may have Spaces on them.
+pub fn create_script(dir: &Path, fixed: &Path, memory: u64, cpus: u32, own: bool) -> String {
     format!(
         "$name = {name}\n\
+         if ({find}) {{ throw \"the virtual machine $name is there already and is kept\" }}\n\
+         if (Test-Path -LiteralPath {vhdx}) {{ throw 'the disk is there already and is kept' }}\n\
          {network}\
-         $v = Get-VM -Name $name -ErrorAction SilentlyContinue\n\
-         if ($v) {{ Stop-VM -Name $name -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM -Name $name -Force }}\n\
-         Remove-Item -LiteralPath {vhdx} -Force -ErrorAction SilentlyContinue\n\
          Convert-VHD -Path {fixed} -DestinationPath {vhdx} -VHDType Dynamic\n\
          Resize-VHD -Path {vhdx} -SizeBytes {disk}GB\n\
          New-VM -Name $name -Generation 2 -MemoryStartupBytes {memory} -VHDPath {vhdx} -SwitchName {switch} | Out-Null\n\
-         Set-VM -Name $name -ProcessorCount {cpus} -CheckpointType Disabled -StaticMemory\n\
+         {settings}",
+        name = q(&vm_name()),
+        find = FIND_VM,
+        network = network_script(own),
+        vhdx = q(&disk_in(dir).display().to_string()),
+        fixed = q(&fixed.display().to_string()),
+        disk = DISK_GIB,
+        switch = q(switch(own)),
+        settings = settings_script(dir, memory, cpus),
+    )
+}
+
+/// The VM `$name`, or nothing. Unlike `Get-VM -Name`, whose "not found" cannot
+/// be told from other errors, it throws when Hyper-V does not answer.
+const FIND_VM: &str = "Get-VM | Where-Object { $_.Name -eq $name }";
+
+/// The PowerShell that gives the VM that is there, turned off, this version's
+/// settings and seed. Its disk is not named.
+#[cfg(feature = "lume")]
+fn upgrade_script(dir: &Path, memory: u64, cpus: u32, own: bool) -> String {
+    format!(
+        "$name = {name}\n\
+         {network}\
+         Connect-VMNetworkAdapter -VMName $name -SwitchName {switch}\n\
+         {settings}",
+        name = q(&vm_name()),
+        network = network_script(own),
+        switch = q(switch(own)),
+        settings = settings_script(dir, memory, cpus),
+    )
+}
+
+/// The PowerShell that shuts the VM down (through its integration services;
+/// turned off when it does not answer them), so its settings can change.
+#[cfg(feature = "lume")]
+fn shut_down_script() -> String {
+    format!(
+        "$name = {name}\n\
+         $v = {FIND_VM}\n\
+         if ($v.State -eq 'Saved') {{ Start-VM -Name $name }}\n\
+         if ($v.State -eq 'Paused') {{ Resume-VM -Name $name }}\n\
+         if ($v.State -ne 'Off') {{\n\
+           try {{ Stop-VM -Name $name -Force }} catch {{ Stop-VM -Name $name -TurnOff -Force }}\n\
+         }}\n",
+        name = q(&vm_name()),
+    )
+}
+
+/// The PowerShell that deletes the VM (Hyper-V leaves its disk file).
+fn delete_script() -> String {
+    format!(
+        "$name = {name}\n\
+         $v = {FIND_VM}\n\
+         if ($v) {{\n\
+           if ($v.State -ne 'Off') {{ Stop-VM -Name $name -TurnOff -Force }}\n\
+           Remove-VM -Name $name -Force\n\
+         }}\n",
+        name = q(&vm_name()),
+    )
+}
+
+fn switch(own: bool) -> &'static str {
+    if own { OWN_SWITCH } else { SWITCH }
+}
+
+/// Everything about the VM besides its disk and switch. Safe to run again.
+fn settings_script(dir: &Path, memory: u64, cpus: u32) -> String {
+    format!(
+        "Set-VM -Name $name -ProcessorCount {cpus} -CheckpointType Disabled -StaticMemory -MemoryStartupBytes {memory}\n\
          Set-VMFirmware -VMName $name -EnableSecureBoot On -SecureBootTemplate MicrosoftUEFICertificateAuthority\n\
          Set-VMNetworkAdapter -VMName $name -StaticMacAddress {mac}\n\
-         Add-VMDvdDrive -VMName $name -Path {seed}\n\
+         if (Get-VMDvdDrive -VMName $name) {{ Set-VMDvdDrive -VMName $name -Path {seed} }} else {{ Add-VMDvdDrive -VMName $name -Path {seed} }}\n\
          $dvd = Get-VMDvdDrive -VMName $name\n\
          $disk = Get-VMHardDiskDrive -VMName $name\n\
          Set-VMFirmware -VMName $name -BootOrder $disk, $dvd\n",
-        vhdx = q(&disk_path().display().to_string()),
-        fixed = q(&fixed.display().to_string()),
-        disk = DISK_GIB,
-        switch = q(switch),
         mac = q(&mac()),
-        seed = q(&seed_path().display().to_string()),
+        seed = q(&seed_in(dir).display().to_string()),
+    )
+}
+
+/// Makes the VM's own switch, address and NAT where they are missing; nothing
+/// on the Default Switch.
+fn network_script(own: bool) -> String {
+    if !own {
+        return String::new();
+    }
+    format!(
+        "if (-not (Get-VMSwitch -Name {sw} -ErrorAction SilentlyContinue)) {{ New-VMSwitch -SwitchName {sw} -SwitchType Internal | Out-Null }}\n\
+         $nic = 'vEthernet ({raw})'\n\
+         if (-not (Get-NetIPAddress -InterfaceAlias $nic -IPAddress {gw} -ErrorAction SilentlyContinue)) {{ New-NetIPAddress -InterfaceAlias $nic -IPAddress {gw} -PrefixLength 24 | Out-Null }}\n\
+         if (-not (Get-NetNat -Name {sw} -ErrorAction SilentlyContinue)) {{ New-NetNat -Name {sw} -InternalIPInterfaceAddressPrefix {prefix} | Out-Null }}\n",
+        sw = q(OWN_SWITCH),
+        raw = OWN_SWITCH,
+        gw = OWN_GATEWAY,
+        prefix = OWN_PREFIX
     )
 }
 
@@ -764,26 +865,108 @@ async fn ssh_run(ip: &str, remote: &str, secs: u64) -> Result<String> {
     }
 }
 
-/// The VM's state (`Off`, `Running`, ...); `None` when it does not exist.
+/// The VM's state (`Off`, `Running`, ...); `None` when Hyper-V says it does not
+/// exist.
 pub async fn vm_state() -> Result<Option<String>> {
-    let s = ps(
-        &format!(
-            "$v = Get-VM -Name {} -ErrorAction SilentlyContinue; if ($v) {{ $v.State.ToString() }}",
-            q(&vm_name())
-        ),
-        60,
-    )
-    .await?;
+    vm_state_in(&WindowsPowerShell).await
+}
+
+async fn vm_state_in(shell: &dyn PowerShell) -> Result<Option<String>> {
+    let s = shell
+        .run(
+            &format!(
+                "$name = {}\n$v = {FIND_VM}\nif ($v) {{ $v.State.ToString() }}",
+                q(&vm_name())
+            ),
+            60,
+        )
+        .await?;
     Ok((!s.is_empty()).then_some(s))
 }
 
-/// Makes this home's VM: the disk (the Mac's, downloaded once), the key, the
-/// seed, then the machine. `step` reports what it is doing.
+/// Brings this home's VM in `dir` to [`SETUP_VERSION`]: nothing when it is, the
+/// machine settings and the seed again when it is older or its marker is missing
+/// (its disk stays), a new VM from the raw disk `fixed` gets when there is none.
+///
+/// An upgrade is only done when the guest applied the seed at its next boot:
+/// `Some` is the seed's id, for [`start_engine`] to wait for.
 #[cfg(feature = "lume")]
-pub async fn provision(step: &(dyn Fn(&str, f64) + Send + Sync)) -> Result<()> {
-    std::fs::create_dir_all(dir())?;
+pub async fn set_up<F, Fut>(
+    shell: &dyn PowerShell,
+    dir: &Path,
+    fixed: F,
+    step: &(dyn Fn(&str, f64) + Send + Sync),
+) -> Result<Option<String>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<PathBuf>>,
+{
+    let record = record_in(dir);
+    let there = vm_state_in(shell).await.map_err(|e| {
+        VmmError::other(format!(
+            "the built-in Linux runtime cannot be set up: Hyper-V did not list its virtual \
+             machines: {e}"
+        ))
+    })?;
+    match record.next(there.is_some()) {
+        Next::Start => return Ok(None),
+        Next::Upgrade => {
+            step("upgrading the virtual machine", 0.7);
+            return upgrade(shell, dir).await.map(Some).map_err(|e| {
+                VmmError::other(format!(
+                    "upgrading the Hyper-V virtual machine: {e} (its disk and the Spaces on it \
+                     are kept)"
+                ))
+            });
+        }
+        Next::Orphaned => return Err(orphaned(&record)),
+        Next::Discard => discard_unfinished(shell, dir).await?,
+        Next::Create => {}
+    }
+    provision(shell, dir, &fixed().await?, step).await?;
+    tracing::info!("built-in Linux runtime (Hyper-V) is set up");
+    Ok(None)
+}
+
+#[cfg(feature = "lume")]
+fn orphaned(record: &Record) -> VmmError {
+    record.orphaned(&format!(
+        "Make a generation 2 virtual machine named {} from it in Hyper-V Manager to use it again",
+        vm_name()
+    ))
+}
+
+#[cfg(feature = "lume")]
+async fn upgrade(shell: &dyn PowerShell, dir: &Path) -> Result<String> {
+    wsl::stop_serving();
+    stop_forwarder();
+    // Stop-VM waits up to five minutes for the guest.
+    shell.run(&shut_down_script(), 600).await?;
+    let (id, own) = write_seed(shell, dir).await?;
+    let (memory, cpus) = vm_size();
+    shell
+        .run(&upgrade_script(dir, memory, cpus, own), 300)
+        .await?;
+    Ok(id)
+}
+
+/// Deletes what a first setup that did not finish left: its VM, its disk and its
+/// record.
+#[cfg(feature = "lume")]
+async fn discard_unfinished(shell: &dyn PowerShell, dir: &Path) -> Result<()> {
+    let record = record_in(dir);
+    record.check_unfinished()?;
+    shell.run(&delete_script(), 120).await?;
+    record.discard_files(&[fixed_in(dir)])
+}
+
+/// The disk a new VM is made from: the Mac's, downloaded once, as a fixed VHD in
+/// `dir`.
+#[cfg(feature = "lume")]
+pub async fn fixed_disk(dir: &Path, step: &(dyn Fn(&str, f64) + Send + Sync)) -> Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
     crate::disk::ensure_space(
-        &dir(),
+        dir,
         super::disk_pin().size + (14 << 30),
         "set up the built-in Linux runtime",
     )?;
@@ -792,45 +975,103 @@ pub async fn provision(step: &(dyn Fn(&str, f64) + Send + Sync)) -> Result<()> {
     let gz = super::ensure_disk(&mut dl).await?;
 
     step("preparing the disk", 0.45);
-    let fixed = dir().join("disk-fixed.vhd");
-    let (gz2, fixed2) = (gz.clone(), fixed.clone());
-    tokio::task::spawn_blocking(move || gz_to_fixed_vhd(&gz2, &fixed2, &|_| {}))
+    let fixed = fixed_in(dir);
+    let out = fixed.clone();
+    tokio::task::spawn_blocking(move || gz_to_fixed_vhd(&gz, &out, &|_| {}))
         .await
         .map_err(|e| VmmError::other(format!("preparing the disk: {e}")))??;
+    Ok(fixed)
+}
 
-    step("setting up the virtual machine", 0.7);
-    let key = crate::cloudinit::ensure_ssh_key(&key_path()).await?;
+/// Writes the VM's seed (with this home's key, made when there is none) and
+/// which switch it is on; the seed's id and whether the switch is cua's own.
+///
+/// The id is a digest of the contents: cloud-init applies a seed once per id, so
+/// a VM that is there applies a changed one at its next boot.
+#[cfg(feature = "lume")]
+async fn write_seed(shell: &dyn PowerShell, dir: &Path) -> Result<(String, bool)> {
+    use sha2::{Digest, Sha256};
+    let key = crate::cloudinit::ensure_ssh_key(&key_in(dir)).await?;
     let public = std::fs::read_to_string(format!("{}.pub", key.display()))?;
-    let own = !ps(
-        &format!(
-            "[bool](Get-VMSwitch -Name {} -ErrorAction SilentlyContinue)",
-            q(SWITCH)
-        ),
-        60,
-    )
-    .await?
-    .eq_ignore_ascii_case("true");
-    let dns = dns_servers(&host_dns().await);
+    let own = match network_in(dir) {
+        Some(own) => own,
+        None => !shell
+            .run(
+                &format!(
+                    "[bool](Get-VMSwitch -Name {} -ErrorAction SilentlyContinue)",
+                    q(SWITCH)
+                ),
+                60,
+            )
+            .await?
+            .eq_ignore_ascii_case("true"),
+    };
+    let dns = dns_servers(&host_dns(shell).await);
     let mut seed = crate::cloudinit::Seed::raw("cua-runtime", &guest_user_data(&public, &dns));
     if own {
         seed.network_config = Some(network_config(&dns));
     }
-    seed.write_iso(&seed_path())?;
-    std::fs::write(
-        dir().join("network"),
-        if own { "own\n" } else { "default\n" },
-    )?;
-    let (memory, cpus) = vm_size();
-    let made = ps(&create_script(&fixed, memory, cpus, own), 900).await;
-    let _ = std::fs::remove_file(&fixed);
-    made.map_err(|e| VmmError::other(format!("making the Hyper-V virtual machine: {e}")))?;
-    std::fs::write(marker(), format!("{SETUP_VERSION}\n"))?;
-    Ok(())
+    let digest = Sha256::new()
+        .chain_update(&seed.user_data)
+        .chain_update(seed.network_config.as_deref().unwrap_or_default())
+        .finalize();
+    let digest: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let id = format!("cua-runtime-{digest}");
+    seed.meta_data = format!("instance-id: {id}\nlocal-hostname: cua-runtime\n");
+    seed.write_iso(&seed_in(dir))?;
+    std::fs::write(dir.join("network"), if own { "own\n" } else { "default\n" })?;
+    Ok((id, own))
+}
+
+/// Makes this home's VM from the raw disk `fixed`, with its key and seed. Refused
+/// when it has a disk. A failure removes what this call created; what cannot be
+/// removed now stays recorded as unfinished for the next try.
+#[cfg(feature = "lume")]
+async fn provision(
+    shell: &dyn PowerShell,
+    dir: &Path,
+    fixed: &Path,
+    step: &(dyn Fn(&str, f64) + Send + Sync),
+) -> Result<()> {
+    let record = record_in(dir);
+    if vm_state_in(shell).await?.is_some() {
+        return Err(VmmError::other(format!(
+            "the virtual machine {} is there already and is kept",
+            vm_name()
+        )));
+    }
+    if record.has_disk() {
+        return Err(orphaned(&record));
+    }
+    step("setting up the virtual machine", 0.7);
+    record.begin()?;
+    let made = async {
+        let (_, own) = write_seed(shell, dir).await?;
+        let (memory, cpus) = vm_size();
+        shell
+            .run(&create_script(dir, fixed, memory, cpus, own), 900)
+            .await
+            .map_err(|e| VmmError::other(format!("making the Hyper-V virtual machine: {e}")))?;
+        record.complete()
+    }
+    .await;
+    let _ = std::fs::remove_file(fixed);
+    if made.is_err()
+        && let Err(e) = discard_unfinished(shell, dir).await
+    {
+        tracing::warn!("cleaning up the built-in Linux runtime's setup: {e}");
+    }
+    made
 }
 
 /// Starts the VM when it is not running, waits until Docker answers in it and
-/// serves the engine's pipe.
-pub async fn start_engine(step: &(dyn Fn(&str, f64) + Send + Sync)) -> Result<()> {
+/// serves the engine's pipe. After an upgrade, `seed` is what [`set_up`]
+/// returned: the guest applies it first, and then the upgrade is recorded.
+#[cfg(feature = "lume")]
+pub async fn start_engine(
+    seed: Option<&str>,
+    step: &(dyn Fn(&str, f64) + Send + Sync),
+) -> Result<()> {
     match vm_state().await?.as_deref() {
         Some("Running") => {}
         Some(_) => {
@@ -841,16 +1082,24 @@ pub async fn start_engine(step: &(dyn Fn(&str, f64) + Send + Sync)) -> Result<()
         }
         None => {
             return Err(VmmError::other(
-                "the built-in Linux runtime's Hyper-V virtual machine is gone; \
-                 remove the runtime's setup and create the Space again",
+                "the built-in Linux runtime's Hyper-V virtual machine is gone",
             ));
         }
     }
     step("waiting for its address", 0.8);
     let ip = wait_ip(180).await?;
     remember_ip(&ip);
+    if let Some(id) = seed {
+        step("upgrading the Linux runtime", 0.85);
+        wait_in_vm(&ip, &applied_command(id), "The upgrade did not finish", 300).await?;
+    }
     step("starting Docker", 0.9);
-    wait_docker(&ip, 240).await?;
+    let docker = "docker info --format '{{.ServerVersion}}'";
+    wait_in_vm(&ip, docker, "Docker did not answer", 240).await?;
+    if seed.is_some() {
+        record_in(&dir()).complete()?;
+        tracing::info!("built-in Linux runtime (Hyper-V) is upgraded");
+    }
     serve_pipe()
 }
 
@@ -875,18 +1124,30 @@ async fn wait_ip(secs: u64) -> Result<String> {
     }
 }
 
-async fn wait_docker(ip: &str, secs: u64) -> Result<()> {
+/// Run in the VM: prints a word once cloud-init finished applying the seed `id`.
+#[cfg(feature = "lume")]
+fn applied_command(id: &str) -> String {
+    format!(
+        "sudo grep -qx {id} /var/lib/cloud/data/instance-id && \
+         sudo test -e /var/lib/cloud/instance/boot-finished && echo applied"
+    )
+}
+
+/// Runs `remote` in the VM until it prints something; `failure` is what it means
+/// when it has not after `secs`.
+#[cfg(feature = "lume")]
+async fn wait_in_vm(ip: &str, remote: &str, failure: &str, secs: u64) -> Result<()> {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
     let mut last = String::new();
     loop {
-        match ssh_run(ip, "docker info --format '{{.ServerVersion}}'", 30).await {
+        match ssh_run(ip, remote, 30).await {
             Ok(v) if !v.is_empty() => return Ok(()),
             Ok(_) => {}
             Err(e) => last = e.to_string(),
         }
         if tokio::time::Instant::now() > deadline {
             return Err(VmmError::other(format!(
-                "Docker did not answer in the Hyper-V virtual machine after {secs} s{}",
+                "{failure} in the Hyper-V virtual machine after {secs} s{}",
                 if last.is_empty() {
                     String::new()
                 } else {
@@ -1019,7 +1280,7 @@ pub fn reattach() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         static BUSY: AtomicBool = AtomicBool::new(false);
         static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-        if !provisioned() {
+        if !state().exists() {
             return;
         }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
@@ -1079,16 +1340,17 @@ pub async fn stop() -> Result<()> {
 pub async fn remove() -> Result<()> {
     wsl::stop_serving();
     stop_forwarder();
-    if provisioned() || dir().exists() {
-        let name = q(&vm_name());
-        let _ = ps(
+    if dir().exists() {
+        // Without its cmdlets (the feature was turned off) there is no VM to
+        // delete. Any other failure keeps the disk the VM still uses.
+        ps(
             &format!(
-                "$name = {name}\n\
-                 if (Get-VM -Name $name -ErrorAction SilentlyContinue) {{ Stop-VM -Name $name -TurnOff -Force -ErrorAction SilentlyContinue; Remove-VM -Name $name -Force }}"
+                "if (Get-Command Get-VM -ErrorAction SilentlyContinue) {{\n{}}}",
+                delete_script()
             ),
             120,
         )
-        .await;
+        .await?;
     }
     if own_network() {
         let _ = ps(
@@ -1208,11 +1470,7 @@ mod tests {
 
     #[test]
     fn the_pipes_clients_ssh_in_with_the_key_and_no_tty() {
-        let a = ssh_args(
-            "172.19.167.122",
-            std::path::Path::new("C:\\k\\id"),
-            DIAL_COMMAND,
-        );
+        let a = ssh_args("172.19.167.122", Path::new("C:\\k\\id"), DIAL_COMMAND);
         assert_eq!(a[0], "-i");
         assert_eq!(a[1], "C:\\k\\id");
         assert!(a.contains(&"BatchMode=yes".to_string()));
@@ -1277,7 +1535,7 @@ mod tests {
             vec![8080, 32768]
         );
         assert_eq!(parse_ports(""), Vec::<u16>::new());
-        let a = ssh_forward_args("10.232.0.2", std::path::Path::new("C:\\k\\id"), 40123);
+        let a = ssh_forward_args("10.232.0.2", Path::new("C:\\k\\id"), 40123);
         assert_eq!(a[a.len() - 3], "-W");
         assert_eq!(a[a.len() - 2], "127.0.0.1:40123");
         assert_eq!(a[a.len() - 1], "cua@10.232.0.2");
@@ -1325,19 +1583,242 @@ mod tests {
     #[test]
     fn scripts_quote_their_paths_and_name_the_machine() {
         assert_eq!(q("it's"), "'it''s'");
-        let s = create_script(std::path::Path::new("C:\\a b\\d.vhd"), 4 << 30, 4, false);
+        let dir = Path::new("C:\\cua");
+        let s = create_script(dir, Path::new("C:\\a b\\d.vhd"), 4 << 30, 4, false);
         assert!(s.contains("Convert-VHD -Path 'C:\\a b\\d.vhd'"));
         assert!(s.contains("-Generation 2"));
         assert!(s.contains("MicrosoftUEFICertificateAuthority"));
         assert!(s.contains(&format!("-StaticMacAddress '{}'", mac())));
         assert!(s.contains(&vm_name()));
         assert!(!s.contains("New-NetNat"));
-        let own = create_script(std::path::Path::new("C:\\d.vhd"), 4 << 30, 4, true);
+        let own = create_script(dir, Path::new("C:\\d.vhd"), 4 << 30, 4, true);
         assert!(own.contains("New-VMSwitch -SwitchName 'cua-runtime' -SwitchType Internal"));
         assert!(own.contains(
             "New-NetNat -Name 'cua-runtime' -InternalIPInterfaceAddressPrefix 10.232.0.0/24"
         ));
         assert!(own.contains("-SwitchName 'cua-runtime'"));
         assert!(probe_script().contains(&vm_name()));
+    }
+
+    /// A Hyper-V that keeps one VM, as the real one does; it records the scripts.
+    #[cfg(feature = "lume")]
+    #[derive(Default)]
+    struct Machine {
+        dir: PathBuf,
+        scripts: std::sync::Mutex<Vec<String>>,
+        vm: std::sync::Mutex<Option<&'static str>>,
+        /// Scripts with this text fail.
+        fails: Option<&'static str>,
+        /// The setup record as it was when the VM was made.
+        at_create: std::sync::Mutex<Option<State>>,
+    }
+
+    #[cfg(feature = "lume")]
+    #[async_trait]
+    impl PowerShell for Machine {
+        async fn run(&self, script: &str, _secs: u64) -> Result<String> {
+            self.scripts.lock().unwrap().push(script.to_string());
+            let creates = script.contains("Convert-VHD");
+            if creates {
+                *self.at_create.lock().unwrap() = Some(record_in(&self.dir).state());
+                assert!(!disk_in(&self.dir).exists(), "a VM made over a disk");
+                std::fs::write(disk_in(&self.dir), "new")?;
+            }
+            if self.fails.is_some_and(|f| script.contains(f)) {
+                return Err(VmmError::other("Hyper-V said no"));
+            }
+            let mut vm = self.vm.lock().unwrap();
+            if creates {
+                *vm = Some("Off");
+            } else if script.contains("Remove-VM ") {
+                *vm = None;
+            } else if script.contains("Stop-VM") {
+                *vm = Some("Off");
+            } else if script.contains("State.ToString()") {
+                return Ok(vm.unwrap_or_default().to_string());
+            } else if script.contains("Get-VMSwitch") {
+                return Ok("True".into());
+            }
+            Ok(String::new())
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    impl Machine {
+        /// An empty home (with a key, so no `ssh-keygen` runs).
+        fn new(dir: &Path) -> Self {
+            let key = key_in(dir);
+            std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+            std::fs::write(&key, "private").unwrap();
+            std::fs::write(key.with_extension("pub"), "ssh-ed25519 AAAA cua-vmm").unwrap();
+            Self {
+                dir: dir.to_path_buf(),
+                ..Self::default()
+            }
+        }
+
+        /// With this home's VM and Spaces on its disk.
+        fn with_spaces(dir: &Path) -> Self {
+            let m = Self::new(dir);
+            std::fs::write(disk_in(dir), "spaces").unwrap();
+            *m.vm.lock().unwrap() = Some("Running");
+            m
+        }
+
+        async fn set_up(&self) -> Result<Option<String>> {
+            let fixed = fixed_in(&self.dir);
+            let get = || async {
+                std::fs::write(&fixed, "raw")?;
+                Ok(fixed.clone())
+            };
+            set_up(self, &self.dir, get, &|_, _| {}).await
+        }
+
+        /// No VM was made or deleted, and the disk is as it was.
+        fn assert_disk_kept(&self) {
+            let disk = std::fs::read_to_string(disk_in(&self.dir)).unwrap();
+            assert_eq!(disk, "spaces");
+            for s in self.scripts.lock().unwrap().iter() {
+                for word in ["Remove-VM ", "Remove-Item", "Convert-VHD", "New-VM "] {
+                    assert!(!s.contains(word), "{s}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn an_older_or_unmarked_vm_is_upgraded_with_its_disk() {
+        use super::super::setup::{IN_PROGRESS, MARKER};
+        for marker in [None, Some(""), Some("junk"), Some("0")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let m = Machine::with_spaces(tmp.path());
+            if let Some(v) = marker {
+                std::fs::write(tmp.path().join(MARKER), v).unwrap();
+                // Left over from the first setup: the marker counts.
+                std::fs::write(tmp.path().join(IN_PROGRESS), vm_name()).unwrap();
+            }
+            let before = record_in(tmp.path()).state();
+            let id = m.set_up().await.unwrap().expect("a seed to wait for");
+            assert!(applied_command(&id).contains(&id));
+            m.assert_disk_kept();
+            let seed = std::fs::read(seed_in(tmp.path())).unwrap();
+            let line = format!("instance-id: {id}\n");
+            assert!(seed.windows(line.len()).any(|w| w == line.as_bytes()));
+            // The settings change on a VM that is off, after its seed is written.
+            let scripts = m.scripts.lock().unwrap().clone();
+            let at = |word: &str| scripts.iter().position(|s| s.contains(word)).unwrap();
+            assert!(at("Stop-VM") < at("Set-VMDvdDrive"));
+            // Not recorded before the guest applied it: a cut-off upgrade runs again.
+            assert_eq!(record_in(tmp.path()).state(), before);
+            record_in(tmp.path()).complete().unwrap();
+            assert_eq!(m.set_up().await.unwrap(), None);
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn a_failed_upgrade_keeps_the_vm_and_its_disk() {
+        for step in ["Stop-VM", "Set-VMFirmware"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut m = Machine::with_spaces(tmp.path());
+            m.fails = Some(step);
+            let e = m.set_up().await.unwrap_err().to_string();
+            assert!(e.contains("are kept"), "{e}");
+            m.assert_disk_kept();
+            assert_eq!(record_in(tmp.path()).state(), State::Unmarked);
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn an_unfinished_first_setup_starts_over() {
+        for vm in [None, Some("Off")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let m = Machine::with_spaces(tmp.path());
+            *m.vm.lock().unwrap() = vm;
+            std::fs::write(tmp.path().join(super::super::setup::IN_PROGRESS), vm_name()).unwrap();
+            assert_eq!(m.set_up().await.unwrap(), None);
+            assert_eq!(*m.at_create.lock().unwrap(), Some(State::Unfinished));
+            let disk = std::fs::read_to_string(disk_in(tmp.path())).unwrap();
+            assert_eq!(disk, "new");
+            let state = record_in(tmp.path()).state();
+            assert_eq!(state, State::Complete(Some(SETUP_VERSION)));
+            assert!(!fixed_in(tmp.path()).exists());
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn a_failed_first_setup_cleans_up_or_stays_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = Machine::new(tmp.path());
+        m.fails = Some("Convert-VHD");
+        assert!(m.set_up().await.is_err());
+        assert_eq!(record_in(tmp.path()).state(), State::Empty);
+        // The script that deletes the VM fails.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut m = Machine::new(tmp.path());
+        m.fails = Some("$v = Get-VM | Where-Object { $_.Name -eq $name }\nif ($v) {\n");
+        std::fs::write(tmp.path().join(super::super::setup::IN_PROGRESS), vm_name()).unwrap();
+        std::fs::write(disk_in(tmp.path()), "half").unwrap();
+        assert!(m.set_up().await.is_err());
+        assert_eq!(record_in(tmp.path()).state(), State::Unfinished);
+        assert!(disk_in(tmp.path()).exists());
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn nothing_is_touched_while_hyper_v_does_not_answer() {
+        use super::super::setup::{IN_PROGRESS, MARKER};
+        for file in [None, Some(MARKER), Some(IN_PROGRESS)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let mut m = Machine::with_spaces(tmp.path());
+            m.fails = Some("State.ToString()");
+            if let Some(f) = file {
+                std::fs::write(tmp.path().join(f), vm_name()).unwrap();
+            }
+            assert!(m.set_up().await.is_err());
+            let fixed = fixed_in(tmp.path());
+            let direct = provision(&m, tmp.path(), &fixed, &|_, _| {}).await;
+            assert!(direct.is_err());
+            m.assert_disk_kept();
+        }
+    }
+
+    #[cfg(feature = "lume")]
+    #[tokio::test]
+    async fn a_disk_without_a_vm_is_never_overwritten() {
+        for marker in [None, Some("0"), Some("1")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let m = Machine::with_spaces(tmp.path());
+            *m.vm.lock().unwrap() = None;
+            if let Some(v) = marker {
+                std::fs::write(tmp.path().join(super::super::setup::MARKER), v).unwrap();
+            }
+            let e = m.set_up().await.unwrap_err().to_string();
+            assert!(e.contains("does not overwrite"), "{e}");
+            let fixed = fixed_in(tmp.path());
+            let direct = provision(&m, tmp.path(), &fixed, &|_, _| {}).await;
+            assert!(direct.is_err());
+            m.assert_disk_kept();
+        }
+    }
+
+    #[test]
+    fn making_a_vm_stops_at_one_that_is_there() {
+        let s = create_script(
+            Path::new("C:\\cua"),
+            Path::new("C:\\d.vhd"),
+            4 << 30,
+            4,
+            true,
+        );
+        let at = |word: &str| s.find(word).unwrap_or_else(|| panic!("{word}: {s}"));
+        assert!(at("is there already and is kept") < at("New-VMSwitch"));
+        assert!(at("Test-Path -LiteralPath") < at("Convert-VHD"));
+        for word in ["Remove-VM", "Remove-Item", "Stop-VM"] {
+            assert!(!s.contains(word), "{s}");
+        }
     }
 }

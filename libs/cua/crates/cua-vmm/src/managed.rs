@@ -53,6 +53,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "managed_setup.rs"]
+pub mod setup;
+
 #[path = "managed_wsl.rs"]
 pub mod wsl;
 
@@ -317,9 +320,29 @@ fn instance_dir() -> PathBuf {
 /// The VM was created (it may be stopped).
 pub fn exists() -> bool {
     if cfg!(windows) {
-        return wsl::provisioned() || hyperv::provisioned();
+        return windows_runtime().is_some();
     }
     instance_dir().join("lima.yaml").is_file()
+}
+
+/// The engine this home's runtime on Windows is on ([`hyperv::Backend::Wsl`] or
+/// [`hyperv::Backend::Hyperv`]), whichever version set it up; `None` when there
+/// is no runtime.
+pub fn windows_runtime() -> Option<hyperv::Backend> {
+    runtime_of(hyperv::state(), wsl::state())
+}
+
+/// A finished setup counts before a disk nothing is known about.
+fn runtime_of(hyperv: setup::State, wsl: setup::State) -> Option<hyperv::Backend> {
+    use hyperv::Backend;
+    use setup::State::{Complete, Unmarked};
+    match (hyperv, wsl) {
+        (Complete(_), _) => Some(Backend::Hyperv),
+        (_, Complete(_)) => Some(Backend::Wsl),
+        (Unmarked, _) => Some(Backend::Hyperv),
+        (_, Unmarked) => Some(Backend::Wsl),
+        _ => None,
+    }
 }
 
 /// Whether the VM as it runs now shares every job directory (Lima's
@@ -341,7 +364,7 @@ pub fn running() -> bool {
     #[cfg(windows)]
     {
         if !wsl::pipe_exists() {
-            if hyperv::provisioned() {
+            if windows_runtime() == Some(hyperv::Backend::Hyperv) {
                 hyperv::reattach();
                 // A short-lived command (cua sb ls, cua sb exec) has no later
                 // call to find the pipe: wait for the reattach it just started
@@ -968,7 +991,7 @@ pub async fn ensure() -> Result<String> {
 static WINDOWS_VERIFIED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// [`ensure`] on Windows: this home's WSL 2 distribution is imported and
-/// set up when it is not ([`wsl::provision`]), Docker is started in it, and
+/// set up when it is not, or upgraded ([`wsl::set_up`]), Docker is started in it, and
 /// its pipe is served. Each step is skipped when it is already done, so
 /// calling it again is cheap and safe; the answer is checked at most every
 /// 30 s.
@@ -988,6 +1011,7 @@ async fn ensure_windows() -> Result<String> {
     if wsl::pipe_exists() && fresh_enough() {
         return Ok(endpoint());
     }
+    let _alone = setup::lock(&root()).await?;
     let w = wsl::WslExe;
     let name = wsl::distro();
     let step = |text: &str, f: f64| {
@@ -1002,42 +1026,30 @@ async fn ensure_windows() -> Result<String> {
     if windows_engine(&wsl_probe).await? == hyperv::Backend::Hyperv {
         return ensure_windows_hyperv(&step).await;
     }
-    let registered = match wsl_probe {
-        wsl::Probe::Unavailable(why) => {
-            return Err(VmmError::other(format!(
-                "the built-in Linux runtime cannot run here: {why}"
-            )));
-        }
-        wsl::Probe::Available { distro } => distro,
-    };
-    if !registered || !wsl::provisioned() {
-        let started = std::time::Instant::now();
-        let pin = wsl::rootfs_pin();
-        std::fs::create_dir_all(root())?;
+    if let wsl::Probe::Unavailable(why) = wsl_probe {
+        return Err(VmmError::other(format!(
+            "the built-in Linux runtime cannot run here: {why}"
+        )));
+    }
+    let pin = wsl::rootfs_pin();
+    let file = root().join("downloads").join(format!(
+        "ubuntu-base-{}-{}.tar.gz",
+        wsl::BASE_VERSION,
+        &pin.sha256[..8]
+    ));
+    let rootfs = || async {
+        std::fs::create_dir_all(file.parent().expect("has a parent"))?;
         crate::disk::ensure_space(
             &root(),
             wsl::SETUP_DISK_BYTES,
             "set up the built-in Linux runtime",
         )?;
-        if registered {
-            // A setup that did not finish: start it over (this home's distribution only).
-            wsl::unregister(&w, &name).await;
-        }
-        let file = root().join("downloads").join(format!(
-            "ubuntu-base-{}-{}.tar.gz",
-            wsl::BASE_VERSION,
-            &pin.sha256[..8]
-        ));
-        std::fs::create_dir_all(file.parent().expect("has a parent"))?;
         let mut dl = Downloads::new(pin.size);
         download(pin, None, &file, &mut dl).await?;
-        wsl::provision(&w, &name, &wsl::install_dir(), &file, &|t, f| step(t, f)).await?;
-        let _ = std::fs::remove_file(&file);
-        tracing::info!(
-            secs = started.elapsed().as_secs_f64(),
-            "built-in Linux runtime (WSL) is set up"
-        );
-    }
+        Ok(file.clone())
+    };
+    wsl::set_up(&w, &name, &wsl::install_dir(), rootfs, &step).await?;
+    let _ = std::fs::remove_file(&file);
     step("starting Docker", 0.9);
     wsl::start_engine(&w, &name).await?;
     wsl::serve_pipe()?;
@@ -1077,9 +1089,9 @@ async fn windows_engine(wsl_probe: &wsl::Probe) -> Result<hyperv::Backend> {
             hyperv::Probe::Available { .. } => Backend::Hyperv,
         },
         Backend::Auto => {
-            if hyperv::provisioned() {
-                Backend::Hyperv
-            } else if wsl::provisioned() || matches!(wsl_probe, wsl::Probe::Available { .. }) {
+            if let Some(there) = windows_runtime() {
+                there
+            } else if matches!(wsl_probe, wsl::Probe::Available { .. }) {
                 Backend::Wsl
             } else if matches!(hyperv::probe().await, hyperv::Probe::Available { .. }) {
                 Backend::Hyperv
@@ -1091,7 +1103,7 @@ async fn windows_engine(wsl_probe: &wsl::Probe) -> Result<hyperv::Backend> {
 }
 
 /// [`ensure_windows`] on Hyper-V: this home's VM is made when it is not
-/// ([`hyperv::provision`]), started, and its pipe served.
+/// or upgraded ([`hyperv::set_up`]), started, and its pipe served.
 #[cfg(feature = "lume")]
 async fn ensure_windows_hyperv(step: &(dyn Fn(&str, f64) + Send + Sync)) -> Result<String> {
     if let hyperv::Probe::Unavailable(why) = hyperv::probe().await {
@@ -1099,16 +1111,10 @@ async fn ensure_windows_hyperv(step: &(dyn Fn(&str, f64) + Send + Sync)) -> Resu
             "the built-in Linux runtime cannot run here: {why}"
         )));
     }
-    if !hyperv::provisioned() {
-        let started = std::time::Instant::now();
-        std::fs::create_dir_all(root())?;
-        hyperv::provision(step).await?;
-        tracing::info!(
-            secs = started.elapsed().as_secs_f64(),
-            "built-in Linux runtime (Hyper-V) is set up"
-        );
-    }
-    hyperv::start_engine(step).await?;
+    let dir = hyperv::dir();
+    let fixed = || hyperv::fixed_disk(&dir, step);
+    let seed = hyperv::set_up(&hyperv::WindowsPowerShell, &dir, fixed, step).await?;
+    hyperv::start_engine(seed.as_deref(), step).await?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     while !wsl::pipe_exists() {
         if tokio::time::Instant::now() > deadline {
@@ -1459,13 +1465,14 @@ async fn wait_engine() -> Result<()> {
 pub async fn stop(names: &[String]) -> Result<()> {
     if cfg!(windows) {
         let _one = SETUP.lock().await;
-        if !exists() {
+        let _alone = setup::lock(&root()).await?;
+        let Some(engine) = windows_runtime() else {
             return Ok(());
-        }
+        };
         std::fs::write(stopped_names_file(), serde_json::to_vec(names)?)?;
         wsl::stop_serving();
         *WINDOWS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if hyperv::provisioned() {
+        if engine == hyperv::Backend::Hyperv {
             return hyperv::stop().await;
         }
         wsl::terminate(&wsl::WslExe, &wsl::distro()).await;
@@ -1486,15 +1493,26 @@ pub async fn stop(names: &[String]) -> Result<()> {
 /// A Colima, Lima or Docker of the user's is elsewhere and stays.
 pub async fn remove() -> Result<()> {
     let _one = SETUP.lock().await;
-    if cfg!(windows) {
+    let _alone = if cfg!(windows) {
+        let alone = setup::lock(&root()).await?;
         wsl::stop_serving();
         *WINDOWS_VERIFIED.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // This home's distribution and VM only; the user's own are never named.
-        wsl::unregister(&wsl::WslExe, &wsl::distro()).await;
-        if let Err(e) = hyperv::remove().await {
-            tracing::warn!("removing the built-in Linux runtime's Hyper-V VM: {e}");
+        // One that cannot be removed keeps its files: without them it would be
+        // registered and never start again.
+        let name = wsl::distro();
+        match wsl::registration(&wsl::WslExe, &name).await {
+            Ok(wsl::Registration::Absent) => {}
+            Ok(_) => wsl::unregister(&wsl::WslExe, &name).await?,
+            Err(e) if wsl::state() != setup::State::Empty => return Err(VmmError::other(e)),
+            // No WSL here, and nothing of cua's in it.
+            Err(_) => {}
         }
-    }
+        hyperv::remove().await?;
+        Some(alone)
+    } else {
+        None
+    };
     if let Some(tools) = installed_tools()
         && exists()
         && let Err(e) = run_colima(&tools, &["delete", "--force", "--data"], 180).await
@@ -2407,6 +2425,19 @@ mod engine_impl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_windows_runtime_keeps_its_engine() {
+        use hyperv::Backend::{Hyperv, Wsl};
+        use setup::State::{Complete, Empty, Unfinished, Unmarked};
+        assert_eq!(runtime_of(Empty, Empty), None);
+        assert_eq!(runtime_of(Unfinished, Unfinished), None);
+        assert_eq!(runtime_of(Complete(Some(0)), Empty), Some(Hyperv));
+        assert_eq!(runtime_of(Unfinished, Complete(None)), Some(Wsl));
+        assert_eq!(runtime_of(Unmarked, Complete(Some(1))), Some(Wsl));
+        assert_eq!(runtime_of(Unmarked, Empty), Some(Hyperv));
+        assert_eq!(runtime_of(Empty, Unmarked), Some(Wsl));
+    }
 
     #[test]
     fn the_vm_size_defaults_to_4_cpus_and_the_memory_ceiling_within_the_host() {

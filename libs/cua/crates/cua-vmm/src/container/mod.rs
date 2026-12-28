@@ -2701,7 +2701,8 @@ impl ContainerRuntime {
             || (cfg!(target_os = "macos") && crate::managed::is_endpoint(&self.endpoint.uri))
             // The Hyper-V runtime's own forwarder ([`crate::managed::hyperv`]).
             || (cfg!(windows)
-                && crate::managed::hyperv::provisioned()
+                && crate::managed::windows_runtime()
+                    == Some(crate::managed::hyperv::Backend::Hyperv)
                 && crate::managed::is_endpoint(&self.endpoint.uri))
     }
 

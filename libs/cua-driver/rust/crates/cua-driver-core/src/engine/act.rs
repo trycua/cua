@@ -63,31 +63,25 @@ impl<O: Os, T: Send + Sync + 'static, A: Send + Sync + 'static> Aimed<O, T, A> {
         behind: impl AsyncFnOnce(&O, Self) -> Sent,
         send: fn(&O, &O::ForegroundGuard, &Self) -> Sent,
     ) -> Sent {
-        match self.front(os, target) {
-            Some(front) => held(os, front, move |os, guard| send(os, guard, &self)).await,
-            None => behind(os, self).await,
-        }
+        self.deliver_with(os, target, behind, send, |_, _| std::future::ready(()))
+            .await
     }
-}
 
-impl<O: Os, A: Send + Sync + 'static> Aimed<O, crate::os::Drag, A> {
-    /// Start one gesture. Every waypoint goes to both delivery modes.
-    pub async fn stroke<F: std::future::Future<Output = ()> + Send + 'static>(
+    /// During a foreground gesture the overlay follows the very same native
+    /// path. A background route owns its own timing and acknowledgement.
+    pub async fn deliver_with<F: std::future::Future<Output = ()> + Send + 'static>(
         self,
         os: &O,
-        waypoints: Vec<(f64, f64)>,
         target: fn(&O, &Self) -> Option<O::Front>,
-        behind: impl AsyncFnOnce(&O, Self, &crate::drag_path::DragPath) -> Sent,
-        send: fn(&O, &O::ForegroundGuard, &Self, &crate::drag_path::DragPath) -> Sent,
-        follow: impl FnOnce(&O, &Self, crate::drag_path::DragPath) -> F,
+        behind: impl AsyncFnOnce(&O, Self) -> Sent,
+        send: fn(&O, &O::ForegroundGuard, &Self) -> Sent,
+        follow: impl FnOnce(&O, &Self) -> F,
     ) -> Sent {
-        let path =
-            crate::drag_path::DragPath::through(waypoints, self.input.action.path.step_count());
         let Some(front) = self.front(os, target) else {
-            return behind(os, self, &path).await;
+            return behind(os, self).await;
         };
-        let trail = follow(os, &self, path.clone());
-        let gesture = held(os, front, move |os, guard| send(os, guard, &self, &path));
+        let trail = follow(os, &self);
+        let gesture = held(os, front, move |os, guard| send(os, guard, &self));
         tokio::join!(gesture, trail).0
     }
 }

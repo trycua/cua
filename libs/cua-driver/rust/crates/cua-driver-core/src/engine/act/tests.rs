@@ -161,17 +161,12 @@ impl<const OS: char> Fake<OS> {
         self.bg_hover(act).await
     }
     pub(crate) async fn send_drag(&self, input: Input<Self, Drag>) -> Sent {
-        let act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
-        let waypoints = self.drag_waypoints(&act);
-        act.stroke(
-            self,
-            waypoints,
-            Self::front,
-            Self::bg_drag,
-            Self::fg_drag,
-            |_, _, _| std::future::ready(()),
-        )
-        .await
+        let mut act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
+        if act.input.call.pixels != crate::command::Pixels::Native {
+            act.input.action.path = act.input.action.path.map_points(|(x, y)| (x * 2., y * 2.));
+        }
+        act.deliver(self, Self::front, Self::bg_drag, Self::fg_drag)
+            .await
     }
     pub(crate) async fn send_scroll(&self, input: Input<Self, Scroll>) -> Sent {
         let act = Aimed::prepare(self, input, Self::aim, Self::show).await?;
@@ -273,20 +268,12 @@ impl<const OS: char> Fake<OS> {
         self.0.acts.send("hover behind", Behind)
     }
 
-    fn drag_waypoints(&self, act: &Aimed<Self, Drag>) -> Vec<(f64, f64)> {
-        act.input
-            .waypoints(if act.input.call.pixels == crate::command::Pixels::Native {
-                1.
-            } else {
-                2.
-            })
-    }
-    async fn bg_drag(&self, _: Aimed<Self, Drag>, path: &DragPath) -> Sent {
-        let points: Vec<_> = path.points().collect();
+    async fn bg_drag(&self, act: Aimed<Self, Drag>) -> Sent {
+        let points: Vec<_> = act.input.action.path.points().collect();
         self.0.acts.send(format!("drag behind {points:?}"), Behind)
     }
-    fn fg_drag(&self, _: &Guard, _: &Aimed<Self, Drag>, path: &DragPath) -> Sent {
-        let points: Vec<_> = path.points().collect();
+    fn fg_drag(&self, _: &Guard, act: &Aimed<Self, Drag>) -> Sent {
+        let points: Vec<_> = act.input.action.path.points().collect();
         self.0.acts.send(format!("drag in front {points:?}"), Front)
     }
 

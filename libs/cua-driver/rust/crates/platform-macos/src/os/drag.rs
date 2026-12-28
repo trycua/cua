@@ -34,7 +34,6 @@ use cua_driver_core::{
     action_record::{ActionTransport, ActualDelivery},
     command::brief_foreground_allowed,
     desktop_state::{desktop, spawn_blocking, UndoWatch},
-    drag_path::DragPath,
     interactive_input::PointerButton,
     os::{Aimed, DeliveryOutcome, Drag, Effect, Input, Refusal},
 };
@@ -99,16 +98,8 @@ impl Native {
             return self.drag_screen(input).await;
         }
         let act = Aimed::prepare(self, input, Self::drag_aim, Self::drag_show).await?;
-        let waypoints = self.drag_waypoints(&act);
-        act.stroke(
-            self,
-            waypoints,
-            Self::drag_front,
-            Self::bg_drag,
-            Self::fg_drag,
-            |_, _, _| std::future::ready(()),
-        )
-        .await
+        act.deliver(self, Self::drag_front, Self::bg_drag, Self::fg_drag)
+            .await
     }
 
     async fn drag_screen(&self, input: Input<Self, Drag>) -> Result<DeliveryOutcome, Refusal> {
@@ -116,7 +107,6 @@ impl Native {
         let button = button(&input.action)?;
         let points: Vec<(f64, f64)> = input
             .waypoints(1.0)
-            .into_iter()
             .map(|(x, y)| desktop_screenshot_point(&input.call, x, y))
             .collect();
         let to = *points.last().expect("drag has at least two waypoints");
@@ -150,7 +140,6 @@ impl Native {
         let (frame, _) = px_frame::resolve_or_refuse(pid, wid).await?;
         let waypoints: Vec<Aim> = input
             .waypoints(ratio)
-            .into_iter()
             .map(|(x, y)| {
                 let (screen, local) = frame.to_screen(x, y);
                 Aim::in_window(wid, screen, local)
@@ -194,12 +183,8 @@ impl Native {
 }
 
 impl Native {
-    fn drag_waypoints(&self, act: &Act) -> Vec<(f64, f64)> {
-        act.aim.waypoints.iter().map(|aim| aim.screen).collect()
-    }
-
     /// The target may become active without raising; anything else that takes the focus is undone.
-    async fn bg_drag(&self, mut act: Act, _path: &DragPath) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_drag(&self, mut act: Act) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         let (pid, wid) = (act.input.pid as i32, act.aim.window);
         if crate::browser::is_electron(pid) {
@@ -259,12 +244,7 @@ impl Native {
         }
     }
 
-    fn fg_drag(
-        &self,
-        front: &Guard,
-        act: &Act,
-        _path: &DragPath,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_drag(&self, front: &Guard, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let _invalidate = crate::windows::InvalidateWindowCacheGuard::new();
         self.real_drag(front, act).map_err(Refusal::from)
     }

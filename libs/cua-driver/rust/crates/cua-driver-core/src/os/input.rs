@@ -70,24 +70,16 @@ pub struct Drag {
 }
 
 impl<B: Os> Input<B, Drag> {
-    /// Both ends, scaled from the caller's pixels.
-    pub fn ends(&self, ratio: f64) -> [(f64, f64); 2] {
-        scale_points([self.action.path.start(), self.action.path.end()], ratio)
-    }
-
     /// All ordered waypoints, scaled from the caller's pixels.
-    pub fn waypoints(&self, ratio: f64) -> Vec<(f64, f64)> {
+    pub fn waypoints(&self, ratio: f64) -> impl ExactSizeIterator<Item = (f64, f64)> + '_ {
         self.action
             .path
             .waypoints()
             .iter()
-            .map(|&(x, y)| (x * ratio, y * ratio))
-            .collect()
+            .map(move |&(x, y)| (x * ratio, y * ratio))
     }
 }
-pub fn scale_points<const N: usize>(points: [(f64, f64); N], ratio: f64) -> [(f64, f64); N] {
-    points.map(|(x, y)| (x * ratio, y * ratio))
-}
+
 pub struct Scroll {
     pub direction: ScrollDirection,
     pub by: ScrollBy,

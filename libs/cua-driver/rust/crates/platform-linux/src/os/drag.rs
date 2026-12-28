@@ -48,7 +48,7 @@ pub(crate) struct Aim {
     /// Ordered waypoints in the window's own pixels (always at least 2).
     local: Vec<(f64, f64)>,
     /// Where the overlay draws them.
-    screen: Vec<(f64, f64)>,
+    screen: DragPath,
     route: Route,
 }
 
@@ -83,10 +83,8 @@ impl Native {
             return self.drag_screen(input).await;
         }
         let act = Aimed::prepare(self, input, Self::drag_aim, Self::drag_show).await?;
-        let waypoints = self.drag_waypoints(&act);
-        act.stroke(
+        act.deliver_with(
             self,
-            waypoints,
             Self::drag_front,
             Self::bg_drag,
             Self::fg_drag,
@@ -160,7 +158,9 @@ impl Native {
             }
             mapped
         } else {
-            input.waypoints(screenshot_scale(&self.state, &input.call, pid, Some(xid))?)
+            input
+                .waypoints(screenshot_scale(&self.state, &input.call, pid, Some(xid))?)
+                .collect()
         };
         if let Some(route) = seat {
             if !plain_left {
@@ -186,7 +186,10 @@ impl Native {
             return Ok(Aim {
                 xid,
                 local,
-                screen: worked(spawn_blocking(on_screen).await)?,
+                screen: DragPath::through(
+                    worked(spawn_blocking(on_screen).await)?,
+                    drag.path.step_count(),
+                ),
                 route: if gtk3 { Route::Gtk3 } else { Route::X11 },
             });
         }
@@ -207,7 +210,7 @@ impl Native {
         Ok(Aim {
             xid,
             local,
-            screen,
+            screen: DragPath::through(screen, drag.path.step_count()),
             route,
         })
     }
@@ -217,7 +220,7 @@ impl Native {
         if matches!(act.aim.route, Route::Seat(_)) {
             return;
         }
-        let (x, y) = act.aim.screen[0];
+        let (x, y) = act.aim.screen.start();
         let (cursors, id) = (&self.state.cursor_registry, cursor::key(&act.input.call));
         OVERLAY.send(&id, OverlayCommand::PinAbove(act.aim.xid));
         cursors.show(&id);
@@ -239,45 +242,25 @@ impl Native {
 }
 
 impl Native {
-    fn drag_waypoints(&self, act: &Act) -> Vec<(f64, f64)> {
-        let foreground = act.input.call.delivery.is_foreground();
-        match act.aim.route {
-            Route::X11 if !foreground && !input::real_pointer_input_available() => {
-                act.aim.local.clone()
-            }
-            Route::Seat(_) | Route::Inject => act.aim.local.clone(),
-            _ => act.aim.screen.clone(),
-        }
-    }
-
-    fn follow(&self, act: &Act, _path: DragPath) -> impl Future<Output = ()> + Send + 'static {
+    fn follow(&self, act: &Act) -> impl Future<Output = ()> + Send + 'static {
         let id = cursor::key(&act.input.call);
-        let screen_path =
-            DragPath::through(act.aim.screen.clone(), act.input.action.path.step_count());
-        self.along(id, screen_path, act.input.action.duration_ms)
+        self.along(id, act.aim.screen.clone(), act.input.action.duration_ms)
     }
 
-    async fn bg_drag(&self, act: Act, path: &DragPath) -> Result<DeliveryOutcome, Refusal> {
+    async fn bg_drag(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         match act.aim.route {
             Route::Seat(route) => self.seat_drag(act, route).await,
             Route::Inject => self.inject_drag(act).await,
             // Taken to the front already if it could be.
             Route::Wayland(_) => Err(BackgroundUnavailable::FocusedInputOnly.refusal()),
-            Route::X11 if !input::real_pointer_input_available() => {
-                self.posted_drag(act, path.clone()).await
-            }
+            Route::X11 if !input::real_pointer_input_available() => self.posted_drag(act).await,
             Route::X11 | Route::Gtk3 => self.own_pointer_drag(act).await,
         }
     }
 
     /// Press, motion and release as one virtual-pointer (wlroots), libei
     /// (GNOME/KDE) or XTest sequence.
-    fn fg_drag(
-        &self,
-        front: &ForegroundGuard,
-        act: &Act,
-        path: &DragPath,
-    ) -> Result<DeliveryOutcome, Refusal> {
+    fn fg_drag(&self, front: &ForegroundGuard, act: &Act) -> Result<DeliveryOutcome, Refusal> {
         let (drag, aim) = (&act.input.action, &act.aim);
         let button = parse_mouse_button(&drag.button);
         let sent = front.run(|req| {
@@ -288,7 +271,7 @@ impl Native {
             }
             input::send_drag_path_xtest_desktop_with_modifiers(
                 req,
-                path,
+                &aim.screen,
                 button,
                 drag.duration_ms,
                 &held(&drag.modifiers),
@@ -332,12 +315,11 @@ impl Native {
         let acknowledged = acknowledged.await.is_ok();
         let result = if acknowledged {
             let id = cursor::key(&input.call);
-            let (x, y) = aim.screen[0];
+            let (x, y) = aim.screen.start();
             self.state.cursor_registry.follow(&id, x, y);
-            let screen_path = DragPath::through(aim.screen, input.action.path.step_count());
             tokio::select! {
                 result = &mut dispatch => result,
-                () = self.along(id, screen_path, input.action.duration_ms) => dispatch.await,
+                () = self.along(id, aim.screen, input.action.duration_ms) => dispatch.await,
             }
         } else {
             dispatch.await
@@ -348,8 +330,7 @@ impl Native {
     async fn inject_drag(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         let Aimed { input, aim } = act;
         let (pid, drag, local) = (input.pid, input.action, aim.local);
-        let screen_path = DragPath::through(aim.screen, drag.path.step_count());
-        let along = self.along(cursor::key(&input.call), screen_path, drag.duration_ms);
+        let along = self.along(cursor::key(&input.call), aim.screen, drag.duration_ms);
         let sent = spawn_blocking_bounded("drag", budget(&drag), move |req| {
             let button = parse_mouse_button(&drag.button);
             let (duration_ms, steps) = (drag.duration_ms, drag.path.step_count());
@@ -369,7 +350,13 @@ impl Native {
         let gesture = VirtualPointerDrag {
             target_window: aim.xid,
             button: parse_mouse_button(&drag.button),
-            path: aim.screen.iter().copied().map(rounded).collect(),
+            path: aim
+                .screen
+                .waypoints()
+                .iter()
+                .copied()
+                .map(rounded)
+                .collect(),
             duration_ms: drag.duration_ms,
             steps: drag.path.step_count(),
         };
@@ -387,14 +374,14 @@ impl Native {
         .await;
         OVERLAY.send(&id, OverlayCommand::SetPressed(false));
         let (effect, guard) = worked(sent)?;
-        let (x, y) = *aim.screen.last().unwrap_or(&aim.screen[0]);
+        let (x, y) = aim.screen.end();
         self.state.cursor_registry.follow(&id, x, y);
         Ok(with_focus_guard(pointer_outcome(&effect), guard.as_ref()))
     }
 
     /// Legacy target-addressed XSendEvent gesture (headless servers / no
     /// uinput): only core-protocol toolkits accept it.
-    async fn posted_drag(&self, act: Act, path: DragPath) -> Result<DeliveryOutcome, Refusal> {
+    async fn posted_drag(&self, act: Act) -> Result<DeliveryOutcome, Refusal> {
         use input::{send_button_down, send_button_up, send_motion};
         let Aimed { input, aim } = act;
         if synthetic_pointer_is_dropped(input.pid) {
@@ -403,8 +390,9 @@ impl Native {
         let (xid, id) = (aim.xid, cursor::key(&input.call));
         let button = parse_mouse_button(&input.action.button);
         let step_budget = foreground_budget(0);
-        let (from_x, from_y) = rounded(aim.local[0]);
-        let (to_x, to_y) = rounded(*aim.local.last().unwrap_or(&aim.local[0]));
+        let path = DragPath::through(aim.local, input.action.path.step_count());
+        let (from_x, from_y) = rounded(path.start());
+        let (to_x, to_y) = rounded(path.end());
         OVERLAY.send(&id, OverlayCommand::SetPressed(true));
         let pressed = press_x11_drag_start(
             step_budget,

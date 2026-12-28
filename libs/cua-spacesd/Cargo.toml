@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.25.7"
+version = "0.25.8"
 edition = "2021"
 authors = ["TryCua"]
 license = "FSL-1.1-MIT"

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.25.8](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.7...cua-spacesd-v0.25.8) (2026-12-28)
+
+
+### Bug Fixes
+
+* **cua-repo-cache:** keep the repo cache read-only and apart from job caches ([#10882](https://github.com/trycua/cua/issues/10882)) ([f606d05](https://github.com/trycua/cua/commit/f606d053e96049c3f6bd264fbe8cbf04d5d677c1))
+
 ## [0.25.7](https://github.com/trycua/cua/compare/cua-spacesd-v0.25.6...cua-spacesd-v0.25.7) (2026-12-28)
 
 

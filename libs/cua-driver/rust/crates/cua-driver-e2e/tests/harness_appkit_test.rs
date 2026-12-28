@@ -41,6 +41,9 @@ use cua_driver_testkit::observer::{NativeObserver, ObserverBackend, TargetWindow
 use cua_driver_testkit::sentinel::{run_with_background_oracles, ForegroundSentinel};
 use cua_driver_testkit::{Driver, McpDriver, ToolResponse};
 
+#[path = "support/pointer.rs"]
+mod pointer;
+
 #[path = "support/appkit_snapshot_publication.rs"]
 mod snapshot_publication;
 
@@ -3902,4 +3905,44 @@ fn own_menu_window_on_screen(driver: &mut McpDriver, pid: u32) -> bool {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+#[ignore]
+fn harness_appkit_drag_path_px_foreground() {
+    run_case(
+        native_foreground_case(
+            "appkit",
+            "drag_path",
+            Targeting::Px,
+            DriverRoute::MacosCgEventHid,
+        ),
+        |pid, wid, driver| {
+            pointer::stroke(driver, pid, wid, |_, s| element_pixel_frame(s, "sld-value"));
+            Observation::delivered_with_fixture_state(Vec::new())
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_appkit_region_click_px_foreground() {
+    run_case(
+        native_foreground_case(
+            "appkit",
+            "region_click",
+            Targeting::Px,
+            DriverRoute::MacosCgEventHid,
+        ),
+        |pid, wid, driver| {
+            pointer::crop_click(
+                driver,
+                pid,
+                wid,
+                |_, s| element_pixel_frame(s, "btn-increment"),
+                "counter=1",
+            );
+            Observation::delivered_with_fixture_state(Vec::new())
+        },
+    );
 }

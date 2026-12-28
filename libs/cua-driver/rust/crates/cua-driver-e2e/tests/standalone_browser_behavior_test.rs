@@ -1770,6 +1770,56 @@ fn run_with_background_oracles(
     observation
 }
 
+fn run_browser_state(spec: &BrowserSpec) {
+    execute_case(case(&spec.name, "browser_state_snapshot"), |evidence| {
+        let mut fixture = launch_browser(
+            spec,
+            &format!("{}-{}-browser-state", std::env::consts::OS, spec.name),
+        );
+        *evidence = recording_evidence(fixture.driver.recording_dir());
+        let session = format!("browser-state-{}", fixture.pid);
+        run_with_background_oracles(&mut fixture, |fixture| {
+            let (target, tab) = bind(fixture, &session);
+            evaluate(&mut fixture.driver, &session, &target, &tab, INCREMENT);
+            wait_for_text(&fixture.server, "lbl-counter", "counter=1");
+            let response=fixture.driver.call("get_browser_state",serde_json::json!({
+                "session":session,"pid":fixture.pid,"window_id":fixture.window_id,
+                "refresh_target_id":target,"tab_id":tab,"include_snapshot":true,"include_screenshot":true
+            }));
+            assert!(!response.is_error(), "{}", response.text());
+            let state = response.structured();
+            assert_eq!(state["tab_id"], tab);
+            let tree = state["snapshot"].as_str().expect("indexed Chrome tree");
+            assert!(tree.contains("counter=1"), "{tree}");
+            assert!(
+                tree.lines()
+                    .any(|line| line.contains("] button \"Increment\"")
+                        && line.contains("bounds=")
+                        && line.contains("#btn-increment")),
+                "{tree}"
+            );
+            assert!(state["capture_id"].as_str().is_some_and(|s| !s.is_empty()));
+            let encoded = response.raw["result"]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["mimeType"] == "image/png")
+                .expect("CDP image")["data"]
+                .as_str()
+                .unwrap();
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap();
+            let image = image::load_from_memory(&png).expect("valid page PNG");
+            assert_eq!(
+                state["coordinate_space"],
+                serde_json::json!({"width":image.width(),"height":image.height()})
+            );
+            Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+        })
+    });
+}
+
 fn run_roundtrip(spec: &BrowserSpec) {
     let scenario = format!(
         "{}-{}-standalone-roundtrip",
@@ -4634,6 +4684,7 @@ macro_rules! standalone_browser_test {
 }
 
 standalone_browser_test!(standalone_browser_roundtrip, run_roundtrip);
+standalone_browser_test!(standalone_browser_state_snapshot, run_browser_state);
 #[cfg(target_os = "macos")]
 standalone_browser_test!(
     standalone_browser_native_omnibox_select_all,

@@ -25,6 +25,9 @@ use cua_driver_testkit::observer::TargetWindow;
 use cua_driver_testkit::sentinel::run_with_background_oracles;
 use cua_driver_testkit::{ax, harness_app, spawn_in_job, Driver, McpDriver, ToolResponse};
 
+#[path = "support/pointer.rs"]
+mod pointer;
+
 #[path = "harness_gtk3_test/x11_background.rs"]
 mod x11_background;
 
@@ -2056,3 +2059,53 @@ catalog_test!(
         },
     }
 );
+
+#[test]
+#[ignore]
+fn harness_gtk3_drag_path_px_foreground() {
+    run_case(
+        native_foreground_case(
+            "gtk3",
+            "drag_path",
+            Targeting::Px,
+            if DisplayServer::current() == DisplayServer::Wayland {
+                wayland_input_route()
+            } else {
+                DriverRoute::LinuxXTest
+            },
+        ),
+        |pid, wid, driver| {
+            pointer::stroke(driver, pid, wid, |d, s| {
+                element_rect(d, pid, wid, s, "sld-value")
+            });
+            Observation::delivered_with_fixture_state(Vec::new())
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_gtk3_region_click_px_foreground() {
+    run_case(
+        native_foreground_case(
+            "gtk3",
+            "region_click",
+            Targeting::Px,
+            if DisplayServer::current() == DisplayServer::Wayland {
+                wayland_input_route()
+            } else {
+                DriverRoute::LinuxXTest
+            },
+        ),
+        |pid, wid, driver| {
+            pointer::crop_click(
+                driver,
+                pid,
+                wid,
+                |d, s| element_rect(d, pid, wid, s, "btn-increment"),
+                "counter=1",
+            );
+            Observation::delivered_with_fixture_state(Vec::new())
+        },
+    );
+}

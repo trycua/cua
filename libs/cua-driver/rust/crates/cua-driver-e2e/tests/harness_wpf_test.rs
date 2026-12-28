@@ -58,6 +58,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST,
 };
 
+#[path = "support/pointer.rs"]
+mod pointer;
+
 #[path = "support/foreground_text_oracle.rs"]
 mod foreground_text_oracle;
 use foreground_text_oracle::{ascii_escape, normalize_line_endings, stable_text};
@@ -2840,6 +2843,46 @@ fn harness_wpf_invoke_menu_live_path() {
                     .join(" / ")
             );
             println!("✅ harness_wpf_invoke_menu_live_path: menu_action=window_arrange_left");
+            Vec::new()
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_wpf_drag_path_px_foreground() {
+    run_foreground_case(
+        "drag_path",
+        Targeting::Px,
+        DriverRoute::WindowsSendInput,
+        Vec::new(),
+        |pid, wid, driver| {
+            focus_harness(driver, pid, wid);
+            pointer::stroke(driver, pid, wid, |d, s| {
+                pixel_frame(s, "sld-value", window_bounds(d, pid, wid))
+            });
+            Vec::new()
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn harness_wpf_region_click_px_foreground() {
+    run_foreground_case(
+        "region_click",
+        Targeting::Px,
+        DriverRoute::WindowsSendInput,
+        Vec::new(),
+        |pid, wid, driver| {
+            focus_harness(driver, pid, wid);
+            pointer::crop_click(
+                driver,
+                pid,
+                wid,
+                |d, s| pixel_frame(s, "border-click-target", window_bounds(d, pid, wid)),
+                "clicks=1",
+            );
             Vec::new()
         },
     );

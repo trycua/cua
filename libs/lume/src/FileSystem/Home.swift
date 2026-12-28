@@ -4,24 +4,10 @@ import Foundation
 /// Manages the application's home directory and virtual machine directories.
 /// Responsible for creating, accessing, and validating the application's directory structure.
 final class Home {
-    // MARK: - Constants
-
-    private enum Constants {
-        static let defaultDirectoryName = ".lume"
-        static let homeDirPath = "~/\(defaultDirectoryName)"
-    }
-
     // MARK: - Properties
 
-    private var _homeDir: Path
     private let settingsManager: SettingsManager
     private let fileManager: FileManager
-    private var locations: [String: VMLocation] = [:]
-
-    // Current home directory based on default location
-    var homeDir: Path {
-        return _homeDir
-    }
 
     // MARK: - Initialization
 
@@ -31,19 +17,6 @@ final class Home {
     ) {
         self.settingsManager = settingsManager
         self.fileManager = fileManager
-
-        // Get home directory path from settings or use default
-        let settings = settingsManager.getSettings()
-        guard let defaultLocation = settings.defaultLocation else {
-            fatalError("No default VM location found")
-        }
-
-        self._homeDir = Path(defaultLocation.path)
-
-        // Cache all locations
-        for location in settings.vmLocations {
-            locations[location.name] = location
-        }
     }
 
     // MARK: - VM Directory Management
@@ -53,7 +26,7 @@ final class Home {
     /// - Throws: HomeError if directory creation fails
     func createTempVMDirectory() throws -> VMDirectory {
         let uuid = UUID().uuidString
-        let tempDir = homeDir.directory(uuid)
+        let tempDir = Path(try getDefaultLocation().expandedPath).directory(uuid)
 
         Logger.info("Creating temporary directory", metadata: ["path": tempDir.path])
 
@@ -91,33 +64,18 @@ final class Home {
 
         // Check if storage is a direct path
         if let storage = storage, (storage.contains("/") || storage.contains("\\")) {
-            let cleanPath = storage.hasSuffix("/") ? String(storage.dropLast()) : storage
-            let baseDir = Path(cleanPath)
-            return try VMStorage.directory(named: name, in: baseDir)
+            return try VMStorage.directory(named: name, in: Path(storage))
         }
 
-        let location: VMLocation
-
-        if let storage = storage {
-            // Get a specific location
-            guard let loc = locations[storage] else {
-                throw VMLocationError.locationNotFound(name: storage)
-            }
-            location = loc
-        } else {
-            // Use default location
-            let settings = settingsManager.getSettings()
-            guard let defaultLocation = settings.defaultLocation else {
-                throw HomeError.invalidHomeDirectory
-            }
-            location = defaultLocation
-        }
-
+        // Read each time: another Lume process can change the locations.
+        let location =
+            try storage.map(settingsManager.getLocation(name:)) ?? getDefaultLocation()
         let baseDir = Path(location.expandedPath)
         return try VMStorage.directory(named: name, in: baseDir)
     }
     
-    /// Gets a VM directory from a direct file path
+    /// Gets a VM directory from a direct file path. Creates nothing: whatever
+    /// makes a VM there creates the storage directory too.
     ///
     /// - Parameters:
     ///   - name: Name of the VM directory
@@ -126,16 +84,9 @@ final class Home {
     /// - Throws: HomeError if path is invalid
     func getVMDirectoryFromPath(_ name: String, storagePath: String) throws -> VMDirectory {
         let baseDir = Path(storagePath)
-        
-        // Create the directory if it doesn't exist
-        if !fileExists(at: storagePath) {
-            Logger.info("Creating storage directory", metadata: ["path": storagePath])
-            try createVMLocation(at: storagePath)
-        } else if !isValidDirectory(at: storagePath) {
-            // Path exists but isn't a valid directory
+        guard !baseDir.exists() || isValidDirectory(at: baseDir.path) else {
             throw HomeError.invalidHomeDirectory
         }
-        
         return try VMStorage.directory(named: name, in: baseDir)
     }
 
@@ -277,11 +228,7 @@ final class Home {
     ///   - path: Location path
     /// - Throws: Error if location cannot be added
     func addLocation(name: String, path: String) throws {
-        let location = VMLocation(name: name, path: path)
-        try settingsManager.addLocation(location)
-
-        // Update cache
-        locations[name] = location
+        try settingsManager.addLocation(VMLocation(name: name, path: path))
     }
 
     /// Removes a VM location
@@ -289,9 +236,6 @@ final class Home {
     /// - Throws: Error if location cannot be removed
     func removeLocation(name: String) throws {
         try settingsManager.removeLocation(name: name)
-
-        // Update cache
-        locations.removeValue(forKey: name)
     }
 
     /// Sets the default VM location
@@ -299,14 +243,11 @@ final class Home {
     /// - Throws: Error if location cannot be set as default
     func setDefaultLocation(name: String) throws {
         try settingsManager.setDefaultLocation(name: name)
+    }
 
-        // Update home directory
-        guard let location = locations[name] else {
-            throw VMLocationError.locationNotFound(name: name)
-        }
-
-        // Update homeDir to reflect the new default
-        self._homeDir = Path(location.path)
+    /// Makes `path` the "home" location, and that the default one
+    func setHomeDirectory(path: String) throws {
+        try settingsManager.setHomeDirectory(path: path)
     }
 
     /// Gets all available VM locations
@@ -317,29 +258,13 @@ final class Home {
 
     /// Gets the default VM location
     /// - Returns: Default VM location
-    /// - Throws: HomeError if no default location
+    /// - Throws: VMLocationError when the settings name a default that is not a location
     func getDefaultLocation() throws -> VMLocation {
-        guard let location = settingsManager.getSettings().defaultLocation else {
-            throw HomeError.invalidHomeDirectory
+        let settings = settingsManager.getSettings()
+        guard let location = settings.defaultLocation else {
+            throw VMLocationError.locationNotFound(name: settings.defaultLocationName)
         }
         return location
-    }
-
-    // MARK: - Directory Validation
-
-    /// Validates and ensures the existence of all VM locations
-    /// - Throws: HomeError if validation fails or directory creation fails
-    func validateHomeDirectory() throws {
-        let settings = settingsManager.getSettings()
-
-        for location in settings.vmLocations {
-            let path = location.expandedPath
-            if !fileExists(at: path) {
-                try createVMLocation(at: path)
-            } else if !isValidDirectory(at: path) {
-                throw HomeError.invalidHomeDirectory
-            }
-        }
     }
 
     // MARK: - Private Helpers
@@ -386,6 +311,6 @@ struct VMDirectoryWithLocation {
 
 extension Home: CustomStringConvertible {
     var description: String {
-        "Home(path: \(homeDir.path))"
+        "Home(path: \(settingsManager.getSettings().homeDirectory))"
     }
 }

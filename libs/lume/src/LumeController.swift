@@ -310,15 +310,15 @@ final class LumeController {
                 // If storage is specified, only return VMs from that location
                 if storage.contains("/") || storage.contains("\\") {
                     // Direct path - check if it exists
-                    if !FileManager.default.fileExists(atPath: storage) {
+                    let directory = Path(storage)
+                    if !directory.exists() {
                         // Return empty array if the path doesn't exist
                         return []
                     }
 
                     // Try to get all VMs from the specified path
-                    let directoryURL = URL(fileURLWithPath: storage)
                     let contents = try FileManager.default.contentsOfDirectory(
-                        at: directoryURL,
+                        at: directory.url,
                         includingPropertiesForKeys: [.isDirectoryKey],
                         options: .skipsHiddenFiles
                     )
@@ -742,6 +742,8 @@ final class LumeController {
         vncPort: Int = 0,
         networkMode: NetworkMode = .nat
     ) async throws {
+        // Every later lookup normalizes the name too.
+        let name = normalizeVMName(name: name)
         Logger.info(
             "Creating VM",
             metadata: [
@@ -759,7 +761,9 @@ final class LumeController {
             ])
 
         // Validate parameters upfront
-        try validateCreateParameters(name: name, os: os, ipsw: ipsw, storage: storage)
+        try validateCreateParameters(
+            name: name, os: os, cpuCount: cpuCount, memorySize: memorySize, diskSize: diskSize,
+            display: display, ipsw: ipsw, storage: storage)
 
         // Create target VM directory early with provisioning marker
         // so VM appears in list immediately with "provisioning" status
@@ -872,6 +876,8 @@ final class LumeController {
         networkMode: NetworkMode = .nat,
         telemetryTransport: TelemetryTransport = .http
     ) throws {
+        // Every later lookup normalizes the name too.
+        let name = normalizeVMName(name: name)
         Logger.info(
             "Starting async VM creation",
             metadata: [
@@ -882,7 +888,9 @@ final class LumeController {
             ])
 
         // Validate parameters upfront (this checks VM doesn't already exist)
-        try validateCreateParameters(name: name, os: os, ipsw: ipsw, storage: storage)
+        try validateCreateParameters(
+            name: name, os: os, cpuCount: cpuCount, memorySize: memorySize, diskSize: diskSize,
+            display: display, ipsw: ipsw, storage: storage)
 
         // Create VM directory and provisioning marker BEFORE spawning background task
         // so VM appears in list immediately with "provisioning" status
@@ -1245,6 +1253,7 @@ final class LumeController {
             ])
         do {
             // Every value is checked before anything changes.
+            try Self.validateResources(cpu: cpu, memory: memory)
             let newDisplay = try display.map { value in
                 guard let resolution = VMDisplayResolution(string: value) else {
                     throw VMError.invalidDisplayResolution(value)
@@ -1261,6 +1270,8 @@ final class LumeController {
                     options: DiskResizeOptions(
                         backup: !noBackup, keepBackup: keepBackup, dryRun: dryRun))
             }
+            // A dry run changes nothing, whatever else was asked for.
+            if dryRun { return }
             if cpu != nil || memory != nil || newDisplay != nil || newIdentifier != nil
                 || newMacAddress != nil
             {
@@ -1408,7 +1419,9 @@ final class LumeController {
         vsockUnixForwards: [VsockUnixForward] = [],
         telemetryTransport: TelemetryTransport = .cli
     ) async throws {
-        let normalizedName = normalizeVMName(name: name)
+        // `name:tag` is an image, or the VM a pull of it made.
+        let image = name.split(separator: ":").count == 2 ? name : nil
+        let normalizedName = try image.map(Self.defaultVMName(forImage:)) ?? name
         let effectiveDisplayMode = displayMode ?? (noDisplay ? .none : .vnc)
         if let option = VNCPolicy.conflictingOption(
             policy: vncPolicy,
@@ -1442,32 +1455,22 @@ final class LumeController {
             ])
 
         do {
-            // Check if name is an image ref to auto-pull
-            let components = normalizedName.split(separator: ":")
-            if components.count == 2 { // Check if it looks like image:tag
-                // Attempt to validate if VM exists first, suppressing the error
-                // This avoids pulling if the VM already exists, even if name looks like an image ref
-                let vmExists = (try? self.validateVMExists(normalizedName, storage: storage)) != nil
-                if !vmExists {
-                    Logger.info(
-                        "VM not found, attempting to pull image based on name",
-                        metadata: ["imageRef": normalizedName])
-                    // Use the potentially new VM name derived from the image ref
-                    let potentialVMName = String(components[0])
-                    try await pullImage(
-                        image: normalizedName, // Full image ref
-                        name: potentialVMName, // Name derived from image
-                        registry: registry,
-                        organization: organization,
-                        storage: storage
-                    )
-                    // Important: After pull, the effective name might have changed
-                    // We proceed assuming the user wants to run the VM derived from image name
-                    // normalizedName = potentialVMName // Re-assign normalizedName if pull logic creates it
-                    // Note: Current pullImage doesn't return the final VM name, 
-                    // so we assume it matches the name derived from the image.
-                    // This might need refinement if pullImage behaviour changes.
-                }
+            // An image nobody pulled yet is pulled first. With a disk or NVRAM
+            // of its own, the VM needs no image.
+            if let image, diskPath == nil, nvramPath == nil,
+                (try? validateVMExists(normalizedName, storage: storage)) == nil,
+                try !pullTarget(image: image, name: normalizedName, storage: storage).exists()
+            {
+                Logger.info(
+                    "VM not found, attempting to pull image based on name",
+                    metadata: ["imageRef": image])
+                try await pullImage(
+                    image: image,
+                    name: normalizedName,
+                    registry: registry,
+                    organization: organization,
+                    storage: storage
+                )
             }
 
             // Determine effective storage path or name AND get the VMDirectory
@@ -1501,9 +1504,14 @@ final class LumeController {
             } else {
                 // Storage is nil or a named location - validate and get the actual name
                 if hasPathOverrides {
-                    // With overrides, try to find the VM but relax initialized check
-                    let actualLocationName = try? validateVMExists(normalizedName, storage: storage)
+                    // Only config.json is required. A requested location is
+                    // used as it is; another one can have a VM of the same name.
+                    let actualLocationName =
+                        storage ?? (try? validateVMExists(normalizedName))
                     vmDir = try home.getVMDirectory(normalizedName, storage: actualLocationName)
+                    guard vmDir.configPath.exists() else {
+                        throw VMError.notFound(normalizedName)
+                    }
                     effectiveStorage = actualLocationName
                 } else {
                     let actualLocationName = try validateVMExists(normalizedName, storage: storage)
@@ -1552,6 +1560,11 @@ final class LumeController {
             // Load the VM directly using the located VMDirectory and storage context
             let vm = try self.loadVM(vmDir: vmDir, storage: effectiveStorage, diskPath: diskPath, nvramPath: nvramPath)
             vm.telemetryTransport = telemetryTransport
+            // `VM.run` takes one for granted.
+            guard vm.config.macAddress != nil else {
+                throw ValidationError(
+                    "VM '\(normalizedName)' has no MAC address. Set one with 'lume set \(normalizedName) --mac-address random'.")
+            }
 
             // A saved state restores with the MAC address it was saved with:
             // when a running VM already has it (another clone of the same
@@ -1625,7 +1638,7 @@ final class LumeController {
         progressHandler: PullProgressHandler? = nil
     ) async throws {
         do {
-            let vmName = try name ?? Self.defaultVMName(forImage: image)
+            let vmName = try normalizeVMName(name: name ?? Self.defaultVMName(forImage: image))
 
             Logger.info("Pulling \(image)")
             Logger.debug(
@@ -1712,6 +1725,7 @@ final class LumeController {
         singleLayer: Bool = false,
         legacy: Bool = false
     ) async throws {
+        let name = normalizeVMName(name: name)
         do {
             Logger.debug(
                 "Pushing VM to registry",
@@ -1833,11 +1847,9 @@ final class LumeController {
     }
 
     public func setHomeDirectory(_ path: String) throws {
-        // Try to set the home directory in settings
-        try SettingsManager.shared.setHomeDirectory(path: path)
-
-        // Force recreate home instance to use the new path
-        try home.validateHomeDirectory()
+        // Checks the path before it saves it. The other locations do not
+        // matter here: one can be on a volume that is not mounted.
+        try home.setHomeDirectory(path: path)
 
         Logger.info("Home directory updated", metadata: ["path": path])
     }
@@ -1975,8 +1987,17 @@ final class LumeController {
     // MARK: - Validation Methods
 
     private func validateCreateParameters(
-        name: String, os: String, ipsw: String?, storage: String?
+        name: String, os: String, cpuCount: Int, memorySize: UInt64, diskSize: UInt64,
+        display: String, ipsw: String?, storage: String?
     ) throws {
+        try Self.validateResources(cpu: cpuCount, memory: memorySize)
+        guard diskSize > 0 else {
+            throw ValidationError("The disk size must be greater than zero")
+        }
+        // `VMConfig` would quietly use its default instead.
+        guard VMDisplayResolution(string: display) != nil else {
+            throw VMError.invalidDisplayResolution(display)
+        }
         if os.lowercased() == "macos" {
             guard let ipsw = ipsw else {
                 throw ValidationError("IPSW path required for macOS VM")
@@ -1995,6 +2016,16 @@ final class LumeController {
         let vmDir: VMDirectory = try home.getVMDirectory(name, storage: storage)
         if vmDir.exists() {
             throw VMError.alreadyExists(name)
+        }
+    }
+
+    /// Without a CPU or without memory, a VM cannot start.
+    private static func validateResources(cpu: Int?, memory: UInt64?) throws {
+        if let cpu, cpu < 1 {
+            throw ValidationError("The CPU count must be at least 1, got \(cpu)")
+        }
+        if let memory, memory == 0 {
+            throw ValidationError("The memory size must be greater than zero")
         }
     }
 
@@ -2033,9 +2064,11 @@ final class LumeController {
 
         // If no location specified, try to find the VM in any location
         let allVMs = try home.getAllVMDirectories()
-        if let foundVM = allVMs.first(where: { $0.directory.name == name }) {
-            // VM found, return its location
-            return foundVM.locationName
+        let locations = allVMs.filter { $0.directory.name == name }.map(\.locationName)
+        if !locations.isEmpty {
+            // The default location goes first, wherever the settings list it.
+            let defaultLocation = try? home.getDefaultLocation().name
+            return locations.first { $0 == defaultLocation } ?? locations[0]
         }
 
         // A name that cannot be a VM, or a symbolic link in its place, says so.
@@ -2142,7 +2175,7 @@ final class LumeController {
     /// The VM directory a pull of `image` ends up in: what `PullProgressTracker`
     /// takes to tell apart pulls into VMs that share a name.
     func pullTarget(image: String, name: String?, storage: String?) throws -> VMDirectory {
-        let vmName = try name ?? Self.defaultVMName(forImage: image)
+        let vmName = try normalizeVMName(name: name ?? Self.defaultVMName(forImage: image))
         if let storage, Self.isPath(storage) {
             return try home.getVMDirectoryFromPath(vmName, storagePath: storage)
         }
@@ -2216,19 +2249,6 @@ final class LumeController {
         // Determine if storage is a path or a named storage location
         let vmDir: VMDirectory
         if let storage = storage, storage.contains("/") || storage.contains("\\") {
-            // Create the base directory if it doesn't exist
-            if !FileManager.default.fileExists(atPath: storage) {
-                Logger.info("Creating VM storage directory", metadata: ["path": storage])
-                do {
-                    try FileManager.default.createDirectory(
-                        atPath: storage,
-                        withIntermediateDirectories: true
-                    )
-                } catch {
-                    throw HomeError.directoryCreationFailed(path: storage)
-                }
-            }
-
             // Use getVMDirectoryFromPath for direct paths
             vmDir = try home.getVMDirectoryFromPath(name, storagePath: storage)
         } else {

@@ -95,6 +95,80 @@ struct SettingsFileTests {
         #expect(try String(contentsOf: file, encoding: .utf8) == text)
     }
 
+    @Test("a file that cannot be read sends no telemetry, as it may turn it off")
+    func unreadableFileKeepsTelemetryOff() throws {
+        try "telemetryEnabled: false\nregistry: [\n  : :".write(
+            to: file, atomically: true, encoding: .utf8)
+        #expect(!manager.isTelemetryEnabled())
+    }
+
+    @Test("changes made at the same time are all kept")
+    func concurrentChanges() throws {
+        let home = folder.url
+        let count = 24
+        // One manager each, as separate processes have.
+        DispatchQueue.concurrentPerform(iterations: count) { index in
+            let manager = SettingsManager(layout: {
+                LumeLayout.resolve(
+                    channel: .local, environment: ["LUME_HOME": home.path], userHome: home)
+            })
+            do {
+                try manager.addLocation(
+                    VMLocation(name: "vms-\(index)", path: home.appendingPathComponent("\(index)").path))
+            } catch {
+                Issue.record(error)
+            }
+        }
+        let names = manager.getSettings().vmLocations.map(\.name)
+        #expect(Swift.Set(names) == Swift.Set((0..<count).map { "vms-\($0)" } + ["home"]))
+        #expect(names.count == count + 1)
+    }
+
+    @Test("a location name that means something else, or spans lines, is refused",
+          arguments: ["ephemeral", "name\n", "a/b", "", "a b"])
+    func locationNames(name: String) throws {
+        #expect(throws: VMLocationError.self) {
+            try manager.addLocation(VMLocation(name: name, path: folder.url.path))
+        }
+        #expect(manager.getSettings().vmLocations.map(\.name) == ["home"])
+    }
+
+    @Test("relative paths are saved as absolute ones")
+    func relativePaths() throws {
+        // Leads to the folder from whatever the working directory is.
+        let up = String(
+            repeating: "../",
+            count: URL(fileURLWithPath: FileManager.default.currentDirectoryPath).pathComponents.count)
+        let folder = folder.url.resolvingSymlinksInPath().path
+        let relative = up + folder.dropFirst()
+        try manager.addLocation(VMLocation(name: "vms", path: "\(relative)/vms"))
+        try manager.setCacheDirectory(path: "\(relative)/cache")
+        let settings = manager.getSettings()
+        for path in [try manager.getLocation(name: "vms").path, settings.cacheDirectory] {
+            #expect(path.hasPrefix("/"))
+            #expect(!path.contains(".."))
+            #expect(FileManager.default.fileExists(atPath: path))
+        }
+    }
+
+    @Test("a new home directory is the default one, whichever was before")
+    func homeDirectoryBecomesDefault() throws {
+        let other = folder.url.appendingPathComponent("other").path
+        let home = folder.url.appendingPathComponent("new-home").path
+        try manager.addLocation(VMLocation(name: "other", path: other))
+        try manager.setDefaultLocation(name: "other")
+        try manager.setHomeDirectory(path: home)
+        #expect(manager.getSettings().homeDirectory == home)
+        #expect(try manager.getLocation(name: "other").path == other)
+    }
+
+    @Test("without a default in the file, a location in it is the default")
+    func missingDefault() throws {
+        try "vmLocations:\n  - name: \"ssd\"\n    path: \"/ssd\"\n".write(
+            to: file, atomically: true, encoding: .utf8)
+        #expect(manager.getSettings().defaultLocation?.path == "/ssd")
+    }
+
     @Test("debug output has no secret")
     func debugOutput() throws {
         try manager.saveSettings(settings(apiKey: "hunter2"))

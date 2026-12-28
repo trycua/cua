@@ -72,6 +72,9 @@ struct GuestVolumeTests {
         #expect(try volume.list("a/b").isEmpty)
         try volume.createDirectory("a/b", mode: 0o750)
         #expect(try volume.permissions("a/b") == 0o750)
+        // An existing directory keeps its mode.
+        try volume.createDirectory("a/b", mode: 0o755)
+        #expect(try volume.permissions("a/b") == 0o750)
         try volume.write(Data("first, longer".utf8), to: "a/b/file", mode: 0o400)
         #expect(try volume.permissions("a/b/file") == 0o400)
 
@@ -137,6 +140,47 @@ struct GuestVolumeTests {
         #expect(try plist("private/var/db/com.apple.xpc.launchd/disabled.plist")["com.openssh.sshd"] as? Bool == false)
         #expect(FileManager.default.fileExists(atPath: fixture.path("private/etc/kcpassword").path))
         #expect(FileManager.default.fileExists(atPath: fixture.path("Users/lume/Downloads").path))
+    }
+
+    @Test("the patcher leaves the guest's private directories private")
+    @MainActor
+    func patcherKeepsDirectoryModes() throws {
+        try fixture.makeDataVolume()
+        let directories = [
+            "private/var/db/dslocal/nodes/Default/users", "private/var/db/dslocal/nodes/Default/groups",
+            "Users/lume/Library/Preferences", "Users/lume/Documents", "Users/lume",
+        ]
+        for directory in directories {
+            let url = fixture.path(directory)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        }
+        try MacOSOfflineSetupPatcher().patchMountedDataVolume(at: fixture.volume)
+        let volume = try GuestVolume(at: fixture.volume)
+        for directory in directories {
+            #expect(try volume.permissions(directory) == 0o700, "\(directory)")
+        }
+        #expect(try volume.permissions("Users/lume/Downloads") == 0o755)
+    }
+
+    @Test("a lume user the guest already has keeps its UID")
+    @MainActor
+    func patcherKeepsUID() throws {
+        try fixture.makeDataVolume()
+        let users = "private/var/db/dslocal/nodes/Default/users"
+        try fixture.writePlist(["uid": ["501"]], to: fixture.path("\(users)/other.plist"))
+        try fixture.writePlist(
+            ["uid": ["502"], "generateduid": ["LUME-UUID"]], to: fixture.path("\(users)/lume.plist"))
+        try MacOSOfflineSetupPatcher().patchMountedDataVolume(at: fixture.volume)
+
+        let record = try #require(
+            try PropertyListSerialization.propertyList(
+                from: Data(contentsOf: fixture.path("\(users)/lume.plist")), format: nil) as? [String: Any])
+        #expect(record["uid"] as? [String] == ["502"])
+        #expect(record["generateduid"] as? [String] == ["LUME-UUID"])
+        #expect(
+            try String(contentsOf: fixture.path("Users/lume/.CFUserTextEncoding"), encoding: .utf8)
+                == "0x1F6:0x0:0x0\n")
     }
 
     @Test("the patcher stops at a link and changes nothing on the host",

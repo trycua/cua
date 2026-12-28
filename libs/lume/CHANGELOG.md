@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.11.13](https://github.com/trycua/cua/compare/lume-v0.11.12...lume-v0.11.13) (2026-12-28)
+
+
+### Bug Fixes
+
+* **lume:** harden update --apply, size parsing and GCS API key input ([#10948](https://github.com/trycua/cua/issues/10948)) ([acada30](https://github.com/trycua/cua/commit/acada30db88541ef7b1498a3b9c762d0487ff115))
+* **lume:** keep private VM files out of GCS images and bound registry I/O ([#10944](https://github.com/trycua/cua/issues/10944)) ([ad1db71](https://github.com/trycua/cua/commit/ad1db71136ee4dcdf7e3e1b9b1ba4393582befe5))
+* **lume:** lock and identify VMs by directory for every operation ([#10950](https://github.com/trycua/cua/issues/10950)) ([e96fecf](https://github.com/trycua/cua/commit/e96fecf5d6845cbc112fac11e0cada1ef5dfdb2f))
+* **lume:** stop on failed disk detach, unsafe GPTs and failed setup commands ([#10946](https://github.com/trycua/cua/issues/10946)) ([09aad73](https://github.com/trycua/cua/commit/09aad733731ea4aada756501f425654892a862c8))
+
 ## [0.11.12](https://github.com/trycua/cua/compare/lume-v0.11.11...lume-v0.11.12) (2026-12-28)
 
 

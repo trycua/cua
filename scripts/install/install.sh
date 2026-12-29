@@ -259,7 +259,10 @@ tel_bool() {
 tel_config() {
     f="${CUA_HOME:-$HOME/.cua}/config.toml"
     [ -e "$f" ] || return 0
-    [ -f "$f" ] && [ -r "$f" ] || { echo off; return 0; }
+    [ -f "$f" ] && [ -r "$f" ] || {
+        echo off
+        return 0
+    }
     awk '
         function switch_of(v, q, end) {
             q = substr(v, 1, 1)

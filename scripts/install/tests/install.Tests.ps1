@@ -333,6 +333,8 @@ exit 0
         try { Install-CuaFile $source $target } finally { $held.Dispose() }
         Get-Content -Raw -LiteralPath $target | Should -Be 'new'
 
+        $realMoveItem = Get-Command Move-Item -CommandType Cmdlet
+        Mock Move-Item { & $realMoveItem @PesterBoundParameters }
         Mock Move-Item { throw 'disk full' } -ParameterFilter { $Destination -eq $target -and $LiteralPath -like '*.new-*' }
         Set-Content -LiteralPath $source -Value 'newer' -NoNewline
         { Install-CuaFile $source $target } | Should -Throw '*disk full*'

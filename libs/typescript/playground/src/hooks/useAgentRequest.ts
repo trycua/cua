@@ -58,6 +58,18 @@ function resolveMaxSteps(maxSteps: number | undefined): number {
     : DEFAULT_MAX_AGENT_STEPS;
 }
 
+/** Wait for an adapter, which cannot be cancelled, but no longer than until the run is aborted. */
+function untilAborted<T>(result: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    if (signal.aborted) onAbort();
+    signal.addEventListener('abort', onAbort, { once: true });
+    Promise.resolve(result)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
 /**
  * Hook for making agent requests.
  * Handles the agent loop, abort handling, and retry logic.
@@ -200,8 +212,8 @@ export function useAgentRequest() {
 
       // Ask the adapter each time: the computer may have been removed since the chat was saved, in
       // another tab, or while this run was going.
-      const computer = findChatComputer(run.computer, await adapters.computer.listComputers());
-      signal.throwIfAborted();
+      const computers = await untilAborted(adapters.computer.listComputers(), signal);
+      const computer = findChatComputer(run.computer, computers);
       if (!computer) {
         throw new Error(
           `The sandbox "${getComputerName(run.computer)}" has been removed, so the request was not sent. Select another sandbox to continue.`
@@ -214,8 +226,10 @@ export function useAgentRequest() {
       }
       const agentUrl = requireSecureAgentUrl(computer.agentUrl);
 
-      const inferenceConfig = await adapters.inference.getConfig(computer, model);
-      signal.throwIfAborted();
+      const inferenceConfig = await untilAborted(
+        adapters.inference.getConfig(computer, model),
+        signal
+      );
 
       // The inference API URL goes in env, not as the agent server URL
       const env: Record<string, string> = { ...inferenceConfig.env };
@@ -311,17 +325,21 @@ export function useAgentRequest() {
           }
           run.iterationCount += 1;
 
-          if (res?.status === 'failed' && res.error) {
+          // A failure can come without a reason: servers send the text of the exception, which can
+          // be empty. Going on would send the failed step again, up to the step limit.
+          const failed = res.status === 'failed';
+          if (failed || !res.output) {
             trackTrajectoryFailed({ model, errorType: 'agent_error' });
             endRun(run);
             if (!agentRuns.isSuperseded(run)) {
-              showError(chatId, res.error);
+              showError(
+                chatId,
+                res.error ||
+                  (failed
+                    ? 'The agent failed without giving a reason.'
+                    : 'The agent sent no reply.')
+              );
             }
-            return;
-          }
-
-          if (!res?.output) {
-            endRun(run);
             return;
           }
 

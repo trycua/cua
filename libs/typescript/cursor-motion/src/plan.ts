@@ -7,6 +7,7 @@ import {
   lerp,
   pointerForAnchor,
   pt,
+  requireFinite,
   wrapAngle,
   type Pt,
   type Rect,
@@ -363,11 +364,16 @@ function resolve(req: MoveRequest): Resolved {
   const r = req.target;
   const known = !!r && r.every((v) => Number.isFinite(v)) && r[2] > 0 && r[3] > 0;
   const h = DEFAULT_TARGET_PT / 2;
+  const fromHeading = req.fromHeading ?? REST_HEADING;
+  const endHeading = req.endHeading ?? REST_HEADING;
+  requireFinite('from', req.from.x, req.from.y);
+  requireFinite('to', req.to.x, req.to.y);
+  requireFinite('heading', fromHeading, endHeading);
   return {
     from: req.from,
     to: req.to,
-    fromHeading: req.fromHeading ?? REST_HEADING,
-    endHeading: req.endHeading ?? REST_HEADING,
+    fromHeading,
+    endHeading,
     target: known
       ? (r as Rect)
       : [req.to.x - h, req.to.y - h, DEFAULT_TARGET_PT, DEFAULT_TARGET_PT],

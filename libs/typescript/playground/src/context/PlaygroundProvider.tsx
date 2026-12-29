@@ -258,6 +258,10 @@ export function PlaygroundProvider({
     if (initialChats) dispatch({ type: 'MERGE_CHATS', payload: initialChats });
   }, [initialChats, dispatch]);
 
+  // The adapters the chats in the state belong to
+  const chatsAdaptersRef = useRef(adapters);
+  const initializeFailedRef = useRef(false);
+
   // Initialize from adapters
   useEffect(() => {
     // Set when other adapters replace these: a slow answer must not show the previous user's data
@@ -272,7 +276,13 @@ export function PlaygroundProvider({
         ]);
         if (cancelled) return;
 
-        dispatch({ type: 'SET_CHATS', payload: initialChatsRef.current ?? chats });
+        // Other adapters can belong to another user, so their chats replace the current ones.
+        // Otherwise keep the chats that arrived from elsewhere while this was loading.
+        dispatch({
+          type: chatsAdaptersRef.current === adapters ? 'MERGE_CHATS' : 'SET_CHATS',
+          payload: initialChatsRef.current ?? chats,
+        });
+        chatsAdaptersRef.current = adapters;
         dispatch({ type: 'SET_COMPUTERS', payload: computers });
         dispatch({ type: 'SET_MODELS', payload: models });
 
@@ -286,10 +296,15 @@ export function PlaygroundProvider({
           dispatch({ type: 'SET_SELECTED_MODEL', payload: models[0].models[0].id });
         }
 
+        if (initializeFailedRef.current) {
+          initializeFailedRef.current = false;
+          dispatch({ type: 'SET_ERROR', payload: null });
+        }
         dispatch({ type: 'SET_LOADING', payload: false });
         dispatch({ type: 'SET_INITIALIZED', payload: true });
       } catch (error) {
         if (cancelled) return;
+        initializeFailedRef.current = true;
         dispatch({
           type: 'SET_ERROR',
           payload: error instanceof Error ? error.message : 'Failed to initialize',

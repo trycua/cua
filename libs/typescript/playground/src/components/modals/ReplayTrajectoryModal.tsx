@@ -3,6 +3,7 @@ import { memo, useEffect, useRef, useState } from 'react';
 import TrajectoryViewer from '../TrajectoryViewer';
 import { usePlaygroundTelemetry } from '../../telemetry';
 import { fetchBounded } from '../../utils/boundedFetch';
+import { getErrorMessage } from '../../utils/errors';
 import { inferRuns } from '../../utils/trajectory';
 import type { AgentMessage } from '../../types';
 
@@ -59,6 +60,7 @@ function ReplayTrajectory({
   const [runs, setRuns] = useState<RunSummary[]>([]);
   const [selectedRunIndex, setSelectedRunIndex] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [trajectoryFiles, setTrajectoryFiles] = useState<File[] | null>(null);
   const [generatingTrajectory, setGeneratingTrajectory] = useState(false);
   const [trajectoryKey, setTrajectoryKey] = useState(0);
@@ -126,7 +128,9 @@ function ReplayTrajectory({
           }
         }
       } catch (error) {
-        if (!signal.aborted) console.error('Failed to fetch runs:', error);
+        if (signal.aborted) return;
+        console.error('Failed to fetch runs:', error);
+        setError(getErrorMessage(error));
       } finally {
         if (!signal.aborted) setLoading(false);
       }
@@ -145,6 +149,7 @@ function ReplayTrajectory({
     const generateTrajectory = async (runIndex: number) => {
       setGeneratingTrajectory(true);
       setTrajectoryFiles(null);
+      setError(null);
 
       try {
         const { response, body } = await fetchBounded(`/api/chat/${sessionId}/export`, {
@@ -214,7 +219,9 @@ function ReplayTrajectory({
         setTrajectoryKey((prev) => prev + 1);
         trackReplayedRef.current({ runIndex });
       } catch (error) {
-        if (!signal.aborted) console.error('Failed to generate trajectory:', error);
+        if (signal.aborted) return;
+        console.error('Failed to generate trajectory:', error);
+        setError(getErrorMessage(error));
       } finally {
         if (!signal.aborted) setGeneratingTrajectory(false);
       }
@@ -288,6 +295,13 @@ function ReplayTrajectory({
                   Loading trajectory data...
                 </p>
               </div>
+            </div>
+          ) : error && selectedRun?.screenshotCount !== 0 ? (
+            <div role="alert" className="py-8 text-center text-sm">
+              <p className="font-medium text-neutral-900 dark:text-white">
+                Could not load this trajectory
+              </p>
+              <p className="mt-1 text-neutral-600 dark:text-neutral-400">{error}</p>
             </div>
           ) : runs.length === 0 ? (
             <div className="flex items-center justify-center py-8">

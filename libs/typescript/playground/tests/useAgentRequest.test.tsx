@@ -337,6 +337,43 @@ describe('saving', () => {
   });
 });
 
+describe('a step that cannot continue', () => {
+  it('stops after a failure without a reason instead of sending the step again', async () => {
+    await mount([computer('one')], { maxAgentSteps: 5 });
+    fetchMock.mockImplementation(
+      async () => new Response(JSON.stringify({ status: 'failed', error: '', output: [] }))
+    );
+    await send('go');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(probe.chat.chatError?.message).toBe('The agent failed without giving a reason.');
+    expect(probe.playground.state.generatingChatIds.size).toBe(0);
+  });
+
+  it.each([
+    [{ error: 'Out of credits' }, 'Out of credits'],
+    [{ status: 'completed' }, 'The agent sent no reply.'],
+  ])('shows why there is no output in %j', async (body, message) => {
+    await mount([computer('one')]);
+    fetchMock.mockResolvedValue(new Response(JSON.stringify(body)));
+    await send('go');
+    expect(probe.chat.chatError?.message).toBe(message);
+  });
+
+  it('reports a timeout when an adapter never answers', async () => {
+    await mount([computer('one')]);
+    vi.useFakeTimers();
+    try {
+      getConfig.mockReturnValueOnce(new Promise(() => {}));
+      await send('go');
+      await act(async () => vi.advanceTimersByTimeAsync(60_000));
+      expect(probe.chat.chatError?.message).toBe('Request timed out.');
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('repeating a step', () => {
   it('leaves an unknown outcome to the user and keeps its idempotency key', async () => {
     await mount([computer('one')]);

@@ -413,7 +413,8 @@ class SourceTests(unittest.TestCase):
         # setup.exe and .msi alike: the check is not inside a branch.
         self.assertRegex(app, r"(?m)^    Assert-Authenticode \$file")
         cli = self.function("Install-Cli")
-        self.assertLess(cli.index("Assert-Authenticode"), cli.index("Copy-Item"))
+        self.assertLess(cli.index("Assert-Authenticode"), cli.index("Install-CuaFile"))
+        self.assertNotIn("Copy-Item", cli)
 
     def test_the_publisher_is_fixed(self):
         self.assertEqual(re.findall(r"^\$AuthenticodePublisher = (.*)$", self.source, re.M), ["'Cua AI, Inc.'"])

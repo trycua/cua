@@ -171,6 +171,46 @@ const failedCheck = (detail: string): DriveCheckInput => ({ ok: false, reachable
 
 const EMPTY_STORAGE_STATE: StorageState = { form: {}, dirty: false, busy: false, request: null, check: null, error: null };
 
+/**
+ * Choices saved one by one, each answered with the whole setting: an older
+ * choice's answer never shows over a newer one, and a refused one goes back
+ * to what was last saved, not to what showed before it.
+ */
+class Choices<T> {
+  private made = 0;
+  private answered = 0;
+  private pending = 0;
+
+  constructor(public saved: T) {}
+
+  /** A read starts: whether its answer is still current, as no choice was under way or made since. */
+  reading(): () => boolean {
+    const at = this.made;
+    const quiet = this.pending === 0;
+    return () => quiet && at === this.made;
+  }
+
+  /** A choice was made. Both answers say whether to show `saved` now (no newer choice is shown). */
+  choose(): { saved(value: T): boolean; refused(): boolean } {
+    const mine = ++this.made;
+    this.pending++;
+    return {
+      saved: (value) => {
+        this.pending--;
+        if (mine > this.answered) {
+          this.answered = mine;
+          this.saved = value;
+        }
+        return mine === this.made;
+      },
+      refused: () => {
+        this.pending--;
+        return mine === this.made;
+      },
+    };
+  }
+}
+
 export class SettingsFeature {
   private readonly adapter: DataAdapter;
   private readonly core: CoreClient;
@@ -201,11 +241,16 @@ export class SettingsFeature {
   private update: UpdateState | undefined;
   private updateInstalling = false;
   private experiments: Experiments = {};
+  private readonly aboutChoices = new Choices<AboutInput | undefined>(undefined);
+  private readonly experimentChoices = new Choices<Experiments>({});
   private loginItem: LoginItemInput | undefined;
   private devices: DevicesInput | undefined;
   private devicesNow: number | undefined;
   private enroll: EnrollState | null = null;
   private approve: ApproveSheetState | null = null;
+  /** Bumped whenever the sheet opens or closes: an answer for the one before leaves the one shown alone. */
+  private enrollSheet = 0;
+  private approveSheet = 0;
   private devicesBusy = false;
   private devicesError: string | null = null;
   /** Re-verifications the user put off ("Not Now"). */
@@ -275,9 +320,10 @@ export class SettingsFeature {
       const pinned = () => this.pinned.has(name);
       switch (name) {
         case "about": {
+          const current = this.aboutChoices.reading();
           const about = await this.adapter.call("about.get", {});
           if (pinned()) return;
-          this.about = about;
+          if (current()) this.about = this.aboutChoices.saved = about;
           break;
         }
         case "update": {
@@ -290,9 +336,10 @@ export class SettingsFeature {
           break;
         }
         case "experiments": {
+          const current = this.experimentChoices.reading();
           const experiments = await this.adapter.call("experiments.get", {});
           if (pinned()) return;
-          this.experiments = experiments;
+          if (current()) this.experiments = this.experimentChoices.saved = experiments;
           break;
         }
         case "loginItem": {
@@ -338,7 +385,7 @@ export class SettingsFeature {
   private accountLeft(): void {
     if (this.disposed || this.pinned.has("devices")) return;
     this.devices = undefined;
-    this.approve = null;
+    this.showApproval(null);
     this.dismissed.clear();
     this.devicesError = null;
     this.set("devices", { data: undefined, isLoading: this.ensured.has("devices"), error: null });
@@ -441,16 +488,16 @@ export class SettingsFeature {
   /* ---- About ---- */
 
   async setAbout(patch: { autoCheck?: boolean; autoInstall?: boolean; channel?: AboutInput["channel"] }): Promise<void> {
-    const before = this.about;
-    if (before) {
-      this.about = { ...before, ...patch };
+    if (this.about) {
+      this.about = { ...this.about, ...patch };
       this.publish("about");
     }
+    const chosen = this.aboutChoices.choose();
     try {
-      this.about = await this.adapter.call("about.set", patch);
+      if (chosen.saved(await this.adapter.call("about.set", patch))) this.about = this.aboutChoices.saved;
       this.publish("about");
     } catch (e) {
-      this.about = before;
+      if (chosen.refused()) this.about = this.aboutChoices.saved;
       if (isUnsupported(e)) this.aboutCanChange = false;
       this.publish("about");
       throw toError(e);
@@ -482,16 +529,16 @@ export class SettingsFeature {
   /* ---- Experiments ---- */
 
   async chooseExperiment(row: string, option: string): Promise<void> {
-    const before = this.experiments;
-    const next = chooseExperiment(this.core, before, row, option);
-    if (JSON.stringify(next) === JSON.stringify(before)) return;
+    const next = chooseExperiment(this.core, this.experiments, row, option);
+    if (JSON.stringify(next) === JSON.stringify(this.experiments)) return;
     this.experiments = next;
     this.publish("experiments");
+    const chosen = this.experimentChoices.choose();
     try {
-      this.experiments = await this.adapter.call("experiments.set", { experiments: next });
+      if (chosen.saved(await this.adapter.call("experiments.set", { experiments: next }))) this.experiments = this.experimentChoices.saved;
       this.publish("experiments");
     } catch (e) {
-      this.experiments = before;
+      if (chosen.refused()) this.experiments = this.experimentChoices.saved;
       this.publish("experiments");
       throw toError(e);
     }
@@ -535,30 +582,34 @@ export class SettingsFeature {
   }
 
   startEnroll(): void {
+    this.enrollSheet++;
     this.enroll = enrollInitial(this.core);
     this.publish("devices");
   }
 
   closeEnroll(): void {
+    this.enrollSheet++;
     this.enroll = null;
     this.publish("devices");
   }
 
   backEnroll(): void {
     if (!this.enroll) return;
+    this.enrollSheet++;
     this.enroll = enrollReduce(this.core, this.enroll, { type: "back" });
     this.publish("devices");
   }
 
   /** "Sign in again" or "Approve from another device" (`DevicesModel.chooseEnroll`). */
   async chooseEnroll(method: EnrollMethod): Promise<void> {
+    const sheet = this.enrollSheet;
     const send = (action: Parameters<typeof enrollReduce>[2]) => {
-      if (!this.enroll) return;
+      if (!this.enroll || sheet !== this.enrollSheet) return;
       this.enroll = enrollReduce(this.core, this.enroll, action);
       this.publish("devices");
     };
     // Read fresh after each await: the sheet may have moved or closed.
-    const phase = (): EnrollState["phase"] | undefined => this.enroll?.phase;
+    const phase = (): EnrollState["phase"] | undefined => (sheet === this.enrollSheet ? this.enroll?.phase : undefined);
     send({ type: "choose", method });
     if (phase() === "signing-in") {
       const ok = await this.signInAgain();
@@ -567,10 +618,11 @@ export class SettingsFeature {
       send({ type: "signed-in" });
     }
     if (phase() !== "registering") return;
+    const left = accountWatch();
     try {
       const r = await this.adapter.call("devices.enroll", {});
       send({ type: "registered", enrolled: r.enrolled, code: r.code });
-      if (this.devices && !r.enrolled) this.devices = { ...this.devices, pendingCode: r.code };
+      if (this.devices && !r.enrolled && !left()) this.devices = { ...this.devices, pendingCode: r.code };
     } catch (e) {
       return send({ type: "failed", error: message(e) });
     }
@@ -601,16 +653,22 @@ export class SettingsFeature {
     });
   }
 
+  /** Opens the approval sheet, or closes it (null); an answer for the one before no longer reaches it. */
+  private showApproval(sheet: ApproveSheetState | null): void {
+    this.approveSheet++;
+    this.approve = sheet;
+  }
+
   /** The row's Approve… (the prompt for that device). */
   openApproval(deviceId: string): void {
     const prompt = this.currentDevicesView()?.approvals.find((p) => p.deviceId === deviceId);
     if (!prompt) return;
-    this.approve = approveOpen(this.core, prompt);
+    this.showApproval(approveOpen(this.core, prompt));
     this.publish("devices");
   }
 
   closeApproval(): void {
-    this.approve = null;
+    this.showApproval(null);
     this.publish("devices");
   }
 
@@ -623,15 +681,16 @@ export class SettingsFeature {
     const prompt = this.currentDevicesView()?.approvals.find((p) => p.deviceId === deviceId);
     if (!prompt) return;
     // The by-id request is what the core makes of an approval that needs no code.
-    this.approve = approveOpen(this.core, { ...prompt, expired: true });
+    this.showApproval(approveOpen(this.core, { ...prompt, expired: true }));
+    const sheet = this.approveSheet;
     this.publish("devices");
-    await this.approveDevice();
-    const failed = this.approve ? approveView(this.core, this.approve, this.devicesList())?.error : null;
-    if (failed) {
-      this.approve = null;
+    const failed = await this.approveDevice();
+    if (failed === null) return;
+    if (sheet === this.approveSheet) {
+      this.showApproval(null);
       this.publish("devices");
-      throw new Error(failed);
     }
+    throw new Error(failed);
   }
 
   setApprovalCode(code: string): void {
@@ -640,25 +699,27 @@ export class SettingsFeature {
     this.publish("devices");
   }
 
-  /** Approve: the host asks for presence, then the relay (`DevicesModel.approve`). */
-  async approveDevice(): Promise<void> {
+  /** Approve: the host asks for presence, then the relay (`DevicesModel.approve`). Resolves to why it failed, or null. */
+  async approveDevice(): Promise<string | null> {
     const s = this.approve;
-    if (!s) return;
+    if (!s) return null;
+    const sheet = this.approveSheet;
     const list = this.devicesList();
     const next = approveReduce(this.core, s, { type: "submit" }, list);
     const request = approveView(this.core, next, list)?.request;
-    if (!next.busy || !request) return;
+    if (!next.busy || !request) return approveView(this.core, next, list)?.error || null;
     this.approve = next;
     this.publish("devices");
     try {
       await this.adapter.call("devices.approve", { code: request.code, deviceId: request.deviceId });
     } catch (e) {
-      if (this.approve) this.approve = approveReduce(this.core, this.approve, { type: "failed", error: message(e) }, list);
+      if (this.approve && sheet === this.approveSheet) this.approve = approveReduce(this.core, this.approve, { type: "failed", error: message(e) }, list);
       this.publish("devices");
-      return;
+      return message(e);
     }
-    this.approve = null;
+    if (sheet === this.approveSheet) this.showApproval(null);
     await this.refresh("devices");
+    return null;
   }
 
   /** The sheet's Deny (revokes a new device) or Not Now (re-verification). */
@@ -666,7 +727,7 @@ export class SettingsFeature {
     const s = this.approve;
     if (!s) return;
     const view = approveView(this.core, s, this.devicesList());
-    this.approve = null;
+    this.showApproval(null);
     this.publish("devices");
     if (!view?.denyRevokes) {
       this.dismissed.add(s.deviceId);
@@ -706,13 +767,15 @@ export class SettingsFeature {
   }
 
   private async deviceAction(f: () => Promise<unknown>): Promise<void> {
+    const left = accountWatch();
     this.devicesBusy = true;
     this.devicesError = null;
     this.publish("devices");
     try {
       await f();
     } catch (e) {
-      this.devicesError = message(e);
+      // Another account's page now: what failed was not its device.
+      if (!left()) this.devicesError = message(e);
     }
     this.devicesBusy = false;
     await this.refresh("devices");

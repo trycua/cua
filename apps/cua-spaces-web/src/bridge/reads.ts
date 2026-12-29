@@ -29,6 +29,11 @@ export class Reads<Name extends string> {
     return p;
   }
 
+  /** Whether the read of `name` on its way was asked for again since: its answer may be from before a change, and another follows. */
+  overtaken(name: Name): boolean {
+    return this.next.has(name);
+  }
+
   /** A read that starts now or later, never one that started before this call. */
   fresh(name: Name): Promise<void> {
     const running = this.running.get(name);

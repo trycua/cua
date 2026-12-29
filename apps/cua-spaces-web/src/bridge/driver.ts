@@ -15,6 +15,7 @@ import { useCallback, useContext, useEffect, useState, useSyncExternalStore } fr
 import { HostError, isUnsupported, type DataAdapter } from "./adapter";
 import { BridgeContext } from "./BridgeProvider";
 import type { DriverConfig, DriverConfigValue, DriverLiveTest, DriverMachine, DriverStatus } from "./ops/driver";
+import { Reads } from "./reads";
 
 export type { DriverActivity, DriverApp, DriverConfig, DriverLiveTest, DriverMachine, DriverPermission, DriverStatus, DriverUpdate } from "./ops/driver";
 
@@ -37,7 +38,11 @@ class DriverStore {
   snap: Snapshot = INITIAL;
   private listeners = new Set<() => void>();
   private stop: (() => void) | null = null;
-  private reading = false;
+  /** The next read asks for the settings too, not only when there are none yet. */
+  private wantConfig = false;
+  /** Bumped by each change of the settings: an answer from before the last one is dropped. */
+  private configChange = 0;
+  private readonly reads = new Reads<"status">(() => this.load());
 
   constructor(
     private readonly adapter: DataAdapter,
@@ -67,26 +72,37 @@ class DriverStore {
     return this.machine ? { machine: this.machine } : {};
   }
 
-  async read(withConfig = false): Promise<void> {
-    if (this.snap.unsupported || this.reading) return;
-    this.reading = true;
+  /** Joins the read on its way; `fresh`: never one that started before this call. */
+  read(withConfig = false, fresh = false): Promise<void> {
+    this.wantConfig ||= withConfig;
+    return fresh ? this.reads.fresh("status") : this.reads.join("status");
+  }
+
+  private async load(): Promise<void> {
+    if (this.snap.unsupported) return;
+    const withConfig = this.wantConfig;
+    this.wantConfig = false;
     try {
       const status = await this.adapter.call("driver.status", this.args);
-      const config =
-        status && (withConfig || !this.snap.config) ? await this.adapter.call("driver.config", this.args).catch(() => this.snap.config) : this.snap.config;
-      this.set({ status, config, loading: false, error: null });
+      let config = this.snap.config;
+      if (status && (withConfig || !config)) {
+        const change = this.configChange;
+        const read = await this.adapter.call("driver.config", this.args).catch(() => null);
+        config = read && change === this.configChange ? read : this.snap.config;
+      }
+      // Asked for before a change here: the read after it says what holds now.
+      if (this.reads.overtaken("status")) this.set({ config });
+      else this.set({ status, config, loading: false, error: null });
     } catch (e) {
       // A host without the methods (the Electron shell, an older app) is "not here" too.
       if (isUnsupported(e) || (e instanceof HostError && e.code === "unimplemented")) this.set({ ...NONE });
       else this.set({ loading: false, error: e instanceof Error ? e.message : String(e) });
-    } finally {
-      this.reading = false;
     }
   }
 
   async call<T>(run: () => Promise<T>): Promise<T> {
     const out = await run();
-    await this.read();
+    await this.read(false, true);
     return out;
   }
 
@@ -97,7 +113,7 @@ class DriverStore {
     const onFocus = () => void this.read(true);
     win?.addEventListener("focus", onFocus);
     const off = this.adapter.subscribe((e) => {
-      if (e.type === "machines.changed") void this.read();
+      if (e.type === "machines.changed") void this.read(false, true);
     });
     this.stop = () => {
       clearInterval(timer);
@@ -107,8 +123,13 @@ class DriverStore {
   }
 
   setConfig(changes: Record<string, DriverConfigValue>) {
+    const change = ++this.configChange;
     return this.adapter.call("driver.setConfig", { ...this.args, changes }).then((config) => {
-      this.set({ config });
+      if (change === this.configChange) {
+        // Settings asked for while this was being saved may be from before it.
+        this.configChange++;
+        this.set({ config });
+      }
       return config;
     });
   }
@@ -154,7 +175,7 @@ export function useDriver(machine: string | null = null): DriverHook {
   return {
     ...snap,
     available: Boolean(store && !snap.unsupported && snap.status),
-    refresh: () => store?.read(true) ?? Promise.resolve(),
+    refresh: () => store?.read(true, true) ?? Promise.resolve(),
     setConfig: (changes) => need().store.setConfig(changes),
     test: () => need().store.call(() => need().adapter.call("driver.test", args)),
     pause: (paused) => need().store.call(() => need().adapter.call("driver.pause", { ...args, paused })),

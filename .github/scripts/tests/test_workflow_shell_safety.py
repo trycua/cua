@@ -136,6 +136,19 @@ def test_publish_version_cannot_set_other_variables(tmp_path) -> None:
     assert result.returncode != 0 and not env_file.exists()
 
 
+@pytest.mark.parametrize("values", [
+    {"github.event_name": "workflow_call", "inputs.version": "1.2.3"},
+    {"github.event_name": "workflow_dispatch", "inputs.version": "1.2.3",
+     "github.event.inputs.version": "1.2.3"},
+], ids=["workflow_call", "workflow_dispatch"])
+def test_bench_version_resolves_for_workflow_call_and_dispatch(tmp_path, values) -> None:
+    """workflow_call populates inputs.*, not github.event.inputs.*."""
+    found = step("cd-py-bench.yml", "prepare", "Determine version")
+    result, output = execute(found, tmp_path, values)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "version=1.2.3\n" in output
+
+
 # --- failures stay visible ---
 
 def without_heredocs(script: str) -> str:

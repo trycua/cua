@@ -32,7 +32,7 @@ jobs:
       - name: Determine version
         id: get-version
         env:
-          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           # Check if version was provided via workflow_call first
           if [ -n "$INPUT_VERSION" ]; then

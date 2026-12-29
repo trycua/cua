@@ -161,7 +161,7 @@ export function machinesMethods({ model }: BridgeContext): Handlers {
       await relayCall(model, () => model.devices.renameMachine(machineId, name));
       if (id === "this-mac") await model.host.refresh();
       // The Spaces list and the registry hold the name too (the SDK updated the copies on disk by the machine id): read them again so the computer shows the new name, still online, everywhere at once.
-      await model.refresh();
+      await model.refresh(true);
       return null;
     },
     // Remove from account: the machine leaves the relay directory, then
@@ -179,7 +179,7 @@ export function machinesMethods({ model }: BridgeContext): Handlers {
       }
       if (device) await relayCall(model, () => model.devices.revoke(device));
       else await model.devices.refresh();
-      await model.refresh();
+      await model.refresh(true);
       return null;
     },
     "machines.checkHealth": async () => {

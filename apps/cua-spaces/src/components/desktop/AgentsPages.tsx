@@ -588,15 +588,21 @@ export function useAgentNotifications(
   const [feed, setFeed] = useState<NotificationInput[]>([]);
   useEffect(() => {
     let stopped = false;
+    // Reads overlap when the daemon is slow: one asked before the newest answer is dropped.
+    let asked = 0;
+    let shown = 0;
     const tick = async () => {
+      const read = ++asked;
       try {
         const rows = await bridge.notifications();
-        if (stopped) return;
+        if (stopped || read < shown) return;
+        shown = read;
         setFeed(rows);
         const seen = Number(readSetting(NOTIFICATIONS_SEEN_KEY, "0")) || 0;
         const plan = notificationsPlan(rows, seen);
-        for (const n of plan.post) await post(n.title, n.body);
+        // Marked before posting: a post may wait on the permission prompt, and the next tick would post it again.
         if (plan.seenMs !== seen) writeSetting(NOTIFICATIONS_SEEN_KEY, String(plan.seenMs));
+        for (const n of plan.post) await post(n.title, n.body);
       } catch {
         // The daemon may be starting; try again next tick.
       }

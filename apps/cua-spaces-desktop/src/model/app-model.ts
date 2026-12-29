@@ -208,6 +208,10 @@ export class AppModel {
 
   private listWatchedSince = Date.now();
   private rowsInFlight: Promise<ListRead> | null = null;
+  /** Reads of the registry are numbered: one asked before the newest shown never replaces it. */
+  private rowsReads = 0;
+  private rowsInFlightRead = 0;
+  private rowsShownRead = 0;
   private hostInFlight: Promise<void> | null = null;
   private createTicker: NodeJS.Timeout | null = null;
   private readonly listeners = new Set<(change: ModelChange) => void>();
@@ -561,10 +565,13 @@ export class AppModel {
     if (done.ok && this.hostInFlight === task) this.hostInFlight = null;
   }
 
-  private async readRows(): Promise<ListRead> {
+  /** The registry, shared and bounded. `fresh`: a new read, not the one in flight, which may answer without the change just made. */
+  private async readRows(fresh: boolean): Promise<ListRead> {
     const b = this.backend;
+    const joined = fresh ? null : this.rowsInFlight;
+    if (!joined) this.rowsInFlightRead = ++this.rowsReads;
     const task: Promise<ListRead> =
-      this.rowsInFlight ?? (b.listRead ? b.listRead() : b.rows().then((rows) => ({ rows, incomplete: false, reaching: 0, stale: false, notice: "" })));
+      joined ?? (b.listRead ? b.listRead() : b.rows().then((rows) => ({ rows, incomplete: false, reaching: 0, stale: false, notice: "" })));
     this.rowsInFlight = task;
     const result = await withTimeout(this.listTimeout, () => task);
     // Still running after the timeout: the next refresh waits on the same read.
@@ -573,8 +580,9 @@ export class AppModel {
     return result.value;
   }
 
-  /** Re-reads the registry (and the host). Bounded: a daemon that stopped answering leaves the list as it was. */
-  async refresh(): Promise<void> {
+  /** Re-reads the registry (and the host). Bounded: a daemon that stopped answering leaves the list as it was.
+   * `fresh` after a change this app made: the list is read from now, so it shows the change. */
+  async refresh(fresh = false): Promise<void> {
     // The host's reads run beside the list, never ahead of it: this machine's
     // Spaces show as soon as the daemon lists them ("This machine" joins
     // them once the host answered).
@@ -594,7 +602,7 @@ export class AppModel {
         }
       });
     try {
-      await this.readList();
+      await this.readList(fresh);
     } finally {
       await Promise.all([hostRead, cloudRead]);
       this.followIncompleteList();
@@ -621,11 +629,15 @@ export class AppModel {
     }, 500);
   }
 
-  private async readList(): Promise<void> {
+  private async readList(fresh: boolean): Promise<void> {
+    const reading = this.readRows(fresh);
+    const read = this.rowsInFlightRead;
     try {
-      const list = await this.readRows();
+      const list = await reading;
       this.lastListOk = Date.now();
       this.lastListAnswer = this.lastListOk;
+      if (read < this.rowsShownRead) return;
+      this.rowsShownRead = read;
       this.registrySpaces = this.native.appRowsToSpaces(list.rows, AppModel.nowMs());
       this.creates = this.native.appCreatesSettle(this.creates, this.registrySpaces);
       this.recompose();
@@ -662,6 +674,7 @@ export class AppModel {
       // The daemon is slow or gone: the list stays, and the poll reconnects when it stays stale.
       if (error instanceof TimeoutError) return;
       if (daemonAnswered(error)) this.lastListAnswer = Date.now();
+      if (read < this.rowsShownRead) return;
       this.rosterError = this.loaded ? "Could not refresh Spaces. Previously loaded rows may be out of date." : "Could not load Spaces. Try refreshing again.";
       this.changed("spaces");
     }
@@ -925,10 +938,10 @@ export class AppModel {
       });
       const id = await this.awaitAccepted(create, () => accepted, pendingId);
       this.sendCreate(new this.native.AppCreateAction.Finish({ id: pendingId, spaceId: id }));
-      await this.refresh();
+      await this.refresh(true);
       if (this.selectedSpaceId === pendingId) this.select(id);
-      // The registry lists it now: drop the pending row from the state too.
-      this.sendCreate(new this.native.AppCreateAction.Dismiss({ id: pendingId }));
+      // Listed: drop the pending row from the state too. Not listed yet (a slow or failed read): it stays until a read lists the Space.
+      if (this.registrySpaces.some((s) => s.id === id)) this.sendCreate(new this.native.AppCreateAction.Dismiss({ id: pendingId }));
       return id;
     } catch (error) {
       if (isCancelled(error)) this.sendCreate(new this.native.AppCreateAction.CancelDone({ id: pendingId }));
@@ -957,7 +970,7 @@ export class AppModel {
   /** "Connect by address": the SDK's handshake, then the list read again. */
   async addByAddress(url: string, token: string | null, name: string | null): Promise<void> {
     await this.backend.add(url, token, name);
-    await this.refresh();
+    await this.refresh(true);
   }
 
   /** Cancel on a Space still being created: the row shows Cancelling until the SDK stopped it, then goes. */
@@ -995,7 +1008,7 @@ export class AppModel {
       try {
         await this.backend.remove(space.id, removeOnly || detail.removeOnly);
         this.sendCreate(new this.native.AppCreateAction.DeleteDone({ id: space.id }));
-        await this.refresh();
+        await this.refresh(true);
       } catch (error) {
         this.sendCreate(new this.native.AppCreateAction.DeleteFail({ id: space.id }));
         this.show(this.native.appDeleteFailedText(space.name, words(error)), true);
@@ -1041,7 +1054,7 @@ export class AppModel {
         for (let next = queue.shift(); next; next = queue.shift()) await one(next);
       }),
     );
-    if (todo.length > 0) await this.refresh();
+    if (todo.length > 0) await this.refresh(true);
     return ids.map((id) => results.get(id) ?? { id, ok: false, error: "No answer." });
   }
 
@@ -1057,7 +1070,7 @@ export class AppModel {
       // The SDK's sentence without its kind ("permission denied: ...").
       throw new Error(brokerWords(error));
     }
-    await this.refresh();
+    await this.refresh(true);
   }
 
   /** The power button: turns the Space off (suspended or stopped, as its provider can) or back on. */
@@ -1072,7 +1085,7 @@ export class AppModel {
       try {
         await this.backend.setPower(space.id, on);
         this.sendCreate(new this.native.AppCreateAction.PowerDone({ id: space.id }));
-        await this.refresh();
+        await this.refresh(true);
       } catch (error) {
         this.sendCreate(new this.native.AppCreateAction.PowerFail({ id: space.id, error: words(error) }));
       }
@@ -1137,16 +1150,37 @@ export class AppModel {
 
   /** Who is signed in changed: what was read for the account before is forgotten, answers still on their way too. */
   private setIdentity(who: string | null): void {
+    if (this.identity !== null && this.identity !== who) this.forgetAccountSpaces();
     this.identity = who;
     this.host.identity = who;
     this.devices.reset(who !== null);
     this.teams.reset();
   }
 
+  /** The account left: its relay Spaces and machines go now, not when the next read answers (it may fail).
+   * What runs on this computer or was added by address stays: it works signed out. */
+  private forgetAccountSpaces(): void {
+    // Reads already asked may still answer for it.
+    this.rowsShownRead = ++this.rowsReads;
+    this.rowsInFlight = null;
+    this.hostsGeneration += 1;
+    this.hosts = [];
+    this.hostsError = null;
+    this.creatingElsewhere = [];
+    this.registrySpaces = this.registrySpaces.filter((s) => s.provider !== "relay");
+    if (this.loaded) this.recompose();
+  }
+
+  /** Reads the list for the account now signed in; a sign-in or sign-out never waits on it. */
+  private rereadList(): void {
+    void this.refresh(true).catch((error) => console.warn(`[cua-spaces] the list after an account change: ${words(error)}`));
+  }
+
   /** A session is stored (by a sign-in here or `cua auth login`). */
   private async signedIn(who: string | null): Promise<void> {
     if (!this.account) return;
     this.setIdentity(who ?? this.account.identity());
+    this.rereadList();
     this.signInUrl = null;
     this.setSignIn(new this.native.AppSignInPhase.Idle());
     // Relay sharing paused while signed out comes back for its owner.
@@ -1206,6 +1240,7 @@ export class AppModel {
     // Signed in again while it signed out.
     if (signedInSince()) return;
     this.setIdentity(null);
+    this.rereadList();
     // Signed out: relay sharing stops (the setup stays to resume).
     await this.host.reconcileAccount();
     await this.devices.refresh();

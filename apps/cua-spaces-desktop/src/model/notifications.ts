@@ -25,6 +25,9 @@ export class NotificationsModel {
   driveSync: AppDriveSyncInput | null = null;
   /** `volume_storage`'s backend (the menu hides sync on this machine's store with no other device). */
   driveBackend: string | null = null;
+  /** Polls overlap (the timer, one after each change): one asked before the newest answer is dropped. */
+  private pollsAsked = 0;
+  private pollShown = 0;
   /** Posts one system notification. */
   post: ((note: AppSystemNote) => void) | null = null;
   /** Told when the feed or the sync line changed. */
@@ -46,6 +49,7 @@ export class NotificationsModel {
 
   /** One poll of the feed: post what the core says, save the marker. */
   async poll(): Promise<void> {
+    const read = ++this.pollsAsked;
     let r: unknown;
     try {
       r = await this.call("notifications_list");
@@ -67,6 +71,8 @@ export class NotificationsModel {
     } catch {
       return;
     }
+    if (read < this.pollShown) return;
+    this.pollShown = read;
     this.feed = typed;
     this.spaces = new Map(
       rows(r, "notifications").flatMap((n) => (typeof n.id === "string" && typeof n.space === "string" && n.space ? [[n.id, n.space] as const] : [])),
@@ -78,8 +84,10 @@ export class NotificationsModel {
     this.onChange?.();
   }
 
+  // A refused change throws: the page must not show it as done.
+
   async markAllRead(): Promise<void> {
-    await this.call("notifications_ack", { ids: [] }).catch(() => null);
+    await this.call("notifications_ack", { ids: [] });
     await this.poll();
   }
 
@@ -87,7 +95,7 @@ export class NotificationsModel {
    * all (the daemon reads an empty list as every entry). */
   async markRead(ids: string[]): Promise<void> {
     if (!ids.length) return;
-    await this.call("notifications_ack", { ids }).catch(() => null);
+    await this.call("notifications_ack", { ids });
     await this.poll();
   }
 

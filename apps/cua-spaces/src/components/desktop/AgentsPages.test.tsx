@@ -445,4 +445,41 @@ describe("notifications", () => {
     expect(screen.getByText("ada: Your research is ready.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Mark all read" })).toBeTruthy();
   });
+
+  const row = (id: string, atMs: number) => ({ id, atMs, agent: "ada", kind: "turn_ended", title: id, body: "" });
+  const bridgeOver = (notifications: () => Promise<unknown>) =>
+    ({ ...fakeDaemon().bridge, notifications }) as ReturnType<typeof fakeDaemon>["bridge"];
+
+  it("posts an entry once though its post outlasts the next poll (the permission prompt)", async () => {
+    vi.useFakeTimers();
+    try {
+      window.localStorage.setItem(NOTIFICATIONS_SEEN_KEY, String(NOW - 60_000));
+      const post = vi.fn(() => new Promise<void>(() => {}));
+      const bridge = bridgeOver(async () => [row("n2", NOW)]);
+      const { unmount } = renderHook(() => useAgentNotifications(bridge, post, 5_000));
+      await act(() => vi.advanceTimersByTimeAsync(11_000));
+      expect(post).toHaveBeenCalledTimes(1);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the newer feed when an older poll answers last", async () => {
+    vi.useFakeTimers();
+    try {
+      const polls: ((rows: unknown) => void)[] = [];
+      const bridge = bridgeOver(() => new Promise((resolve) => polls.push(resolve)));
+      const post = vi.fn();
+      const { result, unmount } = renderHook(() => useAgentNotifications(bridge, post, 5_000));
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+      expect(polls).toHaveLength(2);
+      await act(async () => polls[1]!([]));
+      await act(async () => polls[0]!([row("n1", NOW)]));
+      expect(result.current).toEqual([]);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

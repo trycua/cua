@@ -170,9 +170,9 @@ private final class HeldDevices: DevicesRunning, @unchecked Sendable {
 @MainActor
 @Suite("Account switches", .serialized)
 struct AccountSwitchTests {
-    private func model(_ account: AccountRunning, devices: DevicesRunning? = nil) -> AppModel {
+    private func model(_ account: AccountRunning, devices: DevicesRunning? = nil, backend: SpacesBackend = FixtureSpacesBackend()) -> AppModel {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cua-hardening-\(UUID().uuidString)")
-        let m = AppModel(backend: FixtureSpacesBackend(), keyvault: KeyvaultModel(client: nil),
+        let m = AppModel(backend: backend, keyvault: KeyvaultModel(client: nil),
                          onboarding: OnboardingModel(statePath: dir.appendingPathComponent("onboarding.json").path),
                          settingsPath: dir.appendingPathComponent("settings.json").path,
                          account: account, telemetry: FixtureTelemetry(), devices: devices)
@@ -205,6 +205,32 @@ struct AccountSwitchTests {
         account.failSignOut = false
         await m.signOut()
         #expect(m.identity == nil)
+    }
+
+    /// The account's relay Spaces go at the sign-out, whatever a read from
+    /// before it answers; what runs here stays.
+    @Test func spacesOfTheAccountGoAtTheSignOut() async throws {
+        let local = FixtureSpacesBackend.sample[0]
+        var relay = local
+        relay.id = "relay:studio"
+        relay.name = "studio"
+        relay.provider = "relay"
+        let backend = FixtureSpacesBackend(rows: [local, relay])
+        let m = model(HandAccount("you@example.com"), backend: backend)
+        await m.refresh()
+        #expect(m.registrySpaces.map(\.id) == [local.id, relay.id])
+        // Every later read waits: the poll's, asked before the sign-out, then the sign-out's own.
+        let poll = Held<Void>(), own = Held<Void>()
+        backend.onListRead = { count in try? await (count == 2 ? poll : own).value() }
+        let polling = Task { await m.refresh() }
+        await eventually("the poll's read") { poll.count == 1 }
+        await m.signOut()
+        #expect(m.registrySpaces.map(\.id) == [local.id])
+        await eventually("a read of its own") { own.count == 1 }
+        poll.answer(.success(()))
+        await polling.value
+        #expect(m.registrySpaces.map(\.id) == [local.id])
+        own.answer(.success(()))
     }
 
     @Test func teamsAnsweredAfterASignOutAreDropped() async {

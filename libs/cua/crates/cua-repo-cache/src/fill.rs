@@ -15,6 +15,11 @@ const VERIFY_LIMIT: Duration = Duration::from_secs(10 * 60);
 /// could not be reached, for less.
 const PRIVATE_FOR: Duration = Duration::from_secs(30 * 60);
 const UNREACHABLE_FOR: Duration = Duration::from_secs(60);
+/// One whose download was thrown away (too big, or it does not verify) is not
+/// downloaded again for this long: every clone would cost the whole download.
+const UNUSABLE_FOR: Duration = Duration::from_secs(30 * 60);
+/// The same for a download that failed, which may be the network's doing.
+const FILL_FAILED_FOR: Duration = Duration::from_secs(5 * 60);
 /// A mirror confirmed this recently is not asked about again.
 const CONFIRMED_FOR_SECS: u64 = 5;
 /// Packs a mirror may hold before it is repacked into one.
@@ -72,6 +77,48 @@ impl Reason {
             Reason::VerifyFailed => "verify_failed",
             Reason::FillFailed => "fill_failed",
         }
+    }
+}
+
+/// A repository that is not cached for now ([`crate::State::negative`]).
+pub(crate) struct Refused {
+    until: Instant,
+    reason: Reason,
+    /// The cap it was judged against.
+    cap: u64,
+}
+
+impl Refused {
+    /// Whether this still holds for a cache of `cap` bytes. One too big is
+    /// tried again when the cap was raised; the default cap follows the free
+    /// disk, so a small change is no raise.
+    fn holds(&self, cap: u64) -> bool {
+        self.until > Instant::now()
+            && (self.reason != Reason::TooBig || cap <= self.cap.saturating_add(self.cap / 10))
+    }
+}
+
+/// Notes that `key` is not cached because of `reason`, for as long as that
+/// is likely to last. What depends on the room here now is not noted.
+fn refuse(key: &(PathBuf, String), reason: Reason, cap: u64) {
+    let for_ = match reason {
+        Reason::Private => PRIVATE_FOR,
+        Reason::TooBig | Reason::VerifyFailed => UNUSABLE_FOR,
+        Reason::FillFailed => FILL_FAILED_FOR,
+        Reason::CacheFull | Reason::DiskFull => return,
+        _ => UNREACHABLE_FOR,
+    };
+    if let Ok(mut n) = state().negative.lock() {
+        let now = Instant::now();
+        n.retain(|_, r| r.until > now);
+        n.insert(
+            key.clone(),
+            Refused {
+                until: now + for_,
+                reason,
+                cap,
+            },
+        );
     }
 }
 
@@ -142,22 +189,20 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
         return skip(c, Reason::CacheFull);
     }
     let neg_key = (c.root.clone(), repo.key.clone());
-    let known_private = || {
-        state()
-            .negative
-            .lock()
-            .is_ok_and(|n| n.get(&neg_key).is_some_and(|until| *until > Instant::now()))
+    let refused = || {
+        let n = state().negative.lock().ok()?;
+        n.get(&neg_key).filter(|r| r.holds(cap)).map(|r| r.reason)
     };
-    if known_private() {
-        return skip(c, Reason::Private);
+    if let Some(reason) = refused() {
+        return skip(c, reason);
     }
     if c.prepare().is_err() {
         return skip(c, Reason::DiskFull);
     }
     let _gate = state().gate.lock().await;
     // Found so by the one that had the gate before.
-    if known_private() {
-        return skip(c, Reason::Private);
+    if let Some(reason) = refused() {
+        return skip(c, reason);
     }
 
     // Confirmed a moment ago (another clone of the same repository).
@@ -177,16 +222,7 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
     let remote = match ls_remote(&bin, &home, c.policy, repo).await {
         Ok(r) => r,
         Err(reason) => {
-            let for_ = if reason == Reason::Private {
-                PRIVATE_FOR
-            } else {
-                UNREACHABLE_FOR
-            };
-            if let Ok(mut n) = state().negative.lock() {
-                let now = Instant::now();
-                n.retain(|_, until| *until > now);
-                n.insert(neg_key.clone(), now + for_);
-            }
+            refuse(&neg_key, reason, cap);
             // A mirror of a repository that turned private is not served.
             if reason == Reason::Private && store::entry(&c.root, &repo.key).is_some() {
                 store::drop_entry(&c.root, &repo.key);
@@ -200,10 +236,17 @@ pub(crate) async fn ensure(c: &RepoCache, repo: &RepoUrl) -> Outcome {
         return skip(c, Reason::FillFailed);
     }
 
-    match store::entry(&c.root, &repo.key) {
+    let out = match store::entry(&c.root, &repo.key) {
         Some(e) => refresh(c, &bin, repo, e, &remote).await,
         None => fill(c, &bin, repo, &remote, cap).await,
+    };
+    // With no mirror left the next clone would download all of it again.
+    if let Outcome::Skipped(reason) = out
+        && store::entry(&c.root, &repo.key).is_none()
+    {
+        refuse(&neg_key, reason, cap);
     }
+    out
 }
 
 /// Where git said a redirect led it.

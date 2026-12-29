@@ -200,8 +200,9 @@ pub(crate) const STRICT: Policy = Policy {
 pub(crate) struct State {
     /// One fill or refresh at a time.
     pub gate: tokio::sync::Mutex<()>,
-    /// Repositories found not public (or unreachable), until when.
-    pub negative: Mutex<std::collections::HashMap<(PathBuf, String), std::time::Instant>>,
+    /// Repositories that are not cached, and until when they are not tried
+    /// again.
+    pub negative: Mutex<std::collections::HashMap<(PathBuf, String), fill::Refused>>,
     /// Repositories [`RepoCache::learn`] is filling or refreshing, or has
     /// waiting for the gate.
     pub learning: Mutex<std::collections::HashSet<(PathBuf, String)>>,

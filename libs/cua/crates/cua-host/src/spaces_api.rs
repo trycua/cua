@@ -270,6 +270,15 @@ pub fn is_teams_unavailable(e: &Error) -> bool {
     e.to_string().starts_with(TEAMS_NOT_AVAILABLE)
 }
 
+/// Whether the server itself answered that it has no Teams. Unlike
+/// [`is_teams_unavailable`], not so when it could not be reached: a team may
+/// then still have what is asked about.
+pub fn server_has_no_teams(e: &Error) -> bool {
+    e.to_string()
+        .strip_prefix(TEAMS_NOT_AVAILABLE)
+        .is_some_and(|why| why.starts_with(" (HTTP "))
+}
+
 /// Whether `e` is worth retrying: a just-paid plan (402 feature_required)
 /// or a dependency of the API that is down for a moment (503).
 fn is_retryable(e: &Error) -> bool {
@@ -1457,10 +1466,12 @@ mod tests {
         assert!(is_teams_unavailable(&e), "{e}");
         let e = c.resolve_org("ada", "acme").await.unwrap_err();
         assert!(is_teams_unavailable(&e), "{e}");
-        // Unreachable is the same answer.
+        assert!(server_has_no_teams(&e), "{e}");
+        // Unreachable is the same answer, but not the server's.
         let c = SpacesApiClient::new("http://127.0.0.1:1").unwrap();
         let e = c.org_machines("ada", "acme").await.unwrap_err();
         assert!(is_teams_unavailable(&e), "{e}");
+        assert!(!server_has_no_teams(&e), "{e}");
     }
 
     #[test]

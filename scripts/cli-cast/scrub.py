@@ -19,7 +19,7 @@ from record import _SCRUB_RULES, operator_home, scrub_events, scrub_value
 
 def scrub_file(path: str) -> int:
     with open(path, encoding="utf-8") as fh:
-        lines = fh.read().splitlines()
+        lines = fh.readlines()  # str.splitlines() also splits at U+2028 and U+0085, inside an event
     if not lines:
         return 0
 

@@ -244,7 +244,7 @@ def run(config: TrainingConfig) -> None:
         name="final",
         log_path=config.log_path,
         kind="state",
-        loop_state={"epoch": config.epochs},
+        loop_state={"epoch": max(start_epoch, config.epochs)},
         ttl_seconds=None,
     )
     print("\n[loop] Training complete.")

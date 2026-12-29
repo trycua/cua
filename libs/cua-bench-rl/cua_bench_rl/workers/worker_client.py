@@ -144,6 +144,11 @@ def check_type(inputs, types):
     return True
 
 
+def are_coordinates(args, count):
+    """Whether ``args`` are ``count`` integers on the model's 0 to 1000 screen scale."""
+    return check_type(args, [int] * count) and all(0 <= arg <= 1000 for arg in args)
+
+
 class CBEnvWorkerClient:
     """HTTP client for CUA-Bench worker servers.
 
@@ -315,28 +320,28 @@ class CBEnvWorkerClient:
             return "wait()", default_action
 
         if fn_name == "click":
-            if not check_type(args, [int, int]):
+            if not are_coordinates(args, 2):
                 return "wait()", default_action
             x = int(args[0] / 1000.0 * self.img_w)
             y = int(args[1] / 1000.0 * self.img_h)
             return f"click({args[0]},{args[1]})", ClickAction(x=x, y=y)
 
         elif fn_name == "left_double":
-            if not check_type(args, [int, int]):
+            if not are_coordinates(args, 2):
                 return "wait()", default_action
             x = int(args[0] / 1000.0 * self.img_w)
             y = int(args[1] / 1000.0 * self.img_h)
             return f"left_double({args[0]},{args[1]})", DoubleClickAction(x=x, y=y)
 
         elif fn_name == "right_single":
-            if not check_type(args, [int, int]):
+            if not are_coordinates(args, 2):
                 return "wait()", default_action
             x = int(args[0] / 1000.0 * self.img_w)
             y = int(args[1] / 1000.0 * self.img_h)
             return f"right_single({args[0]},{args[1]})", RightClickAction(x=x, y=y)
 
         elif fn_name == "drag":
-            if not check_type(args, [int, int, int, int]):
+            if not are_coordinates(args, 4):
                 return "wait()", default_action
             x1 = int(args[0] / 1000.0 * self.img_w)
             y1 = int(args[1] / 1000.0 * self.img_h)
@@ -363,7 +368,7 @@ class CBEnvWorkerClient:
             return f"type({args[0]})", TypeAction(text=args[0])
 
         elif fn_name == "scroll":
-            if not check_type(args, [int, int, str]):
+            if len(args) != 3 or not are_coordinates(args[:2], 2):
                 return "wait()", default_action
             direction = args[2]
             if direction not in ["up", "down"]:

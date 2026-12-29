@@ -94,9 +94,12 @@ fi
 if want vm && [ ! -f "$BUILD/vm/disk.img" ]; then
     log "vm variant"
     [ -f "$REPO/libs/images/bench/$ID/vm/customize.sh" ] || { echo "no vm/customize.sh" >&2; exit 1; }
-    mkdir -p "$BUILD/vm"
-    manifest_for containerdisk "$BUILD/vm/manifest.json"
-    guestfs bash "/repo/libs/images/bench/$ID/vm/customize.sh" /work/base-fixed.qcow2 /work/spacesd/cua-spacesd /work/vm
+    # customize.sh writes disk.img in place: built aside, an interrupted run
+    # does not leave a partial disk that the next one takes for finished.
+    mkdir -p "$BUILD/vm" "$BUILD/vm.partial"
+    manifest_for containerdisk "$BUILD/vm.partial/manifest.json"
+    guestfs bash "/repo/libs/images/bench/$ID/vm/customize.sh" /work/base-fixed.qcow2 /work/spacesd/cua-spacesd /work/vm.partial
+    mv "$BUILD/vm.partial/disk.img" "$BUILD/vm/disk.img"
 fi
 if [ -f "$BUILD/vm/disk.img" ]; then
     mkdir -p "$WORK/out/$ARCH"

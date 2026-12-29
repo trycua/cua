@@ -336,6 +336,31 @@ if "-c" in sys.argv:
                 self.assertNotEqual(got.returncode, 0)
                 self.assertIsNone(seen, "the tree was split without the settings")
 
+    def test_an_interrupted_vm_build_is_not_taken_for_a_finished_disk(self):
+        tree = self.tree("osworld")
+        work, daemon = self.root / "work/osworld", tree / "libs/images/linux/dist/amd64/cua-spacesd"
+        manifest = tree / "libs/images/common/tools/cua-image-manifest"
+        for path, text in ((work / "disk", ""), (work / "sources.json", json.dumps({"image": str(work / "disk")})),
+                           (daemon, ""), (work / "build/spacesd/cua-spacesd", ""), (work / "build/spacesd/build-info.json", "{}"),
+                           (manifest, "import sys\nopen(sys.argv[sys.argv.index('--out') + 1], 'w').close()\n")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        daemon.chmod(0o755)
+        args = (tree / "scripts/bench-images/build-qcow2.sh", "osworld", "--stages", "vm", "--work", self.root / "work")
+        customize = f"""case "$*" in *customize.sh*) ;; *) exit 0 ;; esac
+out="${{@: -1}}"; out="{work}/build/${{out#/work/}}"
+[ -f "$out/manifest.json" ] || exit 9
+"""
+        self.tool("docker", customize + 'echo half >"$out/disk.img"; echo "no space left" >&2; exit 1\n')
+        self.assertNotEqual(self.run_script(*args).returncode, 0)
+        self.assertFalse((work / "out/amd64/disk.img").exists())
+        self.tool("docker", customize + 'echo whole >"$out/disk.img"\n')
+        got = self.run_script(*args)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual((work / "out/amd64/disk.img").read_text(), "whole\n")
+        self.tool("docker", customize + "exit 8\n")
+        self.assertEqual(self.run_script(*args).returncode, 0, "a finished disk is reused")
+
     def docker_build(self, **changes):
         tree = self.tree("web", **changes)
         log = self.root / "build-args"

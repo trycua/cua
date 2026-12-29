@@ -391,6 +391,16 @@ class TestLoop:
         assert len(train(resume_from="tinker://run/1", epochs=3)) == 2
         assert service.created == ["tinker://run/1"]
 
+    def test_a_checkpoint_past_the_last_epoch_keeps_its_epoch(self, train, tmp_path):
+        """Otherwise the next resume trains epochs the weights have already seen."""
+        log = tmp_path / "log"
+        log.mkdir()
+        (log / "checkpoints.json").write_text(
+            json.dumps([{"state_path": "tinker://run/3", "epoch": 3}])
+        )
+        assert train(epochs=1) == []
+        assert json.loads((log / "checkpoints.json").read_text())[-1]["epoch"] == 3
+
     def test_checkpoint_of_another_run_starts_at_epoch_one(self, train, service):
         assert len(train(resume_from="tinker://other/9", epochs=2)) == 2
         assert service.created == ["tinker://other/9"]

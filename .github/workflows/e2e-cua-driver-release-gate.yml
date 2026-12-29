@@ -226,6 +226,9 @@ jobs:
     uses: ./.github/workflows/e2e-rust-windows.yml
     with:
       ref: ${{ github.sha }}
+      # Only the full gate shares its release driver. Start the two Windows
+      # browser shards inside this call as soon as both producers finish.
+      gate_browsers: ${{ needs.decide.outputs.lanes == 'full' }}
       # Keep Tauri even if a label broadens the selected platforms. The full matrix
       # keeps separate shards and includes the embedded WebView2 route.
       lane: ${{ needs.decide.outputs.lanes == 'quick' && 'shared' || needs.decide.outputs.lanes == 'desktop' && 'native,capture,installer' || 'all' }}
@@ -340,6 +343,8 @@ jobs:
     uses: ./.github/workflows/e2e-rust-standalone-browsers.yml
     with:
       ref: ${{ github.sha }}
+      # Linux builds its own portal-enabled driver independently of Windows.
+      gate_platform: linux
 
   # The required result rejects missing lanes and failed PR evidence checks.
   result:
@@ -384,7 +389,11 @@ jobs:
             merge_group/verify/linux|merge_group/desktop/linux|merge_group/desktop/windows)
               required=(quick "$PLATFORM") ;;
             push/full/all|schedule/full/all|workflow_dispatch/full/all)
-              required=(linux windows macos browsers) ;;
+              required=(linux windows macos browsers)
+              # A reusable workflow can succeed with a skipped matrix.
+              jq -e '.windows.outputs.windows_browsers == "success" and
+                     .browsers.outputs.linux_browsers == "success"' <<< "$LANES" >/dev/null ||
+                { echo "::error::missing or unsuccessful standalone browser matrix"; exit 1; } ;;
             *) echo "::error::unexpected E2E selection"; exit 1 ;;
           esac
           for lane in "${required[@]}"; do
@@ -450,7 +459,12 @@ jobs:
           set -euo pipefail
           TITLE="Cua Driver release gate failing on main (nightly)"
           mkdir -p lane-evidence
-          failed=$(jq -r 'to_entries[] | select(.key != "decide") | select(.value.result != "success") | select((.key != "quick" and .key != "macos-pr") or .value.result != "skipped") | "- `\(.key)`: \(.value.result)"' <<< "$LANES")
+          failed=$(jq -r '
+            .["windows-browsers"].result = (.windows.outputs.windows_browsers // "missing") |
+            .["linux-browsers"].result = (.browsers.outputs.linux_browsers // "missing") |
+            to_entries[] | select(.key != "decide") | select(.value.result != "success") |
+            select((.key != "quick" and .key != "macos-pr") or .value.result != "skipped") |
+            "- `\(.key)`: \(.value.result)"' <<< "$LANES")
           flaky=$(scripts/ci/summarize-flaky-cases.sh lane-evidence)
           existing=$(gh issue list -R "$REPO" --state open --search "\"$TITLE\" in:title" --json number,title \
             --jq "[.[]|select(.title==\"$TITLE\")][0].number // empty")

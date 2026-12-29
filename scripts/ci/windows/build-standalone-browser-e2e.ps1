@@ -8,7 +8,7 @@
 # run-rust-standalone-browser-e2e.ps1 -PrebuiltDir.
 #
 # Layout of -OutputDir:
-#   driver\cua-driver.exe (CD supplies its signed build directly to each shard)
+#   driver\cua-driver.exe (CD and the full Windows gate supply their own)
 #   tests\standalone_browser_behavior_test.exe
 #   report\cua-e2e-report.exe
 #   test-apps\harness-electron\...   (the Electron foreground sentinel)
@@ -42,8 +42,8 @@ function Invoke-Cargo {
     }
 }
 
-$driverFromCD = $env:CUA_E2E_BROWSER_DRIVER_FROM_CD -eq "1"
-if (-not $driverFromCD) {
+$externalDriver = $env:CUA_E2E_BROWSER_DRIVER_FROM_CD -eq "1" -or $env:CUA_E2E_BROWSER_DRIVER_FROM_GATE -eq "1"
+if (-not $externalDriver) {
     Invoke-Cargo @("build", "--locked", "--release", "-p", "cua-driver")
 }
 Invoke-Cargo @("build", "--locked", "--release", "-p", "cua-driver-testkit", "--bin", "cua-e2e-report")
@@ -80,7 +80,7 @@ if (-not (Test-Path (Join-Path $sentinelDir "CuaTestHarness.Electron.exe"))) {
 }
 
 New-Item -ItemType Directory -Force (Join-Path $OutputDir "driver"), (Join-Path $OutputDir "tests"), (Join-Path $OutputDir "report"), (Join-Path $OutputDir "test-apps") | Out-Null
-if (-not $driverFromCD) {
+if (-not $externalDriver) {
     Copy-Item -LiteralPath (Join-Path $rustRoot "target\release\cua-driver.exe") -Destination (Join-Path $OutputDir "driver\cua-driver.exe")
 }
 Copy-Item -LiteralPath $testExe -Destination (Join-Path $OutputDir "tests\standalone_browser_behavior_test.exe")

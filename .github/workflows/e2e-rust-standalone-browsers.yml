@@ -12,6 +12,29 @@ on:
         description: "Use the exact driver and browser tests already built by this CD run"
         type: boolean
         default: false
+      gate_platform:
+        description: "Release gate only. Linux builds locally, Windows receives both producers."
+        type: string
+        default: ""
+      gate_driver_proof:
+        description: "Attempt and SHA-256 from the Windows desktop driver producer"
+        type: string
+        default: ""
+      gate_browser_proof:
+        description: "Attempt and SHA-256 from the Windows browser test producer"
+        type: string
+        default: ""
+    outputs:
+      windows_browsers:
+        description: "Result of both Windows shards"
+        value: >-
+          ${{ jobs.browser-windows.outputs.chrome == 'success' && jobs.browser-windows.outputs.edge == 'success'
+              && 'success' || 'incomplete' }}
+      linux_browsers:
+        description: "Result of all Linux shards"
+        value: >-
+          ${{ jobs.browser.outputs.chrome == 'success' && jobs.browser.outputs.brave == 'success' &&
+              jobs.browser.outputs.helium == 'success' && 'success' || 'incomplete' }}
   workflow_dispatch:
     inputs:
       ref:
@@ -36,7 +59,7 @@ env:
 # Identical dispatches queue behind the running certification instead of
 # racing it. In-progress runs are never cancelled.
 concurrency:
-  group: e2e-rust-standalone-browsers-${{ github.ref }}-${{ inputs.ref }}
+  group: e2e-rust-standalone-browsers-${{ github.ref }}-${{ inputs.ref }}-${{ inputs.gate_platform || 'all' }}
   cancel-in-progress: false
 
 jobs:
@@ -53,19 +76,32 @@ jobs:
         env:
           REQUESTED_SHA: ${{ inputs.ref }}
           DISPATCH_SHA: ${{ github.sha }}
+          PLATFORM: ${{ inputs.gate_platform }}
+          FROM_CD: ${{ inputs.from_cd }}
+          DRIVER_PROOF: ${{ inputs.gate_driver_proof }}
+          BROWSER_PROOF: ${{ inputs.gate_browser_proof }}
         run: |
           sha="${REQUESTED_SHA:-$DISPATCH_SHA}"
           if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
             echo "ref must be a full 40-character commit SHA" >&2
             exit 2
           fi
+          if [[ -n "$PLATFORM" ]]; then
+            [[ "$FROM_CD" == false && "${sha,,}" == "$DISPATCH_SHA" ]]
+            [[ "$PLATFORM" == linux || "$PLATFORM" == windows ]]
+          fi
+          if [[ "$PLATFORM" == windows ]]; then
+            [[ "$DRIVER_PROOF" =~ ^[1-9][0-9]*:[0-9a-f]{64}$ && "$BROWSER_PROOF" =~ ^[1-9][0-9]*:[0-9a-f]{64}$ ]]
+          else
+            [[ -z "$DRIVER_PROOF" && -z "$BROWSER_PROOF" ]]
+          fi
           echo "sha=${sha,,}" >> "$GITHUB_OUTPUT"
 
-  # CD waits for its own browser test bundles and both x86_64 release
-  # binaries before calling this workflow. All other runs build locally.
+  # CD and the Windows gate wait for their own producers before calling.
+  # A standalone dispatch always builds a self-contained bundle per OS.
   build-windows:
     needs: source
-    if: ${{ !inputs.from_cd }}
+    if: ${{ !inputs.from_cd && !inputs.gate_platform }}
     uses: ./.github/workflows/e2e-rust-standalone-browser-build.yml
     with:
       ref: ${{ needs.source.outputs.sha }}
@@ -74,9 +110,15 @@ jobs:
   browser-windows:
     name: "${{ matrix.label }} / ${{ matrix.products }} first"
     needs: [source, build-windows]
+    # Matrix outputs merge by name. Give each shard its own outcome so
+    # the last job to finish cannot stand in for a missing shard.
+    outputs:
+      chrome: ${{ matrix.products == 'chrome' && steps.suite.outcome || '' }}
+      edge: ${{ matrix.products == 'edge' && steps.suite.outcome || '' }}
     if: >-
       !failure() && !cancelled() && needs.source.result == 'success' &&
-      (inputs.from_cd || needs.build-windows.result == 'success')
+      inputs.gate_platform != 'linux' &&
+      (inputs.from_cd || inputs.gate_platform == 'windows' || needs.build-windows.result == 'success')
     strategy:
       fail-fast: false
       matrix:
@@ -123,6 +165,20 @@ jobs:
         with:
           name: browser-driver-windows-${{ needs.source.outputs.sha }}
           path: ${{ runner.temp }}/standalone-browser-prebuilt/driver
+      - name: Download this gate's desktop driver
+        if: inputs.gate_platform == 'windows'
+        uses: ./.github/actions/download-fresh-artifact
+        with:
+          name: desktop-windows-${{ needs.source.outputs.sha }}-driver
+          path: ${{ runner.temp }}
+      - name: Verify both producers and stage the desktop driver
+        if: inputs.gate_platform == 'windows'
+        env:
+          CUA_E2E_DESKTOP: all
+          CUA_E2E_GATE_WINDOWS: "1"
+          CUA_E2E_GATE_DRIVER_PROOF: ${{ inputs.gate_driver_proof }}
+          CUA_E2E_GATE_BROWSER_PROOF: ${{ inputs.gate_browser_proof }}
+        run: python scripts/ci/lib/desktop_e2e.py restore browser
       - name: Install Windows video tools
         shell: pwsh
         run: .\scripts\ci\windows\setup-ffmpeg.ps1
@@ -146,6 +202,7 @@ jobs:
             Write-Host "[browser-trust] verified vendor-signed candidate: $($browser.Executable)"
           }
       - name: Run standalone browsers on Windows from an elevated Driver
+        id: suite
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -178,7 +235,7 @@ jobs:
 
   build-linux:
     needs: source
-    if: ${{ !inputs.from_cd }}
+    if: ${{ !inputs.from_cd && inputs.gate_platform != 'windows' }}
     uses: ./.github/workflows/e2e-rust-standalone-browser-build.yml
     with:
       ref: ${{ needs.source.outputs.sha }}
@@ -187,8 +244,13 @@ jobs:
   browser:
     name: "${{ matrix.label }} / ${{ matrix.products }}"
     needs: [source, build-linux]
+    outputs:
+      chrome: ${{ matrix.products == 'chrome' && steps.suite.outcome || '' }}
+      brave: ${{ matrix.products == 'brave' && steps.suite.outcome || '' }}
+      helium: ${{ matrix.products == 'helium' && steps.suite.outcome || '' }}
     if: >-
       !failure() && !cancelled() && needs.source.result == 'success' &&
+      inputs.gate_platform != 'windows' &&
       (inputs.from_cd || needs.build-linux.result == 'success')
     strategy:
       fail-fast: false
@@ -312,6 +374,7 @@ jobs:
         shell: bash
         run: dpkg-query -W helium-bin
       - name: Run standalone browsers on Linux X11
+        id: suite
         shell: bash
         run: |
           export CUA_E2E_ARTIFACT_DIR="$PWD/artifacts/cua-driver/standalone-browser"

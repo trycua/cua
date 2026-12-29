@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shutil
 import subprocess
+import sys
 
 import pytest
 import toml
@@ -235,8 +237,9 @@ def test_driver_release_restores_each_target_and_only_branches_save():
         assert save["with"]["path"] == restore["with"]["path"] == "${{ env.DRIVER_RUST_CACHE_PATHS }}"
 
 
+@pytest.mark.parametrize("macos", [False, True])
 @pytest.mark.parametrize("mode", ["warm", "cold", "missing", "failed", "interrupted", "previous"])
-def test_nightly_seed_is_only_used_on_a_miss_and_never_installed_partially(tmp_path, mode):
+def test_nightly_seed_is_only_used_on_a_miss_and_never_installed_partially(tmp_path, mode, macos):
     """Exercise the real lookup, including the source run and artifact requested."""
     cache = tmp_path / "sccache"
     if mode == "warm":
@@ -271,11 +274,22 @@ if [[ "$MODE" == interrupted || ( "$MODE" == previous && "$3" == 123 ) ]]; then
 fi
 """)
     gh.chmod(0o755)
-    seed = "sccache-v2-Linux-X64-cua-e2e-images_seed"
+    seed = ("sccache-v2-macOS-ARM64-cua-driver-macos-e2e-browser_seed" if macos else
+            "sccache-v2-Linux-X64-cua-e2e-images_seed")
+    workflow = "nightly-cua-driver.yml" if macos else "e2e-cua-sdk.yml"
     env = dict(PATH=f"{tmp_path}:{os.environ['PATH']}", DIR=str(cache), SEED=seed, MODE=mode,
-               GITHUB_REPOSITORY="owner/repo", WORKFLOW="e2e-cua-sdk.yml", RUNNER_TEMP=str(tmp_path),
+               GITHUB_REPOSITORY="owner/repo", WORKFLOW=workflow, RUNNER_TEMP=str(tmp_path),
                GITHUB_OUTPUT=str(tmp_path / "output"))
-    result = subprocess.run(["bash", "-ec", restore["run"]], env=env, cwd=tmp_path,
+    if macos:
+        # Run the composite with system utilities but no GNU timeout.
+        for name in ("find", "mkdir", "mktemp", "mv", "rm", "rmdir", "touch"):
+            (tmp_path / name).symlink_to(shutil.which(name))
+        (tmp_path / "python3").symlink_to(sys.executable)
+        env.update(PATH=str(tmp_path), BASH_ENV=str(REPO_ROOT / "scripts/ci/macos/cache-timeout.sh"))
+        bounded = subprocess.run(["/bin/bash", "-c", "timeout 0 python3 -c 'import time; time.sleep(10)'"],
+                                 env=env, timeout=5)
+        assert bounded.returncode == 124
+    result = subprocess.run(["/bin/bash", "-ec", restore["run"]], env=env, cwd=tmp_path,
                             capture_output=True, text=True, timeout=5)
     assert result.returncode == (1 if mode == "failed" else 0), result.stderr
     if mode == "warm":
@@ -283,7 +297,7 @@ fi
         assert not (tmp_path / "calls").exists()
         return
     calls = (tmp_path / "calls").read_text().splitlines()
-    assert calls[0].startswith("api repos/owner/repo/actions/workflows/e2e-cua-sdk.yml/runs?"
+    assert calls[0].startswith(f"api repos/owner/repo/actions/workflows/{workflow}/runs?"
                                "event=schedule&branch=main&status=completed&per_page=2 ")
     if mode in ("cold", "interrupted", "previous"):
         assert calls[1].startswith(f"run download 123 --repo owner/repo --name {seed} --dir ")

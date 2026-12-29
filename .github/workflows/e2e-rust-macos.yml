@@ -171,10 +171,19 @@ jobs:
       - name: Restore Rust sccache
         id: rust-cache
         uses: ./.github/actions/rust-cache
+        env:
+          # The cache action bounds both gh calls with GNU timeout, which
+          # is not part of macOS. Supply it only inside this composite.
+          BASH_ENV: ${{ github.workspace }}/scripts/ci/macos/cache-timeout.sh
         with:
           fast-link: ${{ github.event_name == 'workflow_dispatch' && inputs.quick && inputs.mode == 'hosted' }}
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-macos-e2e-${{ matrix.part == 'driver' && 'browser' || 'desktop' }}
+          # The daily driver key can be evicted between consecutive pushes.
+          # Warm archives measured 299–341 MiB. Bound the backup to just
+          # this family and use it only after exact and prefix misses.
+          size: ${{ matrix.part == 'driver' && !inputs.quick && '768M' || '4G' }}
+          seed-workflow: ${{ matrix.part == 'driver' && !inputs.quick && 'nightly-cua-driver.yml' || '' }}
           save-always: "true"
           save-if: ${{ github.ref == 'refs/heads/main' && inputs.source_sha == github.sha && !inputs.quick }}
 
@@ -189,6 +198,22 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+          overwrite: true
+      # Only the scheduled Driver nightly backs up compiler objects. The
+      # release gate's own schedule can be superseded by pending pushes.
+      - name: Back up the macOS release compiler cache
+        if: >-
+          success() && matrix.part == 'driver' && github.event_name == 'schedule' &&
+          github.ref == 'refs/heads/main' && inputs.source_sha == github.sha && !inputs.quick &&
+          github.workflow_ref == format('{0}/.github/workflows/nightly-cua-driver.yml@refs/heads/main', github.repository) &&
+          steps.rust-cache.outputs.save == 'true' && env.SCCACHE_DIR != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: ${{ steps.rust-cache.outputs.seed-name }}
+          path: ${{ steps.rust-cache.outputs.dir }}
+          compression-level: 0
+          retention-days: 2
           overwrite: true
       - name: Save Rust sccache
         if: ${{ always() && steps.rust-cache.outputs.save == 'true' }}

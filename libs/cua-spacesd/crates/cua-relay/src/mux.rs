@@ -6,11 +6,12 @@
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future as _};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use futures_util::io::{AsyncRead, AsyncWrite};
+use futures_util::task::AtomicWaker;
 use tokio::sync::{mpsc, oneshot};
 
 /// Largest number of concurrent streams on one machine connection (the
@@ -31,6 +32,27 @@ pub const MAX_STREAMS: usize = 256;
 /// throughput.
 pub const DEFAULT_WINDOW_BYTES: usize = MAX_STREAMS * 256 * 1024;
 
+/// The yamux stream cap of the computer's end. Twice what a relay opens by
+/// default: a stream the relay has let go of still counts here until the
+/// local connection behind it closes, and one stream over the cap ends the
+/// whole tunnel.
+pub const COMPUTER_MAX_STREAMS: usize = 2 * MAX_STREAMS;
+
+/// The receive window that goes with [`COMPUTER_MAX_STREAMS`].
+pub const COMPUTER_WINDOW_BYTES: usize = COMPUTER_MAX_STREAMS * 256 * 1024;
+
+/// Largest WebSocket message a tunnel carries: one yamux frame, its header
+/// (12 bytes) and the longest body yamux reads (1 MiB). A partial message is
+/// held in memory outside the connection's receive window, so it must not be
+/// allowed to grow past what a frame can be.
+pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024 + 12;
+
+/// Most streams this end opens on a connection capped at `max_streams`. The
+/// rest are the peer's (its heartbeats).
+pub fn max_outbound(max_streams: usize) -> usize {
+    max_streams.saturating_sub((max_streams / 16).max(1)).max(1)
+}
+
 /// yamux configuration shared by both ends. `max_streams` and
 /// `window_bytes` are the per-machine caps (S7); `window_bytes` must be at
 /// least `max_streams * 256 KiB` (yamux's own per-stream default window) or
@@ -42,7 +64,104 @@ pub fn config(max_streams: usize, window_bytes: usize) -> yamux::Config {
     config
 }
 
-type OpenReply = oneshot::Sender<Result<yamux::Stream, yamux::ConnectionError>>;
+type OpenReply = oneshot::Sender<Result<MuxStream, yamux::ConnectionError>>;
+
+/// The streams of a connection that are still held, and its driver.
+#[derive(Default)]
+struct Live {
+    streams: AtomicUsize,
+    driver: AtomicWaker,
+}
+
+/// One held stream in [`Live`].
+struct Slot(Arc<Live>);
+
+impl Slot {
+    fn new(live: &Arc<Live>) -> Self {
+        live.streams.fetch_add(1, Ordering::AcqRel);
+        Self(live.clone())
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.streams.fetch_sub(1, Ordering::AcqRel);
+        self.0.driver.wake();
+    }
+}
+
+/// A stream of a running connection.
+pub struct MuxStream {
+    // Dropped before the slot: a slot that is free belongs to a stream yamux
+    // can already forget.
+    inner: yamux::Stream,
+    _slot: Slot,
+}
+
+impl AsyncRead for MuxStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for MuxStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_close(cx)
+    }
+}
+
+/// Notes whether the transport took the last write. While it does not, yamux
+/// keeps counting streams that were dropped.
+struct WriteWatch<T> {
+    inner: T,
+    blocked: Arc<AtomicBool>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for WriteWatch<T> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for WriteWatch<T> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.blocked.store(result.is_pending(), Ordering::Relaxed);
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_close(cx)
+    }
+}
 
 /// Opens outbound streams on a running connection.
 #[derive(Clone)]
@@ -52,8 +171,10 @@ pub struct MuxHandle {
 }
 
 impl MuxHandle {
-    /// Opens a stream. Fails once the connection is gone.
-    pub async fn open(&self) -> std::io::Result<yamux::Stream> {
+    /// Opens a stream. Fails once the connection is gone, and with
+    /// [`std::io::ErrorKind::WouldBlock`] while [`max_outbound`] streams are
+    /// held (the connection and its streams go on).
+    pub async fn open(&self) -> std::io::Result<MuxStream> {
         let (tx, rx) = oneshot::channel();
         self.open
             .send(tx)
@@ -61,7 +182,13 @@ impl MuxHandle {
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotConnected, "tunnel closed"))?;
         rx.await
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::NotConnected, "tunnel closed"))?
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::ConnectionAborted, e.to_string()))
+            .map_err(|e| {
+                let kind = match e {
+                    yamux::ConnectionError::TooManyStreams => std::io::ErrorKind::WouldBlock,
+                    _ => std::io::ErrorKind::ConnectionAborted,
+                };
+                std::io::Error::new(kind, e.to_string())
+            })
     }
 
     /// Closes the connection cleanly: the driver stops accepting streams,
@@ -84,7 +211,7 @@ impl MuxHandle {
 pub fn spawn<T>(
     io: T,
     mode: yamux::Mode,
-    inbound: mpsc::Sender<yamux::Stream>,
+    inbound: mpsc::Sender<MuxStream>,
     max_streams: usize,
     window_bytes: usize,
 ) -> (
@@ -95,11 +222,20 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (open_tx, mut open_rx) = mpsc::channel::<OpenReply>(256);
+    let write_blocked = Arc::new(AtomicBool::new(false));
+    let io = WriteWatch {
+        inner: io,
+        blocked: write_blocked.clone(),
+    };
     let mut connection = yamux::Connection::new(io, config(max_streams, window_bytes), mode);
+    let max_outbound = max_outbound(max_streams);
     let close = tokio_util::sync::CancellationToken::new();
     let closing = close.clone();
     let task = tokio::spawn(async move {
         let mut pending: VecDeque<OpenReply> = VecDeque::new();
+        let live = Arc::new(Live::default());
+        // At least the streams yamux counts against its cap.
+        let mut counted = 0usize;
         let mut close_requested = Box::pin(closing.cancelled_owned());
         let result = poll_fn(|cx: &mut Context<'_>| {
             if close_requested.as_mut().poll(cx).is_ready() {
@@ -109,30 +245,70 @@ where
                     Poll::Pending => Poll::Pending,
                 };
             }
+            live.driver.register(cx.waker());
             while let Poll::Ready(Some(reply)) = open_rx.poll_recv(cx) {
                 pending.push_back(reply);
             }
-            while !pending.is_empty() {
-                match connection.poll_new_outbound(cx) {
-                    Poll::Ready(result) => {
-                        let reply = pending.pop_front().expect("non-empty");
-                        let failed = result.is_err();
-                        let _ = reply.send(result);
-                        if failed {
+            loop {
+                loop {
+                    let held = live.streams.load(Ordering::Acquire);
+                    match connection.poll_next_inbound(cx) {
+                        Poll::Ready(Some(Ok(stream))) => {
+                            counted += 1;
+                            let _ = inbound.try_send(MuxStream {
+                                inner: stream,
+                                _slot: Slot::new(&live),
+                            });
+                        }
+                        Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
+                        Poll::Ready(None) => return Poll::Ready(Ok(())),
+                        Poll::Pending => {
+                            // It has now forgotten every stream dropped before
+                            // this poll, unless it could not write.
+                            if !write_blocked.load(Ordering::Relaxed) {
+                                counted = held;
+                            }
                             break;
                         }
                     }
-                    Poll::Pending => break,
                 }
-            }
-            loop {
-                match connection.poll_next_inbound(cx) {
-                    Poll::Ready(Some(Ok(stream))) => {
-                        let _ = inbound.try_send(stream);
+                let mut progress = false;
+                while let Some(reply) = pending.pop_front() {
+                    if reply.is_closed() {
+                        continue;
                     }
-                    Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
-                    Poll::Ready(None) => return Poll::Ready(Ok(())),
-                    Poll::Pending => return Poll::Pending,
+                    // yamux answers one stream too many by ending the
+                    // connection, so it is never asked for one.
+                    if live.streams.load(Ordering::Acquire) >= max_outbound {
+                        let _ = reply.send(Err(yamux::ConnectionError::TooManyStreams));
+                        continue;
+                    }
+                    if counted >= max_outbound {
+                        pending.push_front(reply);
+                        break;
+                    }
+                    match connection.poll_new_outbound(cx) {
+                        Poll::Ready(result) => {
+                            progress = true;
+                            let result = result.map(|stream| {
+                                counted += 1;
+                                MuxStream {
+                                    inner: stream,
+                                    _slot: Slot::new(&live),
+                                }
+                            });
+                            let _ = reply.send(result);
+                        }
+                        Poll::Pending => {
+                            pending.push_front(reply);
+                            break;
+                        }
+                    }
+                }
+                // A new stream, or the end of the connection, is polled for
+                // at once.
+                if !progress {
+                    return Poll::Pending;
                 }
             }
         })

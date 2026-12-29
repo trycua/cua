@@ -219,9 +219,9 @@ pub struct RelayConfig {
     /// one user's worth of machines and slow readers cannot, by itself,
     /// exhaust the pod and drop every other machine's connection with it.
     pub max_global_streams: u64,
-    /// yamux's own per-machine-connection stream cap (a hard ceiling under
-    /// `max_streams_per_machine`, which is the friendlier, app-level check
-    /// in `proxy()`). Must satisfy `machine_window_bytes >= machine_max_streams * 256 KiB`.
+    /// yamux's own per-machine-connection stream cap, the machine's own
+    /// streams included: clients get at most [`mux::max_outbound`] of them,
+    /// whatever `max_streams_per_machine` says. Must satisfy `machine_window_bytes >= machine_max_streams * 256 KiB`.
     pub machine_max_streams: usize,
     /// yamux's per-machine connection receive window: the most one
     /// machine's connection buffers across all of its streams (S7).
@@ -287,8 +287,8 @@ impl Default for RelayConfig {
             join_burst: crate::join_limit::DEFAULT_JOIN_BURST,
             // Down from an earlier 1000 (S7): yamux's own per-connection
             // cap (machine_max_streams) is now the smaller crate::mux::
-            // MAX_STREAMS, so this app-level check (which answers with a
-            // friendlier error) should not be looser than it.
+            // MAX_STREAMS, so this app-level check should not be looser than
+            // it. `mux::max_outbound` refuses a little earlier.
             max_streams_per_machine: crate::mux::MAX_STREAMS as u32,
             machine_idle_timeout: Duration::from_secs(90),
             host_domain: None,
@@ -2181,7 +2181,8 @@ async fn machine_connect_inner(
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(relay.key.jwks().to_string())
     });
     let mut response = upgrade
-        .max_message_size(64 * 1024 * 1024)
+        .max_message_size(mux::MAX_MESSAGE_BYTES)
+        .max_frame_size(mux::MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             // Joins, registrations, removals and a drain can all happen while
             // the upgrade completes, so the join is checked again under the
@@ -3117,6 +3118,9 @@ fn has_forwardable_credential(
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// With phone support on: the most a request's headers may take (hyper's buffer for them).
 pub const MAX_HEADER_BYTES: usize = 32 * 1024;
+
+/// The refusal of a client stream past what a computer's tunnel carries.
+const TOO_MANY_STREAMS: &str = "too many concurrent streams for this computer";
 
 const HOP_BY_HOP: &[&str] = &[
     "connection",
@@ -4145,7 +4149,7 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
             request.headers(),
             StatusCode::SERVICE_UNAVAILABLE,
             GrpcCode::ResourceExhausted,
-            "too many concurrent streams for this computer",
+            TOO_MANY_STREAMS,
         );
     }
     // The global memory budget (S7): checked in addition to the per-machine
@@ -4268,6 +4272,15 @@ async fn proxy_inner(State(relay): State<Relay>, mut request: Request) -> Respon
     }
     let stream = match machine.handle.open().await {
         Ok(s) => s,
+        // The tunnel is full: as past `max_streams_per_machine`.
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            return refuse(
+                request.headers(),
+                StatusCode::SERVICE_UNAVAILABLE,
+                GrpcCode::ResourceExhausted,
+                TOO_MANY_STREAMS,
+            )
+        }
         Err(e) => {
             return refuse(
                 request.headers(),
@@ -5290,7 +5303,11 @@ mod tests {
     }
 
     /// Connects a computer of `owner`, and returns the streams that reach it.
-    fn connect(relay: &Relay, id: &str, owner: &str) -> tokio::sync::mpsc::Receiver<yamux::Stream> {
+    fn connect(
+        relay: &Relay,
+        id: &str,
+        owner: &str,
+    ) -> tokio::sync::mpsc::Receiver<mux::MuxStream> {
         use tokio_util::compat::TokioAsyncReadCompatExt as _;
         let (ours, theirs) = tokio::io::duplex(64 * 1024);
         let (tx, reached) = tokio::sync::mpsc::channel(16);
@@ -5427,7 +5444,7 @@ mod tests {
     /// (which never answers).
     async fn refusal(
         relay: &Relay,
-        reached: &mut tokio::sync::mpsc::Receiver<yamux::Stream>,
+        reached: &mut tokio::sync::mpsc::Receiver<mux::MuxStream>,
         request: http::request::Builder,
     ) -> Option<StatusCode> {
         use tower::ServiceExt as _;

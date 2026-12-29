@@ -25,7 +25,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 // Tokio's clock, matching `session.rs` so queue-age, ack and action deadlines
@@ -597,6 +597,7 @@ struct InputJob {
 
 /// Deliver one batch through its lease and build its acknowledgement.
 async fn run_input_job(
+    session: Weak<MediaSession>,
     session_id: &WindowSessionId,
     lease: Arc<dyn cua_spacesd_provider_api::InteractiveInputLease>,
     batch: InteractiveInputBatch,
@@ -623,6 +624,14 @@ async fn run_input_job(
     };
     let result = tokio::task::spawn_blocking(move || {
         let _guard = announced.acquire_blocking();
+        // Batches queue behind a slow delivery: the session may have been
+        // closed or revoked since this one was accepted.
+        if session.upgrade().is_none_or(|session| session.is_closed()) {
+            return Err(ProviderError::new(
+                ProviderErrorCode::TargetUnavailable,
+                "the session closed before this input was delivered",
+            ));
+        }
         lease.dispatch(&batch)
     })
     .await;
@@ -920,13 +929,28 @@ impl Viewer {
             }
         }
         self.input_base = Some(through + 1);
+        // Before the window's lease: a session that cannot type must not keep
+        // it from the one that can.
+        if !self.session.accepts_input() {
+            return Some(nack(
+                through,
+                ActionErrorCode::ViewOnly,
+                "interactive input is not available for this session".into(),
+            ));
+        }
         let principal = self.session.principal().clone();
         if let Some(leases) = self.session.leases() {
             match leases.acquire(self.session.target_key(), &principal.id, &principal.name) {
                 Ok(LeaseGrant::Held) => {}
-                Ok(LeaseGrant::Transferred { .. }) => {
-                    if let Some(input) = self.session.input.lock().unwrap().as_ref() {
-                        input.release_all();
+                Ok(LeaseGrant::Transferred { previous }) => {
+                    let held = self.session.inputs_of(&previous);
+                    if !held.is_empty() {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for input in held {
+                                input.release_all();
+                            }
+                        })
+                        .await;
                     }
                 }
                 Err(LeaseConflict {
@@ -988,6 +1012,7 @@ impl Viewer {
         let shared = self.shared.clone();
         let dispatched = self.input_events_dispatched.clone();
         let workers = self.session.input_workers.clone();
+        let session = Arc::downgrade(&self.session);
         self.input_jobs.get_or_insert_with(|| {
             let (jobs, mut queue) = tokio::sync::mpsc::unbounded_channel::<InputJob>();
             workers.fetch_add(1, Ordering::AcqRel);
@@ -996,6 +1021,7 @@ impl Viewer {
                 while let Some(job) = queue.recv().await {
                     used = Some(job.lease.clone());
                     let ack = run_input_job(
+                        session.clone(),
                         &session_id,
                         job.lease,
                         job.batch,

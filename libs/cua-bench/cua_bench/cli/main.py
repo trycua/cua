@@ -150,8 +150,8 @@ def build_parser() -> argparse.ArgumentParser:
             "--max-steps",
             dest="max_steps",
             type=int,
-            default=100,
-            help="Maximum number of steps for agent execution (default: 100)",
+            help="Maximum number of steps for agent execution (default: the project's "
+            f".cua/ config, else {run.DEFAULT_MAX_STEPS})",
         )
         run.add_target_args(parser)
         parser.add_argument(

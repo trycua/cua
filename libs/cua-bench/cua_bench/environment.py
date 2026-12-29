@@ -41,6 +41,17 @@ class MaxStepsExceeded(Exception):
     pass
 
 
+def _is_success(result: Any) -> bool:
+    """Whether an evaluation counts as solved, scored as ``cb run`` scores it."""
+    from .runner.episode import EpisodeError, reward_of
+
+    try:
+        reward = reward_of(result)
+    except EpisodeError:
+        return False
+    return reward is not None and reward >= 0.5
+
+
 class Environment:
     """A minimal environment wrapper that delegates everything to a provider.
 
@@ -441,13 +452,10 @@ class Environment:
         # Track task evaluation completed
         if _telemetry_available:
             duration = time.time() - self._execution_start_time if self._execution_start_time else 0
-            success = False
-            if isinstance(result, (int, float)):
-                success = result >= 0.5  # Common threshold for success
-            elif isinstance(result, bool):
-                success = result
-            elif isinstance(result, dict) and "success" in result:
+            if isinstance(result, dict) and "success" in result:
                 success = result["success"]
+            else:
+                success = _is_success(result)
 
             track_task_evaluation_completed(
                 env_name=self.env_name or "unknown",

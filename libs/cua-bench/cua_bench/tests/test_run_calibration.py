@@ -101,7 +101,7 @@ def test_runs_name_their_sandboxes_after_the_calibration(monkeypatch):
 
 
 def test_partial_credit_is_not_a_pass(monkeypatch, tmp_path, capsys):
-    scores = iter([1.0, 2 / 3, 0.0, None])
+    scores = iter([1.0, 2 / 3, 0.0, 0.0])
     tasks = tmp_path / "tasks"
     (tasks / "t").mkdir(parents=True)
     monkeypatch.setattr(calibration, "TASKS_DIR", tasks)
@@ -114,6 +114,52 @@ def test_partial_credit_is_not_a_pass(monkeypatch, tmp_path, capsys):
     assert "pass rate: 25%" in printed
     assert re.search(r"^t +25%$", printed, re.MULTILINE)
     assert json.loads(output.read_text()) == {"t": {"claude": [1.0, 2 / 3, 0.0, 0.0]}}
+
+
+def _result(runs_dir, run_id, text):
+    task_dir = runs_dir / run_id / "t_v0"
+    task_dir.mkdir(parents=True)
+    # What the log says is for people: the grade is in result.json.
+    (task_dir / "run.log").write_text("\u2713 Evaluation result: [1.0]\n")
+    (task_dir / "result.json").write_text(text)
+
+
+def test_scores_are_the_rewards_cb_recorded(monkeypatch, tmp_path):
+    monkeypatch.setattr(calibration, "RUNS_DIR", tmp_path)
+    _result(tmp_path, "solved", json.dumps({"status": "completed", "reward": 1.0}))
+    _result(tmp_path, "broken", json.dumps({"status": "failed", "reward": None}))
+    _result(tmp_path, "cut", '{"status": "comp')
+    scores = [calibration.extract_score(run, "t") for run in ("solved", "broken", "cut", "gone")]
+    assert scores == [1.0, None, None, None]
+
+
+def test_runs_without_a_grade_are_not_failed_attempts(monkeypatch, tmp_path, capsys):
+    assert calibration.pass_rate([1.0, None, 0.0]) == 0.5
+    assert calibration.pass_rate([None]) is None
+    (tmp_path / "t").mkdir()
+    monkeypatch.setattr(calibration, "TASKS_DIR", tmp_path)
+    monkeypatch.setattr(calibration, "start_run", lambda *_: "run")
+    monkeypatch.setattr(calibration, "wait_for_runs", lambda _: None)
+    monkeypatch.setattr(calibration, "extract_score", lambda *_: None)
+    output = tmp_path / "results.json"
+    calibration.calibrate(SimpleNamespace(tasks="t", attempts=2, max_steps=1, output=output))
+    assert "pass rate: unknown (0 of 2 attempts graded)" in capsys.readouterr().out
+    assert json.loads(output.read_text()) == {"t": {"claude": [None, None]}}
+
+
+def test_waiting_ends_for_a_cancelled_run_but_not_for_a_partly_finished_one(monkeypatch):
+    listings = iter(["run1  completed(1) running(1)  1.000", "run1  cancelled(1) completed(1)  -"])
+    slept = []
+
+    def cb(argv, **_kwargs):
+        text = next(listings) if argv[1:] == ["run", "list"] else ""
+        return SimpleNamespace(returncode=0, stdout=text, stderr="")
+
+    monkeypatch.setattr(calibration.subprocess, "run", cb)
+    monkeypatch.setattr(calibration.time, "sleep", slept.append)
+    monkeypatch.setattr(calibration, "remove_lingering_containers", lambda: None)
+    calibration.wait_for_runs(["run1"])
+    assert slept == [20]
 
 
 def test_cleanup_runs_when_calibration_fails(monkeypatch):

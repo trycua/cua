@@ -152,6 +152,8 @@ async def run_single_task(
             values = result
         else:
             values = [result]
+        # numpy scalars as their Python values, as `cb run` reads them.
+        values = [v.item() if getattr(v, "ndim", None) == 0 else v for v in values]
         for value in values:
             if not isinstance(value, (int, float)):
                 raise ValueError("Evaluator reward must be numeric")

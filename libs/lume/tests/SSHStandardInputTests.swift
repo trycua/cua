@@ -43,27 +43,83 @@ struct SSHStandardInputTests {
     @Test("a post-setup command gets the password for each sudo and keeps its exit status",
           arguments: ["/bin/zsh", "/bin/bash", "/bin/sh"])
     func postSetupCommand(shell: String) throws {
-        let directory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("lume-sudo-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = try Self.makeSudo("echo \"[$line] $*\"")
         defer { try? FileManager.default.removeItem(at: directory) }
-        let sudo = directory.appendingPathComponent("sudo")
-        try Data("#!/bin/sh\nshift\nread -r line\necho \"[$line] $*\"\n".utf8).write(to: sudo)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sudo.path)
 
         // `cat` must see the end of its input, not the rest of the script.
         let (command, input) = HealthCheckRunner.remoteCommand(
             "sudo one && sudo two; cat; (exit 3) # done", password: Self.password)
         #expect(!command.contains("ss"))
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: shell)
-        process.arguments = ["-c", command]
-        process.environment = ["SHELL": shell, "PATH": "\(directory.path):/usr/bin:/bin"]
-        let result = try SystemSSHClient.runCommand(process, standardInput: input, timeout: 10)
+        let result = try Self.run(command, input, shell: shell, sudoIn: directory)
         #expect(result.exitCode == 3)
         #expect(
             result.output.trimmingCharacters(in: .newlines)
                 == "[\(Self.password)] one\n[\(Self.password)] two")
+    }
+
+    /// A directory with a `sudo` that gets the password as `line`, from the
+    /// askpass program (`-A`) or its input (`-S`), and then runs `body`.
+    private static func makeSudo(_ body: String) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("lume-sudo-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let sudo = directory.appendingPathComponent("sudo")
+        let script = """
+            #!/bin/sh
+            case "$1" in
+              -A) line=$("$SUDO_ASKPASS") ;;
+              -S) [ -n "$SUDO_CACHED" ] || read -r line ;;
+              *) exit 9 ;;
+            esac
+            shift
+            \(body)
+
+            """
+        try Data(script.utf8).write(to: sudo)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sudo.path)
+        return directory
+    }
+
+    private static func run(
+        _ command: String, _ input: Data?, shell: String, sudoIn directory: URL,
+        environment: [String: String] = [:]
+    ) throws -> SSHResult {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: shell)
+        process.arguments = ["-c", command]
+        process.environment = environment.merging([
+            "SHELL": shell, "PATH": "\(directory.path):/usr/bin:/bin",
+        ]) { $1 }
+        return try SystemSSHClient.runCommand(process, standardInput: input, timeout: 10)
+    }
+
+    /// A sudo that remembers an earlier password does not read it again, and
+    /// the command would then find it in its input.
+    @Test("a command under sudo gets the input meant for it, never the password",
+          arguments: ["/bin/zsh", "/bin/bash", "/bin/sh"], ["", "1"])
+    func sudoInput(shell: String, cached: String) throws {
+        let directory = try Self.makeSudo("exec \"$@\"")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (command, input) = HealthCheckRunner.remoteCommand(
+            "echo kept | sudo tee \(directory.path)/file; echo \"$SUDO_ASKPASS\" >\(directory.path)/askpass",
+            password: Self.password)
+        let result = try Self.run(
+            command, input, shell: shell, sudoIn: directory, environment: ["SUDO_CACHED": cached])
+        #expect(result.exitCode == 0)
+        let read = { try String(contentsOf: directory.appendingPathComponent($0), encoding: .utf8) }
+        #expect(try read("file") == "kept\n")
+        let askpass = try read("askpass").trimmingCharacters(in: .newlines)
+        #expect(!askpass.isEmpty && !FileManager.default.fileExists(atPath: askpass))
+    }
+
+    @Test("a sudo that reads its password from its input keeps doing so")
+    func ownPasswordInput() throws {
+        let directory = try Self.makeSudo("echo \"[$line] $*\"")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (command, input) = HealthCheckRunner.remoteCommand(
+            "echo own | sudo -S one", password: Self.password)
+        let result = try Self.run(command, input, shell: "/bin/zsh", sudoIn: directory)
+        #expect(result.output == "[own] one\n")
     }
 
     @Test("a command without sudo runs unchanged")

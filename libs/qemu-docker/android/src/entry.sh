@@ -2,6 +2,8 @@
 set -Eeuo pipefail
 
 export PATH="/usr/local/bin:$PATH"
+# The base image sets no device; this is the one its scripts then use.
+export EMULATOR_DEVICE="${EMULATOR_DEVICE:-Nexus 5}"
 
 info () { printf "%b%s%b" "\E[1;34m❯ \E[1;36m" "${1:-}" "\E[0m\n"; }
 error () { printf "%b%s%b" "\E[1;31m❯ " "ERROR: ${1:-}" "\E[0m\n" >&2; }

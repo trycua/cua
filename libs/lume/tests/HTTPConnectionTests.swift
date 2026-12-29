@@ -324,6 +324,18 @@ struct HTTPQueryTests {
         #expect(response.statusCode == .ok, "\(text(response))")
     }
 
+    @Test("A storage that cannot be read is a 400, not the default storage", arguments: [
+        "storage=%FF", "storage", "other=1&storage=%C3",
+    ])
+    func unreadableStorage(query: String) async throws {
+        let vm = "/lume/vms/none-\(UUID().uuidString)"
+        for (method, path) in [("GET", "/lume/vms"), ("GET", vm), ("DELETE", vm)] {
+            let response = try await send(method, "\(path)?\(query)")
+            #expect(response.statusCode == .badRequest, "\(method) \(path)")
+            #expect(text(response).contains("'storage'"), "\(text(response))")
+        }
+    }
+
     @Test("A stop whose body cannot be read stops nothing")
     func stopWithUnreadableBody() async throws {
         for body in ["{\"storage\":\"/a", "[]", "\"x\""] {

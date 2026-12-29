@@ -295,14 +295,9 @@ final class MacDiskResizer {
         fd: handle.fileDescriptor,
         startLBA: layout.recovery.startingLBA,
         lengthSectors: layout.recoveryLength) + 64 * 1024 * 1024  // margin
-    let available: UInt64
-    if let values = try? diskPath.resourceValues(forKeys: [
-      .volumeAvailableCapacityForImportantUsageKey
-    ]), let capacity = values.volumeAvailableCapacityForImportantUsage {
-      available = UInt64(max(0, capacity))
-    } else {
-      available = .max  // cannot determine; do not block
-    }
+    // Free space that cannot be determined does not block the resize.
+    let probe = FoundationHostVolumeSpaceProbe()
+    guard let available = probe.volume(of: diskPath)?.availableBytes else { return }
     guard available >= needed else {
       throw DiskResizeError.insufficientHostSpace(needed: needed, available: available)
     }

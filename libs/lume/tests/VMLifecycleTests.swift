@@ -111,11 +111,13 @@ struct VMLifecycleTests {
     }
 
     private func start(
-        _ vm: VMDirectory, in storage: String, vncPolicy: VNCPolicy = .disabled
+        _ vm: VMDirectory, in storage: String, vncPolicy: VNCPolicy = .disabled,
+        diskPath: Path? = nil, nvramPath: Path? = nil
     ) async throws -> Task<Void, Error> {
         let run = Task { @MainActor in
             try await controller.runVM(
-                name: vm.name, noDisplay: true, storage: storage, vncPolicy: vncPolicy)
+                name: vm.name, noDisplay: true, storage: storage, diskPath: diskPath,
+                nvramPath: nvramPath, vncPolicy: vncPolicy)
         }
         let deadline = Date().addingTimeInterval(5)
         while factory.service(of: vm)?.state != .running, Date() < deadline {
@@ -123,6 +125,22 @@ struct VMLifecycleTests {
         }
         try #require(factory.service(of: vm)?.state == .running)
         return run
+    }
+
+    @Test("a VM whose disk and NVRAM are kept elsewhere runs, is listed and can be stopped")
+    func filesOutsideDirectory() async throws {
+        let vm = try fixture.makeVM(name, in: fixture.first, mac: mac)
+        let disk = fixture.base.appendingPathComponent("own.img")
+        let nvram = fixture.base.appendingPathComponent("own.nvram")
+        try FileManager.default.moveItem(at: vm.diskPath.url, to: disk)
+        try FileManager.default.moveItem(at: vm.nvramPath.url, to: nvram)
+
+        let run = try await start(
+            vm, in: fixture.first, diskPath: Path(disk.path), nvramPath: Path(nvram.path))
+        #expect(try controller.list(storage: fixture.first).map(\.name) == [name])
+        try await controller.stopVM(name: name, storage: fixture.first)
+        try await finish(run)
+        #expect(!vm.initialized())
     }
 
     private func requireAlreadyRunning(_ body: () async throws -> Void) async {

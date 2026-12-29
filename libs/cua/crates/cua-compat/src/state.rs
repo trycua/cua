@@ -3,7 +3,7 @@
 //! sandbox when its lifetime runs out (E2B's `timeout`, Daytona's
 //! auto-stop): delete it, or suspend it when the record says so.
 
-use crate::backend::{Backend, Identity, Liveness};
+use crate::backend::{Backend, BackendError, Identity, Liveness};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -162,9 +162,6 @@ pub fn now_ms() -> u64 {
 #[derive(Default, Serialize, Deserialize)]
 struct Persisted {
     records: Vec<Record>,
-    /// Gateway-made checkpoints and how many records hold each.
-    #[serde(default)]
-    held: BTreeMap<String, u32>,
     /// Snapshots made without a name (their id is all they have).
     #[serde(default)]
     unnamed: std::collections::BTreeSet<String>,
@@ -222,6 +219,9 @@ impl Drop for HeldSpace {
 
 /// How long the writer waits to coalesce a burst of changes into one write.
 const WRITE_BEHIND: Duration = Duration::from_millis(50);
+/// How long the writer waits to try a failed write again, doubled each time.
+const SAVE_RETRY: Duration = Duration::from_millis(500);
+const SAVE_RETRY_MAX: Duration = Duration::from_secs(30);
 
 impl Store {
     /// Loads `path` (missing: empty). `None`: in memory only (tests).
@@ -230,6 +230,16 @@ impl Store {
             Some(p) => crate::tls::read_json(p)?,
             None => Persisted::default(),
         };
+        // Counted again from the records: a fork that a stop interrupted holds
+        // its checkpoint no longer.
+        let mut held = BTreeMap::new();
+        for cp in persisted
+            .records
+            .iter()
+            .filter_map(|r| r.held_checkpoint.as_ref())
+        {
+            *held.entry(cp.clone()).or_default() += 1;
+        }
         let map = persisted
             .records
             .into_iter()
@@ -237,7 +247,7 @@ impl Store {
             .collect();
         let store = Arc::new(Store {
             path,
-            inner: Mutex::new((map, persisted.held)),
+            inner: Mutex::new((map, held)),
             unnamed: Mutex::new(persisted.unnamed),
             fs_only: Mutex::new(persisted.fs_only),
             snapshot_owners: Mutex::new(persisted.snapshot_owners),
@@ -256,8 +266,18 @@ impl Store {
                 loop {
                     dirty.notified().await;
                     tokio::time::sleep(WRITE_BEHIND).await;
-                    let Some(s) = weak.upgrade() else { return };
-                    s.flush().await;
+                    let mut wait = SAVE_RETRY;
+                    loop {
+                        let Some(s) = weak.upgrade() else { return };
+                        if s.flush().await {
+                            break;
+                        }
+                        drop(s);
+                        // The state would otherwise stay unsaved until the next
+                        // change, and a restart lose what is running.
+                        tokio::time::sleep(wait).await;
+                        wait = (wait * 2).min(SAVE_RETRY_MAX);
+                    }
                 }
             });
         }
@@ -270,14 +290,13 @@ impl Store {
     }
 
     /// Writes the current state now (the writer calls this; so do shutdown
-    /// paths and tests that reopen the file).
-    pub async fn flush(&self) {
-        let Some(p) = self.path.clone() else { return };
-        let saving = self.saving.clone().lock_owned().await;
-        let (mut records, held) = {
-            let g = self.inner.lock().await;
-            (g.0.values().cloned().collect::<Vec<Record>>(), g.1.clone())
+    /// paths and tests that reopen the file); whether it was written.
+    pub async fn flush(&self) -> bool {
+        let Some(p) = self.path.clone() else {
+            return true;
         };
+        let saving = self.saving.clone().lock_owned().await;
+        let mut records: Vec<Record> = self.inner.lock().await.0.values().cloned().collect();
         let unnamed = self.unnamed.lock().await.clone();
         let fs_only = self.fs_only.lock().await.clone();
         let snapshot_owners = self.snapshot_owners.lock().await.clone();
@@ -285,7 +304,6 @@ impl Store {
         let written = tokio::task::spawn_blocking(move || {
             let body = serde_json::to_vec_pretty(&Persisted {
                 records,
-                held,
                 unnamed,
                 fs_only,
                 snapshot_owners,
@@ -301,10 +319,11 @@ impl Store {
         })
         .await;
         match written {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => return true,
             Ok(Err(e)) => tracing::warn!("compat: saving the state: {e}"),
             Err(e) => tracing::warn!("compat: saving the state: {e}"),
         }
+        false
     }
 
     /// Claims the Space `name`, which gets no record, until the result is
@@ -389,19 +408,39 @@ impl Store {
         let mut g = self.inner.lock().await;
         let r = g.0.remove(id)?;
         let mut release = None;
-        if let Some(cp) = &r.held_checkpoint {
-            let left = g.1.get_mut(cp).map(|n| {
-                *n = n.saturating_sub(1);
-                *n
-            });
-            if left == Some(0) {
-                g.1.remove(cp);
-                release = Some(cp.clone());
-            }
+        if let Some(cp) = &r.held_checkpoint
+            && let_go(&mut g.1, cp)
+        {
+            release = Some(cp.clone());
         }
         drop(g);
         self.save();
         Some((r, release))
+    }
+
+    /// Makes `checkpoint`, about to be taken for a fork, the API key
+    /// `key_id`'s and holds it until [`Store::release_checkpoint`]: no other
+    /// key sees it, and a fork that ends early does not take it from its
+    /// siblings.
+    pub async fn hold_checkpoint(&self, checkpoint: &str, key_id: &str) {
+        self.snapshot_owners
+            .lock()
+            .await
+            .insert(checkpoint.to_string(), key_id.to_string());
+        *self
+            .inner
+            .lock()
+            .await
+            .1
+            .entry(checkpoint.to_string())
+            .or_default() += 1;
+        self.save();
+    }
+
+    /// Ends one [`Store::hold_checkpoint`]; whether nothing holds the
+    /// checkpoint any more (it is to be deleted: [`delete_checkpoint`]).
+    pub async fn release_checkpoint(&self, checkpoint: &str) -> bool {
+        let_go(&mut self.inner.lock().await.1, checkpoint)
     }
 
     /// Remembers that snapshot `id` was made without a name.
@@ -410,8 +449,15 @@ impl Store {
         self.save();
     }
 
-    pub async fn mark_fs_only(&self, id: &str) {
-        self.fs_only.lock().await.insert(id.to_string());
+    /// Whether snapshot `id`, as it was just saved, has the disk alone.
+    pub async fn set_fs_only(&self, id: &str, fs_only: bool) {
+        let mut g = self.fs_only.lock().await;
+        if fs_only {
+            g.insert(id.to_string());
+        } else {
+            g.remove(id);
+        }
+        drop(g);
         self.save();
     }
 
@@ -482,6 +528,33 @@ impl Store {
                     .collect::<Vec<_>>()
             })
             .min()
+    }
+}
+
+/// Takes one hold off `checkpoint`; whether that was the last.
+fn let_go(held: &mut BTreeMap<String, u32>, checkpoint: &str) -> bool {
+    let Some(n) = held.get_mut(checkpoint) else {
+        return false;
+    };
+    *n = n.saturating_sub(1);
+    let last = *n == 0;
+    if last {
+        held.remove(checkpoint);
+    }
+    last
+}
+
+/// Deletes a checkpoint the gateway made. One that could not be deleted
+/// keeps its owner: without one, every key could see and use it.
+pub async fn delete_checkpoint(
+    store: &Store,
+    backend: &dyn Backend,
+    who: &Identity,
+    checkpoint: &str,
+) {
+    match backend.delete_checkpoint(who, checkpoint).await {
+        Ok(_) | Err(BackendError::NotFound(_)) => store.forget_snapshot(checkpoint).await,
+        Err(e) => tracing::warn!("compat: deleting checkpoint {checkpoint}: {e}"),
     }
 }
 
@@ -583,10 +656,8 @@ pub async fn kill(store: &Store, backend: &dyn Backend, id: &str) -> bool {
             true
         }
     };
-    if let Some(cp) = release
-        && let Err(e) = backend.delete_checkpoint(&who, &cp).await
-    {
-        tracing::warn!("compat: deleting held checkpoint {cp}: {e}");
+    if let Some(cp) = release {
+        delete_checkpoint(store, backend, &who, &cp).await;
     }
     existed
 }
@@ -602,7 +673,7 @@ pub async fn reconcile(store: &Store, backend: &dyn Backend) {
                 r.cua_name
             );
             if let Some((r, Some(cp))) = store.remove(&r.id).await {
-                let _ = backend.delete_checkpoint(&r.identity(), &cp).await;
+                delete_checkpoint(store, backend, &r.identity(), &cp).await;
             }
         }
     }
@@ -784,6 +855,28 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("state");
+        let p = sub.join("state.json");
+        let store = Store::open(Some(p.clone())).unwrap();
+        // A file where the directory should be: nothing can be written.
+        std::fs::write(&sub, b"").unwrap();
+        store.insert(rec("x", "cx", None)).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::remove_file(&sub).unwrap();
+        // No further change is made.
+        for _ in 0..100 {
+            if p.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let again = Store::open(Some(p)).unwrap();
+        assert!(again.get("x").await.is_some(), "the change was never saved");
     }
 
     #[tokio::test]

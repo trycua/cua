@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cua_media_protocol::v2::{encode_client_text, ClientMessage};
+use cua_media_protocol::v2::{close_code::NORMAL, encode_client_text, ClientMessage};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use sha2::{Digest as _, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
@@ -383,6 +383,9 @@ impl MediaQuic {
     fn close_code(&self) -> Option<u16> {
         match self.connection.close_reason() {
             Some(quinn::ConnectionError::ApplicationClosed(close)) => {
+                if close.error_code.into_inner() == 0 {
+                    return Some(NORMAL);
+                }
                 // 0x401 -> 4401: the hex digits read as decimal after "4".
                 let digits = format!("{:x}", close.error_code.into_inner());
                 digits
@@ -580,6 +583,14 @@ mod tests {
             );
         }
         assert_eq!(client.next().await.unwrap(), QuicItem::Closed(Some(4410)));
+    }
+
+    #[tokio::test]
+    async fn a_normal_close_reads_as_one() {
+        use cua_media_protocol::v2::close_code::quic_error;
+        let (connection, _send, mut client) = attached().await;
+        connection.close(quic_error(NORMAL).into(), b"done");
+        assert_eq!(client.next().await.unwrap(), QuicItem::Closed(Some(NORMAL)));
     }
 
     /// `localhost` has an IPv4 and an IPv6 address; the server has only the

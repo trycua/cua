@@ -107,6 +107,8 @@ pub struct ModalConfig {
     /// Seconds without a heartbeat after which an ephemeral App (and what it
     /// made) is over.
     pub heartbeat_grace_s: f64,
+    /// The same for ephemeral Volumes, Dicts and Queues.
+    pub object_grace_s: f64,
 }
 
 impl ModalConfig {
@@ -136,6 +138,7 @@ impl Default for ModalConfig {
             dry_run_builds: false,
             skip_runtime_layer: false,
             heartbeat_grace_s: HEARTBEAT_GRACE_S,
+            object_grace_s: OBJECT_GRACE_S,
         }
     }
 }
@@ -573,6 +576,7 @@ pub async fn start(
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(HEARTBEAT_GRACE_S),
+        object_grace_s: OBJECT_GRACE_S,
     };
     let reap_every = std::env::var("CUA_MODAL_REAP_INTERVAL_S")
         .ok()
@@ -777,6 +781,10 @@ impl Modal {
 /// without one and the app is over.
 pub const HEARTBEAT_GRACE_S: f64 = 90.0;
 
+/// The client of an ephemeral Volume, Dict or Queue heartbeats every 300
+/// seconds (`EPHEMERAL_OBJECT_HEARTBEAT_SLEEP`): three missed and it is gone.
+pub const OBJECT_GRACE_S: f64 = 1000.0;
+
 /// Seconds between housekeeping passes (`CUA_MODAL_REAP_INTERVAL_S` for tests).
 const REAP_INTERVAL_S: u64 = 15;
 
@@ -815,11 +823,14 @@ impl Modal {
         let gone_vols: Vec<db::VolumeRec> = self.db.read(|d| {
             d.volumes
                 .values()
-                .filter(|v| v.ephemeral && now - v.heartbeat_at > self.cfg.heartbeat_grace_s)
+                .filter(|v| v.ephemeral && now - v.heartbeat_at > self.cfg.object_grace_s)
                 .cloned()
                 .collect()
         });
         for v in gone_vols {
+            if self.volume_mounted(&v.id) {
+                continue;
+            }
             let who = self.identity_of_key(&v.key_id).await;
             let caller = Caller(
                 KeyEntry {
@@ -830,14 +841,19 @@ impl Modal {
                 },
                 false,
             );
-            self.vol_purge(&caller, &v).await;
-            self.db.write(|d| d.volumes.remove(&v.id));
+            match self.vol_purge(&caller, &v).await {
+                Ok(()) => {
+                    self.db.write(|d| d.volumes.remove(&v.id));
+                }
+                // Kept with what is left of it: the next pass tries again.
+                Err(e) => tracing::warn!("compat: deleting volume {}: {e}", v.id),
+            }
         }
         self.db.write(|d| {
             d.dicts
-                .retain(|_, x| !x.ephemeral || now - x.heartbeat_at <= self.cfg.heartbeat_grace_s);
+                .retain(|_, x| !x.ephemeral || now - x.heartbeat_at <= self.cfg.object_grace_s);
             d.queues
-                .retain(|_, x| !x.ephemeral || now - x.heartbeat_at <= self.cfg.heartbeat_grace_s);
+                .retain(|_, x| !x.ephemeral || now - x.heartbeat_at <= self.cfg.object_grace_s);
         });
         self.expire_images().await;
         self.drop_old_calls(now);

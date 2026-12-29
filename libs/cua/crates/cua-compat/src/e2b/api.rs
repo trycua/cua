@@ -927,6 +927,21 @@ async fn kill(
     }
 }
 
+/// Changes the record of a sandbox that runs; `false` when it is gone or
+/// paused. A paused one has no lifetime: a deadline set on it would have the
+/// reaper delete what its owner put aside.
+async fn update_running(e: &E2b, id: &str, f: impl FnOnce(&mut Record)) -> bool {
+    e.store
+        .update(id, |r| {
+            if !r.paused {
+                f(r);
+            }
+            !r.paused
+        })
+        .await
+        .unwrap_or(false)
+}
+
 /// `POST /sandboxes/{id}/timeout` `{timeout}`: the lifetime from now.
 async fn set_timeout(
     State(e): State<Arc<E2b>>,
@@ -947,12 +962,13 @@ async fn set_timeout(
     };
     let ms = timeout_ms(&b, "timeout");
     let at = deadline_in(ms);
-    e.store
-        .update(&id, |r| {
-            r.end_at_ms = Some(at);
-            r.extra.insert("timeout_ms".into(), ms.into());
-        })
-        .await;
+    let set = |r: &mut Record| {
+        r.end_at_ms = Some(at);
+        r.extra.insert("timeout_ms".into(), ms.into());
+    };
+    if !update_running(&e, &id, set).await {
+        return api_error(StatusCode::NOT_FOUND, format!("sandbox \"{id}\" not found"));
+    }
     // `timeout=0` ends the sandbox now: a killing sandbox is gone before
     // this answers, so `is_running()` right after is false (the reaper alone
     // left a window of a few hundred ms).
@@ -965,6 +981,10 @@ async fn set_timeout(
         e.kill(&id).await;
     }
     no_content()
+}
+
+fn extend(r: &mut Record, at: u64) {
+    r.end_at_ms = Some(r.end_at_ms.unwrap_or(0).max(at));
 }
 
 /// `POST /sandboxes/{id}/refreshes` `{duration}`: extends the lifetime.
@@ -986,11 +1006,9 @@ async fn refresh(
         Err(r) => return r,
     };
     let at = deadline_in(timeout_ms(&b, "duration"));
-    e.store
-        .update(&id, |r| {
-            r.end_at_ms = Some(r.end_at_ms.unwrap_or(0).max(at))
-        })
-        .await;
+    if !update_running(&e, &id, |r| extend(r, at)).await {
+        return api_error(StatusCode::NOT_FOUND, format!("sandbox \"{id}\" not found"));
+    }
     no_content()
 }
 
@@ -1015,33 +1033,31 @@ async fn connect(
         Err(r) => return r,
     };
     let at = deadline_in(timeout_ms(&b, "timeout"));
-    if r.paused {
-        // `connect(on_resume="reboot")` (`memory: false`): come back from
-        // the kept disk, not the kept memory.
-        if b.get("memory").and_then(Value::as_bool) == Some(false) {
-            e.store
-                .update(&id, |r| {
-                    r.extra.insert("reboot_on_resume".into(), Value::Bool(true));
-                })
-                .await;
+    if !r.paused {
+        if e.check_gone(&r).await {
+            return api_error(StatusCode::NOT_FOUND, format!("sandbox \"{id}\" not found"));
         }
-        let r = e.store.get(&id).await.unwrap_or(r);
-        if let Err(err) = e.resume(&r).await {
-            return backend_error(err);
+        if update_running(&e, &id, |r| extend(r, at)).await {
+            return json_response(StatusCode::OK, sandbox_json(&e, &r));
         }
-        e.store.update(&id, |r| r.end_at_ms = Some(at)).await;
-        let r = e.store.get(&id).await.unwrap_or(r);
-        return json_response(StatusCode::CREATED, sandbox_json(&e, &r));
+        // Its lifetime ended a moment ago: resumed below when it was paused.
     }
-    if e.check_gone(&r).await {
-        return api_error(StatusCode::NOT_FOUND, format!("sandbox \"{id}\" not found"));
+    // `connect(on_resume="reboot")` (`memory: false`): come back from
+    // the kept disk, not the kept memory.
+    if b.get("memory").and_then(Value::as_bool) == Some(false) {
+        e.store
+            .update(&id, |r| {
+                r.extra.insert("reboot_on_resume".into(), Value::Bool(true));
+            })
+            .await;
     }
-    e.store
-        .update(&id, |r| {
-            r.end_at_ms = Some(r.end_at_ms.unwrap_or(0).max(at))
-        })
-        .await;
-    json_response(StatusCode::OK, sandbox_json(&e, &r))
+    let r = e.store.get(&id).await.unwrap_or(r);
+    if let Err(err) = e.resume(&r).await {
+        return backend_error(err);
+    }
+    e.store.update(&id, |r| r.end_at_ms = Some(at)).await;
+    let r = e.store.get(&id).await.unwrap_or(r);
+    json_response(StatusCode::CREATED, sandbox_json(&e, &r))
 }
 
 /// `POST /sandboxes/{id}/pause` `{memory}`: suspend (RAM kept unless `memory`
@@ -1185,9 +1201,8 @@ async fn snapshot(
         }
         return backend_error(err);
     }
-    if b.get("memory").and_then(Value::as_bool) == Some(false) {
-        e.store.mark_fs_only(&name).await;
-    }
+    let fs_only = b.get("memory").and_then(Value::as_bool) == Some(false);
+    e.store.set_fs_only(&name, fs_only).await;
     let names = match &given {
         Some(n) => vec![format!("{}/{n}", namespace(&key))],
         None => {
@@ -1286,6 +1301,10 @@ async fn delete_template(
             format!("'{id}' is a template alias from templates.json; edit that file to remove it"),
         );
     }
+    let id = id.rsplit('/').next().unwrap_or(&id).to_string();
+    if !may_use(&e, &key, &id).await {
+        return api_error(StatusCode::NOT_FOUND, format!("snapshot '{id}' not found"));
+    }
     if e.store.is_held(&id).await {
         return api_error(
             StatusCode::CONFLICT,
@@ -1296,10 +1315,6 @@ async fn delete_template(
         daemon: key.daemon.clone(),
         token: key.token.clone(),
     };
-    let id = id.rsplit('/').next().unwrap_or(&id).to_string();
-    if !may_use(&e, &key, &id).await {
-        return api_error(StatusCode::NOT_FOUND, format!("snapshot '{id}' not found"));
-    }
     match e.backend.delete_checkpoint(&who, &id).await {
         Ok(true) => {
             e.store.forget_snapshot(&id).await;
@@ -1337,10 +1352,29 @@ async fn fork(
         .unwrap_or(1)
         .clamp(1, 100) as usize;
     let cp = format!("fork-{id}-{}", &crate::auth::new_token()[..8]);
-    if let Err(err) = e.backend.checkpoint(&r.identity(), &r.cua_name, &cp).await {
-        return backend_error(err);
+    e.store.hold_checkpoint(&cp, &key.id()).await;
+    let out = fork_from(&e, &key, &r, &cp, count, timeout_ms(&b, "timeout")).await;
+    // Each fork that runs holds it too.
+    if e.store.release_checkpoint(&cp).await {
+        crate::state::delete_checkpoint(&e.store, e.backend.as_ref(), &r.identity(), &cp).await;
     }
-    let timeout = timeout_ms(&b, "timeout");
+    match out {
+        Ok(v) => json_response(StatusCode::CREATED, Value::Array(v)),
+        Err(err) => backend_error(err),
+    }
+}
+
+/// Takes the checkpoint `cp` of `r` and starts `count` sandboxes from it;
+/// the answer's entry for each.
+async fn fork_from(
+    e: &Arc<E2b>,
+    key: &KeyEntry,
+    r: &Record,
+    cp: &str,
+    count: usize,
+    timeout: u64,
+) -> Result<Vec<Value>, BackendError> {
+    e.backend.checkpoint(&r.identity(), &r.cua_name, cp).await?;
     let tasks = (0..count).map(|_| {
         let n = NewSandbox {
             template_id: r.template_id.clone(),
@@ -1363,7 +1397,7 @@ async fn fork(
                 .map(|n| (super::egress::Policy::default(), n.clone())),
             alias: r.alias.clone(),
             internet_set: r.extra.get("internet_set").is_some(),
-            source: Source::Checkpoint(cp.clone()),
+            source: Source::Checkpoint(cp.to_string()),
             timeout_ms: timeout,
             metadata: r.metadata.clone(),
             env_vars: r.env_vars.clone(),
@@ -1371,7 +1405,7 @@ async fn fork(
             on_timeout: r.on_timeout,
             auto_resume: r.auto_resume,
             public_traffic: r.traffic_token.is_none(),
-            held_checkpoint: Some(cp.clone()),
+            held_checkpoint: Some(cp.to_string()),
             place: placement_from_metadata(&r.metadata),
         };
         let e = e.clone();
@@ -1380,13 +1414,9 @@ async fn fork(
     });
     let results = futures_util::future::join_all(tasks).await;
     let mut out = Vec::new();
-    let mut any = false;
     for res in results {
         match res {
-            Ok(fr) => {
-                any = true;
-                out.push(json!({"sandbox": sandbox_json(&e, &fr)}));
-            }
+            Ok(fr) => out.push(json!({"sandbox": sandbox_json(e, &fr)})),
             Err(err) => {
                 let status = match err {
                     BackendError::NotFound(_) => 404,
@@ -1397,10 +1427,7 @@ async fn fork(
             }
         }
     }
-    if !any {
-        let _ = e.backend.delete_checkpoint(&r.identity(), &cp).await;
-    }
-    json_response(StatusCode::CREATED, Value::Array(out))
+    Ok(out)
 }
 
 /// `GET /sandboxes/{id}/metrics`: one sample from the guest.

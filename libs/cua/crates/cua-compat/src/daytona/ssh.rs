@@ -59,7 +59,7 @@ impl Registry {
         };
         for a in gone {
             a.listener.abort();
-            let _ = std::fs::remove_file(&a.key_path);
+            remove_key(&a.key_path);
         }
     }
 }
@@ -187,7 +187,7 @@ async fn create(
     )
     .await;
     if !matches!(&install, Ok(o) if o.success()) {
-        let _ = std::fs::remove_file(&key_path);
+        remove_key(&key_path);
         return error(
             StatusCode::BAD_REQUEST,
             "Authorizing the access key in the sandbox failed",
@@ -231,24 +231,41 @@ async fn create(
     ok_json(out)
 }
 
+/// Takes the line `$1` out of the user's authorized keys.
+const UNAUTHORIZE: &str = r#"f=~/.ssh/authorized_keys
+[ -f "$f" ] || exit 0
+umask 077
+grep -vxF -- "$1" "$f" > "$f.cua"
+# 1: no other line is left.
+[ $? -le 1 ] && mv -- "$f.cua" "$f""#;
+
+/// Removes an access's key pair from the gateway host.
+fn remove_key(private: &std::path::Path) {
+    let _ = std::fs::remove_file(private);
+    let _ = std::fs::remove_file(format!("{}.pub", private.display()));
+}
+
 /// Ends an access: listener closed, key file removed, key unauthorized.
 async fn end(d: &Arc<Daytona>, token: &str) -> bool {
     let Some(a) = d.ssh.items.lock().await.remove(token) else {
         return false;
     };
     a.listener.abort();
-    let _ = std::fs::remove_file(&a.key_path);
+    remove_key(&a.key_path);
     if let Some(r) = d.store.get(&a.sandbox_id).await
         && let Ok(c) = d.spacesd(&r).await
     {
         let driver = d.drivers.of(&r.id, &c).await;
         let user = d.user_of(&r);
-        let _ = crate::guest::run_as(
-            &c, &driver, &user,
-            "[ -f ~/.ssh/authorized_keys ] && grep -vF -- \"$1\" ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.cua && mv ~/.ssh/authorized_keys.cua ~/.ssh/authorized_keys; true",
-            &[&a.pub_line],
-        )
-        .await;
+        match crate::guest::run_as(&c, &driver, &user, UNAUTHORIZE, &[&a.pub_line]).await {
+            Ok(o) if o.success() => {}
+            Ok(o) => tracing::warn!(
+                "compat: removing an SSH key from {}: {}",
+                r.id,
+                o.stderr_str().trim()
+            ),
+            Err(e) => tracing::warn!("compat: removing an SSH key from {}: {e}", r.id),
+        }
     }
     true
 }
@@ -335,5 +352,28 @@ mod tests {
             "{c}"
         );
         assert!(c.contains("IdentitiesOnly=yes"));
+    }
+
+    #[test]
+    fn a_revoked_key_is_taken_out_even_when_it_is_the_only_one() {
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        let file = ssh.join("authorized_keys");
+        let revoke = || {
+            let s = std::process::Command::new("/bin/sh")
+                .args(["-c", UNAUTHORIZE, "sh", "ssh-ed25519 AAA cua"])
+                .env("HOME", home.path())
+                .status()
+                .unwrap();
+            assert!(s.success());
+        };
+        revoke(); // no file yet
+        std::fs::write(&file, "ssh-ed25519 AAA cua\n").unwrap();
+        revoke();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        std::fs::write(&file, "ssh-rsa mine\nssh-ed25519 AAA cua\n").unwrap();
+        revoke();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ssh-rsa mine\n");
     }
 }

@@ -313,8 +313,32 @@ impl Modal {
         Ok(())
     }
 
-    /// Deletes every file of a volume.
-    pub async fn vol_purge(&self, caller: &Caller, v: &VolumeRec) {
+    /// Whether a running sandbox or Function container has volume `id`
+    /// mounted: it still writes to the volume's folder.
+    pub fn volume_mounted(&self, id: &str) -> bool {
+        let has = |mounts: &[api::VolumeMount]| mounts.iter().any(|m| m.volume_id == id);
+        let functions: Vec<String> = {
+            let g = self.fns.lock().expect("fns");
+            let running = g.queues.iter();
+            running
+                .filter(|(_, q)| q.starting > 0 || !q.containers.is_empty())
+                .map(|(f, _)| f.clone())
+                .collect()
+        };
+        functions
+            .iter()
+            .filter_map(|f| self.function(f))
+            .any(|f| has(&self.function_def(&f).volume_mounts))
+            || self.db.read(|d| {
+                let mut all = d.sandboxes.values();
+                all.any(|s| s.running() && has(&s.def().volume_mounts))
+            })
+    }
+
+    /// Deletes every file of a volume. After a failure the volume must keep
+    /// its record: its folder's name is free for another volume (another
+    /// key's, even) once the record is gone, and that one would show the files.
+    pub async fn vol_purge(&self, caller: &Caller, v: &VolumeRec) -> Result<(), Status> {
         // Older records may share one folder: it is not this volume's alone.
         let shared = self.db.read(|d| {
             d.volumes
@@ -323,26 +347,33 @@ impl Modal {
         });
         if shared {
             tracing::warn!("compat: volume {} shares its folder; its files stay", v.id);
-            return;
+            return Ok(());
         }
         let mut stack = vec![String::new()];
         while let Some(d) = stack.pop() {
             let key = Self::vol_key(v, &d);
-            let Ok(list) = self.backend.volume_ls(&caller.identity(), &key).await else {
-                continue;
+            let list = match self.backend.volume_ls(&caller.identity(), &key).await {
+                Ok(l) => l,
+                Err(BackendError::NotFound(_)) => continue,
+                Err(e) => return Err(errors::from_backend(e)),
             };
             for c in list {
                 let r = Self::entry_rel(v, &c);
                 if c.folder {
                     stack.push(r);
                 } else {
-                    let _ = self
+                    match self
                         .backend
                         .volume_delete(&caller.identity(), &Self::vol_key(v, &r))
-                        .await;
+                        .await
+                    {
+                        Ok(()) | Err(BackendError::NotFound(_)) => {}
+                        Err(e) => return Err(errors::from_backend(e)),
+                    }
                 }
             }
         }
+        Ok(())
     }
 
     /// Mounts the sandbox's volumes (`volumes={path: Volume}`).
@@ -454,6 +485,7 @@ impl Modal {
         name: Option<String>,
         env: &str,
         version: i32,
+        ephemeral: bool,
     ) -> VolumeRec {
         let id = ids::new_id("vo");
         VolumeRec {
@@ -468,7 +500,7 @@ impl Modal {
             version,
             commits: 0,
             heartbeat_at: now_s(),
-            ephemeral: false,
+            ephemeral,
         }
     }
 }

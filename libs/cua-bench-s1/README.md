@@ -347,7 +347,12 @@ matrix) to `out_dir`.
 Distribution validation is fail-closed
 (`cua_bench_s1.eval.scoring.validate_distribution`): an adapter's output must
 cover exactly the task's option set, be non-negative, and have each
-element's own options sum to ~1. Anything else scores as fully wrong.
+element's own options sum to ~1. Anything else scores as fully wrong. An
+element whose top probability is shared by two or more options counts as
+wrong too: a tie is not an answer.
+
+The task passed to `predict` carries no gold answer: `task.expected` is empty
+and `task.provenance` keeps only the user's goal and the prior actions.
 
 To generate a small synthetic dataset yourself (no network access required):
 

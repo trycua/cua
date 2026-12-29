@@ -43,8 +43,11 @@ def evaluate_cli(bundle, evaluate):
     parser.add_argument("--result", type=Path, required=True)
     parser.add_argument("--agent-exit-code", type=int, default=0)
     args = parser.parse_args()
+    # Outside the try: an app server that does not answer is a harness failure, not the agent's.
+    # The evaluator then writes no result, which the runner re-runs and never scores.
+    state = fetch_state(args.workspace, bundle)
     try:
-        output = evaluate(bundle, fetch_state(args.workspace, bundle))
+        output = evaluate(bundle, state)
     except (OSError, ValueError, KeyError, TypeError) as error:
         output = dict(
             passed=False,

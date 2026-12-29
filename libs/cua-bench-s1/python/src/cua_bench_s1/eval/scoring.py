@@ -10,6 +10,7 @@ from ..task import CuaTask
 from .adapter import option_key
 
 VALID_TOL = 1e-3
+TIE = "<tie>"  # recorded as the prediction when two or more options share the top probability
 
 
 @dataclass
@@ -84,7 +85,12 @@ def score_task(task: CuaTask, probs: dict[str, float], latency_s: float | None =
     confidences = []
     for eid, actions in by_element.items():
         scored = {a: probs[option_key(eid, a)] for a in actions}
-        argmax_action = max(scored, key=scored.get)
+        confidence = max(scored.values())
+        top = [a for a, p in scored.items() if p == confidence]
+        # A tie is not an answer. Taking the first option would credit an
+        # adapter that says nothing (uniform output), because generators often
+        # list the gold action first.
+        argmax_action = top[0] if len(top) == 1 else TIE
         if eid not in task.expected:
             # `task.expected` is documented (task.py) to cover every element
             # in `task.options` -- a missing entry means the task itself is
@@ -100,7 +106,7 @@ def score_task(task: CuaTask, probs: dict[str, float], latency_s: float | None =
         per_element_correct[eid] = argmax_action == gold
         per_element_predicted[eid] = argmax_action
         per_element_gold[eid] = gold
-        confidences.append(scored[argmax_action])
+        confidences.append(confidence)
     correct = all(per_element_correct.values())
     confidence = sum(confidences) / len(confidences) if confidences else 0.0
     return TaskResult(task.id, True, correct, per_element_correct, confidence, latency_s, None,

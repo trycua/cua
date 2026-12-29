@@ -10,17 +10,26 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
-from ..task import CuaTask, dataset_hash
+from ..task import GOAL_PROVENANCE_KEYS, CuaTask, dataset_hash
 from .adapter import ModelAdapter
 from .diagnostics import diagnose
 from .scoring import (TaskResult, accuracy, composite_score, element_accuracy,
                       expected_calibration_error, score_task)
 
 
-def _strip_for_modality(task: CuaTask, modality: str) -> CuaTask:
+# Provenance a model under test may see: what the user asked for and what was
+# already done. Everything else stays with the harness. The converters record
+# the gold there under many names (`gold_action`, `gold_move_uci`, `raw_action`,
+# `target_label`, ...), and some record the other modality's data
+# (`dom_elements`, `fen`), so this is a list of what is allowed.
+_VISIBLE_PROVENANCE = GOAL_PROVENANCE_KEYS | {"instruction", "prior_actions"}
+
+
+def _strip_for_modality(task: CuaTask, modality: str, needs_gold: bool = False) -> CuaTask:
     """A multimodal run must not see the ax tree; a text run must not see the
-    screenshot -- task.py's own docstring requires this. Returns a shallow
-    copy with the other modality's artifact removed."""
+    screenshot; neither may see the gold answer -- task.py's own docstring
+    requires this. Returns a copy with the other modality's artifact and, unless
+    `needs_gold`, the gold removed."""
     if modality not in task.modality_available:
         raise ValueError(f"task {task.id} does not support modality {modality!r} "
                          f"(available: {task.modality_available})")
@@ -34,13 +43,17 @@ def _strip_for_modality(task: CuaTask, modality: str) -> CuaTask:
         d["modality_available"] = ["text"]
     else:
         raise ValueError(f"unknown modality {modality!r}")
+    if not needs_gold:
+        d["expected"] = {}
+        d["provenance"] = {k: v for k, v in d["provenance"].items() if k in _VISIBLE_PROVENANCE}
     return CuaTask.from_json(d)
 
 
 def run(tasks: list[CuaTask], adapter: ModelAdapter, modality: str) -> list[TaskResult]:
     results = []
+    needs_gold = getattr(adapter, "needs_gold", False)
     for task in tasks:
-        stripped = _strip_for_modality(task, modality)
+        stripped = _strip_for_modality(task, modality, needs_gold)
         t0 = time.perf_counter()
         probs = adapter.predict(stripped, modality)
         latency = time.perf_counter() - t0

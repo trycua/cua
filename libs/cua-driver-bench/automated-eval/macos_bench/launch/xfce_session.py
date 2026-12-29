@@ -450,8 +450,7 @@ class LinuxCdbTask:
 
     def stop_apps(self) -> None:
         for _, proc in reversed(self.procs):
-            if proc.poll() is None:
-                hs.kill_group(proc)
+            hs.kill_group(proc)
         self.procs.clear()
         self.clear_leftovers()
 
@@ -537,7 +536,8 @@ def guard_loop(
     try:
         agent.wait(timeout=30)
     except subprocess.TimeoutExpired:
-        hs.kill_group(agent)
+        pass
+    hs.kill_group(agent)  # what the agent left running must not act during the evaluation
     return violations, front, timed_out
 
 
@@ -705,8 +705,8 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
             result.write_text(json.dumps(evaluation, indent=1), encoding="utf-8")
             try:
                 cdb.snapshot_workspace(out / "workspace-final.zip")
-            except OSError:
-                pass
+            except (OSError, ValueError) as error:  # evidence only: the score stands
+                row["snapshot_error"] = f"{type(error).__name__}: {error}"
         else:
             evaluation = v2.evaluate_probe(
                 BENCH / "probes" / args.task, seed, state, events, result
@@ -740,8 +740,7 @@ def run(args: argparse.Namespace, command: list[str]) -> dict:
         return row
     finally:
         for proc in procs:
-            if proc.poll() is None:
-                hs.kill_group(proc)
+            hs.kill_group(proc)
         if codex_tmp is not None:
             codex_tmp.cleanup()
         if cdb is not None:

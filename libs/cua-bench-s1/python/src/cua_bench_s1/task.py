@@ -156,6 +156,8 @@ _GOAL_KEY_PAIRS = (
     ("goal", "step_instruction"),           # AndroidControl
     ("synthetic_goal", "synthetic_step"),   # datagen/generator.py (synthetic apps)
 )
+# Every provenance key `goal_text` reads; the rest is not part of the observation.
+GOAL_PROVENANCE_KEYS = frozenset(k for pair in _GOAL_KEY_PAIRS for k in pair) | {"goal_in_state"}
 
 
 def goal_text(task: CuaTask) -> str | None:

@@ -17,15 +17,19 @@ from .test_winarena_isolation_and_grading import ADAPTER, Session, waa  # noqa: 
 
 def _load_metric(monkeypatch, name, **modules):
     """One metric file, with stand-ins for its heavy imports."""
-    package = types.ModuleType("waa_metrics")
-    package.__path__ = []
-    monkeypatch.setitem(sys.modules, "waa_metrics", package)
+    for package, path in (
+        ("waa_evaluators", [str(ADAPTER / "evaluators")]),
+        ("waa_evaluators.metrics", []),
+    ):
+        module = types.ModuleType(package)
+        module.__path__ = path
+        monkeypatch.setitem(sys.modules, package, module)
     for module, attributes in modules.items():
         stub = types.ModuleType(module)
         vars(stub).update(attributes)
         monkeypatch.setitem(sys.modules, module, stub)
     spec = importlib.util.spec_from_file_location(
-        f"waa_metrics.{name}", ADAPTER / "evaluators" / "metrics" / f"{name}.py"
+        f"waa_evaluators.metrics.{name}", ADAPTER / "evaluators" / "metrics" / f"{name}.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -61,8 +65,8 @@ def others(monkeypatch):
         **{
             "mutagen": {},
             "mutagen.easyid3": {"EasyID3": object},
-            "waa_metrics.general": {"diff_text_file": _diff},
-            "waa_metrics.utils": {"_match_value_to_rule": None},
+            "waa_evaluators.metrics.general": {"diff_text_file": _diff},
+            "waa_evaluators.metrics.utils": {"_match_value_to_rule": None},
         },
     )
 
@@ -154,7 +158,7 @@ def _chrome(waa, monkeypatch):  # noqa: F811
             "borb": {},
             "borb.pdf": {"PDF": object, "Document": object},
             "bs4": {"BeautifulSoup": object, "Tag": object},
-            "waa_metrics.utils": {
+            "waa_evaluators.metrics.utils": {
                 "are_lists_equal": None,
                 "compare_urls": lambda a, b: a == b,
             },

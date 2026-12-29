@@ -3,6 +3,7 @@ import os
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from io import BytesIO
 from typing import Any, Dict, List
 
@@ -371,6 +372,8 @@ def is_first_line_centered(docx_file):
         logger.error(f"Error: {e}")
         return 0
 
+    if not doc.paragraphs:
+        return 0
     first_paragraph = doc.paragraphs[0]
 
     # check if the first line is center justified
@@ -777,8 +780,12 @@ def compare_highlighted_text(file1, file2):
         return highlighted_texts
 
     # Read the highlighted text from both documents
-    doc1_highlighted = extract_highlighted_text(file1)
     doc2_highlighted = extract_highlighted_text(file2)
+    try:
+        doc1_highlighted = extract_highlighted_text(file1)
+    except (zipfile.BadZipFile, zlib.error, EOFError, KeyError, ET.ParseError) as e:
+        logger.info("The document is not a DOCX file: %s", e)
+        return 0
 
     # Compare the sets of highlighted text to check if they are the same
     if set(doc1_highlighted) == set(doc2_highlighted):

@@ -92,9 +92,12 @@ def _read_message(
             if not line:
                 continue
             try:
-                return json.loads(line)
+                message = json.loads(line)
             except ValueError:
-                continue  # a server may log non-JSON lines to stdout; skip them
+                continue
+            if isinstance(message, dict):
+                return message
+            continue  # a server may log other lines to stdout; skip them
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return None
@@ -271,6 +274,8 @@ def session_init_from_stream(lines: Iterable[str]) -> Check:
         try:
             event = json.loads(line)
         except ValueError:
+            continue
+        if not isinstance(event, dict):
             continue
         if event.get("type") == "system" and event.get("subtype") == "init":
             return session_servers_connected(event)

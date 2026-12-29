@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from ..text import decode_text
 from .base import parse_bool, ps_quote, require, run_powershell
 
 #: The home directory of the WAA user; the tasks' own paths are under it too.
@@ -22,13 +23,6 @@ _LIBRARY = "{http://schemas.microsoft.com/windows/2009/library}"
 
 def _answer(value: bool) -> str:
     return "true" if value else "false"
-
-
-def _decode(content: bytes) -> str:
-    """Text as Notepad (UTF-8, UTF-16) or PowerShell's ``>`` (UTF-16) saves it."""
-    if content.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return content.decode("utf-16", errors="replace")
-    return content.decode("utf-8-sig", errors="replace")
 
 
 async def get_vm_folder_exists_in_documents(session, config: Dict[str, Any]) -> bool:
@@ -114,7 +108,7 @@ async def get_all_png_file_names(session, config: Dict[str, Any]) -> str:
     names = await session.list_dir(require(config, "folder_path"))
     if content is None or names is None:
         return "false"
-    listed = set(_decode(content).splitlines())
+    listed = set(decode_text(content).splitlines())
     return _answer(listed == {name for name in names if name.lower().endswith(".png")})
 
 
@@ -257,4 +251,4 @@ async def get_is_file_saved_desktop(session, config: Dict[str, Any]) -> str:
     """
     text = require(config, "textcontent")
     content = await session.read_bytes(f"{HOME}\\Desktop\\{require(config, 'filename')}")
-    return _answer(content is not None and text in _decode(content))
+    return _answer(content is not None and text in decode_text(content))

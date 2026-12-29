@@ -34,6 +34,7 @@ FAKE_MCP = textwrap.dedent(
             continue
         if msg["method"] == "initialize":
             print("a log line, not JSON", flush=True)
+            print("5", flush=True)
             out = {"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "fake", "version": "1"}}
         elif msg["method"] == "tools/list":
             out = {"tools": [] if mode == "notools" else [{"name": "check_permissions", "inputSchema": {}}]}
@@ -146,7 +147,7 @@ class SessionInitTests(unittest.TestCase):
             "subtype": "init",
             "mcp_servers": [{"name": "cu", "status": "connected"}],
         }
-        self.assertTrue(fx.session_init_from_stream(["noise", json.dumps(event)]).ok)
+        self.assertTrue(fx.session_init_from_stream(["noise", "5", json.dumps(event)]).ok)
 
     def test_failed_server(self) -> None:
         event = {

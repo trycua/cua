@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.46.32](https://github.com/trycua/cua/compare/cua-spaces-v0.46.31...cua-spaces-v0.46.32) (2026-12-29)
+
+
+### Bug Fixes
+
+* **cua-daemon:** end deleted Space state and enforce provider network rules ([#11172](https://github.com/trycua/cua/issues/11172)) ([b4d85bc](https://github.com/trycua/cua/commit/b4d85bcf2c5ac6435def69f0b1a7e4971d96d431))
+* **cua-spaces:** unblock stuck phone messages and clear a signed-out account's Spaces ([#11184](https://github.com/trycua/cua/issues/11184)) ([99a0530](https://github.com/trycua/cua/commit/99a05306884b9531ce78fab266c30e0ae47e8939))
+* **cua:** keep keys, pools, sessions and durable Spaces across races and re-creation ([#11169](https://github.com/trycua/cua/issues/11169)) ([e03ec82](https://github.com/trycua/cua/commit/e03ec821de14be9a1ac21df1626a5461a43f5aa4))
+* **cua:** one site grouping for teleport and Keyvault, check chaos kill targets ([#11165](https://github.com/trycua/cua/issues/11165)) ([7b89c02](https://github.com/trycua/cua/commit/7b89c02ee27ad504a0da2facd6a2632bfbeec01d))
+* **spaces-macos:** bundle cua 0.36.11 in Cua Spaces ([#11170](https://github.com/trycua/cua/issues/11170)) ([f4bc167](https://github.com/trycua/cua/commit/f4bc167f854a5a71a4523005e6247be4dcc95ea2))
+
 ## [0.46.31](https://github.com/trycua/cua/compare/cua-spaces-v0.46.30...cua-spaces-v0.46.31) (2026-12-29)
 
 

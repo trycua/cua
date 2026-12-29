@@ -146,6 +146,9 @@ pub(crate) fn write_local_storage(
         }
     } else {
         record.create_dir_all(&store)?;
+        // It stands for the whole store: an import that is cut off while the
+        // store is written takes every file of it away again.
+        record.file_created(&store.join("CURRENT"))?;
     }
     // What is overwritten goes into the ledger, so a wipe puts it back.
     let before = if existed {
@@ -154,15 +157,51 @@ pub(crate) fn write_local_storage(
     } else {
         Vec::new()
     };
-    let written = cua_chromium_storage::write(&store, items, crate::cookies::chrome_now_utc());
+    let now = crate::cookies::chrome_now_utc();
+    // In the journal before the store holds them: they are the session itself.
+    let mut names = storage_keys(items, now)?;
+    // An origin that has values has its own `META:`, or gets one below.
+    names.meta_keys.retain(|meta| {
+        let mut before = before.iter();
+        !before.any(|old| meta.strip_prefix(b"META:") == Some(old.origin.as_bytes()))
+    });
+    record.writing_local_storage(&store, items, before, &names)?;
+    let written = cua_chromium_storage::write(&store, items, now);
     if !existed {
         // Also after a failed write, so what it left is undone.
         for entry in std::fs::read_dir(&store)? {
             record.file_created(&entry?.path())?;
         }
     }
-    let written = written.map_err(|e| crate::TeleportError::Provider(e.to_string()))?;
-    Ok(record.local_storage_written(&store, items, before, &written)?)
+    let mut written = written.map_err(|e| crate::TeleportError::Provider(e.to_string()))?;
+    written
+        .meta_keys
+        .retain(|meta| !names.meta_keys.contains(meta));
+    written.keys.clear();
+    Ok(record.writing_local_storage(&store, &[], Vec::new(), &written)?)
+}
+
+/// The keys that writing `items` into an empty store makes, from doing so in a
+/// scratch store without the values.
+fn storage_keys(
+    items: &[cua_teleport_bundle::local_storage::LocalStorageItem],
+    now: i64,
+) -> Result<cua_chromium_storage::Written> {
+    let names: Vec<_> = items
+        .iter()
+        .map(
+            |item| cua_teleport_bundle::local_storage::LocalStorageItem {
+                origin: item.origin.clone(),
+                key: item.key.clone(),
+                value: String::new(),
+                key_raw: item.key_raw.clone(),
+                value_raw: None,
+            },
+        )
+        .collect();
+    let scratch = tempfile::tempdir()?;
+    cua_chromium_storage::write(scratch.path(), &names, now)
+        .map_err(|e| crate::TeleportError::Provider(e.to_string()))
 }
 
 /// Records "a signed-in browser is available: chromium, profile Default" in
@@ -794,6 +833,67 @@ mod tests {
         // A second wipe finds nothing to remove.
         let again = crate::ledger::wipe(&ledger, dest.path(), &crate::host::FakeHost::new());
         assert_eq!(again.local_storage_keys_removed, 0);
+    }
+
+    fn token() -> cua_teleport_bundle::local_storage::LocalStorageItem {
+        cua_teleport_bundle::local_storage::LocalStorageItem {
+            origin: "https://app.example".into(),
+            key: "token".into(),
+            value: "theirs".into(),
+            key_raw: None,
+            value_raw: None,
+        }
+    }
+
+    /// Nothing reaches the browser's store that the journal cannot name first:
+    /// an import cut off in between would leave the session behind.
+    #[test]
+    fn local_storage_that_cannot_be_journaled_is_not_written() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let profile = home.path().join("Default");
+        let store = cua_chromium_storage::store_dir(&profile);
+        let mut own = token();
+        own.value = "mine".into();
+        cua_chromium_storage::write(&store, &[own], 1).unwrap();
+        let ledgers = crate::ledger::LedgerStore::new(state.path().join("ledger"));
+        let mut record = ledgers.begin(home.path(), "i", ID).unwrap();
+        let journal = crate::backups::journal_path(&ledgers.root().join("backups"), record.seq);
+        std::fs::create_dir_all(&journal).unwrap();
+
+        assert!(write_local_storage(&profile, &[token()], &mut record).is_err());
+        let left = cua_chromium_storage::read(&store).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].value, "mine");
+    }
+
+    /// Cut off right after the new store was written: all of it goes.
+    #[test]
+    fn a_new_local_storage_store_of_an_import_that_was_cut_off_is_removed() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let profile = home.path().join("Default");
+        let ledgers = crate::ledger::LedgerStore::new(state.path().join("ledger"));
+        let mut record = ledgers.begin(home.path(), "i", ID).unwrap();
+        write_local_storage(&profile, &[token()], &mut record).unwrap();
+        let journal = crate::backups::journal_path(&ledgers.root().join("backups"), record.seq);
+        drop(record);
+        // The files LevelDB made are only known once it is done. What names the
+        // store and its keys comes before them.
+        let text = std::fs::read_to_string(&journal).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let made = |line: &&str| line.starts_with("{\"file\"") && !line.contains("CURRENT");
+        let written = lines.iter().position(made).unwrap();
+        let before = &lines[..written];
+        assert!(before.iter().any(|l| l.contains("CURRENT")), "{before:?}");
+        assert!(before.iter().any(|l| l.contains("storage")), "{before:?}");
+        std::fs::write(&journal, before.join("\n") + "\n").unwrap();
+
+        let host = crate::host::FakeHost::new();
+        let (wiped, unreadable) = ledgers.sweep_expired(0, home.path(), &host);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(wiped.len(), 1);
+        assert!(!profile.exists(), "{:?}", wiped[0].report);
     }
 
     /// A fresh destination (Chrome never launched) gets a new store, and a

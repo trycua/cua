@@ -34,7 +34,7 @@ use cua_teleport_bundle::keychain::KeychainItem;
 use cua_teleport_bundle::Platform;
 
 use crate::host::HostEffects;
-use crate::keychain::{install_generic_noted, read_secret, trusted_app_for};
+use crate::keychain::{install_for, read_secret, trusted_app_for};
 use crate::ledger::{ensure_private_db, CookieRowRef, ImportRecord, ItemRef};
 use crate::rows::Merger;
 use crate::{Result, TeleportError};
@@ -86,11 +86,10 @@ pub fn ensure_safe_storage_secret(
     // snapshot shares that PRNG's state with every other clone.
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut raw);
     let secret = hex::encode(raw).into_bytes();
-    record.installing_keychain(service, account)?;
     // Created with the browser trusted from the start: its team id goes in the
     // item's partition list, so the browser reads its own key without the
     // "wants to access key ... enter the login keychain password" dialog.
-    install_generic_noted(
+    install_for(
         host,
         &KeychainItem {
             service: service.to_string(),
@@ -98,9 +97,8 @@ pub fn ensure_safe_storage_secret(
             secret: secret.clone(),
             trust_app: trusted_app_for(service).map(str::to_string),
         },
-        &mut record.notices,
+        record,
     )?;
-    record.keychain_installed(service, account);
     Ok(secret)
 }
 
@@ -527,9 +525,9 @@ mod tests {
         );
     }
     use super::*;
+    use crate::host::FakeHost;
     #[cfg(target_os = "macos")]
-    use crate::host::EffectKind;
-    use crate::host::{FakeHost, HostOutput};
+    use crate::host::{EffectKind, HostOutput};
     use std::sync::Arc;
 
     /// A `Cookies` database shaped the way a real Chrome first-run creates
@@ -579,6 +577,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn keychain_fake(home: &Path) -> Arc<FakeHost> {
         // No pre-existing item: a secret READ (`find-generic-password ... -w`)
         // fails, so `ensure_safe_storage_secret` takes the create path. Every
@@ -888,6 +887,7 @@ mod tests {
         assert_eq!((prio, scheme, port, key.as_str()), (1, 0, -1, ""));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn never_launched_profile_creates_the_keychain_key_on_macos() {
         let dir = tempfile::tempdir().unwrap();

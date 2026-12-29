@@ -27,10 +27,10 @@ public enum Sockets {
 
     /// A listening Unix stream socket at `path` (replacing a stale one).
     public static func listenUnix(_ path: String) throws -> Int32 {
+        var a = try unixAddress(path)
         unlink(path)
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw Failure("socket") }
-        var a = try unixAddress(path)
         let rc = withUnsafePointer(to: &a) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -47,11 +47,11 @@ public enum Sockets {
 
     /// A Unix datagram socket bound to `local` and connected to `remote`.
     public static func datagram(local: String, remote: String) throws -> Int32 {
+        var la = try unixAddress(local)
+        var ra = try unixAddress(remote)
         unlink(local)
         let fd = socket(AF_UNIX, SOCK_DGRAM, 0)
         guard fd >= 0 else { throw Failure("socket") }
-        var la = try unixAddress(local)
-        var ra = try unixAddress(remote)
         let bound = withUnsafePointer(to: &la) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -122,11 +122,23 @@ public enum Sockets {
     }
 
     /// Reads one `\n`-terminated line (without it), byte by byte so nothing
-    /// past it is consumed; `nil` on EOF or error, or past `limit` bytes.
-    public static func readLine(_ fd: Int32, limit: Int = 64 * 1024) -> String? {
+    /// past it is consumed; `nil` on EOF or error, past `limit` bytes, or
+    /// when the whole line has not come within `seconds`: a guest or client
+    /// that says nothing must not hold a thread and a socket forever.
+    public static func readLine(
+        _ fd: Int32, limit: Int = 64 * 1024, within seconds: Double = 60
+    ) -> String? {
+        let end = DispatchTime.now() + seconds
         var bytes: [UInt8] = []
         var b: UInt8 = 0
         while bytes.count < limit {
+            let now = DispatchTime.now()
+            guard now < end else { return nil }
+            let left = (end.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000 + 1
+            var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&p, 1, Int32(clamping: left))
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            if ready < 0 { return nil }
             let n = read(fd, &b, 1)
             if n < 0 && errno == EINTR { continue }
             if n <= 0 { return nil }
@@ -159,25 +171,81 @@ public enum Sockets {
         return true
     }
 
+    /// How long a spliced connection whose one side has finished sending may
+    /// carry nothing the other way (as cua-netgw's `tree.Splice`). A side
+    /// that closed for good looks the same as one that only finished sending,
+    /// so without a limit a guest server that never answers the end of the
+    /// stream holds two threads and two sockets forever, until this process
+    /// has no descriptors left for the VM's ports and control socket.
+    public static let halfClosedIdle: Double = 5 * 60
+    /// The same after an error (a reset): only what is already on its way the
+    /// other way is still wanted.
+    static let brokenIdle: Double = 5
+
+    /// Where the two directions of a splice stand.
+    private final class Progress {
+        private let lock = NSCondition()
+        private var steps = [0, 0]
+        private var ended = [false, false]
+
+        /// Direction `way` starts or is done with a write: its steps are odd
+        /// while a receiver is taking its time, which is not idling.
+        func step(_ way: Int) {
+            lock.lock()
+            steps[way] += 1
+            lock.unlock()
+        }
+
+        /// Direction `way` has ended. The first to end waits for the other;
+        /// `false` once that one idles for `limit` seconds.
+        func finish(_ way: Int, limit: Double) -> Bool {
+            let other = 1 - way
+            lock.lock()
+            defer { lock.unlock() }
+            ended[way] = true
+            lock.broadcast()
+            while !ended[other] {
+                let seen = steps[other]
+                let end = Date(timeIntervalSinceNow: limit)
+                while !ended[other], lock.wait(until: end) {}
+                if !ended[other], seen % 2 == 0, steps[other] == seen { return false }
+            }
+            return true
+        }
+    }
+
     /// Copies `a` to `b` and `b` to `a` until both directions end, passing
-    /// each end-of-stream on as a half-close; then `done` (which closes
-    /// what the caller owns). Returns at once.
-    public static func splice(_ a: Int32, _ b: Int32, done: @escaping () -> Void) {
+    /// each end-of-stream on as a half-close, or one has ended and the other
+    /// idles for `idle` seconds; then `done` (which closes what the caller
+    /// owns). Returns at once.
+    public static func splice(
+        _ a: Int32, _ b: Int32, idle: Double = halfClosedIdle, done: @escaping () -> Void
+    ) {
         let group = DispatchGroup()
-        for (from, to) in [(a, b), (b, a)] {
+        let progress = Progress()
+        for (way, (from, to)) in [(a, b), (b, a)].enumerated() {
             group.enter()
             let t = Thread {
+                var limit = min(idle, brokenIdle)
                 var buf = [UInt8](repeating: 0, count: 64 * 1024)
                 while true {
                     let n = read(from, &buf, buf.count)
                     if n < 0 && errno == EINTR { continue }
+                    if n == 0 { limit = idle }
                     if n <= 0 { break }
+                    progress.step(way)
                     let ok = buf.withUnsafeBytes { writeAll(to, $0.baseAddress!, n) }
+                    progress.step(way)
                     if !ok { break }
                 }
                 shutdown(to, SHUT_WR)
                 // A peer that stopped reading: unblock the other direction.
                 shutdown(from, SHUT_RD)
+                if !progress.finish(way, limit: limit) {
+                    // Wakes the other direction's read.
+                    shutdown(a, SHUT_RDWR)
+                    shutdown(b, SHUT_RDWR)
+                }
                 group.leave()
             }
             t.name = "splice"

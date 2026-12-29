@@ -11,6 +11,14 @@ use crate::{
 use cua_driver_core::{agent_cursor::OverlayUnavailableReason, wire::Wire};
 use std::sync::Arc;
 
+fn admit_lock_state(
+    scope: cua_driver_core::screen_lock::LockScope,
+    state: &cua_driver_core::screen_lock::LockState,
+) -> Result<(), cua_driver_core::os::Refusal> {
+    cua_driver_core::screen_lock::admit(scope, state, None)
+        .map_err(cua_driver_core::os::Refusal::from)
+}
+
 /// Register all macOS tools into the registry.
 pub(crate) fn register_all(
     registry: &mut Wire,
@@ -56,13 +64,8 @@ pub(crate) fn register_all_with_overlay_reason(
         },
         Arc::new(MacosClipboard::new()),
     );
-    registry.lock_probe = Some(Arc::new(|scope| {
-        use cua_driver_core::screen_lock::{admit, LockState};
-        if crate::session::screen_locked() {
-            admit(*scope, &LockState::Locked("screen locked".into()), None)
-                .map_err(cua_driver_core::os::Refusal::from)?;
-        }
-        Ok(())
+    registry.lock_probe = Some(Arc::new(|&scope| {
+        admit_lock_state(scope, &crate::session::lock_state())
     }));
     registry.prompt_probe = Some(Arc::new(|target| {
         if let Some(pid) = target.pid.and_then(|n| i32::try_from(n).ok()) {
@@ -299,5 +302,39 @@ mod recording_start_guard_tests {
         assert!(ok.is_ok(), "anonymous start must never be gated");
         assert!(rec.current_state().enabled);
         let _ = rec.stop(StopBy::Anyone);
+    }
+}
+
+#[cfg(test)]
+mod lock_probe_tests {
+    use super::admit_lock_state;
+    use cua_driver_core::screen_lock::{LockScope, LockState};
+
+    #[test]
+    fn unknown_lock_state_admits_capture_and_never_emits_screen_locked() {
+        let scopes = [
+            LockScope::Capture,
+            LockScope::TargetBoundInput,
+            LockScope::DesktopInput,
+            LockScope::WindowInput,
+        ];
+        for scope in scopes {
+            assert!(admit_lock_state(scope, &LockState::Unlocked).is_ok());
+            let locked =
+                admit_lock_state(scope, &LockState::Locked("screen locked".into())).unwrap_err();
+            assert_eq!(locked.code(), "screen_locked", "{scope:?}");
+        }
+
+        let unknown = LockState::Unknown("an earlier screen-lock probe is still stalled".into());
+        assert!(admit_lock_state(LockScope::Capture, &unknown).is_ok());
+        for scope in [
+            LockScope::TargetBoundInput,
+            LockScope::DesktopInput,
+            LockScope::WindowInput,
+        ] {
+            let refused = admit_lock_state(scope, &unknown).unwrap_err();
+            assert_eq!(refused.code(), "foreground_unavailable", "{scope:?}");
+            assert_ne!(refused.code(), "screen_locked", "{scope:?}");
+        }
     }
 }

@@ -756,3 +756,18 @@ fn audio_resumes_after_the_track_restarts() {
     // A reordered packet from before the restart stays dropped.
     assert_eq!(packet(true, 4, 1_980_000), 3);
 }
+
+#[test]
+fn a_server_cannot_open_audio_decoders_without_end() {
+    let mut player = AudioPlayer::new(Some(Box::new(Collect::default())));
+    let v2::ServerMessage::AudioConfig(config) = greeting().pop().unwrap() else {
+        panic!("expected audio_config")
+    };
+    for track_id in 1..=1_000 {
+        player.configure(&AudioConfig {
+            track_id,
+            ..config.clone()
+        });
+    }
+    assert_eq!(player.tracks.len(), 256);
+}

@@ -28,13 +28,16 @@ use cua_media_transport::audio::{track_restarted, MAX_AUDIO_TRACKS};
 use cua_media_transport::quic::{MediaQuic, QuicItem};
 use cua_proto::env::v1 as pb;
 use futures_util::{SinkExt as _, StreamExt as _};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
+/// The largest media packet: payload, header and their two lengths.
+const MAX_PACKET_BYTES: usize =
+    cua_media_transport::MAX_PAYLOAD_BYTES + cua_media_transport::MAX_HEADER_BYTES + 8;
 /// Media packets kept while waiting for `session_opened` / `audio_config`.
 const MAX_EARLY_MEDIA: usize = 256;
 /// ... and their bytes: room for the largest frame.
-const MAX_EARLY_MEDIA_BYTES: usize =
-    cua_media_transport::MAX_PAYLOAD_BYTES + cua_media_transport::MAX_HEADER_BYTES + 8;
+const MAX_EARLY_MEDIA_BYTES: usize = MAX_PACKET_BYTES;
 /// ... and those of audio: over a second of uncompressed stereo.
 const MAX_EARLY_AUDIO_BYTES: usize = 1024 * 1024;
 
@@ -709,6 +712,16 @@ fn v1_opened(session: v2::SessionOpened, hello: &v2::Hello) -> SessionOpened {
     }
 }
 
+/// Limits of a media WebSocket. A packet is one frame, and the default frame
+/// limit (16 MiB) is less than one uncompressed picture of a large display.
+pub fn ws_config() -> WebSocketConfig {
+    WebSocketConfig {
+        max_message_size: Some(MAX_PACKET_BYTES),
+        max_frame_size: Some(MAX_PACKET_BYTES),
+        ..WebSocketConfig::default()
+    }
+}
+
 async fn connect_ws(options: &V2Options, ws_path: &str, ticket: &str) -> V2Result<Socket> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
     let scheme = if options.secure { "wss" } else { "ws" };
@@ -736,7 +749,7 @@ async fn connect_ws(options: &V2Options, ws_path: &str, ticket: &str) -> V2Resul
     );
     let (socket, _) = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async(request),
+        tokio_tungstenite::connect_async_with_config(request, Some(ws_config()), false),
     )
     .await
     .map_err(|_| "media WebSocket connect timed out")??;

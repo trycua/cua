@@ -845,3 +845,32 @@ async fn a_media_path_cannot_name_another_host() {
         _ = elsewhere.accept() => panic!("the ticket went to another host"),
     }
 }
+
+/// An uncompressed picture of a large display is one frame of over 16 MiB.
+#[tokio::test]
+async fn a_media_packet_over_16_mib_arrives() {
+    const PAYLOAD: usize = 20 * 1024 * 1024;
+    let router = axum::Router::new().route(
+        "/media",
+        axum::routing::get(|upgrade: WebSocketUpgrade| async {
+            upgrade
+                .protocols(["rcdp.v2"])
+                .on_upgrade(|mut socket| async move {
+                    let packet = vec![7u8; PAYLOAD];
+                    let _ = socket.send(AxumMessage::Binary(packet.into())).await;
+                    let _ = socket.recv().await;
+                })
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let options = V2Options::parse(&url).unwrap();
+    let mut socket = connect_ws(&options, "/media", TICKET).await.unwrap();
+    let message = tokio::time::timeout(Duration::from_secs(30), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .expect("the packet is within the protocol's limit");
+    assert_eq!(message.into_data().len(), PAYLOAD);
+}

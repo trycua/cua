@@ -85,7 +85,7 @@ pub(crate) fn def() -> ToolDef {
             Take each `element_token` from the read before the batch. For a control that an earlier \
             step reveals, end the batch there, read the window and send another batch. A step that \
             names no window runs in the batch's `pid` and `window_id`, or in the window an earlier \
-            step named.\n\
+            step named. With `scope:\"desktop\"` it acts on the desktop instead.\n\
             For example, \
             {\"pid\":42,\"window_id\":7,\"steps\":[{\"tool\":\"set_value\",\"args\":{\"element_token\":\"s0000002a:3\",\"value\":\"Lima\"}},{\"tool\":\"press_key\",\"args\":{\"key\":\"enter\"}}],\"observe\":{}}"
             .into(),
@@ -646,6 +646,13 @@ fn bind_window(
         let own = Window::named_by(&args["target"]).filter(|_| args["target"]["kind"] == "window");
         *inherited = inherited.or(own);
         return own;
+    }
+    // With window ids, desktop coordinates target that window instead of the screen.
+    if args["scope"] == "desktop"
+        && args.get("window_id").is_none()
+        && args.get("element_token").is_none()
+    {
+        return None;
     }
     // A token the runtime no longer holds names nothing (fail closed).
     let token = || {
